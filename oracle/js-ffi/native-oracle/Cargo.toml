@@ -1,0 +1,9 @@
+[package]
+name = "native_oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+ffi_core = { path = "../ffi-core" }
+ffi_chunks = { path = "../ffi-chunks" }
