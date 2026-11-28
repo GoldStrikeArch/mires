@@ -1,0 +1,123 @@
+// Negative strict TypeScript tests (`@ts-expect-error`) verifying that invalid FFI usage,
+// wrong renamed field names, forged or swapped opaque handles, wrong BigInt/JsFn types,
+// skipped methods, and violated chunk isolation ALL fail compilation under `tsc --strict`.
+
+import {
+  bigIntArith,
+  invokeCallbacks,
+  Ledger,
+  makeMultiplierFn,
+  processAction,
+  roundtripUser,
+  transformOpaqueViaCallback,
+  vaultStoreToken,
+} from "./ffi_core/ffi_core.mjs";
+import type {
+  Address,
+  SessionHandle,
+  TokenHandle,
+  UserRecord,
+  WorkflowAction,
+} from "./ffi_core/ffi_core.mjs";
+
+// 1. Snake_case field names must be rejected when `rename_all = "camelCase"` is active.
+const badAddr: Address = {
+  // @ts-expect-error street_name was renamed to streetName
+  street_name: "10 Downing",
+  country: "gb",
+};
+void badAddr;
+
+const badUser: UserRecord = {
+  // @ts-expect-error user_id was renamed to userId
+  user_id: 1,
+  displayName: "Ada",
+  type: "admin",
+  priority: "High",
+  homeAddress: { streetName: "A", country: "gb" },
+  tags: [],
+  scoreResult: { TAG: "Ok", _0: 1 },
+};
+void badUser;
+
+// 2. Explicit `#[js_export(rename = "type")]` must reject original Rust name `accountKind`.
+const badRenameField: UserRecord = {
+  userId: 1,
+  displayName: "Ada",
+  // @ts-expect-error account_kind was explicitly renamed to `type`
+  accountKind: "admin",
+  priority: "High",
+  homeAddress: { streetName: "A", country: "gb" },
+  tags: [],
+  scoreResult: { TAG: "Ok", _0: 1 },
+};
+void badRenameField;
+
+// 3. Invalid enum variant tag & fieldless enum literal & renamed enum struct field.
+const badPrioUser: UserRecord = {
+  userId: 1,
+  displayName: "Ada",
+  type: "admin",
+  // @ts-expect-error "Urgent" is not a valid Priority variant
+  priority: "Urgent",
+  homeAddress: { streetName: "A", country: "gb" },
+  tags: [],
+  scoreResult: { TAG: "Ok", _0: 1 },
+};
+void roundtripUser(badPrioUser);
+
+// @ts-expect-error "UnknownTag" is not a valid WorkflowAction TAG
+const badActionTag: WorkflowAction = { TAG: "UnknownTag" };
+void processAction(badActionTag, 2);
+
+const badActionField: WorkflowAction = {
+  TAG: "RenameField",
+  oldName: "a",
+  newName: "b",
+  // @ts-expect-error field_key was renamed to `key`
+  fieldKey: "k",
+};
+void badActionField;
+
+// 4. Branded #[js_opaque] handles cannot be forged or swapped!
+// @ts-expect-error plain object cannot forge branded TokenHandle
+vaultStoreToken({});
+// @ts-expect-error raw number cannot forge branded TokenHandle
+vaultStoreToken(123);
+
+declare const session: SessionHandle;
+declare const token: TokenHandle;
+// @ts-expect-error SessionHandle is not assignable to TokenHandle
+vaultStoreToken(session);
+// @ts-expect-error callback returning SessionHandle cannot satisfy TokenHandle callback
+transformOpaqueViaCallback(token, () => session);
+
+// 5. BigInt types must reject plain `number`.
+// @ts-expect-error i128/u128 require bigint, not number
+bigIntArith(1, 2);
+
+// 6. Wrong JsFn callback signatures must fail.
+const mult = makeMultiplierFn(2);
+// @ts-expect-error JsFn<(i32,), i32> expects number, not string
+mult("bad");
+// @ts-expect-error zero_arg callback must return number, not string
+invokeCallbacks(1, () => "not-a-number", mult, undefined, []);
+
+// 7. Skipped & non-camelCase class methods must not exist on Ledger.
+const ledger = new Ledger("neg", 0);
+// @ts-expect-error internalSecret was omitted with #[js_export(skip)]
+ledger.internalSecret();
+// @ts-expect-error internal_secret was omitted with #[js_export(skip)]
+ledger.internal_secret();
+// @ts-expect-error snake_case record_entry was renamed to camelCase recordEntry
+ledger.record_entry("x", 1);
+
+// 8. Multi-chunk isolation & hidden internal `./shared` subpath.
+// @ts-expect-error betaBump is exported by ffi_chunks/beta, NOT ffi_chunks/alpha
+import { betaBump as _wrongAlphaImport } from "ffi_chunks/alpha";
+// @ts-expect-error alphaPush is exported by ffi_chunks/alpha, NOT ffi_chunks/beta
+import { alphaPush as _wrongBetaImport } from "ffi_chunks/beta";
+// @ts-expect-error ./shared is an internal chunk and must NOT be exposed in package.json exports
+import * as _forbiddenShared from "ffi_chunks/shared";
+
+void [_wrongAlphaImport, _wrongBetaImport, _forbiddenShared];
