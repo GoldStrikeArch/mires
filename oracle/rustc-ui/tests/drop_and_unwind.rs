@@ -198,3 +198,51 @@ fn ui_catch_unwind_core_panics() {
     })
     .is_err());
 }
+
+#[test]
+fn ui_assert_bounds_check_runs_local_drop_on_unwind() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    struct ZstGuard;
+    impl Drop for ZstGuard {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let log_for_panic = Rc::clone(&log);
+    let res = catch_unwind(AssertUnwindSafe(move || {
+        let _g1 = DropLog {
+            id: 10,
+            log: Rc::clone(&log_for_panic),
+        };
+        let _zst = ZstGuard;
+        let _g2 = DropLog {
+            id: 20,
+            log: Rc::clone(&log_for_panic),
+        };
+        let arr = [1u32, 2, 3];
+        let idx = std::hint::black_box(7usize);
+        let _ = arr[idx];
+    }));
+    assert!(res.is_err());
+    assert_eq!(*log.borrow(), vec![20, 10]);
+    assert_eq!(DROPS.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn ui_zero_len_non_zst_array_map() {
+    let empty_usize: [usize; 0] = [];
+    let mapped_u: [i32; 0] = empty_usize.map(|x| x as i32);
+    assert_eq!(mapped_u, []);
+
+    let empty_refs: [&i32; 0] = [];
+    let mapped_r: [i32; 0] = empty_refs.map(|r| *r);
+    assert_eq!(mapped_r, []);
+
+    let empty_strings: [String; 0] = [];
+    let mapped_s: [usize; 0] = empty_strings.map(|s| s.len());
+    assert_eq!(mapped_s, []);
+}

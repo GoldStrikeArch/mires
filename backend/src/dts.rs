@@ -428,8 +428,13 @@ fn mires_js_host_type<'tcx>(
     depth: u32,
 ) -> Option<String> {
     let tcx = state.tcx;
-    if is_mires_js_type(tcx, did, "JsValue", "mires_js::host::JsValue") {
+    if is_mires_js_type(tcx, did, "JsValue", "mires_js::host::JsValue")
+        || is_mires_js_type(tcx, did, "HostHandle", "mires_js::HostHandle")
+    {
         return Some("unknown".to_owned());
+    }
+    if is_mires_js_type(tcx, did, "JsUint8Array", "mires_js::web::JsUint8Array") {
+        return Some("Uint8Array".to_owned());
     }
     if is_mires_js_type(tcx, did, "JsString", "mires_js::host_value::JsString") {
         return Some("string".to_owned());
@@ -549,6 +554,16 @@ fn ts_type<'tcx>(
                 .map(|field| ts_type(state, field, depth + 1, is_js_export))
                 .collect();
             format!("[{}]", members.join(", "))
+        }
+        ty::Array(elem, len) => {
+            let elem_ts = ts_type(state, *elem, depth + 1, is_js_export);
+            match len.try_to_target_usize(tcx) {
+                Some(n) if n <= 16 => {
+                    let members = vec![elem_ts; n as usize];
+                    format!("[{}]", members.join(", "))
+                }
+                _ => ts_array_type(elem_ts),
+            }
         }
         ty::Adt(def, args) => {
             if is_js_export {

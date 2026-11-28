@@ -3,8 +3,12 @@
 // skipped methods, and violated chunk isolation ALL fail compilation under `tsc --strict`.
 
 import {
+  arrayAndTupleParity,
   bigIntArith,
+  btreemapI32ReturnParity,
+  btreemapStrReturnParity,
   invokeCallbacks,
+  jsUint8ArrayTransform,
   Ledger,
   makeMultiplierFn,
   processAction,
@@ -120,4 +124,14 @@ import { alphaPush as _wrongBetaImport } from "ffi_chunks/beta";
 // @ts-expect-error ./shared is an internal chunk and must NOT be exposed in package.json exports
 import * as _forbiddenShared from "ffi_chunks/shared";
 
-void [_wrongAlphaImport, _wrongBetaImport, _forbiddenShared];
+// 9. Exact .d.mts types for JsUint8Array, fixed arrays [i32; 4], and BTreeMap returns.
+// @ts-expect-error JsUint8Array requires Uint8Array, not number
+jsUint8ArrayTransform(42);
+// @ts-expect-error [i32; 4] requires a 4-tuple, not a 3-tuple
+arrayAndTupleParity([1, 2, 3], [1, "x", true]);
+// @ts-expect-error BTreeMap<String, i32> returns Record<string, number>, not Map
+const _wrongBtreeStr: Map<string, number> = btreemapStrReturnParity({ a: 1 }, "b", 2);
+// @ts-expect-error BTreeMap<i32, String> returns Map<number, string>, not Record
+const _wrongBtreeI32: Record<string, string> = btreemapI32ReturnParity(new Map([[1, "a"]]));
+
+void [_wrongAlphaImport, _wrongBetaImport, _forbiddenShared, _wrongBtreeStr, _wrongBtreeI32];

@@ -18,7 +18,7 @@ use crate::item::AllocatorProvider;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{CellId, Func, Op, OpKind, RAssertMessage, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
     BinaryOp, BodyKind, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue,
     HostPayload, ItemId, TypeId, UnaryOp, VtableEntry,
@@ -29,7 +29,7 @@ use crate::jir::TypeTable;
 use super::cfg::{mask, mask_bits, sign_extend, Cfg, DefUse};
 use super::prune_invoke::{
     check_noop_unwind_chain, host_payload_cannot_throw, is_non_throwing_sysroot_shim_member,
-    is_panic_impl_item, type_contains_fn_ptr,
+    is_panic_impl_item, program_has_unwinding_panic, type_contains_fn_ptr,
 };
 
 /// Raw scalar constant bits paired with their byte width for [`Witness::ConstFold`].
@@ -2245,6 +2245,24 @@ fn check_op_no_throw(
                     }
                     Ok(())
                 }
+            }
+        }
+        OpKind::Assert { msg, .. } => {
+            if matches!(
+                msg,
+                RAssertMessage::Overflow {
+                    op: BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Shl
+                        | BinaryOp::Shr,
+                    ..
+                }
+            ) || !program_has_unwinding_panic(cx.table, cx.pre_funcs)
+            {
+                Ok(())
+            } else {
+                Err("assert may throw catchable panic".to_owned())
             }
         }
         _ => Ok(()),

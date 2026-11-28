@@ -15,7 +15,8 @@ use ffi_chunks::{
 };
 use ffi_core::{
     array_and_tuple_parity, big_int_arith, big_ints_parity, btreemap_i32_in_parity,
-    btreemap_str_in_parity, bytes_slice_parity, bytes_vec_parity, checked_divide,
+    btreemap_i32_return_parity, btreemap_str_in_parity, btreemap_str_return_parity,
+    bytes_slice_parity, bytes_vec_parity, checked_divide,
     checked_js_error, checked_structured_error, clear_drop_log, float_parity, hashmap_i32_parity,
     hashmap_str_parity, optional_tail_echo, process_action, raw_add_u32, roundtrip_user,
     small_ints_parity, str_ref_parity, string_parity, take_drop_log, vec_nested_parity, Address,
@@ -534,7 +535,22 @@ fn main() {
     for (k, v) in [(100, "c"), (-5, "a"), (0, "b")] {
         bt_i32.insert(k, v.to_owned());
     }
-    let bt_i32_entries = btreemap_i32_in_parity(bt_i32);
+    let bt_i32_entries = btreemap_i32_in_parity(bt_i32.clone());
+
+    let mut bt_str_ret_in = BTreeMap::new();
+    for (k, v) in [("zeta", 1), ("alpha", 2), ("__proto__", 99)] {
+        bt_str_ret_in.insert(k.to_owned(), v);
+    }
+    let bt_str_ret_out = btreemap_str_return_parity(bt_str_ret_in, "alpha".to_owned(), 8);
+    let bt_str_ret_entries: Vec<String> = bt_str_ret_out
+        .iter()
+        .map(|(k, v)| j_arr(&[j_str(k), v.to_string()]))
+        .collect();
+    let bt_i32_ret_out = btreemap_i32_return_parity(bt_i32).expect("non-empty btreemap");
+    let bt_i32_ret_entries: Vec<String> = bt_i32_ret_out
+        .iter()
+        .map(|(k, v)| j_arr(&[k.to_string(), j_str(v)]))
+        .collect();
 
     cases.push((
         "maps",
@@ -548,6 +564,7 @@ fn main() {
                         .collect::<Vec<_>>(),
                 ),
             ),
+            ("btI32RetEntries", j_arr(&bt_i32_ret_entries)),
             (
                 "btStrEntries",
                 j_arr(
@@ -557,6 +574,7 @@ fn main() {
                         .collect::<Vec<_>>(),
                 ),
             ),
+            ("btStrRetEntries", j_arr(&bt_str_ret_entries)),
             ("btStrSum", j_str(&bt_str_sum.to_string())),
             ("hmI32First", j_arr(&[hm_i32_pairs[0].0.to_string(), j_str(&hm_i32_pairs[0].1)])),
             (

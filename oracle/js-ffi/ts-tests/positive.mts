@@ -2,6 +2,7 @@
 // declarations, including `--npm` package.json subpath exports and `Disposable` compatibility.
 
 import {
+  arrayAndTupleParity,
   asyncAwaitJsPromise,
   asyncCallbackThrowAfterAwait,
   asyncCompute,
@@ -11,7 +12,9 @@ import {
   bigIntArith,
   bigIntsParity,
   btreemapI32InParity,
+  btreemapI32ReturnParity,
   btreemapStrInParity,
+  btreemapStrReturnParity,
   bumpModuleState,
   bytesSliceParity,
   bytesVecParity,
@@ -19,12 +22,14 @@ import {
   checkedJsError,
   checkedStructuredError,
   clearDropLog,
+  echoHostHandle,
   echoJsValue,
   floatParity,
   hashmapI32Parity,
   hashmapStrParity,
   hashmapStructParity,
   invokeCallbacks,
+  jsUint8ArrayTransform,
   Ledger,
   makeMultiplierFn,
   optionalTailEcho,
@@ -191,6 +196,12 @@ const [hmI32Out, hmI32Pairs]: [Map<number, string>, [number, string][]] = hashma
 const hmStructOut: Record<string, ValidationError> = hashmapStructParity({}, "k", 400, "bad");
 const [btStrOut, btStrSum]: [[string, number][], bigint] = btreemapStrInParity({ a: 1 });
 const btI32Out: [number, string][] = btreemapI32InParity(new Map([[1, "a"]]));
+const btStrRetOut: Record<string, number> = btreemapStrReturnParity({ a: 1 }, "b", 2);
+const btI32RetOut: Map<number, string> = btreemapI32ReturnParity(new Map([[1, "a"]]));
+const u8Out: Uint8Array = jsUint8ArrayTransform(new Uint8Array([1, 2, 3]));
+const hostOut: unknown = echoHostHandle({ any: "handle" });
+const [arr4Out, tupOut]: [[number, number, number, number], [boolean, string, number]] =
+  arrayAndTupleParity([1, 2, 3, 4], [7, "x", true]);
 
 // 6. Async / Promise Boundary
 const aComp: Promise<AsyncReport> = asyncCompute(1, "ok");
@@ -277,6 +288,12 @@ void [
   btStrOut,
   btStrSum,
   btI32Out,
+  btStrRetOut,
+  btI32RetOut,
+  u8Out,
+  hostOut,
+  arr4Out,
+  tupOut,
   aComp,
   aCompFail,
   aVoid,

@@ -63,8 +63,6 @@
       "tier": "full",
       "lib": true,
       "tests": [],
-      "skipProfiles": ["release-balanced", "release-speed"],
-      "skipProfilesReason": "Compiler ICE under -C opt-level=3 in rustc_codegen_mires::unwind_check::reject_unwind_crossing_calls (Failed to normalize FnDef(core::panicking::assert_failed, [Flags::Bits, Flags::Bits])).",
       "skippedTests": {}
     },
     {
@@ -277,8 +275,6 @@
       "tests": ["equivalent_trait", "macros_full_path", "tests"],
       "notes": "tests/quick.rs requires quickcheck.",
       "skippedTests": {
-        "map::tests::disjoint_indices_mut_empty": "Compiler bug: zero-length array [usize; 0]::map / Result<[(&u32, &mut u32); 0], _> panics at runtime.",
-        "map::tests::disjoint_mut_empty_param": "Compiler bug: zero-length array [usize; 0]::map in get_disjoint_mut([]) panics at runtime.",
         "map::tests::partial_eq_and_eq": "Compiler/runtime bug: heap block retype error (4-byte elements read as 8-byte ones) during IndexMap clone/swap_remove/PartialEq.",
         "set::tests::partial_eq_and_eq": "Compiler/runtime bug: heap block retype error (4-byte elements read as 8-byte ones) during IndexSet clone/swap_remove/PartialEq."
       }
@@ -302,10 +298,7 @@
       ],
       "dropDevDeps": ["rand"],
       "notes": "Excludes quick/specializations/test_std (require quickcheck, paste, permutohedron).",
-      "skippedTests": {
-        "next_array::test::tracked_drop": "Compiler bug: ArrayBuilder<[MaybeUninit<T>; N]> partial drop_in_place / assume_init mismatch.",
-        "next_array": "Compiler bug: next_array() ArrayBuilder<[MaybeUninit<T>; N]> returns wrong value / drop mismatch."
-      }
+      "skippedTests": {}
     },
     {
       "name": "itoa",
@@ -706,9 +699,6 @@
       "dropOptDeps": ["arbitrary", "malloc_size_of", "serde"],
       "skippedTests": {
         "tests::test_retain": "Compiler bug: SmallVec::retain panics in tests::test_retain (inline/spilled union ptr::copy_nonoverlapping + drop_in_place)."
-      },
-      "releaseSkippedTests": {
-        "tests::insert_many_panic::": "Release-mode compiler bug: SmallVec::insert_many catch_unwind / PanicGuard drop handling fails under -C opt-level=3 (passes 5/5 in dev)."
       }
     },
     {

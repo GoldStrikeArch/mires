@@ -402,6 +402,11 @@ function inspectDtsContracts(coreDir, chunksDir) {
     ["core.d.mts has explicit ElementHandle ts", coreDts.includes("elementRef: Record<string, unknown>")],
     ["core.d.mts omits #[js_export(skip)] method", !coreDts.includes("internalSecret") && !coreDts.includes("internal_secret")],
     ["core.d.mts extends __MiresDisposableBase", coreDts.includes("export declare class Ledger extends __MiresDisposableBase")],
+    ["core.d.mts maps JsUint8Array to Uint8Array", coreDts.includes("jsUint8ArrayTransform(input: Uint8Array): Uint8Array")],
+    ["core.d.mts maps HostHandle to unknown", coreDts.includes("echoHostHandle(handle: unknown): unknown")],
+    ["core.d.mts maps fixed-size [i32; 4] to 4-tuple", coreDts.includes("arrayAndTupleParity(arr: [number, number, number, number], tup: [number, string, boolean]): [[number, number, number, number], [boolean, string, number]]")],
+    ["core.d.mts maps BTreeMap<String, i32> return to Record", coreDts.includes("btreemapStrReturnParity(map: Record<string, number>, extra_key: string, extra_val: number): Record<string, number>")],
+    ["core.d.mts maps Result<BTreeMap<i32, String>, String> return to Map", coreDts.includes("btreemapI32ReturnParity(map: Map<number, string>): Map<number, string>")],
     ["alpha.d.mts isolates alpha chunk", alphaDts.includes("alphaPush") && !alphaDts.includes("betaBump")],
     ["beta.d.mts isolates beta chunk", betaDts.includes("betaSummary") && !betaDts.includes("alphaPush")],
     ["counter_widget.d.mts exports disposable class", widgetDts.includes("export declare class ChunkCounter extends __MiresDisposableBase")],
@@ -409,24 +414,7 @@ function inspectDtsContracts(coreDir, chunksDir) {
   ];
   const failures = checks.filter(([, ok]) => !ok).map(([name]) => name);
 
-  // Explicitly track documented `.d.mts` bugs so fixes are immediately visible.
-  const dtsKnownBugs = {
-    js_uint8_array_peels_to_number: {
-      bugId: "FFI-BUG-3",
-      reproduced: coreDts.includes("jsUint8ArrayTransform(input: number): number"),
-      fixed: coreDts.includes("jsUint8ArrayTransform(input: Uint8Array): Uint8Array"),
-    },
-    host_handle_peels_to_number: {
-      bugId: "FFI-BUG-4",
-      reproduced: coreDts.includes("echoHostHandle(handle: number): number"),
-      fixed: !coreDts.includes("echoHostHandle(handle: number): number"),
-    },
-    fixed_array_emits_unknown: {
-      bugId: "FFI-BUG-5",
-      reproduced: coreDts.includes("arrayAndTupleParity(arr: unknown"),
-      fixed: !coreDts.includes("arrayAndTupleParity(arr: unknown"),
-    },
-  };
+  const dtsKnownBugs = {};
 
   return { ok: failures.length === 0, totalChecks: checks.length, failures, dtsKnownBugs };
 }

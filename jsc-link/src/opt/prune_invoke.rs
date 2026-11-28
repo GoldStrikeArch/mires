@@ -15,7 +15,7 @@ use crate::item::AllocatorProvider;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{CellId, Func, Op, OpKind, RAssertMessage, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
     BinaryOp, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, DropGlue, HostPayload,
     ItemId, UnaryOp, VtableEntry,
@@ -262,6 +262,24 @@ pub(crate) fn type_contains_fn_ptr(
 /// `std::panic::catch_unwind` and live `Drop` landing pads observe Rust panics. A `PanicImpl` is
 /// therefore only guaranteed non-catchable when it cannot transitively reach `js_panic_error`
 /// (which holds for all `#![no_std]` panic handlers and `-C panic=abort`).
+/// Whether any `PanicImpl` in `table` can unwind via catchable `js_panic_error` (rather than
+/// unconditionally aborting). Used to decide whether `OpKind::Assert` can trigger a catchable
+/// unwind that must preserve `RTerm::Invoke` landing pads.
+pub(crate) fn program_has_unwinding_panic(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+) -> bool {
+    table.iter().any(|(name, item)| {
+        item.kind == ItemKind::Fn
+            && item
+                .jir
+                .body
+                .as_ref()
+                .is_some_and(|body| body.semantic == BodySemantic::PanicImpl)
+            && panic_impl_reaches_js_panic_error(table, funcs, name.as_str())
+    })
+}
+
 pub(crate) fn is_panic_impl_item(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
@@ -405,6 +423,7 @@ struct ThrowAnalysis<'a> {
     vtable_unknown: bool,
     static_refs: BTreeSet<JsName>,
     aborting_panic_impls: BTreeSet<JsName>,
+    has_unwinding_panic: bool,
 }
 
 impl<'a> ThrowAnalysis<'a> {
@@ -565,6 +584,7 @@ impl<'a> ThrowAnalysis<'a> {
             .filter(|name| is_panic_impl_item(table, funcs, name))
             .cloned()
             .collect();
+        let has_unwinding_panic = program_has_unwinding_panic(table, funcs);
 
         Self {
             table,
@@ -580,6 +600,7 @@ impl<'a> ThrowAnalysis<'a> {
             vtable_unknown,
             static_refs,
             aborting_panic_impls,
+            has_unwinding_panic,
         }
     }
 
@@ -760,6 +781,23 @@ impl<'a> ThrowAnalysis<'a> {
                                     })
                                 })
                     }
+                }
+            }
+            OpKind::Assert { msg, .. } => {
+                if matches!(
+                    msg,
+                    RAssertMessage::Overflow {
+                        op: BinaryOp::Add
+                            | BinaryOp::Sub
+                            | BinaryOp::Mul
+                            | BinaryOp::Shl
+                            | BinaryOp::Shr,
+                        ..
+                    }
+                ) {
+                    false
+                } else {
+                    self.has_unwinding_panic
                 }
             }
             _ => false,

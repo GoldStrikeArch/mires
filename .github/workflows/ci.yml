@@ -113,6 +113,10 @@ jobs:
             --mires-root "$PWD"
       - name: Run continuous differential oracle (fast tier)
         run: node oracle/run-oracle.mjs --tier fast
+      - name: Run JS-Rust FFI, multi-chunk ESM & TypeScript differential suite (fast tier)
+        run: node oracle/run-js-ffi.mjs --tier fast --require-tsc
+      - name: Run unmodified upstream crates.io differential oracle (fast tier)
+        run: node oracle/run-upstream-crates.mjs --tier fast
       - run: bash scripts/ergonomics-e2e.sh
       - run: bash scripts/framework-sdk-e2e.sh
       - run: bash scripts/check.sh

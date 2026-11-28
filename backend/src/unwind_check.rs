@@ -117,7 +117,7 @@ pub(crate) fn reject_unwind_crossing_calls<'tcx>(tcx: TyCtxt<'tcx>, instance: In
         let span = terminator.source_info.span;
         if ends_in_abi_terminate(&terminator.kind) {
             if let Some((callee, call)) =
-                inlined_nounwind_frame(tcx, body, terminator.source_info.scope)
+                inlined_nounwind_frame(tcx, instance, body, terminator.source_info.scope)
                     .filter(|_| held.across(block))
             {
                 let abi = callee.ty(tcx, typing_env()).fn_sig(tcx).abi();
@@ -420,6 +420,7 @@ fn ends_in_abi_terminate(kind: &mir::TerminatorKind<'_>) -> bool {
 /// body's own cleanup, or a `#[rustc_nounwind]` function's, whose promise is not about ABIs).
 fn inlined_nounwind_frame<'tcx>(
     tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
     body: &Body<'tcx>,
     mut scope: SourceScope,
 ) -> Option<(Instance<'tcx>, Span)> {
@@ -427,6 +428,11 @@ fn inlined_nounwind_frame<'tcx>(
     loop {
         let data = &body.source_scopes[scope];
         if let Some((callee, call)) = data.inlined {
+            let callee = instance.instantiate_mir_and_normalize_erasing_regions(
+                tcx,
+                typing_env(),
+                ty::EarlyBinder::bind(tcx, callee),
+            );
             let abi = callee.ty(tcx, typing_env()).fn_sig(tcx).abi();
             if !fn_can_unwind(tcx, None, abi) {
                 found = Some((callee, call));

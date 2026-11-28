@@ -284,6 +284,9 @@ globalThis.__rt._bv = null;
 // Raw slice metadata can describe an allocator's uninitialized byte block, or a
 // byte slice over wider storage (`byte` is 1 for u8, -1 for i8).
 globalThis.__rt.slice_from_parts = (p, len, byte) => {
+  if (p === undefined && len === 0) {
+    return { $b: Object.freeze([]), $o: 0, $l: 0 };
+  }
   if (typeof p === "object" && p !== null && typeof p.$b === "object" && p.$b !== null) {
     if (p.$s !== undefined) {
       if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
@@ -656,7 +659,7 @@ globalThis.__rt.ptr_is_null = (ptr, size = 1) => {
 // object, and it is in a buffer at most once.
 globalThis.__rt.offset_from = (a, b) => {
   if (typeof a === "number" || typeof b === "number") return a - b;
-  if (a === null || b === null) return 0;
+  if (a === null || b === null || (a === undefined && b === undefined)) return 0;
   if (a.$b === b.$b && a.$w === undefined && b.$w === undefined) return a.$o - b.$o;
   const unwrap = (p) => {
     const w = p.$w !== undefined ? p.$w : 1;
@@ -4529,6 +4532,10 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
 // Only the record knows which, so it is asked rather than guessed from the type,
 // the same way `unwindow` is.
 globalThis.__rt.thin = (p, size, signed) => {
+  if (p === undefined) {
+    const a = size > 0 ? (size & -size) : 1;
+    return a < 4096 ? a : 16;
+  }
   if (p === null || typeof p !== "object") return p;
   const fb = globalThis.__rt._extract_field_back(p);
   if (fb !== undefined) return fb;

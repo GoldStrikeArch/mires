@@ -731,9 +731,42 @@ await runCase("maps_parity", "marshaling", () => {
     ]),
   );
 
+  // BTreeMap<String, i32> direct return (Record<string, number>) including safe "__proto__" key!
+  const btStrRetIn = Object.create(null);
+  btStrRetIn["zeta"] = 1;
+  btStrRetIn["alpha"] = 2;
+  btStrRetIn["__proto__"] = 99;
+  const btStrRetOut = core.btreemapStrReturnParity(btStrRetIn, "alpha", 8);
+  assert.equal(Object.getPrototypeOf(btStrRetOut), Object.prototype);
+  assert.equal(Object.prototype.hasOwnProperty.call(btStrRetOut, "__proto__"), true);
+  assert.equal(Object.getOwnPropertyDescriptor(btStrRetOut, "__proto__")?.value, 99);
+  const btStrRetEntries = Object.keys(btStrRetOut)
+    .sort()
+    .map((k) => [k, Object.getOwnPropertyDescriptor(btStrRetOut, k).value]);
+
+  // BTreeMap<i32, String> direct return inside Result (JS Map<number, string> + Err throw)
+  const btI32RetOut = core.btreemapI32ReturnParity(
+    new Map([
+      [100, "c"],
+      [-5, "a"],
+      [0, "b"],
+    ]),
+  );
+  assert.ok(btI32RetOut instanceof Map, "BTreeMap<i32, String> return must be a JS Map");
+  const btI32RetEntries = Array.from(btI32RetOut.entries());
+  let btEmptyErr = null;
+  try {
+    core.btreemapI32ReturnParity(new Map());
+  } catch (e) {
+    btEmptyErr = e.message;
+  }
+  assert.equal(btEmptyErr, "empty-btreemap");
+
   parityDigest.maps = {
     btI32,
+    btI32RetEntries,
     btStrEntries,
+    btStrRetEntries,
     btStrSum: btStrSum.toString(),
     hmI32First: hmI32Pairs[0],
     hmI32Last: hmI32Pairs[hmI32Pairs.length - 1],
@@ -742,31 +775,37 @@ await runCase("maps_parity", "marshaling", () => {
     hmStrSum: hmStrSum.toString(),
   };
 
-  // Explicit probe for Known Bug #1: HashMap<String, V> "__proto__" key drop & prototype pollution.
+  // Hard security & correctness assertion for HashMap<String, V> "__proto__" key preservation
+  // (no silent drop of primitives and zero prototype pollution for object values).
   const protoIn = Object.create(null);
   protoIn["__proto__"] = 999;
   protoIn["ok"] = 1;
   const [protoOut, protoKeys, protoTotal] = core.hashmapStrParity(protoIn, "ok", 2);
   assert.ok(protoKeys.includes("__proto__"), "JS->Rust must preserve __proto__ key");
   assert.equal(protoTotal, 1002n, "Rust must see __proto__ value 999");
-  const primHasOwnProto = Object.prototype.hasOwnProperty.call(protoOut, "__proto__");
-  const primProtoVal = Object.getOwnPropertyDescriptor(protoOut, "__proto__")?.value;
-  knownBugs.hashmap_proto_primitive_drop = {
-    bugId: "FFI-BUG-1a",
-    reproduced: !primHasOwnProto,
-    fixed: primHasOwnProto && primProtoVal === 999,
-    observed: { hasOwnProto: primHasOwnProto, value: primProtoVal ?? null },
-  };
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(protoOut, "__proto__"),
+    true,
+    "Rust->JS HashMap<String, i32> must preserve __proto__ as own property",
+  );
+  assert.equal(Object.getOwnPropertyDescriptor(protoOut, "__proto__")?.value, 999);
+  assert.equal(Object.getPrototypeOf(protoOut), Object.prototype);
 
   const objOut = core.hashmapStructParity({}, "__proto__", 777, "polluted");
-  const objHasOwnProto = Object.prototype.hasOwnProperty.call(objOut, "__proto__");
-  const protoPolluted = Object.getPrototypeOf(objOut) !== Object.prototype;
-  knownBugs.hashmap_proto_object_pollution = {
-    bugId: "FFI-BUG-1b",
-    reproduced: !objHasOwnProto && protoPolluted,
-    fixed: objHasOwnProto && !protoPolluted,
-    observed: { hasOwnProto: objHasOwnProto, protoPolluted },
-  };
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(objOut, "__proto__"),
+    true,
+    "Rust->JS HashMap<String, Struct> must preserve __proto__ as own property",
+  );
+  assert.equal(
+    Object.getPrototypeOf(objOut),
+    Object.prototype,
+    "Rust->JS HashMap<String, Struct> must NEVER pollute prototype chain",
+  );
+  assert.deepEqual(Object.getOwnPropertyDescriptor(objOut, "__proto__")?.value, {
+    errorCode: 777,
+    detailMsg: "polluted",
+  });
 });
 
 // ---------------------------------------------------------------------------

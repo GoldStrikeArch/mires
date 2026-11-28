@@ -774,6 +774,31 @@ pub fn btreemap_i32_in_parity(map: BTreeMap<i32, String>) -> Vec<(i32, String)> 
     map.into_iter().collect()
 }
 
+/// Round-trips `BTreeMap<String, i32>` directly as a JS `Record<string, number>` (preserving `"__proto__"` safely).
+#[js_export(rename_all = "camelCase")]
+pub fn btreemap_str_return_parity(
+    mut map: BTreeMap<String, i32>,
+    extra_key: String,
+    extra_val: i32,
+) -> BTreeMap<String, i32> {
+    *map.entry(extra_key).or_insert(0) += extra_val;
+    map
+}
+
+/// Round-trips `BTreeMap<i32, String>` directly as a JS `Map<number, string>` inside `Result`.
+#[js_export(rename_all = "camelCase")]
+pub fn btreemap_i32_return_parity(
+    map: BTreeMap<i32, String>,
+) -> Result<BTreeMap<i32, String>, String> {
+    if map.is_empty() {
+        return Err("empty-btreemap".to_owned());
+    }
+    Ok(map
+        .into_iter()
+        .map(|(k, v)| (k + 10, format!("bt:{v}")))
+        .collect())
+}
+
 // ============================================================================
 // 6. Async / Promise Boundary & Concurrent Tasks
 // ============================================================================

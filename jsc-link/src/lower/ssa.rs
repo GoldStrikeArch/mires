@@ -1141,8 +1141,8 @@ impl<'a> Builder<'a> {
                 }
                 call.target
             }
-            Terminator::Drop { target, .. } => Some(*target),
-            _ => unreachable!("a private normal block belongs to a call or drop"),
+            Terminator::Drop { target, .. } | Terminator::Assert { target, .. } => Some(*target),
+            _ => unreachable!("a private normal block belongs to a call, drop, or assert"),
         };
         self.terms[block as usize] = Some(match target {
             Some(target) => TermShape::Goto(target.0),
@@ -2102,8 +2102,8 @@ impl<'a> Builder<'a> {
                 expected,
                 message,
                 target,
+                unwind,
                 track_caller,
-                ..
             } => {
                 let cond = self.operand(condition)?;
                 let msg = self.assert_message(message)?;
@@ -2113,7 +2113,18 @@ impl<'a> Builder<'a> {
                     msg,
                     track_caller: *track_caller,
                 });
-                TermShape::Goto(target.0)
+                match self.normal_blocks[self.block as usize] {
+                    Some(normal) => {
+                        let Unwind::Cleanup(unwind) = unwind else {
+                            unreachable!()
+                        };
+                        TermShape::Invoke {
+                            normal,
+                            unwind: unwind.0,
+                        }
+                    }
+                    None => TermShape::Goto(target.0),
+                }
             }
         })
     }
@@ -2424,8 +2435,10 @@ fn folded_switch(terminator: &Terminator) -> Option<BlockId> {
     )
 }
 
-/// Assertions follow the abort contract; imaginary edges do not execute. A no-glue drop
-/// has no operation that could throw. Calls and observable drops retain their cleanup edge.
+/// Calls, observable drops, and non-elided assertions retain their cleanup edge so local `Drop`
+/// destructors run when a catchable Rust panic unwinds under `-Cpanic=unwind`. Imaginary edges
+/// do not execute, a no-glue drop cannot throw, and optional arithmetic overflow checks are
+/// elided by the emitter.
 fn cleanup_target(terminator: &Terminator) -> Option<BlockId> {
     match terminator {
         Terminator::Call(Call {
@@ -2437,6 +2450,24 @@ fn cleanup_target(terminator: &Terminator) -> Option<BlockId> {
             glue,
             ..
         } if !matches!(glue, crate::jir::semantic::DropGlue::None) => Some(*target),
+        Terminator::Assert {
+            unwind: Unwind::Cleanup(target),
+            message,
+            ..
+        } if !matches!(
+            message,
+            AssertMessage::Overflow {
+                op: crate::jir::semantic::BinaryOp::Add
+                    | crate::jir::semantic::BinaryOp::Sub
+                    | crate::jir::semantic::BinaryOp::Mul
+                    | crate::jir::semantic::BinaryOp::Shl
+                    | crate::jir::semantic::BinaryOp::Shr,
+                ..
+            }
+        ) =>
+        {
+            Some(*target)
+        }
         _ => None,
     }
 }

@@ -223,12 +223,21 @@ fn run_impl(
         if deleted.range((b, 0)..=(b, usize::MAX)).next().is_none() {
             continue;
         }
+        let protected_removed = block
+            .protected_op_index()
+            .is_some_and(|idx| deleted.contains(&(b, idx)));
         let mut index = 0usize;
         block.ops.retain(|_| {
             let keep = !deleted.contains(&(b, index));
             index += 1;
             keep
         });
+        if protected_removed {
+            if let RTerm::Invoke { normal, .. } = &mut block.term {
+                let (target, args) = (normal.0, std::mem::take(&mut normal.1));
+                block.term = RTerm::Goto(target, args);
+            }
+        }
     }
     stats.asserts_removed = deleted.len() as u32;
     stats

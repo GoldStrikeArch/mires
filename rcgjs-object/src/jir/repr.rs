@@ -1372,9 +1372,10 @@ impl<'a> Verifier<'a> {
                             | OpKind::Intrinsic { .. }
                             | OpKind::Host { .. }
                             | OpKind::Drop { .. }
+                            | OpKind::Assert { .. }
                     )
                 }) {
-                    return Err(Self::err("invoke must end with a call or drop"));
+                    return Err(Self::err("invoke must end with a call, drop, or assert"));
                 }
             }
             for param in &block.params {

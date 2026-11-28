@@ -704,6 +704,13 @@ where
     }
 }
 
+/// Reads all bytes from a reader into a new `String`.
+pub fn read_to_string<R: Read>(mut reader: R) -> Result<String> {
+    let mut buf = String::new();
+    reader.read_to_string(&mut buf)?;
+    Ok(buf)
+}
+
 /// A reader which is always at EOF.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Empty;

@@ -137,7 +137,7 @@ fn invoke_result_and_rethrow_require_their_control_path() {
         .verify(&interns.types)
         .unwrap_err()
         .to_string()
-        .contains("call or drop"));
+        .contains("call, drop, or assert"));
     let mut bad = func.clone();
     if let RTerm::Invoke { normal, .. } = &mut bad.blocks[0].term {
         normal.1[0] = result;
@@ -296,6 +296,7 @@ fn check_emission(
                                                 | OpKind::Intrinsic { .. }
                                                 | OpKind::Host { .. }
                                                 | OpKind::Drop { .. }
+                                                | OpKind::Assert { .. }
                                         );
                                         assert!(
                                             !(is_last && is_throwing),

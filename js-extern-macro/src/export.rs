@@ -697,6 +697,120 @@ fn classify_map_param(ty: &Type) -> Option<(MapKind, &Type, &Type)> {
     Some((kind, key_ty, val_ty))
 }
 
+/// Prepared return type and value-conversion expression for `#[js_export]` wrappers.
+///
+/// Rewrites `BTreeMap<K, V>`, `Option<BTreeMap<K, V>>`, and `Result<BTreeMap<K, V>, E>` returns
+/// into `JsBTreeMapEntries<K, V>` so `export_boundary.rs` marshals them to JS `Record`/`Map`
+/// without coupling to `alloc::collections::BTreeMap`'s internal node layout.
+struct PreparedReturn {
+    wrapper_ret_ty: Type,
+    wrapper_output: ReturnType,
+    wrap_expr: fn(TokenStream, &TokenStream) -> TokenStream,
+}
+
+fn identity_return_expr(expr: TokenStream, _rt: &TokenStream) -> TokenStream {
+    expr
+}
+
+fn wrap_btree_direct(expr: TokenStream, rt: &TokenStream) -> TokenStream {
+    quote! { #rt::JsBTreeMapEntries(::core::iter::FromIterator::from_iter(#expr)) }
+}
+
+fn wrap_btree_option(expr: TokenStream, rt: &TokenStream) -> TokenStream {
+    quote! {
+        ::core::option::Option::map(#expr, |__mires_m| {
+            #rt::JsBTreeMapEntries(::core::iter::FromIterator::from_iter(__mires_m))
+        })
+    }
+}
+
+fn wrap_btree_result(expr: TokenStream, rt: &TokenStream) -> TokenStream {
+    quote! {
+        ::core::result::Result::map(#expr, |__mires_m| {
+            #rt::JsBTreeMapEntries(::core::iter::FromIterator::from_iter(__mires_m))
+        })
+    }
+}
+
+fn prepare_wrapper_return(
+    output: &ReturnType,
+    rt: &TokenStream,
+    mode: ParamMode,
+    self_ty_sub: Option<&Type>,
+) -> PreparedReturn {
+    let raw_ty: Type = match output {
+        ReturnType::Default => syn::parse_quote!(()),
+        ReturnType::Type(_, ty) => match self_ty_sub {
+            Some(self_ty) => substitute_self_type(ty, self_ty),
+            None => (**ty).clone(),
+        },
+    };
+    let identity = |ty: Type| {
+        let wrapper_output = match output {
+            ReturnType::Default => ReturnType::Default,
+            ReturnType::Type(arrow, _) => ReturnType::Type(*arrow, Box::new(ty.clone())),
+        };
+        PreparedReturn {
+            wrapper_ret_ty: ty,
+            wrapper_output,
+            wrap_expr: identity_return_expr,
+        }
+    };
+    if mode == ParamMode::Raw {
+        return identity(raw_ty);
+    }
+    if let Some((MapKind::BTreeMap, k, v)) = classify_map_param(&raw_ty) {
+        let mapped_ty: Type = syn::parse_quote!(#rt::JsBTreeMapEntries<#k, #v>);
+        return PreparedReturn {
+            wrapper_output: syn::parse_quote!(-> #mapped_ty),
+            wrapper_ret_ty: mapped_ty,
+            wrap_expr: wrap_btree_direct,
+        };
+    }
+    if let Type::Path(type_path) = unwrap_type_group(&raw_ty) {
+        if type_path.qself.is_none() {
+            if let Some(last) = type_path.path.segments.last() {
+                if let PathArguments::AngleBracketed(args) = &last.arguments {
+                    let seg = last.ident.to_string();
+                    if seg == "Option" && args.args.len() == 1 {
+                        if let Some(GenericArgument::Type(inner)) = args.args.first() {
+                            if let Some((MapKind::BTreeMap, k, v)) = classify_map_param(inner) {
+                                let mapped_ty: Type = syn::parse_quote!(
+                                    ::core::option::Option<#rt::JsBTreeMapEntries<#k, #v>>
+                                );
+                                return PreparedReturn {
+                                    wrapper_output: syn::parse_quote!(-> #mapped_ty),
+                                    wrapper_ret_ty: mapped_ty,
+                                    wrap_expr: wrap_btree_option,
+                                };
+                            }
+                        }
+                    } else if seg == "Result" && args.args.len() == 2 {
+                        let mut iter = args.args.iter();
+                        if let (
+                            Some(GenericArgument::Type(ok_ty)),
+                            Some(GenericArgument::Type(err_ty)),
+                        ) = (iter.next(), iter.next())
+                        {
+                            if let Some((MapKind::BTreeMap, k, v)) = classify_map_param(ok_ty) {
+                                let mapped_ty: Type = syn::parse_quote!(
+                                    ::core::result::Result<#rt::JsBTreeMapEntries<#k, #v>, #err_ty>
+                                );
+                                return PreparedReturn {
+                                    wrapper_output: syn::parse_quote!(-> #mapped_ty),
+                                    wrapper_ret_ty: mapped_ty,
+                                    wrap_expr: wrap_btree_result,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    identity(raw_ty)
+}
+
 /// Whether `ty` is a non-`'static` immutable `&str` reference that needs owning for `async move`.
 fn is_non_static_str_ref(ty: &Type) -> bool {
     let Type::Reference(reference) = unwrap_type_group(ty) else {
@@ -827,12 +941,14 @@ fn expand_export_fn(args: &ExportAttr, function: ItemFn) -> syn::Result<TokenStr
         ParamMode::Sync
     };
     let prepared = prepare_wrapper_params(function.sig.inputs.iter(), &rt, mode, None)?;
+    let prepared_ret = prepare_wrapper_return(&function.sig.output, &rt, mode, None);
     let fn_ident = &function.sig.ident;
     let generics = &function.sig.generics;
     let where_clause = &function.sig.generics.where_clause;
-    let ret_output = &function.sig.output;
+    let ret_output = &prepared_ret.wrapper_output;
     let wrapper_params = &prepared.wrapper_params;
     let call_args = &prepared.call_args;
+    let body_expr = (prepared_ret.wrap_expr)(quote! { #fn_ident(#(#call_args),*) }, &rt);
     let docs = doc_attrs(&function.attrs);
     let section_attr = match args.export_link_section() {
         Some(section) => quote! { #[unsafe(link_section = #section)] },
@@ -850,7 +966,7 @@ fn expand_export_fn(args: &ExportAttr, function: ItemFn) -> syn::Result<TokenStr
                 #[unsafe(export_name = #js_name)]
                 #section_attr
                 fn __mires_export #generics (#(#wrapper_params),*) #ret_output #where_clause {
-                    #fn_ident(#(#call_args),*)
+                    #body_expr
                 }
             };
         };
@@ -873,13 +989,12 @@ fn expand_export_async_fn(args: &ExportAttr, function: ItemFn) -> syn::Result<To
         .unwrap_or_else(|| EXPORT_MARSHAL_SECTION.to_owned());
     let rt = rt_support_path(args.crate_path.as_ref());
     let prepared = prepare_wrapper_params(function.sig.inputs.iter(), &rt, ParamMode::Async, None)?;
+    let prepared_ret = prepare_wrapper_return(&function.sig.output, &rt, ParamMode::Async, None);
     let fn_ident = &function.sig.ident;
-    let ret_ty: Type = match &function.sig.output {
-        ReturnType::Default => syn::parse_quote!(()),
-        ReturnType::Type(_, ty) => (**ty).clone(),
-    };
+    let ret_ty = &prepared_ret.wrapper_ret_ty;
     let wrapper_params = &prepared.wrapper_params;
     let call_args = &prepared.call_args;
+    let awaited = (prepared_ret.wrap_expr)(quote! { #fn_ident(#(#call_args),*).await }, &rt);
     let docs = doc_attrs(&function.attrs);
 
     Ok(quote! {
@@ -901,9 +1016,7 @@ fn expand_export_async_fn(args: &ExportAttr, function: ItemFn) -> syn::Result<To
                 #[unsafe(link_section = #export_section)]
                 fn __mires_export(#(#wrapper_params),*) -> #rt::TypedPromise<#ret_ty> {
                     #rt::TypedPromise::from_future(async move {
-                        ::core::result::Result::Ok(__mires_export_out(
-                            #fn_ident(#(#call_args),*).await,
-                        ))
+                        ::core::result::Result::Ok(__mires_export_out(#awaited))
                     })
                 }
             };
@@ -1427,7 +1540,9 @@ fn build_class_method_wrapper(
     let where_clause = &method.sig.generics.where_clause;
     let wrapper_params = &prepared.wrapper_params;
     let call_args = &prepared.call_args;
-    let sub_output = substitute_self_return(&method.sig.output, self_ty);
+    let prepared_ret =
+        prepare_wrapper_return(&method.sig.output, ctx.rt, param_mode, Some(ctx.self_ty));
+    let sub_output = &prepared_ret.wrapper_output;
     let docs = doc_attrs(&method.attrs);
 
     let tokens = match kind {
@@ -1452,57 +1567,82 @@ fn build_class_method_wrapper(
                 )
             }
         },
-        ClassMethodKind::Ref => quote! {
-            #(#docs)*
-            #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #export_section)]
-            fn #wrapper_ident #generics (
-                __mires_self: *mut #self_ty #(, #wrapper_params)*
-            ) #sub_output #where_clause {
-                #rt::class_handle::with_ref(__mires_self, |__mires_this| {
-                    <#self_ty>::#method_ident(__mires_this #(, #call_args)*)
-                })
+        ClassMethodKind::Ref => {
+            let call = (prepared_ret.wrap_expr)(
+                quote! { <#self_ty>::#method_ident(__mires_this #(, #call_args)*) },
+                rt,
+            );
+            quote! {
+                #(#docs)*
+                #[unsafe(export_name = #export_name)]
+                #[unsafe(link_section = #export_section)]
+                fn #wrapper_ident #generics (
+                    __mires_self: *mut #self_ty #(, #wrapper_params)*
+                ) #sub_output #where_clause {
+                    #rt::class_handle::with_ref(__mires_self, |__mires_this| {
+                        #call
+                    })
+                }
             }
-        },
-        ClassMethodKind::Mut => quote! {
-            #(#docs)*
-            #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #export_section)]
-            fn #wrapper_ident #generics (
-                __mires_self: *mut #self_ty #(, #wrapper_params)*
-            ) #sub_output #where_clause {
-                #rt::class_handle::with_mut(__mires_self, |__mires_this| {
-                    <#self_ty>::#method_ident(__mires_this #(, #call_args)*)
-                })
+        }
+        ClassMethodKind::Mut => {
+            let call = (prepared_ret.wrap_expr)(
+                quote! { <#self_ty>::#method_ident(__mires_this #(, #call_args)*) },
+                rt,
+            );
+            quote! {
+                #(#docs)*
+                #[unsafe(export_name = #export_name)]
+                #[unsafe(link_section = #export_section)]
+                fn #wrapper_ident #generics (
+                    __mires_self: *mut #self_ty #(, #wrapper_params)*
+                ) #sub_output #where_clause {
+                    #rt::class_handle::with_mut(__mires_self, |__mires_this| {
+                        #call
+                    })
+                }
             }
-        },
-        ClassMethodKind::Owned => quote! {
-            #(#docs)*
-            #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #export_section)]
-            fn #wrapper_ident #generics (
-                __mires_self: *mut #self_ty #(, #wrapper_params)*
-            ) #sub_output #where_clause {
-                <#self_ty>::#method_ident(
-                    #rt::class_handle::into_owned(__mires_self) #(, #call_args)*
-                )
+        }
+        ClassMethodKind::Owned => {
+            let call = (prepared_ret.wrap_expr)(
+                quote! {
+                    <#self_ty>::#method_ident(
+                        #rt::class_handle::into_owned(__mires_self) #(, #call_args)*
+                    )
+                },
+                rt,
+            );
+            quote! {
+                #(#docs)*
+                #[unsafe(export_name = #export_name)]
+                #[unsafe(link_section = #export_section)]
+                fn #wrapper_ident #generics (
+                    __mires_self: *mut #self_ty #(, #wrapper_params)*
+                ) #sub_output #where_clause {
+                    #call
+                }
             }
-        },
-        ClassMethodKind::Static => quote! {
-            #(#docs)*
-            #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #export_section)]
-            fn #wrapper_ident #generics (#(#wrapper_params),*) #sub_output #where_clause {
-                <#self_ty>::#method_ident(#(#call_args),*)
+        }
+        ClassMethodKind::Static => {
+            let call =
+                (prepared_ret.wrap_expr)(quote! { <#self_ty>::#method_ident(#(#call_args),*) }, rt);
+            quote! {
+                #(#docs)*
+                #[unsafe(export_name = #export_name)]
+                #[unsafe(link_section = #export_section)]
+                fn #wrapper_ident #generics (#(#wrapper_params),*) #sub_output #where_clause {
+                    #call
+                }
             }
-        },
+        }
         ClassMethodKind::AsyncOwned | ClassMethodKind::AsyncStatic => {
             let out_ident = format_ident!("__mires_cls_m_{idx}_out");
-            let ret_ty: Type = match &method.sig.output {
-                ReturnType::Default => syn::parse_quote!(()),
-                ReturnType::Type(_, ty) => substitute_self_type(ty, self_ty),
-            };
+            let ret_ty = &prepared_ret.wrapper_ret_ty;
             if matches!(kind, ClassMethodKind::AsyncOwned) {
+                let awaited = (prepared_ret.wrap_expr)(
+                    quote! { <#self_ty>::#method_ident(__mires_owned #(, #call_args)*).await },
+                    rt,
+                );
                 quote! {
                     #[unsafe(link_section = #EXPORT_OUT_SECTION)]
                     #[inline(never)]
@@ -1519,13 +1659,15 @@ fn build_class_method_wrapper(
                     ) -> #rt::TypedPromise<#ret_ty> {
                         let __mires_owned = #rt::class_handle::into_owned(__mires_self);
                         #rt::TypedPromise::from_future(async move {
-                            ::core::result::Result::Ok(#out_ident(
-                                <#self_ty>::#method_ident(__mires_owned #(, #call_args)*).await,
-                            ))
+                            ::core::result::Result::Ok(#out_ident(#awaited))
                         })
                     }
                 }
             } else {
+                let awaited = (prepared_ret.wrap_expr)(
+                    quote! { <#self_ty>::#method_ident(#(#call_args),*).await },
+                    rt,
+                );
                 quote! {
                     #[unsafe(link_section = #EXPORT_OUT_SECTION)]
                     #[inline(never)]
@@ -1539,9 +1681,7 @@ fn build_class_method_wrapper(
                     #[unsafe(link_section = #export_section)]
                     fn #wrapper_ident(#(#wrapper_params),*) -> #rt::TypedPromise<#ret_ty> {
                         #rt::TypedPromise::from_future(async move {
-                            ::core::result::Result::Ok(#out_ident(
-                                <#self_ty>::#method_ident(#(#call_args),*).await,
-                            ))
+                            ::core::result::Result::Ok(#out_ident(#awaited))
                         })
                     }
                 }

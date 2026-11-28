@@ -70,3 +70,62 @@ jobs:
             build/oracle/receipt.json
           if-no-files-found: warn
           retention-days: 30
+
+  upstream-and-ffi-oracle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      RCGJS_WITNESS_CHECK: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: mires-oracle
+
+      - name: Install Node devDependencies (TypeScript for .d.mts verification)
+        run: npm ci --ignore-scripts
+
+      - name: Build Mires compiler backend and cargo-mires
+        run: |
+          unset CARGO_INCREMENTAL
+          bash scripts/build.sh --locked
+          cargo build --release --locked -p cargo-mires
+
+      - name: Run JS-Rust FFI, multi-chunk ESM & TypeScript differential suite
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-js-ffi.mjs --tier "${{ inputs.tier || 'full' }}" --require-tsc
+
+      - name: Run unmodified upstream crates.io differential oracle
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-upstream-crates.mjs --tier "${{ inputs.tier || 'full' }}"
+
+      - name: Publish JS-FFI and upstream crates scorecards to job summary
+        if: always()
+        run: |
+          for card in build/oracle/js-ffi-scorecard.md build/oracle/upstream-crates-scorecard.md; do
+            if [ -f "$card" ]; then
+              cat "$card" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+      - name: Upload JS-FFI and upstream crates scorecards and JSON receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mires-upstream-and-ffi-oracle-${{ inputs.tier || 'full' }}
+          path: |
+            build/oracle/js-ffi-scorecard.md
+            build/oracle/js-ffi-receipt.json
+            build/oracle/upstream-crates-scorecard.md
+            build/oracle/upstream-crates-receipt.json
+          if-no-files-found: warn
+          retention-days: 30
