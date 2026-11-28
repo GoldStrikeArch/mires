@@ -968,13 +968,19 @@ fn parse_small_const_loop(stmts: &[Stmt], loop_idx: usize) -> Option<ParsedConst
 
 #[derive(Clone, Default)]
 struct SmiEnv {
-    smi_bounds: HashSet<String>,
+    /// Locals whose value is mathematically guaranteed to be in `[0, 0x7fff_ffff]`.
+    proven_smi_bounds: HashSet<String>,
+    /// Locals derived from `.length` / `.len` / `.$l`, which are only bounded by `0x7fff_ffff`
+    /// when the loop unconditionally indexes a materialized buffer/string by `iv` (ruling out
+    /// ZST slices like `&[(); usize::MAX]` and arbitrary user struct `.len: u32` fields).
+    member_len_bounds: HashSet<String>,
     nonneg_i31: HashSet<String>,
 }
 
 impl SmiEnv {
     fn invalidate(&mut self, ident: &str) {
-        self.smi_bounds.remove(ident);
+        self.proven_smi_bounds.remove(ident);
+        self.member_len_bounds.remove(ident);
         self.nonneg_i31.remove(ident);
     }
 
@@ -985,16 +991,28 @@ impl SmiEnv {
     }
 
     fn record_binding(&mut self, name: &str, init: Option<&Expr>) {
-        let is_bound = init.is_some_and(|e| is_known_smi_bound_expr(e, &self.smi_bounds));
+        let bound_kind = init.and_then(|e| classify_smi_bound_expr(e, self));
         let is_nn = init.is_some_and(|e| is_known_nonneg_i31_expr(e, &self.nonneg_i31));
         self.invalidate(name);
-        if is_bound {
-            self.smi_bounds.insert(name.to_owned());
+        match bound_kind {
+            Some(SmiBoundKind::Proven) => {
+                self.proven_smi_bounds.insert(name.to_owned());
+            }
+            Some(SmiBoundKind::MemberLen) => {
+                self.member_len_bounds.insert(name.to_owned());
+            }
+            None => {}
         }
         if is_nn {
             self.nonneg_i31.insert(name.to_owned());
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SmiBoundKind {
+    Proven,
+    MemberLen,
 }
 
 pub(in super::super) fn smi_ize_counted_loop_steps(stmts: &mut [Stmt]) {
@@ -1005,31 +1023,51 @@ pub(in super::super) fn smi_ize_counted_loop_steps(stmts: &mut [Stmt]) {
     smi_ize_in_block(stmts, &mut env);
 }
 
-fn is_known_smi_bound_expr(expr: &Expr, smi_bounds: &HashSet<String>) -> bool {
+fn classify_smi_bound_expr(expr: &Expr, env: &SmiEnv) -> Option<SmiBoundKind> {
     if exact_u32(expr).is_some_and(|c| c <= 0x7fff_ffff)
         || super::super::post_opt::is_proven_nonneg_i31(expr)
     {
-        return true;
+        return Some(SmiBoundKind::Proven);
     }
     match expr {
-        Expr::Member(_, prop) => {
-            prop == "length" || prop == "len" || prop == rcgjs_object::ptr::LEN
+        Expr::Ident(id) => {
+            if env.proven_smi_bounds.contains(id) {
+                Some(SmiBoundKind::Proven)
+            } else if env.member_len_bounds.contains(id) {
+                Some(SmiBoundKind::MemberLen)
+            } else {
+                None
+            }
         }
-        Expr::Ident(id) => smi_bounds.contains(id),
-        Expr::Binary(BinOp::Sub, l, r) => {
-            is_known_smi_bound_expr(l, smi_bounds) && exact_u32(r).is_some()
+        Expr::Member(_, prop)
+            if prop == "length" || prop == "len" || prop == rcgjs_object::ptr::LEN =>
+        {
+            Some(SmiBoundKind::MemberLen)
         }
+        Expr::Binary(BinOp::Sub, l, r) if exact_u32(r).is_some() => classify_smi_bound_expr(l, env),
         Expr::Call(callee, args) if args.len() == 2 => {
             let is_min = matches!(
                 callee.as_ref(),
                 Expr::Member(obj, prop)
                     if matches!(obj.as_ref(), Expr::Ident(m) if m == "Math") && prop == "min"
             );
-            is_min
-                && (is_known_smi_bound_expr(&args[0], smi_bounds)
-                    || is_known_smi_bound_expr(&args[1], smi_bounds))
+            if !is_min {
+                return None;
+            }
+            match (
+                classify_smi_bound_expr(&args[0], env),
+                classify_smi_bound_expr(&args[1], env),
+            ) {
+                (Some(SmiBoundKind::Proven), _) | (_, Some(SmiBoundKind::Proven)) => {
+                    Some(SmiBoundKind::Proven)
+                }
+                (Some(SmiBoundKind::MemberLen), _) | (_, Some(SmiBoundKind::MemberLen)) => {
+                    Some(SmiBoundKind::MemberLen)
+                }
+                (None, None) => None,
+            }
         }
-        _ => false,
+        _ => None,
     }
 }
 
@@ -1040,12 +1078,133 @@ fn is_known_nonneg_i31_expr(expr: &Expr, nonneg_i31: &HashSet<String>) -> bool {
     matches!(expr, Expr::Ident(id) if nonneg_i31.contains(id))
 }
 
-/// Extracts `(iv, max_step)` from a loop continuation condition proving `iv + max_step <= 0x7fff_ffff`.
+fn is_direct_iv_index(expr: &Expr, iv: &str) -> bool {
+    match expr {
+        Expr::Ident(id) => id == iv,
+        Expr::Binary(BinOp::Add, l, r) => {
+            matches!(l.as_ref(), Expr::Ident(id) if id == iv)
+                || matches!(r.as_ref(), Expr::Ident(id) if id == iv)
+        }
+        _ => false,
+    }
+}
+
+fn expr_unconditionally_indexes_iv(expr: &Expr, iv: &str) -> bool {
+    match expr {
+        Expr::Index(base, idx) => {
+            is_direct_iv_index(idx, iv)
+                || expr_unconditionally_indexes_iv(base, iv)
+                || expr_unconditionally_indexes_iv(idx, iv)
+        }
+        Expr::Call(callee, args) => {
+            if let Expr::Member(_, prop) = callee.as_ref() {
+                if matches!(prop.as_str(), "charCodeAt" | "codePointAt")
+                    && args.len() == 1
+                    && is_direct_iv_index(&args[0], iv)
+                {
+                    return true;
+                }
+            }
+            expr_unconditionally_indexes_iv(callee, iv)
+                || args.iter().any(|a| expr_unconditionally_indexes_iv(a, iv))
+        }
+        Expr::Unary(_, inner) => expr_unconditionally_indexes_iv(inner, iv),
+        Expr::Binary(op, l, r) => {
+            if expr_unconditionally_indexes_iv(l, iv) {
+                return true;
+            }
+            !matches!(op, BinOp::And | BinOp::Or) && expr_unconditionally_indexes_iv(r, iv)
+        }
+        Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
+            expr_unconditionally_indexes_iv(l, iv) || expr_unconditionally_indexes_iv(r, iv)
+        }
+        Expr::Member(obj, _) => expr_unconditionally_indexes_iv(obj, iv),
+        Expr::Cond(c, _, _) => expr_unconditionally_indexes_iv(c, iv),
+        Expr::Seq(items) | Expr::Array(items) => {
+            items.iter().any(|e| expr_unconditionally_indexes_iv(e, iv))
+        }
+        Expr::Object(entries) => entries
+            .iter()
+            .any(|(_, v)| expr_unconditionally_indexes_iv(v, iv)),
+        Expr::New(callee, args) => {
+            expr_unconditionally_indexes_iv(callee, iv)
+                || args.iter().any(|a| expr_unconditionally_indexes_iv(a, iv))
+        }
+        _ => false,
+    }
+}
+
+fn stmts_definitely_throw_or_return(stmts: &[Stmt]) -> bool {
+    matches!(
+        stmts.last(),
+        Some(Stmt::Throw(_) | Stmt::Return(_) | Stmt::Break(_) | Stmt::Continue(_))
+    )
+}
+
+fn stmts_unconditionally_index_iv(stmts: &[Stmt], iv: &str) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::ExprStmt(e) | Stmt::Return(Some(e)) | Stmt::Throw(e) | Stmt::Const(_, e) => {
+                if expr_unconditionally_indexes_iv(e, iv) {
+                    return true;
+                }
+            }
+            Stmt::Let(_, Some(e)) => {
+                if expr_unconditionally_indexes_iv(e, iv) {
+                    return true;
+                }
+            }
+            Stmt::Lets(decls) => {
+                if decls.iter().any(|(_, init)| {
+                    init.as_ref()
+                        .is_some_and(|e| expr_unconditionally_indexes_iv(e, iv))
+                }) {
+                    return true;
+                }
+            }
+            Stmt::If(c, then_b, else_b) => {
+                if expr_unconditionally_indexes_iv(c, iv) {
+                    return true;
+                }
+                if let Some(else_b) = else_b {
+                    if stmts_definitely_throw_or_return(then_b)
+                        && stmts_unconditionally_index_iv(else_b, iv)
+                    {
+                        return true;
+                    }
+                    if stmts_definitely_throw_or_return(else_b)
+                        && stmts_unconditionally_index_iv(then_b, iv)
+                    {
+                        return true;
+                    }
+                }
+            }
+            Stmt::Block(b) => {
+                if stmts_unconditionally_index_iv(b, iv) {
+                    return true;
+                }
+            }
+            Stmt::Labeled(_, inner) => {
+                if let Stmt::Block(b) = inner.as_ref() {
+                    if stmts_unconditionally_index_iv(b, iv) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Extracts `(iv, max_step, bound_kind)` from a loop continuation condition proving
+/// `iv + max_step <= 0x7fff_ffff` (either unconditionally for `Proven`, or when the loop body
+/// unconditionally indexes a materialized array/string by `iv` for `MemberLen`).
 fn extract_smi_loop_guard(
     cond: &Expr,
     assigned_in_loop: &HashSet<String>,
-    smi_bounds: &HashSet<String>,
-) -> Option<(String, u32)> {
+    env: &SmiEnv,
+) -> Option<(String, u32, SmiBoundKind)> {
     // Normalize `bound > lhs` / `bound >= lhs` into `lhs < bound` / `lhs <= bound`.
     let (lhs, rhs, strict) = match cond {
         Expr::Binary(BinOp::Lt, l, r) => (l.as_ref(), r.as_ref(), true),
@@ -1063,13 +1222,12 @@ fn extract_smi_loop_guard(
                 return None;
             }
             if strict {
-                if is_known_smi_bound_expr(rhs, smi_bounds) {
-                    return Some((iv.clone(), 1));
-                }
+                classify_smi_bound_expr(rhs, env).map(|kind| (iv.clone(), 1, kind))
             } else if exact_u32(rhs).is_some_and(|c| c <= 0x7fff_fffe) {
-                return Some((iv.clone(), 1));
+                Some((iv.clone(), 1, SmiBoundKind::Proven))
+            } else {
+                None
             }
-            None
         }
         Expr::Binary(BinOp::Add, a, b) => {
             let (iv, k) = match (a.as_ref(), b.as_ref()) {
@@ -1080,11 +1238,7 @@ fn extract_smi_loop_guard(
             if k == 0 || k > 0x7fff_ffff || expr_reads_ident(rhs, iv) {
                 return None;
             }
-            if is_known_smi_bound_expr(rhs, smi_bounds) {
-                Some((iv.clone(), k))
-            } else {
-                None
-            }
+            classify_smi_bound_expr(rhs, env).map(|kind| (iv.clone(), k, kind))
         }
         _ => None,
     }
@@ -1320,7 +1474,7 @@ fn try_smi_ize_loop(stmts: &mut [Stmt], idx: usize, env: &SmiEnv) {
         }
     };
     let Some(cond) = guard_expr else { return };
-    let Some((iv, max_step)) = extract_smi_loop_guard(&cond, &assigned_in_loop, &env.smi_bounds)
+    let Some((iv, max_step, bound_kind)) = extract_smi_loop_guard(&cond, &assigned_in_loop, env)
     else {
         return;
     };
@@ -1332,6 +1486,9 @@ fn try_smi_ize_loop(stmts: &mut [Stmt], idx: usize, env: &SmiEnv) {
     let Some(body_mut) = extract_iter0_then_body_mut(&mut stmts[idx]) else {
         return;
     };
+    if bound_kind == SmiBoundKind::MemberLen && !stmts_unconditionally_index_iv(body_mut, &iv) {
+        return;
+    }
     if max_step_writes_per_iter(body_mut, &iv, max_step) != Some(1) {
         return;
     }

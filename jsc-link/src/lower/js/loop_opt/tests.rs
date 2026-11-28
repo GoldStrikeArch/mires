@@ -1155,6 +1155,47 @@ fn smi_izes_counted_loop_steps_and_preserves_unbounded_or_double_step_loops() {
         "unbounded u32 parameter loop must keep >>> 0: {su}"
     );
 
+    // Negative 1b: member bound (`s.$l` / `hdr.len`) without an unconditional element index by `i`
+    // can exceed `0x7fff_ffff` (e.g. ZST `&[(); usize::MAX]` or user struct `len: u32`).
+    let mut zst_slice_loop = Stmt::FunctionDecl {
+        name: "zst_slice_eq".to_owned(),
+        params: vec!["s".to_owned()],
+        body: vec![
+            jsast::lets(vec![("d".to_owned(), None), ("c".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("d"),
+                jsast::member(jsast::id("s"), rcgjs_object::ptr::LEN),
+            ),
+            jsast::assign_stmt(jsast::id("c"), Expr::Num(0.0)),
+            Stmt::While(
+                Expr::Binary(
+                    BinOp::Lt,
+                    Box::new(jsast::id("c")),
+                    Box::new(jsast::id("d")),
+                ),
+                vec![jsast::assign_stmt(
+                    jsast::id("c"),
+                    Expr::Binary(
+                        BinOp::UShr,
+                        Box::new(Expr::Binary(
+                            BinOp::Add,
+                            Box::new(jsast::id("c")),
+                            Box::new(Expr::Num(1.0)),
+                        )),
+                        Box::new(Expr::Num(0.0)),
+                    ),
+                )],
+            ),
+            Stmt::Return(Some(jsast::id("c"))),
+        ],
+    };
+    run_speed_post_opts(&mut zst_slice_loop);
+    let sz = jsast::stmt_to_string(&zst_slice_loop);
+    assert!(
+        sz.contains("c = c + 1 >>> 0;") && !sz.contains("| 0"),
+        "non-indexing .$l loop (e.g. ZST slice) must keep >>> 0: {sz}"
+    );
+
     // Negative 2: two increments per iteration could overflow 0x7fffffff.
     let mut double_step = Stmt::FunctionDecl {
         name: "double_step".to_owned(),

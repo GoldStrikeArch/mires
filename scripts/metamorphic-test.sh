@@ -120,6 +120,13 @@ FAST_FIXTURES=(
 	469_empty_chunk_slice_vec
 	470_fat_ptr_pair_transmute
 	471_array_each_ref_and_ptr_expose_u64
+	475_static_interior_const_provenance
+	476_static_subslice_and_pod_stride_align_to
+	477_union_consts_and_prefix_realloc
+	478_arc_rc_from_raw_sized
+	479_split_region_rawtable_alloc
+	480_union_subfield_and_arc_from_box_dyn
+	481_zst_slice_and_u32_max_len_loop
 	guard_custom_allocator
 	guard_heap_retype
 )

@@ -5,7 +5,7 @@
 //   1. `rustc-ui`   — curated rustc/tests/ui-style run-pass suite
 //   2. `coretests`  — real upstream library/coretests modules from rust-src
 //   3. `alloctests` — real upstream library/alloctests modules from rust-src
-//   4. `crates`     — 40 popular pure-Rust crates.io suites (pinned Cargo.lock)
+//   4. `crates`     — 58 popular pure-Rust crates.io suites (pinned Cargo.lock)
 //
 // Writes:
 //   - build/oracle/receipt.json
@@ -26,49 +26,68 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 const ALL_SUITES = ["rustc-ui", "coretests", "alloctests", "crates"];
 const VALID_PROFILES = ["dev", "release-balanced", "release-speed"];
 const FAST_CRATES = [
-  "serde_json",
+  "aho_corasick",
   "base64",
   "bytes",
-  "miniz_oxide",
   "csv",
+  "indexmap",
   "itertools",
+  "minijinja",
+  "miniz_oxide",
   "nom",
   "petgraph",
   "pulldown_cmark",
   "regex_lite",
   "semver",
+  "serde_json",
   "sha2",
+  "yaml_rust2",
 ];
 const ALL_CRATES = [
   "adler2",
   "aes",
   "ahash",
+  "aho_corasick",
   "base64",
+  "bincode",
   "bitflags",
   "blake3",
   "brotli",
   "bytes",
   "chacha20",
+  "ciborium",
   "crc32fast",
   "csv",
   "earcutr",
   "flate2",
   "fnv",
+  "glob",
+  "globset",
+  "handlebars",
+  "hashbrown",
+  "hashlink",
   "hex",
   "hkdf",
   "hmac",
+  "indexmap",
   "itertools",
+  "json5",
   "lz4_flex",
   "md5",
+  "memchr",
+  "minijinja",
   "miniz_oxide",
   "nom",
   "num_bigint",
   "ordered_float",
   "percent_encoding",
   "petgraph",
+  "postcard",
   "pulldown_cmark",
   "quick_xml",
+  "regex",
   "regex_lite",
+  "rmp_serde",
   "roxmltree",
   "rust_decimal",
   "rustc_hash",
@@ -77,9 +96,12 @@ const ALL_CRATES = [
   "sha1",
   "sha2",
   "smallvec",
+  "tinytemplate",
+  "toml_edit",
   "unicode_ident",
   "url",
   "uuid",
+  "yaml_rust2",
 ];
 
 function parseArgs(argv) {
@@ -223,11 +245,23 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
   const isRelease = profile === "release-balanced" || profile === "release-speed";
   const isReleaseSpeed = profile === "release-speed";
   const pkgDir = path.join(workDir, `coretests-${tier}-${profile}`);
+  const randStubDir = path.join(workDir, "coretests-rand-stub");
+  if (!fs.existsSync(path.join(randStubDir, "src", "lib.rs"))) {
+    fs.mkdirSync(path.join(randStubDir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(randStubDir, "Cargo.toml"),
+      `[package]\nname = "rand"\nversion = "0.0.0"\nedition = "2021"\n`,
+    );
+    fs.writeFileSync(
+      path.join(randStubDir, "src", "lib.rs"),
+      `#![allow(dead_code, unused)]\npub trait Rng {\n    fn random<T: Default>(&mut self) -> T { T::default() }\n}\npub mod seq {\n    pub trait IndexedRandom {\n        type Output;\n        fn choose<R>(&self, _rng: &mut R) -> Option<&Self::Output>;\n    }\n    impl<T> IndexedRandom for [T] {\n        type Output = T;\n        fn choose<R>(&self, _rng: &mut R) -> Option<&T> { self.first() }\n    }\n}\npub struct StubRng;\nimpl Rng for StubRng {}\n`,
+    );
+  }
   fs.rmSync(pkgDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
   fs.writeFileSync(
     path.join(pkgDir, "Cargo.toml"),
-    `[workspace]\n[package]\nname = "mires_oracle_coretests"\nversion = "0.1.0"\nedition = "${skiplist.edition}"\n`,
+    `[workspace]\n[package]\nname = "mires_oracle_coretests"\nversion = "0.1.0"\nedition = "${skiplist.edition}"\n\n[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]\nrand = { path = "../coretests-rand-stub" }\n`,
   );
   fs.writeFileSync(path.join(pkgDir, "src", "lib.rs"), "");
 
@@ -245,7 +279,8 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     }
     if (!skipLine) headerLines.push(line);
   }
-  const headerText = headerLines.join("\n") + "\n\n";
+  const nativeRandHelper = `\n#[cfg(not(target_arch = "wasm32"))]\n#[allow(dead_code)]\npub(crate) fn test_rng() -> rand::StubRng {\n    rand::StubRng\n}\n`;
+  const headerText = headerLines.join("\n") + nativeRandHelper + "\n";
 
   function writeShard(shardName, body) {
     const shardDir = path.join(pkgDir, "tests", shardName);

@@ -63,6 +63,7 @@
     "pin_macro",
     "ptr",
     "result",
+    "slice",
     "str_lossy",
     "task",
     "time",
@@ -125,7 +126,6 @@
     "num::floats": "Calls f32::asinh and extern \"C\" ldexp",
     "num::flt2dec": "Uses float formatting / extern C helpers",
     "simd": "Portable SIMD vectors are out of scope for JS backend",
-    "slice": "Non-trivial struct align_to cast (`U64 -> U64U64U32`) and static sub-slice constant (`slice.rs:2501`)",
     "str": "Empty module in coretests (actual str tests live in alloctests)",
     "wtf8": "Internal-only module with 0 compiled tests on JS target"
   },
@@ -147,9 +147,31 @@
     "ptr::nonnull_tagged_pointer_with_provenance": "Tags low address bits on a 4-byte aligned pointer (byte offset 1 is not a multiple of 4)",
     "ptr::test_ptr_swap_nonoverlapping_is_untyped": "Swaps differently typed aggregates through untyped raw byte pointers",
     "ptr::test_variadic_fnptr": "Target-cfg gated C-variadic function pointer test not present on mires32-unwind",
-    "ptr::thin_box": "Manual ThinBox header+payload packing inside a single heap allocation"
+    "ptr::thin_box": "Manual ThinBox header+payload packing inside a single heap allocation",
+    "slice::select_nth_unstable": "Gated by #[cfg(not(target_arch = \"wasm32\"))] (uses rand crate; omitted on mires32-unwind)",
+    "slice::slice_index::boundpair_neg_width::index_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
+    "slice::slice_index::boundpair_neg_width::index_mut_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
+    "slice::slice_index::range_neg_width::index_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
+    "slice::slice_index::range_neg_width::index_mut_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
+    "slice::slice_index::rangeinclusive_neg_width::index_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
+    "slice::slice_index::rangeinclusive_neg_width::index_mut_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
+    "slice::split_off_in_bounds_max_range_from": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
+    "slice::split_off_in_bounds_max_range_to": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
+    "slice::split_off_mut_in_bounds_max_range_from": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
+    "slice::split_off_mut_in_bounds_max_range_to": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
+    "slice::split_off_mut_oob_max_range_to_inclusive": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
+    "slice::split_off_oob_max_range_to_inclusive": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
+    "slice::swap_panics::index_a_equals_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
+    "slice::swap_panics::index_a_greater_than_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
+    "slice::swap_panics::index_b_equals_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
+    "slice::swap_panics::index_b_greater_than_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
+    "slice::test_align_to_mut_aliasing": "guard_as_chunks fail-closed boundary on align_to_mut::<[u8; 2]>()",
+    "slice::test_copy_within_panics_src_inverted": "0001-panic-without-formatting.patch strips formatted copy_within panic message",
+    "slice::test_copy_within_panics_src_too_long": "0001-panic-without-formatting.patch strips formatted copy_within panic message",
+    "slice::test_flatten_mut_size_overflow": "0001-panic-without-formatting.patch strips formatted slice::as_flattened_mut overflow message",
+    "slice::test_flatten_size_overflow": "0001-panic-without-formatting.patch strips formatted slice::as_flattened overflow message"
   },
   "release_skipped_tests": {
-    "option::test_get_str": "Under release-balanced native_string, String::as_ptr() allocates a temporary byte view per call rather than sharing a linear heap address (passes in dev)"
+    "option::test_get_str": "Under release-balanced/release-speed native_string, String::as_ptr() allocates a temporary byte view per call rather than sharing a linear heap address (passes in dev)"
   }
 }
