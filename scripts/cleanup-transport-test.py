@@ -105,8 +105,9 @@ client_command = base + dependencies + [
 rows = []
 
 
-def run(name, command, error=None):
-    result = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=180)
+def run(name, command, error=None, extra_env=None):
+    run_env = env if extra_env is None else dict(env, **extra_env)
+    result = subprocess.run(command, cwd=root, env=run_env, capture_output=True, text=True, timeout=180)
     log = result.stdout + result.stderr
     (work / (name + ".log")).write_text(log)
     row = dict(name=name, command=command, exitCode=result.returncode,
@@ -272,8 +273,26 @@ for (const [name, guard, value, call] of cases) {
 }
 console.log('metadata transport: destructors run on host throws')
 """, str(metadata_program), str(root / "runtime/shim.js")])
+# Under `js-opt=on`, the link-time JIR inliner can fold `String::from_utf16le` -> `try_process` ->
+# `try_fold` directly into `utf16le_probe` and remove those standalone items before the lane report
+# is written. Link once more with link-time inlining disabled so the lane report exposes `alloc`'s
+# transported `core` generic items alongside the two `guarded` copies.
+lane_report_no_inline = metadata / "lane-no-inline.json"
+run("metadata-client-no-inline", separate + [
+    "--crate-type=cdylib", "--crate-name=cleanup_metadata_client",
+    "--extern", "cleanup_metadata_middle=" + str(metadata / "libcleanup_metadata_middle.rlib"),
+    "--extern", "cleanup_metadata_provider=" + str(metadata / "libcleanup_metadata_provider.rlib"),
+    "-Ldependency=" + str(metadata),
+    "-Cllvm-args=js-lane=jir js-lane-report=" + str(lane_report_no_inline),
+    "-o", str(metadata / "program-no-inline.js"), str(fixtures / "cleanup_metadata_client.rs")],
+    extra_env={"RCGJS_JIR_PASSES": "constprop,pea,dce,slice-iter,range,devirt,host-args"})
+opt_guarded = [
+    row for row in json.loads(lane_report.read_text())["items"]
+    if row["name"].startswith("cleanup_metadata_provider$guarded$")
+]
+assert len(opt_guarded) == 2 and all("unwind" in row["class"] for row in opt_guarded), opt_guarded
 rows_by_prefix = {}
-for row in json.loads(lane_report.read_text())["items"]:
+for row in json.loads(lane_report_no_inline.read_text())["items"]:
     for prefix in [
         "cleanup_metadata_provider$guarded$",
         "core$iter$adapters$try_process$",

@@ -36,8 +36,8 @@ jobs:
       - name: Lint shell scripts
         run: |
           sh -n scripts/install.sh
-          bash -n scripts/ergonomics-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh
-          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh
+          bash -n scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh
+          shellcheck scripts/install.sh scripts/ergonomics-e2e.sh scripts/framework-sdk-e2e.sh scripts/metamorphic-test.sh scripts/fuzz/run.sh
 
   deny:
     runs-on: ubuntu-latest
@@ -110,6 +110,7 @@ jobs:
       - name: Run continuous differential oracle (fast tier)
         run: node oracle/run-oracle.mjs --tier fast
       - run: bash scripts/ergonomics-e2e.sh
+      - run: bash scripts/framework-sdk-e2e.sh
       - run: bash scripts/check.sh
       - run: node scripts/standalone-check.mjs
       - run: SKIP_BUILD=1 bash scripts/cleanup-smoke.sh
