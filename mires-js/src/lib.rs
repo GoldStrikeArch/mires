@@ -119,7 +119,8 @@ pub mod __export {
     pub use alloc::string::String;
 
     pub use crate::class_handle;
-    pub use crate::host::JsValue;
+    pub use crate::host::sealed::Sealed as HostSealed;
+    pub use crate::host::{HostValue, JsValue};
     pub use crate::map_entries::{JsBTreeMapEntries, JsMapEntries};
     pub use crate::promise::TypedPromise;
     pub use crate::HostHandle;
@@ -209,6 +210,13 @@ mod export_crate_override_tests {
                 let _ = ev;
             });
             let _ = crate::callback(|a: f64, b: f64| a + b);
+
+            let f0: crate::JsFn<(), ()> = crate::JsFn::new(|| {});
+            let f1: crate::JsFn<(i32,), i32> = crate::JsFn::new(|x: i32| x + 1);
+            let f2: crate::JsFn<(i32, bool), ()> = crate::JsFn::new(|_a: i32, _b: bool| {});
+            let _ = f0.as_value();
+            let _ = f1.call1(41);
+            let _ = f2.try_call2(1, true);
         }
         let _keep: fn() = check_callback_inference;
     }

@@ -31,12 +31,14 @@
 //! [`NameStyle::Mangled`] (`-Cllvm-args=js-names=mangled`) restores the spike's raw v0 symbols,
 //! which is useful for telling a naming bug apart from a lowering bug.
 
-use rustc_abi::FieldIdx;
+use rustc_abi::{FieldIdx, Size};
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hashes::Hash64;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mir::interpret::GlobalAlloc;
+use rustc_middle::mir::ConstValue;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, ExistentialTraitRef, Instance, Ty, TyCtxt};
 
@@ -291,6 +293,22 @@ impl<'tcx> Namer<'tcx> {
         }
     }
 
+    /// Property name of one field of an ADT (`struct` or `enum`), honoring any
+    /// `#[js_export(rename_all = "..")]` / `#[js_export(rename = "..")]` table emitted on
+    /// `def_id` via `__MIRES_EXPORT_FIELDS`, and falling back to [`Self::field_name`].
+    pub(crate) fn adt_field_name(
+        tcx: TyCtxt<'_>,
+        def_id: DefId,
+        is_enum: bool,
+        variant: &ty::VariantDef,
+        field: FieldIdx,
+    ) -> String {
+        if let Some(renamed) = export_field_rename(tcx, def_id, is_enum, variant, field) {
+            return renamed;
+        }
+        Self::field_name(variant, field)
+    }
+
     /// How an item joins the program: exported under its exact name, or internal.
     ///
     /// An exported item is also a DCE root, and is reachable by definition: something outside this
@@ -394,6 +412,66 @@ impl<'tcx> Namer<'tcx> {
             NameStyle::Readable => JsName::new(readable(&self.stem(def_id), symbol)),
         }
     }
+}
+
+/// Evaluates a hidden inherent associated `&'static str` constant named `const_name` on `def_id`.
+///
+/// Used across crate boundaries to read `#[js_opaque]` (`__MIRES_TS_TYPE`) and `#[js_export]`
+/// struct/enum field rename tables (`__MIRES_EXPORT_FIELDS`) without requiring custom rustc
+/// attributes.
+pub(crate) fn eval_str_const(tcx: TyCtxt<'_>, def_id: DefId, const_name: &str) -> Option<String> {
+    for &impl_id in tcx.inherent_impls(def_id) {
+        for item in tcx.associated_items(impl_id).in_definition_order() {
+            if !matches!(item.kind, ty::AssocKind::Const { .. }) {
+                continue;
+            }
+            if item
+                .opt_name()
+                .is_none_or(|name| name.as_str() != const_name)
+            {
+                continue;
+            }
+            let Ok(value) = tcx.const_eval_poly(item.def_id) else {
+                return None;
+            };
+            return const_value_str(tcx, value);
+        }
+    }
+    None
+}
+
+/// Looks up an explicit JS property rename for `field` of `def_id` from `__MIRES_EXPORT_FIELDS`.
+pub(crate) fn export_field_rename(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    is_enum: bool,
+    variant: &ty::VariantDef,
+    field: FieldIdx,
+) -> Option<String> {
+    let encoded = eval_str_const(
+        tcx,
+        def_id,
+        mires_marker_abi::export::EXPORT_FIELDS_CONST_NAME,
+    )?;
+    let variant_name = is_enum.then(|| variant.name.as_str());
+    let rust_field = variant.fields[field].name.as_str();
+    mires_marker_abi::export::lookup_export_field(&encoded, variant_name, rust_field)
+        .map(str::to_owned)
+}
+
+fn const_value_str(tcx: TyCtxt<'_>, value: ConstValue) -> Option<String> {
+    let ConstValue::Slice { alloc_id, meta } = value else {
+        return None;
+    };
+    if meta == 0 {
+        return Some(String::new());
+    }
+    let GlobalAlloc::Memory(allocation) = tcx.global_alloc(alloc_id) else {
+        return None;
+    };
+    crate::const_raw::read_str(allocation.inner(), Size::ZERO, meta)
+        .ok()
+        .map(str::to_owned)
 }
 
 fn map_chunk_role(role: mires_marker_abi::export::ChunkRole) -> rcgjs_object::artifact::EntryRole {

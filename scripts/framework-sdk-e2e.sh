@@ -3,10 +3,12 @@
 #   - 100% stable Rust host builds (`cargo +stable test` / `cargo +stable run`)
 #   - `cfg(mires)` target isolation (no `wasm32` collision, zero `unexpected_cfgs` warnings)
 #   - Cross-crate `#[js_opaque]` & `#[js_opaque(ts = "...")]` + `HostHandle`
-#   - Attribute-discovered chunks (`#[js_export(chunk = "...", role = "island")]`) + shared chunk
+#   - `JsFn<Args, Ret>` typed callbacks (Rust->JS & JS->Rust) with exact TS arrow signatures
+#   - `#[js_export(rename_all = "camelCase")]` & `#[js_export(rename = "...")]` on structs & enums
+#   - Attribute-discovered chunks (`#[js_export(chunk = "...", role = "island")]`), multi-root
+#     chunked ES6 classes, per-chunk `.mjs` + `.d.mts`, and `--npm` subpath `"exports"`
 #   - `#[js_export(rename_all = "camelCase")]`, `#[js_export(skip)]`, safe `async` class methods
-#   - Typed `mires::callback(...)` closures
-#   - Rust `///` doc comments -> `.d.mts` JSDoc, short TS type names, `[Symbol.dispose](): void`
+#   - Rust `///` doc comments -> `.d.mts` JSDoc, short TS type names, `[Symbol.dispose]` compat
 #   - `cargo-mires build --message-format=json --cfg ...`
 #   - `mires_build::Crate` + `is_target_build()` + workspace dep tracking + `emit_rust_module()`
 
@@ -98,6 +100,28 @@ pub struct DomNode(pub HostHandle);
 #[derive(Clone, Copy)]
 pub struct ReactiveOwner(pub HostHandle);
 
+/// Cross-crate struct with `camelCase` + explicit `rename = "type"` field names.
+#[js_export(rename_all = "camelCase")]
+pub struct CounterProps {
+    pub initial_count: i32,
+    pub label_text: String,
+    #[js_export(rename = "type")]
+    pub kind: String,
+    pub on_click: Option<JsFn<(DomNode,), ()>>,
+    pub on_change: JsFn<(JsString,), i32>,
+}
+
+/// Cross-crate enum with `camelCase` + explicit `rename` on struct-variant fields.
+#[js_export(rename_all = "camelCase")]
+pub enum UiAction {
+    Reset,
+    SetValue {
+        new_value: String,
+        #[js_export(rename = "key")]
+        field_key: String,
+    },
+}
+
 js_bindings! {
     #[js(call = "String")]
     pub fn to_js_string(value: JsValue) -> JsString;
@@ -126,7 +150,7 @@ EOF
 cat >"$ws/islands/src/lib.rs" <<'EOF'
 #![deny(warnings)]
 
-use fw_dom::{DomNode, ReactiveOwner};
+use fw_dom::{CounterProps, DomNode, ReactiveOwner, UiAction};
 use mires::prelude::*;
 use shared::{format_badge, BadgeData};
 
@@ -147,11 +171,52 @@ pub fn mount_counter(root: DomNode, data: BadgeData) -> (DomNode, String) {
     (root, text)
 }
 
-/// Mounts the search island, sharing `format_badge` with `counter` so `shared.js` is emitted.
+/// Exercises camelCase struct props, `JsFn` callbacks, and renamed enum variant fields in `counter`.
+#[js_export(chunk = "counter", role = "island", rename_all = "camelCase")]
+pub fn run_counter_props(root: DomNode, props: CounterProps, action: UiAction) -> (i32, UiAction) {
+    if let Some(cb) = props.on_click {
+        cb.call1(root);
+    }
+    let summary = format!("{}:{}:{}", props.kind, props.label_text, props.initial_count);
+    let score = props.on_change.call1(JsString::new(&summary));
+    let next_action = match action {
+        UiAction::Reset => UiAction::Reset,
+        UiAction::SetValue {
+            new_value,
+            field_key,
+        } => UiAction::SetValue {
+            new_value: format!("{new_value}!"),
+            field_key,
+        },
+    };
+    (score, next_action)
+}
+
+/// Mounts the search island, sharing `format_badge` with `counter` so `shared.mjs` is emitted.
 #[js_export(chunk = "search", role = "island", rename_all = "camelCase")]
 pub fn mount_search(owner: ReactiveOwner, query: &str, hits: i32) -> (ReactiveOwner, String) {
     let text = format_badge(query, hits);
     (owner, text)
+}
+
+/// Stateful widget class placed in its own auto-discovered `widget` island chunk.
+#[js_export]
+pub struct Widget {
+    value: i32,
+}
+
+#[js_export(chunk = "widget", role = "island", rename_all = "camelCase")]
+impl Widget {
+    /// Creates a new Widget.
+    pub fn new(start: i32) -> Self {
+        Self { value: start }
+    }
+
+    /// Increments the widget value and returns it.
+    pub fn bump_value(&mut self, delta: i32) -> i32 {
+        self.value += delta;
+        self.value
+    }
 }
 
 #[cfg(test)]
@@ -183,10 +248,20 @@ cat >"$ws/store-lib/src/lib.rs" <<'EOF'
 use mires::prelude::*;
 use shared::{format_badge, BadgeData};
 
-/// Builds a typed JS adder callback using `mires::callback`.
+/// Builds a typed JS adder callback using `JsFn::new`.
 #[js_export(rename_all = "camelCase")]
-pub fn make_adder(offset: i32) -> JsValue {
-    callback(move |x: i32| x + offset)
+pub fn make_adder(offset: i32) -> JsFn<(i32,), i32> {
+    JsFn::new(move |x: i32| x + offset)
+}
+
+/// Applies a slice of typed JS transforms and optionally returns the first one.
+#[js_export(rename_all = "camelCase")]
+pub fn apply_pipeline(start: i32, steps: Vec<JsFn<(i32,), i32>>) -> (i32, Option<JsFn<(i32,), i32>>) {
+    let mut value = start;
+    for step in &steps {
+        value = step.call1(value);
+    }
+    (value, steps.first().copied())
 }
 
 /// Stateful store exported as a camelCase ES6 class with skip + async methods.
@@ -284,10 +359,17 @@ fn main() {
     let chunk_names: Vec<&str> = islands_assets::CHUNKS.iter().map(|c| c.name).collect();
     assert!(chunk_names.contains(&"counter"), "missing counter chunk: {chunk_names:?}");
     assert!(chunk_names.contains(&"search"), "missing search chunk: {chunk_names:?}");
+    assert!(chunk_names.contains(&"widget"), "missing widget chunk: {chunk_names:?}");
     let counter = islands_assets::CHUNKS.iter().find(|c| c.name == "counter").unwrap();
     assert_eq!(counter.role, "island");
+    assert!(counter.file_name.ends_with(".mjs"), "expected .mjs chunk, got {}", counter.file_name);
     assert!(!counter.bytes.is_empty());
     assert_eq!(counter.sha256.len(), 64);
+    assert!(
+        counter.dts.is_some_and(|d| d.contains("export declare function mountCounter")),
+        "missing counter ChunkAsset.dts: {:?}",
+        counter.dts
+    );
     println!("SERVER_EMBEDDED_CHUNKS_OK: {:?}", chunk_names);
 }
 EOF
@@ -303,19 +385,20 @@ MIRES_ROOT="$root" cargo +stable run \
 	--manifest-path "$ws/server/Cargo.toml" \
 	--target-dir "$tmp/stable-server"
 
-echo "==> 3. cargo-mires --message-format=json on islands (discovered chunks + --cfg topcoat_client)"
+echo "==> 3. cargo-mires --message-format=json --npm on islands (discovered chunks + .d.mts + --cfg topcoat_client)"
 json_out=$("$cargo_mires" build \
 	--manifest-path "$ws/Cargo.toml" \
 	-p islands \
 	--release \
 	--runtime external \
+	--npm \
 	--cfg topcoat_client \
 	--discover-chunks on \
 	--message-format json \
 	--out-dir "$tmp/islands-out" \
 	--target-dir "$tmp/mires-target")
 
-echo "==> 4. cargo-mires --message-format=json on store-lib (camelCase, skip, async methods, callback)"
+echo "==> 4. cargo-mires --message-format=json on store-lib (JsFn, camelCase, skip, async methods)"
 store_json=$("$cargo_mires" build \
 	--manifest-path "$ws/Cargo.toml" \
 	-p store-lib \
@@ -324,8 +407,8 @@ store_json=$("$cargo_mires" build \
 	--out-dir "$tmp/store-out" \
 	--target-dir "$tmp/mires-target")
 
-echo "==> 5. Node.js runtime + JSON manifest + .d.mts verification"
-JSON_OUT="$json_out" STORE_JSON="$store_json" ISLANDS_OUT="$tmp/islands-out" STORE_OUT="$tmp/store-out" node --input-type=module -e '
+echo "==> 5. Node.js runtime + JSON manifest + per-chunk .d.mts + package.json subpath verification"
+JSON_OUT="$json_out" STORE_JSON="$store_json" node --input-type=module -e '
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -346,8 +429,33 @@ assert.ok(
 const chunkNames = islandsBuild.chunks.map((c) => c.name);
 assert.ok(chunkNames.includes("counter"), "counter chunk missing: " + JSON.stringify(chunkNames));
 assert.ok(chunkNames.includes("search"), "search chunk missing: " + JSON.stringify(chunkNames));
+assert.ok(chunkNames.includes("widget"), "widget chunk missing: " + JSON.stringify(chunkNames));
+
 const counterChunk = islandsBuild.chunks.find((c) => c.name === "counter");
 assert.equal(counterChunk.role, "island");
+assert.ok(counterChunk.path.endsWith("counter.mjs"), counterChunk.path);
+assert.ok(counterChunk.dts && counterChunk.dts.endsWith("counter.d.mts"), JSON.stringify(counterChunk));
+
+const widgetChunk = islandsBuild.chunks.find((c) => c.name === "widget");
+assert.equal(widgetChunk.role, "island");
+assert.ok(widgetChunk.path.endsWith("widget.mjs"), widgetChunk.path);
+assert.ok(widgetChunk.dts && widgetChunk.dts.endsWith("widget.d.mts"), JSON.stringify(widgetChunk));
+
+// Verify package.json subpath exports for non-shared chunks (types before import).
+const pkgJson = JSON.parse(fs.readFileSync(islandsBuild.package_json, "utf8"));
+assert.deepEqual(pkgJson.exports["./counter"], {
+  types: "./counter.d.mts",
+  import: "./counter.mjs",
+});
+assert.deepEqual(pkgJson.exports["./search"], {
+  types: "./search.d.mts",
+  import: "./search.mjs",
+});
+assert.deepEqual(pkgJson.exports["./widget"], {
+  types: "./widget.d.mts",
+  import: "./widget.mjs",
+});
+assert.equal(pkgJson.exports["./shared"], undefined, "shared internal chunk must not be a public subpath export");
 
 // Execute auto-discovered island chunks directly in Node ESM!
 const counterMod = await import(counterChunk.path);
@@ -356,6 +464,25 @@ const [returnedEl, counterText] = counterMod.mountCounter(fakeEl, { label: "clic
 assert.strictEqual(returnedEl, fakeEl, "#[js_opaque] DomNode must pass through by JS identity");
 assert.equal(counterText, "client:[clicks:5]", "--cfg topcoat_client must be active");
 
+// Exercise camelCase struct fields, explicit rename = "type", JsFn callbacks, and renamed enum variant fields!
+let clickedEl = null;
+let changedSummary = null;
+const [score, nextAction] = counterMod.runCounterProps(
+  fakeEl,
+  {
+    initialCount: 7,
+    labelText: "likes",
+    type: "primary",
+    onClick: (el) => { clickedEl = el; },
+    onChange: (summary) => { changedSummary = summary; return summary.length; },
+  },
+  { TAG: "SetValue", newValue: "hello", key: "title" }
+);
+assert.strictEqual(clickedEl, fakeEl, "JsFn onClick must receive exact DomNode identity");
+assert.equal(changedSummary, "primary:likes:7", "camelCase struct fields and rename=\"type\" must map cleanly");
+assert.equal(score, "primary:likes:7".length);
+assert.deepEqual(nextAction, { TAG: "SetValue", newValue: "hello!", key: "title" });
+
 const searchChunk = islandsBuild.chunks.find((c) => c.name === "search");
 const searchMod = await import(searchChunk.path);
 const fakeOwner = { id: 7 };
@@ -363,7 +490,29 @@ const [returnedOwner, searchText] = searchMod.mountSearch(fakeOwner, "rust", 12)
 assert.strictEqual(returnedOwner, fakeOwner, "#[js_opaque] ReactiveOwner must pass through by JS identity");
 assert.equal(searchText, "[rust:12]");
 
-// Check .d.mts contents on islands & store-lib
+// Execute chunked ES6 class from widget.mjs!
+const widgetMod = await import(widgetChunk.path);
+const w = new widgetMod.Widget(10);
+assert.equal(w.bumpValue(5), 15);
+w.free();
+assert.throws(() => w.bumpValue(1), /already freed/);
+
+// Check per-chunk .d.mts contents!
+const counterDts = fs.readFileSync(counterChunk.dts, "utf8");
+assert.ok(counterDts.includes("export declare function mountCounter("), counterDts);
+assert.ok(counterDts.includes("export declare function runCounterProps("), counterDts);
+assert.ok(!counterDts.includes("mountSearch"), "counter.d.mts must only describe counter chunk:\n" + counterDts);
+assert.ok(counterDts.includes("initialCount: number"), "camelCase struct field missing:\n" + counterDts);
+assert.ok(counterDts.includes("labelText: string"), "camelCase struct field missing:\n" + counterDts);
+assert.ok(counterDts.includes("type: string"), "renamed field `type` missing:\n" + counterDts);
+assert.ok(counterDts.includes("onClick?: (arg0: HTMLElement) => void"), "typed JsFn onClick missing:\n" + counterDts);
+assert.ok(counterDts.includes("onChange: (arg0: string) => number"), "typed JsFn onChange missing:\n" + counterDts);
+assert.ok(counterDts.includes("newValue: string; key: string"), "renamed enum variant fields missing:\n" + counterDts);
+
+const widgetDts = fs.readFileSync(widgetChunk.dts, "utf8");
+assert.ok(widgetDts.includes("export declare class Widget extends __MiresDisposableBase"), widgetDts);
+assert.ok(widgetDts.includes("bumpValue(delta: number): number;"), widgetDts);
+
 const islandsDts = fs.readFileSync(islandsBuild.dts, "utf8");
 assert.ok(islandsDts.includes("HTMLElement"), "explicit #[js_opaque(ts = \"HTMLElement\")] missing:\n" + islandsDts);
 assert.ok(islandsDts.includes("unique symbol"), "branded #[js_opaque] unique symbol missing:\n" + islandsDts);
@@ -371,12 +520,17 @@ assert.ok(islandsDts.includes("export type BadgeData ="), "short type name Badge
 assert.ok(!islandsDts.includes("SharedBadgeData"), "legacy full-path SharedBadgeData leaked:\n" + islandsDts);
 assert.ok(islandsDts.includes("Mounts the counter island"), "JSDoc from /// missing:\n" + islandsDts);
 
-// Execute store-lib (typed callback, camelCase class, skip, async static & consuming methods, Symbol.dispose)
+// Execute store-lib (JsFn return & array/Option parenthesization, camelCase class, skip, async methods, Symbol.dispose)
 const storeBuild = JSON.parse(process.env.STORE_JSON);
 const storeMod = await import(storeBuild.program);
 const add10 = storeMod.makeAdder(10);
 assert.equal(typeof add10, "function");
 assert.equal(add10(32), 42);
+
+const [piped, firstStep] = storeMod.applyPipeline(3, [(x) => x * 2, (x) => x + 1]);
+assert.equal(piped, 7);
+assert.equal(typeof firstStep, "function");
+assert.equal(firstStep(5), 10);
 
 const s = new storeMod.Store({ label: "items", count: 2 });
 assert.equal(s.addItem(3), "[items:5]");
@@ -393,6 +547,9 @@ if (typeof Symbol.dispose !== "undefined") {
 }
 
 const storeDts = fs.readFileSync(storeBuild.dts, "utf8");
+assert.ok(storeDts.includes("export declare function makeAdder(offset: number): (arg0: number) => number;"), storeDts);
+assert.ok(storeDts.includes("((arg0: number) => number)[]"), "parenthesized fn array type missing:\n" + storeDts);
+assert.ok(storeDts.includes("((arg0: number) => number) | undefined"), "parenthesized optional fn type missing:\n" + storeDts);
 assert.ok(storeDts.includes("__MiresDisposableBase"), "conditional Symbol.dispose base missing from .d.mts:\n" + storeDts);
 assert.ok(storeDts.includes("export declare class Store extends __MiresDisposableBase"), "Store must extend __MiresDisposableBase:\n" + storeDts);
 assert.ok(storeDts.includes("addItem("), "camelCase method addItem missing:\n" + storeDts);
@@ -405,30 +562,47 @@ console.log("FRAMEWORK_SDK_E2E_NODE_OK");
 '
 
 if [ -n "$tsc_bin" ]; then
-	echo "==> 6. TypeScript strict nodenext verification ($tsc_bin)"
+	echo "==> 6. TypeScript strict nodenext verification (main + per-chunk .d.mts) ($tsc_bin)"
 	cat >"$tmp/check.mts" <<'EOF'
-import { mountCounter, mountSearch } from "./islands-out/islands.mjs";
-import type { BadgeData, ReactiveOwner } from "./islands-out/islands.mjs";
-import { makeAdder, Store } from "./store-out/store_lib.mjs";
+import { mountCounter, runCounterProps } from "./islands-out/counter.mjs";
+import type { BadgeData, CounterProps, UiAction } from "./islands-out/counter.mjs";
+import { mountSearch } from "./islands-out/search.mjs";
+import type { ReactiveOwner } from "./islands-out/search.mjs";
+import { Widget } from "./islands-out/widget.mjs";
+import { makeAdder, applyPipeline, Store } from "./store-out/store_lib.mjs";
 
 const data: BadgeData = { label: "ts", count: 1 };
 declare const el: HTMLElement;
 declare const owner: ReactiveOwner;
 
 const [el2, txt]: [HTMLElement, string] = mountCounter(el, data);
+const props: CounterProps = {
+  initialCount: 1,
+  labelText: "ok",
+  type: "btn",
+  onClick: (node: HTMLElement) => { console.log(node.tagName); },
+  onChange: (text: string) => text.length,
+};
+const action: UiAction = { TAG: "SetValue", newValue: "hi", key: "k" };
+const [score, nextAction]: [number, UiAction] = runCounterProps(el, props, action);
 const [owner2, q]: [ReactiveOwner, string] = mountSearch(owner, "ok", 2);
+const widget = new Widget(4);
+const bumped: number = widget.bumpValue(2);
+widget.free();
 
-const fn: unknown = makeAdder(5);
+const fn: (x: number) => number = makeAdder(5);
+const sum: number = fn(3);
+const [piped, first]: [number, ((x: number) => number) | undefined] = applyPipeline(1, [fn]);
 const store = new Store(data);
 const badge: string = store.addItem(1);
 const banner: Promise<string> = Store.fetchBanner("hi");
 const summary: Promise<string> = store.intoFinalSummary();
 store.free();
-console.log(el2, txt, owner2, q, fn, badge, banner, summary);
+console.log(el2, txt, score, nextAction, owner2, q, bumped, sum, piped, first, badge, banner, summary);
 EOF
 	"$tsc_bin" --noEmit --strict --lib es2022,dom --module nodenext --moduleResolution nodenext "$tmp/check.mts"
 
-	# Also verify TS 5.2+ esnext.disposable compatibility (Store satisfies Disposable & [Symbol.dispose]()).
+	# Also verify TS 5.2+ esnext.disposable compatibility (Store & chunked Widget satisfy Disposable).
 	cat >"$tmp/disposable.d.ts" <<'EOF'
 interface SymbolConstructor {
   readonly dispose: unique symbol;
@@ -439,10 +613,14 @@ interface Disposable {
 EOF
 	cat >"$tmp/check-disposable.mts" <<'EOF'
 import { Store } from "./store-out/store_lib.mjs";
+import { Widget } from "./islands-out/widget.mjs";
 const s = new Store({ label: "disp", count: 0 });
-const d: Disposable = s;
+const w = new Widget(1);
+const d1: Disposable = s;
+const d2: Disposable = w;
 s[Symbol.dispose]();
-console.log(d);
+w[Symbol.dispose]();
+console.log(d1, d2);
 EOF
 	"$tsc_bin" --noEmit --strict --lib es2022,dom --module nodenext --moduleResolution nodenext "$tmp/disposable.d.ts" "$tmp/check-disposable.mts"
 	echo "FRAMEWORK_SDK_E2E_TSC_OK"

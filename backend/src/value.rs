@@ -487,7 +487,10 @@ pub(crate) fn field_key<'tcx>(
         return Some(FieldKey::Transparent);
     }
     match base_ty.kind() {
-        ty::Adt(def, _) => Some(FieldKey::Name(Namer::field_name(
+        ty::Adt(def, _) => Some(FieldKey::Name(Namer::adt_field_name(
+            tcx,
+            def.did(),
+            def.is_enum(),
             variant_def(*def, variant),
             field,
         ))),

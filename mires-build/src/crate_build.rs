@@ -885,6 +885,7 @@ fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path) -> Result<
              pub sha256: &'static str,\n\
              pub bytes: &'static [u8],\n\
              pub source_map: Option<&'static [u8]>,\n\
+             pub dts: Option<&'static str>,\n\
          }\n\n",
     );
 
@@ -903,6 +904,13 @@ fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path) -> Result<
             ),
             None => "None".to_owned(),
         };
+        let dts_expr = match &chunk.dts {
+            Some(dts) if dts.is_file() => format!(
+                "Some(include_str!({}))",
+                rust_str_lit(&include_path_for(module_dir, dts))
+            ),
+            _ => "None".to_owned(),
+        };
         let _ = writeln!(
             out,
             "    ChunkAsset {{\n\
@@ -912,6 +920,7 @@ fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path) -> Result<
              \x20       sha256: {},\n\
              \x20       bytes: include_bytes!({}),\n\
              \x20       source_map: {map_expr},\n\
+             \x20       dts: {dts_expr},\n\
              \x20   }},",
             rust_str_lit(&chunk.name),
             rust_str_lit(&chunk.role),

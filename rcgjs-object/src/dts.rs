@@ -505,6 +505,9 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
         }
     }
 
+    let has_exports = !free_fns.is_empty()
+        || !classes.is_empty()
+        || types.values().any(|(exported, _)| *exported);
     if !free_fns.is_empty() || classes.is_empty() {
         out.push('\n');
     }
@@ -563,6 +566,9 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
             out.push_str("  free(): void;\n");
         }
         out.push_str("}\n");
+    }
+    if !has_exports {
+        out.push_str("export {};\n");
     }
     out
 }

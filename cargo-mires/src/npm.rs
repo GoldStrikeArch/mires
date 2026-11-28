@@ -1,11 +1,19 @@
 //! Generates an npm `package.json` for compiled Mires artifacts (`--npm`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
 
 use crate::cli::OutputFormat;
+
+/// One code-split chunk subpath exported from `package.json` (`"./<name>"`).
+#[derive(Clone, Debug)]
+pub struct NpmChunkExport<'a> {
+    pub name: &'a str,
+    pub entry_file: &'a str,
+    pub dts_file: Option<&'a str>,
+}
 
 /// Inputs describing the emitted package artifacts inside `--out-dir`.
 #[derive(Clone, Debug)]
@@ -17,6 +25,7 @@ pub struct NpmPackageInput<'a> {
     pub format: OutputFormat,
     pub entry_file: &'a str,
     pub dts_file: Option<&'a str>,
+    pub chunks: &'a [NpmChunkExport<'a>],
     pub files: &'a [String],
 }
 
@@ -33,17 +42,11 @@ struct PackageJson<'a> {
     main: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     types: Option<String>,
-    exports: ExportsMap,
+    exports: BTreeMap<String, ExportConditions>,
     files: Vec<String>,
 }
 
-#[derive(Serialize)]
-struct ExportsMap {
-    #[serde(rename = ".")]
-    root: ExportConditions,
-}
-
-/// Conditional exports for `"."`.
+/// Conditional exports for `"."` and `"./<chunk>"` subpaths.
 ///
 /// `types` is placed first because TypeScript's `node16`/`bundler` module resolution
 /// requires the `"types"` condition to precede `"import"` / `"default"`.
@@ -57,29 +60,36 @@ struct ExportConditions {
     default: Option<String>,
 }
 
+fn conditions_for(format: OutputFormat, entry: String, dts: Option<String>) -> ExportConditions {
+    match format {
+        OutputFormat::Esm => ExportConditions {
+            types: dts,
+            import: Some(entry),
+            default: None,
+        },
+        OutputFormat::Script => ExportConditions {
+            types: dts,
+            import: None,
+            default: Some(entry),
+        },
+    }
+}
+
 /// Render a deterministic, pretty-printed `package.json` string (with trailing newline).
 pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String, String> {
     let entry_rel = dot_slash(input.entry_file);
     let dts_rel = input.dts_file.map(dot_slash);
 
-    let (pkg_type, export_conditions) = match input.format {
-        OutputFormat::Esm => (
-            Some("module"),
-            ExportConditions {
-                types: dts_rel.clone(),
-                import: Some(entry_rel.clone()),
-                default: None,
-            },
-        ),
-        OutputFormat::Script => (
-            None,
-            ExportConditions {
-                types: dts_rel.clone(),
-                import: None,
-                default: Some(entry_rel.clone()),
-            },
-        ),
+    let pkg_type = match input.format {
+        OutputFormat::Esm => Some("module"),
+        OutputFormat::Script => None,
     };
+
+    let mut exports = BTreeMap::new();
+    exports.insert(
+        ".".to_owned(),
+        conditions_for(input.format, entry_rel.clone(), dts_rel.clone()),
+    );
 
     let mut files_set: BTreeSet<String> = input
         .files
@@ -92,6 +102,20 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String, String
         files_set.insert(dts.trim_start_matches("./").to_owned());
     }
 
+    for chunk in input.chunks {
+        let subpath = format!("./{}", chunk.name);
+        let chunk_entry = dot_slash(chunk.entry_file);
+        let chunk_dts = chunk.dts_file.map(dot_slash);
+        files_set.insert(chunk.entry_file.trim_start_matches("./").to_owned());
+        if let Some(dts) = chunk.dts_file {
+            files_set.insert(dts.trim_start_matches("./").to_owned());
+        }
+        exports.insert(
+            subpath,
+            conditions_for(input.format, chunk_entry, chunk_dts),
+        );
+    }
+
     let manifest = PackageJson {
         name: input.name,
         version: input.version,
@@ -100,9 +124,7 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String, String
         pkg_type,
         main: entry_rel,
         types: dts_rel,
-        exports: ExportsMap {
-            root: export_conditions,
-        },
+        exports,
         files: files_set.into_iter().collect(),
     };
 
@@ -141,6 +163,11 @@ mod tests {
             "my_lib.d.ts".to_owned(),
             "shim.mjs".to_owned(),
         ];
+        let chunks = vec![NpmChunkExport {
+            name: "counter",
+            entry_file: "counter.mjs",
+            dts_file: Some("counter.d.mts"),
+        }];
         let rendered = render_package_json(&NpmPackageInput {
             name: "my-lib",
             version: "1.2.3",
@@ -149,6 +176,7 @@ mod tests {
             format: OutputFormat::Esm,
             entry_file: "my_lib.mjs",
             dts_file: Some("my_lib.d.ts"),
+            chunks: &chunks,
             files: &files,
         })
         .unwrap();
@@ -163,9 +191,18 @@ mod tests {
         assert_eq!(parsed["types"], "./my_lib.d.ts");
         assert_eq!(parsed["exports"]["."]["types"], "./my_lib.d.ts");
         assert_eq!(parsed["exports"]["."]["import"], "./my_lib.mjs");
+        assert_eq!(parsed["exports"]["./counter"]["types"], "./counter.d.mts");
+        assert_eq!(parsed["exports"]["./counter"]["import"], "./counter.mjs");
         assert_eq!(
             parsed["files"],
-            serde_json::json!(["my_lib.d.ts", "my_lib.mjs", "my_lib.mjs.map", "shim.mjs"])
+            serde_json::json!([
+                "counter.d.mts",
+                "counter.mjs",
+                "my_lib.d.ts",
+                "my_lib.mjs",
+                "my_lib.mjs.map",
+                "shim.mjs"
+            ])
         );
 
         let types_pos = rendered.find("\"types\": \"./my_lib.d.ts\"").unwrap();
@@ -184,6 +221,7 @@ mod tests {
             format: OutputFormat::Script,
             entry_file: "app.js",
             dts_file: None,
+            chunks: &[],
             files: &files,
         })
         .unwrap();

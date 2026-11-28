@@ -40,10 +40,19 @@ For `build.rs` integration, `mires-build` stays slim by default and delegates to
 Compile ordinary Rust crates — using `std` (`std::collections::HashMap`, `Vec`, `String`, `Result`) with no `#![no_std]`, no `extern crate alloc`, no `#[panic_handler]`, and no serialization derives — directly into self-contained ES modules, code-split islands, TypeScript `.d.ts` declarations, source maps, and npm packages:
 
 ```rust
-use mires::{js_export, js_opaque};
+use mires::prelude::*;
 
 #[js_opaque(ts = "HTMLElement")]
-pub struct DomElement(mires_js::JsValue);
+#[derive(Clone, Copy)]
+pub struct DomElement(mires::HostHandle);
+
+#[js_export(rename_all = "camelCase")]
+pub struct CounterProps {
+    pub initial_count: i32,
+    #[js_export(rename = "type")]
+    pub kind: String,
+    pub on_click: Option<JsFn<(DomElement,), ()>>,
+}
 
 pub struct RenderOptions { pub heading_ids: Option<bool>, pub strict: Option<bool> }
 pub struct RenderOutput { pub html: String, pub headings: Vec<String>, pub word_count: u32 }
@@ -57,10 +66,13 @@ pub fn render_markdown(input: &str, options: Option<RenderOptions>) -> Result<Re
     Ok(RenderOutput { html: format!("<p>{}</p>\n", input.trim()), headings: vec![], word_count: 1 })
 }
 
-#[js_export(chunk = "counter", role = "island")]
-pub fn mount_counter(root: DomElement, initial: i32) {
-    // Auto-discovered by `jsc-link` into its own `counter.js` island chunk + `.artifacts.json`.
-    let _ = (root, initial);
+#[js_export(chunk = "counter", role = "island", rename_all = "camelCase")]
+pub fn mount_counter(root: DomElement, props: CounterProps) {
+    // Auto-discovered by `jsc-link` into `counter.mjs` + `counter.d.mts` + `.artifacts.json`
+    // (and `"./counter"` subpath in `package.json` under `--npm`).
+    if let Some(cb) = props.on_click {
+        cb.call1(root);
+    }
 }
 ```
 

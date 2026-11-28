@@ -16,6 +16,7 @@ pub trait HostValue: sealed::Sealed + Copy {
 pub(crate) mod sealed {
     pub trait Sealed {}
     pub trait SealedCallback<Args, R> {}
+    pub trait SealedArgs {}
 }
 
 macro_rules! number_values {
@@ -470,6 +471,264 @@ where
     F: IntoJsCallback<Args, R>,
 {
     f.into_js_callback()
+}
+
+/// A Rust return type accepted when invoking a [`JsFn`] from Rust: either `()` (ignoring the
+/// JavaScript return value) or any [`HostValue`] (checked and read via [`JsValue::read`]).
+///
+/// This trait is sealed.
+pub trait HostCallReturn: sealed::Sealed {
+    /// Converts the raw JavaScript return value into `Self`.
+    #[doc(hidden)]
+    fn from_js_value(value: JsValue) -> Self;
+}
+
+impl HostCallReturn for () {
+    fn from_js_value(_: JsValue) {}
+}
+
+impl<T: HostValue> HostCallReturn for T {
+    fn from_js_value(value: JsValue) -> Self {
+        value.read()
+    }
+}
+
+/// Argument tuple passed when invoking a [`JsFn`] from Rust (`()` through 4-tuples of
+/// [`HostValue`]).
+///
+/// This trait is sealed.
+pub trait JsFnArgs: sealed::SealedArgs + Copy {
+    /// Calls JavaScript function `func` with `this = undefined` and these positional arguments.
+    #[doc(hidden)]
+    fn invoke_raw(self, func: JsValue) -> JsValue;
+}
+
+impl sealed::SealedArgs for () {}
+impl JsFnArgs for () {
+    fn invoke_raw(self, func: JsValue) -> JsValue {
+        invoke(func, JsValue::undefined(), &[])
+    }
+}
+
+impl<A0: HostValue> sealed::SealedArgs for (A0,) {}
+impl<A0: HostValue> JsFnArgs for (A0,) {
+    fn invoke_raw(self, func: JsValue) -> JsValue {
+        invoke(func, JsValue::undefined(), &[JsValue::erase(self.0)])
+    }
+}
+
+impl<A0: HostValue, A1: HostValue> sealed::SealedArgs for (A0, A1) {}
+impl<A0: HostValue, A1: HostValue> JsFnArgs for (A0, A1) {
+    fn invoke_raw(self, func: JsValue) -> JsValue {
+        invoke(
+            func,
+            JsValue::undefined(),
+            &[JsValue::erase(self.0), JsValue::erase(self.1)],
+        )
+    }
+}
+
+impl<A0: HostValue, A1: HostValue, A2: HostValue> sealed::SealedArgs for (A0, A1, A2) {}
+impl<A0: HostValue, A1: HostValue, A2: HostValue> JsFnArgs for (A0, A1, A2) {
+    fn invoke_raw(self, func: JsValue) -> JsValue {
+        invoke(
+            func,
+            JsValue::undefined(),
+            &[
+                JsValue::erase(self.0),
+                JsValue::erase(self.1),
+                JsValue::erase(self.2),
+            ],
+        )
+    }
+}
+
+impl<A0: HostValue, A1: HostValue, A2: HostValue, A3: HostValue> sealed::SealedArgs
+    for (A0, A1, A2, A3)
+{
+}
+impl<A0: HostValue, A1: HostValue, A2: HostValue, A3: HostValue> JsFnArgs for (A0, A1, A2, A3) {
+    fn invoke_raw(self, func: JsValue) -> JsValue {
+        invoke(
+            func,
+            JsValue::undefined(),
+            &[
+                JsValue::erase(self.0),
+                JsValue::erase(self.1),
+                JsValue::erase(self.2),
+                JsValue::erase(self.3),
+            ],
+        )
+    }
+}
+
+/// A typed JavaScript function handle taking argument tuple `Args` and returning `Ret`.
+///
+/// At runtime this is a single transparent host function reference (`HostHandle`) with zero
+/// wrapper overhead. In generated TypeScript declarations (`.d.ts` / `.d.mts`), `JsFn<(A, B), R>`
+/// emits `(arg0: A, arg1: B) => R`, and `JsFn<(), ()>` emits `() => void`.
+///
+/// `JsFn` works symmetrically across the JS↔Rust boundary:
+/// - **Rust → JS**: construct a typed callback with [`JsFn::new`] and return it from `#[js_export]`.
+/// - **JS → Rust**: accept `JsFn<Args, Ret>` (or `Option<JsFn<Args, Ret>>` for optional props like
+///   `onClick`) in exported functions or structs and invoke it via [`call`](Self::call),
+///   [`try_call`](Self::try_call), or [`call0`](Self::call0)..[`call4`](Self::call4).
+#[repr(transparent)]
+pub struct JsFn<Args, Ret = ()> {
+    handle: crate::HostHandle,
+    _marker: core::marker::PhantomData<fn(Args) -> Ret>,
+}
+
+impl<Args, Ret> Clone for JsFn<Args, Ret> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<Args, Ret> Copy for JsFn<Args, Ret> {}
+
+impl<Args, Ret> sealed::Sealed for JsFn<Args, Ret> {}
+
+impl<Args, Ret> HostValue for JsFn<Args, Ret> {
+    fn accepts(value: JsValue) -> bool {
+        value.is_function()
+    }
+}
+
+impl<Args, Ret> JsFn<Args, Ret> {
+    /// Creates a typed JavaScript callback from a Rust closure taking 0 to 4 [`HostValue`]
+    /// arguments and returning `()` or a [`HostValue`].
+    #[must_use]
+    pub fn new<F>(f: F) -> Self
+    where
+        F: IntoJsCallback<Args, Ret>,
+    {
+        let value = f.into_js_callback();
+        #[cfg(mires)]
+        {
+            host_read(value)
+        }
+        #[cfg(not(mires))]
+        {
+            Self {
+                handle: value.into_handle(),
+                _marker: core::marker::PhantomData,
+            }
+        }
+    }
+
+    /// Erases this typed function handle to an opaque [`JsValue`].
+    #[must_use]
+    pub fn as_value(self) -> JsValue {
+        self.handle.as_value()
+    }
+
+    /// Consumes this typed function handle and returns it as a [`JsValue`].
+    #[must_use]
+    pub fn into_value(self) -> JsValue {
+        self.as_value()
+    }
+
+    /// Wraps a [`JsValue`] as a typed [`JsFn`] if `typeof value === "function"`.
+    #[must_use]
+    pub fn from_value(value: JsValue) -> Option<Self> {
+        value.try_read().ok()
+    }
+
+    /// Invokes this JavaScript function with tuple `args` and converts its return value to `Ret`.
+    pub fn call(self, args: Args) -> Ret
+    where
+        Args: JsFnArgs,
+        Ret: HostCallReturn,
+    {
+        Ret::from_js_value(args.invoke_raw(self.as_value()))
+    }
+
+    /// Invokes this JavaScript function with tuple `args`, catching synchronous JavaScript
+    /// exceptions as `Err(JsValue)`.
+    pub fn try_call(self, args: Args) -> Result<Ret, JsValue>
+    where
+        Args: JsFnArgs,
+        Ret: HostCallReturn,
+    {
+        try_host(move || args.invoke_raw(self.as_value())).map(Ret::from_js_value)
+    }
+}
+
+impl<Ret: HostCallReturn> JsFn<(), Ret> {
+    /// Invokes a zero-argument JavaScript function.
+    pub fn call0(self) -> Ret {
+        self.call(())
+    }
+
+    /// Invokes a zero-argument JavaScript function, catching synchronous JS exceptions.
+    pub fn try_call0(self) -> Result<Ret, JsValue> {
+        self.try_call(())
+    }
+}
+
+impl<A0: HostValue, Ret: HostCallReturn> JsFn<(A0,), Ret> {
+    /// Invokes a one-argument JavaScript function.
+    pub fn call1(self, a0: A0) -> Ret {
+        self.call((a0,))
+    }
+
+    /// Invokes a one-argument JavaScript function, catching synchronous JS exceptions.
+    pub fn try_call1(self, a0: A0) -> Result<Ret, JsValue> {
+        self.try_call((a0,))
+    }
+}
+
+impl<A0: HostValue, A1: HostValue, Ret: HostCallReturn> JsFn<(A0, A1), Ret> {
+    /// Invokes a two-argument JavaScript function.
+    pub fn call2(self, a0: A0, a1: A1) -> Ret {
+        self.call((a0, a1))
+    }
+
+    /// Invokes a two-argument JavaScript function, catching synchronous JS exceptions.
+    pub fn try_call2(self, a0: A0, a1: A1) -> Result<Ret, JsValue> {
+        self.try_call((a0, a1))
+    }
+}
+
+impl<A0: HostValue, A1: HostValue, A2: HostValue, Ret: HostCallReturn> JsFn<(A0, A1, A2), Ret> {
+    /// Invokes a three-argument JavaScript function.
+    pub fn call3(self, a0: A0, a1: A1, a2: A2) -> Ret {
+        self.call((a0, a1, a2))
+    }
+
+    /// Invokes a three-argument JavaScript function, catching synchronous JS exceptions.
+    pub fn try_call3(self, a0: A0, a1: A1, a2: A2) -> Result<Ret, JsValue> {
+        self.try_call((a0, a1, a2))
+    }
+}
+
+impl<A0: HostValue, A1: HostValue, A2: HostValue, A3: HostValue, Ret: HostCallReturn>
+    JsFn<(A0, A1, A2, A3), Ret>
+{
+    /// Invokes a four-argument JavaScript function.
+    pub fn call4(self, a0: A0, a1: A1, a2: A2, a3: A3) -> Ret {
+        self.call((a0, a1, a2, a3))
+    }
+
+    /// Invokes a four-argument JavaScript function, catching synchronous JS exceptions.
+    pub fn try_call4(self, a0: A0, a1: A1, a2: A2, a3: A3) -> Result<Ret, JsValue> {
+        self.try_call((a0, a1, a2, a3))
+    }
+}
+
+impl<Args, Ret> From<JsFn<Args, Ret>> for JsValue {
+    fn from(value: JsFn<Args, Ret>) -> Self {
+        value.as_value()
+    }
+}
+
+impl<Args, Ret> TryFrom<JsValue> for JsFn<Args, Ret> {
+    type Error = JsValue;
+
+    fn try_from(value: JsValue) -> Result<Self, Self::Error> {
+        value.try_read()
+    }
 }
 
 /// Converts a Rust closure with no arguments into a JavaScript callback.

@@ -32,7 +32,7 @@ Code that queries `TyCtxt` stays in `backend/`; code that links or optimizes who
 | `optimizer.rs`, `sroa.rs` | Item-local JS AST simplification and scalar replacement helpers. |
 | `item.rs` | `JsName`, `ItemKind`, `Linkage`, `Zombie`, `OptimizationInfo`, `JsItem`, `LinkItem`/`LinkJir`, `ObjectIdentity`, and `normalized_emit_args`. |
 | `opts.rs` | `Opts`, `Profile`, `OptimizerMode`, `OptimizerPass`, `EcmaTarget`, `Modules`, `StrRepr`, and `-Cllvm-args` parsing. |
-| `manifest.rs` | Postcard `Manifest` (`MANIFEST_VERSION = 6`) passed from the backend dylib to `jsc-link`. |
+| `manifest.rs` | Postcard `Manifest` (`MANIFEST_VERSION = 7`) passed from the backend dylib to `jsc-link`. |
 | `artifact.rs`, `lane_report.rs` | Linker-owned artifact manifests and per-item lane availability reports. |
 | `sourcemap.rs` | Source Map v3 builder. |
 | `dts.rs` | TypeScript `.d.ts` representation and writer. |

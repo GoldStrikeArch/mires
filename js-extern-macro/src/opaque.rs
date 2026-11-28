@@ -222,17 +222,35 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
     let ts_const_ident = Ident::new(OPAQUE_TS_CONST_NAME, Span::call_site());
     let ts_literal = args.ts.as_deref().unwrap_or("");
 
-    let from_value_unchecked = if all_trailing_phantom {
+    let (from_value_unchecked, host_value_impl) = if all_trailing_phantom {
         let phantom_inits = (0..trailing_count).map(|_| quote! { ::core::marker::PhantomData });
-        quote! {
-            /// Wraps a [`JsValue`] as this opaque host handle without runtime type checks.
-            #[must_use]
-            pub fn from_value_unchecked(value: #rt::JsValue) -> Self {
-                Self(#rt::HostHandle::from_value(value) #(, #phantom_inits)*)
-            }
-        }
+        let mut hv_where = item_struct
+            .generics
+            .where_clause
+            .clone()
+            .unwrap_or_else(|| syn::parse_quote!(where));
+        hv_where
+            .predicates
+            .push(syn::parse_quote!(Self: ::core::marker::Copy));
+        (
+            quote! {
+                /// Wraps a [`JsValue`] as this opaque host handle without runtime type checks.
+                #[must_use]
+                pub fn from_value_unchecked(value: #rt::JsValue) -> Self {
+                    Self(#rt::HostHandle::from_value(value) #(, #phantom_inits)*)
+                }
+            },
+            quote! {
+                impl #impl_generics #rt::HostSealed for #ident #ty_generics #hv_where {}
+                impl #impl_generics #rt::HostValue for #ident #ty_generics #hv_where {
+                    fn accepts(_value: #rt::JsValue) -> bool {
+                        true
+                    }
+                }
+            },
+        )
     } else {
-        quote! {}
+        (quote! {}, quote! {})
     };
 
     Ok(quote! {
@@ -257,6 +275,8 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
                 value.as_value()
             }
         }
+
+        #host_value_impl
     })
 }
 

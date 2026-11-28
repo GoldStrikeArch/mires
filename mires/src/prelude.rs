@@ -5,6 +5,6 @@
 //! ```
 
 pub use crate::{
-    callback, js, js_bindings, js_export, js_extern, js_opaque, JsArray, JsError, JsString,
+    callback, js, js_bindings, js_export, js_extern, js_opaque, JsArray, JsError, JsFn, JsString,
     JsValue, Promise, TypedPromise,
 };

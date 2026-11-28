@@ -36,11 +36,9 @@
 
 use std::collections::BTreeMap;
 
-use rustc_abi::Size;
+use rustc_abi::FieldIdx;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::interpret::GlobalAlloc;
-use rustc_middle::mir::ConstValue;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 
 use crate::value::{enum_repr, EnumRepr, TAG};
@@ -239,9 +237,9 @@ fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<Stri
     }
 }
 
-/// Formats `inner` as a TypeScript array type, parenthesizing unions (`(A | B)[]`).
+/// Formats `inner` as a TypeScript array type, parenthesizing unions and function types.
 fn ts_array_type(inner: String) -> String {
-    if inner.contains(" | ") {
+    if inner.contains(" | ") || inner.contains(" => ") {
         format!("({inner})[]")
     } else {
         format!("{inner}[]")
@@ -467,6 +465,27 @@ fn mires_js_host_type<'tcx>(
             ts_type(state, inner_ty, depth + 1, true)
         ));
     }
+    if is_mires_js_type(tcx, did, "JsFn", "mires_js::host::JsFn") {
+        let mut type_args = args.types();
+        let params_ts = match type_args.next() {
+            Some(args_ty) => match args_ty.kind() {
+                ty::Tuple(elems) => elems
+                    .iter()
+                    .enumerate()
+                    .map(|(i, elem)| format!("arg{i}: {}", ts_type(state, elem, depth + 1, true)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => format!("arg0: {}", ts_type(state, args_ty, depth + 1, true)),
+            },
+            None => String::new(),
+        };
+        let ret_ts = match type_args.next() {
+            Some(ret_ty) if ret_ty.is_unit() => "void".to_owned(),
+            Some(ret_ty) => ts_type(state, ret_ty, depth + 1, true),
+            None => "void".to_owned(),
+        };
+        return Some(format!("({params_ts}) => {ret_ts}"));
+    }
     if is_mires_js_type(
         tcx,
         did,
@@ -556,7 +575,11 @@ fn ts_type<'tcx>(
                         .next()
                         .map(|inner| ts_type(state, inner, depth + 1, true))
                         .unwrap_or_else(|| "unknown".to_owned());
-                    return format!("{inner} | undefined");
+                    return if inner.contains(" => ") {
+                        format!("({inner}) | undefined")
+                    } else {
+                        format!("{inner} | undefined")
+                    };
                 }
                 if is_result_def(tcx, def.did()) {
                     let mut type_args = args.types();
@@ -608,52 +631,19 @@ fn ts_type<'tcx>(
 /// Checked before [`ts_struct`] so a `#[js_opaque]` `#[repr(transparent)]` wrapper around
 /// `HostHandle` never peels down to `number`.
 fn opaque_handle(tcx: TyCtxt<'_>, def_id: DefId) -> Option<OpaqueTs> {
-    for &impl_id in tcx.inherent_impls(def_id) {
-        for item in tcx.associated_items(impl_id).in_definition_order() {
-            if !matches!(item.kind, ty::AssocKind::Const { .. }) {
-                continue;
-            }
-            if item
-                .opt_name()
-                .is_none_or(|name| name.as_str() != mires_marker_abi::export::OPAQUE_TS_CONST_NAME)
-            {
-                continue;
-            }
-            let Ok(value) = tcx.const_eval_poly(item.def_id) else {
-                return None;
-            };
-            let text = const_value_str(tcx, value)?;
-            return if text.is_empty() {
-                let raw = pascal_ident(tcx.item_name(def_id).as_str());
-                let name =
-                    if raw.is_empty() || raw.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-                        format!("T{raw}")
-                    } else {
-                        raw
-                    };
-                Some(OpaqueTs::Branded(name))
-            } else {
-                Some(OpaqueTs::Explicit(text))
-            };
-        }
+    let text =
+        crate::naming::eval_str_const(tcx, def_id, mires_marker_abi::export::OPAQUE_TS_CONST_NAME)?;
+    if text.is_empty() {
+        let raw = pascal_ident(tcx.item_name(def_id).as_str());
+        let name = if raw.is_empty() || raw.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            format!("T{raw}")
+        } else {
+            raw
+        };
+        Some(OpaqueTs::Branded(name))
+    } else {
+        Some(OpaqueTs::Explicit(text))
     }
-    None
-}
-
-/// Extracts a UTF-8 string from an evaluated `&'static str` constant value.
-fn const_value_str(tcx: TyCtxt<'_>, value: ConstValue) -> Option<String> {
-    let ConstValue::Slice { alloc_id, meta } = value else {
-        return None;
-    };
-    if meta == 0 {
-        return Some(String::new());
-    }
-    let GlobalAlloc::Memory(allocation) = tcx.global_alloc(alloc_id) else {
-        return None;
-    };
-    crate::const_raw::read_str(allocation.inner(), Size::ZERO, meta)
-        .ok()
-        .map(str::to_owned)
 }
 
 /// A struct, as an object type keyed by field name.
@@ -682,11 +672,11 @@ fn ts_struct<'tcx>(
     state.types.insert(key.clone(), "unknown".to_owned());
     let members: Vec<String> = variant
         .fields
-        .iter()
-        .map(|field| {
+        .iter_enumerated()
+        .map(|(field_idx, field)| {
             let rust_field_ty =
                 tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, args));
-            let field_name = ts_field_name(field.name.as_str(), is_js_export);
+            let field_name = ts_field_name(tcx, def.did(), false, variant, field_idx, is_js_export);
             if is_js_export {
                 if let Some(inner) = option_inner_ty(tcx, rust_field_ty) {
                     let inner_ts = ts_type(state, inner, depth + 1, true);
@@ -701,9 +691,22 @@ fn ts_struct<'tcx>(
     name
 }
 
-/// Formats a struct or variant field name for TypeScript (`_0` for positional fields on
-/// `#[js_export]` boundaries to match the runtime object keys; raw Rust field names otherwise).
-fn ts_field_name(name: &str, is_js_export: bool) -> String {
+/// Formats a struct or variant field name for TypeScript, honoring `#[js_export(rename_all /
+/// rename)]` first and falling back to `_0` for positional fields on `#[js_export]` boundaries.
+fn ts_field_name(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    is_enum: bool,
+    variant: &ty::VariantDef,
+    field_idx: FieldIdx,
+    is_js_export: bool,
+) -> String {
+    if let Some(renamed) =
+        crate::naming::export_field_rename(tcx, def_id, is_enum, variant, field_idx)
+    {
+        return renamed;
+    }
+    let name = variant.fields[field_idx].name.as_str();
     if is_js_export && name.starts_with(|c: char| c.is_ascii_digit()) {
         format!("_{name}")
     } else if is_js_export && name == TAG {
@@ -765,10 +768,11 @@ fn ts_enum<'tcx>(
                 return format!("\"{}\"", variant.name);
             }
             let mut members = vec![format!("{TAG}: \"{}\"", variant.name)];
-            members.extend(variant.fields.iter().map(|field| {
+            members.extend(variant.fields.iter_enumerated().map(|(field_idx, field)| {
                 let rust_field_ty =
                     tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, args));
-                let field_name = ts_field_name(field.name.as_str(), is_js_export);
+                let field_name =
+                    ts_field_name(tcx, def.did(), true, variant, field_idx, is_js_export);
                 if is_js_export {
                     if let Some(inner) = option_inner_ty(tcx, rust_field_ty) {
                         let inner_ts = ts_type(state, inner, depth + 1, true);

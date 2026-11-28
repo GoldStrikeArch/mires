@@ -15,7 +15,7 @@ use crate::cli::{
     RuntimeMode,
 };
 use crate::metadata::{self, PackageContext, ResolvedConfig, SelectedTarget};
-use crate::npm::{self, NpmPackageInput};
+use crate::npm::{self, NpmChunkExport, NpmPackageInput};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
 use crate::wrapper;
 
@@ -237,6 +237,7 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
         ),
         format!("js-workspace-root={}", ctx.workspace_root.display()),
         format!("js-discover-chunks={}", config.discover_chunks.as_str()),
+        format!("js-chunk-ext={}", config.format.extension()),
     ];
 
     if config.format == OutputFormat::Esm && config.runtime == RuntimeMode::External {
@@ -608,6 +609,34 @@ fn publish_artifacts(
     let mut package_json: Option<PathBuf> = None;
     if ctx.config.npm {
         let rel_files: Vec<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
+        let owned_chunks: Vec<(String, String, Option<String>)> = published_manifest
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.role != "shared")
+            .filter_map(|chunk| {
+                let entry_file = chunk
+                    .path
+                    .strip_prefix(out_dir)
+                    .ok()
+                    .and_then(|p| p.to_str())?
+                    .replace('\\', "/");
+                let dts_file = chunk
+                    .dts
+                    .as_ref()
+                    .and_then(|p| p.strip_prefix(out_dir).ok())
+                    .and_then(|p| p.to_str())
+                    .map(|s| s.replace('\\', "/"));
+                Some((chunk.name.clone(), entry_file, dts_file))
+            })
+            .collect();
+        let npm_chunks: Vec<NpmChunkExport<'_>> = owned_chunks
+            .iter()
+            .map(|(name, entry_file, dts_file)| NpmChunkExport {
+                name: name.as_str(),
+                entry_file: entry_file.as_str(),
+                dts_file: dts_file.as_deref(),
+            })
+            .collect();
         let pkg_path = npm::write_package_json(
             out_dir,
             &NpmPackageInput {
@@ -618,6 +647,7 @@ fn publish_artifacts(
                 format: ctx.config.format,
                 entry_file: &out_js_name,
                 dts_file: emitted_dts_name.as_deref(),
+                chunks: &npm_chunks,
                 files: &rel_files,
             },
         )?;
@@ -1001,8 +1031,12 @@ fn extract_published_chunks(
             .map(|rel| out_dir.join(rel))
             .filter(|p| p.is_file())
             .or_else(|| {
-                let candidate = path.with_extension("d.ts");
-                candidate.is_file().then_some(candidate)
+                let dmts = path.with_extension("d.mts");
+                if dmts.is_file() {
+                    return Some(dmts);
+                }
+                let dts = path.with_extension("d.ts");
+                dts.is_file().then_some(dts)
             });
 
         let (bytes, sha256) = match (

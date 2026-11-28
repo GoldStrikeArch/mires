@@ -496,8 +496,12 @@ fn resolve_static_path_inner<'tcx>(
                         return None;
                     }
                     let mut path = Vec::with_capacity(1 + tail.len());
-                    path.push(StaticPathStep::Field(crate::naming::Namer::field_name(
-                        variant, idx,
+                    path.push(StaticPathStep::Field(crate::naming::Namer::adt_field_name(
+                        tcx,
+                        def.did(),
+                        false,
+                        variant,
+                        idx,
                     )));
                     path.append(&mut tail);
                     matched = Some(path);
@@ -712,8 +716,12 @@ impl<'tcx> SliceQuery<'tcx> {
                             return None;
                         }
                         let mut path = Vec::with_capacity(1 + tail.len());
-                        path.push(StaticPathStep::Field(crate::naming::Namer::field_name(
-                            variant, idx,
+                        path.push(StaticPathStep::Field(crate::naming::Namer::adt_field_name(
+                            tcx,
+                            def.did(),
+                            false,
+                            variant,
+                            idx,
                         )));
                         path.append(&mut tail);
                         matched = Some((path, start));

@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use mires_marker_abi::export::{
-    encode_export_section, is_valid_chunk_name, ChunkRole, EXPORT_MARSHAL_SECTION,
-    EXPORT_OUT_SECTION,
+    encode_export_fields, encode_export_section, is_valid_chunk_name, ChunkRole,
+    EXPORT_FIELDS_CONST_NAME, EXPORT_MARSHAL_SECTION, EXPORT_OUT_SECTION,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -13,9 +13,9 @@ use syn::{
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
-    Attribute, FnArg, GenericArgument, GenericParam, Generics, Ident, ImplItem, ImplItemFn, Item,
-    ItemFn, ItemImpl, ItemStruct, LitStr, Pat, Path, PathArguments, ReturnType, Token, Type,
-    Visibility,
+    Attribute, Fields, FnArg, GenericArgument, GenericParam, Generics, Ident, ImplItem, ImplItemFn,
+    Item, ItemEnum, ItemFn, ItemImpl, ItemStruct, LitStr, Pat, Path, PathArguments, ReturnType,
+    Token, Type, Visibility,
 };
 
 use crate::is_js_ident;
@@ -156,6 +156,7 @@ enum ExportEntry {
     Chunk(Span, String),
     Role(Span, String),
     RenameAll(Span, String),
+    Rename(Span, String),
     Skip(Span),
 }
 
@@ -234,6 +235,18 @@ impl Parse for ExportEntry {
                 let lit: LitStr = input.parse()?;
                 Ok(Self::RenameAll(lit.span(), lit.value()))
             }
+            "rename" => {
+                if !input.peek(Token![=]) {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        "`rename` in `#[js_export(..)]` requires a JavaScript property name string, \
+                         e.g. `#[js_export(rename = \"onClick\")]`",
+                    ));
+                }
+                input.parse::<Token![=]>()?;
+                let lit: LitStr = input.parse()?;
+                Ok(Self::Rename(lit.span(), lit.value()))
+            }
             "skip" => {
                 if input.peek(Token![=]) {
                     return Err(syn::Error::new(
@@ -247,8 +260,8 @@ impl Parse for ExportEntry {
                 key.span(),
                 format!(
                     "unknown `#[js_export]` argument `{other}`; expected `name = \"..\"`, `raw`, \
-                     `chunk = \"..\"`, `role = \"..\"`, `rename_all = \"camelCase\"`, `skip`, or \
-                     `crate = <path>`"
+                     `chunk = \"..\"`, `role = \"..\"`, `rename_all = \"camelCase\"`, \
+                     `rename = \"..\"`, `skip`, or `crate = <path>`"
                 ),
             )),
         }
@@ -348,6 +361,13 @@ impl Parse for ExportAttr {
                     })?;
                     rename_all = Some((span, parsed));
                 }
+                ExportEntry::Rename(span, _) => {
+                    return Err(syn::Error::new(
+                        span,
+                        "`rename` can only be used on fields of a `#[js_export]` struct or enum \
+                         (use `name = \"..\"` on functions or `impl` blocks)",
+                    ));
+                }
                 ExportEntry::Skip(span) => {
                     return Err(syn::Error::new(
                         span,
@@ -438,6 +458,13 @@ impl Parse for MethodExportAttr {
                          than an individual method",
                     ));
                 }
+                ExportEntry::Rename(span, _) => {
+                    return Err(syn::Error::new(
+                        span,
+                        "`rename` is for struct/enum fields; use `#[js_export(name = \"..\")]` \
+                         on methods",
+                    ));
+                }
             }
         }
         if let (Some(_), Some(skip_span)) = (&name, skip) {
@@ -448,6 +475,75 @@ impl Parse for MethodExportAttr {
         }
         Ok(Self { name, skip })
     }
+}
+
+/// Field-level `#[js_export(rename = "..")]` inside a `#[js_export]` struct or enum.
+struct FieldExportAttr {
+    rename: Option<(Span, String)>,
+}
+
+impl Parse for FieldExportAttr {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut rename = None;
+        for entry in Punctuated::<ExportEntry, Token![,]>::parse_terminated(input)? {
+            match entry {
+                ExportEntry::Rename(span, value) => {
+                    if rename.is_some() {
+                        return Err(syn::Error::new(
+                            span,
+                            "duplicate `rename` in field `#[js_export(..)]`",
+                        ));
+                    }
+                    validate_js_field_ident(&value, span)?;
+                    rename = Some((span, value));
+                }
+                ExportEntry::Name(span, _) => {
+                    return Err(syn::Error::new(
+                        span,
+                        "use `#[js_export(rename = \"..\")]` on struct/enum fields",
+                    ));
+                }
+                ExportEntry::Raw(span)
+                | ExportEntry::Crate(span, _)
+                | ExportEntry::Chunk(span, _)
+                | ExportEntry::Role(span, _)
+                | ExportEntry::RenameAll(span, _)
+                | ExportEntry::Skip(span) => {
+                    return Err(syn::Error::new(
+                        span,
+                        "only `rename = \"..\"` is supported on struct/enum field `#[js_export(..)]`",
+                    ));
+                }
+            }
+        }
+        Ok(Self { rename })
+    }
+}
+
+/// Validates that `name` is a legal JavaScript object property identifier for a struct/enum field.
+fn validate_js_field_ident(name: &str, span: Span) -> syn::Result<()> {
+    if name.is_empty() {
+        return Err(syn::Error::new(
+            span,
+            "`rename` in `#[js_export(rename = \"..\")]` must not be empty",
+        ));
+    }
+    if !is_js_ident(name) {
+        return Err(syn::Error::new(
+            span,
+            format!(
+                "`{name}` is not a valid JavaScript property identifier: it must start with an \
+                 ASCII letter, `_`, or `$`, and contain only ASCII alphanumerics, `_`, or `$`"
+            ),
+        ));
+    }
+    if matches!(name, "TAG" | "__proto__") {
+        return Err(syn::Error::new(
+            span,
+            format!("`{name}` is reserved and cannot be used as a `#[js_export]` field name"),
+        ));
+    }
+    Ok(())
 }
 
 /// Validates that `name` is a legal JavaScript top-level identifier (for exports and class names).
@@ -512,17 +608,18 @@ fn is_js_reserved_word(name: &str) -> bool {
     JS_RESERVED_WORDS.binary_search(&name).is_ok()
 }
 
-/// Entry point for `#[js_export]` supporting `fn`, `async fn`, `struct`, and inherent `impl`.
+/// Entry point for `#[js_export]` supporting `fn`, `async fn`, `struct`, `enum`, and inherent `impl`.
 pub(crate) fn expand_export(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let args: ExportAttr = syn::parse2(attr)?;
     let parsed: Item = syn::parse2(item)?;
     match parsed {
         Item::Fn(function) => expand_export_fn(&args, function),
         Item::Struct(item_struct) => expand_export_struct(&args, item_struct),
+        Item::Enum(item_enum) => expand_export_enum(&args, item_enum),
         Item::Impl(item_impl) => expand_export_impl(&args, item_impl),
         other => Err(syn::Error::new(
             other.span(),
-            "`#[js_export]` can only be applied to functions, structs, or inherent `impl` blocks",
+            "`#[js_export]` can only be applied to functions, structs, enums, or inherent `impl` blocks",
         )),
     }
 }
@@ -814,8 +911,130 @@ fn expand_export_async_fn(args: &ExportAttr, function: ItemFn) -> syn::Result<To
     })
 }
 
-/// Expands `#[js_export]` on a `struct` definition (pass-through marker for class symmetry).
-fn expand_export_struct(args: &ExportAttr, item_struct: ItemStruct) -> syn::Result<TokenStream> {
+/// Removes and parses an optional field-level `#[js_export(rename = "..")]` attribute.
+fn take_field_export_attr(attrs: &mut Vec<Attribute>) -> syn::Result<Option<(Span, String)>> {
+    let mut found: Option<(Span, String)> = None;
+    let mut kept = Vec::with_capacity(attrs.len());
+    for attr in attrs.drain(..) {
+        let is_js_export = attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "js_export");
+        if !is_js_export {
+            kept.push(attr);
+            continue;
+        }
+        if found.is_some() {
+            return Err(syn::Error::new(
+                attr.span(),
+                "duplicate `#[js_export]` attribute on field",
+            ));
+        }
+        let parsed = attr.parse_args::<FieldExportAttr>()?;
+        let Some(rename) = parsed.rename else {
+            return Err(syn::Error::new(
+                attr.span(),
+                "field `#[js_export(..)]` requires `rename = \"..\"`",
+            ));
+        };
+        found = Some(rename);
+    }
+    *attrs = kept;
+    Ok(found)
+}
+
+/// Processes `#[js_export(rename = "..")]` and `rename_all` across a named field list, returning
+/// `(key, js_name)` entries for any fields whose JS name differs from the Rust field name.
+fn collect_renamed_fields(
+    fields: &mut Fields,
+    variant_prefix: Option<&str>,
+    rename_all: Option<RenameRule>,
+    out: &mut Vec<(String, String)>,
+) -> syn::Result<bool> {
+    let mut had_named = false;
+    match fields {
+        Fields::Named(named) => {
+            had_named = !named.named.is_empty();
+            let mut seen_js_names = BTreeSet::new();
+            for field in &mut named.named {
+                let explicit = take_field_export_attr(&mut field.attrs)?;
+                let ident = field
+                    .ident
+                    .as_ref()
+                    .expect("named struct/variant field has ident");
+                let raw_name = ident.to_string();
+                let rust_name = raw_name.strip_prefix("r#").unwrap_or(&raw_name);
+                let (js_name, span) = match explicit {
+                    Some((span, custom)) => (custom, span),
+                    None => match rename_all {
+                        Some(rule) => (rule.apply(rust_name), ident.span()),
+                        None => (rust_name.to_owned(), ident.span()),
+                    },
+                };
+                if rename_all.is_some() || js_name != rust_name {
+                    validate_js_field_ident(&js_name, span)?;
+                }
+                if !seen_js_names.insert(js_name.clone()) {
+                    return Err(syn::Error::new(
+                        span,
+                        format!("duplicate JavaScript property name `{js_name}` after renaming"),
+                    ));
+                }
+                if js_name != rust_name {
+                    let key = match variant_prefix {
+                        Some(variant) => format!("{variant}.{rust_name}"),
+                        None => rust_name.to_owned(),
+                    };
+                    out.push((key, js_name));
+                }
+            }
+        }
+        Fields::Unnamed(unnamed) => {
+            for field in &mut unnamed.unnamed {
+                if let Some((span, _)) = take_field_export_attr(&mut field.attrs)? {
+                    return Err(syn::Error::new(
+                        span,
+                        "`#[js_export(rename = \"..\")]` is only supported on named fields",
+                    ));
+                }
+            }
+        }
+        Fields::Unit => {}
+    }
+    Ok(had_named)
+}
+
+/// Emits the hidden `__MIRES_EXPORT_FIELDS` inherent associated constant when `entries` is non-empty.
+fn emit_export_fields_const(
+    ident: &Ident,
+    generics: &Generics,
+    entries: &[(String, String)],
+) -> TokenStream {
+    if entries.is_empty() {
+        return TokenStream::new();
+    }
+    let pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let encoded = encode_export_fields(&pairs);
+    let const_ident = Ident::new(EXPORT_FIELDS_CONST_NAME, Span::call_site());
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    quote! {
+        #[doc(hidden)]
+        #[allow(dead_code, reason = "queried by rustc_codegen_mires for JS field names")]
+        impl #impl_generics #ident #ty_generics #where_clause {
+            pub const #const_ident: &'static str = #encoded;
+        }
+    }
+}
+
+/// Expands `#[js_export]` on a `struct` definition (pass-through marker + optional JS field renames).
+fn expand_export_struct(
+    args: &ExportAttr,
+    mut item_struct: ItemStruct,
+) -> syn::Result<TokenStream> {
     if let Some(raw_span) = args.raw {
         return Err(syn::Error::new(
             raw_span,
@@ -825,19 +1044,72 @@ fn expand_export_struct(args: &ExportAttr, item_struct: ItemStruct) -> syn::Resu
     if let Some((chunk_span, _)) = &args.chunk {
         return Err(syn::Error::new(
             *chunk_span,
-            "`chunk` is not supported on `#[js_export]` structs",
-        ));
-    }
-    if let Some((rename_span, _)) = &args.rename_all {
-        return Err(syn::Error::new(
-            *rename_span,
-            "`rename_all` is not supported on `#[js_export]` structs",
+            "`chunk` is not supported on `#[js_export]` structs (place `chunk` on the `impl` or \
+             exported function instead)",
         ));
     }
     if args.name.is_none() {
         validate_js_export_ident(&item_struct.ident.to_string(), item_struct.ident.span())?;
     }
-    Ok(quote! { #item_struct })
+    let rename_all = args.rename_all.map(|(_, rule)| rule);
+    let mut renamed = Vec::new();
+    let had_named =
+        collect_renamed_fields(&mut item_struct.fields, None, rename_all, &mut renamed)?;
+    if let (Some((rename_span, _)), false) = (&args.rename_all, had_named) {
+        return Err(syn::Error::new(
+            *rename_span,
+            "`rename_all` on a `struct` requires named fields",
+        ));
+    }
+    let fields_const =
+        emit_export_fields_const(&item_struct.ident, &item_struct.generics, &renamed);
+    Ok(quote! {
+        #item_struct
+        #fields_const
+    })
+}
+
+/// Expands `#[js_export]` on an `enum` definition (optional JS field renames on struct variants).
+fn expand_export_enum(args: &ExportAttr, mut item_enum: ItemEnum) -> syn::Result<TokenStream> {
+    if let Some(raw_span) = args.raw {
+        return Err(syn::Error::new(
+            raw_span,
+            "`#[js_export(raw)]` cannot be used on `enum` definitions",
+        ));
+    }
+    if let Some((chunk_span, _)) = &args.chunk {
+        return Err(syn::Error::new(
+            *chunk_span,
+            "`chunk` is not supported on `#[js_export]` enums",
+        ));
+    }
+    if args.name.is_none() {
+        validate_js_export_ident(&item_enum.ident.to_string(), item_enum.ident.span())?;
+    }
+    let rename_all = args.rename_all.map(|(_, rule)| rule);
+    let mut renamed = Vec::new();
+    let mut had_named = false;
+    for variant in &mut item_enum.variants {
+        let variant_name = variant.ident.to_string();
+        let variant_clean = variant_name.strip_prefix("r#").unwrap_or(&variant_name);
+        had_named |= collect_renamed_fields(
+            &mut variant.fields,
+            Some(variant_clean),
+            rename_all,
+            &mut renamed,
+        )?;
+    }
+    if let (Some((rename_span, _)), false) = (&args.rename_all, had_named) {
+        return Err(syn::Error::new(
+            *rename_span,
+            "`rename_all` on an `enum` requires at least one struct variant with named fields",
+        ));
+    }
+    let fields_const = emit_export_fields_const(&item_enum.ident, &item_enum.generics, &renamed);
+    Ok(quote! {
+        #item_enum
+        #fields_const
+    })
 }
 
 /// How an exported `impl` method returns a newly boxed class handle, if at all.
@@ -865,6 +1137,7 @@ struct ClassContext<'a> {
     self_ty: &'a Type,
     rt: &'a TokenStream,
     rename_all: Option<RenameRule>,
+    export_section: &'a str,
 }
 
 /// Expands `#[js_export]` on an inherent `impl` block into a JS class wrapper table on `cfg(mires)`.
@@ -873,12 +1146,6 @@ fn expand_export_impl(args: &ExportAttr, mut item_impl: ItemImpl) -> syn::Result
         return Err(syn::Error::new(
             raw_span,
             "`#[js_export(raw)]` cannot be used on `impl` blocks",
-        ));
-    }
-    if let Some((chunk_span, _)) = &args.chunk {
-        return Err(syn::Error::new(
-            *chunk_span,
-            "`chunk` is not supported on `#[js_export] impl` blocks",
         ));
     }
     if item_impl.trait_.is_some() {
@@ -906,12 +1173,16 @@ fn expand_export_impl(args: &ExportAttr, mut item_impl: ItemImpl) -> syn::Result
     };
 
     let rt = rt_support_path(args.crate_path.as_ref());
+    let export_section = args
+        .export_link_section()
+        .unwrap_or_else(|| EXPORT_MARSHAL_SECTION.to_owned());
     let ctx = ClassContext {
         class_name: &class_name,
         self_ident: &self_ident,
         self_ty: &self_ty,
         rt: &rt,
         rename_all: args.rename_all.map(|(_, rule)| rule),
+        export_section: &export_section,
     };
     let mut seen_exports = BTreeSet::new();
     let drop_export_name = format!("__mires_cls${class_name}$__drop");
@@ -957,7 +1228,7 @@ fn expand_export_impl(args: &ExportAttr, mut item_impl: ItemImpl) -> syn::Result
             #[cfg(mires)]
             const _: () = {
                 #[unsafe(export_name = #drop_export_name)]
-                #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+                #[unsafe(link_section = #export_section)]
                 fn __mires_cls_drop(__mires_self: *mut #self_ty) {
                     #rt::class_handle::drop_raw(__mires_self);
                 }
@@ -1151,6 +1422,7 @@ fn build_class_method_wrapper(
     let wrapper_ident = format_ident!("__mires_cls_m_{idx}");
     let self_ty = ctx.self_ty;
     let rt = ctx.rt;
+    let export_section = ctx.export_section;
     let generics = &method.sig.generics;
     let where_clause = &method.sig.generics.where_clause;
     let wrapper_params = &prepared.wrapper_params;
@@ -1163,7 +1435,7 @@ fn build_class_method_wrapper(
         | ClassMethodKind::StaticCtor(CtorReturn::Direct) => quote! {
             #(#docs)*
             #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+            #[unsafe(link_section = #export_section)]
             fn #wrapper_ident #generics (#(#wrapper_params),*) -> *mut #self_ty #where_clause {
                 #rt::class_handle::into_raw(<#self_ty>::#method_ident(#(#call_args),*))
             }
@@ -1172,7 +1444,7 @@ fn build_class_method_wrapper(
         | ClassMethodKind::StaticCtor(CtorReturn::Fallible(ret_ty)) => quote! {
             #(#docs)*
             #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+            #[unsafe(link_section = #export_section)]
             fn #wrapper_ident #generics (#(#wrapper_params),*) -> #ret_ty #where_clause {
                 ::core::result::Result::map(
                     <#self_ty>::#method_ident(#(#call_args),*),
@@ -1183,7 +1455,7 @@ fn build_class_method_wrapper(
         ClassMethodKind::Ref => quote! {
             #(#docs)*
             #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+            #[unsafe(link_section = #export_section)]
             fn #wrapper_ident #generics (
                 __mires_self: *mut #self_ty #(, #wrapper_params)*
             ) #sub_output #where_clause {
@@ -1195,7 +1467,7 @@ fn build_class_method_wrapper(
         ClassMethodKind::Mut => quote! {
             #(#docs)*
             #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+            #[unsafe(link_section = #export_section)]
             fn #wrapper_ident #generics (
                 __mires_self: *mut #self_ty #(, #wrapper_params)*
             ) #sub_output #where_clause {
@@ -1207,7 +1479,7 @@ fn build_class_method_wrapper(
         ClassMethodKind::Owned => quote! {
             #(#docs)*
             #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+            #[unsafe(link_section = #export_section)]
             fn #wrapper_ident #generics (
                 __mires_self: *mut #self_ty #(, #wrapper_params)*
             ) #sub_output #where_clause {
@@ -1219,7 +1491,7 @@ fn build_class_method_wrapper(
         ClassMethodKind::Static => quote! {
             #(#docs)*
             #[unsafe(export_name = #export_name)]
-            #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+            #[unsafe(link_section = #export_section)]
             fn #wrapper_ident #generics (#(#wrapper_params),*) #sub_output #where_clause {
                 <#self_ty>::#method_ident(#(#call_args),*)
             }
@@ -1241,7 +1513,7 @@ fn build_class_method_wrapper(
 
                     #(#docs)*
                     #[unsafe(export_name = #export_name)]
-                    #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+                    #[unsafe(link_section = #export_section)]
                     fn #wrapper_ident(
                         __mires_self: *mut #self_ty #(, #wrapper_params)*
                     ) -> #rt::TypedPromise<#ret_ty> {
@@ -1264,7 +1536,7 @@ fn build_class_method_wrapper(
 
                     #(#docs)*
                     #[unsafe(export_name = #export_name)]
-                    #[unsafe(link_section = #EXPORT_MARSHAL_SECTION)]
+                    #[unsafe(link_section = #export_section)]
                     fn #wrapper_ident(#(#wrapper_params),*) -> #rt::TypedPromise<#ret_ty> {
                         #rt::TypedPromise::from_future(async move {
                             ::core::result::Result::Ok(#out_ident(
@@ -1760,14 +2032,29 @@ mod tests {
                 "`chunk` is not supported on `#[js_export]` structs",
             ),
             (
-                r#"chunk = "island""#,
-                "impl Foo {}",
-                "`chunk` is not supported on `#[js_export] impl` blocks",
+                r#"rename_all = "camelCase""#,
+                "pub struct Foo;",
+                "`rename_all` on a `struct` requires named fields",
             ),
             (
                 r#"rename_all = "camelCase""#,
-                "pub struct Foo;",
-                "`rename_all` is not supported on `#[js_export]` structs",
+                "pub enum Kind { A, B }",
+                "`rename_all` on an `enum` requires at least one struct variant with named fields",
+            ),
+            (
+                "",
+                r#"pub struct Bad(#[js_export(rename = "x")] i32);"#,
+                "only supported on named fields",
+            ),
+            (
+                r#"rename_all = "camelCase""#,
+                "pub struct Clash { foo_bar: i32, fooBar: i32 }",
+                "duplicate JavaScript property name `fooBar`",
+            ),
+            (
+                "",
+                r#"pub struct TagField { #[js_export(rename = "TAG")] x: i32 }"#,
+                "`TAG` is reserved",
             ),
             (
                 "skip",
@@ -1806,8 +2093,8 @@ mod tests {
             ),
             (
                 "",
-                "pub enum Kind { A, B }",
-                "only be applied to functions, structs, or inherent `impl`",
+                "pub trait NotSupported {}",
+                "only be applied to functions, structs, enums, or inherent `impl`",
             ),
         ] {
             let err = expand_str(attr, item).unwrap_err();
@@ -2035,6 +2322,70 @@ mod tests {
                 "< Session > :: flush_and_close (__mires_owned , reason . as_str ()) . await"
             ),
             "{expanded}"
+        );
+    }
+
+    #[test]
+    fn struct_and_enum_rename_all_and_field_rename_emit_export_fields_const() {
+        let props = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+            pub struct CounterProps<T> {
+                pub initial_count: i32,
+                #[js_export(rename = "type")]
+                pub kind: String,
+                pub on_click: Option<T>,
+                pub plain: bool,
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(!props.contains("# [js_export"), "{props}");
+        assert!(props.contains("pub const __MIRES_EXPORT_FIELDS"), "{props}");
+        assert!(
+            props.contains("initial_count=initialCount\\nkind=type\\non_click=onClick"),
+            "{props}"
+        );
+        assert!(props.contains("impl < T > CounterProps < T >"), "{props}");
+
+        let events = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+            pub enum UiEvent {
+                Reset,
+                Click {
+                    client_x: f64,
+                    #[js_export(rename = "y")]
+                    client_y: f64,
+                },
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(!events.contains("# [js_export"), "{events}");
+        assert!(
+            events.contains("Click.client_x=clientX\\nClick.client_y=y"),
+            "{events}"
+        );
+
+        let chunked_cls = expand_str(
+            r#"chunk = "widget", role = "island", rename_all = "camelCase""#,
+            r#"
+            impl Widget {
+                pub fn new() -> Self { Self }
+                pub fn bump_count(&mut self) -> i32 { 1 }
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(
+            chunked_cls
+                .contains(r#"unsafe (link_section = "rcgjs.export.v1.chunk.island.widget")"#),
+            "{chunked_cls}"
+        );
+        assert!(
+            !chunked_cls.contains(r#"unsafe (link_section = "rcgjs.export.v1")"#),
+            "every class helper must inherit the chunk section:\n{chunked_cls}"
         );
     }
 }

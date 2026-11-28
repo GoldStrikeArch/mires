@@ -317,11 +317,14 @@ fn resolve_effective_opts(
 
     let mut chunks = opts.chunks.clone();
     let mut roles: BTreeMap<String, EntryRole> = opts.chunk_roles.iter().cloned().collect();
-    let mut by_name: BTreeMap<String, (String, bool)> = opts
-        .chunks
+    let explicit_roles: BTreeSet<String> = opts
+        .chunk_roles
         .iter()
-        .map(|(name, entry)| (name.clone(), (entry.clone(), true)))
+        .map(|(name, _)| name.clone())
         .collect();
+    let explicit_by_name: BTreeMap<String, String> = opts.chunks.iter().cloned().collect();
+    let mut seen_pairs: BTreeSet<(String, String)> = opts.chunks.iter().cloned().collect();
+    let mut discovered_roles: BTreeMap<String, (EntryRole, String)> = BTreeMap::new();
 
     let mut discovered: Vec<(&str, &str, EntryRole)> = table
         .values()
@@ -346,27 +349,36 @@ fn resolve_effective_opts(
             had_error = true;
             continue;
         }
-        if let Some((existing_entry, is_explicit)) = by_name.get(chunk_name) {
+        if let Some(existing_entry) = explicit_by_name.get(chunk_name) {
             if existing_entry == entry_name {
                 roles.entry(chunk_name.to_owned()).or_insert(role);
-            } else if *is_explicit {
+            } else {
                 dcx.err(format!(
                     "chunk `{chunk_name}` is pinned to `{existing_entry}` by \
                      `-Cllvm-args=js-chunk`, conflicting with attribute-discovered chunk \
                      `{chunk_name}` on `{entry_name}`"
                 ));
                 had_error = true;
-            } else {
-                dcx.err(format!(
-                    "attribute-discovered chunk `{chunk_name}` is claimed by multiple exported \
-                     items: `{existing_entry}` and `{entry_name}`"
-                ));
-                had_error = true;
             }
             continue;
         }
-        by_name.insert(chunk_name.to_owned(), (entry_name.to_owned(), false));
-        chunks.push((chunk_name.to_owned(), entry_name.to_owned()));
+        if let Some((prev_role, prev_entry)) = discovered_roles.get(chunk_name) {
+            if *prev_role != role && !explicit_roles.contains(chunk_name) {
+                dcx.err(format!(
+                    "attribute-discovered chunk `{chunk_name}` has conflicting roles: \
+                     `{prev_entry}` declares `{}` while `{entry_name}` declares `{}`",
+                    prev_role.as_str(),
+                    role.as_str(),
+                ));
+                had_error = true;
+                continue;
+            }
+        } else {
+            discovered_roles.insert(chunk_name.to_owned(), (role, entry_name.to_owned()));
+        }
+        if seen_pairs.insert((chunk_name.to_owned(), entry_name.to_owned())) {
+            chunks.push((chunk_name.to_owned(), entry_name.to_owned()));
+        }
         roles.entry(chunk_name.to_owned()).or_insert(role);
     }
 
@@ -1414,7 +1426,7 @@ fn print_units_with_opts(
         // rather than emitted: nothing about `text` changes, which is why `js-dts` is not an
         // emit-affecting option.
         if let (true, Some(path)) = (opts.dts, &unit.path) {
-            let path = path.with_extension("d.ts");
+            let path = dts_path_for(path);
             let contents = crate::dts::module_dts(&unit.label, &unit.items);
             if let Err(err) = fs::write(&path, contents.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", path.display()));
@@ -1564,11 +1576,7 @@ fn artifact_records(
             path.with_file_name(format!("{file}.map")),
             ArtifactKind::SourceMap,
         ),
-        (
-            opts.dts,
-            path.with_extension("d.ts"),
-            ArtifactKind::Declarations,
-        ),
+        (opts.dts, dts_path_for(path), ArtifactKind::Declarations),
     ] {
         if !enabled {
             continue;
@@ -2455,13 +2463,21 @@ fn reach_from(
 // Chunks
 // -------------------------------------------------------------------------------------------
 
-/// One requested chunk and what its entry point reaches.
+/// Declaration sidecar path for a printed program or chunk (`*.mjs` → `*.d.mts`, else `*.d.ts`).
+fn dts_path_for(program_path: &Path) -> PathBuf {
+    match program_path.extension().and_then(|ext| ext.to_str()) {
+        Some("mjs") => program_path.with_extension("d.mts"),
+        _ => program_path.with_extension("d.ts"),
+    }
+}
+
+/// One requested chunk and what its entry points reach.
 struct ChunkPlan<'a> {
     /// The name the chunk is requested, written and served under.
     name: &'a str,
-    /// The item the chunk exists to hold, which is never moved into the shared chunk.
-    root: &'a JsName,
-    /// Every item the entry point reaches, and which item first reached each one.
+    /// The items the chunk exists to hold, none of which are moved into the shared chunk.
+    roots: Vec<&'a JsName>,
+    /// Every item the entry points reach, and which item first reached each one.
     reachable: Vec<JsName>,
     parents: HashMap<JsName, JsName>,
 }
@@ -2498,25 +2514,41 @@ fn write_chunks(
     deployment: &mut ArtifactManifest,
     wide_byte_views: bool,
 ) {
-    let mut plans: Vec<ChunkPlan<'_>> = Vec::with_capacity(opts.chunks.len());
+    let mut grouped: Vec<(&str, Vec<&JsName>)> = Vec::new();
+    let mut chunk_indices: HashMap<&str, usize> = HashMap::new();
+    let mut missing = false;
     for (name, entry) in &opts.chunks {
         let Some(root) = entry_item(table, entry) else {
             dcx.err(format!(
                 "`-Cllvm-args=js-chunk={name}:{entry}` names no item in this program; the entry \
                  point of a chunk is an exported item's name, spelled exactly"
             ));
+            missing = true;
             continue;
         };
-        let (reachable, parents) = reach_from(table, std::slice::from_ref(root));
+        if let Some(&idx) = chunk_indices.get(name.as_str()) {
+            if !grouped[idx].1.contains(&root) {
+                grouped[idx].1.push(root);
+            }
+        } else {
+            chunk_indices.insert(name.as_str(), grouped.len());
+            grouped.push((name.as_str(), vec![root]));
+        }
+    }
+    if missing {
+        return;
+    }
+
+    let mut plans: Vec<ChunkPlan<'_>> = Vec::with_capacity(grouped.len());
+    for (name, roots) in grouped {
+        let owned_roots: Vec<JsName> = roots.iter().map(|r| (*r).clone()).collect();
+        let (reachable, parents) = reach_from(table, &owned_roots);
         plans.push(ChunkPlan {
             name,
-            root,
+            roots,
             reachable,
             parents,
         });
-    }
-    if plans.len() != opts.chunks.len() {
-        return;
     }
 
     // Rule 1 comes last so that an entry another chunk also reaches stays in its own chunk; the
@@ -2538,7 +2570,9 @@ fn write_chunks(
         }
     }
     for (index, plan) in plans.iter().enumerate() {
-        owner.insert(plan.root, index);
+        for &root in &plan.roots {
+            owner.insert(root, index);
+        }
     }
 
     // Zombies once each, reported by the first chunk that reaches the item, so that the chain
@@ -2616,12 +2650,13 @@ fn write_chunks(
         .map(|placed| statics::initialize_cycles(dcx, placed))
         .collect();
 
+    let chunk_ext = opts.chunk_ext.js_ext();
     // The synthesized imports and the stubs are owned here, because a unit borrows its items.
     let crossings: Vec<Vec<LinkItem>> = imported
         .iter()
         .map(|from| {
             from.iter()
-                .map(|(at, names)| cross_chunk_import(label(*at), names))
+                .map(|(at, names)| cross_chunk_import(label(*at), chunk_ext, names))
                 .collect()
         })
         .collect();
@@ -2642,11 +2677,13 @@ fn write_chunks(
         items.extend(stubs[at].iter());
         units.push(Unit {
             label: label(at).to_owned(),
-            path: Some(path.with_file_name(format!("{}.js", label(at)))),
+            path: Some(path.with_file_name(format!("{}.{chunk_ext}", label(at)))),
             items,
             exports: exported[at].clone(),
             entry: if opts.chunk_registry {
-                plans.get(at).map(|plan| plan.root.as_str())
+                plans
+                    .get(at)
+                    .and_then(|plan| plan.roots.first().map(|root| root.as_str()))
             } else {
                 None
             },
@@ -2665,11 +2702,19 @@ fn write_chunks(
             dcx.err(format!("error writing `{}`: {err}", path.display()));
         }
         deployment.artifacts.extend(printed.artifacts);
-        let roots = plans
+        let roots: BTreeMap<String, String> = plans
             .iter()
             .find(|plan| plan.name == unit.label)
-            .and_then(|plan| table.get(plan.root))
-            .map(|root| BTreeMap::from([(root.name.to_string(), root_identity(root))]))
+            .map(|plan| {
+                plan.roots
+                    .iter()
+                    .filter_map(|&root| {
+                        table
+                            .get(root)
+                            .map(|item| (item.name.to_string(), root_identity(item)))
+                    })
+                    .collect()
+            })
             .unwrap_or_default();
         let role = if unit.label == opts.shared_chunk {
             EntryRole::Shared
@@ -2714,8 +2759,8 @@ fn entry_item<'a>(table: &'a BTreeMap<JsName, LinkItem>, entry: &str) -> Option<
 ///
 /// The names are the items' own long ones. The item rename is a text pass that runs over this
 /// declaration like any other, so both ends of the import come out spelled the same way.
-fn cross_chunk_import(chunk: &str, names: &BTreeSet<&str>) -> LinkItem {
-    let source = format!("./{chunk}.js");
+fn cross_chunk_import(chunk: &str, ext: &str, names: &BTreeSet<&str>) -> LinkItem {
+    let source = format!("./{chunk}.{ext}");
     let named: Vec<(String, String)> = names
         .iter()
         .map(|name| ((*name).to_owned(), (*name).to_owned()))
@@ -4398,7 +4443,8 @@ assert.strictEqual(get_drops(), 2);
         assert!(resolve_effective_opts(&dcx, &shared_clash_opts, &table).is_none());
         assert_eq!(dcx.errors(), 1);
 
-        // 7. Two different exported items claiming the same discovered chunk name errors.
+        // 7. Two different exported items claiming the same discovered chunk name with conflicting
+        //    roles errors.
         let mut dup_table = table.clone();
         dup_table
             .get_mut(&JsName::new("run_worker".to_owned()))
@@ -4408,6 +4454,58 @@ assert.strictEqual(get_drops(), 2);
         let dcx = Sink::new();
         assert!(resolve_effective_opts(&dcx, &esm_opts, &dup_table).is_none());
         assert_eq!(dcx.errors(), 1);
+
+        // 8. Two different exported items claiming the same discovered chunk name with the SAME
+        //    role group cleanly into one chunk, and `ChunkExt::Mjs` emits `.mjs` + `.d.mts`.
+        let mut multi_table = table.clone();
+        multi_table
+            .get_mut(&JsName::new("run_worker".to_owned()))
+            .unwrap()
+            .linkage = Linkage::exported("run_worker".to_owned())
+            .with_chunk("counter".to_owned(), EntryRole::Island);
+        let mjs_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            dts: true,
+            discover_chunks: DiscoverChunks::Auto,
+            chunk_ext: crate::opts::ChunkExt::Mjs,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let eff = resolve_effective_opts(&dcx, &mjs_opts, &multi_table).expect("multi-root chunk");
+        assert_eq!(dcx.errors(), 0);
+        assert_eq!(eff.chunks.len(), 2);
+        let mjs_dir = dir.join("mjs");
+        fs::create_dir_all(&mjs_dir).unwrap();
+        let mut mjs_deployment = ArtifactManifest {
+            schema: ARTIFACT_SCHEMA,
+            object_format: FORMAT_VERSION,
+            jir_schema: crate::jir::JIR_SCHEMA,
+            semantic_policy: "faithful".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::new(),
+            artifacts: BTreeMap::new(),
+        };
+        write_chunks(
+            &dcx,
+            &eff,
+            &BTreeMap::new(),
+            &multi_table,
+            &mjs_dir.join("app.mjs"),
+            &mut mjs_deployment,
+            false,
+        );
+        assert_eq!(dcx.errors(), 0);
+        assert!(mjs_dir.join("counter.mjs").exists());
+        assert!(mjs_dir.join("counter.d.mts").exists());
+        assert_eq!(mjs_deployment.entries["counter"].program, "counter.mjs");
+        assert_eq!(mjs_deployment.entries["counter"].roots.len(), 2);
+        assert_eq!(
+            mjs_deployment.artifacts["counter.mjs"]
+                .declarations
+                .as_deref(),
+            Some("counter.d.mts")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

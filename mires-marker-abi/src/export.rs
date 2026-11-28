@@ -17,6 +17,11 @@ pub const EXPORT_OUT_SECTION: &str = "rcgjs.export.out.v1";
 /// across crate boundaries to `backend/src/dts.rs`.
 pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
 
+/// Hidden associated constant name emitted by `#[js_export(rename_all = "..")]` / field-level
+/// `#[js_export(rename = "..")]` on structs and enums to convey JavaScript property names across
+/// crate boundaries to `backend/src/{naming,value,const_raw,dts}.rs`.
+pub const EXPORT_FIELDS_CONST_NAME: &str = "__MIRES_EXPORT_FIELDS";
+
 /// Deployment role declared on an attribute-discovered chunk entry point.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum ChunkRole {
@@ -134,9 +139,95 @@ fn parse_role_and_name(rest: &str) -> Option<ChunkSpec> {
     })
 }
 
+/// Encodes `(key, js_name)` field-rename pairs for [`EXPORT_FIELDS_CONST_NAME`].
+///
+/// Struct entries use `key = rust_field`; enum struct-variant entries use
+/// `key = "{VariantName}.{rust_field}"`.
+#[must_use]
+pub fn encode_export_fields(entries: &[(&str, &str)]) -> String {
+    let mut out = String::new();
+    for (idx, (key, js_name)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(js_name);
+    }
+    out
+}
+
+/// Looks up the JavaScript property name for `rust_field` inside an [`EXPORT_FIELDS_CONST_NAME`]
+/// table encoded by [`encode_export_fields`].
+///
+/// Pass `variant = None` for structs and `variant = Some(variant_name)` for enum struct variants.
+#[must_use]
+pub fn lookup_export_field<'a>(
+    encoded: &'a str,
+    variant: Option<&str>,
+    rust_field: &str,
+) -> Option<&'a str> {
+    for line in encoded.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        let matched = match variant {
+            Some(v) => key
+                .split_once('.')
+                .is_some_and(|(lhs, rhs)| lhs == v && rhs == rust_field),
+            None => key == rust_field,
+        };
+        if matched {
+            return Some(value);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn round_trips_export_fields_for_structs_and_enums() {
+        let struct_enc =
+            encode_export_fields(&[("initial_count", "initialCount"), ("on_click", "onClick")]);
+        assert_eq!(
+            lookup_export_field(&struct_enc, None, "initial_count"),
+            Some("initialCount")
+        );
+        assert_eq!(
+            lookup_export_field(&struct_enc, None, "on_click"),
+            Some("onClick")
+        );
+        assert_eq!(lookup_export_field(&struct_enc, None, "missing"), None);
+        assert_eq!(
+            lookup_export_field(&struct_enc, Some("Variant"), "initial_count"),
+            None
+        );
+
+        let enum_enc = encode_export_fields(&[
+            ("Click.client_x", "clientX"),
+            ("Click.client_y", "clientY"),
+            ("Input.new_value", "value"),
+        ]);
+        assert_eq!(
+            lookup_export_field(&enum_enc, Some("Click"), "client_x"),
+            Some("clientX")
+        );
+        assert_eq!(
+            lookup_export_field(&enum_enc, Some("Input"), "new_value"),
+            Some("value")
+        );
+        assert_eq!(
+            lookup_export_field(&enum_enc, Some("Click"), "new_value"),
+            None
+        );
+        assert_eq!(lookup_export_field(&enum_enc, None, "client_x"), None);
+    }
 
     #[test]
     fn round_trips_all_export_section_shapes() {

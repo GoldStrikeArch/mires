@@ -28,6 +28,7 @@
 //! -Cllvm-args=js-chunk-shared=... a chunk name       where two chunks' common items go
 //! -Cllvm-args=js-chunk-registry=off on|off           register each chunk's entry for a loader
 //! -Cllvm-args=js-discover-chunks=auto auto|on|off    discover `#[js_export(chunk = ...)]` splits
+//! -Cllvm-args=js-chunk-ext=js      js|mjs            file extension for split chunks (.js/.d.ts or .mjs/.d.mts)
 //! -Cllvm-args=js-opt=off          off|report|on      whole-program optimizer mode
 //! -Cllvm-args=js-opt-passes=all   a comma list       developer-only optimizer pass mask
 //! -Cllvm-args=js-opt-warnings=on  on|off             warn for reachable workspace misses
@@ -555,6 +556,45 @@ impl DiscoverChunks {
     }
 }
 
+/// File extension used for code-split chunks (`js-chunk-ext`).
+///
+/// Link-only: determines chunk filenames (`<name>.js` + `<name>.d.ts` vs `<name>.mjs` +
+/// `<name>.d.mts`) and cross-chunk import specifiers (`./shared.js` vs `./shared.mjs`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum ChunkExt {
+    #[default]
+    Js,
+    Mjs,
+}
+
+impl ChunkExt {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Js => "js",
+            Self::Mjs => "mjs",
+        }
+    }
+
+    pub const fn js_ext(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub const fn dts_ext(self) -> &'static str {
+        match self {
+            Self::Js => "d.ts",
+            Self::Mjs => "d.mts",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "js" => Some(Self::Js),
+            "mjs" => Some(Self::Mjs),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Opts {
     pub names: NameStyle,
@@ -600,6 +640,9 @@ pub struct Opts {
     /// Whether the linker auto-discovers `#[js_export(chunk = "...")]` splits. Link-only.
     #[serde(default)]
     pub discover_chunks: DiscoverChunks,
+    /// File extension for emitted code-split chunks (`.js`/`.d.ts` vs `.mjs`/`.d.mts`). Link-only.
+    #[serde(default)]
+    pub chunk_ext: ChunkExt,
     /// Whether the link step writes a `.d.ts` beside each output file. See `dts.rs`.
     ///
     /// NOT emit affecting: it is synthesized at the link step from what the object files already
@@ -714,6 +757,7 @@ impl Default for Opts {
             shared_chunk: "shared".to_owned(),
             chunk_registry: false,
             discover_chunks: DiscoverChunks::Auto,
+            chunk_ext: ChunkExt::Js,
             optimizer: OptimizerMode::Off,
             optimizer_passes: OptimizerPassMask::default(),
             optimization_warnings: true,
@@ -991,6 +1035,10 @@ fn parse_flag(arg: &str, opts: &mut Opts, dcx: &dyn Diagnostics) {
         "js-discover-chunks" => match value.and_then(DiscoverChunks::parse) {
             Some(mode) => opts.discover_chunks = mode,
             None => bad_value(dcx, key, value, "auto`, `on`, `off"),
+        },
+        "js-chunk-ext" => match value.and_then(ChunkExt::parse) {
+            Some(ext) => opts.chunk_ext = ext,
+            None => bad_value(dcx, key, value, "js`, `mjs"),
         },
         "js-opt" => match value.and_then(OptimizerMode::parse) {
             Some(mode) => opts.optimizer = mode,
