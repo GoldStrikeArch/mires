@@ -9,10 +9,10 @@ outcome must match native `cargo test` test-for-test.
 
 | Suite | Location | What It Tests |
 |---|---|---|
-| **`coretests`** | [`oracle/coretests/`](coretests/) | Real upstream `$SYSROOT/lib/rustlib/src/rust/library/coretests/tests/` modules compiled unmodified via symlinks (1,746 tests in `dev`, 1,745 in `release-balanced`, 0 `release_skipped_modules`); skipped modules/tests are explicitly tracked in [`coretests/skiplist.json`](coretests/skiplist.json). |
-| **`alloctests`** | [`oracle/alloctests/`](alloctests/) | Real upstream `$SYSROOT/lib/rustlib/src/rust/library/alloctests/tests/` modules compiled unmodified via symlinks (646 tests in both `dev` and `release-balanced`, 0 `release_skipped_modules`, 0 skips in `boxed` and `vec_deque`); skipped modules/tests are explicitly tracked in [`alloctests/skiplist.json`](alloctests/skiplist.json). |
+| **`coretests`** | [`oracle/coretests/`](coretests/) | Real upstream `$SYSROOT/lib/rustlib/src/rust/library/coretests/tests/` modules compiled unmodified via symlinks (1,746 tests in `dev`, 1,745 in `release-balanced` and `release-speed`, 0 `release_skipped_modules`); skipped modules/tests are explicitly tracked in [`coretests/skiplist.json`](coretests/skiplist.json). |
+| **`alloctests`** | [`oracle/alloctests/`](alloctests/) | Real upstream `$SYSROOT/lib/rustlib/src/rust/library/alloctests/tests/` modules compiled unmodified via symlinks (646 tests across `dev`, `release-balanced`, and `release-speed`, 0 `release_skipped_modules`, 0 skips in `boxed` and `vec_deque`); skipped modules/tests are explicitly tracked in [`alloctests/skiplist.json`](alloctests/skiplist.json). |
 | **`rustc-ui`** | [`oracle/rustc-ui/`](rustc-ui/) | 52 curated `rustc/tests/ui`-style `run-pass` differential tests covering pattern matching, niches, closures, `dyn Trait` & supertrait upcasting, `Rc<str>`/`Arc<str>`, `Drop` & `catch_unwind`, `async` pollers, interior mutability, slices/`str`, collections (`BinaryHeap`, `BTreeMap`, `LinkedList`, `VecDeque`), const eval, and generics. |
-| **`crates`** | [`oracle/crates/`](crates/) | 40 popular pure-Rust `crates.io` crates (`adler2`, `aes`, `ahash`, `base64`, `bitflags`, `blake3`, `brotli`, `bytes`, `chacha20`, `crc32fast`, `csv`, `earcutr`, `flate2`, `fnv`, `hex`, `hkdf`, `hmac`, `itertools`, `lz4_flex`, `md-5`, `miniz_oxide`, `nom`, `num-bigint`, `ordered-float`, `percent-encoding`, `petgraph`, `pulldown-cmark`, `quick-xml`, `regex-lite`, `roxmltree`, `rust_decimal`, `rustc-hash`, `semver`, `serde`/`serde_json`, `sha1`, `sha2`, `smallvec`, `unicode-ident`, `url`, `uuid`) pinned in `oracle/crates/Cargo.lock` (80 tests × 2 profiles). |
+| **`crates`** | [`oracle/crates/`](crates/) | 40 popular pure-Rust `crates.io` crates (`adler2`, `aes`, `ahash`, `base64`, `bitflags`, `blake3`, `brotli`, `bytes`, `chacha20`, `crc32fast`, `csv`, `earcutr`, `flate2`, `fnv`, `hex`, `hkdf`, `hmac`, `itertools`, `lz4_flex`, `md-5`, `miniz_oxide`, `nom`, `num-bigint`, `ordered-float`, `percent-encoding`, `petgraph`, `pulldown-cmark`, `quick-xml`, `regex-lite`, `roxmltree`, `rust_decimal`, `rustc-hash`, `semver`, `serde`/`serde_json`, `sha1`, `sha2`, `smallvec`, `unicode-ident`, `url`, `uuid`) pinned in `oracle/crates/Cargo.lock` (80 tests × 3 profiles). |
 
 Compiler bugs and lowering limits uncovered while building and expanding the
 oracle are catalogued with minimal repros in
@@ -37,19 +37,25 @@ node oracle/run-oracle.mjs --tier fast
 ```
 
 Run the **full tier** (designed for scheduled daily CI — runs ALL `coretests`,
-`alloctests`, `rustc-ui`, and ALL 40 `crates.io` crates in BOTH `dev` AND
-`release-balanced` profiles — **5,047 tests**, 100% differential parity):
+`alloctests`, `rustc-ui`, and ALL 40 `crates.io` crates across `dev`,
+`release-balanced`, AND `release-speed` profiles with `RCGJS_WITNESS_CHECK=1`
+enabled by default — **7,570 tests**, 100% differential parity):
 
 ```bash
 node oracle/run-oracle.mjs --tier full
 ```
 
-You can also filter to specific suites or profiles:
+You can also filter to specific suites or profiles (`dev`, `release-balanced`, `release-speed`):
 
 ```bash
 node oracle/run-oracle.mjs --tier full --only coretests,alloctests
 node oracle/run-oracle.mjs --tier full --only crates --profiles dev
+node oracle/run-oracle.mjs --tier full --profiles release-speed
 ```
+
+Optimizer proof witness verification (`RCGJS_WITNESS_CHECK=1`) is enabled by
+default in `oracle/run-oracle.mjs` and `.github/workflows/oracle.yml` so every
+differential oracle run replays optimizer witnesses across every linked binary.
 
 ## Outputs
 

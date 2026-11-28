@@ -24,6 +24,7 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const ALL_SUITES = ["rustc-ui", "coretests", "alloctests", "crates"];
+const VALID_PROFILES = ["dev", "release-balanced", "release-speed"];
 const FAST_CRATES = [
   "serde_json",
   "base64",
@@ -120,7 +121,7 @@ function parseArgs(argv) {
 Options:
   --tier <fast|full>         Oracle tier (default: fast)
   --only <s1,s2,...>         Subset of suites: ${ALL_SUITES.join(",")}
-  --profiles <p1,p2>         Profiles: dev, release-balanced
+  --profiles <p1,p2,...>     Profiles: ${VALID_PROFILES.join(", ")}
   --out-dir <path>           Output directory (default: build/oracle)
   --cargo-mires <path>       Path to cargo-mires binary
   -v, --verbose              Stream full cargo-mires output
@@ -140,10 +141,13 @@ Options:
       throw new Error(`Unknown suite '${s}'; valid suites: ${ALL_SUITES.join(", ")}`);
     }
   }
-  const selectedProfiles = profiles ?? (tier === "full" ? ["dev", "release-balanced"] : ["dev"]);
+  const selectedProfiles =
+    profiles ?? (tier === "full" ? ["dev", "release-balanced", "release-speed"] : ["dev"]);
   for (const p of selectedProfiles) {
-    if (p !== "dev" && p !== "release-balanced") {
-      throw new Error(`Unsupported profile '${p}'; expected 'dev' or 'release-balanced'`);
+    if (!VALID_PROFILES.includes(p)) {
+      throw new Error(
+        `Unsupported profile '${p}'; expected one of: ${VALID_PROFILES.join(", ")}`,
+      );
     }
   }
 
@@ -216,7 +220,8 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     );
   }
 
-  const isRelease = profile === "release-balanced";
+  const isRelease = profile === "release-balanced" || profile === "release-speed";
+  const isReleaseSpeed = profile === "release-speed";
   const pkgDir = path.join(workDir, `coretests-${tier}-${profile}`);
   fs.rmSync(pkgDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
@@ -248,7 +253,10 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     fs.writeFileSync(path.join(shardDir, "main.rs"), headerText + body + "\n");
   }
 
-  const releaseSkipped = new Set(Object.keys(skiplist.release_skipped_modules ?? {}));
+  const releaseSkipped = new Set([
+    ...Object.keys(skiplist.release_skipped_modules ?? {}),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_modules ?? {}) : []),
+  ]);
   const rawTopMods =
     tier === "fast" ? skiplist.fast_tier_modules : skiplist.enabled_top_level_modules;
   const topMods = isRelease
@@ -295,7 +303,7 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
   if (tier === "fast") {
     writeShard("core_fast", topMods.map((m) => `mod ${m};`).join("\n"));
   } else if (isRelease) {
-    // In release-balanced, shard modules into parallel binaries so jsc-link runs
+    // In release profiles, shard modules into parallel binaries so jsc-link runs
     // concurrently across CPU cores. Name the chunk containing `any` `coretests`
     // so `any::dyn_type_name`'s expected crate path matches native rustc unmodified.
     const chunkSize = 4;
@@ -451,6 +459,7 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
   const allSkippedTests = [
     ...Object.keys(skiplist.skipped_tests),
     ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
   ];
   const skipTests =
     tier === "fast"
@@ -493,7 +502,8 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
     );
   }
 
-  const isRelease = profile === "release-balanced";
+  const isRelease = profile === "release-balanced" || profile === "release-speed";
+  const isReleaseSpeed = profile === "release-speed";
   const pkgDir = path.join(workDir, `alloctests-${tier}-${profile}`);
   fs.rmSync(pkgDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
@@ -522,7 +532,10 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
     "",
   ].join("\n");
 
-  const releaseSkipped = new Set(Object.keys(skiplist.release_skipped_modules ?? {}));
+  const releaseSkipped = new Set([
+    ...Object.keys(skiplist.release_skipped_modules ?? {}),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_modules ?? {}) : []),
+  ]);
   const rawMods =
     tier === "fast" ? skiplist.fast_tier_modules : skiplist.enabled_modules;
   const topMods = isRelease
@@ -545,7 +558,12 @@ function generateAlloctestsHarness(workDir, sysroot, tier, profile) {
     );
   }
 
-  const skipTests = Object.keys(skiplist.skipped_tests).filter((t) =>
+  const allSkippedTests = [
+    ...Object.keys(skiplist.skipped_tests),
+    ...(isRelease ? Object.keys(skiplist.release_skipped_tests ?? {}) : []),
+    ...(isReleaseSpeed ? Object.keys(skiplist.release_speed_skipped_tests ?? {}) : []),
+  ];
+  const skipTests = allSkippedTests.filter((t) =>
     topMods.some((m) => t.startsWith(`${m}::`)),
   );
 
@@ -637,7 +655,9 @@ function runCargoMiresDiff({
     REPO_ROOT,
   ];
   if (profile === "release-balanced") {
-    args.push("--release");
+    args.push("--profile", "release-balanced");
+  } else if (profile === "release-speed") {
+    args.push("--profile", "release-speed");
   }
   args.push(...extraCargoArgs);
   if (harnessArgs.length > 0) {
@@ -646,6 +666,7 @@ function runCargoMiresDiff({
 
   const env = { ...process.env };
   delete env.CARGO_INCREMENTAL;
+  env.RCGJS_WITNESS_CHECK = env.RCGJS_WITNESS_CHECK ?? "1";
 
   const started = Date.now();
   const res = spawnSync(cargoMires, args, {
@@ -682,7 +703,7 @@ function renderScorecard(receipt) {
   lines.push(`# Mires Continuous Differential Oracle Scorecard`);
   lines.push("");
   lines.push(
-    `- **Tier**: \`${receipt.tier}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
+    `- **Tier**: \`${receipt.tier}\` | **Witness**: \`${receipt.witnessCheck}\` | **Toolchain**: \`${receipt.rustcVersion}\` | **Node**: \`${receipt.nodeVersion}\` | **Commit**: \`${receipt.gitSha}\``,
   );
   lines.push(
     `- **Overall**: ${receipt.allPassed ? "**PASS (100% differential parity)**" : "**FAIL**"} — **${receipt.totals.passed} passed**, ${receipt.totals.failed} failed, ${receipt.totals.ignored} ignored across ${receipt.runs.length} suite×profile runs (${formatDuration(receipt.totals.durationMs)})`,
@@ -753,8 +774,9 @@ function main() {
   const runs = [];
   const overallStart = Date.now();
 
+  const witnessEnv = process.env.RCGJS_WITNESS_CHECK ?? "1";
   console.log(
-    `==> Mires Differential Oracle (tier=${opts.tier}, suites=${opts.suites.join(",")}, profiles=${opts.profiles.join(",")})`,
+    `==> Mires Differential Oracle (tier=${opts.tier}, suites=${opts.suites.join(",")}, profiles=${opts.profiles.join(",")}, witness=${witnessEnv})`,
   );
 
   // Generate per-profile upstream harnesses lazily inside the loop.
@@ -770,7 +792,7 @@ function main() {
         res = runCargoMiresDiff({
           cargoMires: opts.cargoMires,
           manifestPath: path.join(__dirname, "rustc-ui", "Cargo.toml"),
-          targetDir: path.join(workDir, "target-rustc-ui"),
+          targetDir: path.join(workDir, `target-rustc-ui-${profile}`),
           profile,
           extraCargoArgs: ["--tests"],
           verbose: opts.verbose,
@@ -828,7 +850,7 @@ function main() {
         res = runCargoMiresDiff({
           cargoMires: opts.cargoMires,
           manifestPath: path.join(__dirname, "crates", "Cargo.toml"),
-          targetDir: path.join(workDir, "target-crates"),
+          targetDir: path.join(workDir, `target-crates-${profile}`),
           profile,
           extraCargoArgs,
           verbose: opts.verbose,
@@ -854,6 +876,7 @@ function main() {
     schemaVersion: 1,
     timestamp: new Date().toISOString(),
     tier: opts.tier,
+    witnessCheck: witnessEnv,
     gitSha: getGitSha(),
     rustcVersion: getRustcVersion(),
     nodeVersion: process.version,
