@@ -1,0 +1,793 @@
+{
+  "schemaVersion": 1,
+  "description": "Pinned upstream crates.io unit and integration test suites executed unmodified via `cargo mires test --diff`.",
+  "lockfileSource": "oracle/crates/Cargo.lock",
+  "crates": [
+    {
+      "name": "adler2",
+      "version": "2.0.1",
+      "category": "checksum",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "aho-corasick",
+      "version": "1.1.5",
+      "category": "search",
+      "tier": "full",
+      "weight": 115,
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "packed::vector::tests_aarch64_neon": "Host-arch-specific #[cfg(target_arch = \"aarch64\")] NEON SIMD tests absent on wasm32/mires32-unwind.",
+        "packed::vector::tests_x86_64_ssse3": "Host-arch-specific #[cfg(target_arch = \"x86_64\")] SSSE3 SIMD tests absent on wasm32/mires32-unwind.",
+        "packed::vector::tests_x86_64_avx2": "Host-arch-specific #[cfg(target_arch = \"x86_64\")] AVX2 SIMD tests absent on wasm32/mires32-unwind."
+      }
+    },
+    {
+      "name": "arraydeque",
+      "version": "0.5.1",
+      "category": "collections",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "base64",
+      "version": "0.22.1",
+      "category": "encoding",
+      "tier": "full",
+      "lib": false,
+      "tests": ["encode"],
+      "dropDevDeps": ["rand"],
+      "notes": "Lib tests require rstest/rstest_reuse and tests/tests.rs requires rand (getrandom on wasm32); tests/encode.rs is pure Rust.",
+      "skippedTests": {}
+    },
+    {
+      "name": "bincode",
+      "version": "1.3.3",
+      "category": "serialization",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "notes": "tests/test.rs requires serde_bytes (not in oracle/crates/Cargo.lock).",
+      "skippedTests": {}
+    },
+    {
+      "name": "bitflags",
+      "version": "2.13.2",
+      "category": "data-structures",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skipProfiles": ["release-balanced", "release-speed"],
+      "skipProfilesReason": "Compiler ICE under -C opt-level=3 in rustc_codegen_mires::unwind_check::reject_unwind_crossing_calls (Failed to normalize FnDef(core::panicking::assert_failed, [Flags::Bits, Flags::Bits])).",
+      "skippedTests": {}
+    },
+    {
+      "name": "bytes",
+      "version": "1.12.2",
+      "category": "buffers",
+      "tier": "fast",
+      "lib": true,
+      "tests": [
+        "test_buf",
+        "test_buf_mut",
+        "test_bytes",
+        "test_chain",
+        "test_iter",
+        "test_limit",
+        "test_reader",
+        "test_take",
+        "test_writer"
+      ],
+      "notes": "Excludes test_serde (needs serde_test), test_bytes_vec_alloc (oversized static LEDGER constant), test_bytes_odd_alloc (mires-std System::alloc recursion with custom #[global_allocator]), and test_debug (1 test hitting Bytes::from(Vec) low-bit pointer tagging).",
+      "skippedTests": {
+        "buf::buf_impl::tests::sign_extend_more_than_eight_bytes_panics_in_debug": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
+        "copy_to_bytes": "Compiler/runtime limit: Bytes::from(Vec)/BytesMut::freeze tags bit 0 (KIND_VEC) on raw pointers, stripping JS heap block provenance on dealloc.",
+        "test_bytes_mut_reuse": "Compiler/runtime limit: Bytes::from(Vec)/BytesMut::freeze low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "advance_vec": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "arc_is_unique": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "freeze_after_advance": "Compiler/runtime limit: BytesMut::freeze low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "freeze_clone_unique": "Compiler/runtime limit: BytesMut::freeze low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "owned_buf_sharing": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
+        "owned_buf_slicing": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
+        "owned_dropped_exactly_once": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
+        "owned_into_vec": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
+        "owned_is_unique_always_false": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
+        "owned_safe_drop_on_as_ref_panic": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
+        "owned_to_mut": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
+        "owned_to_vec": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
+        "shared_is_unique": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "slice_empty_addr": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "split_off_empty_addr": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "split_to_1": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "split_to_empty_addr": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "stress": "Gated on #[cfg(not(target_arch = \"wasm32\"))] (uses multi-threaded std::thread::spawn).",
+        "test_bytes_capacity_len": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "test_bytes_into_vec_promotable_even": "Compiler/runtime limit: Bytes checks LSB alignment (ptr as usize & 1 == 0) and untags pointer.",
+        "test_bytesmut_from_bytes_": "Compiler/runtime limit: Bytes checks LSB alignment (ptr as usize & 1 == 0) for promotable even-pointer path.",
+        "vec_is_unique": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "chain_get_bytes": "Compiler/runtime limit: copy_to_bytes/BytesMut::freeze low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "collect_two_bufs": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
+        "take_chunks_vectored": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc."
+      }
+    },
+    {
+      "name": "ciborium-io",
+      "version": "0.2.2",
+      "category": "serialization",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "ciborium-ll",
+      "version": "0.2.2",
+      "category": "serialization",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "cobs",
+      "version": "0.3.0",
+      "category": "encoding",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "notes": "tests/tests.rs requires quickcheck.",
+      "skippedTests": {}
+    },
+    {
+      "name": "constant_time_eq",
+      "version": "0.6.2",
+      "category": "crypto",
+      "tier": "full",
+      "lib": true,
+      "tests": ["exhaustive"],
+      "skippedTests": {
+        "dit::tests::dit_is_restored_after_with_dit": "Host-arch-specific #[cfg(target_arch = \"aarch64\")] ARM64 DIT hardware register test."
+      }
+    },
+    {
+      "name": "crc32fast",
+      "version": "1.5.6",
+      "category": "checksum",
+      "tier": "full",
+      "lib": false,
+      "tests": ["exhaustive"],
+      "dropDevDeps": ["rand"],
+      "notes": "Lib tests require quickcheck; tests/exhaustive.rs is pure Rust.",
+      "skippedTests": {}
+    },
+    {
+      "name": "csv",
+      "version": "1.4.0",
+      "category": "parsing",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "notes": "tests/tests.rs spawns subprocesses via std::process::Command (absent on mires32-unwind); lib contains 141 unit tests.",
+      "skippedTests": {}
+    },
+    {
+      "name": "earcutr",
+      "version": "0.4.3",
+      "category": "geometry",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "notes": "tests/integration_test.rs loads JSON fixtures via std::fs (unsupported on JS targets); lib contains 27 unit tests.",
+      "skippedTests": {}
+    },
+    {
+      "name": "either",
+      "version": "1.19.0",
+      "category": "utilities",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "flate2",
+      "version": "1.1.11",
+      "category": "compression",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "capabilities",
+        "early-flush",
+        "empty-read",
+        "gunzip",
+        "gzip-read-errors",
+        "write-after-finish",
+        "zero-write",
+        "zlib-rs-uninit"
+      ],
+      "noDefaultFeatures": true,
+      "features": ["rust_backend"],
+      "dropDevDeps": ["rand"],
+      "notes": "Lib tests use quickcheck/rand and partial-write uses rand.",
+      "skippedTests": {
+        "test_extract_success": "Reads .gz fixture files via std::fs (filesystem operations are unsupported on JS targets)."
+      }
+    },
+    {
+      "name": "globset",
+      "version": "0.4.22",
+      "category": "search",
+      "tier": "full",
+      "weight": 70,
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "glob::tests::matchbackslash7": "Gated on #[cfg(unix)] (present on macOS/Linux host, absent on mires32-unwind target_os=\"unknown\").",
+        "glob::tests::matchbackslash8": "Gated on #[cfg(not(unix))]; assumes Windows backslash path separator while mires-std uses '/'.",
+        "glob::tests::matchslash2": "Assumes Windows backslash separator when cfg(not(unix)) while mires-std std::path uses '/'.",
+        "glob::tests::matchslash5": "Assumes Windows backslash separator when cfg(not(unix)) while mires-std std::path uses '/'.",
+        "pathutil::tests::normal3": "Assumes Windows backslash normalization when cfg(not(unix)) while mires-std uses '/'.",
+        "pathutil::tests::normal4": "Assumes Windows backslash normalization when cfg(not(unix)) while mires-std uses '/'."
+      }
+    },
+    {
+      "name": "hashbrown",
+      "version": "0.15.5",
+      "category": "collections",
+      "tier": "full",
+      "lib": false,
+      "tests": ["equivalent_trait", "hasher"],
+      "dropDevDeps": ["rand"],
+      "notes": "Lib tests use rand + std::thread::scope; tests/set.rs uses rand; tests/rayon.rs uses rayon; tests/serde.rs uses serde_test.",
+      "skippedTests": {}
+    },
+    {
+      "name": "hashlink",
+      "version": "0.10.0",
+      "category": "collections",
+      "tier": "full",
+      "lib": true,
+      "tests": ["linked_hash_map", "linked_hash_set", "lru_cache"],
+      "notes": "tests/serde.rs requires serde_test.",
+      "skippedTests": {}
+    },
+    {
+      "name": "hex",
+      "version": "0.4.3",
+      "category": "encoding",
+      "tier": "full",
+      "lib": false,
+      "tests": ["serde"],
+      "features": ["serde"],
+      "notes": "Lib tests require pretty_assertions; tests/version-number.rs requires version-sync.",
+      "skippedTests": {}
+    },
+    {
+      "name": "indexmap",
+      "version": "2.14.2",
+      "category": "collections",
+      "tier": "fast",
+      "lib": true,
+      "tests": ["equivalent_trait", "macros_full_path", "tests"],
+      "notes": "tests/quick.rs requires quickcheck.",
+      "skippedTests": {
+        "map::tests::disjoint_indices_mut_empty": "Compiler bug: zero-length array [usize; 0]::map / Result<[(&u32, &mut u32); 0], _> panics at runtime.",
+        "map::tests::disjoint_mut_empty_param": "Compiler bug: zero-length array [usize; 0]::map in get_disjoint_mut([]) panics at runtime.",
+        "map::tests::partial_eq_and_eq": "Compiler/runtime bug: heap block retype error (4-byte elements read as 8-byte ones) during IndexMap clone/swap_remove/PartialEq.",
+        "set::tests::partial_eq_and_eq": "Compiler/runtime bug: heap block retype error (4-byte elements read as 8-byte ones) during IndexSet clone/swap_remove/PartialEq."
+      }
+    },
+    {
+      "name": "itertools",
+      "version": "0.14.0",
+      "category": "iterators",
+      "tier": "full",
+      "lib": true,
+      "tests": [
+        "adaptors_no_collect",
+        "flatten_ok",
+        "laziness",
+        "macros_hygiene",
+        "merge_join",
+        "peeking_take_while",
+        "test_core",
+        "tuples",
+        "zip"
+      ],
+      "dropDevDeps": ["rand"],
+      "notes": "Excludes quick/specializations/test_std (require quickcheck, paste, permutohedron).",
+      "skippedTests": {
+        "next_array::test::tracked_drop": "Compiler bug: ArrayBuilder<[MaybeUninit<T>; N]> partial drop_in_place / assume_init mismatch.",
+        "next_array": "Compiler bug: next_array() ArrayBuilder<[MaybeUninit<T>; N]> returns wrong value / drop mismatch."
+      }
+    },
+    {
+      "name": "itoa",
+      "version": "1.0.19",
+      "category": "formatting",
+      "tier": "full",
+      "lib": true,
+      "tests": ["test"],
+      "skippedTests": {}
+    },
+    {
+      "name": "litemap",
+      "version": "0.8.3",
+      "category": "collections",
+      "tier": "full",
+      "lib": false,
+      "tests": ["serde", "store"],
+      "features": ["alloc", "serde", "testing"],
+      "dropDevDeps": ["rand"],
+      "dropOptDeps": ["databake", "yoke"],
+      "notes": "Lib tests use rand::rng() (getrandom on wasm32); tests/rkyv.rs requires rkyv.",
+      "skippedTests": {}
+    },
+    {
+      "name": "memo-map",
+      "version": "0.3.4",
+      "category": "collections",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "miniz_oxide",
+      "version": "0.8.9",
+      "category": "compression",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "dropOptDeps": ["rustc-std-workspace-core", "rustc-std-workspace-alloc", "compiler_builtins"],
+      "clearFeatures": ["rustc-dep-of-std"],
+      "skippedTests": {}
+    },
+    {
+      "name": "nom",
+      "version": "8.0.0",
+      "category": "parsing",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "arithmetic",
+        "arithmetic_ast",
+        "css",
+        "escaped",
+        "float",
+        "fnmut",
+        "ini",
+        "ini_str",
+        "json",
+        "multiline"
+      ],
+      "notes": "Lib tests require proptest/doc-comment; expression_ast requires nom_language; overflow is 64-bit-only.",
+      "skippedTests": {
+        "json_whitespace": "Known &str subslice pointer subtraction limit (nom::Offset::offset computes sub.as_ptr() - base.as_ptr())."
+      },
+      "releaseSkippedTests": {
+        "test_escaped": "Release-mode compiler bug: &str constant/subslice pointer identity breaks under -C opt-level=3 (nom::Offset::offset panics 'failed to slice string').",
+        "json_array": "Release-mode compiler bug: &str constant/subslice pointer identity breaks under -C opt-level=3 (nom::Offset::offset panics 'failed to slice string').",
+        "json_object": "Release-mode compiler bug: &str constant/subslice pointer identity breaks under -C opt-level=3 (nom::Offset::offset panics 'failed to slice string')."
+      }
+    },
+    {
+      "name": "num-bigint",
+      "version": "0.4.8",
+      "category": "math",
+      "tier": "full",
+      "weight": 65,
+      "lib": true,
+      "tests": [
+        "bigint",
+        "bigint_bitwise",
+        "bigint_scalar",
+        "biguint",
+        "biguint_scalar",
+        "modpow",
+        "roots"
+      ],
+      "noDefaultFeatures": true,
+      "notes": "Built with --no-default-features (same as oracle/crates) because mires-std lacks inherent f64::cbrt used by num-integer's std feature.",
+      "skippedTests": {}
+    },
+    {
+      "name": "num-integer",
+      "version": "0.1.47",
+      "category": "math",
+      "tier": "full",
+      "lib": true,
+      "tests": ["average", "roots"],
+      "noDefaultFeatures": true,
+      "features": ["i128"],
+      "notes": "Built with --no-default-features --features i128 because mires-std lacks inherent f64::cbrt used under std feature.",
+      "skippedTests": {}
+    },
+    {
+      "name": "num-order",
+      "version": "1.2.0",
+      "category": "math",
+      "tier": "full",
+      "weight": 110,
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "num-traits",
+      "version": "0.2.19",
+      "category": "math",
+      "tier": "full",
+      "lib": true,
+      "tests": ["cast"],
+      "noDefaultFeatures": true,
+      "features": ["i128"],
+      "notes": "Built with --no-default-features --features i128 because mires-std lacks inherent f32/f64::abs_sub used by Float impls under std feature.",
+      "skippedTests": {
+        "clamp_max_nan_max": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
+        "clamp_min_nan_min": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
+        "clamp_nan_max": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
+        "clamp_nan_min": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
+        "clamp_nan_min_max": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
+        "float::tests::total_cmp": "Tests signaling vs quiet NaN bit payloads (0x7ff4... vs 0x7ff8...), which JS IEEE-754 Number canonicalizes."
+      }
+    },
+    {
+      "name": "ordered-float",
+      "version": "5.5.1",
+      "category": "math",
+      "tier": "full",
+      "lib": true,
+      "tests": ["evil", "test"],
+      "dropOptDeps": [
+        "arbitrary",
+        "borsh",
+        "bytemuck",
+        "derive-visitor",
+        "num-cmp",
+        "proptest",
+        "rand",
+        "randtest",
+        "rkyv_16",
+        "rkyv_32",
+        "rkyv_64",
+        "rkyv_ck",
+        "schemars",
+        "serde",
+        "speedy"
+      ],
+      "skippedTests": {}
+    },
+    {
+      "name": "percent-encoding",
+      "version": "2.3.2",
+      "category": "encoding",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "pest",
+      "version": "2.9.7",
+      "category": "parsing",
+      "tier": "full",
+      "lib": true,
+      "tests": ["calculator", "depth_limit", "json"],
+      "skippedTests": {
+        "iterators::pairs_builder::tests::tag_without_rule_panics": "Formatted #[should_panic(expected = \"before any rule\")] stripped by 0001-panic-without-formatting.patch."
+      },
+      "releaseSkippedTests": {
+        "error::tests::display_custom_span_": "Release-mode compiler bug: &str literal pointer identity (ptr::eq(start.input, end.input)) breaks under -C opt-level=3.",
+        "iterators::pairs_builder::tests::tokens_round_trip": "Release-mode compiler bug: &str literal pointer identity (ptr::eq(self.input, other.input)) breaks under -C opt-level=3.",
+        "iterators::tokens::tests::double_ended_iter_for_tokens": "Release-mode compiler bug: &str literal pointer identity (ptr::eq(self.input, other.input)) breaks under -C opt-level=3.",
+        "parser_state::test::call_limit_boundary": "Release-mode compiler bug: &str literal pointer identity breaks in Span::new under -C opt-level=3.",
+        "parser_state::test::call_limit_preserves_combinator_charges": "Release-mode compiler bug: &str literal pointer identity breaks in Span::new under -C opt-level=3.",
+        "position::tests::cmp": "Release-mode compiler bug: &str literal pointer identity (ptr::eq(self.input, other.input)) breaks in Position::cmp under -C opt-level=3.",
+        "span::tests::lines_ending_on_line_break": "Release-mode compiler bug: &str literal pointer identity breaks in Span::eq under -C opt-level=3.",
+        "span::tests::lines_of_empty_span": "Release-mode compiler bug: &str literal pointer identity breaks in Span::eq under -C opt-level=3.",
+        "span::tests::lines_span": "Release-mode compiler bug: &str literal pointer identity breaks in Span::eq under -C opt-level=3.",
+        "span::tests::merge_contiguous": "Release-mode compiler bug: &str literal pointer identity breaks in Span::merge under -C opt-level=3.",
+        "span::tests::merge_overlapping": "Release-mode compiler bug: &str literal pointer identity breaks in Span::merge under -C opt-level=3.",
+        "span::tests::split": "Release-mode compiler bug: &str literal pointer identity breaks in Span::split under -C opt-level=3."
+      }
+    },
+    {
+      "name": "petgraph",
+      "version": "0.7.1",
+      "category": "graphs",
+      "tier": "full",
+      "lib": false,
+      "tests": [
+        "adjacency_matrix",
+        "coloring",
+        "floyd_warshall",
+        "ford_fulkerson",
+        "graph6",
+        "k_shortest_path",
+        "matching",
+        "min_spanning_tree",
+        "operator",
+        "page_rank"
+      ],
+      "dropDevDeps": ["rand", "itertools"],
+      "notes": "Excludes lib/graph/iso/unionfind/graphmap/list/quickcheck/stable_graph (require itertools 0.12, rand 0.5, defmac, fxhash, or odds).",
+      "skippedTests": {}
+    },
+    {
+      "name": "postcard",
+      "version": "1.2.0",
+      "category": "serialization",
+      "tier": "full",
+      "lib": true,
+      "tests": ["accumulator", "char", "loopback", "max_size"],
+      "features": ["alloc"],
+      "dropOptDeps": ["crc", "defmt", "embedded-io", "embedded-io-04", "embedded-io-06", "embedded-io-async-06", "nalgebra"],
+      "notes": "Excludes tests/crc.rs (requires crc crate not in Cargo.lock).",
+      "skippedTests": {}
+    },
+    {
+      "name": "pulldown-cmark",
+      "version": "0.13.6",
+      "category": "markdown",
+      "tier": "fast",
+      "weight": 60,
+      "lib": true,
+      "tests": ["errors", "html", "lib", "serde"],
+      "noDefaultFeatures": true,
+      "features": ["html", "serde"],
+      "skippedTests": {
+        "parse::test::body_size": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "parse::test::node_size": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "strings::test_special_string::inlinestr_fits_twentytwo": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "strings::test_special_string::inlinestr_not_fits_twentythree": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit).",
+        "strings::test_special_string::small_boxed_str_clones_to_stack": "Gated on #[cfg(target_pointer_width = \"64\")] (mires32-unwind is 32-bit)."
+      }
+    },
+    {
+      "name": "pulldown-cmark-escape",
+      "version": "0.11.0",
+      "category": "markdown",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "regex-lite",
+      "version": "0.1.9",
+      "category": "regex",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "notes": "Integration tests require regex-test/anyhow (not in Cargo.lock).",
+      "skippedTests": {}
+    },
+    {
+      "name": "regex-syntax",
+      "version": "0.8.12",
+      "category": "regex",
+      "tier": "fast",
+      "weight": 65,
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "ast::tests::no_stack_overflow_on_drop": "Gated on #[cfg(any(unix, windows))] (uses std::thread::Builder::stack_size).",
+        "hir::tests::no_stack_overflow_on_drop": "Gated on #[cfg(any(unix, windows))] (uses std::thread::Builder::stack_size)."
+      }
+    },
+    {
+      "name": "rmp-serde",
+      "version": "1.3.1",
+      "category": "serialization",
+      "tier": "full",
+      "lib": false,
+      "tests": ["decode_derive", "encode_derive"],
+      "notes": "tests/{decode,encode}.rs require serde_bytes and tests/round.rs requires rmpv.",
+      "skippedTests": {}
+    },
+    {
+      "name": "roxmltree",
+      "version": "0.20.0",
+      "category": "xml",
+      "tier": "fast",
+      "lib": true,
+      "tests": ["api", "dom-api"],
+      "notes": "tests/ast.rs reads XML files from disk via std::fs (unsupported on JS targets).",
+      "skippedTests": {}
+    },
+    {
+      "name": "rust_decimal",
+      "version": "1.43.0",
+      "category": "math",
+      "tier": "full",
+      "lib": true,
+      "tests": ["decimal_tests"],
+      "noDefaultFeatures": true,
+      "features": ["std", "maths"],
+      "dropOptDeps": ["borsh", "rkyv", "postgres", "diesel", "tokio-postgres", "rand", "rand-0_9", "arbitrary", "rocket", "proptest"],
+      "skippedTests": {
+        "generated::": "CSV-backed generated tests call std::env::current_dir() + std::fs::File::open (unsupported on JS targets)."
+      }
+    },
+    {
+      "name": "rustc-hash",
+      "version": "2.1.3",
+      "category": "hashing",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "ryu",
+      "version": "1.0.23",
+      "category": "formatting",
+      "tier": "full",
+      "lib": true,
+      "tests": ["common_test", "d2s_intrinsics_test", "d2s_table_test"],
+      "dropDevDeps": ["rand", "rand_core", "rand_xorshift", "num_cpus"],
+      "notes": "tests/d2s_test.rs and tests/exhaustive.rs require rand/num_cpus.",
+      "skippedTests": {}
+    },
+    {
+      "name": "scopeguard",
+      "version": "1.2.0",
+      "category": "utilities",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "semver",
+      "version": "1.0.28",
+      "category": "parsing",
+      "tier": "fast",
+      "lib": true,
+      "tests": ["test_autotrait", "test_identifier", "test_version", "test_version_req"],
+      "skippedTests": {}
+    },
+    {
+      "name": "serde_json",
+      "version": "1.0.154",
+      "category": "serialization",
+      "tier": "fast",
+      "lib": false,
+      "tests": ["lexical", "map", "stream"],
+      "notes": "Other integration tests require indoc, automod, trybuild, ref-cast, or serde_bytes (not in Cargo.lock).",
+      "skippedTests": {}
+    },
+    {
+      "name": "shlex",
+      "version": "2.0.1",
+      "category": "parsing",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "simdutf8",
+      "version": "0.1.5",
+      "category": "encoding",
+      "tier": "full",
+      "lib": true,
+      "tests": ["tests"],
+      "skippedTests": {}
+    },
+    {
+      "name": "slab",
+      "version": "0.4.12",
+      "category": "collections",
+      "tier": "full",
+      "lib": true,
+      "tests": ["slab"],
+      "notes": "tests/serde.rs requires serde_test.",
+      "skippedTests": {
+        "double_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch.",
+        "invalid_remove_panics": "Formatted #[should_panic(expected = \"invalid key\")] stripped by 0001-panic-without-formatting.patch.",
+        "key_of_zst": "Compiler bug: Slab::key_of(&slab[second]) on ZST T=() loses slot offset in Entry::Occupied(()), panicking outside slab."
+      }
+    },
+    {
+      "name": "smallvec",
+      "version": "1.16.6",
+      "category": "collections",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "dropOptDeps": ["arbitrary", "malloc_size_of", "serde"],
+      "skippedTests": {
+        "tests::test_retain": "Compiler bug: SmallVec::retain panics in tests::test_retain (inline/spilled union ptr::copy_nonoverlapping + drop_in_place)."
+      },
+      "releaseSkippedTests": {
+        "tests::insert_many_panic::": "Release-mode compiler bug: SmallVec::insert_many catch_unwind / PanicGuard drop handling fails under -C opt-level=3 (passes 5/5 in dev)."
+      }
+    },
+    {
+      "name": "strsim",
+      "version": "0.11.1",
+      "category": "algorithms",
+      "tier": "full",
+      "lib": true,
+      "tests": ["lib"],
+      "skippedTests": {}
+    },
+    {
+      "name": "tinytemplate",
+      "version": "1.2.1",
+      "category": "templating",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "compiler::test::test_mismatched_blocks": "Known &str subslice pointer subtraction limit (tinytemplate error::get_offset computes target.as_ptr() as isize - source.as_ptr() as isize)."
+      },
+      "releaseSkippedTests": {
+        "compiler::test::test_diallows_unknown_block_type": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
+        "compiler::test::test_disallows_invalid_keywords": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
+        "compiler::test::test_parse_error_line_column_num": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
+        "compiler::test::test_parse_error_on_unclosed_if": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
+        "compiler::test::test_unclosed_tags": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
+        "template::test::test_unknown": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev)."
+      }
+    },
+    {
+      "name": "typenum",
+      "version": "1.20.1",
+      "category": "type-level",
+      "tier": "full",
+      "lib": true,
+      "tests": ["generated"],
+      "skippedTests": {}
+    },
+    {
+      "name": "ucd-trie",
+      "version": "0.1.8",
+      "category": "unicode",
+      "tier": "full",
+      "weight": 135,
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "unicase",
+      "version": "2.10.0",
+      "category": "unicode",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "utf8_iter",
+      "version": "1.1.0",
+      "category": "encoding",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
+      "name": "yaml-rust2",
+      "version": "0.10.4",
+      "category": "parsing",
+      "tier": "full",
+      "lib": true,
+      "tests": ["basic", "emitter", "scanner", "spec_test", "test_round_trip"],
+      "notes": "tests/quickcheck.rs requires quickcheck and tests/yaml-test-suite.rs requires libtest-mimic.",
+      "skippedTests": {
+        "yaml::test::test_read_bom": "Compiler/runtime bug: encoding_rs calls slice::as_chunks::<16>() on flat &[u8], aborted by __rt.chunk_slice.",
+        "yaml::test::test_read_trap": "Compiler/runtime bug: encoding_rs calls slice::as_chunks::<16>() on flat &[u8], aborted by __rt.chunk_slice."
+      }
+    }
+  ]
+}
