@@ -684,6 +684,19 @@ impl<'a> JsCx<'a> {
         vtable: rcgjs_object::jir::StrId,
         depth: u32,
     ) -> Res<Expr> {
+        let meta_name = self.interns.str(vtable).unwrap_or("").to_owned();
+        if meta_name.is_empty() {
+            return Err(decline(
+                OpClass::Constant,
+                "a `dyn` constant has an empty vtable name",
+            ));
+        }
+        // A bare vtable pointer constant (`GlobalAlloc::VTable`, e.g. `DynMetadata<dyn Trait>`
+        // from `const { ptr::metadata(...) }`, `TypeId::trait_info_of`, or `ThinBox`'s static
+        // ZST header) encodes `data = ConstTree::Unit` and lowers directly to the vtable binding.
+        if matches!(data, ConstTree::Unit) {
+            return Ok(jsast::id(meta_name));
+        }
         let ptr_expr = match data {
             ConstTree::Reference(inner) => {
                 let value = self.const_expr_at(inner, concrete, depth + 1)?;
@@ -723,13 +736,6 @@ impl<'a> JsCx<'a> {
                 ));
             }
         };
-        let meta_name = self.interns.str(vtable).unwrap_or("").to_owned();
-        if meta_name.is_empty() {
-            return Err(decline(
-                OpClass::Constant,
-                "a `dyn` constant has an empty vtable name",
-            ));
-        }
         Ok(ptr::fat_dyn(ptr_expr, jsast::id(meta_name)))
     }
 

@@ -1652,17 +1652,23 @@ impl Intrinsic<'_, '_> {
             "aggregate_raw_ptr" => self.aggregate_raw_ptr()?,
             "slice_get_unchecked" => self.slice_get_unchecked()?,
             "transmute" | "transmute_unchecked" => {
-                Outcome::Value(cx.transmute(self.arg_ty(0)?, self.ret_ty()?, self.arg(0)?)?)
+                let (from_ty, ret_ty, arg) = (self.arg_ty(0)?, self.ret_ty()?, self.arg(0)?);
+                if let Some(converted) = cx.try_transmute_byte_struct_ptr(from_ty, ret_ty, &arg) {
+                    Outcome::Value(converted)
+                } else {
+                    Outcome::Value(cx.transmute(from_ty, ret_ty, arg)?)
+                }
             }
             "offset" | "arith_offset" => match self.pointee_of(0)? {
                 None => self.not_a_pointer(name),
                 Some(pointee) => {
                     let (pointer, count) = (self.arg(0)?, self.arg(1)?);
-                    Outcome::Value(if name == "offset" {
-                        cx.ptr_add(pointee, pointer, count)
-                    } else {
-                        cx.ptr_wrapping_add(pointee, pointer, count)
-                    })
+                    Outcome::Value(cx.array_aware_ptr_offset(
+                        pointee,
+                        pointer,
+                        count,
+                        name == "arith_offset",
+                    ))
                 }
             },
             "ptr_offset_from" | "ptr_offset_from_unsigned" => match self.pointee_of(0)? {
@@ -2123,6 +2129,15 @@ impl Intrinsic<'_, '_> {
         let Some(pointee) = value::pointee_of(self.cx.table, pointer_ty) else {
             return Ok(self.unsupported("`aggregate_raw_ptr` did not return a pointer".to_owned()));
         };
+        if matches!(
+            value::kind(self.cx.table, pointee),
+            Some(TypeKind::Dynamic { .. })
+        ) {
+            return Ok(Outcome::Value(jsast::rt_call(
+                "dyn_from_raw",
+                vec![self.arg(0)?, self.arg(1)?],
+            )));
+        }
         Ok(Outcome::Value(self.cx.build_fat(
             pointee,
             value::is_mut_str_ptr(self.cx.table, pointer_ty),
