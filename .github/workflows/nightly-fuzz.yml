@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       seeds:
-        description: "Number of differential fuzz seeds to run across all profiles (default: 180)"
+        description: "Number of differential fuzz seeds to run across all profiles (default: 192)"
         required: false
-        default: "180"
+        default: "192"
         type: string
 
 concurrency:
@@ -51,7 +51,7 @@ jobs:
 
       - name: Run multi-profile differential fuzzer
         env:
-          FUZZ_SEEDS: ${{ inputs.seeds || '180' }}
+          FUZZ_SEEDS: ${{ inputs.seeds || '192' }}
         run: bash scripts/fuzz/run.sh "$FUZZ_SEEDS" --all-profiles --mir-inline -j 4
 
       - name: Upload failure logs and shrunk repros

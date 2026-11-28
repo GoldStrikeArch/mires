@@ -85,11 +85,15 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: bash scripts/build.sh --locked
       - run: cargo build --release --locked -p cargo-mires
-      - run: cargo test --workspace
       - run: cargo test -p mires-build --all-features
       - run: SKIP_BUILD=1 bash scripts/build_sysroot.sh
       - run: SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/build_sysroot.sh
       - run: SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/test.sh --require-core
+      - name: Run workspace tests with SSA corpus and witness replay
+        env:
+          RCGJS_SSA_FIXTURES_REQUIRED: "1"
+          RCGJS_WITNESS_CHECK: "1"
+        run: cargo test --workspace
       - name: Safe-Rust regression gates (known-gaps, round1-open, round2-open)
         run: |
           python3 scripts/check-known-gaps.py

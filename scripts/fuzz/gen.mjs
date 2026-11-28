@@ -2,7 +2,7 @@
 //
 // The wasm32-LLVM-vs-JS differential fuzzer's program generator.
 //
-//   node scripts/fuzz/gen.mjs <seed> [--family a|b|c|d|e|f] [--include-large-enums] > prog.rs
+//   node scripts/fuzz/gen.mjs <seed> [--family a|b|c|d|e|f|g|h] [--include-large-enums] > prog.rs
 //
 // Emits one self-contained `#![no_std]` `#![no_main]` crate in the shape of an
 // `examples/core-tests/` fixture: the same `extern "C"` print helpers, the same panic handler that
@@ -20,8 +20,8 @@
 // `minNum`/`maxNum` signed-zero tie-breaking. Panics are emitted on purpose in exactly one place:
 // the family `c` finale, where the program must abort on both sides after printing the same lines.
 //
-// THE SIX SEED FAMILIES
-// ---------------------
+// THE EIGHT SEED FAMILIES
+// -----------------------
 //   a  expanded arithmetic: ALL 12 integer widths (i8..i128, u8..u128, isize, usize) + f32 & f64
 //      (including -0.0, INFINITY, NEG_INFINITY, NAN, subnormals, to_bits/from_bits), wrapping /
 //      checked / saturating / overflowing ops, shifts, rotates, bit ops, casts, comparisons.
@@ -44,17 +44,27 @@
 //      & tight loops (i64_pair & bigint_props), multi-arm match & byte-delimiter scans
 //      (switch_lut & tag_encode), and UTF-8 &str/String with ASCII + multi-byte + 4-byte astral
 //      Unicode characters.
+//   g  stdlib collections, slices, atomics & memory primitives (`extern crate alloc`):
+//      Option::as_slice/as_mut_slice (NullNiche/SentinelNiche), array::each_ref/each_mut,
+//      slice::rotate_left/rotate_right on scalars & structs, VecDeque, BinaryHeap, LinkedList,
+//      String::retain on multi-byte UTF-8, AtomicBool/AtomicUsize inside structs, ManuallyDrop,
+//      MaybeUninit, and core::hint::select_unpredictable with Drop counters.
+//   h  trait objects, Rc<str>/Arc<str>, POD byte views, dyn upcasting & async pollers (`alloc`):
+//      supertrait dyn upcasting (&dyn / Box<dyn> / Rc<dyn>), Rc<str>/Arc<str>/Rc<[u8]>/Box<str>,
+//      nested zero-padding #[repr(C)] byte views via slice::from_raw_parts(_mut), Ipv6Addr,
+//      NonZero<char>, u32::from_ne_bytes, manual Future polling (async blocks + combinators with
+//      Waker::noop), and safe #[track_caller] forwarding chains across generics & trait methods.
 //
-// The family is chosen from `seed % 6` unless `--family` names one, so a run of N seeds covers all
-// six. Output is a pure function of (seed, family, flags): the same seed always produces the same
+// The family is chosen from `seed % 8` unless `--family` names one, so a run of N seeds covers all
+// eight. Output is a pure function of (seed, family, flags): the same seed always produces the same
 // file, which makes any reported mismatch reproducible from its seed alone.
 
-const FAMILIES = ['a', 'b', 'c', 'd', 'e', 'f']
+const FAMILIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
 
 const argv = process.argv.slice(2)
 const seed = Number(argv[0])
 if (!Number.isInteger(seed) || seed < 0) {
-  console.error('usage: gen.mjs <seed> [--family a|b|c|d|e|f] [--include-large-enums]')
+  console.error('usage: gen.mjs <seed> [--family a|b|c|d|e|f|g|h] [--include-large-enums]')
   process.exit(2)
 }
 
@@ -1331,6 +1341,844 @@ fn sparse_switch(k: i32) -> i32 {
   return { body: lines.join('\n'), items, abort: false, usesAlloc: true }
 }
 
+// ---------------------------------------------------------------------------- family g
+
+function familyG() {
+  const items = `
+use alloc::boxed::Box;
+use alloc::collections::{BinaryHeap, LinkedList, VecDeque};
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::cell::Cell;
+use core::hint::{black_box, select_unpredictable};
+use core::mem::{ManuallyDrop, MaybeUninit};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+#[derive(Clone, Copy, PartialEq)]
+struct RotEntry {
+    tag: u8,
+    key: u32,
+    delta: i32,
+    flag: bool,
+}
+
+#[inline(never)]
+fn touch_opt_i32(opt: &mut Option<i32>, add: i32) -> i32 {
+    let ro_len = opt.as_slice().len();
+    print_usize(ro_len);
+    if let [slot] = opt.as_mut_slice() {
+        *slot = slot.wrapping_add(add);
+    }
+    opt.as_slice().first().copied().unwrap_or(-999)
+}
+
+#[inline(never)]
+fn touch_opt_u8(opt: &mut Option<u8>, xor_mask: u8) -> u32 {
+    let ro_len = opt.as_slice().len();
+    print_usize(ro_len);
+    if let [slot] = opt.as_mut_slice() {
+        *slot ^= xor_mask;
+    }
+    opt.as_slice().first().copied().map_or(777, |b| b as u32)
+}
+
+#[inline(never)]
+fn touch_opt_string(opt: &mut Option<String>, suffix: &str) {
+    print_usize(opt.as_slice().len());
+    if let [s] = opt.as_slice() {
+        print_str(s);
+    }
+    if let [s] = opt.as_mut_slice() {
+        s.push_str(suffix);
+    }
+    for s in opt.as_slice() {
+        print_usize(s.len());
+        print_str(s);
+    }
+}
+
+#[inline(never)]
+fn touch_opt_box(opt: &mut Option<Box<i32>>, mul: i32, add: i32) -> i32 {
+    print_usize(opt.as_slice().len());
+    if let [bx] = opt.as_mut_slice() {
+        **bx = (**bx).wrapping_mul(mul).wrapping_add(add);
+    }
+    match opt.as_slice() {
+        [bx] => **bx,
+        _ => -555,
+    }
+}
+
+#[inline(never)]
+fn bump_pair_refs(refs: &mut [&mut (u32, i32); 5], k: u32) {
+    for (idx, r) in refs.iter_mut().enumerate() {
+        r.0 = r.0.wrapping_add(k.wrapping_mul((idx as u32) + 1));
+        r.1 = r.1.wrapping_sub((idx as i32).wrapping_mul(7));
+    }
+}
+
+struct AtomicSlot {
+    active: AtomicBool,
+    counter: AtomicUsize,
+    bias: u32,
+}
+
+#[inline(never)]
+fn step_atomic_slot(slot: &AtomicSlot, inc: usize, dec: usize, expected: usize, replacement: usize) {
+    let prev_flag = slot.active.swap(!slot.active.load(Ordering::Acquire), Ordering::AcqRel);
+    print_bool(prev_flag);
+    print_bool(slot.active.load(Ordering::Relaxed));
+    let before_add = slot.counter.fetch_add(inc, Ordering::SeqCst);
+    let before_sub = slot.counter.fetch_sub(dec, Ordering::Relaxed);
+    print_usize(before_add);
+    print_usize(before_sub);
+    let cas_ok = slot.counter.compare_exchange(
+        expected,
+        replacement,
+        Ordering::SeqCst,
+        Ordering::Relaxed,
+    );
+    match cas_ok {
+        Ok(v) => {
+            print_bool(true);
+            print_usize(v);
+        }
+        Err(actual) => {
+            print_bool(false);
+            print_usize(actual);
+        }
+    }
+    let cur = slot.counter.load(Ordering::Acquire);
+    let cas_hit = slot.counter.compare_exchange(
+        cur,
+        cur.wrapping_add(slot.bias as usize),
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
+    print_bool(cas_hit.is_ok());
+    slot.active.store((slot.counter.load(Ordering::Relaxed) & 1) == 0, Ordering::Release);
+    print_bool(slot.active.load(Ordering::Relaxed));
+    print_usize(slot.counter.load(Ordering::Relaxed));
+}
+
+struct TrackedDrop<'a> {
+    id: i32,
+    acc: &'a Cell<i32>,
+}
+
+impl<'a> Drop for TrackedDrop<'a> {
+    fn drop(&mut self) {
+        let next = self.acc.get().wrapping_mul(31).wrapping_add(self.id);
+        self.acc.set(next);
+        print_i32(self.id);
+    }
+}
+`
+  const lines = []
+  let next = 0
+  const name = () => `g${next++}`
+
+  const utf8RetainSamples = [
+    'aé🦀b→c日本語d🚀e★f123',
+    'café_🦀_αβγ_→_𝄞_987_OK',
+    'π=3.14🦀日本語★hello→world',
+    '🚀Rusté_2026_αβ_𝄞_end!',
+  ]
+
+  const recipes = [
+    // 0: Option<T>::as_slice / as_mut_slice across i32, u8, String, Box<i32>
+    () => {
+      const o = name()
+      const i32Some = chance(0.65) ? `Some(${int(-120, 120)}i32)` : 'None'
+      const u8Some = chance(0.65) ? `Some(${int(1, 250)}u8)` : 'None'
+      const strSome = chance(0.65) ? `Some(String::from("${pick(['alpha', 'café', '🦀rust', 'delta'])}"))` : 'None'
+      const boxSome = chance(0.65) ? `Some(Box::new(${int(-80, 80)}i32))` : 'None'
+      lines.push(`    let mut ${o}_i32: Option<i32> = black_box(${i32Some});`)
+      lines.push(`    print_i32(touch_opt_i32(&mut ${o}_i32, ${int(-25, 25)}));`)
+      lines.push(`    let mut ${o}_i32_none: Option<i32> = black_box(None);`)
+      lines.push(`    print_i32(touch_opt_i32(&mut ${o}_i32_none, 17));`)
+      lines.push(`    let mut ${o}_u8: Option<u8> = black_box(${u8Some});`)
+      lines.push(`    print_u32(touch_opt_u8(&mut ${o}_u8, ${int(1, 255)}u8));`)
+      lines.push(`    let mut ${o}_u8_some: Option<u8> = black_box(Some(${int(0, 255)}u8));`)
+      lines.push(`    print_u32(touch_opt_u8(&mut ${o}_u8_some, 0x5au8));`)
+      lines.push(`    let mut ${o}_str: Option<String> = black_box(${strSome});`)
+      lines.push(`    touch_opt_string(&mut ${o}_str, "-ok🦀");`)
+      lines.push(`    let mut ${o}_str_none: Option<String> = black_box(None);`)
+      lines.push(`    touch_opt_string(&mut ${o}_str_none, "-skip");`)
+      lines.push(`    let mut ${o}_box: Option<Box<i32>> = black_box(${boxSome});`)
+      lines.push(`    print_i32(touch_opt_box(&mut ${o}_box, ${int(2, 5)}, ${int(-15, 15)}));`)
+      lines.push(`    let mut ${o}_box_some: Option<Box<i32>> = black_box(Some(Box::new(${int(-40, 40)}i32)));`)
+      lines.push(`    print_i32(touch_opt_box(&mut ${o}_box_some, 3, -4));`)
+    },
+    // 1: [Cell<u32>; N]::each_ref() and [(u32, i32); N]::each_mut()
+    () => {
+      const a = name()
+      const cVals = Array.from({ length: 5 }, () => int(1, 200))
+      const pVals = Array.from({ length: 5 }, () => [int(0, 200), int(-100, 100)])
+      lines.push(`    let ${a}_cells: [Cell<u32>; 5] = [${cVals.map((v) => `Cell::new(${v}u32)`).join(', ')}];`)
+      lines.push(`    let ${a}_crefs: [&Cell<u32>; 5] = ${a}_cells.each_ref();`)
+      lines.push(`    for (idx, cell_ref) in ${a}_crefs.iter().enumerate() {`)
+      lines.push(`        cell_ref.set(cell_ref.get().wrapping_mul(3).wrapping_add((idx as u32) + ${int(1, 15)}u32));`)
+      lines.push(`    }`)
+      lines.push(`    ${a}_crefs[${int(0, 2)}].swap(${a}_crefs[${int(3, 4)}]);`)
+      lines.push(`    let mut ${a}_csum = 0u32;`)
+      lines.push(`    for (idx, c) in ${a}_cells.iter().enumerate() {`)
+      lines.push(`        ${a}_csum = ${a}_csum.wrapping_add(c.get().wrapping_mul((idx as u32) + 1));`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${a}_csum);`)
+      lines.push(`    let mut ${a}_pairs: [(u32, i32); 5] = [${pVals.map(([u, i]) => `(${u}u32, ${i}i32)`).join(', ')}];`)
+      lines.push(`    {`)
+      lines.push(`        let mut ${a}_prefs: [&mut (u32, i32); 5] = ${a}_pairs.each_mut();`)
+      lines.push(`        bump_pair_refs(&mut ${a}_prefs, ${int(1, 19)}u32);`)
+      lines.push(`    }`)
+      lines.push(`    for (u, i) in ${a}_pairs {`)
+      lines.push(`        print_u32(u);`)
+      lines.push(`        print_i32(i);`)
+      lines.push(`    }`)
+    },
+    // 2: slice::rotate_left / rotate_right on u8, u32, and multi-field structs
+    () => {
+      const r = name()
+      const u8Vals = Array.from({ length: int(7, 11) }, () => int(0, 255))
+      const u32Vals = Array.from({ length: int(6, 9) }, () => int(0, 50000))
+      const entryCount = int(5, 8)
+      lines.push(`    let mut ${r}_b = [${u8Vals.map((v) => `${v}u8`).join(', ')}];`)
+      lines.push(`    ${r}_b.rotate_left(${int(0, u8Vals.length)});`)
+      lines.push(`    ${r}_b[1..${u8Vals.length - 1}].rotate_right(${int(0, u8Vals.length - 2)});`)
+      lines.push(`    let mut ${r}_bacc = 0u32;`)
+      lines.push(`    for (i, &b) in ${r}_b.iter().enumerate() {`)
+      lines.push(`        ${r}_bacc = ${r}_bacc.wrapping_mul(31).wrapping_add(b as u32).wrapping_add(i as u32);`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${r}_bacc);`)
+      lines.push(`    let mut ${r}_u = [${u32Vals.map((v) => `${v}u32`).join(', ')}];`)
+      lines.push(`    ${r}_u.rotate_right(${int(0, u32Vals.length)});`)
+      lines.push(`    ${r}_u[1..${u32Vals.length}].rotate_left(${int(0, u32Vals.length - 1)});`)
+      lines.push(`    let mut ${r}_uacc = 0u32;`)
+      lines.push(`    for (i, &v) in ${r}_u.iter().enumerate() {`)
+      lines.push(`        ${r}_uacc = ${r}_uacc.wrapping_mul(17).wrapping_add(v ^ (i as u32));`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${r}_uacc);`)
+      lines.push(`    let mut ${r}_entries: Vec<RotEntry> = vec![`)
+      for (let i = 0; i < entryCount; i += 1) {
+        lines.push(`        RotEntry { tag: ${int(0, 255)}u8, key: ${int(1, 5000)}u32, delta: ${int(-200, 200)}i32, flag: ${chance(0.5)} },`)
+      }
+      lines.push(`    ];`)
+      lines.push(`    ${r}_entries.rotate_left(${int(0, entryCount)});`)
+      lines.push(`    ${r}_entries[1..${entryCount}].rotate_right(${int(0, entryCount - 1)});`)
+      lines.push(`    let mut ${r}_eacc = 0i32;`)
+      lines.push(`    for (i, e) in ${r}_entries.iter().enumerate() {`)
+      lines.push(`        let f = if e.flag { 1i32 } else { -1i32 };`)
+      lines.push(`        ${r}_eacc = ${r}_eacc.wrapping_mul(13).wrapping_add((e.tag as i32) + (e.key as i32) + e.delta.wrapping_mul(f) + (i as i32));`)
+      lines.push(`    }`)
+      lines.push(`    print_i32(${r}_eacc);`)
+    },
+    // 3: VecDeque<T> (push/pop front/back, make_contiguous, rotate_left, retain_mut, extend_from_within, truncate)
+    () => {
+      const dq = name()
+      lines.push(`    let mut ${dq}: VecDeque<i32> = VecDeque::with_capacity(4);`)
+      for (let i = 0; i < int(4, 7); i += 1) {
+        if (chance(0.5)) {
+          lines.push(`    ${dq}.push_front(${int(-80, 80)}i32);`)
+        } else {
+          lines.push(`    ${dq}.push_back(${int(-80, 80)}i32);`)
+        }
+      }
+      lines.push(`    print_i32(${dq}.pop_front().unwrap_or(-1));`)
+      lines.push(`    print_i32(${dq}.pop_back().unwrap_or(-2));`)
+      lines.push(`    ${dq}.push_front(${int(-50, 50)}i32);`)
+      lines.push(`    ${dq}.push_back(${int(-50, 50)}i32);`)
+      lines.push(`    if !${dq}.is_empty() {`)
+      lines.push(`        let rot = ${int(0, 12)}usize % ${dq}.len();`)
+      lines.push(`        ${dq}.rotate_left(rot);`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let contig = ${dq}.make_contiguous();`)
+      lines.push(`        if let Some(first) = contig.first_mut() { *first = first.wrapping_add(${int(1, 25)}); }`)
+      lines.push(`        print_usize(contig.len());`)
+      lines.push(`    }`)
+      lines.push(`    ${dq}.retain_mut(|v| { *v = v.wrapping_add(${int(-9, 9)}); *v % 5 != 0 });`)
+      lines.push(`    if ${dq}.len() >= 3 {`)
+      lines.push(`        let end = ${dq}.len() - 1;`)
+      lines.push(`        ${dq}.extend_from_within(1..end);`)
+      lines.push(`    }`)
+      lines.push(`    ${dq}.truncate(${int(3, 6)});`)
+      lines.push(`    print_usize(${dq}.len());`)
+      lines.push(`    for &v in &${dq} { print_i32(v); }`)
+    },
+    // 4: BinaryHeap<T> & LinkedList<T>
+    () => {
+      const hl = name()
+      const heapVals = Array.from({ length: int(6, 10) }, () => int(-100, 100))
+      lines.push(`    let mut ${hl}_heap: BinaryHeap<i32> = BinaryHeap::new();`)
+      for (const v of heapVals) {
+        lines.push(`    ${hl}_heap.push(${v}i32);`)
+      }
+      lines.push(`    print_i32(${hl}_heap.pop().unwrap_or(0));`)
+      lines.push(`    if let Some(mut top) = ${hl}_heap.peek_mut() {`)
+      lines.push(`        *top = top.wrapping_sub(${int(5, 45)});`)
+      lines.push(`    }`)
+      lines.push(`    ${hl}_heap.push(${int(-60, 120)}i32);`)
+      lines.push(`    let ${hl}_sorted = ${hl}_heap.into_sorted_vec();`)
+      lines.push(`    print_usize(${hl}_sorted.len());`)
+      lines.push(`    for v in ${hl}_sorted { print_i32(v); }`)
+
+      lines.push(`    let mut ${hl}_l1: LinkedList<i32> = LinkedList::new();`)
+      lines.push(`    let mut ${hl}_l2: LinkedList<i32> = LinkedList::new();`)
+      for (let i = 0; i < int(4, 6); i += 1) {
+        lines.push(`    ${hl}_l1.${chance(0.5) ? 'push_front' : 'push_back'}(${int(-50, 50)}i32);`)
+      }
+      for (let i = 0; i < int(3, 5); i += 1) {
+        lines.push(`    ${hl}_l2.${chance(0.5) ? 'push_front' : 'push_back'}(${int(-50, 50)}i32);`)
+      }
+      lines.push(`    let ${hl}_mid = ${hl}_l1.len() / 2;`)
+      lines.push(`    let mut ${hl}_tail = ${hl}_l1.split_off(${hl}_mid);`)
+      lines.push(`    ${hl}_l2.append(&mut ${hl}_tail);`)
+      lines.push(`    ${hl}_l2.append(&mut ${hl}_l1);`)
+      lines.push(`    print_usize(${hl}_l2.len());`)
+      lines.push(`    for &v in ${hl}_l2.iter().rev() { print_i32(v); }`)
+    },
+    // 5: String::retain with multi-byte UTF-8 characters
+    () => {
+      const sr = name()
+      const sample = pick(utf8RetainSamples)
+      const mod = int(2, 5)
+      const skip = int(0, mod - 1)
+      lines.push(`    let mut ${sr} = String::from("${sample}");`)
+      lines.push(`    ${sr}.retain(|c| c != 'é' && ((c as u32) % ${mod} != ${skip} || c == '🦀'));`)
+      lines.push(`    print_str(&${sr});`)
+      lines.push(`    print_usize(${sr}.len());`)
+      lines.push(`    print_usize(${sr}.chars().count());`)
+      lines.push(`    ${sr}.push_str("→★é𝄞");`)
+      lines.push(`    ${sr}.retain(|c| !c.is_ascii_digit() && c != '→');`)
+      lines.push(`    print_str(&${sr});`)
+      lines.push(`    let mut ${sr}_bsum = 0u32;`)
+      lines.push(`    for b in ${sr}.as_bytes() { ${sr}_bsum = ${sr}_bsum.wrapping_add(*b as u32); }`)
+      lines.push(`    print_u32(${sr}_bsum);`)
+    },
+    // 6: AtomicBool and AtomicUsize stored inside struct fields
+    () => {
+      const at = name()
+      const initVal = int(10, 200)
+      lines.push(`    let ${at}_local = AtomicSlot {`)
+      lines.push(`        active: AtomicBool::new(${chance(0.5)}),`)
+      lines.push(`        counter: AtomicUsize::new(${initVal}usize),`)
+      lines.push(`        bias: ${int(1, 30)}u32,`)
+      lines.push(`    };`)
+      lines.push(`    step_atomic_slot(&${at}_local, ${int(1, 20)}usize, ${int(0, 9)}usize, ${initVal + int(0, 5)}usize, ${int(300, 400)}usize);`)
+      lines.push(`    let ${at}_boxed = Box::new(AtomicSlot {`)
+      lines.push(`        active: AtomicBool::new(${chance(0.5)}),`)
+      lines.push(`        counter: AtomicUsize::new(${int(20, 150)}usize),`)
+      lines.push(`        bias: ${int(2, 25)}u32,`)
+      lines.push(`    });`)
+      lines.push(`    step_atomic_slot(&${at}_boxed, ${int(3, 17)}usize, ${int(1, 10)}usize, 9999usize, 500usize);`)
+    },
+    // 7: ManuallyDrop + MaybeUninit + select_unpredictable with Drop counters
+    () => {
+      const mm = name()
+      const base = int(100, 400)
+      lines.push(`    let ${mm}_acc = Cell::new(0i32);`)
+      lines.push(`    {`)
+      lines.push(`        let mut ${mm}_md = ManuallyDrop::new(TrackedDrop { id: ${base}, acc: &${mm}_acc });`)
+      lines.push(`        ${mm}_md.id = ${mm}_md.id.wrapping_add(${int(1, 9)});`)
+      lines.push(`        print_i32(${mm}_md.id);`)
+      lines.push(`        unsafe { ManuallyDrop::drop(&mut ${mm}_md); }`)
+      lines.push(`        let ${mm}_md2 = ManuallyDrop::new(TrackedDrop { id: ${base + 20}, acc: &${mm}_acc });`)
+      lines.push(`        let ${mm}_inner = ManuallyDrop::into_inner(${mm}_md2);`)
+      lines.push(`        print_i32(${mm}_inner.id);`)
+      lines.push(`        let mut ${mm}_mu: MaybeUninit<TrackedDrop<'_>> = MaybeUninit::uninit();`)
+      lines.push(`        ${mm}_mu.write(TrackedDrop { id: ${base + 30}, acc: &${mm}_acc });`)
+      lines.push(`        let ${mm}_init = unsafe { ${mm}_mu.assume_init() };`)
+      lines.push(`        print_i32(${mm}_init.id);`)
+      lines.push(`        let mut ${mm}_arr: [MaybeUninit<i32>; 4] = [const { MaybeUninit::uninit() }; 4];`)
+      for (let i = 0; i < 4; i += 1) {
+        lines.push(`        ${mm}_arr[${i}].write(${int(-50, 50)}i32);`)
+      }
+      lines.push(`        let mut ${mm}_asum = 0i32;`)
+      lines.push(`        for elem in ${mm}_arr { ${mm}_asum = ${mm}_asum.wrapping_add(unsafe { elem.assume_init() }); }`)
+      lines.push(`        print_i32(${mm}_asum);`)
+      lines.push(`        let ${mm}_sel_i32 = select_unpredictable(black_box(${chance(0.5)}), ${int(-90, 90)}i32, ${int(-90, 90)}i32);`)
+      lines.push(`        print_i32(${mm}_sel_i32);`)
+      lines.push(`        let ${mm}_sel_u64 = select_unpredictable(black_box(${chance(0.5)}), ${int(1, 50000)}u64, 9007199254740993u64);`)
+      lines.push(`        print_u64(${mm}_sel_u64);`)
+      lines.push(`        let ${mm}_sel_drop = select_unpredictable(`)
+      lines.push(`            black_box(${chance(0.5)}),`)
+      lines.push(`            TrackedDrop { id: ${base + 40}, acc: &${mm}_acc },`)
+      lines.push(`            TrackedDrop { id: ${base + 50}, acc: &${mm}_acc },`)
+      lines.push(`        );`)
+      lines.push(`        print_i32(${mm}_sel_drop.id);`)
+      lines.push(`    }`)
+      lines.push(`    print_i32(${mm}_acc.get());`)
+    },
+  ]
+
+  // Run every family-g subsystem at least once, plus 1-2 extra random recipes.
+  for (let i = 0; i < recipes.length; i += 1) recipes[i]()
+  for (let i = 0; i < int(1, 2); i += 1) pick(recipes)()
+
+  return {
+    body: lines.join('\n'),
+    items,
+    abort: false,
+    usesAlloc: true,
+    crateAttrs: '#![feature(deque_extend_front)]\n',
+  }
+}
+
+// ---------------------------------------------------------------------------- family h
+
+function familyH() {
+  const items = `
+use alloc::boxed::Box;
+use alloc::rc::Rc;
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::future::Future;
+use core::hint::black_box;
+use core::net::Ipv6Addr;
+use core::num::NonZero;
+use core::panic::Location;
+use core::pin::{Pin, pin};
+use core::task::{Context, Poll, Waker};
+
+trait BaseMetric {
+    fn base_val(&self) -> i32;
+    fn kind_name(&self) -> &'static str;
+}
+
+trait MidMetric: BaseMetric {
+    fn mid_val(&self) -> i32;
+}
+
+trait SubMetric: MidMetric {
+    fn sub_val(&self) -> i32;
+}
+
+struct AlphaNode {
+    a: i32,
+    b: u32,
+}
+
+impl BaseMetric for AlphaNode {
+    fn base_val(&self) -> i32 {
+        self.a.wrapping_add(self.b as i32)
+    }
+    fn kind_name(&self) -> &'static str {
+        "alpha"
+    }
+}
+
+impl MidMetric for AlphaNode {
+    fn mid_val(&self) -> i32 {
+        self.a.wrapping_mul(3).wrapping_sub(self.b as i32)
+    }
+}
+
+impl SubMetric for AlphaNode {
+    fn sub_val(&self) -> i32 {
+        self.base_val() ^ self.mid_val()
+    }
+}
+
+struct BetaNode {
+    x: i32,
+    y: i32,
+    tag: u8,
+}
+
+impl BaseMetric for BetaNode {
+    fn base_val(&self) -> i32 {
+        self.x.wrapping_sub(self.y).wrapping_add(self.tag as i32)
+    }
+    fn kind_name(&self) -> &'static str {
+        "beta"
+    }
+}
+
+impl MidMetric for BetaNode {
+    fn mid_val(&self) -> i32 {
+        self.x.wrapping_mul(2).wrapping_add(self.y)
+    }
+}
+
+impl SubMetric for BetaNode {
+    fn sub_val(&self) -> i32 {
+        self.mid_val().wrapping_add(self.tag as i32)
+    }
+}
+
+impl Drop for BetaNode {
+    fn drop(&mut self) {
+        print_i32(self.tag as i32);
+    }
+}
+
+#[inline(never)]
+fn upcast_ref_to_mid(s: &dyn SubMetric) -> &dyn MidMetric {
+    s
+}
+
+#[inline(never)]
+fn upcast_ref_to_base(m: &dyn MidMetric) -> &dyn BaseMetric {
+    m
+}
+
+#[inline(never)]
+fn upcast_box_to_base(s: Box<dyn SubMetric>) -> Box<dyn BaseMetric> {
+    s
+}
+
+#[inline(never)]
+fn upcast_rc_to_base(s: Rc<dyn SubMetric>) -> Rc<dyn BaseMetric> {
+    s
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct BytePair {
+    a: u8,
+    b: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct ByteBlock {
+    head: [BytePair; 4],
+    tail: [u8; 8],
+}
+
+#[inline(never)]
+fn hash_byte_block(b: &ByteBlock) -> u32 {
+    let mut acc = 0x811c_9dc5u32;
+    for pair in b.head {
+        acc = acc.wrapping_mul(16777619) ^ (pair.a as u32);
+        acc = acc.wrapping_mul(16777619) ^ (pair.b as u32);
+    }
+    for byte in b.tail {
+        acc = acc.wrapping_mul(16777619) ^ (byte as u32);
+    }
+    acc
+}
+
+struct YieldSteps {
+    remaining: u32,
+    acc: i32,
+    step: i32,
+}
+
+impl Future for YieldSteps {
+    type Output = i32;
+
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<i32> {
+        if self.remaining == 0 {
+            Poll::Ready(self.acc)
+        } else {
+            self.remaining -= 1;
+            self.acc = self.acc.wrapping_mul(3).wrapping_add(self.step);
+            Poll::Pending
+        }
+    }
+}
+
+struct PairPoll<F1, F2> {
+    f1: F1,
+    f2: F2,
+    v1: Option<i32>,
+    v2: Option<i32>,
+}
+
+impl<F1, F2> Future for PairPoll<F1, F2>
+where
+    F1: Future<Output = i32> + Unpin,
+    F2: Future<Output = i32> + Unpin,
+{
+    type Output = i32;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<i32> {
+        let this = self.get_mut();
+        if this.v1.is_none() {
+            if let Poll::Ready(v) = Pin::new(&mut this.f1).poll(cx) {
+                this.v1 = Some(v);
+            }
+        }
+        if this.v2.is_none() {
+            if let Poll::Ready(v) = Pin::new(&mut this.f2).poll(cx) {
+                this.v2 = Some(v);
+            }
+        }
+        match (this.v1, this.v2) {
+            (Some(a), Some(b)) => Poll::Ready(a.wrapping_add(b)),
+            _ => Poll::Pending,
+        }
+    }
+}
+
+#[inline(never)]
+fn drive_future<F: Future<Output = i32>>(fut: Pin<&mut F>) -> i32 {
+    let mut fut = fut;
+    let waker = Waker::noop();
+    let mut cx = Context::from_waker(waker);
+    let mut polls = 0u32;
+    loop {
+        polls += 1;
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Pending => {}
+            Poll::Ready(v) => {
+                print_u32(polls);
+                return v;
+            }
+        }
+    }
+}
+
+trait CallerProbe {
+    #[track_caller]
+    fn caller_sig(&self, salt: i32) -> i32 {
+        let loc = Location::caller();
+        print_bool(loc.file().ends_with("prog.rs"));
+        (loc.line() as i32).wrapping_mul(17).wrapping_add(loc.column() as i32).wrapping_add(salt)
+    }
+
+    #[track_caller]
+    fn caller_line(&self) -> u32;
+}
+
+impl CallerProbe for AlphaNode {
+    #[track_caller]
+    fn caller_line(&self) -> u32 {
+        Location::caller().line().wrapping_add(self.b & 7)
+    }
+}
+
+impl CallerProbe for BetaNode {
+    #[track_caller]
+    fn caller_line(&self) -> u32 {
+        Location::caller().line().wrapping_add(self.tag as u32)
+    }
+}
+
+#[track_caller]
+fn forward_inner<T: CallerProbe>(item: &T, salt: i32) -> i32 {
+    item.caller_sig(salt).wrapping_add(item.caller_line() as i32)
+}
+
+#[track_caller]
+fn forward_outer<T: CallerProbe>(item: &T, salt: i32) -> i32 {
+    forward_inner(item, salt.wrapping_add(3))
+}
+`
+  const lines = []
+  let next = 0
+  const name = () => `h${next++}`
+
+  const textSamples = [
+    'hello-café-🦀-mires',
+    'alpha:日本語:🚀:end',
+    'rust_2026_αβγ_𝄞',
+    'slice-é-★-ok',
+  ]
+
+  const recipes = [
+    // 0: Supertrait dyn upcasting (&dyn, Box<dyn>, Rc<dyn>)
+    () => {
+      const u = name()
+      lines.push(`    let ${u}_a = AlphaNode { a: ${int(-60, 60)}, b: ${int(1, 80)}u32 };`)
+      lines.push(`    let ${u}_b = BetaNode { x: ${int(-60, 60)}, y: ${int(-60, 60)}, tag: ${int(10, 99)}u8 };`)
+      lines.push(`    let ${u}_sub_a: &dyn SubMetric = &${u}_a;`)
+      lines.push(`    let ${u}_mid_a: &dyn MidMetric = upcast_ref_to_mid(${u}_sub_a);`)
+      lines.push(`    let ${u}_base_a: &dyn BaseMetric = upcast_ref_to_base(${u}_mid_a);`)
+      lines.push(`    print_i32(${u}_sub_a.sub_val());`)
+      lines.push(`    print_i32(${u}_mid_a.mid_val());`)
+      lines.push(`    print_i32(${u}_base_a.base_val());`)
+      lines.push(`    print_str(${u}_base_a.kind_name());`)
+      lines.push(`    let ${u}_box_sub: Box<dyn SubMetric> = Box::new(BetaNode { x: ${int(-50, 50)}, y: ${int(-50, 50)}, tag: ${int(100, 199)}u8 });`)
+      lines.push(`    print_i32(${u}_box_sub.sub_val());`)
+      lines.push(`    let ${u}_box_base: Box<dyn BaseMetric> = upcast_box_to_base(${u}_box_sub);`)
+      lines.push(`    print_i32(${u}_box_base.base_val());`)
+      lines.push(`    print_str(${u}_box_base.kind_name());`)
+      lines.push(`    let ${u}_rc_sub: Rc<dyn SubMetric> = Rc::new(BetaNode { x: ${int(-50, 50)}, y: ${int(-50, 50)}, tag: ${int(200, 250)}u8 });`)
+      lines.push(`    let ${u}_rc_sub2 = Rc::clone(&${u}_rc_sub);`)
+      lines.push(`    let ${u}_rc_base: Rc<dyn BaseMetric> = upcast_rc_to_base(${u}_rc_sub);`)
+      lines.push(`    print_usize(Rc::strong_count(&${u}_rc_base));`)
+      lines.push(`    print_i32(${u}_rc_base.base_val().wrapping_add(${u}_rc_sub2.mid_val()));`)
+      lines.push(`    let ${u}_vec: Vec<Box<dyn BaseMetric>> = vec![`)
+      lines.push(`        ${u}_box_base,`)
+      lines.push(`        upcast_box_to_base(Box::new(AlphaNode { a: ${int(-30, 30)}, b: ${int(1, 30)}u32 })),`)
+      lines.push(`    ];`)
+      lines.push(`    for item in &${u}_vec {`)
+      lines.push(`        print_str(item.kind_name());`)
+      lines.push(`        print_i32(item.base_val());`)
+      lines.push(`    }`)
+      lines.push(`    drop(${u}_rc_sub2);`)
+      lines.push(`    print_usize(Rc::strong_count(&${u}_rc_base));`)
+      lines.push(`    drop(${u}_rc_base);`)
+      lines.push(`    drop(${u}_vec);`)
+      lines.push(`    drop(${u}_b);`)
+    },
+    // 1: Rc<str>, Arc<str>, Rc<[u8]>, Box<str>
+    () => {
+      const s = name()
+      const t1 = pick(textSamples)
+      const t2 = pick(textSamples)
+      const bytes = Array.from({ length: int(6, 10) }, () => int(1, 250))
+      lines.push(`    let ${s}_rc1: Rc<str> = Rc::from("${t1}");`)
+      lines.push(`    let ${s}_rc2 = Rc::clone(&${s}_rc1);`)
+      lines.push(`    let mut ${s}_owned = String::from("${t2}");`)
+      lines.push(`    ${s}_owned.push_str("-ext");`)
+      lines.push(`    let ${s}_rc3: Rc<str> = Rc::from(${s}_owned.as_str());`)
+      lines.push(`    print_usize(Rc::strong_count(&${s}_rc1));`)
+      lines.push(`    print_bool(${s}_rc1 == ${s}_rc2);`)
+      lines.push(`    print_bool(${s}_rc1 == ${s}_rc3);`)
+      lines.push(`    print_str(&${s}_rc2);`)
+      lines.push(`    print_str(&${s}_rc3);`)
+      lines.push(`    let ${s}_arc1: Arc<str> = Arc::from(${s}_owned.as_str());`)
+      lines.push(`    let ${s}_arc2 = Arc::clone(&${s}_arc1);`)
+      lines.push(`    let ${s}_arc3: Arc<str> = Arc::from("${t1}");`)
+      lines.push(`    print_usize(Arc::strong_count(&${s}_arc1));`)
+      lines.push(`    print_bool(Arc::ptr_eq(&${s}_arc1, &${s}_arc2));`)
+      lines.push(`    print_bool(Arc::ptr_eq(&${s}_arc1, &${s}_arc3));`)
+      lines.push(`    print_bool(&*${s}_arc1 == &*${s}_rc3);`)
+      lines.push(`    print_usize(${s}_arc2.len());`)
+      lines.push(`    let ${s}_rcb1: Rc<[u8]> = Rc::from(&[${bytes.map((b) => `${b}u8`).join(', ')}][..]);`)
+      lines.push(`    let ${s}_rcb2 = Rc::clone(&${s}_rcb1);`)
+      lines.push(`    print_usize(Rc::strong_count(&${s}_rcb1));`)
+      lines.push(`    print_u32(${s}_rcb2[1..${bytes.length - 1}].iter().map(|&b| b as u32).sum::<u32>());`)
+      lines.push(`    let ${s}_bstr: Box<str> = ${s}_owned.into_boxed_str();`)
+      lines.push(`    let ${s}_bstr2: Box<str> = Box::from(&*${s}_rc1);`)
+      lines.push(`    print_bool(${s}_bstr.len() > 0);`)
+      lines.push(`    print_str(&${s}_bstr);`)
+      lines.push(`    print_str(&${s}_bstr2);`)
+      lines.push(`    let mut ${s}_back = ${s}_bstr.into_string();`)
+      lines.push(`    ${s}_back.push('!');`)
+      lines.push(`    print_str(&${s}_back);`)
+      lines.push(`    drop(${s}_rc2);`)
+      lines.push(`    print_usize(Rc::strong_count(&${s}_rc1));`)
+      lines.push(`    drop(${s}_arc2);`)
+      lines.push(`    print_usize(Arc::strong_count(&${s}_arc1));`)
+    },
+    // 2: Nested zero-padding #[repr(C)] POD byte views + Ipv6Addr + NonZero<char> + u32::from_ne_bytes
+    () => {
+      const p = name()
+      const pairs = Array.from({ length: 4 }, () => [int(0, 255), int(0, 255)])
+      const tail = Array.from({ length: 8 }, () => int(0, 255))
+      const xorMask = int(1, 255)
+      const word = int(0, 0x7fff_ffff)
+      lines.push(`    let mut ${p}_blk = ByteBlock {`)
+      lines.push(`        head: [${pairs.map(([a, b]) => `BytePair { a: ${a}u8, b: ${b}u8 }`).join(', ')}],`)
+      lines.push(`        tail: [${tail.map((v) => `${v}u8`).join(', ')}],`)
+      lines.push(`    };`)
+      lines.push(`    print_u32(hash_byte_block(&${p}_blk));`)
+      lines.push(`    {`)
+      lines.push(`        let ro: &[u8] = unsafe {`)
+      lines.push(`            core::slice::from_raw_parts((&${p}_blk as *const ByteBlock).cast::<u8>(), core::mem::size_of::<ByteBlock>())`)
+      lines.push(`        };`)
+      lines.push(`        print_usize(ro.len());`)
+      lines.push(`        let w0 = u32::from_ne_bytes([ro[0], ro[1], ro[2], ro[3]]);`)
+      lines.push(`        let w1 = u32::from_ne_bytes([ro[8], ro[9], ro[10], ro[11]]);`)
+      lines.push(`        print_u32(w0 ^ w1);`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let rw: &mut [u8] = unsafe {`)
+      lines.push(`            core::slice::from_raw_parts_mut((&mut ${p}_blk as *mut ByteBlock).cast::<u8>(), core::mem::size_of::<ByteBlock>())`)
+      lines.push(`        };`)
+      lines.push(`        for (i, byte) in rw.iter_mut().enumerate() {`)
+      lines.push(`            *byte = byte.wrapping_add(i as u8) ^ ${xorMask}u8;`)
+      lines.push(`        }`)
+      lines.push(`        let ne = (${word}u32).to_ne_bytes();`)
+      lines.push(`        rw[4..8].copy_from_slice(&ne);`)
+      lines.push(`        rw.rotate_left(${int(1, 15)});`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(hash_byte_block(&${p}_blk));`)
+      lines.push(`    let ${p}_octets: [u8; 16] = unsafe {`)
+      lines.push(`        let s = core::slice::from_raw_parts((&${p}_blk as *const ByteBlock).cast::<u8>(), 16);`)
+      lines.push(`        [s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]`)
+      lines.push(`    };`)
+      lines.push(`    let ${p}_ip = Ipv6Addr::from(${p}_octets);`)
+      lines.push(`    print_bool(${p}_ip.is_loopback());`)
+      lines.push(`    print_bool(${p}_ip.is_multicast());`)
+      lines.push(`    print_bool(Ipv6Addr::LOCALHOST.is_loopback());`)
+      lines.push(`    print_u128(u128::from(${p}_ip));`)
+      lines.push(`    for seg in ${p}_ip.segments() { print_u32(seg as u32); }`)
+      lines.push(`    let ${p}_nzc: [Option<NonZero<char>>; 4] = [`)
+      lines.push(`        NonZero::new('A'),`)
+      lines.push(`        NonZero::new('\\0'),`)
+      lines.push(`        NonZero::new('🦀'),`)
+      lines.push(`        NonZero::new('é'),`)
+      lines.push(`    ];`)
+      lines.push(`    for slot in black_box(${p}_nzc) {`)
+      lines.push(`        match slot {`)
+      lines.push(`            Some(ch) => print_u32(ch.get() as u32),`)
+      lines.push(`            None => print_str("nz-char-none"),`)
+      lines.push(`        }`)
+      lines.push(`    }`)
+    },
+    // 3: core::future::Future manual single-step polling state machines (async blocks + combinators)
+    () => {
+      const f = name()
+      const steps1 = int(1, 5)
+      const steps2 = int(1, 5)
+      const steps3 = int(0, 4)
+      const init1 = int(-30, 30)
+      const init2 = int(-30, 30)
+      const step1 = int(-15, 15)
+      const step2 = int(-15, 15)
+      lines.push(`    let ${f}_pair = pin!(PairPoll {`)
+      lines.push(`        f1: YieldSteps { remaining: ${steps1}u32, acc: ${init1}i32, step: ${step1}i32 },`)
+      lines.push(`        f2: YieldSteps { remaining: ${steps2}u32, acc: ${init2}i32, step: ${step2}i32 },`)
+      lines.push(`        v1: None,`)
+      lines.push(`        v2: None,`)
+      lines.push(`    });`)
+      lines.push(`    print_i32(drive_future(${f}_pair));`)
+      lines.push(`    let ${f}_seed = black_box(${int(-40, 40)}i32);`)
+      lines.push(`    let ${f}_async = pin!(async move {`)
+      lines.push(`        let first = YieldSteps { remaining: ${steps1}u32, acc: ${f}_seed, step: ${step1}i32 }.await;`)
+      lines.push(`        let second = YieldSteps { remaining: ${steps3}u32, acc: first.wrapping_add(7), step: ${step2}i32 }.await;`)
+      lines.push(`        first.wrapping_mul(2).wrapping_add(second)`)
+      lines.push(`    });`)
+      lines.push(`    print_i32(drive_future(${f}_async));`)
+      lines.push(`    let mut ${f}_boxed: Pin<Box<dyn Future<Output = i32>>> = Box::pin(async move {`)
+      lines.push(`        let x = YieldSteps { remaining: ${steps2}u32, acc: ${init1}i32, step: 5i32 }.await;`)
+      lines.push(`        x.wrapping_sub(${init2}i32)`)
+      lines.push(`    });`)
+      lines.push(`    let ${f}_waker = Waker::noop();`)
+      lines.push(`    let mut ${f}_cx = Context::from_waker(${f}_waker);`)
+      lines.push(`    let mut ${f}_polls = 0u32;`)
+      lines.push(`    loop {`)
+      lines.push(`        ${f}_polls += 1;`)
+      lines.push(`        if let Poll::Ready(res) = ${f}_boxed.as_mut().poll(&mut ${f}_cx) {`)
+      lines.push(`            print_u32(${f}_polls);`)
+      lines.push(`            print_i32(res);`)
+      lines.push(`            break;`)
+      lines.push(`        }`)
+      lines.push(`    }`)
+    },
+    // 4: Safe #[track_caller] forwarding chains across generics and trait methods
+    () => {
+      const tc = name()
+      lines.push(`    let ${tc}_a = AlphaNode { a: ${int(-20, 20)}, b: ${int(0, 30)}u32 };`)
+      lines.push(`    let ${tc}_b = BetaNode { x: ${int(-20, 20)}, y: ${int(-20, 20)}, tag: ${int(1, 50)}u8 };`)
+      lines.push(`    print_i32(forward_outer(&${tc}_a, ${int(-15, 15)}));`)
+      lines.push(`    print_i32(forward_outer(&${tc}_b, ${int(-15, 15)}));`)
+      lines.push(`    print_u32(${tc}_a.caller_line());`)
+      lines.push(`    print_u32(${tc}_b.caller_line());`)
+      lines.push(`    let ${tc}_dyn_a: &dyn CallerProbe = &${tc}_a;`)
+      lines.push(`    let ${tc}_dyn_b: &dyn CallerProbe = &${tc}_b;`)
+      lines.push(`    print_i32(${tc}_dyn_a.caller_sig(${int(-10, 10)}));`)
+      lines.push(`    print_i32(${tc}_dyn_b.caller_sig(${int(-10, 10)}));`)
+      lines.push(`    print_u32(${tc}_dyn_a.caller_line());`)
+      lines.push(`    print_u32(${tc}_dyn_b.caller_line());`)
+    },
+  ]
+
+  // Run every family-h subsystem at least once, plus 1-2 extra random recipes.
+  for (let i = 0; i < recipes.length; i += 1) recipes[i]()
+  for (let i = 0; i < int(1, 2); i += 1) pick(recipes)()
+
+  return { body: lines.join('\n'), items, abort: false, usesAlloc: true }
+}
+
 // ---------------------------------------------------------------------------- assembly
 
 const generators = {
@@ -1340,6 +2188,8 @@ const generators = {
   d: familyD,
   e: familyE,
   f: familyF,
+  g: familyG,
+  h: familyH,
 }
 
 const generated = generators[family]()
@@ -1398,7 +2248,7 @@ ${generated.abort ? '//!\n//! This program is REQUIRED to abort: it ends in a `#
 #![no_std]
 #![no_main]
 #![allow(dead_code, unused_variables, unused_mut, clippy::all)]
-${generated.usesAlloc ? '\nextern crate alloc;\n' : ''}
+${generated.crateAttrs ?? ''}${generated.usesAlloc ? '\nextern crate alloc;\n' : ''}
 unsafe extern "C" {
     fn js_log_i32(x: i32);
     fn js_log_i64(x: i64);
