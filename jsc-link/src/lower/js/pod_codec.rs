@@ -6,6 +6,8 @@
 //! little-endian byte packing/unpacking (32-bit word pairs for 64/128-bit `BigInt`s), and
 //! automatically skips padding bytes in both `pod_transmute` and `pod_raw_eq`.
 
+use std::collections::BTreeMap;
+
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::types::{
     EnumRepr, FieldDescriptor, FieldKey, IntRepr, Niche, NominalForm, RepresentationCandidate,
@@ -1256,6 +1258,236 @@ pub(crate) fn niche_scalar_literal(table: &TypeTable, ty: TypeId, raw_bits: u128
     }
 }
 
+/// Classification of a zero-padding byte-viewable POD aggregate layout.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PodByteKind {
+    /// Every non-ZST leaf is a 1-byte integer (`u8` / `i8`), contiguous across `0..size`
+    /// (e.g. `generic_array::GenericArray<u8, N>`, nested byte structs/tuples/arrays).
+    HomogeneousBytes,
+    /// Zero-padding struct/tuple whose non-ZST leaves are 1-byte integers (`u8` / `i8`) and
+    /// raw thin byte pointers (`*const u8` / `*mut u8` / `NonNull<u8>`, never references),
+    /// containing at least one byte leaf and at least one thin byte pointer leaf
+    /// (e.g. `semver::Identifier`).
+    MixedBytePtr,
+}
+
+/// Compact deduplicated DAG descriptor for byte-viewable POD aggregates.
+///
+/// Each node is emitted as a compact JS array entry:
+/// - `0`: `u8` leaf (1 byte)
+/// - `1`: `i8` leaf (1 byte)
+/// - `2`: raw thin byte pointer leaf (4 bytes, little-endian address / inline packed bytes)
+/// - `["a", elem_id, elem_size, len]`: fixed-length array
+/// - `["t", arity, [off, idx, node_id, size], ...]`: tuple
+/// - `["s", [zst_key, ...], [off, key, node_id, size], ...]`: struct
+struct PodByteDagBuilder<'a> {
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    nodes: Vec<Expr>,
+    memo: BTreeMap<TypeId, usize>,
+    has_byte_leaf: bool,
+    has_ptr_leaf: bool,
+}
+
+const MAX_POD_BYTE_DAG_NODES: usize = 64;
+
+impl<'a> PodByteDagBuilder<'a> {
+    fn new(table: &'a TypeTable, interns: &'a Interns) -> Self {
+        Self {
+            table,
+            interns,
+            nodes: Vec::new(),
+            memo: BTreeMap::new(),
+            has_byte_leaf: false,
+            has_ptr_leaf: false,
+        }
+    }
+
+    fn push_node(&mut self, ty: TypeId, expr: Expr) -> Option<usize> {
+        if self.nodes.len() >= MAX_POD_BYTE_DAG_NODES {
+            return None;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(expr);
+        self.memo.insert(ty, id);
+        Some(id)
+    }
+
+    fn build(&mut self, ty: TypeId, depth: usize) -> Option<usize> {
+        if depth >= MAX_POD_DEPTH {
+            return None;
+        }
+        let peeled = self.table.peeled(ty);
+        if let Some(&id) = self.memo.get(&peeled) {
+            return Some(id);
+        }
+        let desc = self.table.get(peeled)?;
+        if !desc.layout.sized || desc.layout.zst {
+            return None;
+        }
+        if desc.meta.candidate != RepresentationCandidate::None {
+            return None;
+        }
+        let total_size = desc.layout.size?;
+        if total_size == 0 {
+            return None;
+        }
+        match &desc.kind {
+            TypeKind::Integer { signed, bits: 8 } => {
+                self.has_byte_leaf = true;
+                self.push_node(peeled, jsast::num(if *signed { 1 } else { 0 }))
+            }
+            TypeKind::RawPointer { pointee, .. }
+                if total_size == 4 && self.table.byte_element(self.table.peeled(*pointee)) =>
+            {
+                self.has_ptr_leaf = true;
+                self.push_node(peeled, jsast::num(2))
+            }
+            TypeKind::Array { element, length } => {
+                let elem_size = value::size_of(self.table, *element)?;
+                if elem_size == 0 || elem_size.checked_mul(*length) != Some(total_size) {
+                    return None;
+                }
+                let elem_id = self.build(*element, depth + 1)?;
+                let node = jsast::array(vec![
+                    jsast::string("a"),
+                    jsast::num(elem_id as f64),
+                    jsast::num(elem_size as f64),
+                    jsast::num(*length as f64),
+                ]);
+                self.push_node(peeled, node)
+            }
+            TypeKind::Tuple(elems) => {
+                if elems.is_empty() || desc.js.fields.len() != elems.len() {
+                    return None;
+                }
+                let mut live: Vec<(u64, u32, TypeId, u64)> = Vec::new();
+                for (i, fdesc) in desc.js.fields.iter().enumerate() {
+                    if self.table.is_zst(fdesc.ty) {
+                        continue;
+                    }
+                    let fsize = value::size_of(self.table, fdesc.ty)?;
+                    let idx = match fdesc.key {
+                        FieldKey::Index(idx) => idx,
+                        _ => i as u32,
+                    };
+                    live.push((fdesc.offset, idx, fdesc.ty, fsize));
+                }
+                live.sort_by_key(|f| f.0);
+                let mut cursor = 0u64;
+                let mut entries = vec![jsast::string("t"), jsast::num(elems.len() as f64)];
+                for (off, idx, fty, fsize) in live {
+                    if off != cursor {
+                        return None;
+                    }
+                    cursor = cursor.checked_add(fsize)?;
+                    let child_id = self.build(fty, depth + 1)?;
+                    entries.push(jsast::array(vec![
+                        jsast::num(off as f64),
+                        jsast::num(f64::from(idx)),
+                        jsast::num(child_id as f64),
+                        jsast::num(fsize as f64),
+                    ]));
+                }
+                if cursor != total_size {
+                    return None;
+                }
+                self.push_node(peeled, jsast::array(entries))
+            }
+            TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } => {
+                let [variant] = variants.as_slice() else {
+                    return None;
+                };
+                let mut zst_keys = Vec::new();
+                let mut live: Vec<(u64, String, TypeId, u64)> = Vec::new();
+                for fdesc in &variant.fields {
+                    let key = value::key_name(self.interns, fdesc.key)?;
+                    if key == "__proto__" {
+                        return None;
+                    }
+                    if self.table.is_zst(fdesc.ty) {
+                        zst_keys.push(jsast::string(key));
+                        continue;
+                    }
+                    let fsize = value::size_of(self.table, fdesc.ty)?;
+                    live.push((fdesc.offset, key, fdesc.ty, fsize));
+                }
+                live.sort_by_key(|f| f.0);
+                let mut cursor = 0u64;
+                let mut entries = vec![jsast::string("s"), jsast::array(zst_keys)];
+                for (off, key, fty, fsize) in live {
+                    if off != cursor {
+                        return None;
+                    }
+                    cursor = cursor.checked_add(fsize)?;
+                    let child_id = self.build(fty, depth + 1)?;
+                    entries.push(jsast::array(vec![
+                        jsast::num(off as f64),
+                        jsast::string(key),
+                        jsast::num(child_id as f64),
+                        jsast::num(fsize as f64),
+                    ]));
+                }
+                if cursor != total_size {
+                    return None;
+                }
+                self.push_node(peeled, jsast::array(entries))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Classifies an indirect aggregate (`Struct` or `Tuple`) into a compact DAG descriptor for
+/// aliasing byte views when it has zero padding and every non-ZST leaf is `u8`/`i8` (or `u8`/`i8`
+/// mixed with raw thin byte pointers like `semver::Identifier`).
+///
+/// Explicitly rejects multi-byte scalar structs (e.g. `Pair { a: u32, b: u32 }`), structs with
+/// padding, structs containing references, and native carriers (`Vec`/`String`/`BTreeMap`) so all
+/// fail-closed non-scalar byte-view guards remain intact.
+pub(crate) fn classify_pod_byte_dag(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+) -> Option<(PodByteKind, u64, Expr)> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if !desc.layout.sized || desc.layout.zst || !table.is_indirect(peeled) {
+        return None;
+    }
+    if desc.meta.candidate != RepresentationCandidate::None {
+        return None;
+    }
+    if !matches!(
+        desc.kind,
+        TypeKind::Adt {
+            form: NominalForm::Struct,
+            ..
+        } | TypeKind::Tuple(_)
+    ) {
+        return None;
+    }
+    let total_size = desc.layout.size?;
+    if total_size == 0 {
+        return None;
+    }
+    let mut builder = PodByteDagBuilder::new(table, interns);
+    let root = builder.build(peeled, 0)?;
+    if root + 1 != builder.nodes.len() || !builder.has_byte_leaf {
+        return None;
+    }
+    let kind = if builder.has_ptr_leaf {
+        PodByteKind::MixedBytePtr
+    } else {
+        PodByteKind::HomogeneousBytes
+    };
+    Some((kind, total_size, jsast::array(builder.nodes)))
+}
+
 #[cfg(test)]
 mod tests {
     use rcgjs_object::jir::interns::Interns;
@@ -1540,5 +1772,139 @@ mod tests {
             "0"
         );
         let _ = u64_ty;
+    }
+
+    #[test]
+    fn classifies_pod_byte_dags_and_rejects_non_byte_structs() {
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let ptr_u8 = TypeId(3);
+        let arr_u8_4 = TypeId(4);
+        let leaf_ty = TypeId(5);
+        let tree2_ty = TypeId(6);
+        let tree4_ty = TypeId(7);
+        let ident_ty = TypeId(8);
+        let pair_u32_ty = TypeId(9);
+        let padded_ty = TypeId(10);
+
+        interns.intern_type(mk_int(1, false, 8));
+        interns.intern_type(mk_int(2, false, 32));
+        let mut p = mk_base(
+            3,
+            TypeKind::RawPointer {
+                pointee: u8_ty,
+                mutable: false,
+            },
+            4,
+        );
+        p.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(p);
+        let mut a4 = mk_base(
+            4,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            4,
+        );
+        a4.js.is_indirect = true;
+        interns.intern_type(a4);
+
+        let mk_struct = |interns: &mut Interns,
+                         id: u128,
+                         name: &str,
+                         fields: Vec<(&str, TypeId, u64)>,
+                         size: u64| {
+            let sname = interns.intern_str(name);
+            let fds: Vec<FieldDescriptor> = fields
+                .into_iter()
+                .map(|(k, ty, offset)| FieldDescriptor {
+                    key: FieldKey::Name(interns.intern_str(k)),
+                    ty,
+                    offset,
+                })
+                .collect();
+            let mut d = mk_base(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: id as u64,
+                    },
+                    args: vec![],
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: sname,
+                        fields: fds,
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: vec![],
+                    }],
+                    niche: None,
+                },
+                size,
+            );
+            d.js.is_indirect = true;
+            interns.intern_type(d);
+        };
+
+        mk_struct(&mut interns, 5, "Leaf", vec![("data", u8_ty, 0)], 1);
+        mk_struct(
+            &mut interns,
+            6,
+            "Tree2",
+            vec![("p1", leaf_ty, 0), ("p2", leaf_ty, 1)],
+            2,
+        );
+        mk_struct(
+            &mut interns,
+            7,
+            "Tree4",
+            vec![("p1", tree2_ty, 0), ("p2", tree2_ty, 2)],
+            4,
+        );
+        mk_struct(
+            &mut interns,
+            8,
+            "Ident",
+            vec![("head", ptr_u8, 0), ("tail", arr_u8_4, 4)],
+            8,
+        );
+        mk_struct(
+            &mut interns,
+            9,
+            "PairU32",
+            vec![("a", u32_ty, 0), ("b", u32_ty, 4)],
+            8,
+        );
+        mk_struct(
+            &mut interns,
+            10,
+            "Padded",
+            vec![("a", u8_ty, 0), ("b", u8_ty, 2)],
+            4,
+        );
+
+        let (kind, sz, dag) =
+            classify_pod_byte_dag(&interns.types, &interns, tree4_ty).expect("Tree4 homogeneous");
+        assert_eq!(kind, PodByteKind::HomogeneousBytes);
+        assert_eq!(sz, 4);
+        let dag_js =
+            jsast::expr_to_string_styled_for_target(&dag, Style::Compact, EcmaTarget::Es2018);
+        assert!(
+            dag_js.contains("\"p1\"") && dag_js.contains("\"p2\""),
+            "unexpected DAG: {dag_js}"
+        );
+
+        let (ikind, isz, _) = classify_pod_byte_dag(&interns.types, &interns, ident_ty)
+            .expect("Ident mixed byte+ptr");
+        assert_eq!(ikind, PodByteKind::MixedBytePtr);
+        assert_eq!(isz, 8);
+
+        // Must stay fail-closed for Pair { a: u32, b: u32 } and structs with padding holes.
+        assert!(classify_pod_byte_dag(&interns.types, &interns, pair_u32_ty).is_none());
+        assert!(classify_pod_byte_dag(&interns.types, &interns, padded_ty).is_none());
     }
 }
