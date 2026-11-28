@@ -73,6 +73,8 @@ pub(crate) fn is_non_throwing_sysroot_shim_member(sym: &str) -> bool {
             | "unscale"
             | "unscale_scalar"
             | "unscale_uninit"
+            | "unscale_1_ind"
+            | "dyn_from_raw"
             | "scale"
             | "scale_scalar"
             | "byte_sign"

@@ -1261,6 +1261,10 @@ globalThis.__rt._rebinds = (dst, buf, s) => {
 // aggregate *read* out of the buffer was copied on the way out (`read_via_copy`)
 // and is nobody's alias.
 globalThis.__rt._put = (buf, off, value, heap) => {
+  if (globalThis.__rt._pod_view_of !== null && globalThis.__rt._pod_view_of.has(buf)) {
+    buf[off] = value;
+    return;
+  }
   const old = off === "__proto__" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
   if (old !== null && typeof old === "object" && value !== null && typeof value === "object") {
     globalThis.__rt.overwrite(old, value);
@@ -1297,6 +1301,10 @@ globalThis.__rt._put = (buf, off, value, heap) => {
 // _put_tracked(buf, off, value): element store for aggregate types that DO participate
 // in `_boxes` lookup, registering `{ buf, off }` directly without a `_blk_get` WeakMap lookup.
 globalThis.__rt._put_tracked = (buf, off, value) => {
+  if (globalThis.__rt._pod_view_of !== null && globalThis.__rt._pod_view_of.has(buf)) {
+    buf[off] = value;
+    return;
+  }
   const old = off === "__proto__" && !Object.prototype.hasOwnProperty.call(buf, off) ? undefined : buf[off];
   if (old !== null && typeof old === "object" && value !== null && typeof value === "object") {
     globalThis.__rt.overwrite(old, value);
@@ -1314,6 +1322,37 @@ globalThis.__rt._put_tracked = (buf, off, value) => {
   if (value !== null && typeof value === "object" && globalThis.__rt._boxes !== null && !globalThis.__rt._boxes.has(value)) {
     globalThis.__rt._boxes.set(value, { $b: buf, $o: off });
   }
+};
+
+// dyn_from_raw(data, meta): constructs `{ $p, $m }` for `ptr::from_raw_parts::<dyn Trait>`
+// (`aggregate_raw_ptr`). Vtable methods expect indirect concrete values in reference form
+// (the JS object itself), whereas raw pointer creation (`&raw const x as *const ()`) wraps
+// an indirect value in a `__rt.box` slot `{ $b: [obj], $o: 0 }` or heap slot. Unwrap back
+// to the concrete indirect object when `data` is a boxed or heap-tracked indirect slot.
+globalThis.__rt.dyn_from_raw = (data, meta) => {
+  if (
+    data !== null && typeof data === "object" &&
+    "$b" in data && "$o" in data &&
+    data.$s === undefined && data.$w === undefined &&
+    data.$f === undefined && data.$pr === undefined
+  ) {
+    if (globalThis.__rt._boxed.has(data.$b)) {
+      return { $p: data.$b[data.$o], $m: meta };
+    }
+    const held = data.$b[data.$o];
+    if (
+      held !== null && typeof held === "object" &&
+      !("$b" in held && "$o" in held) &&
+      !("$p" in held && "$m" in held) &&
+      globalThis.__rt._boxes !== null
+    ) {
+      const slot = globalThis.__rt._boxes.get(held);
+      if (slot !== undefined && slot.$b === data.$b) {
+        return { $p: held, $m: meta };
+      }
+    }
+  }
+  return { $p: data, $m: meta };
 };
 
 // copy_nonoverlapping(dst, src, count): the same move, without the overlap, so
@@ -6168,8 +6207,19 @@ globalThis.__rt.alloc_zeroed = (size, align) =>
 // a later cast through that pointer into a refusal that says so. Its synthetic
 // address, if it was ever asked for, goes back to the free list (`addr`).
 globalThis.__rt.dealloc = (p, size, align) => {
+  while (p !== null && typeof p === "object" && p.$pr !== undefined) p = p.$pr;
   let buf = p === null || typeof p !== "object" ? null : p.$b;
-  if (globalThis.__rt._bv !== null && buf != null) buf = globalThis.__rt._bv.unwrap_buf(buf);
+  while (buf != null && typeof buf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(buf);
+      if (u !== buf) { buf = u; continue; }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(buf);
+      if (pv !== undefined) { buf = pv.buf; continue; }
+    }
+    break;
+  }
   const block = buf === null ? undefined : globalThis.__rt._blk_get(buf);
   if (block === undefined) {
     throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name a live heap block, so it cannot be deallocated"));
@@ -6190,8 +6240,19 @@ globalThis.__rt.dealloc = (p, size, align) => {
 };
 
 globalThis.__rt.realloc = (p, size, align, new_size) => {
+  while (p !== null && typeof p === "object" && p.$pr !== undefined) p = p.$pr;
   let buf = p === null || typeof p !== "object" ? null : p.$b;
-  if (globalThis.__rt._bv !== null && buf != null) buf = globalThis.__rt._bv.unwrap_buf(buf);
+  while (buf != null && typeof buf === "object") {
+    if (globalThis.__rt._bv !== null) {
+      const u = globalThis.__rt._bv.unwrap_buf(buf);
+      if (u !== buf) { buf = u; continue; }
+    }
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(buf);
+      if (pv !== undefined) { buf = pv.buf; continue; }
+    }
+    break;
+  }
   const block = buf === null ? undefined : globalThis.__rt._heap_block(buf);
   if (block === undefined) {
     throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name a live heap block, so it cannot be reallocated"));
@@ -6255,6 +6316,59 @@ globalThis.__rt.realloc = (p, size, align, new_size) => {
     return { $b: raw, $o: p.$o };
   }
   return { $b: p.$b, $o: p.$o };
+};
+
+// unscale_1_ind(p, mk, rd, wr): casts a byte pointer `*mut u8` to a pointer to
+// a 1-byte indirect struct `*mut T` (e.g. `Dummy { _data: u8 }`, `Foo(u8)`).
+// Fresh heap allocations (from `Global.allocate` / `alloc_zeroed`) keep or
+// materialize a real JS Array of live `T` objects so `&mut T` mutations
+// (`Clone::clone_from`, `Drop::drop`, field stores) update elements in place
+// instead of mutating detached temporary objects returned by a `pod_view` Proxy.
+// Existing byte buffers (`&[u8]`, initialized `Vec<u8>`) fall back to `pod_view`.
+globalThis.__rt.unscale_1_ind = (p, mk, rd, wr) => {
+  if (typeof p === "number") {
+    return p > 0 && p < 4096 ? globalThis.__rt._dangling(p) : p;
+  }
+  if (p !== null && typeof p === "object") {
+    if (p.$b !== null && typeof p.$b === "object" && globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(p.$b);
+      if (pv !== undefined) {
+        const pb = globalThis.__rt._blk_get(pv.buf);
+        if (pb !== undefined && pb.ind1) {
+          return { $b: pv.buf, $o: p.$o };
+        }
+      }
+    }
+    const rawBuf = globalThis.__rt._bv !== null && p.$b !== null && typeof p.$b === "object"
+      ? globalThis.__rt._bv.unwrap_buf(p.$b)
+      : p.$b;
+    const block = rawBuf !== null && typeof rawBuf === "object"
+      ? globalThis.__rt._heap_block(rawBuf)
+      : undefined;
+    if (block !== undefined && block.es === 1) {
+      if (block.fresh) {
+        if (block.zeroed) {
+          const res = globalThis.__rt._retype(p, block, 1, mk);
+          block.ind1 = true;
+          return res;
+        }
+        const hasByte =
+          ArrayBuffer.isView(rawBuf) ||
+          (typeof p.$o === "number" && typeof rawBuf[p.$o] === "number") ||
+          typeof rawBuf[0] === "number" ||
+          (rawBuf.length > 0 && typeof rawBuf[rawBuf.length - 1] === "number");
+        if (!hasByte) {
+          block.fresh = false;
+          block.ind1 = true;
+          return rawBuf === p.$b ? p : { $b: rawBuf, $o: p.$o };
+        }
+      } else if (block.ind1) {
+        const active = block.typed !== undefined ? block.typed : rawBuf;
+        return active === p.$b ? p : { $b: active, $o: p.$o };
+      }
+    }
+  }
+  return globalThis.__rt.pod_view(p, rd, wr);
 };
 
 // alloc_error(size, align): `__rust_alloc_error_handler`. Diverging, and there
@@ -6363,7 +6477,15 @@ globalThis.__rt.t_realloc_arr_checked = (p, old_cap, new_cap, es) => {
 
 globalThis.__rt.t_dealloc_maybe = (p) => {
   if (p === null || typeof p !== "object") return;
-  const buf = p.$b;
+  while (p !== null && typeof p === "object" && p.$pr !== undefined) p = p.$pr;
+  let buf = p.$b;
+  while (buf != null && typeof buf === "object") {
+    if (globalThis.__rt._pod_view_of !== null) {
+      const pv = globalThis.__rt._pod_view_of.get(buf);
+      if (pv !== undefined) { buf = pv.buf; continue; }
+    }
+    break;
+  }
   if (buf != null && globalThis.__rt._blk_get(buf) !== undefined) {
     globalThis.__rt.dealloc(p, 0, 1);
   }

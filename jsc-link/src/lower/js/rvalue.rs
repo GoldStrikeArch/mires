@@ -1231,7 +1231,7 @@ impl<'a> JsCx<'a> {
             let pointee = value::pointee_of(table, ty).unwrap_or(ty);
             let ptr_op = |js_op: JsBinOp| self.ptr_cmp(ty, js_op, lhs.clone(), rhs.clone());
             return match op {
-                BinaryOp::Offset => Ok(self.ptr_add(pointee, lhs, rhs)),
+                BinaryOp::Offset => Ok(self.array_aware_ptr_offset(pointee, lhs, rhs, false)),
                 BinaryOp::Eq => Ok(self.ptr_eq(ty, lhs, rhs)),
                 BinaryOp::Ne => Ok(jsast::not(self.ptr_eq(ty, lhs, rhs))),
                 BinaryOp::Lt => Ok(ptr_op(JsBinOp::Lt)),
@@ -1582,6 +1582,11 @@ impl<'a> JsCx<'a> {
                         return Ok(value);
                     }
                 }
+                if let Some(converted) =
+                    self.try_cast_byte_struct_pointees(from_pointee, to_pointee, &value)
+                {
+                    return Ok(converted);
+                }
                 match self.cast_scalar_reinterp_ptr(from_pointee, to_pointee, value) {
                     Ok(converted) => Ok(converted),
                     Err(value) => self.cast_pointer(from_pointee, to_pointee, value),
@@ -1605,8 +1610,191 @@ impl<'a> JsCx<'a> {
             }
             CastKind::PointerCoercion => self.pointer_coercion(from_ty, to_ty, value),
             CastKind::DynUpcast { slot } => self.dyn_upcast(from_ty, to_ty, value, slot),
-            CastKind::Transmute => self.transmute(from_ty, to_ty, value),
+            CastKind::Transmute => {
+                if let Some(converted) = self.try_transmute_byte_struct_ptr(from_ty, to_ty, &value)
+                {
+                    return Ok(converted);
+                }
+                self.transmute(from_ty, to_ty, value)
+            }
         }
+    }
+
+    /// `offset` / `arith_offset` (`BinaryOp::Offset` and pointer offset intrinsics), preserving
+    /// windowed array pointers (`$w`).
+    ///
+    /// Casting a raw element pointer `*mut E` to `*mut [E; N]` (such as
+    /// `core::ptr::swap_nonoverlapping_bytes` stepping in `[u8; 4]` chunks) produces a window slot
+    /// `{ $b, $o, $w: N }` whose `$o` is in `E` units rather than `[E; N]` units. Advancing such a
+    /// pointer by `count` must advance `$o` by `count * $w` and retain `$w`.
+    pub(super) fn array_aware_ptr_offset(
+        &self,
+        pointee: TypeId,
+        pointer: Expr,
+        count: Expr,
+        wrapping: bool,
+    ) -> Expr {
+        let is_nonzero_array = value::size_of(self.table, pointee).is_some_and(|size| size > 0)
+            && matches!(
+                value::kind(self.table, self.table.peeled(pointee)),
+                Some(TypeKind::Array { .. })
+            );
+        if !is_nonzero_array || count == jsast::num(0) {
+            return if wrapping {
+                self.ptr_wrapping_add(pointee, pointer, count)
+            } else {
+                self.ptr_add(pointee, pointer, count)
+            };
+        }
+        let (p_setup, pointer) = self.reread(pointer, &[ptr::BUF, ptr::OFF, ptr::WINDOW]);
+        let count_nonzero_const = matches!(count, Expr::Num(n) if n != 0.0);
+        let (c_setup, count) = if count_nonzero_const {
+            (None, count)
+        } else {
+            self.reread(count, &[])
+        };
+        let is_window = jsast::binary(
+            JsBinOp::And,
+            jsast::binary(
+                JsBinOp::And,
+                jsast::binary(JsBinOp::StrictNe, pointer.clone(), Expr::Null),
+                jsast::binary(JsBinOp::StrictNe, pointer.clone(), jsast::undefined()),
+            ),
+            jsast::binary(
+                JsBinOp::StrictNe,
+                ptr::slot_window(pointer.clone()),
+                jsast::undefined(),
+            ),
+        );
+        let step = jsast::binary(
+            JsBinOp::Mul,
+            count.clone(),
+            ptr::slot_window(pointer.clone()),
+        );
+        let window_moved = jsast::object_of(vec![
+            (ptr::BUF, ptr::slot_buf(pointer.clone())),
+            (
+                ptr::OFF,
+                jsast::binary(JsBinOp::Add, ptr::slot_off(pointer.clone()), step),
+            ),
+            (ptr::WINDOW, ptr::slot_window(pointer.clone())),
+        ]);
+        let plain_moved = if wrapping {
+            self.ptr_wrapping_add(pointee, pointer.clone(), count.clone())
+        } else {
+            self.ptr_add(pointee, pointer.clone(), count.clone())
+        };
+        let moved = jsast::cond(is_window, window_moved, plain_moved);
+        let result = if count_nonzero_const {
+            moved
+        } else {
+            jsast::cond(
+                jsast::binary(JsBinOp::StrictEq, count, jsast::num(0)),
+                pointer,
+                moved,
+            )
+        };
+        let mut seq = Vec::new();
+        if let Some(s) = p_setup {
+            seq.push(s);
+        }
+        if let Some(s) = c_setup {
+            seq.push(s);
+        }
+        if seq.is_empty() {
+            result
+        } else {
+            seq.push(result);
+            jsast::seq(seq)
+        }
+    }
+
+    /// Intercepts thin pointer transmutes (`*mut ByteStruct <-> NonNull<u8>` / `*mut u8`) before
+    /// `unsize.rs::try_transmute` delegates to `cast_pointer` (`reproject_to_field` / `pod_view`).
+    pub(super) fn try_transmute_byte_struct_ptr(
+        &self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: &Expr,
+    ) -> Option<Expr> {
+        let table = self.table;
+        let from_ptr = table.peeled(from_ty);
+        let to_ptr = table.peeled(to_ty);
+        if !value::is_raw(table, to_ptr) {
+            return None;
+        }
+        let from_pointee = value::pointee_of(table, from_ptr)?;
+        let to_pointee = value::pointee_of(table, to_ptr)?;
+        if !table.get(from_pointee).is_some_and(|d| d.layout.sized)
+            || !table.get(to_pointee).is_some_and(|d| d.layout.sized)
+        {
+            return None;
+        }
+        let raw_value = if !value::is_raw(table, from_ptr) {
+            self.ref_to_raw(from_pointee, value.clone())
+        } else {
+            value.clone()
+        };
+        self.try_cast_byte_struct_pointees(from_pointee, to_pointee, &raw_value)
+    }
+
+    /// Casts raw pointers between byte integers (`u8`/`i8`) and 1-byte indirect structs (e.g.
+    /// `Dummy { _data: u8 }`, `Foo(u8)`, `N(u8)`, `D(bool)`):
+    ///
+    /// - `*mut ByteStruct` / `*mut [ByteStruct]` -> `*mut u8`: emits `__rt.pod_view` instead of
+    ///   `reproject_to_field`'s `{ $b: ptr.$b[ptr.$o], $o: field }`, keeping heap provenance intact
+    ///   for `dealloc`, `realloc`, uninit buffers, and slice indexing past element 0.
+    /// - `*mut u8` / `*mut [u8]` -> `*mut ByteStruct`: emits `__rt.unscale_1_ind` so fresh heap
+    ///   allocations retain a live JS Array of `ByteStruct` objects (allowing in-place `&mut T`
+    ///   mutations such as `Clone::clone_from` and `Drop::drop`), while existing byte buffers fall
+    ///   back to `__rt.pod_view`.
+    fn try_cast_byte_struct_pointees(
+        &self,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+        value: &Expr,
+    ) -> Option<Expr> {
+        let table = self.table;
+        let to = table.peeled(to_pointee);
+        let from_peeled = table.peeled(from_pointee);
+        let elem_from = match value::kind(table, from_peeled) {
+            Some(TypeKind::Slice(element)) => table.peeled(*element),
+            _ => from_peeled,
+        };
+        if elem_from == to {
+            return None;
+        }
+        let is_byte_int = |ty: TypeId| {
+            matches!(
+                value::kind(table, ty),
+                Some(TypeKind::Integer { bits: 8, .. })
+            )
+        };
+        let is_one_byte_indirect = |ty: TypeId| {
+            table.is_indirect(ty)
+                && value::size_of(table, ty) == Some(1)
+                && !matches!(value::kind(table, ty), Some(TypeKind::Array { .. }))
+        };
+        if is_byte_int(to) && is_one_byte_indirect(elem_from) {
+            let read_arrow = super::pod_codec::pod_transmute_arrow(self, elem_from, to, true)?;
+            let write_arrow = super::pod_codec::pod_transmute_arrow(self, to, elem_from, true)
+                .unwrap_or_else(jsast::null);
+            return Some(jsast::rt_call(
+                "pod_view",
+                vec![value.clone(), read_arrow, write_arrow],
+            ));
+        }
+        if is_byte_int(elem_from) && is_one_byte_indirect(to) {
+            let read_arrow = super::pod_codec::pod_transmute_arrow(self, elem_from, to, true)?;
+            let write_arrow = super::pod_codec::pod_transmute_arrow(self, to, elem_from, true)
+                .unwrap_or_else(jsast::null);
+            let zero_factory = self.zero_factory(to);
+            return Some(jsast::rt_call(
+                "unscale_1_ind",
+                vec![value.clone(), zero_factory, read_arrow, write_arrow],
+            ));
+        }
+        None
     }
 
     /// Reinterprets a raw pointer between two different-width multi-byte scalar or thin-pointer
@@ -1897,45 +2085,48 @@ impl<'a> JsCx<'a> {
         let table = self.table;
         let (mut source, mut target) = (source, target);
         for _ in 0..16 {
-            let (Some(a), Some(b)) = (
-                table.get(table.peeled(source)),
-                table.get(table.peeled(target)),
-            ) else {
-                break;
+            let step_pair = |a_id: TypeId, b_id: TypeId| -> Option<(TypeId, TypeId)> {
+                let (a, b) = (table.get(a_id)?, table.get(b_id)?);
+                match (&a.kind, &b.kind) {
+                    (
+                        TypeKind::Adt {
+                            def: def_a,
+                            variants: va,
+                            form: NominalForm::Struct,
+                            ..
+                        },
+                        TypeKind::Adt {
+                            def: def_b,
+                            variants: vb,
+                            form: NominalForm::Struct,
+                            ..
+                        },
+                    ) if def_a == def_b => {
+                        let fa = va.first()?.fields.last()?;
+                        let fb = vb.first()?.fields.last()?;
+                        Some((fa.ty, fb.ty))
+                    }
+                    (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) if ta.len() == tb.len() => {
+                        Some((*ta.last()?, *tb.last()?))
+                    }
+                    _ => None,
+                }
             };
-            match (&a.kind, &b.kind) {
-                (
-                    TypeKind::Adt {
-                        def: def_a,
-                        variants: va,
-                        form: NominalForm::Struct,
-                        ..
-                    },
-                    TypeKind::Adt {
-                        def: def_b,
-                        variants: vb,
-                        form: NominalForm::Struct,
-                        ..
-                    },
-                ) if def_a == def_b => {
-                    let (Some(fa), Some(fb)) = (
-                        va.first().and_then(|v| v.fields.last()),
-                        vb.first().and_then(|v| v.fields.last()),
-                    ) else {
-                        break;
-                    };
-                    source = fa.ty;
-                    target = fb.ty;
-                }
-                (TypeKind::Tuple(ta), TypeKind::Tuple(tb)) if ta.len() == tb.len() => {
-                    let (Some(fa), Some(fb)) = (ta.last(), tb.last()) else {
-                        break;
-                    };
-                    source = *fa;
-                    target = *fb;
-                }
-                _ => break,
+            // Step unpeeled first so `repr(transparent)` wrappers over ZST sized tails (e.g.
+            // `ManuallyDrop<[Zst; 2]> -> ManuallyDrop<[Zst]>`, where the sized side has no
+            // non-ZST field and therefore `js.transparent == None`) descend in lockstep.
+            if let Some((next_source, next_target)) = step_pair(source, target) {
+                source = next_source;
+                target = next_target;
+                continue;
             }
+            let (peeled_source, peeled_target) = (table.peeled(source), table.peeled(target));
+            if let Some((next_source, next_target)) = step_pair(peeled_source, peeled_target) {
+                source = next_source;
+                target = next_target;
+                continue;
+            }
+            break;
         }
         Ok((source, target))
     }
@@ -2337,7 +2528,11 @@ impl<'a> JsCx<'a> {
                         "a raw pointer aggregate needs a data pointer and its metadata",
                     ));
                 };
-                self.build_fat(*pointee, true, data_ty, data, meta)
+                if matches!(value::kind(table, *pointee), Some(TypeKind::Dynamic { .. })) {
+                    Ok(jsast::rt_call("dyn_from_raw", vec![data, meta]))
+                } else {
+                    self.build_fat(*pointee, true, data_ty, data, meta)
+                }
             }
             other => Err(decline(
                 OpClass::Rvalue,

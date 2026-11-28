@@ -13,9 +13,18 @@ use crate::io;
 use crate::marker::PhantomData;
 use crate::num::NonZeroUsize;
 use crate::string::String;
+use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::time::Duration;
 
 pub use local::{AccessError, LocalKey, __ConstLocalStorage, __LazyLocalStorage};
+
+/// Single-permit parking token for the sole JS main thread.
+///
+/// Matches Rust's `std::thread::park` / `Thread::unpark` token contract: `unpark` makes the
+/// permit available, and a subsequent `park` consumes it and returns immediately (enabling
+/// self-waking single-threaded `block_on` executors). Only parking without an available permit
+/// would genuinely deadlock on single-threaded JS.
+static MAIN_PARK_TOKEN: AtomicBool = AtomicBool::new(false);
 
 /// A specialized [`core::result::Result`] type for threads and [`crate::panic::catch_unwind`].
 pub type Result<T> = core_crate::result::Result<T, Box<dyn Any + Send + 'static>>;
@@ -31,9 +40,11 @@ pub struct Thread {
 }
 
 impl Thread {
-    /// Atomically makes the handle's token available (no-op on single-threaded JS).
+    /// Atomically makes the handle's token available.
     #[inline]
-    pub fn unpark(&self) {}
+    pub fn unpark(&self) {
+        MAIN_PARK_TOKEN.store(true, Ordering::Release);
+    }
 
     /// Gets the thread's unique identifier.
     #[must_use]
@@ -157,11 +168,17 @@ pub fn sleep(_dur: Duration) {
 
 /// Blocks unless or until the current thread's token is made available.
 pub fn park() {
+    if MAIN_PARK_TOKEN.swap(false, Ordering::AcqRel) {
+        return;
+    }
     panic!("thread::park would deadlock on single-threaded JavaScript targets")
 }
 
 /// Blocks unless or until the current thread's token is made available or `dur` elapses.
 pub fn park_timeout(_dur: Duration) {
+    if MAIN_PARK_TOKEN.swap(false, Ordering::AcqRel) {
+        return;
+    }
     panic!("thread::park_timeout is not supported on single-threaded JavaScript targets")
 }
 

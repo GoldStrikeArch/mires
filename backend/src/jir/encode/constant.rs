@@ -105,6 +105,13 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                             other => Ok(Constant::Memory(other)),
                         }
                     }
+                    GlobalAlloc::VTable(concrete_ty, dyn_existential) => {
+                        Ok(Constant::Memory(self.core.const_vtable_pointer(
+                            concrete_ty,
+                            dyn_existential.principal(),
+                            offset,
+                        )?))
+                    }
                     _ => Ok(Constant::Pointer {
                         target: self.core.global_reference(provenance.alloc_id())?,
                         offset: offset.bytes(),
@@ -585,7 +592,12 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 check_const_memory(target)?;
                 self.const_memory_pointer(target, ptr_offset, pointee, pointer.meta_len(), depth)
             }
-            GlobalAlloc::VTable(..) => Err(EncodeDecline::VtablePointerConstant),
+            GlobalAlloc::VTable(concrete_ty, dyn_existential) => {
+                if wide {
+                    return Err(EncodeDecline::WideGlobalPointerConstant { ty: type_name(ty) });
+                }
+                self.const_vtable_pointer(concrete_ty, dyn_existential.principal(), ptr_offset)
+            }
             GlobalAlloc::Static(def_id) if wide => {
                 let pointee = pointee.ok_or_else(|| {
                     EncodeDecline::PointerConstantNotReference { ty: type_name(ty) }
@@ -611,6 +623,33 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 offset: ptr_offset.bytes(),
             }),
         }
+    }
+
+    /// Encodes a thin pointer to a vtable constant (`GlobalAlloc::VTable`, e.g.
+    /// `ptr::metadata::<dyn Trait>(&x)` in `const`, `TypeId::trait_info_of`, or `ThinBox`'s
+    /// ZST metadata allocation) as `ConstTree::Dyn { data: Unit, concrete, vtable }`.
+    fn const_vtable_pointer(
+        &mut self,
+        concrete_ty: Ty<'tcx>,
+        principal: Option<ty::PolyExistentialTraitRef<'tcx>>,
+        offset: Size,
+    ) -> Result<ConstTree, EncodeDecline> {
+        if offset != Size::ZERO {
+            return Err(EncodeDecline::VtablePointerConstant);
+        }
+        let tcx = self.tcx();
+        let principal =
+            principal.map(|principal| tcx.instantiate_bound_regions_with_erased(principal));
+        self.pending_vtables.push((concrete_ty, principal));
+        let vtable_name = self.cgu.namer.vtable_name(concrete_ty, principal);
+        self.extra_refs.insert(vtable_name.clone());
+        let vtable = self.types.str(vtable_name.as_str());
+        let concrete = self.type_id(concrete_ty)?;
+        Ok(ConstTree::Dyn {
+            data: Box::new(ConstTree::Unit),
+            concrete,
+            vtable,
+        })
     }
 
     /// Decodes a fat trait-object pointer (`&dyn Trait` / `*const dyn Trait`) stored inside

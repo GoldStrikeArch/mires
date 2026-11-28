@@ -48,14 +48,18 @@
  }
  
  #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
-@@ -404,7 +413,14 @@
+@@ -404,7 +413,18 @@
      T: fmt::Debug + ?Sized,
      U: fmt::Debug + ?Sized,
  {
 -    assert_failed_inner(kind, &left, &right, args)
 +    // rustc_codegen_js: see `panic_display`. Dropping the two `&dyn Debug` coercions is what keeps
-+    // `Debug` impls — and the formatting machinery behind them — out of the program.
-+    let _ = (left, right, args);
++    // `Debug` impls — and the formatting machinery behind them — out of the program. Preserve a
++    // literal custom message (`args.as_str()`) without pulling in `core::fmt`.
++    let _ = (left, right);
++    if let Some(msg) = args.and_then(|a| a.as_str()) {
++        panic(msg);
++    }
 +    match kind {
 +        AssertKind::Eq => panic("assertion `left == right` failed"),
 +        AssertKind::Ne => panic("assertion `left != right` failed"),

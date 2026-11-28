@@ -2895,6 +2895,8 @@ impl<'a> JsCx<'a> {
             );
         if array_reference {
             Ok(ptr::fat_slice(data, jsast::num(0), len))
+        } else if matches!(value::kind(table, pointee), Some(TypeKind::Dynamic { .. })) {
+            Ok(jsast::rt_call("dyn_from_raw", vec![data, len]))
         } else {
             self.build_fat(
                 pointee,

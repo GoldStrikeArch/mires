@@ -460,6 +460,15 @@ diff -ruN a/library/alloc/src/string.rs b/library/alloc/src/string.rs
          ch
      }
  
+@@ -1683,7 +1857,7 @@
+                 // SAFETY: `guard.idx` is positive-or-zero and less that len so the `get_unchecked`
+                 // is in bound. `self` is valid UTF-8 like string and the returned slice starts at
+                 // a unicode code point so the `Chars` always return one character.
+-                unsafe { guard.s.get_unchecked(guard.idx..len).chars().next().unwrap_unchecked() };
++                unsafe { str::from_utf8_unchecked(guard.s.vec.get_unchecked(guard.idx..len)).chars().next().unwrap_unchecked() };
+             let ch_len = ch.len_utf8();
+ 
+             if !f(ch) {
 @@ -1741,32 +1915,9 @@
      #[rustc_confusables("set")]
      pub fn insert(&mut self, idx: usize, ch: char) {
