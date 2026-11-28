@@ -119,6 +119,11 @@ pub struct Walk {
     /// Whether the last storage-selecting step was a non-transparent `Proj::Field` (struct, tuple,
     /// or enum field, as opposed to an array/slice element).
     pub field_slot: bool,
+    /// When the last non-transparent step projected a non-ZST, non-zero-offset field out of a
+    /// slot-pointed container (`&raw const (*ptr).data`), records `(parent_slot, key, offset)` so
+    /// [`JsCx::raw_view`] can emit `__rt.field_ptr` and keep the container recoverable across
+    /// `byte_sub(offset)` (`Arc::from_raw`, `Rc::from_raw`, `container_of`).
+    pub field_parent_slot: Option<(Expr, FieldKey, u64)>,
 }
 
 /// Mutable walk cursor threaded across projection steps in [`JsCx::walk_place`].
@@ -131,6 +136,7 @@ struct WalkState {
     object: bool,
     smi_u32: bool,
     field_slot: bool,
+    field_parent_slot: Option<(Expr, FieldKey, u64)>,
 }
 
 impl<'a> JsCx<'a> {
@@ -161,6 +167,7 @@ impl<'a> JsCx<'a> {
             object,
             smi_u32: false,
             field_slot: false,
+            field_parent_slot: None,
         };
 
         for (step, proj) in path.iter().enumerate() {
@@ -170,13 +177,22 @@ impl<'a> JsCx<'a> {
             // A downcast and a transparent field are the same place; every other step leaves it.
             state.object &= matches!(proj, Proj::Downcast { .. } | Proj::Field { .. });
             state.field_slot &= matches!(proj, Proj::Downcast { .. } | Proj::Field { .. });
+            if !matches!(proj, Proj::Downcast { .. } | Proj::Field { .. }) {
+                state.field_parent_slot = None;
+            }
 
             match proj {
                 Proj::Deref => self.step_deref(root, step, &mut state)?,
                 Proj::Field {
                     field,
                     ty: field_ty,
-                } => self.step_field(*field, *field_ty, carried, &mut state)?,
+                } => self.step_field(
+                    *field,
+                    *field_ty,
+                    carried,
+                    step + 1 < path.len(),
+                    &mut state,
+                )?,
                 Proj::Index(index) => self.step_index(root, step, *index, carried, &mut state)?,
                 Proj::ConstantIndex {
                     offset: idx_offset,
@@ -210,6 +226,7 @@ impl<'a> JsCx<'a> {
             str_kind,
             smi_u32: state.smi_u32,
             field_slot: state.field_slot,
+            field_parent_slot: state.field_parent_slot,
         })
     }
 
@@ -313,6 +330,7 @@ impl<'a> JsCx<'a> {
             str_kind: StrPlaceKind::None,
             smi_u32: false,
             field_slot: false,
+            field_parent_slot: None,
         }))
     }
 
@@ -449,6 +467,7 @@ impl<'a> JsCx<'a> {
         field: u32,
         field_ty: TypeId,
         carried: DerefCarry,
+        has_more: bool,
         state: &mut WalkState,
     ) -> Res<()> {
         let table = self.table;
@@ -487,11 +506,13 @@ impl<'a> JsCx<'a> {
             state.ty = field_ty;
             state.variant = None;
             state.field_slot = false;
+            state.field_parent_slot = None;
             return Ok(());
         }
         if matches!(state.current, JsPlace::Unit(_)) {
             // Still no storage, and still the same address.
             state.field_slot = false;
+            state.field_parent_slot = None;
         } else if table.is_zst(field_ty)
             && matches!(
                 table.enum_repr(table.peeled(state.ty)),
@@ -504,6 +525,7 @@ impl<'a> JsCx<'a> {
         {
             state.current = JsPlace::Unit(jsast::undefined());
             state.field_slot = false;
+            state.field_parent_slot = None;
         } else if matches!(key, FieldKey::Transparent) {
             state.carry = carried;
         } else if !table.get(field_ty).is_some_and(|d| d.layout.sized) {
@@ -516,6 +538,7 @@ impl<'a> JsCx<'a> {
             state.current = place;
             state.carry = tail_carry;
             state.field_slot = false;
+            state.field_parent_slot = None;
         } else if table.is_zst(field_ty) {
             // A zero-sized field inside a slot-pointed non-ZST container (such as
             // `ArcInner<Zst>::data` at byte offset 8) has no storage of its own, but taking
@@ -580,15 +603,50 @@ impl<'a> JsCx<'a> {
             if let Some(addr) = zst_addr {
                 state.current = JsPlace::Unit(addr);
                 state.field_slot = false;
+                state.field_parent_slot = None;
             } else {
                 let base = self.read_place(&state.current);
                 state.current = JsPlace::Var(field_expr(self.interns, base, key));
                 state.field_slot = true;
+                state.field_parent_slot = None;
             }
         } else {
+            state.field_parent_slot = match &state.current {
+                JsPlace::Slot { pointer, .. } if field_offset > 0 => {
+                    Some((pointer.clone(), key, field_offset))
+                }
+                _ => None,
+            };
             let base = self.read_place(&state.current);
-            state.current = JsPlace::Var(field_expr(self.interns, base, key));
-            state.field_slot = true;
+            let is_union_agg_step = has_more
+                && table.is_indirect(field_ty)
+                && matches!(
+                    value::kind(table, table.peeled(state.ty)),
+                    Some(TypeKind::Adt {
+                        form: rcgjs_object::jir::types::NominalForm::Union,
+                        ..
+                    })
+                );
+            state.current = if is_union_agg_step {
+                let is_arr = matches!(
+                    value::kind(table, table.peeled(field_ty)),
+                    Some(TypeKind::Array { .. })
+                );
+                let key_expr = match key {
+                    FieldKey::Name(id) => {
+                        jsast::string(self.interns.str(id).unwrap_or("").to_owned())
+                    }
+                    FieldKey::Index(i) => jsast::string(format!("_{i}")),
+                    FieldKey::Transparent => jsast::string(String::new()),
+                };
+                JsPlace::Var(jsast::rt_call(
+                    "union_field",
+                    vec![base, key_expr, Expr::Bool(is_arr)],
+                ))
+            } else {
+                JsPlace::Var(field_expr(self.interns, base, key))
+            };
+            state.field_slot = !is_union_agg_step;
         }
         state.ty = field_ty;
         state.variant = None;
@@ -1351,6 +1409,30 @@ impl<'a> JsCx<'a> {
         // An aggregate held as a value: its box, whatever expression the value was read with.
         if walk.object {
             return Ok(jsast::rt_call("box", vec![self.read_place(&walk.place)]));
+        }
+        if let Some((parent_slot, key, offset)) = walk.field_parent_slot {
+            let key_expr = match key {
+                FieldKey::Name(name) => jsast::string(self.interns.str(name).unwrap_or("")),
+                FieldKey::Index(index) => jsast::num(f64::from(index)),
+                FieldKey::Transparent => jsast::undefined(),
+            };
+            let indirect = self.table.is_indirect(walk.ty);
+            let mode = if indirect {
+                1.0
+            } else if value::size_of(self.table, walk.ty) == Some(1) {
+                2.0
+            } else {
+                0.0
+            };
+            return Ok(jsast::rt_call(
+                "field_ptr",
+                vec![
+                    parent_slot,
+                    key_expr,
+                    jsast::num(mode),
+                    jsast::num(offset as f64),
+                ],
+            ));
         }
         if walk.field_slot && self.table.is_indirect(walk.ty) {
             match walk.place {

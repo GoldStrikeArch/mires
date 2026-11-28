@@ -210,6 +210,12 @@ pub fn const_tree(
             })
         }
         ConstTree::Variant { variant, fields } => {
+            if matches!(
+                table.get(table.peeled(ty)).map(|d| &d.kind),
+                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. })
+            ) {
+                return Err(Trap::Unsupported("constant memory reference"));
+            }
             let variants = table.variants(ty);
             let field_types: Vec<TypeId> = variants
                 .get(*variant as usize)

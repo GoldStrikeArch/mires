@@ -638,6 +638,17 @@ impl<'tcx> SliceQuery<'tcx> {
         depth: u32,
     ) -> Option<(Vec<StaticPathStep>, u32)> {
         let tcx = self.tcx;
+        // A direct root `static` (e.g. `static FANCY: i32 = 4`) is emitted boxed as a 1-element
+        // JS array (`let FANCY = [4]`), so a length-0 or length-1 slice pointing at offset 0 of it
+        // (`slice::from_raw_parts(&FANCY, 1)`) aliases the static binding directly at start 0.
+        if depth == 0
+            && self.length <= 1
+            && rem_offset == Size::ZERO
+            && !crate::value::is_indirect(tcx, cur_ty)
+            && static_types_match(tcx, cur_ty, self.element_ty)
+        {
+            return Some((Vec::new(), 0));
+        }
         if depth >= MAX_STATIC_PATH_DEPTH || !crate::value::is_indirect(tcx, cur_ty) {
             return None;
         }

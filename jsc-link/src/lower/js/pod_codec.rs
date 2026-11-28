@@ -1009,6 +1009,70 @@ pub(crate) fn pod_transmute_arrow(
     Some(jsast::arrow_block(vec![POD_IN.to_owned()], body))
 }
 
+/// Builds a pair of `(pack_arrow, unpack_arrow)` closures for a strict multi-byte non-array POD
+/// type `ty`, used by `__rt.pod_stride_view` to reinterpret slices across distinct POD element
+/// sizes (e.g. `slice::align_to` casting `*const U64 -> *const U64U64U32`).
+///
+/// - `pack`: `($p) => { const $dv = new DataView(new ArrayBuffer(size)); ...; return new Uint8Array($dv.buffer); }`
+/// - `unpack`: `($p) => { const $dv = new DataView($p.buffer, $p.byteOffset, $p.byteLength); return ...; }`
+pub(crate) fn pod_pack_unpack_arrows(cx: &JsCx<'_>, ty: TypeId) -> Option<(Expr, Expr)> {
+    let table = cx.table;
+    let peeled = table.peeled(ty);
+    if matches!(value::kind(table, peeled), Some(TypeKind::Array { .. })) {
+        return None;
+    }
+    let size = value::size_of(table, peeled)?;
+    if size <= 1 {
+        return None;
+    }
+    let node = classify_pod(
+        table,
+        cx.interns,
+        peeled,
+        PodPolicy {
+            allow_thin_ptr: false,
+            for_unpack: true,
+        },
+    )?;
+    if matches!(node, PodNode::Zst) {
+        return None;
+    }
+    let mut pack_gen = CodecGen::new(cx);
+    let mut pack_body = vec![jsast::const_(
+        POD_DV,
+        jsast::new(
+            jsast::id("DataView"),
+            vec![jsast::new(
+                jsast::id("ArrayBuffer"),
+                vec![jsast::num(size as f64)],
+            )],
+        ),
+    )];
+    pack_gen.emit_pack(&mut pack_body, &OffExpr::Const(0), &node, jsast::id(POD_IN));
+    pack_body.push(jsast::ret(jsast::new(
+        jsast::id("Uint8Array"),
+        vec![jsast::member(jsast::id(POD_DV), "buffer")],
+    )));
+    let pack_arrow = jsast::arrow_block(vec![POD_IN.to_owned()], pack_body);
+
+    let mut unpack_gen = CodecGen::new(cx);
+    let mut unpack_body = vec![jsast::const_(
+        POD_DV,
+        jsast::new(
+            jsast::id("DataView"),
+            vec![
+                jsast::member(jsast::id(POD_IN), "buffer"),
+                jsast::member(jsast::id(POD_IN), "byteOffset"),
+                jsast::member(jsast::id(POD_IN), "byteLength"),
+            ],
+        ),
+    )];
+    let out = unpack_gen.emit_unpack(&mut unpack_body, &OffExpr::Const(0), &node);
+    unpack_body.push(jsast::ret(out));
+    let unpack_arrow = jsast::arrow_block(vec![POD_IN.to_owned()], unpack_body);
+    Some((pack_arrow, unpack_arrow))
+}
+
 /// Emits an immediately invoked little-endian `DataView` pack/unpack expression transmuting
 /// `value` from `from_ty` to `to_ty`, or `None` when not POD-compatible.
 pub(crate) fn pod_transmute(

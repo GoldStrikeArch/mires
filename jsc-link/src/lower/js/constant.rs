@@ -161,6 +161,9 @@ impl<'a> JsCx<'a> {
             } => self.static_slice_expr(target, path, *start, *length),
             ConstTree::Aggregate(fields) => self.aggregate_expr(fields, ty, depth),
             ConstTree::Variant { variant, fields } => {
+                if let Some(pointee) = value::pointee_of(table, ty) {
+                    return self.memory_slot_expr(fields, *variant, ty, pointee, depth);
+                }
                 let variants = table.variants(ty);
                 let Some(descriptor) = variants.get(*variant as usize) else {
                     return Err(decline(
@@ -215,7 +218,10 @@ impl<'a> JsCx<'a> {
                         "a slice constant at a type that is not a pointer",
                     ));
                 };
-                self.slice_expr(elements, pointee, depth)
+                if !matches!(value::kind(table, pointee), Some(TypeKind::Slice(_))) {
+                    return self.memory_slot_expr(elements, 0, ty, pointee, depth);
+                }
+                self.slice_expr(elements, ty, pointee, depth)
             }
             ConstTree::SliceAddress { address, length } => {
                 let Some(pointee) = value::pointee_of(table, ty) else {
@@ -520,11 +526,35 @@ impl<'a> JsCx<'a> {
             }
             TypeKind::Adt {
                 form: NominalForm::Union,
+                variants,
                 ..
-            } => Err(decline(
-                OpClass::Constant,
-                "a union constant that is not transparent",
-            )),
+            } => {
+                if fields.is_empty() {
+                    return Ok(jsast::object(Vec::new()));
+                }
+                let Some(variant) = variants.first() else {
+                    return Ok(jsast::object(Vec::new()));
+                };
+                if fields.len() != variant.fields.len() {
+                    return Err(decline(
+                        OpClass::Constant,
+                        "a union constant that is not transparent",
+                    ));
+                }
+                let mut entries = Vec::new();
+                for (field, tree) in variant.fields.iter().zip(fields) {
+                    if matches!(field.key, FieldKey::Transparent) {
+                        continue;
+                    }
+                    if matches!(tree, ConstTree::Unit) && !table.is_zst(field.ty) {
+                        continue;
+                    }
+                    let key = self.field_key_name(field.key)?;
+                    let val = self.const_expr_at(tree, field.ty, depth + 1)?;
+                    entries.push((key, val));
+                }
+                Ok(jsast::object(entries))
+            }
             TypeKind::Tuple(elements) => {
                 if elements.is_empty() {
                     return Ok(jsast::undefined());
@@ -588,7 +618,7 @@ impl<'a> JsCx<'a> {
             ConstTree::Slice(elements)
                 if matches!(value::kind(table, pointee), Some(TypeKind::Slice(_))) =>
             {
-                self.slice_expr(elements, pointee, depth)
+                self.slice_expr(elements, ty, pointee, depth)
             }
             _ if table.unsized_tail(pointee).is_some() => {
                 let value = self.const_expr_at(inner, pointee, depth + 1)?;
@@ -607,8 +637,23 @@ impl<'a> JsCx<'a> {
                     let value = self.maybe_hoist_const_ref(inner, ty, value);
                     Ok(self.boxed_if_raw(ty, pointee, value))
                 } else {
-                    // A reference to a primitive is a slot into a fresh single element array.
-                    Ok(ptr::slot(jsast::array(vec![value]), jsast::num(0)))
+                    // A reference to a primitive is a slot into a single-element array. Hoisting
+                    // pure immutable constants shares backing arrays across `const VALUE: &T` and
+                    // `const SLICE: &[T] = slice::from_ref(VALUE)` (`ptr::eq`).
+                    let is_immut = matches!(
+                        value::kind(table, table.peeled(ty)),
+                        Some(
+                            TypeKind::Reference { mutable: false, .. }
+                                | TypeKind::RawPointer { mutable: false, .. }
+                        )
+                    );
+                    let array = jsast::array(vec![value]);
+                    let buf = if is_immut {
+                        self.maybe_hoist_memory_slot(std::slice::from_ref(inner), pointee, array)
+                    } else {
+                        array
+                    };
+                    Ok(ptr::slot(buf, jsast::num(0)))
                 }
             }
         }
@@ -739,8 +784,74 @@ impl<'a> JsCx<'a> {
         Ok(ptr::fat_dyn(ptr_expr, jsast::id(meta_name)))
     }
 
+    /// A thin pointer into a multi-element anonymous immutable constant array
+    /// (`GlobalAlloc::Memory`), preserving the full backing element array and element `offset`
+    /// (e.g. `hashbrown`'s `EMPTY_CTRL` `[255; Group::WIDTH]` or interior `&ARRAY[i]` pointers).
+    fn memory_slot_expr(
+        &self,
+        elements: &[ConstTree],
+        offset: u32,
+        ty: TypeId,
+        pointee: TypeId,
+        depth: u32,
+    ) -> Res<Expr> {
+        let items = elements
+            .iter()
+            .map(|tree| self.const_expr_at(tree, pointee, depth + 1))
+            .collect::<Res<Vec<_>>>()?;
+        if self.table.is_indirect(pointee) && !value::is_raw(self.table, ty) {
+            let Some(item) = items.into_iter().nth(offset as usize) else {
+                return Err(decline(
+                    OpClass::Constant,
+                    "a constant memory reference offset is out of bounds",
+                ));
+            };
+            return Ok(item);
+        }
+        let array = jsast::array(items);
+        let buf = self.maybe_hoist_memory_slot(elements, pointee, array);
+        Ok(ptr::slot(buf, jsast::num(f64::from(offset))))
+    }
+
+    /// Hoists a pure immutable backing array of a constant memory slot or slice (e.g.
+    /// `hashbrown`'s `EMPTY_CTRL` `[255, 255, 255, 255]` or `slice::from_ref(VALUE)`) to a shared
+    /// module-level `const $ms$h<hash>` binding so repeated uses preserve pointer identity
+    /// (`ptr::eq`) and avoid per-call allocation. Keyed by element size plus expression text so
+    /// distinct-width primitive arrays never alias each other's backing buffer.
+    fn maybe_hoist_memory_slot(
+        &self,
+        elements: &[ConstTree],
+        elem_ty: TypeId,
+        value: Expr,
+    ) -> Expr {
+        if self.items.is_empty()
+            || !elements.iter().all(const_tree_pure_for_hoist)
+            || !expr_hoistable_const_ref(&value)
+        {
+            return value;
+        }
+        let elem_size = self
+            .table
+            .get(self.table.peeled(elem_ty))
+            .and_then(|d| d.layout.size)
+            .unwrap_or(0);
+        let key = format!("{elem_size}:{}", jsast::expr_to_string(&value));
+        let name = hoisted_name("$ms", &key);
+        self.hoisted_consts
+            .borrow_mut()
+            .entry(rcgjs_object::item::JsName::new(name.clone()))
+            .or_insert(value);
+        jsast::id(name)
+    }
+
     /// `{ buf: [..], off: 0, len }` over the decoded elements (`constant.rs::slice_expr`).
-    fn slice_expr(&self, elements: &[ConstTree], pointee: TypeId, depth: u32) -> Res<Expr> {
+    fn slice_expr(
+        &self,
+        elements: &[ConstTree],
+        ty: TypeId,
+        pointee: TypeId,
+        depth: u32,
+    ) -> Res<Expr> {
         let table = self.table;
         let Some(TypeKind::Slice(element)) = value::kind(table, pointee) else {
             return Err(decline(
@@ -754,8 +865,21 @@ impl<'a> JsCx<'a> {
             .map(|tree| self.const_expr_at(tree, element, depth + 1))
             .collect::<Res<Vec<_>>>()?;
         let length = items.len();
+        let is_immut = matches!(
+            value::kind(table, table.peeled(ty)),
+            Some(
+                TypeKind::Reference { mutable: false, .. }
+                    | TypeKind::RawPointer { mutable: false, .. }
+            )
+        );
+        let array = jsast::array(items);
+        let buf = if is_immut && !elements.is_empty() && !table.is_indirect(element) {
+            self.maybe_hoist_memory_slot(elements, element, array)
+        } else {
+            array
+        };
         Ok(ptr::fat_slice(
-            jsast::array(items),
+            buf,
             jsast::num(0),
             jsast::num(length as f64),
         ))

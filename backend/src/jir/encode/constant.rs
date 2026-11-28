@@ -3,7 +3,7 @@
 use rustc_abi::Size;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir;
-use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar};
+use rustc_middle::mir::interpret::{alloc_range, AllocId, Allocation, GlobalAlloc, Scalar};
 use rustc_middle::ty::{self, Ty};
 
 use rcgjs_object::jir::decline::EncodeDecline;
@@ -222,9 +222,94 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 self.const_tail_struct(allocation, offset, pointee, length, depth)?,
             )));
         }
+        if meta.is_none() {
+            if let Some(slot_tree) =
+                self.try_const_memory_slot(allocation, offset, pointee, peeled, depth)?
+            {
+                return Ok(slot_tree);
+            }
+        }
         Ok(ConstTree::Reference(Box::new(
             self.const_tree(allocation, offset, pointee, depth)?,
         )))
+    }
+
+    /// Preserves the full backing constant element array for a thin pointer into a multi-element
+    /// anonymous immutable allocation (e.g. `hashbrown`'s `EMPTY_CTRL` pointing at element 0 of
+    /// `[Tag::EMPTY; Group::WIDTH]`, or interior/one-past-the-end constant array pointers).
+    ///
+    /// Encodes offset 0 as `ConstTree::Slice(elements)` and non-zero element index `idx` as
+    /// `ConstTree::Variant { variant: idx, fields: elements }` at the thin pointer type — both
+    /// unambiguously distinct from wide slices and enums without altering `JIR_SCHEMA`.
+    fn try_const_memory_slot(
+        &mut self,
+        allocation: &Allocation,
+        offset: Size,
+        pointee: Ty<'tcx>,
+        peeled: Ty<'tcx>,
+        depth: u32,
+    ) -> Result<Option<ConstTree>, EncodeDecline> {
+        let tcx = self.tcx();
+        let Ok(layout) = tcx.layout_of(typing_env().as_query_input(pointee)) else {
+            return Ok(None);
+        };
+        let stride = layout.size.bytes();
+        let alloc_len = allocation.len() as u64;
+        if stride == 0 || alloc_len <= stride || !offset.bytes().is_multiple_of(stride) {
+            return Ok(None);
+        }
+        let valid_len = if allocation
+            .init_mask()
+            .is_range_initialized(alloc_range(Size::ZERO, allocation.size()))
+            .is_ok()
+            && alloc_len.is_multiple_of(stride)
+        {
+            alloc_len
+        } else if stride == 1 && crate::const_raw::is_primitive(peeled) {
+            // Handle trailing struct alignment padding after a byte array (e.g. `#[repr(C, align)]`
+            // wrapping `[u8; 4]` with 4 trailing padding bytes): take the maximal contiguous
+            // initialized prefix starting at byte 0.
+            let mut end = 0u64;
+            while end < alloc_len && allocation.init_mask().get(Size::from_bytes(end)) {
+                end += 1;
+            }
+            if end <= stride {
+                return Ok(None);
+            }
+            end
+        } else {
+            return Ok(None);
+        };
+        if offset.bytes() > valid_len {
+            return Ok(None);
+        }
+        let count = valid_len / stride;
+        if count <= 1 || count > MAX_CONST_MEMORY_BYTES {
+            return Ok(None);
+        }
+        // Primitive scalar arrays carry zero pointer provenance; reject if any provenance lives
+        // inside the range so a pointer-bearing struct is never misread as raw integers.
+        if crate::const_raw::is_primitive(peeled)
+            && !allocation
+                .provenance()
+                .range_empty(alloc_range(Size::ZERO, Size::from_bytes(valid_len)), &tcx)
+        {
+            return Ok(None);
+        }
+        let Ok(index) = u32::try_from(offset.bytes() / stride) else {
+            return Ok(None);
+        };
+        let Ok(elements) = self.const_slice(allocation, Size::ZERO, pointee, count, depth) else {
+            return Ok(None);
+        };
+        if index == 0 {
+            Ok(Some(ConstTree::Slice(elements)))
+        } else {
+            Ok(Some(ConstTree::Variant {
+                variant: index,
+                fields: elements,
+            }))
+        }
     }
 
     /// `ty` with its transparent wrappers peeled, and the byte offset of the value that remains
@@ -534,7 +619,62 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             ty::Ref(..) | ty::RawPtr(..) | ty::FnPtr(..) => {
                 self.const_pointer_field(allocation, offset, ty, depth)
             }
-            ty::Adt(def, _) if def.is_union() && layout.is_zst() => Ok(ConstTree::Unit),
+            ty::Adt(def, args) if def.is_union() => {
+                if layout.is_zst() {
+                    return Ok(ConstTree::Unit);
+                }
+                let size = layout.size.bytes();
+                let start = offset.bytes();
+                let init_mask = allocation.init_mask();
+                let any_init = (0..size).any(|i| init_mask.get(Size::from_bytes(start + i)));
+                if !any_init {
+                    // All bytes are uninitialized (e.g. `SearcherKind { empty: () }` folded by
+                    // MIR const-prop under `-O`): lowers to an empty union object `{}`.
+                    return Ok(ConstTree::Aggregate(Vec::new()));
+                }
+                // Decode every union field whose byte range is completely initialized and cleanly
+                // decodable (leaving uninitialized fields as `ConstTree::Unit`), verifying that
+                // every initialized byte in the union is covered by at least one decoded field.
+                let variant = def.non_enum_variant();
+                let mut fields = Vec::with_capacity(variant.fields.len());
+                let mut max_covered = 0u64;
+                for (index, field) in variant.fields.iter_enumerated() {
+                    let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+                    let Ok(field_layout) = tcx.layout_of(typing_env().as_query_input(field_ty))
+                    else {
+                        fields.push(ConstTree::Unit);
+                        continue;
+                    };
+                    if field_layout.is_zst() {
+                        fields.push(ConstTree::Unit);
+                        continue;
+                    }
+                    let field_offset = offset + layout.fields.offset(index.as_usize());
+                    let field_size = field_layout.size;
+                    let field_initialized = init_mask
+                        .is_range_initialized(alloc_range(field_offset, field_size))
+                        .is_ok();
+                    if !field_initialized {
+                        fields.push(ConstTree::Unit);
+                        continue;
+                    }
+                    if let Ok(tree) = self.const_tree(allocation, field_offset, field_ty, depth) {
+                        let end =
+                            layout.fields.offset(index.as_usize()).bytes() + field_size.bytes();
+                        max_covered = max_covered.max(end);
+                        fields.push(tree);
+                    } else {
+                        fields.push(ConstTree::Unit);
+                    }
+                }
+                let all_covered =
+                    (max_covered..size).all(|i| !init_mask.get(Size::from_bytes(start + i)));
+                if max_covered > 0 && all_covered {
+                    Ok(ConstTree::Aggregate(fields))
+                } else {
+                    Err(EncodeDecline::ConstantUnencodable { ty: type_name(ty) })
+                }
+            }
             ty::FnDef(..) => Ok(ConstTree::Unit),
             _ => Err(EncodeDecline::ConstantUnencodable { ty: type_name(ty) }),
         }

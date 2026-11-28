@@ -670,7 +670,11 @@ impl<'a> JsCx<'a> {
 
     /// The address of `pointer` (`ptr.rs::addr`).
     pub fn ptr_addr(&self, pointee: TypeId, pointer: Expr) -> Expr {
-        let size = size_of(self.table, pointee).unwrap_or(1).max(1);
+        let elem = match value::kind(self.table, self.table.peeled(pointee)) {
+            Some(TypeKind::Slice(el)) => *el,
+            _ => pointee,
+        };
+        let size = size_of(self.table, elem).unwrap_or(1).max(1);
         jsast::rt_call("addr", vec![pointer, jsast::num(size as f64)])
     }
 
@@ -1533,11 +1537,17 @@ impl<'a> JsCx<'a> {
             } else {
                 reference
             };
-            return Ok(match size_of(table, from) {
-                Some(size) if size > 1 && !table.is_indirect(from) => {
+            let (erase_ty, erase_pointee, is_slice_src) = match value::kind(table, from) {
+                Some(TypeKind::Slice(element)) => (table.peeled(*element), *element, true),
+                _ => (from, from_pointee, false),
+            };
+            return Ok(match size_of(table, erase_ty) {
+                Some(size) if size > 1 && (is_slice_src || !table.is_indirect(erase_ty)) => {
                     let mut arguments = vec![reference, jsast::num(size as f64)];
-                    if let Some(kind) = self.scalar_view_kind(from_pointee) {
-                        arguments.push(kind);
+                    if !table.is_indirect(erase_ty) {
+                        if let Some(kind) = self.scalar_view_kind(erase_pointee) {
+                            arguments.push(kind);
+                        }
                     }
                     jsast::rt_call("erase", arguments)
                 }
@@ -1669,6 +1679,15 @@ impl<'a> JsCx<'a> {
             return Ok(windowed);
         }
         if let Some(TypeKind::Array { element, length }) = value::kind(table, from) {
+            // Check container-of / `Arc::from_raw` (`*const [T; N] -> *mut ArcInner<[T; N]>`)
+            // BEFORE unwindowing the array down to its element type.
+            let rev_fields = self.nonzero_offset_fields(to, Some(from));
+            if !rev_fields.is_empty() {
+                return Ok(jsast::rt_call(
+                    "unproject_field",
+                    vec![value, self.field_offset_pairs_expr(&rev_fields)],
+                ));
+            }
             if !(is_vec_alloc_hook && !table.crosses_transparent_union(from_pointee)) {
                 let element = *element;
                 let args = if *length > 0 {
@@ -2013,9 +2032,80 @@ impl<'a> JsCx<'a> {
             return Some(jsast::rt_call("scale", arguments));
         }
         if from_size == 1 && !table.is_indirect(from) {
-            return Some(self.unscale_byte_ptr_to(from_pointee, to_pointee, to, to_size, value));
+            let unscaled =
+                self.unscale_byte_ptr_to(from_pointee, to_pointee, to, to_size, value.clone());
+            // Pass `None` so `-O`-folded `(ptr as *const u8).sub(offset) as *mut Container`
+            // (where the intermediate `*const Field` cast was folded away) still recovers the
+            // enclosing container when `_extract_field_back` matches a live field-offset pointer.
+            let rev_fields = self.nonzero_offset_fields(to, None);
+            if !rev_fields.is_empty() {
+                let fallback = self.unscale_byte_ptr_to(
+                    from_pointee,
+                    to_pointee,
+                    to,
+                    to_size,
+                    jsast::id("$p"),
+                );
+                return Some(jsast::rt_call(
+                    "unproject_field_or",
+                    vec![
+                        value,
+                        self.field_offset_pairs_expr(&rev_fields),
+                        jsast::arrow(vec!["$p".to_owned()], fallback),
+                    ],
+                ));
+            }
+            return Some(unscaled);
+        }
+        // Container-of / `Arc::from_raw` / `Rc::from_raw` / `Weak::from_raw`: casting a pointer
+        // backed off by `byte_sub(offset_of!(To, field))` from `*const Field` to `*mut To`.
+        let rev_fields = self.nonzero_offset_fields(to, Some(from));
+        if !rev_fields.is_empty() {
+            return Some(jsast::rt_call(
+                "unproject_field",
+                vec![value, self.field_offset_pairs_expr(&rev_fields)],
+            ));
+        }
+        // Distinct-size multi-byte POD re-striding inside `core::slice::align_to` / `align_to_mut`
+        // (e.g. `*const U64 -> *const U64U64U32`). Scoped to `core/src/slice/mod.rs` origins so
+        // arbitrary user size-changing struct pointer puns (`Pair -> Triple` in `zombie_reachable`)
+        // remain compile-time zombies and all byte-view / `as_chunks` guards stay unchanged.
+        if from_size > 1
+            && to_size > 1
+            && from_size != to_size
+            && self.is_slice_align_to_origin()
+            && !matches!(value::kind(table, from), Some(TypeKind::Array { .. }))
+            && !matches!(value::kind(table, to), Some(TypeKind::Array { .. }))
+        {
+            if let (Some((pack_from, unpack_from)), Some((pack_to, unpack_to))) = (
+                super::pod_codec::pod_pack_unpack_arrows(self, from),
+                super::pod_codec::pod_pack_unpack_arrows(self, to),
+            ) {
+                return Some(jsast::rt_call(
+                    "pod_stride_view",
+                    vec![
+                        value,
+                        jsast::num(from_size as f64),
+                        jsast::num(to_size as f64),
+                        pack_from,
+                        unpack_to,
+                        pack_to,
+                        unpack_from,
+                    ],
+                ));
+            }
         }
         None
+    }
+
+    /// Whether the current cast originates in `core/src/slice/mod.rs` (`align_to` /
+    /// `align_to_mut`), which validates alignment and whole-element bounds before casting.
+    fn is_slice_align_to_origin(&self) -> bool {
+        self.origin
+            .get()
+            .and_then(|origin| self.fact_of(origin))
+            .and_then(|fact| self.interns.str(fact.file))
+            .is_some_and(|file| file.ends_with("core/src/slice/mod.rs"))
     }
 
     /// Windows a thin pointer into a `*const/mut [E; N]` slot when `from` matches `E` or is a
@@ -2074,6 +2164,12 @@ impl<'a> JsCx<'a> {
         }?;
         if width == 1 && element == from {
             return Some(jsast::rt_call("pod_window_slot", vec![keyed]));
+        }
+        if element != from {
+            return Some(jsast::rt_call(
+                "pod_window_slot",
+                vec![keyed, jsast::num(width as f64)],
+            ));
         }
         let (setup, pointer) = self.reread(keyed, &[BUF, OFF]);
         let window = ptr::window_slot(
@@ -2723,6 +2819,62 @@ impl<'a> JsCx<'a> {
                 .map(|field| field.key),
             _ => None,
         }
+    }
+
+    /// All non-zero-sized fields of `aggregate` at non-zero byte offsets (`field.offset > 0`)
+    /// matching `target` (when `Some`), used for container-of / `Arc::from_raw` / `Rc::from_raw`.
+    fn nonzero_offset_fields(
+        &self,
+        aggregate: TypeId,
+        target: Option<TypeId>,
+    ) -> Vec<(FieldKey, u64)> {
+        let table = self.table;
+        let aggregate = table.peeled(aggregate);
+        let target = target.map(|t| table.peeled(t));
+        let Some(descriptor) = table.get(aggregate) else {
+            return Vec::new();
+        };
+        if let Some(target_ty) = target {
+            if descriptor
+                .layout
+                .size
+                .zip(table.get(target_ty).and_then(|d| d.layout.size))
+                .is_none_or(|(agg_sz, tgt_sz)| agg_sz <= tgt_sz)
+            {
+                return Vec::new();
+            }
+        }
+        let fields: &[rcgjs_object::jir::types::FieldDescriptor] = match &descriptor.kind {
+            TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } => match variants.first() {
+                Some(v) => v.fields.as_slice(),
+                None => return Vec::new(),
+            },
+            TypeKind::Tuple(_) => descriptor.js.fields.as_slice(),
+            _ => return Vec::new(),
+        };
+        fields
+            .iter()
+            .filter(|field| {
+                field.offset > 0
+                    && !table.is_zst(field.ty)
+                    && !matches!(field.key, FieldKey::Transparent)
+                    && target.is_none_or(|tgt| table.peeled(field.ty) == tgt)
+            })
+            .map(|field| (field.key, field.offset))
+            .collect()
+    }
+
+    fn field_offset_pairs_expr(&self, pairs: &[(FieldKey, u64)]) -> Expr {
+        let mut items = Vec::with_capacity(pairs.len() * 2);
+        for &(key, offset) in pairs {
+            items.push(self.field_key_expr(key));
+            items.push(jsast::num(offset as f64));
+        }
+        jsast::array(items)
     }
 
     fn project_field(&self, pointer: Expr, key: FieldKey) -> Expr {

@@ -3796,6 +3796,7 @@ impl<'a> JsCx<'a> {
                 str_kind: super::place::StrPlaceKind::None,
                 smi_u32: false,
                 field_slot: false,
+                field_parent_slot: None,
             });
         }
         if let Some((buf, off)) = self.soa_refs.borrow().get(&pointer).cloned() {
@@ -3809,6 +3810,7 @@ impl<'a> JsCx<'a> {
                 str_kind: super::place::StrPlaceKind::None,
                 smi_u32: false,
                 field_slot: false,
+                field_parent_slot: None,
             });
         }
         if self.is_inline(pointer) {
@@ -3832,6 +3834,7 @@ impl<'a> JsCx<'a> {
                     str_kind: super::place::StrPlaceKind::None,
                     smi_u32: false,
                     field_slot: false,
+                    field_parent_slot: None,
                 });
             }
         }

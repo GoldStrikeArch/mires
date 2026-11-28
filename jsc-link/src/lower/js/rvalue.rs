@@ -2078,6 +2078,13 @@ impl<'a> JsCx<'a> {
         match (value::kind(table, source), value::kind(table, target)) {
             (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(_))) => {
                 let len = *length;
+                if len == 0 && !raw {
+                    return Ok(ptr::fat_slice(
+                        jsast::binary(jsast::BinOp::Or, value, jsast::array(Vec::new())),
+                        jsast::num(0),
+                        jsast::num(0),
+                    ));
+                }
                 if !raw || table.is_zst(*element) {
                     return Ok(ptr::fat_slice(value, jsast::num(0), jsast::num(len as f64)));
                 }
