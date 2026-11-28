@@ -556,10 +556,12 @@ impl<'a> JsCx<'a> {
             return pointer;
         }
         let size = size_of(self.table, pointee).unwrap_or(1);
-        if matches!(
-            value::kind(self.table, self.table.peeled(pointee)),
-            Some(TypeKind::Array { .. })
-        ) {
+        if size > 0
+            && matches!(
+                value::kind(self.table, self.table.peeled(pointee)),
+                Some(TypeKind::Array { .. })
+            )
+        {
             let (p_setup, p) = self.reread(pointer, &[BUF, OFF, ptr::WINDOW]);
             let (c_setup, c) = self.reread(count, &[]);
             let is_win = jsast::binary(
@@ -1637,6 +1639,11 @@ impl<'a> JsCx<'a> {
                 return Ok(jsast::rt_call("unref", vec![jsast::member(value, PTR)]));
             }
             (_, Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. })) => return unsupported(),
+            (Some(TypeKind::Foreign(_)), _) | (_, Some(TypeKind::Foreign(_))) => {
+                // `extern type` pointers are thin opaque pointers with no layout in Rust; casting
+                // to/from another thin pointer preserves the raw pointer representation as-is.
+                return Ok(value);
+            }
             _ => {}
         }
         let (Some(from_size), Some(to_size)) = (size_of(table, from), size_of(table, to)) else {
@@ -2219,14 +2226,50 @@ impl<'a> JsCx<'a> {
     fn aggregate_field_layout(&self, ty: TypeId) -> Option<Expr> {
         let table = self.table;
         let peeled = table.peeled(ty);
-        if !table.is_indirect(peeled) {
-            return None;
-        }
         let desc = table.get(peeled)?;
         if desc.meta.candidate != RepresentationCandidate::None {
             return None;
         }
         let parent_size = size_of(table, peeled).unwrap_or(0);
+        // Link-time `NullNiche`/`SentinelNiche` enums (e.g. `Option<i32>`, `Option<u8>`,
+        // `Option<String>` under `release-speed`) store their single non-ZST payload directly in
+        // `buf[elemIdx]` without a wrapper object; record `key = null` so `_resolve_fm` returns
+        // `{ $b: buf, $o: elemIdx }` directly.
+        if let Some((_, some_variant, _)) =
+            table.enum_repr(peeled).and_then(EnumRepr::niche_variants)
+        {
+            if let TypeKind::Adt {
+                form: NominalForm::Enum,
+                variants,
+                ..
+            } = &desc.kind
+            {
+                if let Some(variant) = variants.get(some_variant as usize) {
+                    let non_zst: Vec<_> = variant
+                        .fields
+                        .iter()
+                        .filter(|f| !table.is_zst(f.ty))
+                        .collect();
+                    if let [field] = non_zst.as_slice() {
+                        if let Some(fsize) = size_of(table, field.ty).filter(|&s| s > 0) {
+                            let mut row = vec![
+                                jsast::num(field.offset as f64),
+                                jsast::null(),
+                                jsast::num(fsize as f64),
+                            ];
+                            if fsize == parent_size {
+                                row.push(jsast::null());
+                                row.push(jsast::num(type_fp(table, field.ty) as f64));
+                            }
+                            return Some(jsast::array(vec![jsast::array(row)]));
+                        }
+                    }
+                }
+            }
+        }
+        if !table.is_indirect(peeled) {
+            return None;
+        }
         let mut entries: Vec<Expr> = Vec::new();
         match &desc.kind {
             TypeKind::Adt {

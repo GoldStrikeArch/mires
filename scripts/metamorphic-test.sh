@@ -108,6 +108,18 @@ FAST_FIXTURES=(
 	443_scalar_memrchr_rsplit
 	444_linked_list_box_transmute
 	445_nonzero_niche_and_prefix_casts
+	455_vtable_const_metadata
+	456_manually_drop_zst_unsize
+	457_slice_rotate_windowed_offset
+	458_byte_struct_heap_clone_from_drop
+	459_string_retain_utf8
+	465_pod_homogeneous_byte_views
+	466_pod_mixed_byte_ptr_view
+	467_option_as_slice_and_field_offset
+	468_window_ptr_add_large_rotate
+	469_empty_chunk_slice_vec
+	470_fat_ptr_pair_transmute
+	471_array_each_ref_and_ptr_expose_u64
 	guard_custom_allocator
 	guard_heap_retype
 )

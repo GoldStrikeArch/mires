@@ -1231,7 +1231,7 @@ impl<'a> JsCx<'a> {
             let pointee = value::pointee_of(table, ty).unwrap_or(ty);
             let ptr_op = |js_op: JsBinOp| self.ptr_cmp(ty, js_op, lhs.clone(), rhs.clone());
             return match op {
-                BinaryOp::Offset => Ok(self.array_aware_ptr_offset(pointee, lhs, rhs, false)),
+                BinaryOp::Offset => Ok(self.ptr_add(pointee, lhs, rhs)),
                 BinaryOp::Eq => Ok(self.ptr_eq(ty, lhs, rhs)),
                 BinaryOp::Ne => Ok(jsast::not(self.ptr_eq(ty, lhs, rhs))),
                 BinaryOp::Lt => Ok(ptr_op(JsBinOp::Lt)),
@@ -1600,6 +1600,11 @@ impl<'a> JsCx<'a> {
                     }
                     None => value,
                 };
+                let address = if table.int_repr(to_ty) == IntRepr::BigInt {
+                    jsast::to_bigint(address)
+                } else {
+                    address
+                };
                 Ok(mask_ty(table, to_ty, address))
             }
             CastKind::PointerWithExposedProvenance | CastKind::Subtype => {
@@ -1617,95 +1622,6 @@ impl<'a> JsCx<'a> {
                 }
                 self.transmute(from_ty, to_ty, value)
             }
-        }
-    }
-
-    /// `offset` / `arith_offset` (`BinaryOp::Offset` and pointer offset intrinsics), preserving
-    /// windowed array pointers (`$w`).
-    ///
-    /// Casting a raw element pointer `*mut E` to `*mut [E; N]` (such as
-    /// `core::ptr::swap_nonoverlapping_bytes` stepping in `[u8; 4]` chunks) produces a window slot
-    /// `{ $b, $o, $w: N }` whose `$o` is in `E` units rather than `[E; N]` units. Advancing such a
-    /// pointer by `count` must advance `$o` by `count * $w` and retain `$w`.
-    pub(super) fn array_aware_ptr_offset(
-        &self,
-        pointee: TypeId,
-        pointer: Expr,
-        count: Expr,
-        wrapping: bool,
-    ) -> Expr {
-        let is_nonzero_array = value::size_of(self.table, pointee).is_some_and(|size| size > 0)
-            && matches!(
-                value::kind(self.table, self.table.peeled(pointee)),
-                Some(TypeKind::Array { .. })
-            );
-        if !is_nonzero_array || count == jsast::num(0) {
-            return if wrapping {
-                self.ptr_wrapping_add(pointee, pointer, count)
-            } else {
-                self.ptr_add(pointee, pointer, count)
-            };
-        }
-        let (p_setup, pointer) = self.reread(pointer, &[ptr::BUF, ptr::OFF, ptr::WINDOW]);
-        let count_nonzero_const = matches!(count, Expr::Num(n) if n != 0.0);
-        let (c_setup, count) = if count_nonzero_const {
-            (None, count)
-        } else {
-            self.reread(count, &[])
-        };
-        let is_window = jsast::binary(
-            JsBinOp::And,
-            jsast::binary(
-                JsBinOp::And,
-                jsast::binary(JsBinOp::StrictNe, pointer.clone(), Expr::Null),
-                jsast::binary(JsBinOp::StrictNe, pointer.clone(), jsast::undefined()),
-            ),
-            jsast::binary(
-                JsBinOp::StrictNe,
-                ptr::slot_window(pointer.clone()),
-                jsast::undefined(),
-            ),
-        );
-        let step = jsast::binary(
-            JsBinOp::Mul,
-            count.clone(),
-            ptr::slot_window(pointer.clone()),
-        );
-        let window_moved = jsast::object_of(vec![
-            (ptr::BUF, ptr::slot_buf(pointer.clone())),
-            (
-                ptr::OFF,
-                jsast::binary(JsBinOp::Add, ptr::slot_off(pointer.clone()), step),
-            ),
-            (ptr::WINDOW, ptr::slot_window(pointer.clone())),
-        ]);
-        let plain_moved = if wrapping {
-            self.ptr_wrapping_add(pointee, pointer.clone(), count.clone())
-        } else {
-            self.ptr_add(pointee, pointer.clone(), count.clone())
-        };
-        let moved = jsast::cond(is_window, window_moved, plain_moved);
-        let result = if count_nonzero_const {
-            moved
-        } else {
-            jsast::cond(
-                jsast::binary(JsBinOp::StrictEq, count, jsast::num(0)),
-                pointer,
-                moved,
-            )
-        };
-        let mut seq = Vec::new();
-        if let Some(s) = p_setup {
-            seq.push(s);
-        }
-        if let Some(s) = c_setup {
-            seq.push(s);
-        }
-        if seq.is_empty() {
-            result
-        } else {
-            seq.push(result);
-            jsast::seq(seq)
         }
     }
 

@@ -5,7 +5,7 @@
 //   1. `rustc-ui`   — curated rustc/tests/ui-style run-pass suite
 //   2. `coretests`  — real upstream library/coretests modules from rust-src
 //   3. `alloctests` — real upstream library/alloctests modules from rust-src
-//   4. `crates`     — 16 popular pure-Rust crates.io suites (pinned Cargo.lock)
+//   4. `crates`     — 40 popular pure-Rust crates.io suites (pinned Cargo.lock)
 //
 // Writes:
 //   - build/oracle/receipt.json
@@ -31,29 +31,54 @@ const FAST_CRATES = [
   "miniz_oxide",
   "csv",
   "itertools",
+  "nom",
+  "petgraph",
   "pulldown_cmark",
   "regex_lite",
+  "semver",
+  "sha2",
 ];
 const ALL_CRATES = [
   "adler2",
+  "aes",
+  "ahash",
   "base64",
   "bitflags",
+  "blake3",
+  "brotli",
   "bytes",
+  "chacha20",
   "crc32fast",
   "csv",
+  "earcutr",
   "flate2",
   "fnv",
   "hex",
+  "hkdf",
+  "hmac",
   "itertools",
+  "lz4_flex",
+  "md5",
   "miniz_oxide",
+  "nom",
+  "num_bigint",
   "ordered_float",
   "percent_encoding",
+  "petgraph",
   "pulldown_cmark",
+  "quick_xml",
   "regex_lite",
+  "roxmltree",
+  "rust_decimal",
+  "rustc_hash",
+  "semver",
   "serde_json",
+  "sha1",
+  "sha2",
   "smallvec",
   "unicode_ident",
   "url",
+  "uuid",
 ];
 
 function parseArgs(argv) {
@@ -230,45 +255,7 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     ? rawTopMods.filter((m) => !releaseSkipped.has(m))
     : rawTopMods;
 
-  if (tier === "fast") {
-    writeShard("core_fast", topMods.map((m) => `mod ${m};`).join("\n"));
-  } else if (isRelease) {
-    // In release-balanced, shard top-level modules into small parallel binaries
-    // so jsc-link runs concurrently across CPU cores, and include num::cast +
-    // iter::{range,traits} (skipping modules in release_skipped_modules).
-    const chunkSize = 4;
-    for (let i = 0; i < topMods.length; i += chunkSize) {
-      const chunk = topMods.slice(i, i + chunkSize);
-      writeShard(
-        `core_top_${Math.floor(i / chunkSize)}`,
-        chunk.map((m) => `mod ${m};`).join("\n"),
-      );
-    }
-    writeShard("core_num_cast", "mod num {\n    mod cast;\n}");
-    writeShard(
-      "core_iter_range",
-      "mod iter {\n    use core::iter::*;\n    pub fn is_trusted_len<I: TrustedLen>(_: I) {}\n    mod range;\n}",
-    );
-    const releaseIterTraits = (skiplist.enabled_submodules.iter?.enabled_traits ?? [])
-      .map((t) => `mod ${t};`)
-      .join(" ");
-    writeShard(
-      "core_iter_traits",
-      `mod iter {\n    mod traits { ${releaseIterTraits} }\n}`,
-    );
-  } else {
-    // Full dev tier: compile & run ALL enabled top-level + fmt/num/iter modules!
-    const generalLines = topMods.map((m) => `mod ${m};`);
-    if (skiplist.enabled_submodules.fmt?.length) {
-      generalLines.push(
-        "mod fmt {\n" +
-          skiplist.enabled_submodules.fmt.map((sub) => `    mod ${sub};`).join("\n") +
-          "\n}",
-      );
-    }
-    writeShard("core_general", generalLines.join("\n"));
-
-    const numHelpers = `    use core::fmt::Debug;
+  const numHelpers = `    use core::fmt::Debug;
     use core::num::{IntErrorKind, ParseIntError};
     use core::ops::{Add, Div, Mul, Rem, Sub};
     use core::str::FromStr;
@@ -304,6 +291,109 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
         assert_eq!(num_str.parse::<T>().map_err(|e| e.kind().clone()), expected)
     }
 `;
+
+  if (tier === "fast") {
+    writeShard("core_fast", topMods.map((m) => `mod ${m};`).join("\n"));
+  } else if (isRelease) {
+    // In release-balanced, shard modules into parallel binaries so jsc-link runs
+    // concurrently across CPU cores. Name the chunk containing `any` `coretests`
+    // so `any::dyn_type_name`'s expected crate path matches native rustc unmodified.
+    const chunkSize = 4;
+    for (let i = 0; i < topMods.length; i += chunkSize) {
+      const chunk = topMods.slice(i, i + chunkSize);
+      const shardName = chunk.includes("any")
+        ? "coretests"
+        : `core_top_${Math.floor(i / chunkSize)}`;
+      writeShard(shardName, chunk.map((m) => `mod ${m};`).join("\n"));
+    }
+
+    const fmtSubs = (skiplist.enabled_submodules.fmt ?? []).filter(
+      (sub) => !releaseSkipped.has(`fmt::${sub}`),
+    );
+    for (const sub of fmtSubs) {
+      writeShard(`core_fmt_${sub}`, `mod fmt {\n    mod ${sub};\n}`);
+    }
+
+    const numAll = skiplist.enabled_submodules.num ?? [];
+    const uintSubs = numAll.filter((s) => /^u\d+$/.test(s));
+    const intSubs = numAll.filter((s) => /^i\d+$/.test(s));
+    const castSubs = numAll.filter((s) => s === "cast");
+    const miscSubs = numAll.filter(
+      (s) => !/^u\d+$/.test(s) && !/^i\d+$/.test(s) && s !== "cast",
+    );
+    const skipNumBulk = releaseSkipped.has("num::int_and_uint_suites");
+
+    if (!skipNumBulk && uintSubs.length) {
+      writeShard(
+        "core_num_uint",
+        `mod num {\n${numHelpers}\n${uintSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
+      );
+    }
+    if (!skipNumBulk && intSubs.length) {
+      writeShard(
+        "core_num_int",
+        `mod num {\n${numHelpers}\n${intSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
+      );
+    }
+    if (castSubs.length) {
+      writeShard(
+        "core_num_cast",
+        `mod num {\n${numHelpers}\n${castSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
+      );
+    }
+    if (!skipNumBulk && miscSubs.length) {
+      writeShard(
+        "core_num_misc",
+        `mod num {\n${numHelpers}\n${miscSubs.map((s) => `    mod ${s};`).join("\n")}\n}`,
+      );
+    }
+
+    const iterCfg = skiplist.enabled_submodules.iter;
+    if (iterCfg) {
+      const iterModSrc = fs.readFileSync(
+        path.join(upstreamTestsDir, "iter", "mod.rs"),
+        "utf8",
+      );
+      const iterRootAndRange = iterModSrc
+        .replace("mod adapters;", "")
+        .replace("mod traits;", "");
+      writeShard("core_iter_range", `mod iter {\n${iterRootAndRange}\n}`);
+
+      const releaseIterTraits = (iterCfg.enabled_traits ?? [])
+        .map((t) => `mod ${t};`)
+        .join(" ");
+      writeShard(
+        "core_iter_traits",
+        `mod iter {\n    mod traits { ${releaseIterTraits} }\n}`,
+      );
+
+      if (!releaseSkipped.has("iter::adapters")) {
+        let iterAdaptersSrc = fs.readFileSync(
+          path.join(upstreamTestsDir, "iter", "adapters", "mod.rs"),
+          "utf8",
+        );
+        for (const excl of iterCfg.excluded_adapters ?? []) {
+          iterAdaptersSrc = iterAdaptersSrc.replace(`mod ${excl};`, "");
+        }
+        writeShard(
+          "core_iter_adapters",
+          `mod iter {\n    use core::iter::*;\n    pub fn is_trusted_len<I: TrustedLen>(_: I) {}\n    mod adapters {\n${iterAdaptersSrc}\n    }\n}`,
+        );
+      }
+    }
+  } else {
+    // Full dev tier: compile & run ALL enabled top-level + fmt/num/iter modules!
+    // Name the general shard `coretests` so `any::dyn_type_name` matches native rustc unmodified.
+    const generalLines = topMods.map((m) => `mod ${m};`);
+    if (skiplist.enabled_submodules.fmt?.length) {
+      generalLines.push(
+        "mod fmt {\n" +
+          skiplist.enabled_submodules.fmt.map((sub) => `    mod ${sub};`).join("\n") +
+          "\n}",
+      );
+    }
+    writeShard("coretests", generalLines.join("\n"));
+
     const numAll = skiplist.enabled_submodules.num ?? [];
     const uintSubs = numAll.filter((s) => /^u\d+$/.test(s));
     const intSubs = numAll.filter((s) => /^i\d+$/.test(s));
@@ -379,9 +469,7 @@ function generateCoretestsHarness(workDir, sysroot, tier, profile) {
     enabledModulesSummary:
       tier === "fast"
         ? `${topMods.length} fast modules`
-        : isRelease
-          ? `${topMods.length} top-level + num::cast + iter::{range,traits}`
-          : `${topMods.length} top-level + fmt/num/iter submodules`,
+        : `${topMods.length} top-level + fmt/num/iter submodules`,
   };
 }
 

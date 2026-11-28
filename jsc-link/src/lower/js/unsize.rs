@@ -1754,6 +1754,12 @@ impl JsCx<'_> {
             if from_arr.count == to_arr.count
                 && from_arr.elem_bits == POINTER_BITS
                 && to_arr.elem_bits == POINTER_BITS
+                // Never collapse `[ThinPtr; N] -> [ThinPtr; N]` (e.g. `core::array::each_ref` /
+                // `each_mut` transmuting `[*const Cell<T>; N] -> [&Cell<T>; N]`) into bare integer
+                // addresses: let `transmute_structural_aggregate` convert each element recursively
+                // with full pointer provenance and `raw_to_ref`/`ref_to_raw` adaptation.
+                && !(matches!(from_arr.elem_kind, ScalarElemKind::ThinPtr { .. })
+                    && matches!(to_arr.elem_kind, ScalarElemKind::ThinPtr { .. }))
             {
                 let bound = jsast::id(BYTES_PARAM);
                 let elems = (0..from_arr.count)
@@ -1928,8 +1934,11 @@ impl ReprClass {
             Some(TypeKind::Float { bits }) => ReprClass::Float(*bits),
             Some(TypeKind::FnPtr { .. }) => ReprClass::Pointer(true),
             Some(TypeKind::Reference { pointee, .. } | TypeKind::RawPointer { pointee, .. }) => {
-                let sized = table.get(*pointee).is_some_and(|d| d.layout.sized);
-                ReprClass::Pointer(sized)
+                let peeled_pointee = table.peeled(*pointee);
+                let thin = table
+                    .get(peeled_pointee)
+                    .is_some_and(|d| d.layout.sized || matches!(d.kind, TypeKind::Foreign(_)));
+                ReprClass::Pointer(thin)
             }
             _ => ReprClass::Other,
         }

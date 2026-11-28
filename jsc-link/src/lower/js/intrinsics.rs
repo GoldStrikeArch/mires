@@ -1663,12 +1663,11 @@ impl Intrinsic<'_, '_> {
                 None => self.not_a_pointer(name),
                 Some(pointee) => {
                     let (pointer, count) = (self.arg(0)?, self.arg(1)?);
-                    Outcome::Value(cx.array_aware_ptr_offset(
-                        pointee,
-                        pointer,
-                        count,
-                        name == "arith_offset",
-                    ))
+                    Outcome::Value(if name == "arith_offset" {
+                        cx.ptr_wrapping_add(pointee, pointer, count)
+                    } else {
+                        cx.ptr_add(pointee, pointer, count)
+                    })
                 }
             },
             "ptr_offset_from" | "ptr_offset_from_unsigned" => match self.pointee_of(0)? {

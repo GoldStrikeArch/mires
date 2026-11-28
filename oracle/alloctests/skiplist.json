@@ -6,6 +6,7 @@
   "fast_tier_modules": [
     "alloc_test",
     "autotraits",
+    "boxed",
     "btree_set_hash",
     "const_fns",
     "cow_str",
@@ -31,6 +32,7 @@
     "str",
     "string",
     "task",
+    "vec",
     "vec_deque"
   ],
   "skipped_modules": {
@@ -43,22 +45,12 @@
     "rc": "Exercises Rc::<str>::from_raw and custom non-slice/str/dyn unsized tails (`rc.rs:1753`, `2481`)",
     "sort": "Depends on external rand / rand_xorshift dev-dependencies",
     "sync": "Requires std::sync::mpsc (not in mires-std)",
-    "thin_box": "JIR encoding declined: pointer to a vtable constant in alloc/src/boxed/thin.rs:310",
-    "vec": "Unsupported transmute in vec.rs:2020-2024 (test_in_place_collect_vec_into_iter_zst)"
+    "thin_box": "Compiles cleanly (4/16 ZST tests pass), but remaining 12/16 pack a 4B vtable header + differently-sized payload in one heap block (mixed-width retype guard) or require 64B alignment (>16B granule)"
   },
-  "release_skipped_modules": {
-    "fmt": "jsc-link release-balanced optimizer exceeds 45s timeout on 8-test fmt module (covered in dev)",
-    "str": "jsc-link release-balanced optimizer exceeds 45s timeout on 208-test str module (covered in dev)"
-  },
+  "release_skipped_modules": {},
   "skipped_tests": {
-    "boxed::box_clone_and_clone_from_equivalence": "Box::clone_from pointer/heap block interaction in boxed.rs",
-    "boxed::box_clone_from_ptr_stability": "Box::clone_from pointer stability assertion in boxed.rs",
-    "boxed::panic_no_leak": "Box drop-on-panic deallocation guard in boxed.rs",
-    "slice::subslice_patterns": "Subslice pattern test mismatch in alloctests::slice",
     "slice::test_copy_from_slice_dst_longer": "0001-panic-without-formatting.patch strips core panic message formatting",
     "slice::test_copy_from_slice_dst_shorter": "0001-panic-without-formatting.patch strips core panic message formatting",
-    "slice::test_rotate_left": "Edge case in exhaustive alloctests::slice::test_rotate_left",
-    "slice::test_rotate_right": "Edge case in exhaustive alloctests::slice::test_rotate_right",
     "str::const_str_ptr": "Const str pointer provenance assertion fails on JS target",
     "str::slice_index::assert_range_eq_can_fail_by_panic": "0001-panic-without-formatting.patch strips core panic message formatting",
     "str::slice_index::boundary::range_1::index_fail": "0001-panic-without-formatting.patch strips core panic message formatting",
@@ -103,16 +95,10 @@
     "string::test_replace_range_inclusive_out_of_bounds": "0001-panic-without-formatting.patch strips core panic message formatting",
     "string::test_replace_range_out_of_bounds": "0001-panic-without-formatting.patch strips core panic message formatting",
     "string::test_replace_range_start_overflow": "0001-panic-without-formatting.patch strips core panic message formatting",
-    "string::test_retain": "Runtime mismatch in String::retain panic/unwind cleanup test",
     "string::test_str_truncate": "0001-panic-without-formatting.patch strips core panic message formatting",
-    "vec_deque::retain_back_leak": "Drop-on-panic unwind edge case in VecDeque::retain_mut",
-    "vec_deque::test_drop_panic": "Drop-on-panic unwind edge case in VecDeque::drop",
-    "vec_deque::test_extend_from_within_clone": "VecDeque::extend_from_within clone edge case",
-    "vec_deque::test_extend_from_within_clone_panic": "Drop-on-panic unwind edge case in VecDeque::extend_from_within",
-    "vec_deque::test_prepend_from_within_clone": "VecDeque::prepend_from_within clone edge case",
-    "vec_deque::test_prepend_from_within_clone_panic": "Drop-on-panic unwind edge case in VecDeque::prepend_from_within",
-    "vec_deque::truncate_leak": "Drop-on-panic unwind edge case in VecDeque::truncate",
-    "vec_deque::truncate_to_range_calls_drop": "VecDeque::truncate_to_range drop edge case",
-    "vec_deque::truncate_to_range_leak": "Drop-on-panic unwind edge case in VecDeque::truncate_to_range"
+    "vec::extract_if_consumed_panic": "Attempts recursive Mutex lock on single-threaded mires-std target",
+    "vec::test_from_iter_specialization_with_iterator_adapters": "Asserts cross-type in-place Vec::from_iter buffer reuse (disabled by 0014-same-type-in-place-collect.patch)",
+    "vec::test_in_place_specialization_step_up_down": "Asserts cross-type in-place Vec::from_iter buffer reuse (disabled by 0014-same-type-in-place-collect.patch)",
+    "vec::test_into_flattened_size_overflow": "0001-panic-without-formatting.patch strips formatted vec len overflow message"
   }
 }

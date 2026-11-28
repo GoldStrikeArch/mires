@@ -2857,6 +2857,13 @@ globalThis.__rt.read_byte = (p, signed) => {
     const v = p.$b[p.$o];
     if (v !== undefined) return v;
   }
+  if (p.$s !== undefined && globalThis.__rt._fm_of !== null) {
+    const hit = globalThis.__rt._resolve_fm(p, 1);
+    if (hit !== undefined) {
+      const v = hit.$b[hit.$o];
+      return signed ? ((v << 24) >> 24) : (v & 0xff);
+    }
+  }
   return globalThis.__rt._bv_read(p.$b, p.$o, p.$s, !!signed);
 };
 
@@ -2865,6 +2872,13 @@ globalThis.__rt.write_byte = (p, value) => {
   if (p.$s === undefined && p.$b.length !== 0 && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
     p.$b[p.$o] = value;
     return;
+  }
+  if (p.$s !== undefined && globalThis.__rt._fm_of !== null) {
+    const hit = globalThis.__rt._resolve_fm(p, 1);
+    if (hit !== undefined) {
+      hit.$b[hit.$o] = value;
+      return;
+    }
   }
   globalThis.__rt._bv_write(p.$b, p.$o, p.$s, value);
 };
@@ -3258,7 +3272,9 @@ globalThis.__rt._pod_view_of = null;
 globalThis.__rt.pod_view = (p, readFn, writeFn) => {
   if (p === null || typeof p !== "object" || p.$b === undefined) return p;
   if (globalThis.__rt._pod_view_of === null) globalThis.__rt._pod_view_of = new WeakMap();
-  const srcBuf = p.$b;
+  const isFieldKey = typeof p.$o === "string";
+  const srcBuf = isFieldKey ? globalThis.__rt._field_view(p.$b, p.$o) : p.$b;
+  const off = isFieldKey ? 0 : p.$o;
   const view = new Proxy([], {
     get(_t, prop, receiver) {
       if (prop === "length") return srcBuf.length;
@@ -3296,7 +3312,7 @@ globalThis.__rt.pod_view = (p, readFn, writeFn) => {
     },
   });
   globalThis.__rt._pod_view_of.set(view, { buf: srcBuf });
-  return { $b: view, $o: p.$o };
+  return { $b: view, $o: off };
 };
 
 // Field-offset layout metadata for `(p as *const Agg).byte_add(offset_of!(...)).cast::<Field>()`
@@ -3342,20 +3358,24 @@ globalThis.__rt._resolve_fm = (p, size, tfp) => {
   const elemIdx = Math.floor(p.$o / p.$s);
   const rem = p.$o - elemIdx * p.$s;
   const elem = buf[elemIdx];
-  if (elem === null || elem === undefined || typeof elem !== "object") return undefined;
+  const isObj = elem !== null && elem !== undefined && typeof elem === "object";
   const sameSize = p.$s === size;
   let fallback;
   for (let i = 0; i < fm.length; i++) {
     const e = fm[i];
     if (e[0] === rem && e[2] === size) {
       if (sameSize && (e.length < 5 || e[4] !== tfp)) continue;
+      if (e[1] === null) {
+        return { $b: buf, $o: elemIdx };
+      }
+      if (!isObj) continue;
       if (e.length < 4 || elem.TAG === e[3]) {
         return { $b: globalThis.__rt._field_view(elem, e[1]), $o: 0 };
       }
       if (fallback === undefined) fallback = e;
     }
   }
-  if (fallback !== undefined) {
+  if (fallback !== undefined && isObj) {
     return { $b: globalThis.__rt._field_view(elem, fallback[1]), $o: 0 };
   }
   return undefined;
