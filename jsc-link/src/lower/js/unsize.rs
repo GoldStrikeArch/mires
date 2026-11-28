@@ -564,6 +564,11 @@ impl JsCx<'_> {
                 {
                     return Ok(Some(mapped));
                 }
+                if let Some(fat) =
+                    self.transmute_fat_ptr_aggregate(from, to, value.clone(), depth)?
+                {
+                    return Ok(Some(fat));
+                }
                 return Ok(super::pod_codec::pod_transmute(self, from, to, value));
             }
         }))
@@ -803,6 +808,175 @@ impl JsCx<'_> {
         };
         Ok(Some(jsast::call(
             jsast::arrow(vec![param], built),
+            vec![value],
+        )))
+    }
+
+    /// Transmutes between a fat pointer (`*const/mut dyn Trait`, `*const/mut [T]`, `*const/mut str`,
+    /// or unsized-tail pointer) and an equal-size 2-word struct/tuple/array `(data, meta)` (e.g.
+    /// `DynRepr { data: *mut (), vtable: *mut () } <-> *mut dyn Fn()` in `alloctests::vec`).
+    fn transmute_fat_ptr_aggregate(
+        &self,
+        from: TypeId,
+        to: TypeId,
+        value: Expr,
+        depth: usize,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let ptr_bytes = u64::from(POINTER_BITS / 8);
+        let fat_bytes = ptr_bytes * 2;
+        if value::size_of(table, from) != Some(fat_bytes)
+            || value::size_of(table, to) != Some(fat_bytes)
+        {
+            return Ok(None);
+        }
+        let from_class = ReprClass::of(table, from);
+        let to_class = ReprClass::of(table, to);
+        match (from_class, to_class) {
+            (ReprClass::Pointer(false), ReprClass::Other) => {
+                self.fat_ptr_to_pair_agg(from, to, value, depth)
+            }
+            (ReprClass::Other, ReprClass::Pointer(false)) => {
+                self.pair_agg_to_fat_ptr(from, to, value, depth)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn fat_ptr_to_pair_agg(
+        &self,
+        fat_ty: TypeId,
+        agg_ty: TypeId,
+        value: Expr,
+        depth: usize,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let Some(pointee) = value::pointee_of(table, fat_ty) else {
+            return Ok(None);
+        };
+        let Some(pair) = pair_word_aggregate(table, agg_ty) else {
+            return Ok(None);
+        };
+        if !word_slot_can_unpack(table, pair.f0_ty) || !word_slot_can_unpack(table, pair.f1_ty) {
+            return Ok(None);
+        }
+        let p_name = format!("$fp{depth}");
+        let p_id = jsast::id(p_name.clone());
+        let fat_is_ref = !value::is_raw(table, fat_ty);
+        let pointee_peeled = table.peeled(pointee);
+        let (raw_data, raw_meta) = match value::kind(table, pointee_peeled) {
+            Some(TypeKind::Dynamic { .. }) => {
+                let d = jsast::member(p_id.clone(), rcgjs_object::ptr::PTR);
+                let d = if fat_is_ref {
+                    jsast::rt_call("unref", vec![d])
+                } else {
+                    d
+                };
+                (d, jsast::member(p_id, rcgjs_object::ptr::META))
+            }
+            _ if table.unsized_tail(pointee_peeled).is_some() => {
+                let d = jsast::member(p_id.clone(), rcgjs_object::ptr::PTR);
+                let d = if fat_is_ref {
+                    jsast::rt_call("box", vec![d])
+                } else {
+                    d
+                };
+                (d, jsast::member(p_id, rcgjs_object::ptr::META))
+            }
+            Some(TypeKind::Slice(elem)) => {
+                let d = if table.is_zst(*elem) {
+                    rcgjs_object::ptr::slot_buf(p_id.clone())
+                } else {
+                    rcgjs_object::ptr::slot(
+                        rcgjs_object::ptr::slot_buf(p_id.clone()),
+                        rcgjs_object::ptr::slot_off(p_id.clone()),
+                    )
+                };
+                (d, rcgjs_object::ptr::slot_len(p_id))
+            }
+            Some(TypeKind::Str) => {
+                let slice_id = if fat_is_ref && !value::is_mutable_ptr(table, fat_ty) {
+                    self.str_to_bytes(p_id)
+                } else {
+                    p_id
+                };
+                let (setup, s) = self.reread(
+                    slice_id,
+                    &[
+                        rcgjs_object::ptr::BUF,
+                        rcgjs_object::ptr::OFF,
+                        rcgjs_object::ptr::LEN,
+                    ],
+                );
+                let d = super::ptr::sequenced(
+                    setup,
+                    rcgjs_object::ptr::slot(
+                        rcgjs_object::ptr::slot_buf(s.clone()),
+                        rcgjs_object::ptr::slot_off(s.clone()),
+                    ),
+                );
+                (d, rcgjs_object::ptr::slot_len(s))
+            }
+            _ => return Ok(None),
+        };
+        let elem_size = match value::kind(table, pointee_peeled) {
+            Some(TypeKind::Slice(elem)) => value::size_of(table, *elem).unwrap_or(1).max(1),
+            _ => 1,
+        };
+        let f0 = convert_word_from_ptr(table, raw_data, elem_size, pair.f0_ty);
+        let f1 = convert_word_from_meta(table, raw_meta, pair.f1_ty);
+        let Some(built) = build_pair_word_aggregate(self.interns, table, &pair, f0, f1) else {
+            return Ok(None);
+        };
+        Ok(Some(jsast::call(
+            jsast::arrow(vec![p_name], built),
+            vec![value],
+        )))
+    }
+
+    fn pair_agg_to_fat_ptr(
+        &self,
+        agg_ty: TypeId,
+        fat_ty: TypeId,
+        value: Expr,
+        depth: usize,
+    ) -> Res<Option<Expr>> {
+        let table = self.table;
+        let Some(pointee) = value::pointee_of(table, fat_ty) else {
+            return Ok(None);
+        };
+        let Some(pair) = pair_word_aggregate(table, agg_ty) else {
+            return Ok(None);
+        };
+        let a_name = format!("$fa{depth}");
+        let a_id = jsast::id(a_name.clone());
+        let raw_f0 = value::field_expr(self.interns, a_id.clone(), pair.f0_key);
+        let raw_f1 = value::field_expr(self.interns, a_id, pair.f1_key);
+        let data = normalize_word_to_ptr(table, raw_f0, pair.f0_ty);
+        let meta = normalize_word_to_meta(table, raw_f1, pair.f1_ty);
+        let to_is_ref = !value::is_raw(table, fat_ty);
+        let to_is_mut = value::is_mutable_ptr(table, fat_ty);
+        let pointee_peeled = table.peeled(pointee);
+        let rebuilt = match value::kind(table, pointee_peeled) {
+            Some(TypeKind::Dynamic { .. }) if !to_is_ref => rcgjs_object::ptr::fat_dyn(data, meta),
+            _ if table.unsized_tail(pointee_peeled).is_some() && !to_is_ref => {
+                rcgjs_object::ptr::fat_dyn(data, meta)
+            }
+            Some(TypeKind::Slice(_) | TypeKind::Str) => {
+                let fat =
+                    self.build_fat(pointee_peeled, to_is_mut, Some(pair.f0_ty), data, meta)?;
+                if to_is_ref
+                    && matches!(value::kind(table, pointee_peeled), Some(TypeKind::Slice(_)))
+                {
+                    self.raw_to_ref(pointee_peeled, fat)
+                } else {
+                    fat
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(jsast::call(
+            jsast::arrow(vec![a_name], rebuilt),
             vec![value],
         )))
     }
@@ -1076,6 +1250,234 @@ impl JsCx<'_> {
             jsast::arrow(vec![NICHE_PARAM.to_owned()], encoded),
             vec![value],
         )))
+    }
+}
+
+/// Shape of a 2-word aggregate (struct, tuple, or `[E; 2]`) matching a 2-word fat pointer.
+struct PairWordAggregate {
+    kind: PairAggKind,
+    f0_key: FieldKey,
+    f0_ty: TypeId,
+    f1_key: FieldKey,
+    f1_ty: TypeId,
+    zst_keys: Vec<FieldKey>,
+}
+
+enum PairAggKind {
+    Struct,
+    Tuple(usize),
+    Array,
+}
+
+fn is_word_scalar_or_thin_ptr(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId) -> bool {
+    match ReprClass::of(table, ty) {
+        ReprClass::Pointer(true) => true,
+        ReprClass::Int(r) => r.bits == POINTER_BITS,
+        _ => false,
+    }
+}
+
+fn word_slot_can_unpack(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId) -> bool {
+    match ReprClass::of(table, ty) {
+        ReprClass::Pointer(true) => {
+            value::is_raw(table, ty)
+                || matches!(
+                    value::kind(table, table.peeled(ty)),
+                    Some(TypeKind::FnPtr { .. })
+                )
+        }
+        ReprClass::Int(r) => r.bits == POINTER_BITS,
+        _ => false,
+    }
+}
+
+fn pair_word_aggregate(
+    table: &rcgjs_object::jir::types::TypeTable,
+    ty: TypeId,
+) -> Option<PairWordAggregate> {
+    let peeled = table.peeled(ty);
+    let desc = table.get(peeled)?;
+    if desc.meta.candidate != RepresentationCandidate::None {
+        return None;
+    }
+    let word_bytes = u64::from(POINTER_BITS / 8);
+    match &desc.kind {
+        TypeKind::Array { element, length: 2 } => {
+            if value::size_of(table, *element) != Some(word_bytes)
+                || !is_word_scalar_or_thin_ptr(table, *element)
+            {
+                return None;
+            }
+            Some(PairWordAggregate {
+                kind: PairAggKind::Array,
+                f0_key: FieldKey::Index(0),
+                f0_ty: *element,
+                f1_key: FieldKey::Index(1),
+                f1_ty: *element,
+                zst_keys: Vec::new(),
+            })
+        }
+        TypeKind::Tuple(elems) if desc.js.fields.len() == elems.len() => {
+            let mut live: Vec<&rcgjs_object::jir::types::FieldDescriptor> = desc
+                .js
+                .fields
+                .iter()
+                .filter(|f| !table.is_zst(f.ty))
+                .collect();
+            if live.len() != 2 {
+                return None;
+            }
+            live.sort_by_key(|f| f.offset);
+            if live[0].offset != 0
+                || live[1].offset != word_bytes
+                || value::size_of(table, live[0].ty) != Some(word_bytes)
+                || value::size_of(table, live[1].ty) != Some(word_bytes)
+                || !is_word_scalar_or_thin_ptr(table, live[0].ty)
+                || !is_word_scalar_or_thin_ptr(table, live[1].ty)
+            {
+                return None;
+            }
+            Some(PairWordAggregate {
+                kind: PairAggKind::Tuple(elems.len()),
+                f0_key: live[0].key,
+                f0_ty: live[0].ty,
+                f1_key: live[1].key,
+                f1_ty: live[1].ty,
+                zst_keys: Vec::new(),
+            })
+        }
+        TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } => {
+            let [variant] = variants.as_slice() else {
+                return None;
+            };
+            let mut live = Vec::new();
+            let mut zst_keys = Vec::new();
+            for f in &variant.fields {
+                if table.is_zst(f.ty) {
+                    zst_keys.push(f.key);
+                } else {
+                    live.push(f);
+                }
+            }
+            if live.len() != 2 {
+                return None;
+            }
+            live.sort_by_key(|f| f.offset);
+            if live[0].offset != 0
+                || live[1].offset != word_bytes
+                || value::size_of(table, live[0].ty) != Some(word_bytes)
+                || value::size_of(table, live[1].ty) != Some(word_bytes)
+                || !is_word_scalar_or_thin_ptr(table, live[0].ty)
+                || !is_word_scalar_or_thin_ptr(table, live[1].ty)
+            {
+                return None;
+            }
+            Some(PairWordAggregate {
+                kind: PairAggKind::Struct,
+                f0_key: live[0].key,
+                f0_ty: live[0].ty,
+                f1_key: live[1].key,
+                f1_ty: live[1].ty,
+                zst_keys,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn convert_word_from_ptr(
+    table: &rcgjs_object::jir::types::TypeTable,
+    expr: Expr,
+    elem_size: u64,
+    target_ty: TypeId,
+) -> Expr {
+    match ReprClass::of(table, target_ty) {
+        ReprClass::Int(r) => value::mask(
+            r.repr,
+            r.signed,
+            r.bits,
+            jsast::rt_call("addr", vec![expr, jsast::num(elem_size as f64)]),
+        ),
+        _ => expr,
+    }
+}
+
+fn convert_word_from_meta(
+    table: &rcgjs_object::jir::types::TypeTable,
+    expr: Expr,
+    target_ty: TypeId,
+) -> Expr {
+    match ReprClass::of(table, target_ty) {
+        ReprClass::Int(r) => value::mask(
+            r.repr,
+            r.signed,
+            r.bits,
+            jsast::rt_call("addr", vec![expr, jsast::num(1.0)]),
+        ),
+        _ => expr,
+    }
+}
+
+fn normalize_word_to_ptr(
+    table: &rcgjs_object::jir::types::TypeTable,
+    expr: Expr,
+    src_ty: TypeId,
+) -> Expr {
+    match ReprClass::of(table, src_ty) {
+        ReprClass::Int(r) if r.signed => value::mask(r.repr, false, r.bits, expr),
+        _ => expr,
+    }
+}
+
+fn normalize_word_to_meta(
+    table: &rcgjs_object::jir::types::TypeTable,
+    expr: Expr,
+    src_ty: TypeId,
+) -> Expr {
+    match ReprClass::of(table, src_ty) {
+        ReprClass::Int(r) if r.signed => value::mask(r.repr, false, r.bits, expr),
+        _ => expr,
+    }
+}
+
+fn build_pair_word_aggregate(
+    interns: &rcgjs_object::jir::interns::Interns,
+    _table: &rcgjs_object::jir::types::TypeTable,
+    pair: &PairWordAggregate,
+    f0: Expr,
+    f1: Expr,
+) -> Option<Expr> {
+    match pair.kind {
+        PairAggKind::Array => Some(jsast::array(vec![f0, f1])),
+        PairAggKind::Tuple(arity) => {
+            let mut elems = vec![jsast::undefined(); arity];
+            let (FieldKey::Index(i0), FieldKey::Index(i1)) = (pair.f0_key, pair.f1_key) else {
+                return None;
+            };
+            *elems.get_mut(i0 as usize)? = f0;
+            *elems.get_mut(i1 as usize)? = f1;
+            Some(jsast::array(elems))
+        }
+        PairAggKind::Struct => {
+            let k0 = value::key_name(interns, pair.f0_key)?;
+            let k1 = value::key_name(interns, pair.f1_key)?;
+            if k0 == "__proto__" || k1 == "__proto__" {
+                return None;
+            }
+            let mut entries = vec![(k0, f0), (k1, f1)];
+            for &zk in &pair.zst_keys {
+                let name = value::key_name(interns, zk)?;
+                if name == "__proto__" {
+                    return None;
+                }
+                entries.push((name, jsast::undefined()));
+            }
+            Some(jsast::object(entries))
+        }
     }
 }
 
@@ -2848,6 +3250,155 @@ mod type_id_tests {
         assert!(
             js_outer.contains("__rt.prefix(__rt.prefix(p, \"inner\", 12), \"val\", 8)"),
             "expected nested offset-0 prefix cast, got:\n{js_outer}"
+        );
+    }
+
+    #[test]
+    fn transmutes_fat_ptr_and_pair_word_struct() {
+        let mut interns = type_id_world();
+        let unit_ty = TypeId(700);
+        let ptr_unit = TypeId(701);
+        let dyn_ty = TypeId(702);
+        let ptr_dyn = TypeId(703);
+        let dyn_repr = TypeId(704);
+
+        let d_unit = base_desc(unit_ty, TypeKind::Tuple(vec![]), 0);
+        interns.intern_type(d_unit);
+
+        let mut d_punit = base_desc(
+            ptr_unit,
+            TypeKind::RawPointer {
+                pointee: unit_ty,
+                mutable: true,
+            },
+            4,
+        );
+        d_punit.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(d_punit);
+
+        let mut d_dyn = base_desc(
+            dyn_ty,
+            TypeKind::Dynamic {
+                principal: None,
+                auto: vec![],
+            },
+            0,
+        );
+        d_dyn.layout.sized = false;
+        interns.intern_type(d_dyn);
+
+        let mut d_pdyn = base_desc(
+            ptr_dyn,
+            TypeKind::RawPointer {
+                pointee: dyn_ty,
+                mutable: true,
+            },
+            8,
+        );
+        d_pdyn.js.pointer_form = Some(PointerForm::FatDyn);
+        interns.intern_type(d_pdyn);
+
+        let k_data = interns.intern_str("data");
+        let k_vtable = interns.intern_str("vtable");
+        let s_repr = interns.intern_str("DynRepr");
+        let fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(k_data),
+                ty: ptr_unit,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(k_vtable),
+                ty: ptr_unit,
+                offset: 4,
+            },
+        ];
+        let mut d_repr = base_desc(
+            dyn_repr,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 704,
+                },
+                args: vec![],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_repr,
+                    fields: fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            8,
+        );
+        d_repr.js.is_indirect = true;
+        d_repr.js.fields = fields;
+        interns.intern_type(d_repr);
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 705,
+            },
+            instantiation: 1,
+        };
+        let e = FuncBuilder::ENTRY;
+
+        // *mut dyn Trait -> DynRepr
+        let mut b = FuncBuilder::new(item, sig(vec![ptr_dyn], dyn_repr));
+        let p = b.param(ptr_dyn, NO_ORIGIN);
+        let out = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: p,
+                from: ptr_dyn,
+                to: dyn_repr,
+            },
+            dyn_repr,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_to = lower_fn(
+            &interns,
+            "fat_to_repr",
+            &b.finish(),
+            &[(0, "p")],
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            js_to.contains("data: $fp0.$p") && js_to.contains("vtable: $fp0.$m"),
+            "expected fat_ptr -> DynRepr transmute, got:\n{js_to}"
+        );
+
+        // DynRepr -> *mut dyn Trait
+        let mut b = FuncBuilder::new(item, sig(vec![dyn_repr], ptr_dyn));
+        let r = b.param(dyn_repr, NO_ORIGIN);
+        let out = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: r,
+                from: dyn_repr,
+                to: ptr_dyn,
+            },
+            ptr_dyn,
+            NO_ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        let js_from = lower_fn(
+            &interns,
+            "repr_to_fat",
+            &b.finish(),
+            &[(0, "r")],
+            EcmaTarget::Es2018,
+        );
+        assert!(
+            js_from.contains("$p: $fa0.data") && js_from.contains("$m: $fa0.vtable"),
+            "expected DynRepr -> fat_ptr transmute, got:\n{js_from}"
         );
     }
 }
