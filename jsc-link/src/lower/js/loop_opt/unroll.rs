@@ -13,8 +13,8 @@ use super::super::ast_util::{
 use super::util::{
     count_rw_stmts, count_stmts, expr_has_non_panic_call, expr_reads_any_in, expr_reads_ident,
     expr_writes_ident, extract_iter0_then_body_mut, stmts_definitely_exit_loop,
-    stmts_have_control_flow, stmts_have_mutating_nested_fn, stmts_have_non_panic_call,
-    stmts_have_var_decl, stmts_read_ident, subst_ident_in_stmt,
+    stmts_have_control_flow, stmts_have_loop, stmts_have_mutating_nested_fn,
+    stmts_have_non_panic_call, stmts_have_var_decl, stmts_read_ident, subst_ident_in_stmt,
 };
 
 // =================================================================================================
@@ -998,7 +998,7 @@ impl SmiEnv {
 }
 
 pub(in super::super) fn smi_ize_counted_loop_steps(stmts: &mut [Stmt]) {
-    if stmts_have_mutating_nested_fn(stmts) {
+    if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
         return;
     }
     let mut env = SmiEnv::default();
@@ -1340,107 +1340,129 @@ fn try_smi_ize_loop(stmts: &mut [Stmt], idx: usize, env: &SmiEnv) {
 }
 
 fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
-    for i in 0..stmts.len() {
-        let pre_env = env.clone();
-        if let Some(lp) = stmts[i].as_loop_mut() {
-            let mut w = HashSet::new();
-            if let Some(c) = lp.cond.as_deref() {
-                collect_written_idents_expr(c, &mut w);
-            }
-            collect_written_idents_stmts(lp.body, &mut w, true);
-            env.invalidate_all(&w);
-            let mut inner_env = env.clone();
-            smi_ize_in_block(lp.body, &mut inner_env);
-        } else {
-            match &mut stmts[i] {
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                    let mut rhs_w = HashSet::new();
-                    collect_written_idents_expr(rhs, &mut rhs_w);
-                    env.invalidate_all(&rhs_w);
-                    if let Expr::Ident(id) = lhs.as_ref() {
-                        let id = id.clone();
-                        env.record_binding(&id, Some(rhs));
-                    } else {
-                        let mut lhs_w = HashSet::new();
-                        collect_written_idents_expr(lhs, &mut lhs_w);
-                        env.invalidate_all(&lhs_w);
-                    }
-                }
-                Stmt::Let(n, init) => {
-                    let n = n.clone();
-                    env.record_binding(&n, init.as_ref());
-                }
-                Stmt::Const(n, e) => {
-                    let n = n.clone();
-                    env.record_binding(&n, Some(e));
-                }
-                Stmt::Lets(decls) => {
-                    for (n, init) in decls {
-                        env.record_binding(n, init.as_ref());
-                    }
-                }
-                Stmt::If(c, a, b) => {
-                    let mut w = HashSet::new();
+    let Some(last_loop) = stmts
+        .iter()
+        .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
+    else {
+        return;
+    };
+    for i in 0..=last_loop {
+        if stmts[i].as_loop().is_some() {
+            let pre_env = env.clone();
+            if let Some(lp) = stmts[i].as_loop_mut() {
+                let mut w = HashSet::new();
+                if let Some(c) = lp.cond.as_deref() {
                     collect_written_idents_expr(c, &mut w);
-                    env.invalidate_all(&w);
+                }
+                collect_written_idents_stmts(lp.body, &mut w, true);
+                env.invalidate_all(&w);
+                if stmts_have_loop(lp.body) {
+                    let mut inner_env = env.clone();
+                    smi_ize_in_block(lp.body, &mut inner_env);
+                }
+            }
+            try_smi_ize_loop(stmts, i, &pre_env);
+            continue;
+        }
+        match &mut stmts[i] {
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                let mut rhs_w = HashSet::new();
+                collect_written_idents_expr(rhs, &mut rhs_w);
+                env.invalidate_all(&rhs_w);
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    let id = id.clone();
+                    env.record_binding(&id, Some(rhs));
+                } else {
+                    let mut lhs_w = HashSet::new();
+                    collect_written_idents_expr(lhs, &mut lhs_w);
+                    env.invalidate_all(&lhs_w);
+                }
+            }
+            Stmt::Let(n, init) => {
+                let n = n.clone();
+                env.record_binding(&n, init.as_ref());
+            }
+            Stmt::Const(n, e) => {
+                let n = n.clone();
+                env.record_binding(&n, Some(e));
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    env.record_binding(n, init.as_ref());
+                }
+            }
+            Stmt::If(c, a, b) => {
+                let mut w = HashSet::new();
+                collect_written_idents_expr(c, &mut w);
+                env.invalidate_all(&w);
+                if stmts_have_loop(a) {
                     let mut a_env = env.clone();
                     smi_ize_in_block(a, &mut a_env);
-                    collect_written_idents_stmts(a, &mut w, true);
-                    if let Some(b) = b {
+                }
+                collect_written_idents_stmts(a, &mut w, true);
+                if let Some(b) = b {
+                    if stmts_have_loop(b) {
                         let mut b_env = env.clone();
                         smi_ize_in_block(b, &mut b_env);
-                        collect_written_idents_stmts(b, &mut w, true);
                     }
-                    env.invalidate_all(&w);
+                    collect_written_idents_stmts(b, &mut w, true);
                 }
-                Stmt::Switch(d, cases) => {
-                    let mut w = HashSet::new();
-                    collect_written_idents_expr(d, &mut w);
-                    env.invalidate_all(&w);
-                    for c in cases {
+                env.invalidate_all(&w);
+            }
+            Stmt::Switch(d, cases) => {
+                let mut w = HashSet::new();
+                collect_written_idents_expr(d, &mut w);
+                env.invalidate_all(&w);
+                for c in cases {
+                    if stmts_have_loop(&c.body) {
                         let mut c_env = env.clone();
                         smi_ize_in_block(&mut c.body, &mut c_env);
-                        collect_written_idents_stmts(&c.body, &mut w, true);
                     }
-                    env.invalidate_all(&w);
+                    collect_written_idents_stmts(&c.body, &mut w, true);
                 }
-                Stmt::Block(b) => smi_ize_in_block(b, env),
-                Stmt::Labeled(_, inner) => match inner.as_mut() {
-                    Stmt::Block(b) => {
-                        let mut w = HashSet::new();
-                        collect_written_idents_stmts(b, &mut w, false);
+                env.invalidate_all(&w);
+            }
+            Stmt::Block(b) => smi_ize_in_block(b, env),
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) => {
+                    let mut w = HashSet::new();
+                    collect_written_idents_stmts(b, &mut w, false);
+                    if stmts_have_loop(b) {
                         let mut b_env = env.clone();
                         smi_ize_in_block(b, &mut b_env);
-                        env.invalidate_all(&w);
                     }
-                    other => {
-                        let mut inner_env = env.clone();
-                        smi_ize_in_block(std::slice::from_mut(other), &mut inner_env);
-                        let mut w = HashSet::new();
-                        collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
-                        env.invalidate_all(&w);
-                    }
-                },
-                Stmt::TryCatch { body, handler, .. } => {
-                    let mut b_env = env.clone();
-                    smi_ize_in_block(body, &mut b_env);
-                    let mut w = HashSet::new();
-                    collect_written_idents_stmts(body, &mut w, false);
-                    env.invalidate_all(&w);
-                    let mut h_env = env.clone();
-                    smi_ize_in_block(handler, &mut h_env);
-                    collect_written_idents_stmts(handler, &mut w, false);
                     env.invalidate_all(&w);
                 }
                 other => {
+                    if stmts_have_loop(std::slice::from_ref(other)) {
+                        let mut inner_env = env.clone();
+                        smi_ize_in_block(std::slice::from_mut(other), &mut inner_env);
+                    }
                     let mut w = HashSet::new();
                     collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
                     env.invalidate_all(&w);
                 }
+            },
+            Stmt::TryCatch { body, handler, .. } => {
+                if stmts_have_loop(body) {
+                    let mut b_env = env.clone();
+                    smi_ize_in_block(body, &mut b_env);
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_stmts(body, &mut w, false);
+                env.invalidate_all(&w);
+                if stmts_have_loop(handler) {
+                    let mut h_env = env.clone();
+                    smi_ize_in_block(handler, &mut h_env);
+                }
+                collect_written_idents_stmts(handler, &mut w, false);
+                env.invalidate_all(&w);
             }
-        }
-        if stmts[i].as_loop().is_some() {
-            try_smi_ize_loop(stmts, i, &pre_env);
+            other => {
+                let mut w = HashSet::new();
+                collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
+                env.invalidate_all(&w);
+            }
         }
     }
 }

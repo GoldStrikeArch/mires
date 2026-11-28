@@ -67,7 +67,7 @@
 //! is never silently repaired.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::analysis::js_alloc::JsAllocSites;
 use crate::item::{JsName, LinkItem};
@@ -276,7 +276,13 @@ pub(crate) struct Reuse {
     scope: Option<[usize; 3]>,
     trials: usize,
     deps: BTreeMap<JsName, Deps>,
-    neutral: BTreeMap<JsName, Result<Lowering, Decline>>,
+    neutral: BTreeMap<JsName, Result<Arc<Lowering>, Decline>>,
+    /// Inverted index from each direct callee `ItemId` to reusable callers that call it.
+    callee_to_callers: BTreeMap<ItemId, Vec<JsName>>,
+    /// Source functions whose `Deps::reusable()` is false and therefore must be re-lowered every trial.
+    non_reusable: BTreeSet<JsName>,
+    /// True once the full empty-ABI baseline trial has populated `deps` and `neutral`.
+    baseline_populated: bool,
 }
 
 impl Reuse {
@@ -287,7 +293,39 @@ impl Reuse {
             trials: 0,
             deps: BTreeMap::new(),
             neutral: BTreeMap::new(),
+            callee_to_callers: BTreeMap::new(),
+            non_reusable: BTreeSet::new(),
+            baseline_populated: false,
         }
+    }
+
+    pub(crate) fn is_verify_mode() -> bool {
+        verify()
+    }
+
+    pub(crate) fn mark_baseline_populated(&mut self) {
+        self.baseline_populated = true;
+    }
+
+    /// Returns the exact set of source function names that are NOT provably neutral under `abi`,
+    /// or `None` when the full baseline has not yet been populated or verification mode is active.
+    pub(crate) fn affected_source_names(&self, abi: &AbiPlan) -> Option<BTreeSet<JsName>> {
+        if !self.baseline_populated || verify() {
+            return None;
+        }
+        let mut affected: BTreeSet<JsName> = BTreeSet::new();
+        affected.extend(abi.touched_names().iter().cloned());
+        affected.extend(abi.clones().keys().cloned());
+        affected.extend(abi.retargeted_callers().cloned());
+        affected.extend(abi.site_retargeted_callers().cloned());
+        affected.extend(abi.target_names().cloned());
+        affected.extend(self.non_reusable.iter().cloned());
+        for callee in abi.flat_map().keys() {
+            if let Some(callers) = self.callee_to_callers.get(callee) {
+                affected.extend(callers.iter().cloned());
+            }
+        }
+        Some(affected)
     }
 
     /// Starts one trial over the source `table` and `funcs` under `opts`.
@@ -320,7 +358,7 @@ impl Reuse {
         name: &JsName,
         input: &LowerInput<'_>,
         func: &Func,
-    ) -> Result<Lowering, Decline> {
+    ) -> Result<Arc<Lowering>, Decline> {
         // Untouched, `func` is the source function, so its dependencies may be cached by name.
         let neutral = physical_untouched(abi, name, func.item)
             && physical_calls_neutral(abi, self.deps(name, input, func));
@@ -328,9 +366,21 @@ impl Reuse {
     }
 
     fn deps(&mut self, name: &JsName, input: &LowerInput<'_>, func: &Func) -> &Deps {
-        self.deps
-            .entry(name.clone())
-            .or_insert_with(|| profile::time("lowering_reuse.deps", || Deps::of(input, func)))
+        if !self.deps.contains_key(name) {
+            let deps = profile::time("lowering_reuse.deps", || Deps::of(input, func));
+            if deps.reusable() {
+                for &callee in &deps.callees {
+                    self.callee_to_callers
+                        .entry(callee)
+                        .or_default()
+                        .push(name.clone());
+                }
+            } else {
+                self.non_reusable.insert(name.clone());
+            }
+            self.deps.insert(name.clone(), deps);
+        }
+        &self.deps[name]
     }
 
     fn lower(
@@ -340,7 +390,7 @@ impl Reuse {
         input: &LowerInput<'_>,
         func: &Func,
         describe: impl FnOnce() -> String,
-    ) -> Result<Lowering, Decline> {
+    ) -> Result<Arc<Lowering>, Decline> {
         let (lowered, reused) = (Counter::LowerPhysical, Counter::LowerPhysicalReused);
         if neutral {
             if let Some(stored) = self.neutral.get(name) {
@@ -367,7 +417,9 @@ impl Reuse {
             }
         }
         profile::bump(lowered);
-        let lowering = crate::plan::cost::lower_item(input, func).map(Lowering::measured);
+        let lowering = crate::plan::cost::lower_item(input, func)
+            .map(Lowering::measured)
+            .map(Arc::new);
         if neutral {
             self.neutral.insert(name.clone(), lowering.clone());
         }

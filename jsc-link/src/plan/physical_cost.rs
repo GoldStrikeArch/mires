@@ -130,6 +130,20 @@ impl std::io::Write for HashFeed {
     }
 }
 
+/// Fast uncompressed local delta computed over only the functions touched by one economic group.
+///
+/// Used to screen large-program candidate groups before exact whole-program batch-and-bisect
+/// validation (`dedup + minify + gzip + brotli`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LocalDelta {
+    pub delta_min: i64,
+    pub delta_alloc: i64,
+    pub delta_loop_alloc: i64,
+    pub delta_alloc_term: i64,
+    /// True when the group changed direct/loop call edges, which may alter transitive hotness.
+    pub call_graph_changed: bool,
+}
+
 /// Exact metrics of one fully lowered, deduplicated, renamed program and its helper closure.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ProgramMetrics {
@@ -322,24 +336,81 @@ impl<'a> SelectionRecorder<'a> {
     }
 }
 
+/// Whole-program compression work threshold (bytes = `groups.len() * before.min`) above which
+/// [`evaluate_groups_with_screen`] switches from per-group whole-program measurements to fast
+/// local-delta pre-screening followed by exact whole-program batch-and-bisect validation.
+const BATCH_BISECT_WORK_BYTES: u64 = 1_000_000;
+
+/// Conservative byte slack for local pre-screening so renaming/dedup noise cannot drop a winning
+/// group before exact whole-program verification.
+const LOCAL_SCREEN_SLACK_BYTES: i64 = 64;
+
 /// Prices each ABI-connected group and returns the exact economically selected union.
+#[allow(
+    dead_code,
+    reason = "public entry point retained for callers and tests; lane driver uses evaluate_groups_with_screen"
+)]
 pub fn evaluate_groups(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>>,
     candidate: &AbiPlan,
     opts: &Opts,
     applied: bool,
+    measure: impl FnMut(&AbiPlan) -> Option<ProgramMetrics>,
+) -> (AbiPlan, Evaluation) {
+    evaluate_groups_with_screen(
+        table,
+        funcs,
+        candidate,
+        opts,
+        applied,
+        measure,
+        None::<fn(&AbiPlan) -> Option<LocalDelta>>,
+    )
+}
+
+/// Prices ABI-connected groups against exact whole-program economics, using an optional fast
+/// local-delta pre-screener + exact whole-program batch-and-bisect on large programs so compile
+/// time scales logarithmically instead of linearly with the number of candidate groups.
+pub(crate) fn evaluate_groups_with_screen(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>>,
+    candidate: &AbiPlan,
+    opts: &Opts,
+    applied: bool,
     mut measure: impl FnMut(&AbiPlan) -> Option<ProgramMetrics>,
+    mut screen: Option<impl FnMut(&AbiPlan) -> Option<LocalDelta>>,
 ) -> (AbiPlan, Evaluation) {
     let profile = release_profile(opts);
     let mut cache = Cache::default();
     let program = program_key(table, funcs, profile, opts);
     let baseline = AbiPlan::default();
     let before = measure_cached(&mut cache, program, &baseline, &mut measure);
+    let groups = candidate.economic_groups();
+
+    let use_batch_bisect = screen.is_some()
+        && groups.len() > 2
+        && before
+            .is_some_and(|b| b.min.saturating_mul(groups.len() as u64) > BATCH_BISECT_WORK_BYTES);
+
+    if use_batch_bisect {
+        return evaluate_groups_batch_bisect(
+            candidate,
+            profile,
+            applied,
+            program,
+            before,
+            groups,
+            &mut cache,
+            &mut measure,
+            screen.as_mut().expect("checked Some"),
+        );
+    }
+
     let full_after = measure_cached(&mut cache, program, candidate, &mut measure);
 
     let mut trials = Vec::new();
-    for items in candidate.economic_groups() {
+    for items in groups {
         let plan = candidate.subset(&items);
         let after = measure_cached(&mut cache, program, &plan, &mut measure);
         let outcome = decide_for_plan(profile, &plan, before, after);
@@ -429,6 +500,204 @@ pub fn evaluate_groups(
             budget_consumed_bps: all_outcome.budget_consumed_bps,
             cache_hits: cache.hits,
             decisions: recorder.decision_economics,
+        },
+    )
+}
+
+fn local_screen_promising(profile: Profile, plan: &AbiPlan, delta: LocalDelta) -> bool {
+    if delta.call_graph_changed {
+        return true;
+    }
+    match profile {
+        Profile::ReleaseSize => delta.delta_min < LOCAL_SCREEN_SLACK_BYTES,
+        Profile::ReleaseBalanced | Profile::Dev | Profile::Report => {
+            if delta.delta_alloc > 0 || delta.delta_loop_alloc > 0 {
+                return false;
+            }
+            delta.delta_min.saturating_add(delta.delta_alloc_term) < LOCAL_SCREEN_SLACK_BYTES
+                || delta.delta_alloc < 0
+                || delta.delta_loop_alloc < 0
+        }
+        Profile::ReleaseSpeed => {
+            let speed_exempt = plan.has_slice_param()
+                || plan.has_off_zero_slice()
+                || plan.has_i64_pair_abi()
+                || plan.has_byte_str_abi()
+                || plan.has_sentinel_result();
+            if delta.delta_loop_alloc < 0 || delta.delta_alloc < 0 {
+                return true;
+            }
+            speed_exempt
+                && (plan.has_byte_str_abi()
+                    || (delta.delta_alloc <= 0 && delta.delta_loop_alloc <= 0))
+        }
+    }
+}
+
+fn local_screen_benefit(profile: Profile, delta: LocalDelta) -> i64 {
+    match profile {
+        Profile::ReleaseSize => -delta.delta_min,
+        Profile::ReleaseBalanced | Profile::Dev | Profile::Report => {
+            -delta.delta_min.saturating_add(delta.delta_alloc_term)
+        }
+        Profile::ReleaseSpeed => (-delta.delta_loop_alloc)
+            .saturating_mul(16)
+            .saturating_add(-delta.delta_alloc),
+    }
+}
+
+struct BisectCx<'a, F> {
+    candidate: &'a AbiPlan,
+    profile: Profile,
+    program: Hash128,
+    before: Option<ProgramMetrics>,
+    cache: &'a mut Cache,
+    measure: &'a mut F,
+    recorder: SelectionRecorder<'a>,
+    current: Option<ProgramMetrics>,
+}
+
+impl<F: FnMut(&AbiPlan) -> Option<ProgramMetrics>> BisectCx<'_, F> {
+    fn select_slice(&mut self, slice: &[(BTreeSet<ItemId>, i64)]) {
+        if slice.is_empty() {
+            return;
+        }
+        let mut proposed = self.recorder.selected.clone();
+        let mut step_items = BTreeSet::new();
+        for (items, _) in slice {
+            proposed.extend(items.iter().copied());
+            step_items.extend(items.iter().copied());
+        }
+        let proposed_plan = self.candidate.subset(&proposed);
+        let step_plan = self.candidate.subset(&step_items);
+        let next = measure_cached(self.cache, self.program, &proposed_plan, self.measure);
+        let outcome = decide_incremental(self.profile, &step_plan, self.before, self.current, next);
+        if outcome.accepted {
+            let prev = self.current;
+            self.current = next;
+            for (items, _) in slice {
+                let trial = Trial {
+                    items: items.clone(),
+                    after: next,
+                    outcome,
+                    benefit: 0,
+                };
+                self.recorder.record(&trial, outcome, prev, next);
+            }
+            return;
+        }
+        if slice.len() == 1 {
+            let trial = Trial {
+                items: slice[0].0.clone(),
+                after: next,
+                outcome,
+                benefit: 0,
+            };
+            self.recorder.record(&trial, outcome, self.current, next);
+            return;
+        }
+        let mid = slice.len() / 2;
+        self.select_slice(&slice[..mid]);
+        self.select_slice(&slice[mid..]);
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal batch-and-bisect helper shares evaluate_groups state directly"
+)]
+fn evaluate_groups_batch_bisect<M, S>(
+    candidate: &AbiPlan,
+    profile: Profile,
+    applied: bool,
+    program: Hash128,
+    before: Option<ProgramMetrics>,
+    groups: Vec<BTreeSet<ItemId>>,
+    cache: &mut Cache,
+    measure: &mut M,
+    screen: &mut S,
+) -> (AbiPlan, Evaluation)
+where
+    M: FnMut(&AbiPlan) -> Option<ProgramMetrics>,
+    S: FnMut(&AbiPlan) -> Option<LocalDelta>,
+{
+    let mut recorder = SelectionRecorder::new(candidate);
+    let mut promising: Vec<(BTreeSet<ItemId>, i64)> = Vec::new();
+    for items in groups {
+        let plan = candidate.subset(&items);
+        let Some(delta) = screen(&plan) else {
+            let outcome = PolicyOutcome::rejected(RejectReason::PhysicalMeasurement, 0);
+            let trial = Trial {
+                items,
+                after: None,
+                outcome,
+                benefit: 0,
+            };
+            recorder.record(&trial, outcome, before, None);
+            continue;
+        };
+        if local_screen_promising(profile, &plan, delta) {
+            promising.push((items, local_screen_benefit(profile, delta)));
+        } else {
+            let reason = match profile {
+                Profile::ReleaseSize => RejectReason::MinifiedNoImprovement,
+                Profile::ReleaseBalanced | Profile::Dev | Profile::Report => {
+                    if delta.delta_alloc > 0 || delta.delta_loop_alloc > 0 {
+                        RejectReason::AllocationRegression
+                    } else {
+                        RejectReason::ScoreNoImprovement
+                    }
+                }
+                Profile::ReleaseSpeed => RejectReason::HotnessEvidenceMissing,
+            };
+            let outcome = PolicyOutcome::rejected(reason, 0);
+            let trial = Trial {
+                items,
+                after: before,
+                outcome,
+                benefit: 0,
+            };
+            recorder.record(&trial, outcome, before, before);
+        }
+    }
+    promising.sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
+
+    let mut bisect = BisectCx {
+        candidate,
+        profile,
+        program,
+        before,
+        cache,
+        measure,
+        recorder,
+        current: before,
+    };
+    bisect.select_slice(&promising);
+
+    let replay_plan = candidate.subset(&bisect.recorder.selected);
+    let current = measure_cached(bisect.cache, program, &replay_plan, bisect.measure);
+    debug_assert_eq!(current, bisect.current);
+    let selected_plan =
+        candidate.with_economic_selection(&bisect.recorder.selected, &bisect.recorder.reasons);
+    let final_metrics = if applied { current } else { before };
+    let all_outcome = decide_for_plan(profile, &replay_plan, before, current);
+    (
+        selected_plan,
+        Evaluation {
+            profile: profile.as_str(),
+            before,
+            after: current,
+            validated: current,
+            final_metrics,
+            accepted: !bisect.recorder.selected.is_empty(),
+            applied,
+            reason: (!all_outcome.accepted)
+                .then(|| all_outcome.reason_string())
+                .flatten(),
+            hotness_source: all_outcome.hotness_source,
+            budget_consumed_bps: all_outcome.budget_consumed_bps,
+            cache_hits: bisect.cache.hits,
+            decisions: bisect.recorder.decision_economics,
         },
     )
 }
@@ -909,5 +1178,96 @@ mod tests {
             .reason,
             Some(RejectReason::CompressedGrowthBudget)
         );
+    }
+
+    #[test]
+    fn batch_bisect_accepts_good_union_and_isolates_bad_group() {
+        use crate::jir::semantic::DefinitionId;
+        use crate::plan::abi_flat::FlatSig;
+
+        let make_item = |n: u64| ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: n,
+            },
+            instantiation: 0,
+        };
+        // Construct a candidate plan with 6 independent economic groups (`item 1..=6`).
+        let mut candidate = AbiPlan::default();
+        for n in 1..=6u64 {
+            let id = make_item(n);
+            let name = JsName::new(format!("fn_{n}"));
+            let one = AbiPlan::for_target_test(id, name.clone(), FlatSig::default());
+            // Merge into candidate by using a small helper plan with distinct economic groups.
+            candidate = merge_test_plans(candidate, one);
+        }
+        assert_eq!(candidate.economic_groups().len(), 6);
+
+        let opts = Opts {
+            profile: Some(Profile::ReleaseBalanced),
+            ..Default::default()
+        };
+        let table = BTreeMap::new();
+        let funcs = BTreeMap::new();
+
+        // Group 4 regresses compressed size catastrophically; groups 1, 2, 3, 5, 6 each save 50B.
+        // Baseline `min = 500_000` so `6 * 500_000 > BATCH_BISECT_WORK_BYTES` triggers batch-bisect.
+        let mut exact_calls = 0usize;
+        let (selected, eval) = evaluate_groups_with_screen(
+            &table,
+            &funcs,
+            &candidate,
+            &opts,
+            true,
+            |plan| {
+                exact_calls += 1;
+                let count = plan.flat_map().len() as u64;
+                let has_bad = plan.flat_map().contains_key(&make_item(4));
+                let saved = count.saturating_sub(u64::from(has_bad)) * 50;
+                Some(ProgramMetrics {
+                    min: 500_000 - saved + if has_bad { 20 } else { 0 },
+                    gzip: 200_000 - saved / 2 + if has_bad { 5_000 } else { 0 },
+                    brotli: 180_000 - saved / 2 + if has_bad { 5_000 } else { 0 },
+                    allocations: 100 - count.saturating_sub(u64::from(has_bad)),
+                    loop_allocations: 10,
+                    alloc_term: (100 - count.saturating_sub(u64::from(has_bad))) * 24,
+                })
+            },
+            Some(|plan: &AbiPlan| {
+                // Local screen cannot see the compressed regression of group 4, so all 6 look good.
+                let count = plan.flat_map().len() as i64;
+                Some(LocalDelta {
+                    delta_min: -50 * count,
+                    delta_alloc: -count,
+                    delta_loop_alloc: 0,
+                    delta_alloc_term: -24 * count,
+                    call_graph_changed: false,
+                })
+            }),
+        );
+
+        assert!(eval.accepted);
+        for n in [1u64, 2, 3, 5, 6] {
+            assert!(
+                selected.flat_map().contains_key(&make_item(n)),
+                "group {n} should survive bisection"
+            );
+        }
+        assert!(
+            !selected.flat_map().contains_key(&make_item(4)),
+            "group 4 compressed regression must be bisected out"
+        );
+        assert!(
+            exact_calls <= 8,
+            "batch-and-bisect should stay logarithmic, ran {exact_calls} exact trials"
+        );
+    }
+
+    fn merge_test_plans(mut a: AbiPlan, b: AbiPlan) -> AbiPlan {
+        for (id, sig) in b.flat_map() {
+            let name = b.target_name(*id).expect("target name").clone();
+            a.insert_test_target(*id, name, sig.clone());
+        }
+        a
     }
 }

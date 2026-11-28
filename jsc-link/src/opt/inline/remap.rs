@@ -1,16 +1,19 @@
 //! Imports a callee's metadata without changing the provider or caller on failure.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::interns::{BytesId, Interns, SigId, StrId};
-use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFactId};
+use crate::jir::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId};
 use crate::jir::repr::{Func, OpKind, Proj, RTerm};
 use crate::jir::semantic::{
     Callee, ConstTree, DirectItemRef, DropGlue, GlobalReference, HostPayload, StaticStep,
 };
 use crate::jir::summary::ItemSummary;
-use crate::jir::types::{FieldDescriptor, FieldKey, SigAbi, TypeId, TypeKind, VariantDescriptor};
+use crate::jir::types::{
+    FieldDescriptor, FieldKey, SigAbi, SigDescriptor, TypeDescriptor, TypeId, TypeKind,
+    VariantDescriptor,
+};
 use rcgjs_object::object::Header;
 
 use super::InlineDecline;
@@ -39,100 +42,523 @@ impl Metadata<'_> {
             _ => false,
         }
     }
+}
 
-    /// A failed import discards both the translated body and every appended table entry.
-    pub fn import(&self, provider: &Self, body: &Func, call: OriginId) -> Res<(Func, Self)> {
-        if !self.compatible(provider) {
+/// One mutable `Interns` whose internal dedup indices stay synced across rollback-safe
+/// cross-object imports, keeping `Interns::contains_str` O(log N) during measurement probes.
+struct IndexedInterns {
+    interns: Interns,
+}
+
+impl IndexedInterns {
+    fn from_base(base: &Interns) -> Self {
+        let mut interns = base.clone();
+        interns.rebuild_indices();
+        Self { interns }
+    }
+
+    fn intern_str(&mut self, value: &str) -> StrId {
+        self.interns.intern_str(value)
+    }
+
+    fn intern_bytes(&mut self, value: &[u8]) -> BytesId {
+        self.interns.intern_bytes(value)
+    }
+
+    fn intern_sig(&mut self, sig: SigDescriptor) -> SigId {
+        self.interns.intern_sig(sig)
+    }
+
+    fn intern_source_fact(&mut self, fact: SourceFact) -> SourceFactId {
+        self.interns.intern_source_fact(fact)
+    }
+
+    fn checkpoint(&self) -> (usize, usize, usize, usize) {
+        (
+            self.interns.strings.len(),
+            self.interns.bytes.len(),
+            self.interns.sigs.descriptors.len(),
+            self.interns.source_facts.len(),
+        )
+    }
+
+    fn rollback(&mut self, mark: (usize, usize, usize, usize)) {
+        let (saved_strings, saved_bytes, saved_sigs, saved_facts) = mark;
+        let changed = self.interns.strings.len() != saved_strings
+            || self.interns.bytes.len() != saved_bytes
+            || self.interns.sigs.descriptors.len() != saved_sigs
+            || self.interns.source_facts.len() != saved_facts;
+        if changed {
+            self.interns.strings.truncate(saved_strings);
+            self.interns.bytes.truncate(saved_bytes);
+            self.interns.sigs.descriptors.truncate(saved_sigs);
+            self.interns.source_facts.truncate(saved_facts);
+            self.interns.rebuild_indices();
+        }
+    }
+}
+
+/// Per-universe pool of indexed mutable `Interns` tables shared across callers of one inliner run.
+///
+/// Same-universe imports skip cloning and remapping `Interns` completely; cross-universe imports
+/// clone and index each caller universe at most once per inliner run instead of once per site.
+pub(crate) struct InternsPool {
+    universes: BTreeMap<usize, IndexedInterns>,
+}
+
+impl InternsPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            universes: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn universe_key(meta: &Metadata<'_>) -> usize {
+        std::ptr::from_ref(meta.universe) as usize
+    }
+
+    /// Returns the active `Interns` for `meta` (its pooled mutable universe if promoted, else its
+    /// own borrowed/owned table).
+    pub(crate) fn interns_of<'a>(&'a self, meta: &'a Metadata<'_>) -> &'a Interns {
+        if matches!(meta.interns, Cow::Borrowed(_)) {
+            if let Some(indexed) = self.universes.get(&Self::universe_key(meta)) {
+                return &indexed.interns;
+            }
+        }
+        meta.interns.as_ref()
+    }
+
+    /// Removes and returns a finalized committed universe table (its indices are kept synced).
+    pub(crate) fn finalize_universe(&mut self, uk: usize) -> Option<Interns> {
+        self.universes.remove(&uk).map(|indexed| indexed.interns)
+    }
+
+    /// Imports `body` (and `provider.origins`) from `provider` into `caller`'s universe.
+    ///
+    /// Returns `(remapped_body, imported_meta, cross_universe)`. `imported_meta.interns` stays
+    /// `Cow::Borrowed` when backed by `self`, avoiding per-site `Interns` clones.
+    pub(crate) fn import_into<'m>(
+        &mut self,
+        caller: &Metadata<'m>,
+        provider: &Metadata<'m>,
+        body: &Func,
+        call: OriginId,
+    ) -> Res<(Func, Metadata<'m>, bool)> {
+        let _scope = crate::profile::scope("inline.import");
+        if !caller.compatible(provider) {
             return Err(InlineDecline::ObjectIncompatible);
         }
-        let mut imported = self.clone();
-        let mut target = self.interns.as_ref().clone();
-        target.rebuild_indices();
-        let mut remap = Remap {
-            source: provider.interns.as_ref(),
-            target,
-            pending: Vec::new(),
-            seen: BTreeSet::new(),
+        let caller_uk = Self::universe_key(caller);
+        let same_interns = std::ptr::eq(self.interns_of(caller), self.interns_of(provider));
+        if same_interns {
+            let interns = self.interns_of(caller);
+            validate_same_universe(interns, body)?;
+            let mut body = body.clone();
+            let origins = remap_origins_same_universe(
+                caller.origins.as_deref(),
+                provider.origins.as_deref(),
+                &mut body,
+                call,
+            )?;
+            let imported = Metadata {
+                universe: caller.universe,
+                interns: if matches!(caller.interns, Cow::Owned(_)) {
+                    caller.interns.clone()
+                } else {
+                    Cow::Borrowed(caller.universe)
+                },
+                origins,
+                header: caller.header,
+                summary: caller.summary.clone(),
+            };
+            return Ok((body, imported, false));
+        }
+
+        // Cross-universe import: ensure caller universe has one indexed copy in the pool.
+        let mut target = if let Some(existing) = self.universes.remove(&caller_uk) {
+            existing
+        } else {
+            IndexedInterns::from_base(caller.interns.as_ref())
         };
-        let mut body = body.clone();
-        remap.func(&mut body)?;
-        remap.types()?;
-        let origins = match (&self.origins, &provider.origins) {
-            (Some(caller), Some(callee)) => {
-                let mut caller = caller.as_ref().clone();
-                let offset = caller.origins.len() as u32;
-                if caller.origins.len().saturating_add(callee.origins.len()) > 65536 {
-                    return Err(InlineDecline::OriginBudget);
+        let mark = target.checkpoint();
+        let result = {
+            let source = self.interns_of(provider);
+            let mut remap = Remap {
+                source,
+                target: &mut target,
+                pending: Vec::new(),
+                seen: BTreeSet::new(),
+                new_types: Vec::new(),
+            };
+            let mut body = body.clone();
+            remap.func(&mut body).and_then(|()| {
+                remap.types()?;
+                let origins = remap_origins_cross_universe(
+                    caller.origins.as_deref(),
+                    provider.origins.as_deref(),
+                    &mut body,
+                    call,
+                    &mut remap,
+                )?;
+                let new_types = std::mem::take(&mut remap.new_types);
+                Ok((body, origins, new_types))
+            })
+        };
+        match result {
+            Ok((body, origins, new_types)) => {
+                for ty in new_types {
+                    target.interns.intern_type(ty);
                 }
-                let caller_orig_len = caller.origins.len();
-                let map = |id: OriginId| -> Res<OriginId> {
-                    if (id.0 as usize) < callee.origins.len() {
-                        Ok(OriginId(offset + id.0))
-                    } else if (call.0 as usize) < caller_orig_len {
-                        Ok(call)
-                    } else if caller_orig_len > 0 {
-                        Ok(OriginId(0))
-                    } else if id.0 == u32::MAX {
-                        Ok(id)
-                    } else {
-                        Err(InlineDecline::OriginInvalid)
-                    }
+                self.universes.insert(caller_uk, target);
+                let imported = Metadata {
+                    universe: caller.universe,
+                    interns: Cow::Borrowed(caller.universe),
+                    origins,
+                    header: caller.header,
+                    summary: caller.summary.clone(),
                 };
-                for origin in &callee.origins {
-                    let mut origin: Origin = origin.clone();
-                    origin.source = origin.source.map(|id| remap.fact(id)).transpose()?;
-                    origin.local_name = origin.local_name.map(|id| remap.string(id)).transpose()?;
-                    if let OriginKind::Generated(name) = &mut origin.kind {
-                        *name = remap.string(*name)?;
-                    }
-                    origin.inline_stack = origin
-                        .inline_stack
-                        .into_iter()
-                        .map(map)
-                        .collect::<Res<_>>()?;
-                    if (call.0 as usize) < offset as usize {
-                        origin.inline_stack.push(call);
-                    }
-                    caller.origins.push(origin);
-                }
-                for def in &mut body.values {
-                    def.origin = map(def.origin)?;
-                }
-                for cell in &mut body.cells {
-                    cell.origin = map(cell.origin)?;
-                }
-                for op in body.blocks.iter_mut().flat_map(|block| &mut block.ops) {
-                    op.origin = map(op.origin)?;
-                }
-                Some(Cow::Owned(caller))
+                Ok((body, imported, true))
             }
-            // Without source tables no provider location can be invented. Runtime location
-            // intrinsics and track-caller bodies are independently refused by the inliner.
-            (None, None) => {
-                for def in &mut body.values {
-                    def.origin = call;
-                }
-                for cell in &mut body.cells {
-                    cell.origin = call;
-                }
-                for op in body.blocks.iter_mut().flat_map(|block| &mut block.ops) {
-                    op.origin = call;
-                }
-                None
+            Err(err) => {
+                target.rollback(mark);
+                self.universes.insert(caller_uk, target);
+                Err(err)
             }
-            _ => return Err(InlineDecline::OriginUnavailable),
-        };
-        imported.interns = Cow::Owned(remap.target);
-        imported.origins = origins;
-        Ok((body, imported))
+        }
+    }
+}
+
+/// Validates a same-universe callee body without cloning or re-interning any table entry.
+fn validate_same_universe(interns: &Interns, body: &Func) -> Res<()> {
+    let mut pending: Vec<TypeId> = Vec::new();
+    let mut seen: BTreeSet<TypeId> = BTreeSet::new();
+    fn push(pending: &mut Vec<TypeId>, seen: &mut BTreeSet<TypeId>, id: TypeId) {
+        if seen.insert(id) {
+            pending.push(id);
+        }
+    }
+    for &ty in &body.sig.arguments {
+        push(&mut pending, &mut seen, ty);
+    }
+    push(&mut pending, &mut seen, body.sig.result);
+    for value in &body.values {
+        push(&mut pending, &mut seen, value.ty);
+    }
+    for cell in &body.cells {
+        push(&mut pending, &mut seen, cell.ty);
+    }
+    for block in &body.blocks {
+        if let RTerm::Switch { scrut_ty, .. } = block.term {
+            push(&mut pending, &mut seen, scrut_ty);
+        }
+        for op in &block.ops {
+            match &op.kind {
+                OpKind::Const(value) => {
+                    collect_const_types(value, &mut |ty| push(&mut pending, &mut seen, ty));
+                }
+                OpKind::Aggregate { ty, .. }
+                | OpKind::Binary { ty, .. }
+                | OpKind::Unary { ty, .. } => push(&mut pending, &mut seen, *ty),
+                OpKind::Cast { from, to, .. } => {
+                    push(&mut pending, &mut seen, *from);
+                    push(&mut pending, &mut seen, *to);
+                }
+                OpKind::BorrowView { path, .. }
+                | OpKind::RawView { path, .. }
+                | OpKind::Drop { path, .. } => {
+                    for step in path {
+                        if let Proj::Field { ty, .. } = step {
+                            push(&mut pending, &mut seen, *ty);
+                        }
+                    }
+                }
+                OpKind::Call { callee, .. } => match callee {
+                    Callee::Indirect { signature } => push(&mut pending, &mut seen, *signature),
+                    Callee::Virtual { receiver, .. } => push(&mut pending, &mut seen, *receiver),
+                    Callee::Intrinsic { types, .. } => {
+                        for &ty in types {
+                            push(&mut pending, &mut seen, ty);
+                        }
+                    }
+                    _ => {}
+                },
+                OpKind::Intrinsic { types, .. } => {
+                    for &ty in types {
+                        push(&mut pending, &mut seen, ty);
+                    }
+                }
+                OpKind::Zombie(_) => return Err(InlineDecline::Zombie),
+                OpKind::Convert { .. } | OpKind::SpillRead(_) | OpKind::SpillWrite { .. } => {
+                    return Err(InlineDecline::CarrierBoundary);
+                }
+                _ => {}
+            }
+        }
+    }
+    while let Some(id) = pending.pop() {
+        if seen.len() > 4096 {
+            return Err(InlineDecline::TypeBudget);
+        }
+        let ty = interns.ty(id).ok_or(InlineDecline::TypeUnavailable)?;
+        match &ty.kind {
+            TypeKind::Tuple(fields) | TypeKind::CoroutineClosure { upvars: fields, .. } => {
+                for &f in fields {
+                    push(&mut pending, &mut seen, f);
+                }
+            }
+            TypeKind::Array { element, .. }
+            | TypeKind::Slice(element)
+            | TypeKind::Pattern(element)
+            | TypeKind::Reference {
+                pointee: element, ..
+            }
+            | TypeKind::RawPointer {
+                pointee: element, ..
+            } => push(&mut pending, &mut seen, *element),
+            TypeKind::Adt { args, variants, .. } => {
+                for &a in args {
+                    push(&mut pending, &mut seen, a);
+                }
+                for v in variants {
+                    for f in &v.fields {
+                        push(&mut pending, &mut seen, f.ty);
+                    }
+                }
+            }
+            TypeKind::FnDef { sig, .. } | TypeKind::FnPtr { sig } => {
+                let s = interns.sig(*sig).ok_or(InlineDecline::SignatureInvalid)?;
+                for &input in &s.inputs {
+                    push(&mut pending, &mut seen, input);
+                }
+                push(&mut pending, &mut seen, s.output);
+            }
+            TypeKind::Closure { upvars, .. } => {
+                for &u in upvars {
+                    push(&mut pending, &mut seen, u);
+                }
+            }
+            TypeKind::Coroutine {
+                upvars,
+                saved_locals,
+                variants,
+                ..
+            } => {
+                for &u in upvars {
+                    push(&mut pending, &mut seen, u);
+                }
+                for &(_, t) in saved_locals {
+                    push(&mut pending, &mut seen, t);
+                }
+                for v in variants {
+                    for f in &v.fields {
+                        push(&mut pending, &mut seen, f.ty);
+                    }
+                }
+            }
+            TypeKind::Opaque => return Err(InlineDecline::TypeOpaque),
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float { .. }
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_) => {}
+        }
+        push(&mut pending, &mut seen, ty.js.peeled);
+        for field in [ty.js.transparent, ty.js.unsized_tail]
+            .into_iter()
+            .flatten()
+        {
+            push(&mut pending, &mut seen, field.ty);
+        }
+        for field in &ty.js.fields {
+            push(&mut pending, &mut seen, field.ty);
+        }
+    }
+    Ok(())
+}
+
+fn collect_const_types(value: &ConstTree, need: &mut impl FnMut(TypeId)) {
+    match value {
+        ConstTree::Aggregate(fields)
+        | ConstTree::Variant { fields, .. }
+        | ConstTree::Slice(fields) => {
+            for field in fields {
+                collect_const_types(field, need);
+            }
+        }
+        ConstTree::Reference(inner) => collect_const_types(inner, need),
+        ConstTree::Dyn { data, concrete, .. } => {
+            collect_const_types(data, need);
+            need(*concrete);
+        }
+        ConstTree::Global {
+            target: GlobalReference::Type(ty),
+            ..
+        } => need(*ty),
+        _ => {}
+    }
+}
+
+fn remap_body_origin_ids(
+    body: &mut Func,
+    callee_len: usize,
+    offset: u32,
+    caller_orig_len: usize,
+    call: OriginId,
+) -> Res<()> {
+    let map = |id: OriginId| -> Res<OriginId> {
+        if (id.0 as usize) < callee_len {
+            Ok(OriginId(offset + id.0))
+        } else if (call.0 as usize) < caller_orig_len {
+            Ok(call)
+        } else if caller_orig_len > 0 {
+            Ok(OriginId(0))
+        } else if id.0 == u32::MAX {
+            Ok(id)
+        } else {
+            Err(InlineDecline::OriginInvalid)
+        }
+    };
+    for def in &mut body.values {
+        def.origin = map(def.origin)?;
+    }
+    for cell in &mut body.cells {
+        cell.origin = map(cell.origin)?;
+    }
+    for op in body.blocks.iter_mut().flat_map(|block| &mut block.ops) {
+        op.origin = map(op.origin)?;
+    }
+    Ok(())
+}
+
+fn set_body_origin_id(body: &mut Func, call: OriginId) {
+    for def in &mut body.values {
+        def.origin = call;
+    }
+    for cell in &mut body.cells {
+        cell.origin = call;
+    }
+    for op in body.blocks.iter_mut().flat_map(|block| &mut block.ops) {
+        op.origin = call;
+    }
+}
+
+fn remap_origins_same_universe<'m>(
+    caller: Option<&OriginTable>,
+    callee: Option<&OriginTable>,
+    body: &mut Func,
+    call: OriginId,
+) -> Res<Option<Cow<'m, OriginTable>>> {
+    match (caller, callee) {
+        (Some(caller), Some(callee)) => {
+            let offset = caller.origins.len() as u32;
+            if caller.origins.len().saturating_add(callee.origins.len()) > 65536 {
+                return Err(InlineDecline::OriginBudget);
+            }
+            let caller_orig_len = caller.origins.len();
+            let mut merged = caller.clone();
+            let map = |id: OriginId| -> Res<OriginId> {
+                if (id.0 as usize) < callee.origins.len() {
+                    Ok(OriginId(offset + id.0))
+                } else if (call.0 as usize) < caller_orig_len {
+                    Ok(call)
+                } else if caller_orig_len > 0 {
+                    Ok(OriginId(0))
+                } else if id.0 == u32::MAX {
+                    Ok(id)
+                } else {
+                    Err(InlineDecline::OriginInvalid)
+                }
+            };
+            merged.origins.reserve(callee.origins.len());
+            for origin in &callee.origins {
+                let mut origin: Origin = origin.clone();
+                origin.inline_stack = origin
+                    .inline_stack
+                    .into_iter()
+                    .map(map)
+                    .collect::<Res<_>>()?;
+                if (call.0 as usize) < offset as usize {
+                    origin.inline_stack.push(call);
+                }
+                merged.origins.push(origin);
+            }
+            remap_body_origin_ids(body, callee.origins.len(), offset, caller_orig_len, call)?;
+            Ok(Some(Cow::Owned(merged)))
+        }
+        (None, None) => {
+            set_body_origin_id(body, call);
+            Ok(None)
+        }
+        _ => Err(InlineDecline::OriginUnavailable),
+    }
+}
+
+fn remap_origins_cross_universe<'m>(
+    caller: Option<&OriginTable>,
+    callee: Option<&OriginTable>,
+    body: &mut Func,
+    call: OriginId,
+    remap: &mut Remap<'_>,
+) -> Res<Option<Cow<'m, OriginTable>>> {
+    match (caller, callee) {
+        (Some(caller), Some(callee)) => {
+            let offset = caller.origins.len() as u32;
+            if caller.origins.len().saturating_add(callee.origins.len()) > 65536 {
+                return Err(InlineDecline::OriginBudget);
+            }
+            let caller_orig_len = caller.origins.len();
+            let mut merged = caller.clone();
+            let map = |id: OriginId| -> Res<OriginId> {
+                if (id.0 as usize) < callee.origins.len() {
+                    Ok(OriginId(offset + id.0))
+                } else if (call.0 as usize) < caller_orig_len {
+                    Ok(call)
+                } else if caller_orig_len > 0 {
+                    Ok(OriginId(0))
+                } else if id.0 == u32::MAX {
+                    Ok(id)
+                } else {
+                    Err(InlineDecline::OriginInvalid)
+                }
+            };
+            merged.origins.reserve(callee.origins.len());
+            for origin in &callee.origins {
+                let mut origin: Origin = origin.clone();
+                origin.source = origin.source.map(|id| remap.fact(id)).transpose()?;
+                origin.local_name = origin.local_name.map(|id| remap.string(id)).transpose()?;
+                if let OriginKind::Generated(name) = &mut origin.kind {
+                    *name = remap.string(*name)?;
+                }
+                origin.inline_stack = origin
+                    .inline_stack
+                    .into_iter()
+                    .map(map)
+                    .collect::<Res<_>>()?;
+                if (call.0 as usize) < offset as usize {
+                    origin.inline_stack.push(call);
+                }
+                merged.origins.push(origin);
+            }
+            remap_body_origin_ids(body, callee.origins.len(), offset, caller_orig_len, call)?;
+            Ok(Some(Cow::Owned(merged)))
+        }
+        (None, None) => {
+            set_body_origin_id(body, call);
+            Ok(None)
+        }
+        _ => Err(InlineDecline::OriginUnavailable),
     }
 }
 
 struct Remap<'a> {
     source: &'a Interns,
-    target: Interns,
+    target: &'a mut IndexedInterns,
     pending: Vec<TypeId>,
     seen: BTreeSet<TypeId>,
+    new_types: Vec<TypeDescriptor>,
 }
 
 impl Remap<'_> {
@@ -481,7 +907,7 @@ impl Remap<'_> {
                 self.need(field.ty);
             }
             self.fields(&mut ty.js.fields)?;
-            if let Some(existing) = self.target.ty(id) {
+            if let Some(existing) = self.target.interns.ty(id) {
                 // Diagnostic type names may be absent in one producer. Every semantic and
                 // representation field must agree under the same stable TypeId.
                 ty.name = existing.name;
@@ -489,7 +915,7 @@ impl Remap<'_> {
                     return Err(InlineDecline::TypeConflict);
                 }
             } else {
-                self.target.intern_type(ty);
+                self.new_types.push(ty);
             }
         }
         Ok(())

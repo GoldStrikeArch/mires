@@ -648,6 +648,26 @@ impl AbiPlan {
         self.touched.contains(name)
     }
 
+    /// All item names whose `Func` this plan rewrites.
+    pub(crate) fn touched_names(&self) -> &BTreeSet<JsName> {
+        &self.touched
+    }
+
+    /// All target body names assigned to flattened semantic items.
+    pub(crate) fn target_names(&self) -> impl Iterator<Item = &JsName> {
+        self.names.values()
+    }
+
+    /// All caller names with direct-call retargets to private clones.
+    pub(crate) fn retargeted_callers(&self) -> impl Iterator<Item = &JsName> {
+        self.call_retargets.keys()
+    }
+
+    /// All caller names with per-call-site retargets.
+    pub(crate) fn site_retargeted_callers(&self) -> impl Iterator<Item = &JsName> {
+        self.site_retargets.keys()
+    }
+
     /// The names the registers were allocated, register 1 first.
     pub fn spill_names(&self) -> &[JsName] {
         &self.spill_names
@@ -668,9 +688,14 @@ impl AbiPlan {
     #[cfg(test)]
     pub(crate) fn for_target_test(item: ItemId, name: JsName, sig: FlatSig) -> Self {
         let mut plan = Self::default();
-        plan.flat.insert(item, sig);
-        plan.names.insert(item, name);
+        plan.insert_test_target(item, name, sig);
         plan
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_target(&mut self, item: ItemId, name: JsName, sig: FlatSig) {
+        self.flat.insert(item, sig);
+        self.names.insert(item, name);
     }
 
     #[cfg(test)]
@@ -793,6 +818,103 @@ impl AbiPlan {
         }
         out.push_str("]}");
         Some(out)
+    }
+
+    /// Materializes this plan's private flat clones into `clone_items` and `funcs` without cloning
+    /// untouched entries of `source_table` or `source_funcs`.
+    pub(crate) fn install_clones_into(
+        &self,
+        source_table: &BTreeMap<JsName, LinkItem>,
+        source_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        clone_items: &mut BTreeMap<JsName, LinkItem>,
+        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    ) {
+        for (clone, source) in &self.clones {
+            let Some(item) = source_table.get(source).cloned() else {
+                continue;
+            };
+            let mut cloned_item = crate::plan::native_types::clone_link_item(item, clone);
+            if let Some(&synth_id) = self.synthetic_items.get(clone) {
+                if let Some(body) = cloned_item.jir.body.as_mut() {
+                    body.item = synth_id;
+                }
+            }
+            clone_items.insert(clone.clone(), cloned_item);
+            let Some(mut func) = source_funcs.get(source).cloned() else {
+                continue;
+            };
+            if let (Ok(f), Some(&synth_id)) = (&mut func, self.synthetic_items.get(clone)) {
+                f.item = synth_id;
+            }
+            funcs.insert(clone.clone(), func);
+        }
+    }
+
+    /// Rewrites every flat callee and caller present in `funcs`, resolving type tables from
+    /// `clone_items` first and `source_table` otherwise.
+    pub(crate) fn rewrite_subset(
+        &self,
+        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        source_table: &BTreeMap<JsName, LinkItem>,
+        clone_items: &BTreeMap<JsName, LinkItem>,
+    ) {
+        if self.flat.is_empty() {
+            return;
+        }
+        let lookup_types = |name: &JsName| {
+            clone_items
+                .get(name)
+                .or_else(|| source_table.get(name))
+                .and_then(|item| item.jir.interns())
+                .map(|interns| &interns.types)
+        };
+        if !self.site_retargets.is_empty() {
+            for (name, entry) in funcs.iter_mut() {
+                let Some(sites) = self.site_retargets.get(name) else {
+                    continue;
+                };
+                let Ok(func) = entry else { continue };
+                for block in &mut func.blocks {
+                    for (op_idx, op) in block.ops.iter_mut().enumerate() {
+                        if let Some(&target_item) = sites.get(&(block.id, op_idx)) {
+                            if let OpKind::Call {
+                                callee: Callee::Direct { item, .. },
+                                ..
+                            } = &mut op.kind
+                            {
+                                *item = target_item;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (name, entry) in funcs.iter_mut() {
+            let Ok(func) = entry else { continue };
+            if self.names.get(&func.item) == Some(name) {
+                if let Some(sig) = self.flat.get(&func.item) {
+                    rewrite_callee_with(func, sig, lookup_types(name));
+                }
+            }
+        }
+        for (name, entry) in funcs.iter_mut() {
+            if !self.touched.contains(name) {
+                continue;
+            }
+            let Ok(func) = entry else { continue };
+            let types = lookup_types(name);
+            rewrite_calls(func, self, types);
+            let Some(types) = types else {
+                continue;
+            };
+            unbox_scalar_ref_cells(func, types);
+            if let Err(err) = func.verify_carriers(types, crate::opt::observed_carriers(func)) {
+                *entry = Err(Decline::Lower(LowerDecline::Other {
+                    op: OpClass::Region,
+                    detail: format!("plan/abi_flat: {err}"),
+                }));
+            }
+        }
     }
 
     /// Rewrites every flat callee's signature and then every caller's calls, in place.

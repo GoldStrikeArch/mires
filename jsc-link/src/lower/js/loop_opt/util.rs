@@ -10,6 +10,25 @@ use super::super::ast_util::{
     expr_has_side_effect, is_panic_callee, stmts_definitely_diverge, subst_ident_stmts,
 };
 
+/// Returns `true` if `stmts` contains any `while` or `for (;;)` loop outside nested functions.
+pub(super) fn stmts_have_loop(stmts: &[Stmt]) -> bool {
+    struct Finder;
+    impl TryVisit for Finder {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+            match stmt {
+                Stmt::LoopForever(..) | Stmt::While(..) => ControlFlow::Break(()),
+                Stmt::FunctionDecl { .. } => ControlFlow::Continue(()),
+                _ => jsast::try_walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+    }
+    Finder.visit_stmts(stmts).is_break()
+}
+
 pub(super) fn count_stmts(stmts: &[Stmt]) -> usize {
     struct Counter(usize);
     impl Visit for Counter {

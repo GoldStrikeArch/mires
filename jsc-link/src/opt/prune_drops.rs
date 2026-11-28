@@ -21,21 +21,23 @@ use crate::jir::decline::Decline;
 use crate::jir::repr::Func;
 use crate::jir::Interns;
 
-/// Runs no-op heap drop-glue pruning over `funcs` in place.
+/// Runs no-op heap drop-glue pruning over `funcs` in place, returning the names of modified items.
 pub fn run(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     heap: &HeapPlan,
-) {
+) -> BTreeSet<JsName> {
     let pruner = DropPruner::new(table, heap);
     if !pruner.enabled() {
-        return;
+        return BTreeSet::new();
     }
-    let direct_noop = pruner.clear_direct_noops(funcs);
-    let noop_funcs = pruner.solve_coinductive_noops(funcs, direct_noop);
+    let mut modified = BTreeSet::new();
+    let direct_noop = pruner.clear_direct_noops(funcs, &mut modified);
+    let noop_funcs = pruner.solve_coinductive_noops(funcs, direct_noop, &mut modified);
     if !noop_funcs.is_empty() {
-        pruner.rewrite_noop_drop_sites(funcs, &noop_funcs);
+        pruner.rewrite_noop_drop_sites(funcs, &noop_funcs, &mut modified);
     }
+    modified
 }
 
 /// A direct link-name target encountered while checking an op for drop-glue purity.
@@ -117,6 +119,7 @@ impl<'a> DropPruner<'a> {
     fn clear_direct_noops(
         &self,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        modified: &mut BTreeSet<JsName>,
     ) -> BTreeSet<JsName> {
         let mut direct_noop: BTreeSet<JsName> = BTreeSet::new();
         for (name, res) in funcs.iter_mut() {
@@ -127,6 +130,7 @@ impl<'a> DropPruner<'a> {
                 && crate::analysis::heap::is_noop_global_vec_drop_glue(item, self.nstr, self.nvec);
             if is_noop_str || is_noop_vec {
                 func.blocks = empty_blocks(func);
+                modified.insert(name.clone());
                 direct_noop.insert(name.clone());
                 continue;
             }
@@ -165,6 +169,9 @@ impl<'a> DropPruner<'a> {
                     }
                 }
             }
+            if !to_clear.is_empty() {
+                modified.insert(name.clone());
+            }
             for (bi, oi) in to_clear {
                 if let OpKind::Drop { glue, .. } = &mut func.blocks[bi].ops[oi].kind {
                     *glue = DropGlue::None;
@@ -190,6 +197,7 @@ impl<'a> DropPruner<'a> {
         &self,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         direct_noop: BTreeSet<JsName>,
+        modified: &mut BTreeSet<JsName>,
     ) -> BTreeSet<JsName> {
         let cand_dg = self.candidate_drop_glues(funcs);
         let mut live: BTreeSet<JsName> = BTreeSet::new();
@@ -228,6 +236,7 @@ impl<'a> DropPruner<'a> {
             if !live.contains(name) {
                 if let Some(Ok(func)) = funcs.get_mut(name) {
                     func.blocks = empty_blocks(func);
+                    modified.insert(name.clone());
                 }
                 noop_funcs.insert(name.clone());
             }
@@ -477,12 +486,14 @@ impl<'a> DropPruner<'a> {
         &self,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         noop_funcs: &BTreeSet<JsName>,
+        modified: &mut BTreeSet<JsName>,
     ) {
         for (name, res) in funcs.iter_mut() {
             let Ok(func) = res else { continue };
             let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
                 continue;
             };
+            let mut changed = false;
             for block in &mut func.blocks {
                 for op in &mut block.ops {
                     if let OpKind::Drop { glue, .. } = &mut op.kind {
@@ -494,9 +505,13 @@ impl<'a> DropPruner<'a> {
                         };
                         if clear {
                             *glue = DropGlue::None;
+                            changed = true;
                         }
                     }
                 }
+            }
+            if changed {
+                modified.insert(name.clone());
             }
         }
     }

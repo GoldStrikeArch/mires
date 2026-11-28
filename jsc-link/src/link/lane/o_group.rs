@@ -3,13 +3,16 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::callgraph::{self, Callgraph};
 use crate::analysis::effects::{self, Summaries};
+use crate::analysis::heap::HeapPlan;
 use crate::item::{write_program, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::origin::OriginTable;
-use crate::jir::repr::Func;
+use crate::jir::repr::{Func, RTerm};
 use crate::jir::summary::ItemSummary;
 use crate::jir::Interns;
 use crate::opt::inline::{InlineConfig, Metadata};
@@ -37,6 +40,30 @@ pub(super) fn merge_o_stats(dst: &mut OGroup, src: OGroup) {
     dst.witnesses_failed += src.witnesses_failed;
 }
 
+/// Persistent measurement cache carried from pre-repr `o_group` into post-repr `o_group_with_mode`
+/// so unchanged functions are not re-measured when only a handful of items changed in between.
+pub(super) struct OGroupCache {
+    round_state: InlineRoundState,
+    byte_views: ByteViewPlan,
+    heap: HeapPlan,
+}
+
+impl OGroupCache {
+    pub(super) fn mark_dirty(&mut self, names: impl IntoIterator<Item = JsName>) {
+        if let Some(dirty) = self.round_state.dirty_items.as_mut() {
+            dirty.extend(names);
+        }
+    }
+
+    fn sync_analyses(&mut self, byte_views: ByteViewPlan, heap: &HeapPlan) {
+        if self.byte_views != byte_views || &self.heap != heap {
+            self.byte_views = byte_views;
+            self.heap = heap.clone();
+            self.round_state.dirty_items = None;
+        }
+    }
+}
+
 /// Phase O (phase 5, D5): the interprocedural group over the whole `funcs` map.
 ///
 /// Summaries first ([`crate::analysis::effects`]), then the inliner and the devirtualizer, then
@@ -49,8 +76,10 @@ pub(super) fn o_group(
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     ctx: &Ctx<'_>,
     live: &BTreeSet<JsName>,
-) -> OGroup {
-    o_group_with_mode(table, funcs, ctx, live, false)
+) -> (OGroup, Option<OGroupCache>) {
+    let mut cache = None;
+    let group = o_group_with_cache(table, funcs, ctx, live, false, &mut cache);
+    (group, cache)
 }
 
 /// Pass toggles and immutable configuration shared across one Phase O execution.
@@ -63,10 +92,9 @@ struct OGroupCx<'a> {
     run_dce: bool,
 }
 
-/// Owned cross-object metadata edits produced by one inlining round.
+/// Owned cross-object origin/summary metadata edits produced by one inlining round.
 struct MetadataUpdate {
     name: JsName,
-    interns: Option<Interns>,
     origins: Option<Option<OriginTable>>,
     summary: Option<Option<ItemSummary>>,
 }
@@ -91,6 +119,12 @@ impl InlineRoundState {
             cached_sizes: BTreeMap::new(),
             cached_refs: BTreeMap::new(),
             dirty_items: None,
+        }
+    }
+
+    fn mark_dirty(&mut self, names: impl IntoIterator<Item = JsName>) {
+        if let Some(dirty) = self.dirty_items.as_mut() {
+            dirty.extend(names);
         }
     }
 
@@ -131,6 +165,7 @@ impl InlineRoundState {
                 program += table.get(name).map_or(0, |item| item.js.len() as u64);
             }
         }
+        self.dirty_items = Some(BTreeSet::new());
         program
     }
 
@@ -179,18 +214,33 @@ impl InlineRoundState {
         referrers
     }
 
-    /// Commits owned cross-object intern/origin/summary metadata updates back into `table`.
+    /// Commits shared cross-object `Arc<Interns>` universes and per-caller origin/summary edits
+    /// back into `table`.
     fn apply_metadata_updates(
         table: &mut BTreeMap<JsName, LinkItem>,
+        shared_interns: BTreeMap<usize, Arc<Interns>>,
         updates: Vec<MetadataUpdate>,
     ) {
+        if !shared_interns.is_empty() {
+            for item in table.values_mut() {
+                let Some(uk) = item
+                    .jir
+                    .interns()
+                    .map(|interns| std::ptr::from_ref(interns) as usize)
+                else {
+                    continue;
+                };
+                if let Some(shared) = shared_interns.get(&uk) {
+                    item.jir.use_shared_interns(Arc::clone(shared));
+                }
+            }
+        }
         for update in updates {
             let item = table
                 .get_mut(&update.name)
                 .expect("inlined caller remains in the item table");
-            if let Some(interns) = update.interns {
-                item.jir.use_interns(interns);
-                item.jir.origins = update.origins.flatten();
+            if let Some(origins) = update.origins {
+                item.jir.origins = origins;
             }
             if let Some(Some(summary)) = update.summary {
                 item.jir.summary = Some(summary);
@@ -208,9 +258,13 @@ impl InlineRoundState {
         graph: &Callgraph,
         group: &mut OGroup,
     ) -> (u32, BTreeSet<JsName>) {
-        let program = self.measure_dirty(table, funcs, ocx.ctx);
-        let referrers = self.compute_sole_referrers(table, ocx.live, &ocx.ctx.opts.roots);
-        let (applied, dirty, updates) = {
+        let program = crate::profile::time("o.inline_measure_dirty", || {
+            self.measure_dirty(table, funcs, ocx.ctx)
+        });
+        let referrers = crate::profile::time("o.inline_sole_referrers", || {
+            self.compute_sole_referrers(table, ocx.live, &ocx.ctx.opts.roots)
+        });
+        let (applied, dirty, shared_interns, updates) = {
             let sole = |callee: &JsName, caller: &JsName| -> bool {
                 table.get(callee).is_some_and(|item| !item.linkage.root)
                     && !ocx
@@ -252,22 +306,24 @@ impl InlineRoundState {
                 }
                 crate::plan::cost::measure_inline_item(&input, func, &self.inline_renames)
             };
-            let round_inline = crate::opt::inline::run_with_config(
-                funcs,
-                &mut metadata,
-                InlineConfig {
-                    graph,
-                    items: ocx.ctx.items,
-                    measure: &measure_imported,
-                    sole_referrer: &sole,
-                    zombie_free: &zombie_free,
-                    program_bytes: program,
-                    sizes: &self.cached_sizes,
-                    allow_std_post_repr: ocx.allow_std_post_repr,
-                    profile: ocx.ctx.opts.profile,
-                    call_retargets: None,
-                },
-            );
+            let (round_inline, shared_interns) = crate::profile::time("o.inline_run", || {
+                crate::opt::inline::run_with_shared_interns(
+                    funcs,
+                    &mut metadata,
+                    InlineConfig {
+                        graph,
+                        items: ocx.ctx.items,
+                        measure: &measure_imported,
+                        sole_referrer: &sole,
+                        zombie_free: &zombie_free,
+                        program_bytes: program,
+                        sizes: &self.cached_sizes,
+                        allow_std_post_repr: ocx.allow_std_post_repr,
+                        profile: ocx.ctx.opts.profile,
+                        call_retargets: None,
+                    },
+                )
+            });
             let applied = round_inline.applied;
             let dirty: BTreeSet<JsName> = round_inline.items.iter().cloned().collect();
             group.inline.applied += round_inline.applied;
@@ -282,9 +338,11 @@ impl InlineRoundState {
             group.inline.witnesses_failed += round_inline.witnesses_failed;
             group.inline.items.extend(round_inline.items);
             let updates = extract_metadata_updates(metadata);
-            (applied, dirty, updates)
+            (applied, dirty, shared_interns, updates)
         };
-        Self::apply_metadata_updates(table, updates);
+        crate::profile::time("o.inline_apply_meta", || {
+            Self::apply_metadata_updates(table, shared_interns, updates);
+        });
         (applied, dirty)
     }
 }
@@ -293,19 +351,54 @@ fn extract_metadata_updates(metadata: BTreeMap<JsName, Metadata<'_>>) -> Vec<Met
     metadata
         .into_iter()
         .filter_map(|(name, metadata)| {
-            let interns_owned = matches!(metadata.interns, Cow::Owned(_));
+            let origins_owned = matches!(metadata.origins, Some(Cow::Owned(_)));
             let summary_owned = matches!(metadata.summary, Some(Cow::Owned(_)));
-            if !interns_owned && !summary_owned {
+            if !origins_owned && !summary_owned {
                 return None;
             }
             Some(MetadataUpdate {
                 name,
-                interns: interns_owned.then(|| metadata.interns.into_owned()),
-                origins: interns_owned.then(|| metadata.origins.map(Cow::into_owned)),
+                origins: origins_owned.then(|| metadata.origins.map(Cow::into_owned)),
                 summary: summary_owned.then(|| metadata.summary.map(Cow::into_owned)),
             })
         })
         .collect()
+}
+
+fn invoke_counts(funcs: &BTreeMap<JsName, Result<Func, Decline>>) -> BTreeMap<JsName, usize> {
+    funcs
+        .iter()
+        .filter_map(|(name, res)| {
+            let func = res.as_ref().ok()?;
+            let count = func
+                .blocks
+                .iter()
+                .filter(|b| matches!(b.term, RTerm::Invoke { .. }))
+                .count();
+            (count > 0).then(|| (name.clone(), count))
+        })
+        .collect()
+}
+
+fn diff_pruned_invokes(
+    before: &BTreeMap<JsName, usize>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    dirty: &mut BTreeSet<JsName>,
+) {
+    for (name, &prev) in before {
+        let now = funcs
+            .get(name)
+            .and_then(|res| res.as_ref().ok())
+            .map_or(0, |f| {
+                f.blocks
+                    .iter()
+                    .filter(|b| matches!(b.term, RTerm::Invoke { .. }))
+                    .count()
+            });
+        if now != prev {
+            dirty.insert(name.clone());
+        }
+    }
 }
 
 /// Runs post-inline invoke pruning, devirtualization, and projection cleanup for one O-group
@@ -319,33 +412,19 @@ fn run_post_inline_passes(
     group: &mut OGroup,
 ) -> (bool, u32, BTreeSet<JsName>) {
     let mut dirty = BTreeSet::new();
-    let had_invoke_before: BTreeSet<JsName> = if ocx.run_dce && round_inline_applied > 0 {
-        funcs
-            .iter()
-            .filter_map(|(name, res)| {
-                res.as_ref()
-                    .ok()
-                    .filter(|f| f.has_invoke())
-                    .map(|_| name.clone())
-            })
-            .collect()
+    let invokes_before = if ocx.run_dce && round_inline_applied > 0 {
+        invoke_counts(funcs)
     } else {
-        BTreeSet::new()
+        BTreeMap::new()
     };
     let pruned_post_inline = if ocx.run_dce && round_inline_applied > 0 {
-        let pruned = crate::opt::prune_invoke::run_checked(table, funcs, ocx.live);
+        let pruned = crate::profile::time("o.post_prune_invoke", || {
+            crate::opt::prune_invoke::run_checked(table, funcs, ocx.live)
+        });
         group.witnesses_recorded += pruned.witnesses_recorded;
         group.witnesses_failed += pruned.witnesses_failed;
         if pruned.modified > 0 {
-            for name in &had_invoke_before {
-                if funcs
-                    .get(name)
-                    .and_then(|res| res.as_ref().ok())
-                    .is_some_and(|f| !f.has_invoke())
-                {
-                    dirty.insert(name.clone());
-                }
-            }
+            diff_pruned_invokes(&invokes_before, funcs, &mut dirty);
             true
         } else {
             false
@@ -356,13 +435,16 @@ fn run_post_inline_passes(
     let interns_map = collect_interns_map(table);
     if pruned_post_inline {
         *graph = callgraph::build(funcs, &interns_map);
-        let summaries = effects::compute(funcs, &interns_map, graph);
+        let summaries = crate::profile::time("o.effects_post_prune", || {
+            effects::compute(funcs, &interns_map, graph)
+        });
         group.summaries_items = summaries.len() as u32;
     }
     let mut round_devirt_applied = 0u32;
     if ocx.run_devirt {
-        let post_devirt =
-            crate::opt::devirtualize::run(funcs, &interns_map, table, ocx.ctx.vtables);
+        let post_devirt = crate::profile::time("o.post_devirt", || {
+            crate::opt::devirtualize::run(funcs, &interns_map, table, ocx.ctx.vtables)
+        });
         round_devirt_applied = post_devirt.applied;
         dirty.extend(post_devirt.items.iter().cloned());
         group.devirt.applied += post_devirt.applied;
@@ -371,7 +453,9 @@ fn run_post_inline_passes(
         group.devirt.items.extend(post_devirt.items);
     }
     if ocx.run_dce {
-        let projection = crate::opt::projection::run(funcs, &interns_map);
+        let projection = crate::profile::time("o.post_projection", || {
+            crate::opt::projection::run(funcs, &interns_map)
+        });
         dirty.extend(projection.items.iter().cloned());
         group.dce_items.extend(projection.items);
         group.witnesses_recorded += projection.witnesses_recorded;
@@ -391,7 +475,8 @@ fn run_summary_pure_call_dce(
     interns_map: &BTreeMap<JsName, &Interns>,
     summaries: &Summaries,
     group: &mut OGroup,
-) {
+) -> BTreeSet<JsName> {
+    let mut modified = BTreeSet::new();
     let names: Vec<JsName> = funcs.keys().cloned().collect();
     for name in names {
         let Some(interns) = interns_map.get(&name).copied() else {
@@ -439,9 +524,11 @@ fn run_summary_pure_call_dce(
             }
             continue;
         }
+        modified.insert(name.clone());
         group.dce_items.insert(name.clone());
         funcs.insert(name, Ok(rewritten));
     }
+    modified
 }
 
 fn collect_interns_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<JsName, &Interns> {
@@ -451,12 +538,25 @@ fn collect_interns_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<JsName, &
         .collect()
 }
 
+#[cfg(test)]
 pub(super) fn o_group_with_mode(
     table: &mut BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     ctx: &Ctx<'_>,
     live: &BTreeSet<JsName>,
     allow_std_post_repr: bool,
+) -> OGroup {
+    let mut cache = None;
+    o_group_with_cache(table, funcs, ctx, live, allow_std_post_repr, &mut cache)
+}
+
+pub(super) fn o_group_with_cache(
+    table: &mut BTreeMap<JsName, LinkItem>,
+    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    ctx: &Ctx<'_>,
+    live: &BTreeSet<JsName>,
+    allow_std_post_repr: bool,
+    cache: &mut Option<OGroupCache>,
 ) -> OGroup {
     let mut group = OGroup::default();
     let ocx = OGroupCx {
@@ -470,10 +570,22 @@ pub(super) fn o_group_with_mode(
     if !(ocx.run_inline || ocx.run_devirt || ocx.run_dce) {
         return group;
     }
+    let mut pre_dirty = BTreeSet::new();
     if ocx.run_dce {
-        let pruned = crate::opt::prune_invoke::run_checked(table, funcs, live);
+        let track = cache.is_some();
+        let invokes_before = if track {
+            invoke_counts(funcs)
+        } else {
+            BTreeMap::new()
+        };
+        let pruned = crate::profile::time("o.prune_invoke_pre", || {
+            crate::opt::prune_invoke::run_checked(table, funcs, live)
+        });
         group.witnesses_recorded += pruned.witnesses_recorded;
         group.witnesses_failed += pruned.witnesses_failed;
+        if track && pruned.modified > 0 {
+            diff_pruned_invokes(&invokes_before, funcs, &mut pre_dirty);
+        }
     }
     let mut graph = {
         let interns_map = collect_interns_map(table);
@@ -481,21 +593,40 @@ pub(super) fn o_group_with_mode(
             && ocx.run_devirt
             && matches!(ctx.opts.profile, Some(crate::opts::Profile::ReleaseSpeed))
         {
-            let pre_devirt = crate::opt::devirtualize::run(funcs, &interns_map, table, ctx.vtables);
+            let pre_devirt = crate::profile::time("o.pre_devirt", || {
+                crate::opt::devirtualize::run(funcs, &interns_map, table, ctx.vtables)
+            });
+            pre_dirty.extend(pre_devirt.items.iter().cloned());
             group.devirt.applied += pre_devirt.applied;
             group.devirt.witnesses_recorded += pre_devirt.witnesses_recorded;
             group.devirt.witnesses_failed += pre_devirt.witnesses_failed;
             group.devirt.items.extend(pre_devirt.items);
         }
-        let graph = callgraph::build(funcs, &interns_map);
-        let summaries = effects::compute(funcs, &interns_map, &graph);
+        let graph =
+            crate::profile::time("o.callgraph_pre", || callgraph::build(funcs, &interns_map));
+        let summaries = crate::profile::time("o.effects_pre", || {
+            effects::compute(funcs, &interns_map, &graph)
+        });
         group.summaries_items = summaries.len() as u32;
         graph
     };
 
     let speed_post_repr =
         allow_std_post_repr && matches!(ctx.opts.profile, Some(crate::opts::Profile::ReleaseSpeed));
-    let mut round_state = InlineRoundState::new(table, live);
+    let mut active_cache = match cache.take() {
+        Some(mut existing) => {
+            existing.sync_analyses(ctx.byte_views, ctx.heap);
+            existing.mark_dirty(pre_dirty);
+            existing
+        }
+        None => OGroupCache {
+            round_state: crate::profile::time("o.inline_state_new", || {
+                InlineRoundState::new(table, live)
+            }),
+            byte_views: ctx.byte_views,
+            heap: ctx.heap.clone(),
+        },
+    };
     let max_rounds = if speed_post_repr && ocx.run_inline {
         2
     } else {
@@ -503,7 +634,9 @@ pub(super) fn o_group_with_mode(
     };
     for round in 0..max_rounds {
         let (round_inline_applied, mut round_dirty) = if ocx.run_inline {
-            round_state.run_inline_round(table, funcs, &ocx, &graph, &mut group)
+            active_cache
+                .round_state
+                .run_inline_round(table, funcs, &ocx, &graph, &mut group)
         } else {
             (0, BTreeSet::new())
         };
@@ -516,10 +649,10 @@ pub(super) fn o_group_with_mode(
             &mut group,
         );
         round_dirty.extend(post_dirty);
+        active_cache.round_state.mark_dirty(round_dirty);
         if round + 1 < max_rounds
             && (round_inline_applied > 0 || round_devirt_applied > 0 || pruned_post_inline)
         {
-            round_state.dirty_items = Some(round_dirty);
             continue;
         }
         break;
@@ -527,14 +660,20 @@ pub(super) fn o_group_with_mode(
 
     let interns_map = collect_interns_map(table);
     // Recompute summaries directly after inline/devirt rewrites.
-    let graph = callgraph::build(funcs, &interns_map);
-    let summaries = effects::compute(funcs, &interns_map, &graph);
+    let graph = crate::profile::time("o.callgraph_post", || callgraph::build(funcs, &interns_map));
+    let summaries = crate::profile::time("o.effects_post", || {
+        effects::compute(funcs, &interns_map, &graph)
+    });
     group.summaries_validated = summaries.len() as u32;
     group.summaries_top = summaries.iter().filter(|(_, s)| s.is_top()).count() as u32;
 
     if ocx.run_dce {
-        run_summary_pure_call_dce(table, funcs, &interns_map, &summaries, &mut group);
+        let dce_dirty = crate::profile::time("o.summary_dce", || {
+            run_summary_pure_call_dce(table, funcs, &interns_map, &summaries, &mut group)
+        });
+        active_cache.mark_dirty(dce_dirty);
     }
+    *cache = Some(active_cache);
     // The `RCGJS_REPR_DEBUG_FUNC` precedent, for the group's rewrites.
     if let Ok(filter) = std::env::var("RCGJS_O_DEBUG_FUNC") {
         for (name, func) in funcs.iter() {

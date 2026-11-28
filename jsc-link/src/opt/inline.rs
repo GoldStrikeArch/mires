@@ -33,10 +33,10 @@
 //! Everything is deterministic: components in the graph's order, sites processed back-to-front
 //! within a caller, all maps `BTreeMap`.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::analysis::callgraph::Callgraph;
 use crate::item::JsName;
@@ -56,6 +56,7 @@ use super::cfg::Cfg;
 use super::{candidates, observed_carriers};
 
 mod remap;
+use remap::InternsPool;
 pub(crate) use remap::Metadata;
 
 /// The program growth ceiling, as a fraction denominator of the measured per-item byte sum.
@@ -227,6 +228,33 @@ struct Site {
     host_boundary: bool,
 }
 
+enum SpeedBatchOutcome {
+    Committed,
+    CapOverflow,
+    Failed,
+}
+
+struct SameCalleeBatchCx<'a> {
+    processed: &'a mut [bool],
+    failed_callees: &'a mut BTreeSet<JsName>,
+    pre_blocked_blocks: &'a BTreeSet<usize>,
+}
+
+/// Whether a callee qualifies for the `ReleaseSpeed` cap- and budget-exempt tiny-leaf fast path.
+fn is_speed_tiny_exempt(callee_func: &Func, callee_bytes: u64, trivial_leaf: bool) -> bool {
+    trivial_leaf
+        || (callee_is_inline_leaf(callee_func)
+            && (callee_bytes <= 120
+                || (callee_func.blocks.len() <= 2
+                    && callee_func
+                        .blocks
+                        .iter()
+                        .map(|b| b.ops.len())
+                        .sum::<usize>()
+                        <= 8
+                    && callee_bytes <= 256)))
+}
+
 type Measurement = (u64, BTreeSet<JsName>);
 
 /// Cached `RCGJS_O_DEBUG_FUNC` filter, read once per process.
@@ -252,12 +280,29 @@ pub(crate) struct InlineConfig<'a> {
 }
 
 /// Runs the inliner over every `Ok` func in place using `config`.
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "convenience entry point used by unit tests; o_group calls run_with_shared_interns"
+    )
+)]
 pub(crate) fn run_with_config(
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     metadata: &mut BTreeMap<JsName, Metadata<'_>>,
     config: InlineConfig<'_>,
 ) -> InlineStats {
-    InlineCx::new(config).run(funcs, metadata)
+    InlineCx::new(config, false).run(funcs, metadata).0
+}
+
+/// Runs the inliner over every `Ok` func in place, returning one shared `Arc<Interns>` per
+/// modified caller universe pointer instead of duplicating `Interns` per caller.
+pub(crate) fn run_with_shared_interns(
+    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    metadata: &mut BTreeMap<JsName, Metadata<'_>>,
+    config: InlineConfig<'_>,
+) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
+    InlineCx::new(config, true).run(funcs, metadata)
 }
 
 /// Budget and growth-ledger evaluator for candidate inline sites.
@@ -384,14 +429,8 @@ impl CostModel {
         // called inside loops (e.g., `Word::add` inside SHA-512's 80-round compression loop,
         // `Range::into_iter`, `Ord::min`, `Vec::len`, `Vec::index`, `compare$closure_1`).
         let callee_is_leaf = callee_is_inline_leaf(input.callee_func);
-        let callee_total_ops: usize = input.callee_func.blocks.iter().map(|b| b.ops.len()).sum();
         let speed_tiny_exempt = self.speed
-            && (input.trivial_leaf
-                || (callee_is_leaf
-                    && (input.callee_bytes <= 120
-                        || (input.callee_func.blocks.len() <= 2
-                            && callee_total_ops <= 8
-                            && input.callee_bytes <= 256))));
+            && is_speed_tiny_exempt(input.callee_func, input.callee_bytes, input.trivial_leaf);
         let speed_hot_loop = self.speed
             && input.in_loop
             && callee_is_leaf
@@ -496,6 +535,7 @@ struct CallerState<'a, 'm> {
     looping: Vec<bool>,
     applied_here: u32,
     accepted: Option<Func>,
+    used_pool_interns: bool,
 }
 
 /// Verified result of atomically inlining every remaining call site to a sole-caller callee.
@@ -505,6 +545,7 @@ struct InlinedBatch<'m> {
     after_bytes: u64,
     sites_applied: u32,
     cross_object: u32,
+    used_pool_interns: bool,
 }
 
 /// Shared execution context across callers for one inliner pass.
@@ -514,11 +555,15 @@ struct InlineCx<'a> {
     cost: CostModel,
     /// Mutually-recursive sole-caller helpers already spliced into their sole caller (now dead).
     inlined_mutual_callees: BTreeSet<JsName>,
+    pool: InternsPool,
+    share_interns: bool,
+    committed_universes: BTreeSet<usize>,
+    pool_updated_callers: Vec<(JsName, usize)>,
     stats: InlineStats,
 }
 
 impl<'a> InlineCx<'a> {
-    fn new(config: InlineConfig<'a>) -> Self {
+    fn new(config: InlineConfig<'a>, share_interns: bool) -> Self {
         // Run aggressive speed-first inlining only in the post-representation O pass so pre-repr
         // carrier analysis (`NativeVec`/`NativeMap`/`HostString`) always sees clean, un-poisoned
         // standard-library boundaries.
@@ -531,15 +576,35 @@ impl<'a> InlineCx<'a> {
             sizes,
             cost,
             inlined_mutual_callees: BTreeSet::new(),
+            pool: InternsPool::new(),
+            share_interns,
+            committed_universes: BTreeSet::new(),
+            pool_updated_callers: Vec::new(),
             stats: InlineStats::default(),
         }
+    }
+
+    fn measure_with_pool(
+        &self,
+        name: &JsName,
+        func: &Func,
+        meta: &Metadata<'_>,
+    ) -> Option<Measurement> {
+        let view = Metadata {
+            universe: meta.universe,
+            interns: Cow::Borrowed(self.pool.interns_of(meta)),
+            origins: meta.origins.as_deref().map(Cow::Borrowed),
+            header: meta.header,
+            summary: meta.summary.as_deref().map(Cow::Borrowed),
+        };
+        (self.config.measure)(name, func, &view)
     }
 
     fn run<'m>(
         mut self,
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
-    ) -> InlineStats {
+    ) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
         let order: Vec<JsName> = self.config.graph.sccs.iter().flatten().cloned().collect();
         for caller in &order {
             if self.inlined_mutual_callees.contains(caller) {
@@ -558,7 +623,7 @@ impl<'a> InlineCx<'a> {
             }
             let entry_bytes = match self.sizes.get(caller).copied() {
                 Some(bytes) => bytes,
-                None => match (self.config.measure)(caller, func, &current_metadata) {
+                None => match self.measure_with_pool(caller, func, &current_metadata) {
                     Some((bytes, _)) => bytes,
                     None => continue,
                 },
@@ -575,6 +640,7 @@ impl<'a> InlineCx<'a> {
                 looping,
                 applied_here: 0,
                 accepted: None,
+                used_pool_interns: false,
             };
             // Back to front within each block, so an earlier splice never moves a later site in
             // the same block (splicing only splits `site.block` and appends new blocks). Under
@@ -593,7 +659,107 @@ impl<'a> InlineCx<'a> {
                     )
                 });
             }
-            for site_idx in site_order {
+            let mut processed = vec![false; sites.len()];
+            let mut batch_failed_callees: BTreeSet<JsName> = BTreeSet::new();
+            let first_cold = if self.cost.speed {
+                site_order
+                    .iter()
+                    .position(|&idx| {
+                        !state
+                            .looping
+                            .get(sites[idx].block)
+                            .copied()
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(site_order.len())
+            } else {
+                0
+            };
+            let empty_blocked = BTreeSet::new();
+            // Process hot loop sites first with exact per-site / same-callee precision.
+            for pos in 0..first_cold {
+                let site_idx = site_order[pos];
+                if processed[site_idx] {
+                    continue;
+                }
+                if self.try_same_callee_batch_at(
+                    &mut state,
+                    &sites,
+                    &site_order[pos..first_cold],
+                    SameCalleeBatchCx {
+                        processed: &mut processed,
+                        failed_callees: &mut batch_failed_callees,
+                        pre_blocked_blocks: &empty_blocked,
+                    },
+                    lookup,
+                ) {
+                    continue;
+                }
+                processed[site_idx] = true;
+                self.try_inline_site(&mut state, &sites[site_idx], lookup);
+            }
+            // Under ReleaseSpeed, resolve repeated cold callees first (committing or
+            // fast-declining them in O(1) lowerings instead of bisecting heterogeneous chunks
+            // full of one rejecting callee), then batch remaining heterogeneous cold sites.
+            if self.cost.speed
+                && state.current.blocks.len() >= 128
+                && site_order.len().saturating_sub(first_cold) >= 16
+            {
+                let cold_slice = &site_order[first_cold..];
+                let mut cold_counts: BTreeMap<&JsName, usize> = BTreeMap::new();
+                for &idx in cold_slice {
+                    if !processed[idx] {
+                        *cold_counts.entry(&sites[idx].callee).or_default() += 1;
+                    }
+                }
+                let mut pre_blocked = BTreeSet::new();
+                for pos in 0..cold_slice.len() {
+                    let site_idx = cold_slice[pos];
+                    if processed[site_idx] {
+                        continue;
+                    }
+                    let site = &sites[site_idx];
+                    if !pre_blocked.contains(&site.block)
+                        && cold_counts.get(&site.callee).copied().unwrap_or(0) >= 4
+                        && self.try_same_callee_batch_at(
+                            &mut state,
+                            &sites,
+                            &cold_slice[pos..],
+                            SameCalleeBatchCx {
+                                processed: &mut processed,
+                                failed_callees: &mut batch_failed_callees,
+                                pre_blocked_blocks: &pre_blocked,
+                            },
+                            lookup,
+                        )
+                    {
+                        continue;
+                    }
+                    if !processed[site_idx] {
+                        pre_blocked.insert(site.block);
+                    }
+                }
+                self.try_speed_cold_batches(&mut state, &sites, cold_slice, &mut processed, lookup);
+            }
+            for pos in first_cold..site_order.len() {
+                let site_idx = site_order[pos];
+                if processed[site_idx] {
+                    continue;
+                }
+                if self.try_same_callee_batch_at(
+                    &mut state,
+                    &sites,
+                    &site_order[pos..],
+                    SameCalleeBatchCx {
+                        processed: &mut processed,
+                        failed_callees: &mut batch_failed_callees,
+                        pre_blocked_blocks: &empty_blocked,
+                    },
+                    lookup,
+                ) {
+                    continue;
+                }
+                processed[site_idx] = true;
                 self.try_inline_site(&mut state, &sites[site_idx], lookup);
             }
 
@@ -622,8 +788,11 @@ impl<'a> InlineCx<'a> {
                         .collect();
                     if remaining.is_empty()
                         || remaining.iter().any(|site| site.host_boundary)
-                        || count_item_refs(&state.current, &state.metadata.interns, callee.as_str())
-                            != remaining.len()
+                        || count_item_refs(
+                            &state.current,
+                            self.pool.interns_of(&state.metadata),
+                            callee.as_str(),
+                        ) != remaining.len()
                     {
                         continue;
                     }
@@ -633,18 +802,21 @@ impl<'a> InlineCx<'a> {
                     let Some(provider) = metadata.get(&callee) else {
                         continue;
                     };
-                    match self.try_inline_sole_caller_batch(
-                        &state,
-                        &callee,
-                        &remaining,
-                        callee_func,
-                        provider,
-                    ) {
+                    match crate::profile::time("inline.sole_batch", || {
+                        self.try_inline_sole_caller_batch(
+                            &state,
+                            &callee,
+                            &remaining,
+                            callee_func,
+                            provider,
+                        )
+                    }) {
                         Ok(batch) => {
                             self.stats.witnesses_recorded += 1;
                             state.bytes = batch.after_bytes;
                             state.applied_here += batch.sites_applied;
                             self.stats.cross_object_applied += batch.cross_object;
+                            state.used_pool_interns |= batch.used_pool_interns;
                             state.metadata = batch.metadata;
                             state.current = batch.candidate.clone();
                             state.accepted = Some(batch.candidate);
@@ -660,6 +832,11 @@ impl<'a> InlineCx<'a> {
             }
 
             if let Some(current) = state.accepted {
+                let caller_uk = InternsPool::universe_key(&state.metadata);
+                if state.used_pool_interns {
+                    self.committed_universes.insert(caller_uk);
+                    self.pool_updated_callers.push((caller.clone(), caller_uk));
+                }
                 self.stats.applied += state.applied_here;
                 self.stats.bytes_before += state.entry_bytes;
                 self.stats.bytes_after += state.bytes;
@@ -669,7 +846,734 @@ impl<'a> InlineCx<'a> {
                 metadata.insert(caller.clone(), state.metadata);
             }
         }
-        self.stats
+        let mut shared_interns = BTreeMap::new();
+        if self.share_interns {
+            for uk in self.committed_universes {
+                if let Some(interns) = self.pool.finalize_universe(uk) {
+                    shared_interns.insert(uk, Arc::new(interns));
+                }
+            }
+        } else if !self.committed_universes.is_empty() {
+            let mut finalized: BTreeMap<usize, Interns> = BTreeMap::new();
+            for uk in self.committed_universes {
+                if let Some(interns) = self.pool.finalize_universe(uk) {
+                    finalized.insert(uk, interns);
+                }
+            }
+            for (caller, uk) in self.pool_updated_callers {
+                if let (Some(meta), Some(interns)) = (metadata.get_mut(&caller), finalized.get(&uk))
+                {
+                    meta.interns = Cow::Owned(interns.clone());
+                }
+            }
+        }
+        (self.stats, shared_interns)
+    }
+
+    /// Under `ReleaseSpeed`, batches cold sites in giant callers (`>= 128` blocks, `>= 16` cold
+    /// sites): first commits all cap-exempt tiny leaf sites in one shot (bisecting only on rare
+    /// verification failures), then packs non-exempt cold sites into headroom-bounded chunks and
+    /// stops re-lowering once the caller's hard size cap is saturated.
+    fn try_speed_cold_batches<'m>(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        sites: &[Site],
+        cold_order: &[usize],
+        processed: &mut [bool],
+        lookup: SiteLookup<'_, 'm>,
+    ) {
+        // Phase 1: commit all cold `speed_tiny_exempt` sites (no caller-cap or global-budget
+        // limit), respecting same-block descending `op` ordering.
+        let mut deferred_blocks: BTreeSet<usize> = BTreeSet::new();
+        let mut cold_exempt: Vec<usize> = Vec::new();
+        {
+            let mut blocked_blocks: BTreeSet<usize> = BTreeSet::new();
+            for &idx in cold_order {
+                if processed[idx] {
+                    continue;
+                }
+                let site = &sites[idx];
+                let ok_exempt = !site.host_boundary
+                    && !self.config.graph.recursive(&site.callee)
+                    && !blocked_blocks.contains(&site.block)
+                    && self.qualifies(state, site, lookup.funcs).is_some()
+                    && lookup.funcs.get(&site.callee).is_some_and(|res| {
+                        res.as_ref().is_ok_and(|cf| {
+                            let cb = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
+                            is_speed_tiny_exempt(cf, cb, trivial_pure_leaf(cf))
+                        })
+                    });
+                if ok_exempt {
+                    cold_exempt.push(idx);
+                } else {
+                    blocked_blocks.insert(site.block);
+                }
+            }
+        }
+        if cold_exempt.len() >= 4 {
+            self.apply_speed_exempt_bisect(
+                state,
+                sites,
+                &cold_exempt,
+                processed,
+                &mut deferred_blocks,
+                lookup,
+            );
+        }
+
+        // Phase 2: pack remaining cold non-exempt sites into headroom-bounded chunks against the
+        // exact upper bound on `size_limit` for any cold non-exempt site in `evaluate_site`.
+        let mut cold_capped: Vec<usize> = Vec::new();
+        {
+            let mut blocked_blocks = deferred_blocks.clone();
+            for &idx in cold_order {
+                if processed[idx] {
+                    continue;
+                }
+                let site = &sites[idx];
+                if site.host_boundary
+                    || self.config.graph.recursive(&site.callee)
+                    || blocked_blocks.contains(&site.block)
+                    || !matches!(lookup.funcs.get(&site.callee), Some(Ok(_)))
+                {
+                    blocked_blocks.insert(site.block);
+                    continue;
+                }
+                if self.qualifies(state, site, lookup.funcs).is_some() {
+                    cold_capped.push(idx);
+                }
+            }
+        }
+        if cold_capped.len() < 4 {
+            return;
+        }
+        let max_cold_limit = state
+            .limit
+            .max(state.entry_bytes.saturating_add(8_192))
+            .max(SPEED_CALLER_CAP);
+        let mut cursor = 0usize;
+        let mut cap_saturated = false;
+        while cursor < cold_capped.len() {
+            let headroom = max_cold_limit.saturating_sub(state.bytes);
+            if cap_saturated {
+                let idx = cold_capped[cursor];
+                let cb = self
+                    .sizes
+                    .get(&sites[idx].callee)
+                    .copied()
+                    .unwrap_or(u64::MAX);
+                if cb > headroom.saturating_add(128) {
+                    processed[idx] = true;
+                    self.stats.declined_budget += 1;
+                    self.stats.decline(InlineDecline::CostRejected);
+                } else {
+                    deferred_blocks.insert(sites[idx].block);
+                }
+                cursor += 1;
+                continue;
+            }
+            if deferred_blocks.contains(&sites[cold_capped[cursor]].block) {
+                cursor += 1;
+                continue;
+            }
+            let first_cb = self
+                .sizes
+                .get(&sites[cold_capped[cursor]].callee)
+                .copied()
+                .unwrap_or(u64::MAX);
+            if headroom == 0 || first_cb > headroom.saturating_add(128) {
+                let mut end = cursor;
+                while end < cold_capped.len() && end - cursor < 32 {
+                    let s = &sites[cold_capped[end]];
+                    let cb = self.sizes.get(&s.callee).copied().unwrap_or(u64::MAX);
+                    if deferred_blocks.contains(&s.block) || cb <= headroom.saturating_add(128) {
+                        break;
+                    }
+                    end += 1;
+                }
+                let slice = &cold_capped[cursor..end];
+                if slice.len() >= 4 {
+                    match self.try_commit_speed_slice(state, sites, slice, processed, lookup, false)
+                    {
+                        SpeedBatchOutcome::Committed => {}
+                        SpeedBatchOutcome::CapOverflow => {
+                            cap_saturated = true;
+                            for &idx in slice {
+                                processed[idx] = true;
+                                self.stats.declined_budget += 1;
+                                self.stats.decline(InlineDecline::CostRejected);
+                            }
+                        }
+                        SpeedBatchOutcome::Failed => {
+                            for &idx in slice {
+                                deferred_blocks.insert(sites[idx].block);
+                            }
+                        }
+                    }
+                } else {
+                    for &idx in slice {
+                        deferred_blocks.insert(sites[idx].block);
+                    }
+                }
+                cursor = end.max(cursor + 1);
+                continue;
+            }
+
+            // Pack a chunk whose estimated callee bytes fit within `headroom`, keeping same-block
+            // sites together so a failed prefix never leaves an earlier op unprocessed.
+            let mut end = cursor;
+            let mut est = 0u64;
+            while end < cold_capped.len() && end - cursor < 64 {
+                let s = &sites[cold_capped[end]];
+                if deferred_blocks.contains(&s.block) {
+                    break;
+                }
+                let cb = self.sizes.get(&s.callee).copied().unwrap_or(u64::MAX);
+                if end > cursor
+                    && sites[cold_capped[end - 1]].block != s.block
+                    && est.saturating_add(cb) > headroom
+                {
+                    break;
+                }
+                est = est.saturating_add(cb);
+                end += 1;
+            }
+            let slice = &cold_capped[cursor..end];
+            if slice.len() >= 4 {
+                self.apply_speed_capped_bisect(
+                    state,
+                    sites,
+                    slice,
+                    processed,
+                    &mut deferred_blocks,
+                    &mut cap_saturated,
+                    max_cold_limit,
+                    lookup,
+                );
+            } else {
+                for &idx in slice {
+                    deferred_blocks.insert(sites[idx].block);
+                }
+            }
+            cursor = end.max(cursor + 1);
+        }
+    }
+
+    fn apply_speed_exempt_bisect<'m>(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        sites: &[Site],
+        slice: &[usize],
+        processed: &mut [bool],
+        deferred_blocks: &mut BTreeSet<usize>,
+        lookup: SiteLookup<'_, 'm>,
+    ) {
+        if slice.len() < 4
+            || slice
+                .iter()
+                .any(|&idx| deferred_blocks.contains(&sites[idx].block))
+        {
+            for &idx in slice {
+                deferred_blocks.insert(sites[idx].block);
+            }
+            return;
+        }
+        if matches!(
+            self.try_commit_speed_slice(state, sites, slice, processed, lookup, true),
+            SpeedBatchOutcome::Committed
+        ) {
+            return;
+        }
+        let mid = slice.len() / 2;
+        self.apply_speed_exempt_bisect(
+            state,
+            sites,
+            &slice[..mid],
+            processed,
+            deferred_blocks,
+            lookup,
+        );
+        self.apply_speed_exempt_bisect(
+            state,
+            sites,
+            &slice[mid..],
+            processed,
+            deferred_blocks,
+            lookup,
+        );
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recursive bisection shares mutable caller state, processed mask, and cap saturation flag"
+    )]
+    fn apply_speed_capped_bisect<'m>(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        sites: &[Site],
+        slice: &[usize],
+        processed: &mut [bool],
+        deferred_blocks: &mut BTreeSet<usize>,
+        cap_saturated: &mut bool,
+        max_cold_limit: u64,
+        lookup: SiteLookup<'_, 'm>,
+    ) {
+        if slice.len() < 4
+            || slice
+                .iter()
+                .any(|&idx| deferred_blocks.contains(&sites[idx].block))
+        {
+            for &idx in slice {
+                deferred_blocks.insert(sites[idx].block);
+            }
+            return;
+        }
+        match self.try_commit_speed_slice(state, sites, slice, processed, lookup, false) {
+            SpeedBatchOutcome::Committed => return,
+            SpeedBatchOutcome::CapOverflow => {
+                let headroom = max_cold_limit.saturating_sub(state.bytes);
+                if slice.iter().all(|&idx| {
+                    self.sizes
+                        .get(&sites[idx].callee)
+                        .copied()
+                        .unwrap_or(u64::MAX)
+                        > headroom.saturating_add(128)
+                }) {
+                    *cap_saturated = true;
+                    for &idx in slice {
+                        processed[idx] = true;
+                        self.stats.declined_budget += 1;
+                        self.stats.decline(InlineDecline::CostRejected);
+                    }
+                    return;
+                }
+            }
+            SpeedBatchOutcome::Failed => {}
+        }
+        let mid = slice.len() / 2;
+        self.apply_speed_capped_bisect(
+            state,
+            sites,
+            &slice[..mid],
+            processed,
+            deferred_blocks,
+            cap_saturated,
+            max_cold_limit,
+            lookup,
+        );
+        self.apply_speed_capped_bisect(
+            state,
+            sites,
+            &slice[mid..],
+            processed,
+            deferred_blocks,
+            cap_saturated,
+            max_cold_limit,
+            lookup,
+        );
+    }
+
+    fn try_commit_speed_slice<'m>(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        sites: &[Site],
+        slice: &[usize],
+        processed: &mut [bool],
+        lookup: SiteLookup<'_, 'm>,
+        all_exempt: bool,
+    ) -> SpeedBatchOutcome {
+        let caller_uk = InternsPool::universe_key(&state.metadata);
+        let mut trial_spliced = state.current.clone();
+        let mut trial_meta = state.metadata.clone();
+        let mut sentinel_origin: Option<OriginId> = None;
+        let mut batch_used_pool = state.used_pool_interns;
+        let mut sum_effective: u64 = 0;
+        let mut all_tiny_leaf = true;
+        let mut all_budget_free = true;
+        let mut cross_count = 0u32;
+        let mut sole_callees: BTreeMap<JsName, u64> = BTreeMap::new();
+
+        for &idx in slice {
+            let site = &sites[idx];
+            let Some(Ok(callee_func)) = lookup.funcs.get(&site.callee) else {
+                return SpeedBatchOutcome::Failed;
+            };
+            let Some(provider) = lookup.metadata.get(&site.callee) else {
+                return SpeedBatchOutcome::Failed;
+            };
+            let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
+            if (self.config.sole_referrer)(&site.callee, state.caller) {
+                sole_callees
+                    .entry(site.callee.clone())
+                    .or_insert(callee_bytes);
+            }
+            let callee_is_leaf = callee_is_inline_leaf(callee_func);
+            let trivial_leaf = trivial_pure_leaf(callee_func);
+            let speed_tiny_exempt = is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
+            let speed_tiny_leaf = speed_tiny_exempt
+                || (callee_is_leaf
+                    && (callee_bytes <= 180
+                        || ((callee_func.sig.abi.inline_hint
+                            || callee_func.sig.abi.inline_always
+                            || site.has_track_caller)
+                            && callee_bytes <= 384)));
+            all_tiny_leaf &= speed_tiny_leaf;
+            all_budget_free &= speed_tiny_leaf;
+            sum_effective = sum_effective.saturating_add(callee_bytes.saturating_add(96));
+
+            let origin = trial_spliced.blocks[site.block].ops[site.op].origin;
+            let (site_args_len, site_track_caller) =
+                match &trial_spliced.blocks[site.block].ops[site.op].kind {
+                    OpKind::Call {
+                        args, track_caller, ..
+                    } => (args.len(), *track_caller),
+                    _ => return SpeedBatchOutcome::Failed,
+                };
+            let site_abi = CallSiteAbi {
+                args_len: site_args_len,
+                caller_caller_location: trial_spliced.sig.abi.caller_location,
+                track_caller: site_track_caller,
+            };
+            let Ok((prepared, next_meta, site_sentinel, site_cross)) =
+                crate::profile::time("inline.prepare_callee", || {
+                    self.prepare_callee_for_site(
+                        &trial_meta,
+                        provider,
+                        callee_func,
+                        origin,
+                        site_abi,
+                    )
+                })
+            else {
+                return SpeedBatchOutcome::Failed;
+            };
+            batch_used_pool |= site_cross || self.committed_universes.contains(&caller_uk);
+            cross_count += u32::from(!std::ptr::eq(state.metadata.universe, provider.universe));
+            if sentinel_origin.is_none() {
+                sentinel_origin = site_sentinel;
+            }
+            splice(&mut trial_spliced, site.block, site.op, &prepared);
+            trial_meta = next_meta;
+        }
+
+        let max_growth_bound = state.bytes.saturating_add(sum_effective);
+        let size_limit = if all_exempt {
+            state
+                .limit
+                .max(state.entry_bytes.saturating_add(8_192))
+                .max(SPEED_CALLER_CAP)
+                .max(max_growth_bound)
+        } else if all_budget_free {
+            state
+                .limit
+                .max(state.entry_bytes.saturating_add(8_192))
+                .max(SPEED_CALLER_CAP)
+        } else {
+            state.limit
+        };
+
+        let table = &self.pool.interns_of(&trial_meta).types;
+        if crate::profile::time("inline.splice_verify", || {
+            trial_spliced
+                .verify_carriers(table, observed_carriers(&trial_spliced))
+                .is_err()
+        }) {
+            return SpeedBatchOutcome::Failed;
+        }
+        let mut candidate = trial_spliced.clone();
+        if crate::profile::time("inline.clean_candidate", || {
+            clean_candidate(&mut candidate, table, sentinel_origin)
+        })
+        .is_err()
+        {
+            return SpeedBatchOutcome::Failed;
+        }
+        let Some((after, refs)) = crate::profile::time("inline.measure", || {
+            self.measure_with_pool(state.caller, &candidate, &trial_meta)
+        }) else {
+            return SpeedBatchOutcome::Failed;
+        };
+        let removed: u64 = sole_callees
+            .iter()
+            .filter(|(callee, _)| !refs.contains(*callee))
+            .map(|(_, bytes)| *bytes)
+            .sum();
+        let delta = after as i64 - state.bytes as i64;
+        let net = delta.saturating_sub(removed.min(i64::MAX as u64) as i64);
+        let charge = net.max(0);
+        let budget_ok = all_budget_free || self.cost.growth + charge <= self.cost.budget as i64;
+        if after <= size_limit && after <= max_growth_bound && budget_ok {
+            let count = slice.len() as u32;
+            for &idx in slice {
+                processed[idx] = true;
+            }
+            if !all_tiny_leaf {
+                self.cost.growth += charge;
+            }
+            self.stats.witnesses_recorded += count;
+            self.stats.cross_object_applied += cross_count;
+            state.used_pool_interns |= batch_used_pool;
+            state.current = trial_spliced;
+            state.metadata = trial_meta;
+            state.bytes = after;
+            state.applied_here += count;
+            state.accepted = Some(candidate);
+            return SpeedBatchOutcome::Committed;
+        }
+        let max_cold_limit = state
+            .limit
+            .max(state.entry_bytes.saturating_add(8_192))
+            .max(SPEED_CALLER_CAP);
+        if !all_exempt && after > max_cold_limit && after > state.bytes {
+            SpeedBatchOutcome::CapOverflow
+        } else {
+            SpeedBatchOutcome::Failed
+        }
+    }
+
+    /// Attempts atomic same-callee batch splicing when `remaining_order[0]` is part of a multi-site
+    /// group calling the same non-recursive, non-host-boundary callee with no same-block ordering
+    /// hazard. Returns `true` when `remaining_order[0]` was fully handled (committed or fast-declined).
+    fn try_same_callee_batch_at<'m>(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        sites: &[Site],
+        remaining_order: &[usize],
+        batch_cx: SameCalleeBatchCx<'_>,
+        lookup: SiteLookup<'_, 'm>,
+    ) -> bool {
+        let SameCalleeBatchCx {
+            processed,
+            failed_callees: batch_failed_callees,
+            pre_blocked_blocks,
+        } = batch_cx;
+        let first_idx = remaining_order[0];
+        let first = &sites[first_idx];
+        if first.host_boundary
+            || self.config.graph.recursive(&first.callee)
+            || batch_failed_callees.contains(&first.callee)
+            || pre_blocked_blocks.contains(&first.block)
+        {
+            return false;
+        }
+        let callee = &first.callee;
+        let is_sole = (self.config.sole_referrer)(callee, state.caller);
+        let first_in_loop = state.looping.get(first.block).copied().unwrap_or(false);
+        let mut blocked_blocks: BTreeSet<usize> = pre_blocked_blocks.clone();
+        let mut batch_indices: Vec<usize> = Vec::new();
+        for &idx in remaining_order {
+            if processed[idx] {
+                continue;
+            }
+            let s = &sites[idx];
+            let s_in_loop = state.looping.get(s.block).copied().unwrap_or(false);
+            if s.callee != *callee || s.host_boundary || s_in_loop != first_in_loop {
+                blocked_blocks.insert(s.block);
+                continue;
+            }
+            if blocked_blocks.contains(&s.block) {
+                continue;
+            }
+            if self.qualifies(state, s, lookup.funcs).is_some() {
+                batch_indices.push(idx);
+            }
+        }
+        let min_batch = if is_sole { 2 } else { 3 };
+        if batch_indices.len() < min_batch {
+            return false;
+        }
+        let Some(Ok(callee_func)) = lookup.funcs.get(callee) else {
+            return false;
+        };
+        let Some(provider) = lookup.metadata.get(callee) else {
+            return false;
+        };
+        let callee_bytes = self.sizes.get(callee).copied().unwrap_or(u64::MAX);
+        let trivial_leaf = trivial_pure_leaf(callee_func);
+        let caller_uk = InternsPool::universe_key(&state.metadata);
+        let mut trial_spliced = state.current.clone();
+        let mut trial_meta = state.metadata.clone();
+        let mut sentinel_origin: Option<OriginId> = None;
+        let mut batch_used_pool = state.used_pool_interns;
+        for &idx in &batch_indices {
+            let site = &sites[idx];
+            let origin = trial_spliced.blocks[site.block].ops[site.op].origin;
+            let (site_args_len, site_track_caller) =
+                match &trial_spliced.blocks[site.block].ops[site.op].kind {
+                    OpKind::Call {
+                        args, track_caller, ..
+                    } => (args.len(), *track_caller),
+                    _ => {
+                        batch_failed_callees.insert(callee.clone());
+                        return false;
+                    }
+                };
+            let site_abi = CallSiteAbi {
+                args_len: site_args_len,
+                caller_caller_location: trial_spliced.sig.abi.caller_location,
+                track_caller: site_track_caller,
+            };
+            let Ok((prepared, next_meta, site_sentinel, site_cross)) =
+                crate::profile::time("inline.prepare_callee", || {
+                    self.prepare_callee_for_site(
+                        &trial_meta,
+                        provider,
+                        callee_func,
+                        origin,
+                        site_abi,
+                    )
+                })
+            else {
+                batch_failed_callees.insert(callee.clone());
+                return false;
+            };
+            batch_used_pool |= site_cross || self.committed_universes.contains(&caller_uk);
+            if sentinel_origin.is_none() {
+                sentinel_origin = site_sentinel;
+            }
+            splice(&mut trial_spliced, site.block, site.op, &prepared);
+            trial_meta = next_meta;
+        }
+        let table = &self.pool.interns_of(&trial_meta).types;
+        let splice_ok = crate::profile::time("inline.splice_verify", || {
+            trial_spliced
+                .verify_carriers(table, observed_carriers(&trial_spliced))
+                .is_ok()
+        });
+        if !splice_ok {
+            batch_failed_callees.insert(callee.clone());
+            return false;
+        }
+        let mut candidate = trial_spliced.clone();
+        if crate::profile::time("inline.clean_candidate", || {
+            clean_candidate(&mut candidate, table, sentinel_origin)
+        })
+        .is_err()
+        {
+            batch_failed_callees.insert(callee.clone());
+            return false;
+        }
+        let Some((after, refs)) = crate::profile::time("inline.measure", || {
+            self.measure_with_pool(state.caller, &candidate, &trial_meta)
+        }) else {
+            batch_failed_callees.insert(callee.clone());
+            return false;
+        };
+        let delta = after as i64 - state.bytes as i64;
+        let removed = if is_sole && !refs.contains(callee) {
+            callee_bytes
+        } else {
+            0
+        };
+        let net = delta.saturating_sub(removed.min(i64::MAX as u64) as i64);
+        let k = batch_indices.len() as u64;
+        let per_site_cap = if self.cost.speed {
+            callee_bytes.saturating_add(96)
+        } else {
+            callee_bytes
+        };
+        let max_growth_bound = state.bytes.saturating_add(k.saturating_mul(per_site_cap));
+        let (batch_accepted, batch_charge, batch_charge_growth) = if self.cost.speed {
+            let callee_is_leaf = callee_is_inline_leaf(callee_func);
+            let all_track_caller = batch_indices.iter().all(|&idx| sites[idx].has_track_caller);
+            let speed_tiny_exempt = is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf);
+            let speed_hot_loop =
+                first_in_loop && callee_is_leaf && callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT;
+            let speed_tiny_leaf = speed_tiny_exempt
+                || (callee_is_leaf
+                    && (callee_bytes <= 180
+                        || ((callee_func.sig.abi.inline_hint
+                            || callee_func.sig.abi.inline_always
+                            || all_track_caller)
+                            && callee_bytes <= 384)));
+            let speed_budget_free = speed_hot_loop || speed_tiny_leaf;
+            let size_limit = if speed_tiny_exempt {
+                state
+                    .limit
+                    .max(state.entry_bytes.saturating_add(8_192))
+                    .max(SPEED_CALLER_CAP)
+                    .max(max_growth_bound)
+            } else if speed_budget_free {
+                state
+                    .limit
+                    .max(state.entry_bytes.saturating_add(8_192))
+                    .max(SPEED_CALLER_CAP)
+            } else if is_sole && (net <= 0 || callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT) {
+                state.limit.max(SPEED_CALLER_CAP)
+            } else {
+                state.limit
+            };
+            let charge = net.max(0);
+            let accepted = after <= size_limit
+                && after <= max_growth_bound
+                && (speed_budget_free || self.cost.growth + charge <= self.cost.budget as i64);
+            (accepted, charge, !speed_tiny_leaf)
+        } else {
+            let size_limit = if is_sole && net <= 0 {
+                state.limit.max(16_384)
+            } else {
+                state.limit
+            };
+            (
+                net <= 0 && after <= size_limit && after <= max_growth_bound,
+                0,
+                false,
+            )
+        };
+        if batch_accepted {
+            let count = batch_indices.len() as u32;
+            let cross =
+                count * u32::from(!std::ptr::eq(state.metadata.universe, provider.universe));
+            for &idx in &batch_indices {
+                processed[idx] = true;
+            }
+            if batch_charge_growth {
+                self.cost.growth += batch_charge;
+            }
+            self.stats.witnesses_recorded += count;
+            self.stats.cross_object_applied += cross;
+            state.used_pool_interns |= batch_used_pool;
+            state.current = trial_spliced;
+            state.metadata = trial_meta;
+            state.bytes = after;
+            state.applied_here += count;
+            state.accepted = Some(candidate);
+            return true;
+        }
+
+        // Batch grew: for large cold callers with many calls to a growing callee, probe one
+        // representative site; if it also fails cost rejection, avoid re-lowering the entire
+        // giant caller O(K) times.
+        batch_failed_callees.insert(callee.clone());
+        let allow_fast_decline = if self.cost.speed {
+            !first_in_loop
+                && !is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf)
+                && batch_indices.len() >= 4
+                && state.current.blocks.len() >= 32
+                && delta > 0
+        } else {
+            !is_sole
+                && !first_in_loop
+                && !trivial_leaf
+                && callee_bytes > 36
+                && batch_indices.len() >= 8
+                && state.current.blocks.len() >= 128
+                && delta > 0
+        };
+        if allow_fast_decline {
+            let before_applied = state.applied_here;
+            processed[first_idx] = true;
+            self.try_inline_site(state, first, lookup);
+            if state.applied_here == before_applied {
+                for &idx in &batch_indices[1..] {
+                    processed[idx] = true;
+                    self.stats.declined_budget += 1;
+                    self.stats.decline(InlineDecline::CostRejected);
+                }
+            }
+            return true;
+        }
+        false
     }
 
     /// Evaluates, splices, cleans, measures, and cost-checks one candidate call site.
@@ -689,7 +1593,7 @@ impl<'a> InlineCx<'a> {
         if site.host_boundary
             && count_item_refs(
                 &state.current,
-                &state.metadata.interns,
+                self.pool.interns_of(&state.metadata),
                 site.callee.as_str(),
             ) != 1
         {
@@ -701,10 +1605,9 @@ impl<'a> InlineCx<'a> {
         };
         let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
         let trivial_leaf = trivial_pure_leaf(callee_func);
-        let iterator_step = lookup
-            .metadata
-            .get(&site.callee)
-            .is_some_and(|meta| bounded_iterator_step(callee_func, &meta.interns.types));
+        let iterator_step = lookup.metadata.get(&site.callee).is_some_and(|meta| {
+            bounded_iterator_step(callee_func, &self.pool.interns_of(meta).types)
+        });
         let Some(provider) = lookup.metadata.get(&site.callee) else {
             return;
         };
@@ -721,37 +1624,46 @@ impl<'a> InlineCx<'a> {
             caller_caller_location: state.current.sig.abi.caller_location,
             track_caller: site_track_caller,
         };
-        let (callee_func, imported, sentinel_assert_origin) = match self.prepare_callee_for_site(
-            &state.metadata,
-            provider,
-            callee_func,
-            origin,
-            site_abi,
-        ) {
-            Ok(value) => value,
-            Err(reason) => {
-                self.stats.decline(reason);
-                return;
-            }
-        };
-        let table = &imported.interns.types;
+        let (callee_func, imported, sentinel_assert_origin, cross_universe) =
+            match crate::profile::time("inline.prepare_callee", || {
+                self.prepare_callee_for_site(
+                    &state.metadata,
+                    provider,
+                    callee_func,
+                    origin,
+                    site_abi,
+                )
+            }) {
+                Ok(value) => value,
+                Err(reason) => {
+                    self.stats.decline(reason);
+                    return;
+                }
+            };
+        let table = &self.pool.interns_of(&imported).types;
         let mut spliced = state.current.clone();
-        splice(&mut spliced, site.block, site.op, &callee_func);
-        if spliced
-            .verify_carriers(table, observed_carriers(&spliced))
-            .is_err()
-        {
+        let splice_ok = crate::profile::time("inline.splice_verify", || {
+            splice(&mut spliced, site.block, site.op, &callee_func);
+            spliced
+                .verify_carriers(table, observed_carriers(&spliced))
+                .is_ok()
+        });
+        if !splice_ok {
             self.stats.decline(InlineDecline::SpliceInvalid);
             return;
         }
         // Clean a clone so the remaining collected sites keep their block/op positions.
         // Price and retain the same verified shape, including merges, cell unboxing, and DCE cleanup.
         let mut candidate = spliced.clone();
-        if let Err(reason) = clean_candidate(&mut candidate, table, sentinel_assert_origin) {
+        if let Err(reason) = crate::profile::time("inline.clean_candidate", || {
+            clean_candidate(&mut candidate, table, sentinel_assert_origin)
+        }) {
             self.stats.decline(reason);
             return;
         }
-        let Some((after, refs)) = (self.config.measure)(state.caller, &candidate, &imported) else {
+        let Some((after, refs)) = crate::profile::time("inline.measure", || {
+            self.measure_with_pool(state.caller, &candidate, &imported)
+        }) else {
             self.stats.decline(InlineDecline::CostUnavailable);
             return;
         };
@@ -799,6 +1711,8 @@ impl<'a> InlineCx<'a> {
         }
         self.stats.cross_object_applied +=
             u32::from(!std::ptr::eq(state.metadata.universe, provider.universe));
+        let caller_uk = InternsPool::universe_key(&state.metadata);
+        state.used_pool_interns |= cross_universe || self.committed_universes.contains(&caller_uk);
         state.current = spliced;
         state.metadata = imported;
         state.bytes = after;
@@ -809,7 +1723,7 @@ impl<'a> InlineCx<'a> {
     /// Atomically splices all `remaining` sites of sole-caller `callee` into a cloned trial copy
     /// of `state`, returning [`InlinedBatch`] only if verification, cleanup, and cost all pass.
     fn try_inline_sole_caller_batch<'m>(
-        &self,
+        &mut self,
         state: &CallerState<'_, 'm>,
         callee: &JsName,
         remaining: &[Site],
@@ -820,6 +1734,8 @@ impl<'a> InlineCx<'a> {
         let mut trial_func = state.current.clone();
         let mut trial_meta = state.metadata.clone();
         let mut sentinel_origin: Option<OriginId> = None;
+        let caller_uk = InternsPool::universe_key(&state.metadata);
+        let mut batch_used_pool = state.used_pool_interns;
 
         for site in remaining.iter().rev() {
             let origin = trial_func.blocks[site.block].ops[site.op].origin;
@@ -835,14 +1751,18 @@ impl<'a> InlineCx<'a> {
                 caller_caller_location: trial_func.sig.abi.caller_location,
                 track_caller: site_track_caller,
             };
-            let (prepared, next_meta, site_sentinel) =
+            let (prepared, next_meta, site_sentinel, site_cross) =
                 self.prepare_callee_for_site(&trial_meta, provider, callee_func, origin, site_abi)?;
+            batch_used_pool |= site_cross || self.committed_universes.contains(&caller_uk);
             if sentinel_origin.is_none() {
                 sentinel_origin = site_sentinel;
             }
             splice(&mut trial_func, site.block, site.op, &prepared);
             if trial_func
-                .verify_carriers(&next_meta.interns.types, observed_carriers(&trial_func))
+                .verify_carriers(
+                    &self.pool.interns_of(&next_meta).types,
+                    observed_carriers(&trial_func),
+                )
                 .is_err()
             {
                 return Err(InlineDecline::SpliceInvalid);
@@ -851,8 +1771,13 @@ impl<'a> InlineCx<'a> {
         }
 
         let mut candidate = trial_func;
-        clean_candidate(&mut candidate, &trial_meta.interns.types, sentinel_origin)?;
-        let (after, refs) = (self.config.measure)(state.caller, &candidate, &trial_meta)
+        clean_candidate(
+            &mut candidate,
+            &self.pool.interns_of(&trial_meta).types,
+            sentinel_origin,
+        )?;
+        let (after, refs) = self
+            .measure_with_pool(state.caller, &candidate, &trial_meta)
             .ok_or(InlineDecline::CostUnavailable)?;
         let delta = after as i64 - state.bytes as i64;
         let removed = if !refs.contains(callee) {
@@ -881,6 +1806,7 @@ impl<'a> InlineCx<'a> {
             after_bytes: after,
             sites_applied: remaining.len() as u32,
             cross_object,
+            used_pool_interns: batch_used_pool,
         })
     }
 
@@ -889,15 +1815,16 @@ impl<'a> InlineCx<'a> {
     /// into the caller's summary when unambiguous, and tagging any still-unresolved callee `Assert`
     /// ops with a sentinel origin so any assert surviving DCE rejects inlining.
     fn prepare_callee_for_site<'m>(
-        &self,
+        &mut self,
         current_metadata: &Metadata<'m>,
         provider: &Metadata<'m>,
         callee_func: &Func,
         origin: OriginId,
         site_abi: CallSiteAbi,
-    ) -> Result<(Func, Metadata<'m>, Option<OriginId>), InlineDecline> {
-        let (mut callee_func, mut imported) =
-            current_metadata.import(provider, callee_func, origin)?;
+    ) -> Result<(Func, Metadata<'m>, Option<OriginId>, bool), InlineDecline> {
+        let (mut callee_func, mut imported, cross_universe) =
+            self.pool
+                .import_into(current_metadata, provider, callee_func, origin)?;
         let mut sentinel_assert_origin = None;
         if callee_func.sig.abi.caller_location && callee_func.params.len() == site_abi.args_len + 1
         {
@@ -915,17 +1842,18 @@ impl<'a> InlineCx<'a> {
                 }
             }
             if let Some(site_fact) = site_abi.track_caller.filter(|f| !f.is_sentinel()) {
+                let imported_interns = self.pool.interns_of(&imported);
                 rewrite_forwarded_track_caller(
                     &mut callee_func,
                     site_fact,
                     self.config.items,
-                    &imported.interns,
+                    imported_interns,
                 );
                 if !unused_caller_location(&callee_func) {
                     bind_caller_location_param(
                         &mut callee_func,
                         site_fact,
-                        &imported.interns,
+                        imported_interns,
                         origin,
                     )?;
                 }
@@ -942,7 +1870,12 @@ impl<'a> InlineCx<'a> {
                 }
             }
         }
-        Ok((callee_func, imported, sentinel_assert_origin))
+        Ok((
+            callee_func,
+            imported,
+            sentinel_assert_origin,
+            cross_universe,
+        ))
     }
 
     /// The criterion one located site meets, if any (the checks that need the graph and interns
@@ -957,7 +1890,7 @@ impl<'a> InlineCx<'a> {
         let caller = state.caller;
         let callee = &site.callee;
         let func = &state.current;
-        let table = &state.metadata.interns.types;
+        let table = &self.pool.interns_of(&state.metadata).types;
         let looping = &state.looping;
         let speed = self.cost.speed;
         if site.host_boundary {
@@ -1041,14 +1974,16 @@ impl<'a> InlineCx<'a> {
         lookup: SiteLookup<'_, '_>,
         record_declines: bool,
     ) -> Vec<Site> {
+        let caller_interns = self.pool.interns_of(caller_metadata);
         let cx = CollectSiteCx {
             caller,
             func,
             caller_metadata,
+            caller_interns,
             lookup,
             caller_retargets: self.config.call_retargets.and_then(|map| map.get(caller)),
             direct_site_counts: if self.cost.speed {
-                count_direct_sites(func, &caller_metadata.interns)
+                count_direct_sites(func, caller_interns)
             } else {
                 BTreeMap::new()
             },
@@ -1109,12 +2044,11 @@ impl<'a> InlineCx<'a> {
                 return Some(Err(InlineDecline::ExceptionalControlFlow));
             }
         }
-        if !self.call_semantic_allowed(cx.func, cx.caller_metadata, semantic, args)
-            || host.is_some()
+        if !self.call_semantic_allowed(cx.func, cx.caller_interns, semantic, args) || host.is_some()
         {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
-        let name = cx.caller_metadata.interns.str(*link_name)?;
+        let name = cx.caller_interns.str(*link_name)?;
         if self
             .config
             .call_retargets
@@ -1146,7 +2080,8 @@ impl<'a> InlineCx<'a> {
         let Some(Ok(callee_func)) = cx.lookup.funcs.get(&callee) else {
             return Some(Err(InlineDecline::BodyUnavailable));
         };
-        if is_invoke && !callee_invoke_safe(callee_func, &callee_metadata.interns) {
+        let callee_interns = self.pool.interns_of(callee_metadata);
+        if is_invoke && !callee_invoke_safe(callee_func, callee_interns) {
             return Some(Err(InlineDecline::ExceptionalControlFlow));
         }
         if cx
@@ -1158,12 +2093,12 @@ impl<'a> InlineCx<'a> {
         if callee_func.sig.abi.inline_never {
             return Some(Err(InlineDecline::Never));
         }
-        if self.is_protected_callee(&callee, callee_func, callee_metadata) {
+        if self.is_protected_callee(&callee, callee_func, callee_interns) {
             return Some(Err(InlineDecline::SemanticBoundary));
         }
         let is_sole_caller = (self.config.sole_referrer)(&callee, cx.caller);
-        let allow_host_boundary = is_sole_caller
-            && count_item_refs(cx.func, &cx.caller_metadata.interns, callee.as_str()) == 1;
+        let allow_host_boundary =
+            is_sole_caller && count_item_refs(cx.func, cx.caller_interns, callee.as_str()) == 1;
         let site_abi = CallSiteAbi {
             args_len: args.len(),
             caller_caller_location: cx.func.sig.abi.caller_location,
@@ -1173,8 +2108,8 @@ impl<'a> InlineCx<'a> {
             &self.config,
             speed,
             callee_func,
-            &callee_metadata.interns,
-            &cx.caller_metadata.interns,
+            callee_interns,
+            cx.caller_interns,
             site_abi,
             allow_host_boundary,
         ) {
@@ -1189,7 +2124,7 @@ impl<'a> InlineCx<'a> {
             callee,
             has_track_caller: track_caller.is_some_and(|f| !f.is_not_tracked())
                 || (callee_func.sig.abi.caller_location && unused_caller_location(callee_func)),
-            host_boundary: callee_has_host_boundary(callee_func, &callee_metadata.interns, speed),
+            host_boundary: callee_has_host_boundary(callee_func, callee_interns, speed),
         }))
     }
 
@@ -1197,7 +2132,7 @@ impl<'a> InlineCx<'a> {
     fn call_semantic_allowed(
         &self,
         func: &Func,
-        caller_metadata: &Metadata<'_>,
+        caller_interns: &Interns,
         semantic: &CallSemantic,
         args: &[ValueId],
     ) -> bool {
@@ -1236,7 +2171,7 @@ impl<'a> InlineCx<'a> {
                         && *std_op == crate::jir::semantic::StandardOperation::VecResize
                         && args.first().is_some_and(|&recv| {
                             is_ta_vec_resize_receiver(
-                                &caller_metadata.interns.types,
+                                &caller_interns.types,
                                 func.values[recv.0 as usize].ty,
                             )
                         }))
@@ -1265,10 +2200,9 @@ impl<'a> InlineCx<'a> {
                 .get(callee)
                 .and_then(|r| r.as_ref().ok())
                 .is_some_and(|cf| {
-                    cx.lookup
-                        .metadata
-                        .get(callee)
-                        .is_some_and(|cm| !directly_calls_self(cf, &cm.interns, callee))
+                    cx.lookup.metadata.get(callee).is_some_and(|cm| {
+                        !directly_calls_self(cf, self.pool.interns_of(cm), callee)
+                    })
                 })
     }
 
@@ -1278,7 +2212,7 @@ impl<'a> InlineCx<'a> {
         &self,
         callee: &JsName,
         callee_func: &Func,
-        callee_metadata: &Metadata<'_>,
+        callee_interns: &Interns,
     ) -> bool {
         let speed = self.cost.speed;
         let is_nonempty_drop_glue = speed
@@ -1295,8 +2229,8 @@ impl<'a> InlineCx<'a> {
                 .sig
                 .arguments
                 .first()
-                .and_then(|&arg_ty| callee_metadata.interns.types.pointee(arg_ty))
-                .and_then(|pt| callee_metadata.interns.types.get(pt))
+                .and_then(|&arg_ty| callee_interns.types.pointee(arg_ty))
+                .and_then(|pt| callee_interns.types.get(pt))
                 .is_some_and(|d| {
                     (crate::lower::bstr::enabled()
                         && d.meta.candidate
@@ -1333,7 +2267,7 @@ impl<'a> InlineCx<'a> {
                         || (speed
                             && op == crate::jir::semantic::StandardOperation::VecResize
                             && callee_func.sig.arguments.first().is_some_and(|&arg_ty| {
-                                is_ta_vec_resize_receiver(&callee_metadata.interns.types, arg_ty)
+                                is_ta_vec_resize_receiver(&callee_interns.types, arg_ty)
                             }))
                 })
     }
@@ -1491,6 +2425,7 @@ struct CollectSiteCx<'a, 'm> {
     caller: &'a JsName,
     func: &'a Func,
     caller_metadata: &'a Metadata<'m>,
+    caller_interns: &'a Interns,
     lookup: SiteLookup<'a, 'm>,
     caller_retargets: Option<&'a crate::lower::CallRetargets>,
     direct_site_counts: BTreeMap<&'a str, usize>,
@@ -1685,23 +2620,30 @@ fn clean_candidate(
     table: &TypeTable,
     sentinel_assert_origin: Option<OriginId>,
 ) -> Result<(), InlineDecline> {
-    collapse_forwarders(candidate);
-    fuse_straight_lines(candidate);
-    super::partial_escape::promote_cell_borrows(candidate, table);
+    crate::profile::time("clean.collapse", || collapse_forwarders(candidate));
+    crate::profile::time("clean.promote_cell", || {
+        super::partial_escape::promote_cell_borrows(candidate, table)
+    });
     let dce_opts = crate::opt::dce::Options {
         no_constant_params: false,
         no_deletions: false,
         pure_call: None,
     };
     let mut candidate_dce = candidate.clone();
-    if crate::opt::dce::run_with(&mut candidate_dce, table, &dce_opts, &mut Vec::new())
-        && candidate_dce
+    let mut dce_verified = false;
+    if crate::profile::time("clean.dce", || {
+        crate::opt::dce::run_with(&mut candidate_dce, table, &dce_opts, &mut Vec::new())
+    }) && crate::profile::time("clean.verify", || {
+        candidate_dce
             .verify_carriers(table, observed_carriers(&candidate_dce))
             .is_ok()
-    {
+    }) {
         *candidate = candidate_dce;
+        dce_verified = true;
     }
-    super::partial_escape::unbox_cells(candidate, table);
+    let unboxed = crate::profile::time("clean.unbox", || {
+        super::partial_escape::unbox_cells(candidate, table)
+    });
     if let Some(sentinel) = sentinel_assert_origin {
         if candidate.blocks.iter().any(|block| {
             block
@@ -1712,9 +2654,14 @@ fn clean_candidate(
             return Err(InlineDecline::TrackCallerUnavailable);
         }
     }
-    candidate
-        .verify_carriers(table, observed_carriers(candidate))
-        .map_err(|_| InlineDecline::CleanupInvalid)
+    if dce_verified && !unboxed {
+        return Ok(());
+    }
+    crate::profile::time("clean.verify", || {
+        candidate
+            .verify_carriers(table, observed_carriers(candidate))
+            .map_err(|_| InlineDecline::CleanupInvalid)
+    })
 }
 
 /// Whether a `StandardOperation` is lowered inline at the call site without emitting a JS call.
@@ -2546,74 +3493,108 @@ fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
 /// threading can see the arm's `Aggregate`. The emptied block goes unreachable and the next dce
 /// deletes it.
 fn collapse_forwarders(func: &mut Func) {
-    // Bounded: each round moves edges one step down an acyclic forwarder chain, and the bound
-    // keeps a degenerate empty-forwarder cycle (an empty `loop`) from bouncing edges forever.
-    for _ in 0..func.blocks.len() {
-        let mut collapsed = false;
-        for index in 1..func.blocks.len() {
-            let forwarder = &func.blocks[index];
-            if !forwarder.ops.is_empty() || forwarder.params.is_empty() {
-                continue;
-            }
-            let RTerm::Goto(target, args) = &forwarder.term else {
-                continue;
-            };
-            if target.0 as usize == index {
-                continue;
-            }
-            // Pass-through only: every argument is one of the block's own parameters, so the
-            // retargeted edges' arguments all come from the predecessor's own edge (no dominance
-            // question), and those parameters are used nowhere else.
-            let params: Vec<ValueId> = forwarder.params.clone();
-            let positions: Option<Vec<usize>> = args
-                .iter()
-                .map(|arg| params.iter().position(|param| param == arg))
-                .collect();
-            let Some(positions) = positions else {
-                continue;
-            };
-            let used_elsewhere = func.blocks.iter().enumerate().any(|(at, block)| {
-                let in_ops = block
-                    .ops
-                    .iter()
-                    .any(|op| op.kind.uses().iter().any(|v| params.contains(v)));
-                in_ops || (at != index && block.term.uses().iter().any(|v| params.contains(v)))
+    let n = func.blocks.len();
+    if n <= 1 {
+        fuse_straight_lines(func);
+        return;
+    }
+
+    // Count value uses across all ops and terminators once in O(Ops + B) so forwarder
+    // `used_elsewhere` checks run in O(arity) instead of scanning the entire function per block.
+    let n_values = func.values.len();
+    let mut op_uses = vec![0u32; n_values];
+    let mut term_uses = vec![0u32; n_values];
+    for block in &func.blocks {
+        for op in &block.ops {
+            op.kind.for_each_use(|v| {
+                if let Some(slot) = op_uses.get_mut(v.0 as usize) {
+                    *slot = slot.saturating_add(1);
+                }
             });
-            if used_elsewhere {
-                continue;
-            }
-            let (target, arity) = (*target, params.len());
-            for pred in 0..func.blocks.len() {
-                if pred == index {
-                    continue;
-                }
-                let term = &mut func.blocks[pred].term;
-                let retarget = |t: &mut RBlockId, edge_args: &mut Vec<ValueId>| {
-                    if t.0 as usize != index || edge_args.len() != arity {
-                        return false;
-                    }
-                    let new_args: Vec<ValueId> =
-                        positions.iter().map(|at| edge_args[*at]).collect();
-                    *t = target;
-                    *edge_args = new_args;
-                    true
-                };
-                match term {
-                    RTerm::Goto(t, a) => collapsed |= retarget(t, a),
-                    RTerm::Switch { cases, default, .. } => {
-                        for (_, t, a) in cases.iter_mut() {
-                            collapsed |= retarget(t, a);
-                        }
-                        collapsed |= retarget(&mut default.0, &mut default.1);
-                    }
-                    // Keep the private normal entry where the call result is defined.
-                    RTerm::Invoke { .. } => {}
-                    RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => {}
-                }
-            }
         }
-        if !collapsed {
-            break;
+        block.term.for_each_use(|v| {
+            if let Some(slot) = term_uses.get_mut(v.0 as usize) {
+                *slot = slot.saturating_add(1);
+            }
+        });
+    }
+
+    // Identify every pass-through forwarder block `index -> (target, positions, arity)` in O(B).
+    let mut forwarders: Vec<Option<(RBlockId, Vec<usize>, usize)>> = vec![None; n];
+    let mut any_forwarder = false;
+    for (index, slot) in forwarders.iter_mut().enumerate().skip(1) {
+        let forwarder = &func.blocks[index];
+        if !forwarder.ops.is_empty() || forwarder.params.is_empty() {
+            continue;
+        }
+        let RTerm::Goto(target, args) = &forwarder.term else {
+            continue;
+        };
+        if target.0 as usize == index {
+            continue;
+        }
+        let params = &forwarder.params;
+        let positions: Option<Vec<usize>> = args
+            .iter()
+            .map(|arg| params.iter().position(|param| param == arg))
+            .collect();
+        let Some(positions) = positions else {
+            continue;
+        };
+        let used_elsewhere = params.iter().any(|&p| {
+            let idx = p.0 as usize;
+            if op_uses.get(idx).copied().unwrap_or(0) > 0 {
+                return true;
+            }
+            let own_term_uses = args.iter().filter(|&&a| a == p).count() as u32;
+            term_uses.get(idx).copied().unwrap_or(0) > own_term_uses
+        });
+        if used_elsewhere {
+            continue;
+        }
+        *slot = Some((*target, positions, params.len()));
+        any_forwarder = true;
+    }
+
+    if any_forwarder {
+        // Retarget every non-Invoke edge straight to the end of its acyclic forwarder chain.
+        let retarget = |pred: usize, t: &mut RBlockId, edge_args: &mut Vec<ValueId>| {
+            let mut visited: Vec<usize> = Vec::new();
+            for step in 0..n {
+                let cur = t.0 as usize;
+                if cur == pred {
+                    break;
+                }
+                let Some((next_t, positions, arity)) = forwarders.get(cur).and_then(Option::as_ref)
+                else {
+                    break;
+                };
+                if edge_args.len() != *arity {
+                    break;
+                }
+                if step >= 4 {
+                    if visited.contains(&cur) {
+                        break;
+                    }
+                    visited.push(cur);
+                }
+                let new_args: Vec<ValueId> = positions.iter().map(|&at| edge_args[at]).collect();
+                *t = *next_t;
+                *edge_args = new_args;
+            }
+        };
+        for pred in 0..n {
+            match &mut func.blocks[pred].term {
+                RTerm::Goto(t, a) => retarget(pred, t, a),
+                RTerm::Switch { cases, default, .. } => {
+                    for (_, t, a) in cases.iter_mut() {
+                        retarget(pred, t, a);
+                    }
+                    retarget(pred, &mut default.0, &mut default.1);
+                }
+                // Keep the private normal entry where the call result is defined.
+                RTerm::Invoke { .. } | RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => {}
+            }
         }
     }
     fuse_straight_lines(func);
@@ -2625,34 +3606,35 @@ fn collapse_forwarders(func: &mut Func) {
 /// fusing gives the switch the continuation's parameter as its own, which is the exact shape
 /// the variant-per-path threading recognizes.
 fn fuse_straight_lines(func: &mut Func) {
-    for _ in 0..func.blocks.len() {
-        let mut preds: BTreeMap<u32, u32> = BTreeMap::new();
-        for block in &func.blocks {
-            for target in block.term.successors() {
-                *preds.entry(target.0).or_default() += 1;
+    let n = func.blocks.len();
+    if n <= 1 {
+        return;
+    }
+    let mut preds = vec![0u32; n];
+    for block in &func.blocks {
+        for target in block.term.successors() {
+            if let Some(slot) = preds.get_mut(target.0 as usize) {
+                *slot = slot.saturating_add(1);
             }
         }
-        let mut fused = false;
-        for index in 0..func.blocks.len() {
-            let RTerm::Goto(target, args) = &func.blocks[index].term else {
-                continue;
-            };
+    }
+    for index in 0..n {
+        while let RTerm::Goto(target, args) = &func.blocks[index].term {
             let target = target.0 as usize;
-            if target == index || target == 0 || !args.is_empty() {
-                continue;
-            }
-            if !func.blocks[target].params.is_empty() || preds.get(&(target as u32)) != Some(&1) {
-                continue;
+            if target == index
+                || target == 0
+                || target >= n
+                || !args.is_empty()
+                || !func.blocks[target].params.is_empty()
+                || preds[target] != 1
+            {
+                break;
             }
             let ops = std::mem::take(&mut func.blocks[target].ops);
             let term = std::mem::replace(&mut func.blocks[target].term, RTerm::Unreachable);
+            preds[target] = 0;
             func.blocks[index].ops.extend(ops);
             func.blocks[index].term = term;
-            fused = true;
-            break; // The pred counts are stale; recount before the next fusion.
-        }
-        if !fused {
-            break;
         }
     }
 }
