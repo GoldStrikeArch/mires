@@ -32,6 +32,20 @@ enum PureKey {
 }
 
 impl PureKey {
+    fn collect_idents(&self, out: &mut Vec<String>) {
+        match self {
+            Self::Const(_) => {}
+            Self::Ident(s) | Self::Member(s, _) => out.push(s.clone()),
+            Self::UShr0(a) | Self::BitOr0(a) | Self::AddConst(a, _) | Self::SubConst(a, _) => {
+                a.collect_idents(out);
+            }
+            Self::BitAnd(a, b) => {
+                a.collect_idents(out);
+                b.collect_idents(out);
+            }
+        }
+    }
+
     fn mentions_ident(&self, ident: &str) -> bool {
         match self {
             Self::Const(_) => false,
@@ -67,30 +81,112 @@ struct GuardEnv {
     expr_alias: HashMap<String, PureKey>,
     /// Maps local var `v` -> proven non-negative integer upper bound `<= u32`.
     upper_bounds: HashMap<String, u32>,
+    /// Inverted dependency maps for O(deg) invalidation instead of scanning entire maps per write.
+    alias_deps: HashMap<String, Vec<String>>,
+    bool_lt_deps: HashMap<String, Vec<String>>,
+    known_lt_deps: HashMap<String, Vec<(PureKey, PureKey)>>,
+    /// Member-bearing entries tracked explicitly so `invalidate_members` is O(member entries)
+    /// rather than scanning all pure scalar entries on every function call.
+    member_aliases: Vec<String>,
+    member_bool_lts: Vec<String>,
+    member_known_lts: Vec<(PureKey, PureKey)>,
 }
 
 impl GuardEnv {
+    fn insert_alias(&mut self, dst: String, key: PureKey) {
+        if key.has_member() {
+            self.member_aliases.push(dst.clone());
+        }
+        let mut refs = Vec::new();
+        key.collect_idents(&mut refs);
+        for r in refs {
+            self.alias_deps.entry(r).or_default().push(dst.clone());
+        }
+        self.expr_alias.insert(dst, key);
+    }
+
+    fn insert_bool_lt(&mut self, dst: String, pair: (PureKey, PureKey)) {
+        if pair.0.has_member() || pair.1.has_member() {
+            self.member_bool_lts.push(dst.clone());
+        }
+        let mut refs = Vec::new();
+        pair.0.collect_idents(&mut refs);
+        pair.1.collect_idents(&mut refs);
+        for r in refs {
+            self.bool_lt_deps.entry(r).or_default().push(dst.clone());
+        }
+        self.bool_lt_def.insert(dst, pair);
+    }
+
+    fn insert_known_lt(&mut self, pair: (PureKey, PureKey)) {
+        if self.known_lt.insert(pair.clone()) {
+            if pair.0.has_member() || pair.1.has_member() {
+                self.member_known_lts.push(pair.clone());
+            }
+            let mut refs = Vec::new();
+            pair.0.collect_idents(&mut refs);
+            pair.1.collect_idents(&mut refs);
+            for r in refs {
+                self.known_lt_deps.entry(r).or_default().push(pair.clone());
+            }
+        }
+    }
+
     fn invalidate(&mut self, ident: &str) {
         self.known_true.remove(ident);
         self.known_false.remove(ident);
         self.upper_bounds.remove(ident);
         self.expr_alias.remove(ident);
-        self.expr_alias.retain(|_, k| !k.mentions_ident(ident));
+        if let Some(deps) = self.alias_deps.remove(ident) {
+            for dep in deps {
+                if self
+                    .expr_alias
+                    .get(&dep)
+                    .is_some_and(|k| k.mentions_ident(ident))
+                {
+                    self.expr_alias.remove(&dep);
+                }
+            }
+        }
         self.bool_lt_def.remove(ident);
-        self.bool_lt_def
-            .retain(|_, (a, b)| !a.mentions_ident(ident) && !b.mentions_ident(ident));
-        self.known_lt
-            .retain(|(a, b)| !a.mentions_ident(ident) && !b.mentions_ident(ident));
+        if let Some(deps) = self.bool_lt_deps.remove(ident) {
+            for dep in deps {
+                if self
+                    .bool_lt_def
+                    .get(&dep)
+                    .is_some_and(|(a, b)| a.mentions_ident(ident) || b.mentions_ident(ident))
+                {
+                    self.bool_lt_def.remove(&dep);
+                }
+            }
+        }
+        if let Some(pairs) = self.known_lt_deps.remove(ident) {
+            for pair in pairs {
+                self.known_lt.remove(&pair);
+            }
+        }
     }
 
     /// Invalidates all keys that read heap properties (`Member(obj, prop)`), preserving pure
     /// local scalar/cast equivalences like `t = g >>> 0; t < c` across slice/field mutations!
     fn invalidate_members(&mut self) {
-        self.expr_alias.retain(|_, k| !k.has_member());
-        self.bool_lt_def
-            .retain(|_, (a, b)| !a.has_member() && !b.has_member());
-        self.known_lt
-            .retain(|(a, b)| !a.has_member() && !b.has_member());
+        for k in self.member_aliases.drain(..) {
+            if self.expr_alias.get(&k).is_some_and(PureKey::has_member) {
+                self.expr_alias.remove(&k);
+            }
+        }
+        for k in self.member_bool_lts.drain(..) {
+            if self
+                .bool_lt_def
+                .get(&k)
+                .is_some_and(|(a, b)| a.has_member() || b.has_member())
+            {
+                self.bool_lt_def.remove(&k);
+            }
+        }
+        for pair in self.member_known_lts.drain(..) {
+            self.known_lt.remove(&pair);
+        }
     }
 
     fn resolve_key(&self, expr: &Expr) -> Option<PureKey> {
@@ -160,7 +256,7 @@ impl GuardEnv {
             Expr::Ident(h) => {
                 self.known_true.insert(h.clone());
                 if let Some((a, b)) = self.bool_lt_def.get(h).cloned() {
-                    self.known_lt.insert((a.clone(), b.clone()));
+                    self.insert_known_lt((a.clone(), b.clone()));
                     if let (PureKey::Ident(var), PureKey::Const(c)) = (&a, &b) {
                         if *c >= 1 {
                             self.tighten_upper(var, c - 1);
@@ -175,7 +271,7 @@ impl GuardEnv {
             }
             Expr::Binary(BinOp::Lt, l, r) => {
                 if let (Some(lk), Some(rk)) = (self.resolve_key(l), self.resolve_key(r)) {
-                    self.known_lt.insert((lk, rk));
+                    self.insert_known_lt((lk, rk));
                 }
                 if let (Expr::Ident(v), Some(c)) = (l.as_ref(), exact_u32(r)) {
                     if c >= 1 {
@@ -306,8 +402,28 @@ impl GuardEnv {
     }
 }
 
+fn stmts_have_if(stmts: &[Stmt]) -> bool {
+    use rcgjs_object::jsast::TryVisit;
+    use std::ops::ControlFlow;
+    struct Finder;
+    impl TryVisit for Finder {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+            match stmt {
+                Stmt::If(..) => ControlFlow::Break(()),
+                Stmt::FunctionDecl { .. } => ControlFlow::Continue(()),
+                _ => jsast::try_walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+    }
+    Finder.visit_stmts(stmts).is_break()
+}
+
 pub(in super::super) fn eliminate_dominated_guards(stmts: &mut Vec<Stmt>) {
-    if stmts_have_mutating_nested_fn(stmts) {
+    if !stmts_have_if(stmts) || stmts_have_mutating_nested_fn(stmts) {
         return;
     }
     let mut env = GuardEnv::default();
@@ -344,12 +460,12 @@ fn apply_guard_expr_step(expr: &Expr, env: &mut GuardEnv) {
                 }
                 if let Some((a, b)) = lt_pair {
                     if !a.mentions_ident(&dst) && !b.mentions_ident(&dst) {
-                        env.bool_lt_def.insert(dst.clone(), (a, b));
+                        env.insert_bool_lt(dst.clone(), (a, b));
                     }
                 }
                 if let Some(ak) = alias_key {
                     if !ak.mentions_ident(&dst) {
-                        env.expr_alias.insert(dst, ak);
+                        env.insert_alias(dst, ak);
                     }
                 }
             } else {
@@ -396,7 +512,83 @@ fn apply_guard_decl(name: &str, init: Option<&Expr>, env: &mut GuardEnv) {
     }
     if let Some(ak) = alias_key {
         if !ak.mentions_ident(name) {
-            env.expr_alias.insert(name.to_owned(), ak);
+            env.insert_alias(name.to_owned(), ak);
+        }
+    }
+}
+
+fn elim_guards_in_if(
+    cond: &Expr,
+    then_b: &mut Vec<Stmt>,
+    else_b: Option<&mut Vec<Stmt>>,
+    env: &mut GuardEnv,
+) {
+    if expr_has_non_panic_call(cond) {
+        env.invalidate_members();
+    }
+    let mut cond_written = HashSet::new();
+    collect_written_idents_expr(cond, &mut cond_written);
+    for w in cond_written {
+        env.invalidate(&w);
+    }
+    let then_diverges = stmts_definitely_diverge(then_b);
+
+    if let Some(eb) = else_b {
+        let else_diverges = stmts_definitely_diverge(eb);
+        if else_diverges && !then_diverges {
+            // Only `then_b` survives to the fall-through; run `eb` on a clone only if it
+            // contains nested `if` guards, then update `env` in-place through `then_b`.
+            if stmts_have_if(eb) {
+                let mut else_env = env.clone();
+                else_env.record_cond_false(cond);
+                elim_guards_in_block(eb, &mut else_env);
+            }
+            env.record_cond_true(cond);
+            elim_guards_in_block(then_b, env);
+        } else if then_diverges && !else_diverges {
+            // Only `eb` survives to the fall-through.
+            if stmts_have_if(then_b) {
+                let mut then_env = env.clone();
+                then_env.record_cond_true(cond);
+                elim_guards_in_block(then_b, &mut then_env);
+            }
+            env.record_cond_false(cond);
+            elim_guards_in_block(eb, env);
+        } else {
+            if stmts_have_if(then_b) {
+                let mut then_env = env.clone();
+                then_env.record_cond_true(cond);
+                elim_guards_in_block(then_b, &mut then_env);
+            }
+            if stmts_have_if(eb) {
+                let mut else_env = env.clone();
+                else_env.record_cond_false(cond);
+                elim_guards_in_block(eb, &mut else_env);
+            }
+            env.invalidate_members();
+            let mut written = HashSet::new();
+            collect_written_idents_stmts(then_b, &mut written, true);
+            collect_written_idents_stmts(eb, &mut written, true);
+            for w in written {
+                env.invalidate(&w);
+            }
+        }
+    } else {
+        if stmts_have_if(then_b) {
+            let mut then_env = env.clone();
+            then_env.record_cond_true(cond);
+            elim_guards_in_block(then_b, &mut then_env);
+        }
+        if then_diverges {
+            // Cold diverging guard `if (cond) { panic; }` fell through: `!cond` holds!
+            env.record_cond_false(cond);
+        } else {
+            env.invalidate_members();
+            let mut written = HashSet::new();
+            collect_written_idents_stmts(then_b, &mut written, true);
+            for w in written {
+                env.invalidate(&w);
+            }
         }
     }
 }
@@ -428,11 +620,13 @@ fn elim_guards_in_block(stmts: &mut Vec<Stmt>, env: &mut GuardEnv) {
             for w in written {
                 env.invalidate(&w);
             }
-            let mut b_env = env.clone();
-            if let Some(cond) = lp.cond.as_deref() {
-                b_env.record_cond_true(cond);
+            if stmts_have_if(lp.body) {
+                let mut b_env = env.clone();
+                if let Some(cond) = lp.cond.as_deref() {
+                    b_env.record_cond_true(cond);
+                }
+                elim_guards_in_block(lp.body, &mut b_env);
             }
-            elim_guards_in_block(lp.body, &mut b_env);
             i += 1;
             continue;
         }
@@ -465,48 +659,7 @@ fn elim_guards_in_block(stmts: &mut Vec<Stmt>, env: &mut GuardEnv) {
                 }
             }
             Stmt::If(cond, then_b, else_b) => {
-                if expr_has_non_panic_call(cond) {
-                    env.invalidate_members();
-                }
-                let mut cond_written = HashSet::new();
-                collect_written_idents_expr(cond, &mut cond_written);
-                for w in cond_written {
-                    env.invalidate(&w);
-                }
-                let then_diverges = stmts_definitely_diverge(then_b);
-                let mut then_env = env.clone();
-                then_env.record_cond_true(cond);
-                elim_guards_in_block(then_b, &mut then_env);
-
-                if let Some(eb) = else_b {
-                    let else_diverges = stmts_definitely_diverge(eb);
-                    let mut else_env = env.clone();
-                    else_env.record_cond_false(cond);
-                    elim_guards_in_block(eb, &mut else_env);
-                    if else_diverges && !then_diverges {
-                        *env = then_env;
-                    } else if then_diverges && !else_diverges {
-                        *env = else_env;
-                    } else {
-                        env.invalidate_members();
-                        let mut written = HashSet::new();
-                        collect_written_idents_stmts(then_b, &mut written, true);
-                        collect_written_idents_stmts(eb, &mut written, true);
-                        for w in written {
-                            env.invalidate(&w);
-                        }
-                    }
-                } else if then_diverges {
-                    // Cold diverging guard `if (cond) { panic; }` fell through: `!cond` holds!
-                    env.record_cond_false(cond);
-                } else {
-                    env.invalidate_members();
-                    let mut written = HashSet::new();
-                    collect_written_idents_stmts(then_b, &mut written, true);
-                    for w in written {
-                        env.invalidate(&w);
-                    }
-                }
+                elim_guards_in_if(cond, then_b, else_b.as_mut(), env);
             }
             Stmt::Switch(disc, cases) => {
                 env.invalidate_members();
@@ -516,8 +669,10 @@ fn elim_guards_in_block(stmts: &mut Vec<Stmt>, env: &mut GuardEnv) {
                     env.invalidate(w);
                 }
                 for c in cases.iter_mut() {
-                    let mut c_env = env.clone();
-                    elim_guards_in_block(&mut c.body, &mut c_env);
+                    if stmts_have_if(&c.body) {
+                        let mut c_env = env.clone();
+                        elim_guards_in_block(&mut c.body, &mut c_env);
+                    }
                     collect_written_idents_stmts(&c.body, &mut written, true);
                 }
                 for w in written {
@@ -530,8 +685,10 @@ fn elim_guards_in_block(stmts: &mut Vec<Stmt>, env: &mut GuardEnv) {
                     env.invalidate_members();
                     let mut written = HashSet::new();
                     collect_written_idents_stmts(b, &mut written, false);
-                    let mut b_env = env.clone();
-                    elim_guards_in_block(b, &mut b_env);
+                    if stmts_have_if(b) {
+                        let mut b_env = env.clone();
+                        elim_guards_in_block(b, &mut b_env);
+                    }
                     for w in written {
                         env.invalidate(&w);
                     }
@@ -552,13 +709,17 @@ fn elim_guards_in_block(stmts: &mut Vec<Stmt>, env: &mut GuardEnv) {
                 let mut written = HashSet::new();
                 collect_written_idents_stmts(body, &mut written, false);
                 collect_written_idents_stmts(handler, &mut written, false);
-                let mut b_env = env.clone();
-                elim_guards_in_block(body, &mut b_env);
+                if stmts_have_if(body) {
+                    let mut b_env = env.clone();
+                    elim_guards_in_block(body, &mut b_env);
+                }
                 for w in written {
                     env.invalidate(&w);
                 }
-                let mut h_env = env.clone();
-                elim_guards_in_block(handler, &mut h_env);
+                if stmts_have_if(handler) {
+                    let mut h_env = env.clone();
+                    elim_guards_in_block(handler, &mut h_env);
+                }
             }
             _ => {}
         }
@@ -594,7 +755,7 @@ impl VersionEnv {
 }
 
 pub(in super::super) fn version_checked_loops(stmts: &mut [Stmt]) {
-    if stmts_have_mutating_nested_fn(stmts) {
+    if !super::util::stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
         return;
     }
     let mut env = VersionEnv::default();
@@ -602,108 +763,131 @@ pub(in super::super) fn version_checked_loops(stmts: &mut [Stmt]) {
 }
 
 fn version_loops_in_block(stmts: &mut [Stmt], env: &mut VersionEnv) {
+    let Some(last_loop) = stmts
+        .iter()
+        .rposition(|s| super::util::stmts_have_loop(std::slice::from_ref(s)))
+    else {
+        return;
+    };
     // Walk statements in order, maintaining `VersionEnv` so inner loops wrapped in
     // `a: { for (;;) { ... } }` inherit pre-loop facts from their enclosing block, while still
     // versioning inner loops first.
     let no_assigned: HashSet<String> = HashSet::new();
-    for i in 0..stmts.len() {
-        let pre_loop_env = env.clone();
-        if let Some(lp) = stmts[i].as_loop_mut() {
-            let mut w = HashSet::new();
-            if let Some(c) = lp.cond.as_deref() {
-                collect_written_idents_expr(c, &mut w);
-            }
-            collect_written_idents_stmts(lp.body, &mut w, true);
-            env.invalidate_all(&w);
-            let mut inner_env = env.clone();
-            version_loops_in_block(lp.body, &mut inner_env);
-        } else {
-            match &mut stmts[i] {
-                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                    let mut rhs_w = HashSet::new();
-                    collect_written_idents_expr(rhs, &mut rhs_w);
-                    env.invalidate_all(&rhs_w);
-                    if let Expr::Ident(id) = lhs.as_ref() {
-                        let id = id.clone();
-                        let mask = extract_bitand_mask(rhs, &no_assigned)
-                            .filter(|m| !expr_reads_ident(m, &id));
-                        let c_val = exact_u32(rhs);
-                        env.invalidate(&id);
-                        if let Some(m) = mask {
-                            env.active_masked.insert(id.clone(), m);
-                        }
-                        if let Some(c) = c_val {
-                            env.active_consts.insert(id, c);
-                        }
-                    } else {
-                        let mut lhs_w = HashSet::new();
-                        collect_written_idents_expr(lhs, &mut lhs_w);
-                        env.invalidate_all(&lhs_w);
-                    }
+    for i in 0..=last_loop {
+        if stmts[i].as_loop().is_some() {
+            let pre_loop_env = env.clone();
+            if let Some(lp) = stmts[i].as_loop_mut() {
+                let mut w = HashSet::new();
+                if let Some(c) = lp.cond.as_deref() {
+                    collect_written_idents_expr(c, &mut w);
                 }
-                Stmt::If(cond, a, b) => {
-                    let mut w = HashSet::new();
-                    collect_written_idents_expr(cond, &mut w);
-                    env.invalidate_all(&w);
+                collect_written_idents_stmts(lp.body, &mut w, true);
+                env.invalidate_all(&w);
+                if super::util::stmts_have_loop(lp.body) {
+                    let mut inner_env = env.clone();
+                    version_loops_in_block(lp.body, &mut inner_env);
+                }
+            }
+            if let Some(versioned) = try_version_loop_at(stmts, i, &pre_loop_env) {
+                stmts[i] = versioned;
+            }
+            continue;
+        }
+        match &mut stmts[i] {
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                let mut rhs_w = HashSet::new();
+                collect_written_idents_expr(rhs, &mut rhs_w);
+                env.invalidate_all(&rhs_w);
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    let id = id.clone();
+                    let mask = extract_bitand_mask(rhs, &no_assigned)
+                        .filter(|m| !expr_reads_ident(m, &id));
+                    let c_val = exact_u32(rhs);
+                    env.invalidate(&id);
+                    if let Some(m) = mask {
+                        env.active_masked.insert(id.clone(), m);
+                    }
+                    if let Some(c) = c_val {
+                        env.active_consts.insert(id, c);
+                    }
+                } else {
+                    let mut lhs_w = HashSet::new();
+                    collect_written_idents_expr(lhs, &mut lhs_w);
+                    env.invalidate_all(&lhs_w);
+                }
+            }
+            Stmt::If(cond, a, b) => {
+                let mut w = HashSet::new();
+                collect_written_idents_expr(cond, &mut w);
+                env.invalidate_all(&w);
+                if super::util::stmts_have_loop(a) {
                     let mut a_env = env.clone();
                     version_loops_in_block(a, &mut a_env);
-                    collect_written_idents_stmts(a, &mut w, true);
-                    if let Some(b) = b {
+                }
+                collect_written_idents_stmts(a, &mut w, true);
+                if let Some(b) = b {
+                    if super::util::stmts_have_loop(b) {
                         let mut b_env = env.clone();
                         version_loops_in_block(b, &mut b_env);
-                        collect_written_idents_stmts(b, &mut w, true);
                     }
-                    env.invalidate_all(&w);
+                    collect_written_idents_stmts(b, &mut w, true);
                 }
-                Stmt::Switch(disc, cases) => {
-                    let mut w = HashSet::new();
-                    collect_written_idents_expr(disc, &mut w);
-                    env.invalidate_all(&w);
-                    for c in cases {
+                env.invalidate_all(&w);
+            }
+            Stmt::Switch(disc, cases) => {
+                let mut w = HashSet::new();
+                collect_written_idents_expr(disc, &mut w);
+                env.invalidate_all(&w);
+                for c in cases {
+                    if super::util::stmts_have_loop(&c.body) {
                         let mut c_env = env.clone();
                         version_loops_in_block(&mut c.body, &mut c_env);
-                        collect_written_idents_stmts(&c.body, &mut w, true);
                     }
-                    env.invalidate_all(&w);
+                    collect_written_idents_stmts(&c.body, &mut w, true);
                 }
-                Stmt::Block(b) => version_loops_in_block(b, env),
-                Stmt::Labeled(_, inner) => match inner.as_mut() {
-                    Stmt::Block(b) => {
-                        let mut w = HashSet::new();
-                        collect_written_idents_stmts(b, &mut w, false);
+                env.invalidate_all(&w);
+            }
+            Stmt::Block(b) => version_loops_in_block(b, env),
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) => {
+                    let mut w = HashSet::new();
+                    collect_written_idents_stmts(b, &mut w, false);
+                    if super::util::stmts_have_loop(b) {
                         let mut b_env = env.clone();
                         version_loops_in_block(b, &mut b_env);
-                        env.invalidate_all(&w);
                     }
-                    other => {
-                        let mut inner_env = env.clone();
-                        version_loops_in_block(std::slice::from_mut(other), &mut inner_env);
-                        let mut w = HashSet::new();
-                        collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
-                        env.invalidate_all(&w);
-                    }
-                },
-                Stmt::TryCatch { body, handler, .. } => {
-                    let mut b_env = env.clone();
-                    version_loops_in_block(body, &mut b_env);
-                    let mut w = HashSet::new();
-                    collect_written_idents_stmts(body, &mut w, false);
-                    env.invalidate_all(&w);
-                    let mut h_env = env.clone();
-                    version_loops_in_block(handler, &mut h_env);
-                    collect_written_idents_stmts(handler, &mut w, false);
                     env.invalidate_all(&w);
                 }
                 other => {
+                    if super::util::stmts_have_loop(std::slice::from_ref(other)) {
+                        let mut inner_env = env.clone();
+                        version_loops_in_block(std::slice::from_mut(other), &mut inner_env);
+                    }
                     let mut w = HashSet::new();
                     collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
                     env.invalidate_all(&w);
                 }
+            },
+            Stmt::TryCatch { body, handler, .. } => {
+                if super::util::stmts_have_loop(body) {
+                    let mut b_env = env.clone();
+                    version_loops_in_block(body, &mut b_env);
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_stmts(body, &mut w, false);
+                env.invalidate_all(&w);
+                if super::util::stmts_have_loop(handler) {
+                    let mut h_env = env.clone();
+                    version_loops_in_block(handler, &mut h_env);
+                }
+                collect_written_idents_stmts(handler, &mut w, false);
+                env.invalidate_all(&w);
             }
-        }
-
-        if let Some(versioned) = try_version_loop_at(stmts, i, &pre_loop_env) {
-            stmts[i] = versioned;
+            other => {
+                let mut w = HashSet::new();
+                collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
+                env.invalidate_all(&w);
+            }
         }
     }
 }

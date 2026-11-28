@@ -41,41 +41,77 @@ pub(super) fn run_local_passes(
     local_names: &mut HashSet<String>,
     cfg: LocalOptConfig,
 ) {
+    let _scope = crate::profile::scope("fn_opt.local_total");
     if cfg.ast_dce {
         let uninit_locals: HashSet<String> = declarations
             .iter()
             .filter(|(_, init)| init.is_none())
             .map(|(name, _)| name.clone())
             .collect();
-        misc::collapse_ephemeral_rt_box_deref(body, &uninit_locals);
-        misc::eliminate_dead_local_writes(body, local_names);
-        misc::fuse_local_bytes_str_with(body, &uninit_locals, cfg.needs_byte_slice_ref);
-        slice_cse::fold_zero_offset_arith(body, &uninit_locals);
-        slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
-        misc::eliminate_dead_local_writes(body, local_names);
-        slot_fold::fold_sfp_deref_only(body, &uninit_locals);
+        crate::profile::time("fn_opt.ephemeral_box", || {
+            misc::collapse_ephemeral_rt_box_deref(body, &uninit_locals)
+        });
+        crate::profile::time("fn_opt.dead_writes", || {
+            misc::eliminate_dead_local_writes(body, local_names)
+        });
+        crate::profile::time("fn_opt.fuse_bytes_str", || {
+            misc::fuse_local_bytes_str_with(body, &uninit_locals, cfg.needs_byte_slice_ref)
+        });
+        crate::profile::time("fn_opt.zero_offset", || {
+            slice_cse::fold_zero_offset_arith(body, &uninit_locals)
+        });
+        crate::profile::time("fn_opt.slot_derefs", || {
+            slot_fold::fold_offset_slot_derefs(body, &uninit_locals)
+        });
+        crate::profile::time("fn_opt.dead_writes", || {
+            misc::eliminate_dead_local_writes(body, local_names)
+        });
+        crate::profile::time("fn_opt.sfp_deref", || {
+            slot_fold::fold_sfp_deref_only(body, &uninit_locals)
+        });
         if cfg.bstr_enabled {
-            misc::fuse_local_bstr_in_bytes(body, &uninit_locals);
+            crate::profile::time("fn_opt.fuse_bstr_in", || {
+                misc::fuse_local_bstr_in_bytes(body, &uninit_locals)
+            });
         }
         if cfg.cse_slice_loads {
-            slice_cse::cse_slice_loads(body, declarations, local_names);
+            crate::profile::time("fn_opt.cse_slice", || {
+                slice_cse::cse_slice_loads(body, declarations, local_names)
+            });
         }
-        misc::eliminate_dead_local_writes(body, local_names);
-        misc::unbox_single_slot_array_locals(body, declarations);
+        crate::profile::time("fn_opt.dead_writes", || {
+            misc::eliminate_dead_local_writes(body, local_names)
+        });
+        crate::profile::time("fn_opt.unbox_slot_arr", || {
+            misc::unbox_single_slot_array_locals(body, declarations)
+        });
     }
     if cfg.bstr_enabled {
-        misc::fold_bstr_in_bytes_stmts(body);
+        crate::profile::time("fn_opt.fold_bstr_in", || {
+            misc::fold_bstr_in_bytes_stmts(body)
+        });
     }
 }
 
 /// Runs post-SROA slot/offset/dead-write cleanup passes inside [`super::function::finish`].
 pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
+    let _scope = crate::profile::scope("fn_opt.post_sroa_total");
     let (local_names, uninit_locals) = collect_fn_locals(params, body);
-    slice_cse::fold_zero_offset_arith(body, &uninit_locals);
-    slot_fold::fold_offset_slot_derefs(body, &uninit_locals);
-    misc::eliminate_dead_local_writes(body, &local_names);
-    slot_fold::fold_sfp_deref_only(body, &uninit_locals);
-    misc::eliminate_dead_local_writes(body, &local_names);
+    crate::profile::time("fn_opt.zero_offset", || {
+        slice_cse::fold_zero_offset_arith(body, &uninit_locals)
+    });
+    crate::profile::time("fn_opt.slot_derefs", || {
+        slot_fold::fold_offset_slot_derefs(body, &uninit_locals)
+    });
+    crate::profile::time("fn_opt.dead_writes", || {
+        misc::eliminate_dead_local_writes(body, &local_names)
+    });
+    crate::profile::time("fn_opt.sfp_deref", || {
+        slot_fold::fold_sfp_deref_only(body, &uninit_locals)
+    });
+    crate::profile::time("fn_opt.dead_writes", || {
+        misc::eliminate_dead_local_writes(body, &local_names)
+    });
 }
 
 /// Runs final zero-offset and dead-write cleanup after `ReleaseSpeed` post-optimizations inside

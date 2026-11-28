@@ -81,8 +81,12 @@ pub fn lower_item(input: &LowerInput<'_>, func: &Func) -> Result<MeasuredItem, D
         ..*input
     };
     let mut stats = OptStats::default();
-    crate::opt::optimize_for_probe(&mut func, input.table, input.interns, &opts, &mut stats)?;
-    let lowered = crate::lower::lower_func(&input, &func)?;
+    crate::profile::time("cost.opt_probe", || {
+        crate::opt::optimize_for_probe(&mut func, input.table, input.interns, &opts, &mut stats)
+    })?;
+    let lowered = crate::profile::time("cost.lower_func", || {
+        crate::lower::lower_func(&input, &func)
+    })?;
     let alloc_term = Cost::new(&opts).alloc_term(&JsAllocSites::of(&lowered.decl));
     Ok(MeasuredItem {
         lowered,
@@ -98,11 +102,11 @@ pub fn measure_inline_item(
 ) -> Option<(u64, BTreeSet<crate::item::JsName>)> {
     crate::profile::bump(crate::profile::Counter::LowerInline);
     let measured = lower_item(input, func).ok()?;
-    let compact = compact_decl(&measured.lowered.decl);
-    Some((
-        crate::minify::apply_renames(&compact, renames).len() as u64,
-        measured.lowered.refs,
-    ))
+    let bytes = crate::profile::time("cost.compact_rename", || {
+        let compact = compact_decl(&measured.lowered.decl);
+        crate::minify::apply_renames(&compact, renames).len() as u64
+    });
+    Some((bytes, measured.lowered.refs))
 }
 
 fn compact_decl(decl: &jsast::Stmt) -> String {

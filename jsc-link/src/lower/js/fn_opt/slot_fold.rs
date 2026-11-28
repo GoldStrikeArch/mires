@@ -17,8 +17,9 @@ use super::super::ast_util;
 trait LocalUsagePolicy: Sized {
     type Usage: Default;
 
-    fn record_write(usage: &mut Self::Usage);
+    fn record_write(usage: &mut Self::Usage, name: &str, rhs: &Expr);
     fn record_other_use(usage: &mut Self::Usage);
+    fn record_closure_use(_usage: &mut Self::Usage) {}
     fn try_match_expr(scanner: &mut LocalUsageScanner<'_, Self>, expr: &Expr) -> bool;
     fn try_match_assign_lhs(scanner: &mut LocalUsageScanner<'_, Self>, lhs: &Expr) -> bool;
 }
@@ -42,8 +43,8 @@ impl<'a, P: LocalUsagePolicy> LocalUsageScanner<'a, P> {
         scanner.usage
     }
 
-    fn record_write(&mut self, name: &str) {
-        P::record_write(self.usage.entry(name.to_owned()).or_default());
+    fn record_write(&mut self, name: &str, rhs: &Expr) {
+        P::record_write(self.usage.entry(name.to_owned()).or_default(), name, rhs);
     }
 }
 
@@ -57,18 +58,18 @@ impl<P: LocalUsagePolicy> Visit for LocalUsageScanner<'_, P> {
                 let Expr::Ident(name) = lhs.as_ref() else {
                     unreachable!()
                 };
-                self.record_write(name);
+                self.record_write(name, rhs);
                 self.visit_expr(rhs);
             }
             Stmt::Let(name, Some(init)) if !self.in_closure && self.locals.contains(name) => {
-                self.record_write(name);
+                self.record_write(name, init);
                 self.visit_expr(init);
             }
             Stmt::Lets(decls) => {
                 for (name, init) in decls {
                     if let Some(init) = init {
                         if !self.in_closure && self.locals.contains(name) {
-                            self.record_write(name);
+                            self.record_write(name, init);
                         }
                         self.visit_expr(init);
                     }
@@ -90,7 +91,11 @@ impl<P: LocalUsagePolicy> Visit for LocalUsageScanner<'_, P> {
         }
         match expr {
             Expr::Ident(name) if self.locals.contains(name) => {
-                P::record_other_use(self.usage.entry(name.clone()).or_default());
+                let entry = self.usage.entry(name.clone()).or_default();
+                if self.in_closure {
+                    P::record_closure_use(entry);
+                }
+                P::record_other_use(entry);
             }
             Expr::Assign(lhs, rhs) => {
                 if !self.in_closure && P::try_match_assign_lhs(self, lhs) {
@@ -128,6 +133,7 @@ fn is_v_member<'a>(expr: &'a Expr, prop: &str) -> Option<&'a str> {
 #[derive(Default)]
 struct SlotUsage {
     writes: usize,
+    slot_def_writes: usize,
     slot_derefs: usize,
     other_uses: usize,
 }
@@ -137,8 +143,11 @@ struct SlotUsagePolicy;
 impl LocalUsagePolicy for SlotUsagePolicy {
     type Usage = SlotUsage;
 
-    fn record_write(usage: &mut Self::Usage) {
+    fn record_write(usage: &mut Self::Usage, name: &str, rhs: &Expr) {
         usage.writes += 1;
+        if match_slot_def(name, rhs).is_some() {
+            usage.slot_def_writes += 1;
+        }
     }
 
     fn record_other_use(usage: &mut Self::Usage) {
@@ -641,7 +650,9 @@ pub(in super::super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &H
     let usage = LocalUsageScanner::<SlotUsagePolicy>::scan(body, locals);
     let eligible: HashMap<String, usize> = usage
         .into_iter()
-        .filter(|(_, u)| u.writes == 1 && u.slot_derefs >= 1 && u.other_uses == 0)
+        .filter(|(_, u)| {
+            u.writes == 1 && u.slot_def_writes == 1 && u.slot_derefs >= 1 && u.other_uses == 0
+        })
         .map(|(name, u)| (name, u.slot_derefs))
         .collect();
     if !eligible.is_empty() {
@@ -658,9 +669,11 @@ pub(in super::super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &H
 #[derive(Default)]
 struct SfpUsage {
     writes: usize,
+    sfp_writes: usize,
     index_uses: usize,
     len_reads: usize,
     other_uses: usize,
+    closure_used: bool,
 }
 
 struct SfpUsagePolicy;
@@ -668,12 +681,19 @@ struct SfpUsagePolicy;
 impl LocalUsagePolicy for SfpUsagePolicy {
     type Usage = SfpUsage;
 
-    fn record_write(usage: &mut Self::Usage) {
+    fn record_write(usage: &mut Self::Usage, _name: &str, rhs: &Expr) {
         usage.writes += 1;
+        if match_sfp_call(rhs).is_some() {
+            usage.sfp_writes += 1;
+        }
     }
 
     fn record_other_use(usage: &mut Self::Usage) {
         usage.other_uses += 1;
+    }
+
+    fn record_closure_use(usage: &mut Self::Usage) {
+        usage.closure_used = true;
     }
 
     fn try_match_expr(scanner: &mut LocalUsageScanner<'_, Self>, expr: &Expr) -> bool {
@@ -769,34 +789,25 @@ impl VisitMut for SfpDerefRewriter<'_> {
     fn visit_expr_mut(&mut self, _: &mut Expr) {}
 }
 
-struct VLenReplacer<'a> {
-    var: &'a str,
-    replacement: &'a Expr,
-    count: usize,
+struct VLenMultiReplacer<'a> {
+    active: &'a ActiveSfpLens,
+    folded_len_vars: &'a mut HashSet<String>,
 }
 
-impl VisitMut for VLenReplacer<'_> {
+impl VisitMut for VLenMultiReplacer<'_> {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        if is_v_member(expr, rcgjs_object::ptr::LEN) == Some(self.var) {
-            *expr = self.replacement.clone();
-            self.count += 1;
-            return;
+        if let Some(var) = is_v_member(expr, rcgjs_object::ptr::LEN) {
+            if let Some((replacement, _)) = self.active.get(var) {
+                self.folded_len_vars.insert(var.to_owned());
+                *expr = replacement.clone();
+                return;
+            }
         }
         if matches!(expr, Expr::Arrow(_, _)) {
             return;
         }
         walk_expr_mut(self, expr);
     }
-}
-
-fn replace_v_len_in_expr(expr: &mut Expr, var: &str, replacement: &Expr) -> usize {
-    let mut replacer = VLenReplacer {
-        var,
-        replacement,
-        count: 0,
-    };
-    replacer.visit_expr_mut(expr);
-    replacer.count
 }
 
 type ActiveSfpLens = HashMap<String, (Expr, HashSet<String>)>;
@@ -818,11 +829,14 @@ impl<'a> SfpLenFolder<'a> {
     }
 
     fn replace_active_lens(&mut self, expr: &mut Expr, active: &ActiveSfpLens) {
-        for (var, (len_expr, _)) in active {
-            if replace_v_len_in_expr(expr, var, len_expr) > 0 {
-                self.folded_len_vars.insert(var.clone());
-            }
+        if active.is_empty() {
+            return;
         }
+        let mut replacer = VLenMultiReplacer {
+            active,
+            folded_len_vars: &mut self.folded_len_vars,
+        };
+        replacer.visit_expr_mut(expr);
     }
 
     fn record_binding(&mut self, target: &str, rhs: &Expr, active: &mut ActiveSfpLens) {
@@ -938,7 +952,8 @@ fn propagate_sfp_aliases_in_block(
     sfp_vars: &HashSet<String>,
     single_write_aliases: &HashSet<String>,
     total_mentions: &HashMap<String, usize>,
-) {
+) -> bool {
+    let mut changed = false;
     let mut active_sfp: HashSet<String> = HashSet::new();
     let mut i = 0;
     while i < stmts.len() {
@@ -957,6 +972,7 @@ fn propagate_sfp_aliases_in_block(
                             let to = src.clone();
                             ast_util::rename_ident_stmts(&mut stmts[i + 1..], &from, &to);
                             stmts.remove(i);
+                            changed = true;
                             continue;
                         }
                     }
@@ -965,6 +981,7 @@ fn propagate_sfp_aliases_in_block(
         }
         i += 1;
     }
+    changed
 }
 
 /// Propagates single-assignment aliases of `__rt.sfp` locals (`_3 = $v12`) inside straight-line
@@ -972,25 +989,32 @@ fn propagate_sfp_aliases_in_block(
 /// it cannot carry across a loop back-edge) and neither `_3` nor `$v12` is reassigned or
 /// captured by a closure. This exposes `slice::Iter` (`_3 = $v12; _3$2 = $v12.len; ... _3.buf[...]`)
 /// directly to [`SfpLenFolder`] and [`SfpDerefRewriter`].
-fn propagate_sfp_aliases(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
-    let usage = LocalUsageScanner::<SfpUsagePolicy>::scan(body, locals);
+fn propagate_sfp_aliases(body: &mut Vec<Stmt>, usage: &HashMap<String, SfpUsage>) -> bool {
     let sfp_vars: HashSet<String> = usage
         .iter()
-        .filter(|(name, u)| u.writes == 1 && !ast_util::has_closure_use(body, name))
+        .filter(|(name, u)| {
+            u.writes == 1
+                && u.sfp_writes == 1
+                && !(u.closure_used && ast_util::has_closure_use(body, name))
+        })
         .map(|(name, _)| name.clone())
         .collect();
+    if sfp_vars.is_empty() {
+        return false;
+    }
     let single_write_aliases: HashSet<String> = usage
         .iter()
         .filter(|(name, u)| {
             u.writes == 1
+                && u.sfp_writes == 0
                 && (u.index_uses > 0 || u.len_reads > 0)
                 && u.other_uses == 0
-                && !ast_util::has_closure_use(body, name)
+                && !(u.closure_used && ast_util::has_closure_use(body, name))
         })
         .map(|(name, _)| name.clone())
         .collect();
-    if single_write_aliases.is_empty() || sfp_vars.is_empty() {
-        return;
+    if single_write_aliases.is_empty() {
+        return false;
     }
     let mut total_mentions: HashMap<String, usize> = HashMap::new();
     for stmt in body.iter() {
@@ -1000,9 +1024,16 @@ fn propagate_sfp_aliases(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
             }
         });
     }
+    let mut changed = false;
     ast_util::visit_local_blocks_mut(body, true, |stmts| {
-        propagate_sfp_aliases_in_block(stmts, &sfp_vars, &single_write_aliases, &total_mentions);
+        changed |= propagate_sfp_aliases_in_block(
+            stmts,
+            &sfp_vars,
+            &single_write_aliases,
+            &total_mentions,
+        );
     });
+    changed
 }
 
 /// Eliminates `__rt.sfp(ptr, len)` allocations on single-assignment locals whose only observable
@@ -1015,13 +1046,22 @@ fn propagate_sfp_aliases(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
 /// `{ buf, off, len }` allocation — including on empty slices (`len == 0`) where `ptr` is a
 /// dangling integer that the loop never dereferences.
 pub(in super::super) fn fold_sfp_deref_only(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
-    propagate_sfp_aliases(body, locals);
-
     let mut usage = LocalUsageScanner::<SfpUsagePolicy>::scan(body, locals);
+    if usage.values().all(|u| u.sfp_writes == 0) {
+        return;
+    }
+    if propagate_sfp_aliases(body, &usage) {
+        usage = LocalUsageScanner::<SfpUsagePolicy>::scan(body, locals);
+    }
+
     let len_candidates: HashSet<String> = usage
         .iter()
         .filter(|(_, u)| {
-            u.writes == 1 && u.index_uses >= 1 && u.len_reads >= 1 && u.other_uses == 0
+            u.writes == 1
+                && u.sfp_writes == 1
+                && u.index_uses >= 1
+                && u.len_reads >= 1
+                && u.other_uses == 0
         })
         .map(|(name, _)| name.clone())
         .collect();
@@ -1036,7 +1076,11 @@ pub(in super::super) fn fold_sfp_deref_only(body: &mut Vec<Stmt>, locals: &HashS
     let deref_only: HashSet<String> = usage
         .into_iter()
         .filter(|(_, u)| {
-            u.writes == 1 && u.index_uses >= 1 && u.len_reads == 0 && u.other_uses == 0
+            u.writes == 1
+                && u.sfp_writes == 1
+                && u.index_uses >= 1
+                && u.len_reads == 0
+                && u.other_uses == 0
         })
         .map(|(name, _)| name)
         .collect();

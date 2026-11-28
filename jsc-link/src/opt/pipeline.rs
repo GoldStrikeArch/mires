@@ -274,13 +274,19 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
     // per-field parameters are deleted wherever nothing varies.
     for _ in 0..3 {
         let mut round = false;
-        if runs_pea && super::partial_escape::promote_cell_borrows(func, table) {
+        if runs_pea
+            && crate::profile::time("opt.promote_cell", || {
+                super::partial_escape::promote_cell_borrows(func, table)
+            })
+        {
             stats.sroa_changed = true;
             round = true;
             verified(func, table, "sroa")?;
         }
         if runs_dce {
-            let changed = dce::run_with(func, table, &dce_options, &mut witnesses);
+            let changed = crate::profile::time("opt.dce", || {
+                dce::run_with(func, table, &dce_options, &mut witnesses)
+            });
             stats.ast_dce_changed |= changed;
             round |= changed;
             if changed {
@@ -288,12 +294,16 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
             }
         }
         if runs_pea {
-            let pea = super::partial_escape::run(func, table);
+            let pea = crate::profile::time("opt.pea", || super::partial_escape::run(func, table));
             stats.pea.objects += pea.objects;
             stats.pea.scalarized += pea.scalarized;
             stats.pea.escaped += pea.escaped;
             stats.pea.params_added += pea.params_added;
-            if pea.scalarized > 0 || super::partial_escape::unbox_cells(func, table) {
+            if pea.scalarized > 0
+                || crate::profile::time("opt.unbox_cells", || {
+                    super::partial_escape::unbox_cells(func, table)
+                })
+            {
                 stats.sroa_changed = true;
                 round = true;
                 verified(func, table, "sroa")?;
@@ -327,8 +337,9 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
     }
 
     if opts.analyzes(OptimizerPass::AstDce) && passes.range {
-        let range =
-            range::run_with_interns_and_facts(func, table, interns, cx.facts, &mut witnesses);
+        let range = crate::profile::time("opt.range", || {
+            range::run_with_interns_and_facts(func, table, interns, cx.facts, &mut witnesses)
+        });
         if range.changed() {
             stats.range_changed = true;
             stats.asserts_removed += range.asserts_removed;
@@ -458,13 +469,15 @@ fn corrupt(witnesses: &mut [Witness], target: &str) {
 /// invent a carrier (it only moves and copies `ValueDef`s), so deriving the policy from the
 /// values keeps the canary while accepting the plan's work.
 fn verified(func: &Func, table: &TypeTable, pass: &str) -> Result<(), Decline> {
-    func.verify_carriers(table, observed_carriers(func))
-        .map_err(|err| {
-            Decline::Lower(LowerDecline::Other {
-                op: OpClass::Region,
-                detail: format!("opt/{pass}: {err}"),
+    crate::profile::time("opt.verify", || {
+        func.verify_carriers(table, observed_carriers(func))
+            .map_err(|err| {
+                Decline::Lower(LowerDecline::Other {
+                    op: OpClass::Region,
+                    detail: format!("opt/{pass}: {err}"),
+                })
             })
-        })
+    })
 }
 
 /// The carriers a function's values actually use: the policy an already-committed function is

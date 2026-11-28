@@ -12,8 +12,8 @@ use super::super::post_opt::alloc_fresh_local;
 use super::unroll::detect_loop_counter;
 use super::util::{
     collect_any_prop_name_writes_expr, collect_any_prop_name_writes_stmts, expr_has_non_panic_call,
-    extract_iter0_then_body_mut, stmts_definitely_exit_loop, stmts_have_mutating_nested_fn,
-    stmts_have_non_panic_call,
+    extract_iter0_then_body_mut, stmts_definitely_exit_loop, stmts_have_loop,
+    stmts_have_mutating_nested_fn, stmts_have_non_panic_call,
 };
 
 #[derive(Clone, Default)]
@@ -104,7 +104,7 @@ pub(in super::super) fn hoist_loop_invariant_props(
     extra_decls: &mut Vec<(String, Option<Expr>)>,
     immutable_slices: &HashSet<String>,
 ) {
-    if stmts_have_mutating_nested_fn(stmts) {
+    if !stmts_have_loop(stmts) || stmts_have_mutating_nested_fn(stmts) {
         return;
     }
     let mut escaped_locals: HashSet<String> = HashSet::new();
@@ -121,10 +121,17 @@ pub(in super::super) fn hoist_loop_invariant_props(
 }
 
 fn hoist_props_in_block(stmts: &mut Vec<Stmt>, cx: &mut HoistPropsCx<'_>, state: &mut LicmState) {
+    let Some(mut last_loop) = stmts
+        .iter()
+        .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
+    else {
+        return;
+    };
     let mut i = 0;
-    while i < stmts.len() {
+    while i <= last_loop {
         if stmts[i].as_loop().is_some() {
             let spliced = hoist_loop_props(stmts, i, cx, state);
+            last_loop += spliced;
             i += spliced + 1;
         } else {
             hoist_props_in_stmt(&mut stmts[i], cx, state);
@@ -154,11 +161,15 @@ fn hoist_props_if(
     state: &mut LicmState,
 ) {
     state.record_unconditional_expr(cond);
-    let mut a_st = state.clone();
-    hoist_props_in_block(a, cx, &mut a_st);
+    if stmts_have_loop(a) {
+        let mut a_st = state.clone();
+        hoist_props_in_block(a, cx, &mut a_st);
+    }
     if let Some(b) = b {
-        let mut b_st = state.clone();
-        hoist_props_in_block(b, cx, &mut b_st);
+        if stmts_have_loop(b) {
+            let mut b_st = state.clone();
+            hoist_props_in_block(b, cx, &mut b_st);
+        }
     }
     let mut written = HashSet::new();
     let mut prop_w = HashSet::new();
@@ -184,8 +195,10 @@ fn hoist_props_switch(
     let mut prop_w = HashSet::new();
     let mut has_call = false;
     for c in cases.iter_mut() {
-        let mut c_st = state.clone();
-        hoist_props_in_block(&mut c.body, cx, &mut c_st);
+        if stmts_have_loop(&c.body) {
+            let mut c_st = state.clone();
+            hoist_props_in_block(&mut c.body, cx, &mut c_st);
+        }
         collect_written_idents_stmts(&c.body, &mut written, true);
         collect_any_prop_name_writes_stmts(&c.body, &mut prop_w);
         has_call |= stmts_have_non_panic_call(&c.body);
@@ -199,13 +212,17 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
         Stmt::Switch(disc, cases) => hoist_props_switch(disc, cases, cx, state),
         Stmt::Block(b) => hoist_props_in_block(b, cx, state),
         Stmt::TryCatch { body, handler, .. } => {
-            let mut b_st = state.clone();
-            hoist_props_in_block(body, cx, &mut b_st);
+            if stmts_have_loop(body) {
+                let mut b_st = state.clone();
+                hoist_props_in_block(body, cx, &mut b_st);
+            }
             let mut written = HashSet::new();
             collect_written_idents_stmts(body, &mut written, false);
             state.invalidate_effects(written, std::iter::empty(), true);
-            let mut h_st = state.clone();
-            hoist_props_in_block(handler, cx, &mut h_st);
+            if stmts_have_loop(handler) {
+                let mut h_st = state.clone();
+                hoist_props_in_block(handler, cx, &mut h_st);
+            }
             let mut h_written = HashSet::new();
             collect_written_idents_stmts(handler, &mut h_written, false);
             state.invalidate_effects(h_written, std::iter::empty(), true);
@@ -217,8 +234,10 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
                 collect_written_idents_stmts(b, &mut written, false);
                 collect_any_prop_name_writes_stmts(b, &mut prop_w);
                 let has_call = stmts_have_non_panic_call(b);
-                let mut b_st = state.clone();
-                hoist_props_in_block(b, cx, &mut b_st);
+                if stmts_have_loop(b) {
+                    let mut b_st = state.clone();
+                    hoist_props_in_block(b, cx, &mut b_st);
+                }
                 state.invalidate_effects(written, prop_w, has_call);
             }
             Stmt::Switch(disc, cases) => hoist_props_switch(disc, cases, cx, state),

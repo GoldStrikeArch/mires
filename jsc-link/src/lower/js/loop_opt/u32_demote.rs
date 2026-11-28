@@ -43,6 +43,7 @@ pub(in super::super) fn demote_bitexact_u32_wraps(body: &mut [Stmt], params: &[S
 struct ArrAssignScan {
     arr_only: HashSet<String>,
     non_arr: HashSet<String>,
+    has_ushr_zero: bool,
 }
 
 impl ArrAssignScan {
@@ -96,6 +97,9 @@ impl Visit for ArrAssignScan {
         if matches!(expr, Expr::Arrow(..)) {
             return;
         }
+        if matches!(expr, Expr::Binary(BinOp::UShr, _, r) if exact_i32(r) == Some(0)) {
+            self.has_ushr_zero = true;
+        }
         jsast::walk_expr(self, expr);
     }
 }
@@ -113,6 +117,9 @@ fn collect_demote_candidates(
 
     let mut arr_scan = ArrAssignScan::default();
     arr_scan.visit_stmts(body);
+    if !arr_scan.has_ushr_zero {
+        return None;
+    }
 
     let FunctionSafetyScan {
         decl_counts,
@@ -122,6 +129,7 @@ fn collect_demote_candidates(
     let ArrAssignScan {
         arr_only: arr_only_assigned,
         non_arr: non_arr_assigned,
+        ..
     } = arr_scan;
 
     let mut var_cands: HashSet<String> = HashSet::new();

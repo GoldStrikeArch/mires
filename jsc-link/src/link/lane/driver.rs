@@ -25,7 +25,7 @@ use crate::plan::enum_repr::EnumReprPlan;
 use crate::plan::native_types::{NativeBody, ReprOutcome};
 use crate::plan::soa_vec::SoaPlan;
 
-use super::o_group::{merge_o_stats, o_group, o_group_with_mode};
+use super::o_group::{merge_o_stats, o_group, o_group_with_cache, OGroupCache};
 use super::report::{LaneDisposition, LaneOutcome, LaneRun, OGroup, Passes};
 
 /// Lowers every promoted reachable item in `table` from its JIR-S body, in place.
@@ -230,12 +230,15 @@ impl<'a> LaneDriver<'a> {
         }
     }
 
-    fn run_o_if_enabled(&mut self, funcs: &mut BTreeMap<JsName, Result<Func, Decline>>) -> OGroup {
+    fn run_o_if_enabled(
+        &mut self,
+        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    ) -> (OGroup, Option<OGroupCache>) {
         if self.opts.analyzes(OptimizerPass::AstDce) {
             let ctx = self.indexes.ctx();
             o_group(self.table, funcs, &ctx, &self.live)
         } else {
-            OGroup::default()
+            (OGroup::default(), None)
         }
     }
 
@@ -345,7 +348,7 @@ impl<'a> LaneDriver<'a> {
         } else {
             stage_a.pristine_funcs.clone()
         };
-        let mut o_stats =
+        let (mut o_stats, mut o_cache) =
             crate::profile::time("lane.O", || self.run_o_if_enabled(&mut planned_funcs));
         let (byte_views, heap) = refresh_heap_analyses(
             self.table,
@@ -391,7 +394,16 @@ impl<'a> LaneDriver<'a> {
         let mut planning_table = self.table.clone();
         let emitting_plans = self.opts.optimizer == OptimizerMode::On;
         if self.opts.analyzes(OptimizerPass::AstDce) {
-            crate::opt::prune_drops::run(&planning_table, &mut planned_funcs, &self.indexes.heap);
+            let pruned_drops = crate::profile::time("lane.B1.prune_drops", || {
+                crate::opt::prune_drops::run(
+                    &planning_table,
+                    &mut planned_funcs,
+                    &self.indexes.heap,
+                )
+            });
+            if let Some(cache) = o_cache.as_mut() {
+                cache.mark_dirty(pruned_drops);
+            }
             let mut excluded: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
             for name in planned_repr.bodies.keys() {
                 if let Some(entry) = planned_funcs.remove(name) {
@@ -399,14 +411,21 @@ impl<'a> LaneDriver<'a> {
                 }
             }
             let ctx = self.indexes.ctx();
-            let post_o = o_group_with_mode(
-                &mut planning_table,
+            let post_o = crate::profile::time("lane.O.post_repr", || {
+                o_group_with_cache(
+                    &mut planning_table,
+                    &mut planned_funcs,
+                    &ctx,
+                    &self.live,
+                    true,
+                    &mut o_cache,
+                )
+            });
+            let _ = crate::opt::prune_drops::run(
+                &planning_table,
                 &mut planned_funcs,
-                &ctx,
-                &self.live,
-                true,
+                &self.indexes.heap,
             );
-            crate::opt::prune_drops::run(&planning_table, &mut planned_funcs, &self.indexes.heap);
             planned_funcs.extend(excluded);
             merge_o_stats(&mut o_stats, post_o);
         }
@@ -507,24 +526,21 @@ impl<'a> LaneDriver<'a> {
         let abi_applied = self.opts.applies(OptimizerPass::Sroa);
         if !plan.is_empty() {
             let _scope = crate::profile::scope("lane.B2.physical");
-            let mut reuse = crate::plan::lowering_reuse::Reuse::physical();
             let ctx = self.indexes.ctx();
-            let (selected, _) = crate::plan::physical_cost::evaluate_groups(
+            let evaluator = std::cell::RefCell::new(PhysicalEvaluator::new(
+                &stage_b1.planning_table,
+                &stage_b1.planned_funcs,
+                &ctx,
+                stage_b1.planned_has_native_map,
+            ));
+            let (selected, _) = crate::plan::physical_cost::evaluate_groups_with_screen(
                 &stage_b1.planning_table,
                 &stage_b1.planned_funcs,
                 &plan,
                 self.opts,
                 abi_applied,
-                |candidate| {
-                    physical_program_metrics(
-                        &stage_b1.planning_table,
-                        &stage_b1.planned_funcs,
-                        candidate,
-                        &ctx,
-                        stage_b1.planned_has_native_map,
-                        &mut reuse,
-                    )
-                },
+                |candidate| evaluator.borrow_mut().measure_exact(candidate),
+                Some(|candidate: &AbiPlan| evaluator.borrow_mut().screen_local(candidate)),
             );
             plan = selected;
         }
@@ -781,13 +797,20 @@ impl<'a> LaneDriver<'a> {
         // The O group re-runs on the pristine table and Funcs (both `run_o` and `post_o`,
         // matching a plan-less run), so the retried program is byte-identical to
         // `js-jir-flat-abi=off`.
-        stage_b1.o_stats = self.run_o_if_enabled(&mut funcs);
+        let (retry_o, mut retry_cache) = self.run_o_if_enabled(&mut funcs);
+        stage_b1.o_stats = retry_o;
         stage_b1.work_table = self.table.clone();
         let emitting_plans = self.opts.optimizer == OptimizerMode::On;
         if emitting_plans && self.opts.analyzes(OptimizerPass::AstDce) {
             let ctx = self.indexes.ctx();
-            let post_o =
-                o_group_with_mode(&mut stage_b1.work_table, &mut funcs, &ctx, &self.live, true);
+            let post_o = o_group_with_cache(
+                &mut stage_b1.work_table,
+                &mut funcs,
+                &ctx,
+                &self.live,
+                true,
+                &mut retry_cache,
+            );
             merge_o_stats(&mut stage_b1.o_stats, post_o);
         }
         let (byte_views, mut heap) = refresh_heap_analyses(
@@ -1346,165 +1369,420 @@ fn lower_input_with_retargets<'a>(
     })
 }
 
-/// Builds the exact compact program for one physical ABI label vector.
-///
-/// `reuse` hands back the lowering of every function the trial provably leaves at its neutral
-/// input (`plan::lowering_reuse`); everything after the per-item lowering runs over the whole
-/// program.
-fn physical_program_metrics(
-    source_table: &BTreeMap<JsName, LinkItem>,
-    source_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
-    abi: &AbiPlan,
-    ctx: &Ctx<'_>,
+type LoweringOverlay = BTreeMap<JsName, Arc<crate::plan::lowering_reuse::Lowering>>;
+
+/// Baseline snapshot captured on the empty-ABI trial so later trials clone neither untouched
+/// `Func` bodies nor heavy JIR metadata (`Body`/`OriginTable`).
+struct PhysicalBaseline {
+    /// Baseline link table with neutral `js`/`refs` installed and heavy JIR bodies cleared.
+    table: BTreeMap<JsName, LinkItem>,
+    /// Neutral lowered declarations shared via `Arc` (zero cloning on reuse).
+    lowerings: LoweringOverlay,
+    /// Baseline reachable item names (for fast local-delta screening).
+    reachable: BTreeSet<JsName>,
+    /// Baseline transitively loop-called items (for fast local-delta screening).
+    hot_items: BTreeSet<JsName>,
+}
+
+/// Incremental physical ABI cost evaluator backing both exact whole-program measurements and fast
+/// local-delta pre-screening over a single `evaluate_groups_with_screen` run.
+struct PhysicalEvaluator<'a> {
+    source_table: &'a BTreeMap<JsName, LinkItem>,
+    source_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+    ctx: &'a Ctx<'a>,
     has_native_map: bool,
-    reuse: &mut crate::plan::lowering_reuse::Reuse,
-) -> Option<crate::plan::physical_cost::ProgramMetrics> {
-    crate::profile::bump(crate::profile::Counter::TrialPhysical);
-    reuse.begin_trial(source_table, source_funcs, ctx.opts);
-    let mut opts = ctx.opts.clone();
-    opts.optimizer = OptimizerMode::On;
-    opts.minify = crate::opts::MinifyMode::All;
-    let measured_ctx = Ctx {
-        opts: &opts,
-        items: ctx.items,
-        drop_glue: ctx.drop_glue,
-        vtables: ctx.vtables,
-        byte_views: ctx.byte_views,
-        heap: ctx.heap,
-    };
-    let mut table = source_table.clone();
-    let mut funcs = source_funcs.clone();
-    abi.install_clones(&mut table, &mut funcs);
-    abi.rewrite(&mut funcs, &table);
+    opts: Opts,
+    reuse: crate::plan::lowering_reuse::Reuse,
+    baseline: Option<PhysicalBaseline>,
+}
 
-    let mut lowered = Vec::new();
-    let mut allocation_terms: BTreeMap<JsName, (u64, u64, u64)> = BTreeMap::new();
-    let mut direct_calls: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
-    let mut loop_calls: BTreeMap<JsName, BTreeSet<JsName>> = BTreeMap::new();
-    for (name, entry) in &funcs {
-        let Ok(func) = entry else {
-            if abi.touches(name) {
-                return None;
+impl<'a> PhysicalEvaluator<'a> {
+    fn new(
+        source_table: &'a BTreeMap<JsName, LinkItem>,
+        source_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
+        ctx: &'a Ctx<'a>,
+        has_native_map: bool,
+    ) -> Self {
+        let mut opts = ctx.opts.clone();
+        opts.optimizer = OptimizerMode::On;
+        opts.minify = crate::opts::MinifyMode::All;
+        Self {
+            source_table,
+            source_funcs,
+            ctx,
+            has_native_map,
+            opts,
+            reuse: crate::plan::lowering_reuse::Reuse::physical(),
+            baseline: None,
+        }
+    }
+
+    fn measured_ctx<'b>(ctx: &'b Ctx<'b>, opts: &'b Opts) -> Ctx<'b> {
+        Ctx {
+            opts,
+            items: ctx.items,
+            drop_glue: ctx.drop_glue,
+            vtables: ctx.vtables,
+            byte_views: ctx.byte_views,
+            heap: ctx.heap,
+        }
+    }
+
+    /// Lowers only the affected subset + private clones for `abi`, returning `(clone_items, overlay)`.
+    fn lower_affected(
+        &mut self,
+        abi: &AbiPlan,
+        affected: &BTreeSet<JsName>,
+    ) -> Option<(BTreeMap<JsName, LinkItem>, LoweringOverlay)> {
+        let mut clone_items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
+        let mut trial_funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
+        for name in affected {
+            if let Some(entry) = self.source_funcs.get(name) {
+                trial_funcs.insert(name.clone(), entry.clone());
             }
-            continue;
-        };
-        let item = table.get(name)?;
-        let mut input = lower_input_with_retargets(
-            name,
-            item,
-            &measured_ctx,
-            abi.spill_names(),
-            abi.call_retargets(name),
-        )?;
-        // Slice, tagged, and recursive lanes expand in the JavaScript lowerer rather than the
-        // structural JIR rewrite. Exact economics must therefore lower the trial with the trial
-        // ABI, just as the final phase-C pass does, or those candidates price as byte-identical
-        // to the baseline and can never be selected.
-        input.abi = Some(abi);
-        input.nested_clone.map = has_native_map;
-        match reuse.lower_physical(abi, name, &input, func) {
-            Ok(lowering) => {
-                allocation_terms.insert(name.clone(), lowering.alloc);
-                direct_calls.insert(name.clone(), lowering.direct_calls);
-                loop_calls.insert(name.clone(), lowering.loop_calls);
-                lowered.push((name.clone(), lowering.js, lowering.refs));
+        }
+        abi.install_clones_into(
+            self.source_table,
+            self.source_funcs,
+            &mut clone_items,
+            &mut trial_funcs,
+        );
+        abi.rewrite_subset(&mut trial_funcs, self.source_table, &clone_items);
+
+        let measured_ctx = Self::measured_ctx(self.ctx, &self.opts);
+        let mut overlay = BTreeMap::new();
+        for (name, entry) in &trial_funcs {
+            let Ok(func) = entry else {
+                if abi.touches(name) {
+                    return None;
+                }
+                continue;
+            };
+            let item = clone_items
+                .get(name)
+                .or_else(|| self.source_table.get(name))?;
+            let mut input = lower_input_with_retargets(
+                name,
+                item,
+                &measured_ctx,
+                abi.spill_names(),
+                abi.call_retargets(name),
+            )?;
+            input.abi = Some(abi);
+            input.nested_clone.map = self.has_native_map;
+            match self.reuse.lower_physical(abi, name, &input, func) {
+                Ok(lowering) => {
+                    overlay.insert(name.clone(), lowering);
+                }
+                Err(_) if abi.touches(name) => return None,
+                Err(_) => {}
             }
-            Err(_) if abi.touches(name) => return None,
-            Err(_) => {}
         }
+        Some((clone_items, overlay))
     }
 
-    for (name, js, refs) in lowered {
-        let item = table.get_mut(&name)?;
-        item.js = js;
-        item.refs = refs;
-    }
-    for spill in abi.spill_items() {
-        table.insert(spill.name.clone(), spill);
-    }
-    let referenced: BTreeSet<JsName> = table
-        .values()
-        .flat_map(|item| item.refs.iter().cloned())
-        .collect();
-    let existing: BTreeSet<JsName> = table.keys().cloned().collect();
-    for helper in crate::lower::js::i64_pair::needed_helper_items(&referenced, &existing)
-        .into_iter()
-        .chain(crate::lower::js::value::needed_enum_clone_items(
-            &table,
-            &referenced,
-            &existing,
-        ))
-    {
-        if let std::collections::btree_map::Entry::Vacant(slot) = table.entry(helper.name.clone()) {
-            slot.insert(helper);
+    /// Fast uncompressed local-delta screen for one group without cloning the table or running
+    /// whole-program dedup/minify/compression.
+    fn screen_local(&mut self, abi: &AbiPlan) -> Option<crate::plan::physical_cost::LocalDelta> {
+        let affected = self.reuse.affected_source_names(abi)?;
+        self.baseline.as_ref()?;
+        self.reuse
+            .begin_trial(self.source_table, self.source_funcs, self.ctx.opts);
+        let (clone_items, overlay) = self.lower_affected(abi, &affected)?;
+        let baseline = self.baseline.as_ref()?;
+        let weight_alloc = self.opts.weight_alloc;
+
+        let mut delta_min: i64 = abi
+            .spill_items()
+            .iter()
+            .map(|item| item.js.len() as i64)
+            .sum();
+        let mut delta_alloc: i64 = 0;
+        let mut delta_loop_alloc: i64 = 0;
+        let mut delta_alloc_term: i64 = 0;
+        let mut call_graph_changed = false;
+
+        for (name, after) in &overlay {
+            let is_clone = clone_items.contains_key(name);
+            if !is_clone && !baseline.reachable.contains(name) {
+                continue;
+            }
+            let hot = baseline.hot_items.contains(name);
+            let (after_alloc, after_lex_loops, after_lex_term) = after.alloc;
+            let after_eff_loops = if hot { after_alloc } else { after_lex_loops };
+            let after_eff_term =
+                propagated_alloc_term(after_alloc, after_lex_term, hot, weight_alloc);
+            delta_min += after.js.len() as i64;
+            delta_alloc += after_alloc as i64;
+            delta_loop_alloc += after_eff_loops as i64;
+            delta_alloc_term += after_eff_term as i64;
+
+            if let Some(before) = baseline.lowerings.get(name) {
+                let (before_alloc, before_lex_loops, before_lex_term) = before.alloc;
+                let before_eff_loops = if hot { before_alloc } else { before_lex_loops };
+                let before_eff_term =
+                    propagated_alloc_term(before_alloc, before_lex_term, hot, weight_alloc);
+                delta_min -= before.js.len() as i64;
+                delta_alloc -= before_alloc as i64;
+                delta_loop_alloc -= before_eff_loops as i64;
+                delta_alloc_term -= before_eff_term as i64;
+                if before.direct_calls != after.direct_calls
+                    || before.loop_calls != after.loop_calls
+                {
+                    call_graph_changed = true;
+                }
+            } else if is_clone {
+                call_graph_changed = true;
+            }
         }
+
+        Some(crate::plan::physical_cost::LocalDelta {
+            delta_min,
+            delta_alloc,
+            delta_loop_alloc,
+            delta_alloc_term,
+            call_graph_changed,
+        })
     }
 
-    let mut reachable = crate::plan::native_types::measurement_reach(&table, &opts.roots);
-    if opts.analyzes(OptimizerPass::LinkDedup)
-        && crate::link_dedup::merge_duplicates_for_measurement(
-            &mut table,
-            &reachable,
-            opts.source_map,
-        )
-    {
-        reachable = crate::plan::native_types::measurement_reach(&table, &opts.roots);
-    }
-    let stubs = crate::link::stub_missing(&table, &reachable);
-    let mut items = crate::link::order(&table, &reachable);
-    items.extend(stubs.iter());
-    let (program, _) = write_program(&prologue("physical-cost"), &items);
-    let renames = crate::minify::item_renames(&program, &items);
-    let mut program = crate::minify::apply_renames(&program, &renames);
-    let mut direct = crate::plan::cost::runtime_members(&program);
-    if ctx.byte_views.raw_byte_derefs && !direct.is_empty() {
-        direct.insert("_bv_enable".to_owned());
-    }
-    program.push_str(&crate::plan::cost::helper_program(&direct));
+    /// Builds the exact compact program for one physical ABI label vector.
+    fn measure_exact(
+        &mut self,
+        abi: &AbiPlan,
+    ) -> Option<crate::plan::physical_cost::ProgramMetrics> {
+        crate::profile::bump(crate::profile::Counter::TrialPhysical);
+        self.reuse
+            .begin_trial(self.source_table, self.source_funcs, self.ctx.opts);
 
-    // An allocation in a directly called callee is still loop-carried when the final JavaScript
-    // invokes that callee from a structured loop. Propagate the lexical loop edge through the
-    // final direct-call graph, then count each allocation site once: every site in a hot callee,
-    // otherwise only sites lexically nested in that item's own loops.
-    let mut hot_items = BTreeSet::new();
-    let mut hot_work: Vec<JsName> = reachable
-        .iter()
-        .flat_map(|caller| loop_calls.get(caller).into_iter().flatten().cloned())
-        .collect();
-    while let Some(name) = hot_work.pop() {
-        if !reachable.contains(&name) || !hot_items.insert(name.clone()) {
-            continue;
+        if let Some(affected) = self.reuse.affected_source_names(abi) {
+            if self.baseline.is_some() {
+                let (clone_items, overlay) = self.lower_affected(abi, &affected)?;
+                let baseline = self.baseline.as_ref()?;
+                let mut table = baseline.table.clone();
+                for (name, mut item) in clone_items {
+                    item.jir = Default::default();
+                    table.insert(name, item);
+                }
+                for (name, lowering) in &overlay {
+                    let item = table.get_mut(name)?;
+                    item.js.clone_from(&lowering.js);
+                    item.refs.clone_from(&lowering.refs);
+                }
+                return Some(self.finalize_program_metrics(
+                    table,
+                    abi,
+                    &baseline.lowerings,
+                    Some(&overlay),
+                ));
+            }
         }
-        hot_work.extend(direct_calls.get(&name).into_iter().flatten().cloned());
+
+        // Baseline (empty ABI) or verification mode (`RCGJS_COST_REUSE_VERIFY=1`): lower every func.
+        let mut table = self.source_table.clone();
+        let mut lowerings: BTreeMap<JsName, Arc<crate::plan::lowering_reuse::Lowering>> =
+            BTreeMap::new();
+        let measured_ctx = Self::measured_ctx(self.ctx, &self.opts);
+        if abi.is_empty() {
+            for (name, entry) in self.source_funcs {
+                let Ok(func) = entry else {
+                    continue;
+                };
+                let item = table.get(name)?;
+                let mut input = lower_input_with_retargets(
+                    name,
+                    item,
+                    &measured_ctx,
+                    abi.spill_names(),
+                    abi.call_retargets(name),
+                )?;
+                input.abi = Some(abi);
+                input.nested_clone.map = self.has_native_map;
+                if let Ok(lowering) = self.reuse.lower_physical(abi, name, &input, func) {
+                    lowerings.insert(name.clone(), lowering);
+                }
+            }
+            self.reuse.mark_baseline_populated();
+        } else {
+            let mut funcs = self.source_funcs.clone();
+            abi.install_clones(&mut table, &mut funcs);
+            abi.rewrite(&mut funcs, &table);
+            for (name, entry) in &funcs {
+                let Ok(func) = entry else {
+                    if abi.touches(name) {
+                        return None;
+                    }
+                    continue;
+                };
+                let item = table.get(name)?;
+                let mut input = lower_input_with_retargets(
+                    name,
+                    item,
+                    &measured_ctx,
+                    abi.spill_names(),
+                    abi.call_retargets(name),
+                )?;
+                input.abi = Some(abi);
+                input.nested_clone.map = self.has_native_map;
+                match self.reuse.lower_physical(abi, name, &input, func) {
+                    Ok(lowering) => {
+                        lowerings.insert(name.clone(), lowering);
+                    }
+                    Err(_) if abi.touches(name) => return None,
+                    Err(_) => {}
+                }
+            }
+        }
+
+        for (name, lowering) in &lowerings {
+            let item = table.get_mut(name)?;
+            item.js.clone_from(&lowering.js);
+            item.refs.clone_from(&lowering.refs);
+        }
+        // Strip heavy JIR bodies from the measurement table so subsequent trials clone cheaply.
+        for item in table.values_mut() {
+            item.jir = Default::default();
+        }
+        let baseline_table = (abi.is_empty()
+            && !crate::plan::lowering_reuse::Reuse::is_verify_mode())
+        .then(|| table.clone());
+        let (metrics, reachable, hot_items) =
+            self.finalize_program_metrics_with_sets(table, abi, &lowerings, None);
+        if let Some(table) = baseline_table {
+            self.baseline = Some(PhysicalBaseline {
+                table,
+                lowerings,
+                reachable: reachable.into_iter().collect(),
+                hot_items,
+            });
+        }
+        Some(metrics)
     }
 
-    let (allocations, loop_allocations, alloc_term) = reachable.iter().fold(
-        (0u64, 0u64, 0u64),
-        |(allocations, loop_allocations, alloc_term), name| {
-            let (item_allocations, item_loops, item_term) =
-                allocation_terms.get(name).copied().unwrap_or_default();
-            (
-                allocations.saturating_add(item_allocations),
-                loop_allocations.saturating_add(if hot_items.contains(name) {
-                    item_allocations
-                } else {
-                    item_loops
-                }),
-                alloc_term.saturating_add(propagated_alloc_term(
-                    item_allocations,
-                    item_term,
-                    hot_items.contains(name),
-                    opts.weight_alloc,
-                )),
+    fn finalize_program_metrics(
+        &self,
+        table: BTreeMap<JsName, LinkItem>,
+        abi: &AbiPlan,
+        base_lowerings: &BTreeMap<JsName, Arc<crate::plan::lowering_reuse::Lowering>>,
+        overlay: Option<&BTreeMap<JsName, Arc<crate::plan::lowering_reuse::Lowering>>>,
+    ) -> crate::plan::physical_cost::ProgramMetrics {
+        self.finalize_program_metrics_with_sets(table, abi, base_lowerings, overlay)
+            .0
+    }
+
+    fn finalize_program_metrics_with_sets(
+        &self,
+        mut table: BTreeMap<JsName, LinkItem>,
+        abi: &AbiPlan,
+        base_lowerings: &BTreeMap<JsName, Arc<crate::plan::lowering_reuse::Lowering>>,
+        overlay: Option<&BTreeMap<JsName, Arc<crate::plan::lowering_reuse::Lowering>>>,
+    ) -> (
+        crate::plan::physical_cost::ProgramMetrics,
+        Vec<JsName>,
+        BTreeSet<JsName>,
+    ) {
+        for spill in abi.spill_items() {
+            table.insert(spill.name.clone(), spill);
+        }
+        let referenced: BTreeSet<JsName> = table
+            .values()
+            .flat_map(|item| item.refs.iter().cloned())
+            .collect();
+        let existing: BTreeSet<JsName> = table.keys().cloned().collect();
+        for helper in crate::lower::js::i64_pair::needed_helper_items(&referenced, &existing)
+            .into_iter()
+            .chain(crate::lower::js::value::needed_enum_clone_items(
+                self.source_table,
+                &referenced,
+                &existing,
+            ))
+        {
+            if let std::collections::btree_map::Entry::Vacant(slot) =
+                table.entry(helper.name.clone())
+            {
+                slot.insert(helper);
+            }
+        }
+
+        let mut reachable = crate::plan::native_types::measurement_reach(&table, &self.opts.roots);
+        if self.opts.analyzes(OptimizerPass::LinkDedup)
+            && crate::link_dedup::merge_duplicates_for_measurement(
+                &mut table,
+                &reachable,
+                self.opts.source_map,
             )
-        },
-    );
-    Some(crate::plan::physical_cost::program_metrics(
-        &program,
-        allocations,
-        loop_allocations,
-        alloc_term,
-    ))
+        {
+            reachable = crate::plan::native_types::measurement_reach(&table, &self.opts.roots);
+        }
+        let stubs = crate::link::stub_missing(&table, &reachable);
+        let mut items = crate::link::order(&table, &reachable);
+        items.extend(stubs.iter());
+        let (program, _) = write_program(&prologue("physical-cost"), &items);
+        let renames = crate::minify::item_renames(&program, &items);
+        let mut program = crate::minify::apply_renames(&program, &renames);
+        let mut direct = crate::plan::cost::runtime_members(&program);
+        if self.ctx.byte_views.raw_byte_derefs && !direct.is_empty() {
+            direct.insert("_bv_enable".to_owned());
+        }
+        program.push_str(&crate::plan::cost::helper_program(&direct));
+
+        let lookup = |name: &JsName| {
+            overlay
+                .and_then(|map| map.get(name))
+                .or_else(|| base_lowerings.get(name))
+        };
+        let reachable_set: BTreeSet<&JsName> = reachable.iter().collect();
+        // An allocation in a directly called callee is still loop-carried when the final JavaScript
+        // invokes that callee from a structured loop. Propagate the lexical loop edge through the
+        // final direct-call graph, then count each allocation site once: every site in a hot callee,
+        // otherwise only sites lexically nested in that item's own loops.
+        let mut hot_items = BTreeSet::new();
+        let mut hot_work: Vec<JsName> = reachable
+            .iter()
+            .flat_map(|caller| {
+                lookup(caller)
+                    .into_iter()
+                    .flat_map(|l| l.loop_calls.iter().cloned())
+            })
+            .collect();
+        while let Some(name) = hot_work.pop() {
+            if !reachable_set.contains(&name) || !hot_items.insert(name.clone()) {
+                continue;
+            }
+            if let Some(lowering) = lookup(&name) {
+                hot_work.extend(lowering.direct_calls.iter().cloned());
+            }
+        }
+
+        let (allocations, loop_allocations, alloc_term) = reachable.iter().fold(
+            (0u64, 0u64, 0u64),
+            |(allocations, loop_allocations, alloc_term), name| {
+                let (item_allocations, item_loops, item_term) =
+                    lookup(name).map_or_default(|l| l.alloc);
+                let is_hot = hot_items.contains(name);
+                (
+                    allocations.saturating_add(item_allocations),
+                    loop_allocations.saturating_add(if is_hot {
+                        item_allocations
+                    } else {
+                        item_loops
+                    }),
+                    alloc_term.saturating_add(propagated_alloc_term(
+                        item_allocations,
+                        item_term,
+                        is_hot,
+                        self.opts.weight_alloc,
+                    )),
+                )
+            },
+        );
+        let metrics = crate::plan::physical_cost::program_metrics(
+            &program,
+            allocations,
+            loop_allocations,
+            alloc_term,
+        );
+        (metrics, reachable, hot_items)
+    }
 }
 
 /// Charges every allocation in a transitively loop-called item at depth one or deeper.
