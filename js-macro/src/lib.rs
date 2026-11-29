@@ -168,7 +168,7 @@ impl Js {
 
         Ok(quote! {{
             #![allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
-            #[cfg_attr(mires, link_section = #section)]
+            #[cfg_attr(mires, unsafe(link_section = #section))]
             #[inline(never)]
             // The body names no parameter and never can: it stands in for an emission, and the
             // signature exists only to carry the captures across.
@@ -440,7 +440,29 @@ b"#"##
         assert!(!text.contains("__JsCapture3"), "{text}");
         assert!(text.contains("inline (never)"), "{text}");
         assert!(text.contains("allow (unexpected_cfgs"), "{text}");
-        assert!(text.contains("cfg_attr (mires , link_section"), "{text}");
+        assert!(
+            text.contains(r#"cfg_attr (mires , unsafe (link_section = "rcgjs.js.1.3."#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn expanded_link_section_uses_rust_2024_unsafe_attribute_syntax() {
+        let text = Js::parse(tokens("globalThis.Math.max(a, 1)"))
+            .expect("it parses")
+            .expand()
+            .expect("it expands")
+            .to_string();
+        assert!(
+            text.contains(
+                r#"# [cfg_attr (mires , unsafe (link_section = "rcgjs.js.1.1.globalThis.Math.max(_$js0,1)"))]"#
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("cfg_attr (mires , link_section"),
+            "must not emit pre-2024 bare link_section:\n{text}"
+        );
     }
 
     #[test]

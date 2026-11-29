@@ -61,7 +61,7 @@ use super::semantic::{
     BinaryOp, CallSemantic, Callee, CastKind, ConstTree, CoroutineKind, DirectItemRef, DropGlue,
     HostPayload, ItemId, Signature, TypeId, UnaryOp,
 };
-use super::types::TypeTable;
+use super::types::{NominalForm, TypeKind, TypeTable};
 use super::verify::{VerifyError, VerifyErrorKind};
 use crate::index_vec::Idx;
 
@@ -1501,6 +1501,173 @@ impl<'a> Verifier<'a> {
         Ok(())
     }
 
+    fn is_view_op(&self, v: ValueId) -> bool {
+        matches!(
+            self.defs.get(v.0 as usize).copied().flatten(),
+            Some(DefSite::Op(block, pos))
+                if matches!(
+                    self.func.blocks[block.0 as usize].ops[pos].kind,
+                    OpKind::BorrowView { .. } | OpKind::RawView { .. }
+                )
+        )
+    }
+
+    fn check_field_access(
+        &self,
+        base: ValueId,
+        variant: Option<u32>,
+        field: u32,
+        value: Option<ValueId>,
+        what: &str,
+    ) -> Result<(), VerifyError> {
+        let base_ty = self.value_def(base)?.ty;
+        if let Some(descriptor) = self.table.field(base_ty, variant, field) {
+            if let Some(v) = value {
+                self.expect_type(v, descriptor.ty, what)?;
+            }
+            return Ok(());
+        }
+        // `TypeTable::field` does not peel `TypeKind::Pattern`; unwrap any pattern layers first.
+        let mut resolved_ty = base_ty;
+        for _ in 0..16 {
+            let Some(desc) = self.table.get(resolved_ty) else {
+                break;
+            };
+            let TypeKind::Pattern(inner) = desc.kind else {
+                break;
+            };
+            if inner == resolved_ty {
+                break;
+            }
+            resolved_ty = inner;
+            if let Some(descriptor) = self.table.field(resolved_ty, variant, field) {
+                if let Some(v) = value {
+                    self.expect_type(v, descriptor.ty, what)?;
+                }
+                return Ok(());
+            }
+        }
+        let descriptor = self.table.require(resolved_ty, what)?;
+        match &descriptor.kind {
+            // Legitimately opaque types have no field descriptors in the type table.
+            TypeKind::Opaque
+            | TypeKind::Adt {
+                form: NominalForm::Opaque,
+                ..
+            } => Ok(()),
+            // Error-tainted coroutines have empty `variants` when `coroutine_layout` failed.
+            TypeKind::Coroutine { variants, .. } if variant.is_some() && variants.is_empty() => {
+                Ok(())
+            }
+            // `TypeTable::field` only stores one `js.fields` entry (`Index(0)`) for arrays,
+            // while JIR-R permits direct element `Field` projections for any `field < length`.
+            TypeKind::Array { element, length }
+                if variant.is_none() && u64::from(field) < *length =>
+            {
+                if let Some(v) = value {
+                    self.expect_type(v, *element, what)?;
+                }
+                Ok(())
+            }
+            // Hand-built test descriptors may omit `js.fields` while still populating the element
+            // or upvar lists in `TypeKind`; resolve and validate against those directly.
+            TypeKind::Tuple(elements) if variant.is_none() && descriptor.js.fields.is_empty() => {
+                if let Some(&elem_ty) = elements.get(field as usize) {
+                    if let Some(v) = value {
+                        self.expect_type(v, elem_ty, what)?;
+                    }
+                    Ok(())
+                } else {
+                    Err(Self::err(format!(
+                        "{what}: v{} of type {:032x} has no field {field}",
+                        base.0, base_ty.0
+                    )))
+                }
+            }
+            TypeKind::Closure { upvars, .. }
+            | TypeKind::CoroutineClosure { upvars, .. }
+            | TypeKind::Coroutine { upvars, .. }
+                if variant.is_none() && descriptor.js.fields.is_empty() =>
+            {
+                if let Some(&upvar_ty) = upvars.get(field as usize) {
+                    if let Some(v) = value {
+                        self.expect_type(v, upvar_ty, what)?;
+                    }
+                    Ok(())
+                } else {
+                    Err(Self::err(format!(
+                        "{what}: v{} of type {:032x} has no field {field}",
+                        base.0, base_ty.0
+                    )))
+                }
+            }
+            TypeKind::Bool
+            | TypeKind::Char
+            | TypeKind::Integer { .. }
+            | TypeKind::Float { .. }
+            | TypeKind::Str
+            | TypeKind::Never
+            | TypeKind::Slice(_)
+            | TypeKind::Reference { .. }
+            | TypeKind::RawPointer { .. }
+            | TypeKind::FnDef { .. }
+            | TypeKind::FnPtr { .. }
+            | TypeKind::Dynamic { .. }
+            | TypeKind::Foreign(_)
+            | TypeKind::Pattern(_)
+            | TypeKind::Adt { .. }
+            | TypeKind::Tuple(_)
+            | TypeKind::Array { .. }
+            | TypeKind::Closure { .. }
+            | TypeKind::Coroutine { .. }
+            | TypeKind::CoroutineClosure { .. } => Err(Self::err(format!(
+                "{what}: v{} of type {:032x} has no field {field} (variant {variant:?})",
+                base.0, base_ty.0
+            ))),
+        }
+    }
+
+    fn check_deref_access(
+        &self,
+        ptr: ValueId,
+        value: Option<ValueId>,
+        what: &str,
+    ) -> Result<(), VerifyError> {
+        let ptr_ty = self.value_def(ptr)?.ty;
+        match self.table.pointee(ptr_ty) {
+            Some(pointee) => {
+                if let Some(v) = value {
+                    self.expect_type(v, pointee, what)?;
+                }
+                Ok(())
+            }
+            None => {
+                // Synthetic views (`plan.rs` "Synthetic views"): a `BorrowView`/`RawView` emitted
+                // for a projected place read/write when the type table has no reference type to the
+                // place carries a non-pointer placeholder type; the pointee type is determined by
+                // the `Deref` result or `StoreThrough` value instead.
+                if self.is_view_op(ptr) {
+                    return Ok(());
+                }
+                let peeled_ty = self.table.peeled(ptr_ty);
+                match self.table.get(peeled_ty).map(|d| &d.kind) {
+                    // Opaque/unnormalized pointer types have no pointee descriptor in the table.
+                    Some(
+                        TypeKind::Opaque
+                        | TypeKind::Adt {
+                            form: NominalForm::Opaque,
+                            ..
+                        },
+                    ) => Ok(()),
+                    _ => Err(Self::err(format!(
+                        "{what}: v{} has non-pointer type {:032x}",
+                        ptr.0, ptr_ty.0
+                    ))),
+                }
+            }
+        }
+    }
+
     fn check_op(&self, block: RBlockId, position: usize, op: &Op) -> Result<(), VerifyError> {
         for v in op.kind.uses() {
             self.value_def(v)?;
@@ -1539,12 +1706,7 @@ impl<'a> Verifier<'a> {
                 variant,
                 field,
             } => {
-                let base_ty = self.value_def(*base)?.ty;
-                if let (Some(descriptor), Some(result)) =
-                    (self.table.field(base_ty, *variant, *field), result)
-                {
-                    self.expect_type(result, descriptor.ty, "field result")?;
-                }
+                self.check_field_access(*base, *variant, *field, result, "field result")?;
             }
             OpKind::SetField {
                 base,
@@ -1552,10 +1714,7 @@ impl<'a> Verifier<'a> {
                 field,
                 v,
             } => {
-                let base_ty = self.value_def(*base)?.ty;
-                if let Some(descriptor) = self.table.field(base_ty, *variant, *field) {
-                    self.expect_type(*v, descriptor.ty, "field store")?;
-                }
+                self.check_field_access(*base, *variant, *field, Some(*v), "field store")?;
             }
             OpKind::CellAlloc(cell) => {
                 self.cell_def(*cell)?;
@@ -1574,16 +1733,10 @@ impl<'a> Verifier<'a> {
             | OpKind::RawView { root, path, .. }
             | OpKind::Drop { root, path, .. } => self.check_place(root, path)?,
             OpKind::Deref(ptr) => {
-                let ptr_ty = self.value_def(*ptr)?.ty;
-                if let (Some(pointee), Some(result)) = (self.table.pointee(ptr_ty), result) {
-                    self.expect_type(result, pointee, "deref")?;
-                }
+                self.check_deref_access(*ptr, result, "deref")?;
             }
             OpKind::StoreThrough { ptr, v } => {
-                let ptr_ty = self.value_def(*ptr)?.ty;
-                if let Some(pointee) = self.table.pointee(ptr_ty) {
-                    self.expect_type(*v, pointee, "store through")?;
-                }
+                self.check_deref_access(*ptr, Some(*v), "store through")?;
             }
             OpKind::Binary { l, ty, .. } => {
                 self.ty(*ty, "binary operand")?;
@@ -1936,8 +2089,9 @@ impl Func {
     /// may-be-moved dataflow); a cell is loaded, stored, borrowed, or dropped only where a
     /// `CellAlloc` reaches it on every path; `Copy`/`Move`/`Materialize` keep the type, and
     /// `Copy`/`Move` also keep the carrier; `CellLoad`/
-    /// `CellStore` agree with `CellDef::ty`; `Field`/`SetField` agree with the type table where
-    /// it knows the field; `Deref`/`StoreThrough` agree with the pointee; `Cast` operand and
+    /// `CellStore` agree with `CellDef::ty`; `Field`/`SetField` name a valid field and agree with
+    /// its type (except on opaque types); `Deref`/`StoreThrough` name a pointer (or synthetic view)
+    /// and agree with its pointee; `Cast` operand and
     /// result carry `from` and `to`; `Return` matches the signature; a borrow of a value with an
     /// empty path names an indirect type; every carrier is one the policy allows, and a `Convert`
     /// names the carriers its operand and result actually have; `Call` never carries
@@ -2180,5 +2334,346 @@ mod tests {
             policy = policy.with(carrier);
             assert!(policy.allows(carrier), "should allow {carrier:?}");
         }
+    }
+
+    fn test_type_table() -> TypeTable {
+        use crate::jir::types::{
+            FieldDescriptor, FieldKey, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeMeta,
+            VariantDescriptor,
+        };
+
+        let make = |id: u128, kind: TypeKind, is_indirect: bool| TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect,
+                needs_clone: is_indirect,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: TypeId(id),
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        };
+
+        let mut table = TypeTable::new();
+        // 1: i32, 2: bool
+        table.insert(make(
+            1,
+            TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            false,
+        ));
+        table.insert(make(2, TypeKind::Bool, false));
+        // 3: struct Pair { a: i32, b: bool }
+        let pair_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(StrId(0)),
+                ty: TypeId(1),
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(StrId(1)),
+                ty: TypeId(2),
+                offset: 4,
+            },
+        ];
+        let mut pair = make(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: StrId(2),
+                    fields: pair_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            true,
+        );
+        pair.js.fields = pair_fields;
+        table.insert(pair);
+        // 4: [i32; 2] (only Index(0) in js.fields, matching backend encoding)
+        let mut arr = make(
+            4,
+            TypeKind::Array {
+                element: TypeId(1),
+                length: 2,
+            },
+            true,
+        );
+        arr.js.fields = vec![FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: TypeId(1),
+            offset: 0,
+        }];
+        table.insert(arr);
+        // 5: &mut i32
+        let mut ref_i32 = make(
+            5,
+            TypeKind::Reference {
+                pointee: TypeId(1),
+                mutable: true,
+            },
+            false,
+        );
+        ref_i32.js.pointer_form = Some(PointerForm::Slot);
+        table.insert(ref_i32);
+        // 6: TypeKind::Opaque
+        table.insert(make(6, TypeKind::Opaque, false));
+        // 7: Adt { form: NominalForm::Opaque }
+        table.insert(make(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                args: Vec::new(),
+                form: NominalForm::Opaque,
+                variants: Vec::new(),
+                niche: None,
+            },
+            false,
+        ));
+        table
+    }
+
+    fn verify_single_block_func(
+        arg_tys: Vec<TypeId>,
+        result_ty: TypeId,
+        build: impl FnOnce(&mut FuncBuilder, &[ValueId]) -> ValueId,
+    ) -> Func {
+        let sig = Signature {
+            arguments: arg_tys.clone(),
+            result: result_ty,
+            abi: AbiSignature {
+                parameters: arg_tys.len() as u16,
+                ..AbiSignature::default()
+            },
+        };
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+        let mut builder = FuncBuilder::new(item, sig);
+        let params: Vec<ValueId> = arg_tys
+            .into_iter()
+            .map(|ty| builder.param(ty, OriginId(0)))
+            .collect();
+        let ret = build(&mut builder, &params);
+        builder.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ret)));
+        builder.finish()
+    }
+
+    #[test]
+    fn verifier_rejects_invalid_field_and_deref_none_cases() {
+        let table = test_type_table();
+        const I32: TypeId = TypeId(1);
+        const BOOL: TypeId = TypeId(2);
+        const PAIR: TypeId = TypeId(3);
+        const ARR: TypeId = TypeId(4);
+        const REF_I32: TypeId = TypeId(5);
+        const OPAQUE: TypeId = TypeId(6);
+        const OPAQUE_ADT: TypeId = TypeId(7);
+
+        // Field on non-aggregate scalar must fail.
+        let scalar_field = verify_single_block_func(vec![I32], I32, |b, p| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p[0],
+                    variant: None,
+                    field: 0,
+                },
+                I32,
+                OriginId(0),
+            )
+        });
+        assert!(scalar_field.verify(&table).is_err());
+
+        // SetField on non-aggregate scalar must fail.
+        let scalar_set_field = verify_single_block_func(vec![I32], I32, |b, p| {
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::SetField {
+                    base: p[0],
+                    variant: None,
+                    field: 0,
+                    v: p[0],
+                },
+                OriginId(0),
+            );
+            p[0]
+        });
+        assert!(scalar_set_field.verify(&table).is_err());
+
+        // Out-of-range struct field must fail.
+        let bad_pair_field = verify_single_block_func(vec![PAIR], I32, |b, p| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p[0],
+                    variant: None,
+                    field: 2,
+                },
+                I32,
+                OriginId(0),
+            )
+        });
+        assert!(bad_pair_field.verify(&table).is_err());
+
+        // Array field < length verifies and checks element type; field >= length fails.
+        let good_arr_field = verify_single_block_func(vec![ARR], I32, |b, p| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p[0],
+                    variant: None,
+                    field: 1,
+                },
+                I32,
+                OriginId(0),
+            )
+        });
+        good_arr_field
+            .verify(&table)
+            .expect("array element field 1 < length verifies");
+
+        let bad_arr_ty = verify_single_block_func(vec![ARR], BOOL, |b, p| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p[0],
+                    variant: None,
+                    field: 1,
+                },
+                BOOL,
+                OriginId(0),
+            )
+        });
+        assert!(bad_arr_ty.verify(&table).is_err());
+
+        let bad_arr_oob = verify_single_block_func(vec![ARR], I32, |b, p| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Field {
+                    base: p[0],
+                    variant: None,
+                    field: 2,
+                },
+                I32,
+                OriginId(0),
+            )
+        });
+        assert!(bad_arr_oob.verify(&table).is_err());
+
+        // Legitimately opaque types remain accepted for Field.
+        for opaque_ty in [OPAQUE, OPAQUE_ADT] {
+            let opaque_field = verify_single_block_func(vec![opaque_ty], I32, |b, p| {
+                b.op(
+                    FuncBuilder::ENTRY,
+                    OpKind::Field {
+                        base: p[0],
+                        variant: None,
+                        field: 0,
+                    },
+                    I32,
+                    OriginId(0),
+                )
+            });
+            opaque_field
+                .verify(&table)
+                .expect("opaque type field projection verifies");
+        }
+
+        // Deref / StoreThrough on non-pointer parameter must fail.
+        let bad_deref = verify_single_block_func(vec![I32], I32, |b, p| {
+            b.op(FuncBuilder::ENTRY, OpKind::Deref(p[0]), I32, OriginId(0))
+        });
+        assert!(bad_deref.verify(&table).is_err());
+
+        let bad_store = verify_single_block_func(vec![I32], I32, |b, p| {
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::StoreThrough { ptr: p[0], v: p[0] },
+                OriginId(0),
+            );
+            p[0]
+        });
+        assert!(bad_store.verify(&table).is_err());
+
+        // Real pointer Deref verifies matching pointee and rejects mismatched pointee.
+        let good_deref = verify_single_block_func(vec![REF_I32], I32, |b, p| {
+            b.op(FuncBuilder::ENTRY, OpKind::Deref(p[0]), I32, OriginId(0))
+        });
+        good_deref.verify(&table).expect("valid ref deref verifies");
+
+        let wrong_deref_ty = verify_single_block_func(vec![REF_I32], BOOL, |b, p| {
+            b.op(FuncBuilder::ENTRY, OpKind::Deref(p[0]), BOOL, OriginId(0))
+        });
+        assert!(wrong_deref_ty.verify(&table).is_err());
+
+        // Synthetic BorrowView with a non-pointer placeholder type remains accepted for
+        // Deref and StoreThrough.
+        let synthetic_view = verify_single_block_func(vec![PAIR], I32, |b, p| {
+            let view = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::BorrowView {
+                    root: Root::Value(p[0]),
+                    path: vec![Proj::Field { field: 0, ty: I32 }],
+                    mutable: true,
+                },
+                I32,
+                OriginId(0),
+            );
+            let loaded = b.op(FuncBuilder::ENTRY, OpKind::Deref(view), I32, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::StoreThrough {
+                    ptr: view,
+                    v: loaded,
+                },
+                OriginId(0),
+            );
+            loaded
+        });
+        synthetic_view
+            .verify(&table)
+            .expect("synthetic BorrowView deref/store verifies");
+
+        // Opaque pointer Deref remains accepted.
+        let opaque_deref = verify_single_block_func(vec![OPAQUE], I32, |b, p| {
+            b.op(FuncBuilder::ENTRY, OpKind::Deref(p[0]), I32, OriginId(0))
+        });
+        opaque_deref
+            .verify(&table)
+            .expect("opaque pointer deref verifies");
     }
 }

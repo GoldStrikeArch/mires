@@ -37,7 +37,10 @@ use super::tx::{try_rewrite_func, TxOutcome};
 pub struct DevirtStats {
     /// Call sites rewritten to direct calls.
     pub applied: u32,
+    /// Independent proof witnesses recorded (always 0: devirtualization validates rewrites solely
+    /// via carrier verification and does not emit proof witnesses).
     pub witnesses_recorded: u32,
+    /// Independent proof witnesses that failed verification (always 0).
     pub witnesses_failed: u32,
     /// The functions that changed.
     pub items: BTreeSet<JsName>,
@@ -104,16 +107,15 @@ pub fn run(
             },
             |_, _| true,
         ) {
-            TxOutcome::Unchanged => {}
-            TxOutcome::RolledBack => {
-                stats.witnesses_failed += 1;
-            }
+            // `check_witnesses` is a no-op (`|_, _| true`), so `RolledBack` reflects carrier
+            // verification rejection rather than a proof witness failure, and `Committed` records
+            // no proof witnesses.
+            TxOutcome::Unchanged | TxOutcome::RolledBack => {}
             TxOutcome::Committed {
                 func: rewritten,
                 payload: applied_count,
             } => {
                 stats.applied += applied_count;
-                stats.witnesses_recorded += applied_count;
                 stats.items.insert(name.clone());
                 funcs.insert(name, Ok(rewritten));
             }
@@ -491,6 +493,7 @@ mod tests {
         let (interns, mut funcs) = setup(true);
         let stats = devirt(&interns, &mut funcs);
         assert_eq!(stats.applied, 1);
+        assert_eq!(stats.witnesses_recorded, 0);
         assert_eq!(stats.witnesses_failed, 0);
         let f = funcs
             .get(&JsName::new("f".to_owned()))

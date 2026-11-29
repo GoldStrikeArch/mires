@@ -4,8 +4,8 @@
 use std::collections::BTreeSet;
 
 use mires_marker_abi::export::{
-    encode_export_fields, encode_export_section, is_valid_chunk_name, ChunkRole,
-    EXPORT_FIELDS_CONST_NAME, EXPORT_MARSHAL_SECTION, EXPORT_OUT_SECTION,
+    encode_class_export, encode_export_fields, encode_export_section, is_valid_chunk_name,
+    ChunkRole, ClassExportOp, EXPORT_FIELDS_CONST_NAME, EXPORT_MARSHAL_SECTION, EXPORT_OUT_SECTION,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -1397,7 +1397,7 @@ fn expand_export_impl(args: &ExportAttr, mut item_impl: ItemImpl) -> syn::Result
         export_section: &export_section,
     };
     let mut seen_exports = BTreeSet::new();
-    let drop_export_name = format!("__mires_cls${class_name}$__drop");
+    let drop_export_name = encode_class_export(&class_name, ClassExportOp::Drop);
     seen_exports.insert(drop_export_name.clone());
 
     let mut method_wrappers = Vec::new();
@@ -1447,8 +1447,8 @@ fn expand_export_impl(args: &ExportAttr, mut item_impl: ItemImpl) -> syn::Result
             const _: () = {
                 #[unsafe(export_name = #drop_export_name)]
                 #[unsafe(link_section = #export_section)]
-                fn __mires_cls_drop(__mires_self: *mut #self_ty) {
-                    #rt::class_handle::drop_raw(__mires_self);
+                fn __mires_cls_drop(__mires_self: u32) {
+                    #rt::class_handle::drop_raw::<#self_ty>(__mires_self);
                 }
 
                 #(#method_wrappers)*
@@ -1601,21 +1601,18 @@ fn build_class_method_wrapper(
 
     let (kind, params_iter_skip) = classify_class_method(method, &js_method, ctx)?;
     let class_name = ctx.class_name;
-    let export_name = match &kind {
-        ClassMethodKind::Ctor(_) => format!("__mires_cls${class_name}$new"),
-        ClassMethodKind::Ref | ClassMethodKind::Mut => {
-            format!("__mires_cls${class_name}${js_method}")
-        }
+    let export_op = match &kind {
+        ClassMethodKind::Ctor(_) => ClassExportOp::Ctor,
+        ClassMethodKind::Ref | ClassMethodKind::Mut => ClassExportOp::Method(&js_method),
         ClassMethodKind::Owned | ClassMethodKind::AsyncOwned => {
-            format!("__mires_cls${class_name}$__take${js_method}")
+            ClassExportOp::ConsumingMethod(&js_method)
         }
-        ClassMethodKind::StaticCtor(_) => {
-            format!("__mires_cls${class_name}$__static_ctor${js_method}")
-        }
+        ClassMethodKind::StaticCtor(_) => ClassExportOp::StaticCtor(&js_method),
         ClassMethodKind::Static | ClassMethodKind::AsyncStatic => {
-            format!("__mires_cls${class_name}$__static${js_method}")
+            ClassExportOp::StaticMethod(&js_method)
         }
     };
+    let export_name = encode_class_export(class_name, export_op);
     if !seen_exports.insert(export_name.clone()) {
         return Err(syn::Error::new(
             method_ident.span(),
@@ -1656,7 +1653,7 @@ fn build_class_method_wrapper(
             #(#docs)*
             #[unsafe(export_name = #export_name)]
             #[unsafe(link_section = #export_section)]
-            fn #wrapper_ident #generics (#(#wrapper_params),*) -> *mut #self_ty #where_clause {
+            fn #wrapper_ident #generics (#(#wrapper_params),*) -> u32 #where_clause {
                 #rt::class_handle::into_raw(<#self_ty>::#method_ident(#(#call_args),*))
             }
         },
@@ -1682,9 +1679,9 @@ fn build_class_method_wrapper(
                 #[unsafe(export_name = #export_name)]
                 #[unsafe(link_section = #export_section)]
                 fn #wrapper_ident #generics (
-                    __mires_self: *mut #self_ty #(, #wrapper_params)*
+                    __mires_self: u32 #(, #wrapper_params)*
                 ) #sub_output #where_clause {
-                    #rt::class_handle::with_ref(__mires_self, |__mires_this| {
+                    #rt::class_handle::with_ref::<#self_ty, _>(__mires_self, |__mires_this| {
                         #call
                     })
                 }
@@ -1700,9 +1697,9 @@ fn build_class_method_wrapper(
                 #[unsafe(export_name = #export_name)]
                 #[unsafe(link_section = #export_section)]
                 fn #wrapper_ident #generics (
-                    __mires_self: *mut #self_ty #(, #wrapper_params)*
+                    __mires_self: u32 #(, #wrapper_params)*
                 ) #sub_output #where_clause {
-                    #rt::class_handle::with_mut(__mires_self, |__mires_this| {
+                    #rt::class_handle::with_mut::<#self_ty, _>(__mires_self, |__mires_this| {
                         #call
                     })
                 }
@@ -1712,7 +1709,7 @@ fn build_class_method_wrapper(
             let call = (prepared_ret.wrap_expr)(
                 quote! {
                     <#self_ty>::#method_ident(
-                        #rt::class_handle::into_owned(__mires_self) #(, #call_args)*
+                        #rt::class_handle::into_owned::<#self_ty>(__mires_self) #(, #call_args)*
                     )
                 },
                 rt,
@@ -1722,7 +1719,7 @@ fn build_class_method_wrapper(
                 #[unsafe(export_name = #export_name)]
                 #[unsafe(link_section = #export_section)]
                 fn #wrapper_ident #generics (
-                    __mires_self: *mut #self_ty #(, #wrapper_params)*
+                    __mires_self: u32 #(, #wrapper_params)*
                 ) #sub_output #where_clause {
                     #call
                 }
@@ -1760,9 +1757,9 @@ fn build_class_method_wrapper(
                     #[unsafe(export_name = #export_name)]
                     #[unsafe(link_section = #export_section)]
                     fn #wrapper_ident(
-                        __mires_self: *mut #self_ty #(, #wrapper_params)*
+                        __mires_self: u32 #(, #wrapper_params)*
                     ) -> #rt::TypedPromise<#ret_ty> {
-                        let __mires_owned = #rt::class_handle::into_owned(__mires_self);
+                        let __mires_owned = #rt::class_handle::into_owned::<#self_ty>(__mires_self);
                         #rt::TypedPromise::from_future(async move {
                             ::core::result::Result::Ok(#out_ident(#awaited))
                         })
@@ -1858,7 +1855,7 @@ fn classify_ctor_return(
     };
     for arg in &mut args_mut.args {
         if let GenericArgument::Type(ok_slot) = arg {
-            *ok_slot = syn::parse_quote!(*mut #self_ty);
+            *ok_slot = syn::parse_quote!(u32);
             break;
         }
     }
@@ -2137,7 +2134,13 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("mires_js :: __export :: class_handle :: drop_raw (__mires_self)"),
+            expanded.contains("fn __mires_cls_drop (__mires_self : u32)"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains(
+                "mires_js :: __export :: class_handle :: drop_raw :: < Counter > (__mires_self)"
+            ),
             "{expanded}"
         );
 
@@ -2146,7 +2149,8 @@ mod tests {
             expanded.contains(r#"unsafe (export_name = "__mires_cls$JsCounter$new")"#),
             "{expanded}"
         );
-        assert!(expanded.contains("-> * mut Counter"), "{expanded}");
+        assert!(expanded.contains("-> u32"), "{expanded}");
+        assert!(!expanded.contains("* mut Counter"), "{expanded}");
         assert!(
             expanded.contains(
                 "mires_js :: __export :: class_handle :: into_raw (< Counter > :: new (start))"
@@ -2162,7 +2166,7 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("-> Result < * mut Counter , JsError >"),
+            expanded.contains("-> Result < u32 , JsError >"),
             "{expanded}"
         );
         assert!(
@@ -2176,7 +2180,8 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("mires_js :: __export :: class_handle :: with_ref"),
+            expanded
+                .contains("mires_js :: __export :: class_handle :: with_ref :: < Counter , _ >"),
             "{expanded}"
         );
 
@@ -2190,7 +2195,8 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("mires_js :: __export :: class_handle :: with_mut"),
+            expanded
+                .contains("mires_js :: __export :: class_handle :: with_mut :: < Counter , _ >"),
             "{expanded}"
         );
 
@@ -2201,7 +2207,9 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("mires_js :: __export :: class_handle :: into_owned (__mires_self)"),
+            expanded.contains(
+                "mires_js :: __export :: class_handle :: into_owned :: < Counter > (__mires_self)"
+            ),
             "{expanded}"
         );
 
@@ -2235,9 +2243,55 @@ mod tests {
             "{expanded}"
         );
         assert!(
-            expanded.contains("-> Result < * mut Parser , JsError >"),
+            expanded.contains("-> Result < u32 , JsError >"),
             "{expanded}"
         );
+        assert!(!expanded.contains("* mut Parser"), "{expanded}");
+    }
+
+    #[test]
+    fn impl_export_encodes_dollar_class_and_method_names_unambiguously() {
+        use mires_marker_abi::export::parse_class_export;
+
+        let expanded = expand_str(
+            r#"name = "Foo$Bar""#,
+            r#"
+            impl Foo {
+                pub fn new() -> Self { Self }
+                #[js_export(name = "$get")]
+                pub fn get(&self) -> i32 { 1 }
+                #[js_export(name = "$take")]
+                pub fn take(self) -> i32 { 2 }
+                #[js_export(name = "$from")]
+                pub fn from_seed() -> Self { Self }
+                #[js_export(name = "$ver")]
+                pub fn ver() -> u32 { 3 }
+            }
+            "#,
+        )
+        .unwrap();
+
+        for (sym, expected_op) in [
+            ("__mires_cls$7$Foo$Bar$__drop", ClassExportOp::Drop),
+            ("__mires_cls$7$Foo$Bar$new", ClassExportOp::Ctor),
+            ("__mires_cls$7$Foo$Bar$$get", ClassExportOp::Method("$get")),
+            (
+                "__mires_cls$7$Foo$Bar$__take$$take",
+                ClassExportOp::ConsumingMethod("$take"),
+            ),
+            (
+                "__mires_cls$7$Foo$Bar$__static_ctor$$from",
+                ClassExportOp::StaticCtor("$from"),
+            ),
+            (
+                "__mires_cls$7$Foo$Bar$__static$$ver",
+                ClassExportOp::StaticMethod("$ver"),
+            ),
+        ] {
+            let needle = format!(r#"unsafe (export_name = "{sym}")"#);
+            assert!(expanded.contains(&needle), "missing {needle}:\n{expanded}");
+            assert_eq!(parse_class_export(sym), Some(("Foo$Bar", expected_op)));
+        }
     }
 
     #[test]
@@ -2556,7 +2610,7 @@ mod tests {
             "{expanded}"
         );
         let into_owned_pos = expanded
-            .find("let __mires_owned = mires_js :: __export :: class_handle :: into_owned (__mires_self) ;")
+            .find("let __mires_owned = mires_js :: __export :: class_handle :: into_owned :: < Session > (__mires_self) ;")
             .expect("into_owned precedes async move");
         let async_move_pos = expanded[into_owned_pos..]
             .find("async move")

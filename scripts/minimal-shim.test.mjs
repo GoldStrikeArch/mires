@@ -278,3 +278,133 @@ test("minimalShim isolates _ASCII_CHUNK subslice state cleanly in classic and mo
   assert.equal(mod.str_bytes(sub).$o, 5);
   assert.equal(mod.str_len(sub), 22);
 });
+
+test("referencedMembers and module rewriting ignore strings, template text, comments, and regexes", () => {
+  const js = `
+const a = "__rt.not_a_helper";
+const b = '__rt.also_fake';
+const c = "escaped \\" __rt.escaped_fake";
+// __rt.comment
+/* __rt.block */
+const d = \`__rt.tpl\`;
+const e = \`escaped \\\${__rt.esc_tpl} \${__rt.inside_tpl}\`;
+const f = \`\${ { k: 1 } } __rt.after_obj \${\`inner \${__rt.nested_tpl} __rt.fake_inner\`} __rt.fake_outer\`;
+const g = /__rt.regex/;
+const h = /[a/]__rt.in_class/gi;
+if (cond) /__rt.after_if/.test(s);
+function r() { return /__rt.after_ret/.test(s); }
+const div1 = (x + y) / __rt.after_div();
+const div2 = x / __rt.after_ident_div();
+const div3 = x++ / __rt.after_inc_div();
+const div4 = obj.return / __rt.after_prop_div();
+const arr = [...__rt.spread];
+foo__rt.bar();
+obj.__rt.prop();
+obj.globalThis.__rt.prop2();
+λ__rt.unicode_prefix();
+__rt.real();
+globalThis.__rt.global_real();
+`;
+  assert.deepEqual(
+    [...referencedMembers(js)].sort(),
+    [
+      "after_div",
+      "after_ident_div",
+      "after_inc_div",
+      "after_prop_div",
+      "global_real",
+      "inside_tpl",
+      "nested_tpl",
+      "real",
+      "spread",
+    ],
+  );
+
+  // Module mode must rewrite real `${__rt.outer}` while leaving template text & regex untouched.
+  const tplShim = `${shim}globalThis.__rt.tpl = () => \`__rt.unused \${__rt.outer(1)}\`;
+globalThis.__rt.re = () => /__rt.unused/.test("__rt.unused");
+`;
+  const modResult = minimalShim(["__rt.tpl(); __rt.re();"], tplShim, { module: true });
+  assert.deepEqual(modResult.names, ["inner", "outer", "tpl", "re"]);
+  assert.match(modResult.source, /`__rt\.unused \$\{\$rt_outer\(1\)\}`/);
+  assert.match(modResult.source, /\/__rt\.unused\/\.test\("__rt\.unused"\)/);
+});
+
+test("lexical binding dependency scanning skips comments, strings, templates, regexes, and properties", () => {
+  const source = `${shim}
+globalThis.__rt.owner = () => 0;
+const localHelper = () => 42;
+globalThis.__rt.clean = (obj) => {
+  // localHelper
+  /* localHelper */
+  const s = "localHelper";
+  const t = \`localHelper\`;
+  const r = /localHelper/;
+  return [s, t, r, obj.localHelper];
+};
+globalThis.__rt.tpl_caller = () => \`\${localHelper()}\`;
+`;
+  assert.deepEqual(minimalShim(["__rt.clean(x);"], source).names, ["clean"]);
+  assert.deepEqual(minimalShim(["__rt.tpl_caller();"], source).names, ["owner", "tpl_caller"]);
+});
+
+test("minimalShim isolates bstr and _byte_store helpers without leaking unrelated runtime members", async () => {
+  const { parse } = await import("acorn");
+  const fullShim = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+
+  for (const mod of [false, true]) {
+    const units = minimalShim(["__rt._bstr_units(b, 0, n);"], fullShim, { module: mod });
+    assert.deepEqual(units.names, ["_bstr_units"]);
+    assert.equal(units.source.includes("_bstr_utf8_to_latin1"), false);
+    parse(units.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
+
+    const bstrIn = minimalShim(["__rt.bstr_in(s);"], fullShim, { module: mod });
+    for (const forbidden of ["bytes_str", "_ASCII_CHUNK", "_decoder"]) {
+      assert.equal(bstrIn.names.includes(forbidden), false, `bstr_in pulled ${forbidden}`);
+    }
+    parse(bstrIn.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
+
+    const bstrOut = minimalShim(["__rt.bstr_out(s);"], fullShim, { module: mod });
+    assert.equal(bstrOut.names.includes("bytes_is_ascii"), false);
+    parse(bstrOut.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
+
+    const bstrUtf8 = minimalShim(["__rt.bstr_utf8_bytes(s);"], fullShim, { module: mod });
+    assert.equal(bstrUtf8.names.includes("_bstr_sub_reset"), false);
+    parse(bstrUtf8.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
+
+    const bstrOf = minimalShim(["__rt.bstr_of(b, 0, n);"], fullShim, { module: mod });
+    for (const forbidden of ["bytes_str", "_ASCII_CHUNK", "_decoder"]) {
+      assert.equal(bstrOf.names.includes(forbidden), false, `bstr_of pulled ${forbidden}`);
+    }
+    assert.equal(bstrOf.source.includes("_bstr_buf_from"), false);
+    parse(bstrOf.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
+
+    const byteStore = minimalShim(["__rt._byte_store(b, 0, 0, p, 1);"], fullShim, { module: mod });
+    assert.deepEqual(byteStore.names, ["_byte_store"]);
+    parse(byteStore.source, { ecmaVersion: 2018, sourceType: mod ? "module" : "script" });
+  }
+
+  // Runtime execution check for relocated helpers (long strings hit Buffer fast paths, floats hit _fbuf_w).
+  const extracted = minimalShim(
+    [
+      "__rt._bstr_units(b, 0, n); __rt.bstr_in(s); __rt.bstr_out(s); __rt.bstr_bytes(s); __rt.bstr_of(b, 0, n); __rt._byte_store(b, 0, 0, p, 1);",
+    ],
+    fullShim,
+    { module: true },
+  );
+  const rt = await import(
+    `data:text/javascript;base64,${Buffer.from(extracted.source).toString("base64")}`
+  );
+  const wide = "héllo 🌍 ".repeat(12);
+  const bs = rt.bstr_in(wide);
+  assert.equal(rt.bstr_out(bs), wide);
+  const view = rt.bstr_bytes(bs);
+  assert.equal(rt._bstr_units(view.$b, view.$o, view.$l), bs);
+  assert.equal(rt.bstr_of(view.$b, view.$o, view.$l), bs);
+
+  const fArr = [0];
+  // IEEE-754 f32 1.0 = 0x3f800000 little-endian: [0x00, 0x00, 0x80, 0x3f]
+  rt._byte_store(fArr, 0, 2, { kind: "f", bits: 32 }, 0x80);
+  rt._byte_store(fArr, 0, 3, { kind: "f", bits: 32 }, 0x3f);
+  assert.equal(fArr[0], 1.0);
+});

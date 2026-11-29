@@ -12,6 +12,8 @@ crate-type = ["rlib"]
 interp = []
 
 [dependencies]
+# Shared wire format for `#[js_export]` class symbol encoding/parsing.
+mires-marker-abi = { path = "../mires-marker-abi" }
 # The relooper, for the one `Payload` impl that says what a `jsast::Stmt` costs to duplicate.
 structurizer = { path = "../structurizer" }
 # The section codec: deflate for the content-addressed body blobs, the origins, and the interns.

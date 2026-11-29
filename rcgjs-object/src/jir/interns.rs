@@ -36,7 +36,7 @@ pub struct SigId(pub u32);
 ///
 /// Built once per codegen unit by the encoder and written as object section S1. Read accessors
 /// return `Option` so a stale or foreign id is an error the caller reports rather than a panic.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Interns {
     /// Indexed by [`StrId`].
     pub strings: Vec<String>,
@@ -57,6 +57,29 @@ pub struct Interns {
     #[serde(skip)]
     source_fact_index: BTreeMap<SourceFact, super::origin::SourceFactId>,
 }
+
+impl PartialEq for Interns {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            strings,
+            bytes,
+            sigs,
+            source_facts,
+            types,
+            string_index: _,
+            bytes_index: _,
+            sig_index: _,
+            source_fact_index: _,
+        } = self;
+        *strings == other.strings
+            && *bytes == other.bytes
+            && *sigs == other.sigs
+            && *source_facts == other.source_facts
+            && *types == other.types
+    }
+}
+
+impl Eq for Interns {}
 
 impl Interns {
     /// Empty tables.
@@ -197,6 +220,34 @@ impl Interns {
 #[cfg(test)]
 mod tests {
     use super::Interns;
+    use crate::jir::origin::SourceFact;
+    use crate::jir::types::{
+        JsFacts, LayoutFacts, SigAbi, SigDescriptor, TypeDescriptor, TypeId, TypeKind, TypeMeta,
+    };
+
+    fn scalar_descriptor(id: u128, kind: TypeKind) -> TypeDescriptor {
+        TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind,
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: TypeId(id),
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
 
     #[test]
     fn string_membership_holds_for_indexed_and_hand_filled_tables() {
@@ -209,6 +260,7 @@ mod tests {
             strings: strings.map(str::to_owned).to_vec(),
             ..Interns::default()
         };
+        assert_eq!(hand_filled, interned);
         let mut decoded = hand_filled.clone();
         decoded.rebuild_indices();
         let mut duplicated = Interns {
@@ -228,5 +280,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn postcard_roundtrip_compares_equal_without_rebuild_indices() {
+        let mut interns = Interns::new();
+        let file = interns.intern_str("src/lib.rs");
+        let _sym = interns.intern_str("main$h1");
+        let _blob = interns.intern_bytes(b"payload");
+        interns.intern_type(scalar_descriptor(1, TypeKind::Bool));
+        interns.intern_type(scalar_descriptor(2, TypeKind::Char));
+        let _sig = interns.intern_sig(SigDescriptor {
+            inputs: vec![TypeId(1)],
+            output: TypeId(2),
+            abi: SigAbi::Rust,
+            spread_arity: None,
+            track_caller: false,
+            unwind: true,
+        });
+        let _fact = interns.intern_source_fact(SourceFact {
+            file,
+            line: 12,
+            col: 4,
+        });
+
+        let encoded = postcard::to_allocvec(&interns).expect("serialize interns");
+        let mut decoded: Interns = postcard::from_bytes(&encoded).expect("deserialize interns");
+        // Equality compares only the canonical serialized tables, not the skipped lookup caches.
+        assert_eq!(decoded, interns);
+
+        // Mutating any canonical field breaks equality.
+        let mut diff_str = decoded.clone();
+        diff_str.strings.push("extra".to_owned());
+        assert_ne!(diff_str, interns);
+
+        let mut diff_bytes = decoded.clone();
+        diff_bytes.bytes.push(vec![1, 2, 3]);
+        assert_ne!(diff_bytes, interns);
+
+        let mut diff_sigs = decoded.clone();
+        diff_sigs.sigs.descriptors.pop();
+        assert_ne!(diff_sigs, interns);
+
+        let mut diff_facts = decoded.clone();
+        diff_facts.source_facts.pop();
+        assert_ne!(diff_facts, interns);
+
+        let mut diff_types = decoded.clone();
+        diff_types.intern_type(scalar_descriptor(3, TypeKind::Never));
+        assert_ne!(diff_types, interns);
+
+        // Rebuilding indices preserves equality and restores deduplicating interning.
+        decoded.rebuild_indices();
+        assert_eq!(decoded, interns);
+        assert_eq!(decoded.intern_str("src/lib.rs"), file);
     }
 }

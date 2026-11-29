@@ -317,6 +317,7 @@ name = "rcgjs-object"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.8.9",
+ "mires-marker-abi",
  "postcard",
  "serde",
  "serde_json",
@@ -333,7 +334,6 @@ dependencies = [
  "object",
  "postcard",
  "rcgjs-object",
- "serde",
  "sha2",
 ]
 

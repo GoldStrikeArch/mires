@@ -24,6 +24,8 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(all(not(mires), test))]
+extern crate std;
 
 /// One transparent word representing an opaque host-managed JavaScript value.
 ///
@@ -94,6 +96,7 @@ impl HostHandle {
     }
 }
 
+#[doc(hidden)]
 pub mod class_handle;
 pub mod collections;
 pub mod web;

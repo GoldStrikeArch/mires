@@ -5,14 +5,14 @@
 //! writes from `print!` / `eprint!` / `Write::write` are line-buffered until a
 //! newline, `println!` / `eprintln!`, `flush()`, or `main()` exit.
 
-use crate::cell::UnsafeCell;
+use crate::cell::Cell;
 use crate::fmt;
 use crate::io::{BufRead, Read, Result, Write};
 use crate::string::String;
 use crate::vec::Vec;
 
 struct LineBuffer {
-    buf: UnsafeCell<Option<Vec<u8>>>,
+    buf: Cell<Vec<u8>>,
 }
 
 // SAFETY: `mires` targets single-threaded JS (`singlethread = true`).
@@ -21,54 +21,81 @@ unsafe impl Sync for LineBuffer {}
 impl LineBuffer {
     const fn new() -> Self {
         Self {
-            buf: UnsafeCell::new(None),
+            buf: Cell::new(Vec::new()),
         }
     }
 
-    fn is_empty(&self) -> bool {
-        // SAFETY: Single-threaded execution; borrow does not escape this method.
-        unsafe { (*self.buf.get()).as_ref().is_none_or(Vec::is_empty) }
+    fn restore_buf(&self, buf: Vec<u8>) {
+        if buf.is_empty() && buf.capacity() == 0 {
+            return;
+        }
+        let mut reentrant = self.buf.take();
+        if reentrant.is_empty() {
+            self.buf.set(buf);
+        } else {
+            reentrant.extend_from_slice(&buf);
+            self.buf.set(reentrant);
+        }
     }
 
     fn write_bytes(&self, data: &[u8], emit: fn(&str)) {
-        // SAFETY: Single-threaded execution; exclusive mutable access to `self.buf`.
-        let slot = unsafe { &mut *self.buf.get() };
-        let buf = slot.get_or_insert_with(Vec::new);
-        buf.extend_from_slice(data);
-        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&buf[..nl]);
-            emit(&line);
-            buf.drain(..=nl);
+        if data.is_empty() {
+            return;
         }
+        let mut buf = self.buf.take();
+        let Some(last_nl) = data.iter().rposition(|&b| b == b'\n') else {
+            buf.extend_from_slice(data);
+            self.buf.set(buf);
+            return;
+        };
+
+        if buf.is_empty() {
+            for raw_line in data[..last_nl].split(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(raw_line);
+                emit(&line);
+            }
+        } else if let Some(first_nl) = data.iter().position(|&b| b == b'\n') {
+            buf.extend_from_slice(&data[..first_nl]);
+            let line = String::from_utf8_lossy(&buf);
+            emit(&line);
+            buf.clear();
+            if first_nl < last_nl {
+                for raw_line in data[first_nl + 1..last_nl].split(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(raw_line);
+                    emit(&line);
+                }
+            }
+        }
+
+        let tail = &data[last_nl + 1..];
+        if !tail.is_empty() {
+            buf.extend_from_slice(tail);
+        }
+        self.restore_buf(buf);
     }
 
     fn write_line_str(&self, s: &str, emit: fn(&str)) {
-        if self.is_empty() {
+        let mut buf = self.buf.take();
+        if buf.is_empty() {
             emit(s);
+            self.restore_buf(buf);
             return;
         }
-        // SAFETY: Single-threaded execution; exclusive mutable access to `self.buf`.
-        let slot = unsafe { &mut *self.buf.get() };
-        let buf = slot.get_or_insert_with(Vec::new);
         buf.extend_from_slice(s.as_bytes());
-        let line = String::from_utf8_lossy(buf);
+        let line = String::from_utf8_lossy(&buf);
         emit(&line);
         buf.clear();
+        self.restore_buf(buf);
     }
 
     fn flush(&self, emit: fn(&str)) {
-        if self.is_empty() {
-            return;
+        let mut buf = self.buf.take();
+        if !buf.is_empty() {
+            let line = String::from_utf8_lossy(&buf);
+            emit(&line);
+            buf.clear();
         }
-        // SAFETY: Single-threaded execution; exclusive mutable access to `self.buf`.
-        let slot = unsafe { &mut *self.buf.get() };
-        if let Some(buf) = slot.as_mut() {
-            if !buf.is_empty() {
-                let line = String::from_utf8_lossy(buf);
-                emit(&line);
-                buf.clear();
-            }
-        }
+        self.restore_buf(buf);
     }
 }
 

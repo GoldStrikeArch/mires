@@ -2667,7 +2667,7 @@ globalThis.__rt._byte_store = (buf, elem, lane, parts, byte) => {
   const b = byte & 255;
   const cur = buf[elem];
   if (parts.kind === "f") {
-    const dv = _fbuf || (_fbuf = new DataView(new ArrayBuffer(8)));
+    const dv = _fbuf_w || (_fbuf_w = new DataView(new ArrayBuffer(8)));
     if (parts.bits === 32) {
       dv.setFloat32(0, cur === undefined ? 0 : cur, true);
       dv.setUint8(lane, b);
@@ -2694,6 +2694,7 @@ globalThis.__rt._byte_store = (buf, elem, lane, parts, byte) => {
   const next = (curBig & ~(BigInt("255") << shift)) | (BigInt(b) << shift);
   buf[elem] = parts.kind === "i" ? BigInt.asIntN(parts.bits, next) : BigInt.asUintN(parts.bits, next);
 };
+let _fbuf_w = null;
 
 globalThis.__rt._byte_view = (buf, size, kind, signed, key, pr, ps) => {
   if (_has_byte_views && buf !== null && typeof buf === "object") {
@@ -6417,11 +6418,6 @@ globalThis.__rt.bytes_str = (buf, off, len) => {
 // _bstr_units(buf, off, len): the byte string of `len` bytes at `buf[off]`, a
 // plain array or a typed array. An `i8` element is read as its byte.
 // `String.fromCharCode` takes a bounded run of arguments, so long runs chunk.
-const _bstr_u8_to_latin1 =
-  typeof Buffer === "function" && typeof Buffer.from === "function"
-    ? (buf, off, len) => Buffer.from(buf.buffer, buf.byteOffset + off, len).toString("latin1")
-    : null;
-
 globalThis.__rt._bstr_units = (buf, off, len) => {
   if (len <= 0) return "";
   if (len === 1) return String.fromCharCode(buf[off] & 0xff);
@@ -6467,15 +6463,14 @@ globalThis.__rt._bstr_units = (buf, off, len) => {
   }
   return out;
 };
+const _bstr_u8_to_latin1 =
+  typeof Buffer === "function" && typeof Buffer.from === "function"
+    ? (buf, off, len) => Buffer.from(buf.buffer, buf.byteOffset + off, len).toString("latin1")
+    : null;
 
 // bstr_in(s): host text as the byte string of its UTF-8 bytes -- exactly the
 // bytes `TextEncoder` writes, so a lone surrogate is U+FFFD (EF BF BD). ASCII
 // text is its own byte string and comes back as is.
-const _bstr_utf8_to_latin1 =
-  typeof Buffer === "function" && typeof Buffer.from === "function"
-    ? (s) => Buffer.from(s, "utf8").toString("latin1")
-    : null;
-
 globalThis.__rt.bstr_in = (s) => {
   if (globalThis.__rt._bstr_is_ascii(s)) return s;
   if (s.length > 32 && _bstr_utf8_to_latin1 !== null) {
@@ -6484,6 +6479,10 @@ globalThis.__rt.bstr_in = (s) => {
   const bytes = globalThis.__rt._encoder.encode(s);
   return globalThis.__rt._bstr_units(bytes, 0, bytes.length);
 };
+const _bstr_utf8_to_latin1 =
+  typeof Buffer === "function" && typeof Buffer.from === "function"
+    ? (s) => Buffer.from(s, "utf8").toString("latin1")
+    : null;
 
 // _bstr_is_ascii(s): fast ASCII predicate. Strings <= 128 code units run a
 // branchless 4-way unrolled bitwise-OR loop over `charCodeAt` (every UTF-16
@@ -6589,11 +6588,6 @@ globalThis.__rt.bytes_is_ascii = (s) => {
 // non-ASCII strings <= 48 bytes decode in pure JS (zero Uint8Array /
 // TextDecoder C++ call), 49..=1024 reuse a shared scratch Uint8Array, and larger
 // strings allocate a fresh Uint8Array.
-const _bstr_latin1_to_utf8 =
-  typeof Buffer === "function" && typeof Buffer.from === "function"
-    ? (s) => Buffer.from(s, "latin1").toString("utf8")
-    : null;
-
 globalThis.__rt.bstr_out = (s) => {
   if (globalThis.__rt._bstr_is_ascii(s)) return s;
   const n = s.length;
@@ -6637,6 +6631,10 @@ globalThis.__rt.bstr_out = (s) => {
   for (let j = 0; j < n; j++) bytes[j] = s.charCodeAt(j);
   return globalThis.__rt._decoder.decode(bytes);
 };
+const _bstr_latin1_to_utf8 =
+  typeof Buffer === "function" && typeof Buffer.from === "function"
+    ? (s) => Buffer.from(s, "latin1").toString("utf8")
+    : null;
 let _bstr_out_buf;
 
 // bstr_char(point): the byte string of one Rust `char`, its UTF-8 bytes.
@@ -6728,14 +6726,6 @@ let _bsub_i = 0;
 // A string of at most 64 units is copied and never memoized: copying it costs
 // less than hashing it into the memo, and the memo exists for the long text a
 // parser re-reads per token, not for the short pieces it appends.
-const _bstr_buf_from =
-  typeof Buffer === "function" && typeof Buffer.from === "function"
-    ? (s) => {
-        const b = Buffer.from(s, "latin1");
-        return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
-      }
-    : null;
-
 globalThis.__rt.bstr_bytes = (s) => {
   const n = s.length;
   if (n <= 64) {
@@ -6769,6 +6759,13 @@ globalThis.__rt.bstr_bytes = (s) => {
   _bstr_memo_put(memo.map, s, record, n);
   return record;
 };
+const _bstr_buf_from =
+  typeof Buffer === "function" && typeof Buffer.from === "function"
+    ? (s) => {
+        const b = Buffer.from(s, "latin1");
+        return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      }
+    : null;
 
 function _bstr_sub_propagate(s, start, sub) {
   let parent;

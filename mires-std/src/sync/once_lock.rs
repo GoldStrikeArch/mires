@@ -178,19 +178,29 @@ impl<T> OnceLock<T> {
     where
         F: FnOnce() -> T,
     {
+        self.get_or_init_with_msg(f, "re-entrant initialization of OnceLock")
+    }
+
+    /// Gets the contents of the cell, initializing it with `f` if empty, and panicking with
+    /// `reentry_msg` if initialization is re-entered recursively.
+    #[inline]
+    pub(crate) fn get_or_init_with_msg<F>(&self, f: F, reentry_msg: &'static str) -> &T
+    where
+        F: FnOnce() -> T,
+    {
         if let Some(val) = self.get() {
             return val;
         }
-        self.init_slow(f)
+        self.init_slow(f, reentry_msg)
     }
 
     #[cold]
-    fn init_slow<F>(&self, f: F) -> &T
+    fn init_slow<F>(&self, f: F, reentry_msg: &'static str) -> &T
     where
         F: FnOnce() -> T,
     {
         if self.initializing.get() {
-            panic!("re-entrant initialization of OnceLock");
+            crate::panicking::panic_with_static_str(reentry_msg);
         }
         struct ResetGuard<'a>(&'a Cell<bool>);
         impl Drop for ResetGuard<'_> {
@@ -202,10 +212,7 @@ impl<T> OnceLock<T> {
         let _guard = ResetGuard(&self.initializing);
         let val = f();
         // SAFETY: Single-threaded and guarded against re-entry; no reference into `value` exists yet.
-        unsafe {
-            *self.value.get() = Some(val);
-            (*self.value.get()).as_ref().unwrap()
-        }
+        unsafe { (*self.value.get()).insert(val) }
     }
 
     /// Takes the value out of this `OnceLock`, moving it back to an uninitialized state.

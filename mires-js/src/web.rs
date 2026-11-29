@@ -7,8 +7,9 @@ use crate::{js_bindings, HostHandle, HostValue, JsString, JsValue};
 /// A native JavaScript `Uint8Array`.
 ///
 /// Conversion from an opaque value checks its public constructor against the current realm's
-/// `Uint8Array` and verifies the intrinsic element kind. Detached storage raises the host's
-/// `TypeError`. These checks apply at conversion time; another alias can later detach the buffer.
+/// `Uint8Array`, verifies the intrinsic element kind, and rejects detached storage (returning
+/// `Err` from [`JsValue::try_read`] / `TryFrom` or raising `TypeError` from [`JsValue::read`]).
+/// These checks apply at conversion time; another alias can later detach the buffer.
 /// Copies between two values use the host's overlap-safe `TypedArray.prototype.set` operation.
 ///
 /// # Bulk byte crossings
@@ -52,9 +53,10 @@ impl HostValue for JsUint8Array {
             return false;
         }
         // indexOf validates attachment before its Infinity fast exit, without reading or
-        // writing an element. Live empty buffers pass; detached empty buffers throw.
-        let _ = uint8_array_index_of(value, 0, f64::INFINITY);
-        true
+        // writing an element. Catching the host `TypeError` via `fallible` lets `accepts`
+        // return `false` cleanly so `JsValue::try_read` never throws on detached buffers,
+        // while `JsValue::read` still rejects them with `TypeError`.
+        uint8_array_index_of(value, 0, f64::INFINITY).is_ok()
     }
 }
 
@@ -372,8 +374,8 @@ js_bindings! {
     #[js(method = "call")]
     fn call_getter(getter: JsValue, value: JsValue) -> JsValue;
 
-    #[js(call = "Uint8Array.prototype.indexOf.call")]
-    fn uint8_array_index_of(value: JsValue, search: u8, start: f64) -> isize;
+    #[js(call = "Uint8Array.prototype.indexOf.call", fallible)]
+    fn uint8_array_index_of(value: JsValue, search: u8, start: f64) -> Result<isize, JsValue>;
 
     #[js(index)]
     fn uint8_array_get(value: JsUint8Array, index: usize) -> u8;

@@ -49,51 +49,27 @@ impl<T> __ConstLocalStorage<T> {
 
 /// Internal lazily-initialized storage backing `thread_local!` on single-threaded JS.
 #[doc(hidden)]
+#[repr(transparent)]
 pub struct __LazyLocalStorage<T> {
-    initializing: Cell<bool>,
-    value: UnsafeCell<Option<T>>,
+    inner: crate::sync::OnceLock<T>,
 }
 
-// SAFETY: `mires` targets single-threaded JS (`singlethread = true`).
+// SAFETY: `mires` targets single-threaded JS (`singlethread = true`), so only one thread ever
+// accesses thread-local storage (including `!Send`/`!Sync` values).
 unsafe impl<T> Sync for __LazyLocalStorage<T> {}
 
 impl<T> __LazyLocalStorage<T> {
     #[inline]
     pub const fn new() -> Self {
         Self {
-            initializing: Cell::new(false),
-            value: UnsafeCell::new(None),
+            inner: crate::sync::OnceLock::new(),
         }
     }
 
     #[inline]
     pub fn get_or_init(&self, init: fn() -> T) -> &T {
-        // SAFETY: Single-threaded; if already initialized, `value` is immutable thereafter.
-        if let Some(val) = unsafe { (*self.value.get()).as_ref() } {
-            return val;
-        }
-        self.init_slow(init)
-    }
-
-    #[cold]
-    fn init_slow(&self, init: fn() -> T) -> &T {
-        if self.initializing.get() {
-            panic!("cannot recursively initialize a thread_local! key");
-        }
-        struct ResetGuard<'a>(&'a Cell<bool>);
-        impl Drop for ResetGuard<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        self.initializing.set(true);
-        let _guard = ResetGuard(&self.initializing);
-        let val = init();
-        // SAFETY: Single-threaded and guarded against re-entrancy; no live reference exists yet.
-        unsafe {
-            *self.value.get() = Some(val);
-            (*self.value.get()).as_ref().unwrap()
-        }
+        self.inner
+            .get_or_init_with_msg(init, "cannot recursively initialize a thread_local! key")
     }
 }
 

@@ -633,12 +633,7 @@ fn publish_artifacts(
                     raw_artifact.display()
                 )
             })?;
-            let minify_shim = matches!(
-                ctx.config.profile,
-                crate::cli::Profile::ReleaseSize
-                    | crate::cli::Profile::ReleaseBalanced
-                    | crate::cli::Profile::ReleaseSpeed
-            );
+            let minify_shim = ctx.config.profile.is_release();
             let out_shim_path = publish_external_runtime_shim(
                 &toolchain.jsc_link_path,
                 ctx.config.format,
@@ -819,13 +814,25 @@ fn emit_external_runtime(
     Ok(())
 }
 
-/// Returns the relative output path when `shim_module` refers to a local `./` file to emit.
+/// Returns the relative output path when `shim_module` refers to a safe local `./` file to emit.
 ///
-/// Bare external specifiers (e.g. `topcoat-dom`, `solid-js/web`) return `None` so local shim
+/// Bare external specifiers (e.g. `topcoat-dom`, `solid-js/web`) and invalid or escaping relative
+/// paths (empty, backslashes, `.`/`..`, or non-normal components) return `None` so local shim
 /// emission is cleanly skipped.
 fn external_shim_relative_path(config: &ResolvedConfig) -> Option<String> {
     let rel = config.shim_module.strip_prefix("./")?;
-    (!rel.is_empty()).then(|| rel.to_owned())
+    if rel.is_empty()
+        || rel.contains('\\')
+        || rel
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        || !Path::new(rel)
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    Some(rel.to_owned())
 }
 
 /// Locate the actual output path `rustc` / `jsc-link` wrote (usually inside `deps/`),
@@ -1445,6 +1452,33 @@ export function add(a, b) { return a + b; }
         ctx.config.format = OutputFormat::Script;
         ctx.config.shim_module = "solid-js/web".to_owned();
         assert_eq!(external_shim_relative_path(&ctx.config), None);
+    }
+
+    #[test]
+    fn external_shim_relative_path_validates_local_specifiers() {
+        let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+        ctx.config.runtime = RuntimeMode::External;
+
+        for (specifier, expected) in [
+            ("./shim.mjs", Some("shim.mjs")),
+            ("./sub/shim.mjs", Some("sub/shim.mjs")),
+            ("./../escape.js", None),
+            ("./sub/../escape.js", None),
+            (r"./a\b.js", None),
+            ("./", None),
+            ("./.", None),
+            ("././shim.mjs", None),
+            ("./sub/./shim.mjs", None),
+            (".//abs.js", None),
+            ("./sub/", None),
+        ] {
+            ctx.config.shim_module = specifier.to_owned();
+            assert_eq!(
+                external_shim_relative_path(&ctx.config).as_deref(),
+                expected,
+                "specifier `{specifier}`"
+            );
+        }
     }
 
     #[test]

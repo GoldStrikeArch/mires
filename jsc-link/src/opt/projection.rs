@@ -20,11 +20,14 @@ use super::candidates;
 use super::cfg::{Cfg, DefUse};
 use super::tx::{try_rewrite_func, TxOutcome};
 
-/// What the pass changed and proved.
+/// What the pass changed.
 #[derive(Clone, Debug, Default)]
 pub struct ProjectionStats {
     pub items: BTreeSet<JsName>,
+    /// Independent proof witnesses recorded (always 0: projection forwarding validates rewrites
+    /// solely via carrier verification and does not emit proof witnesses).
     pub witnesses_recorded: u32,
+    /// Independent proof witnesses that failed verification (always 0).
     pub witnesses_failed: u32,
 }
 
@@ -70,14 +73,13 @@ pub fn run(
             },
             |_, _| true,
         ) {
-            TxOutcome::Unchanged => {}
-            TxOutcome::RolledBack => {
-                stats.witnesses_failed += 1;
-            }
+            // `check_witnesses` is a no-op (`|_, _| true`), so `RolledBack` reflects carrier
+            // verification rejection rather than a proof witness failure, and `Committed` records
+            // no proof witnesses.
+            TxOutcome::Unchanged | TxOutcome::RolledBack => {}
             TxOutcome::Committed {
                 func: rewritten, ..
             } => {
-                stats.witnesses_recorded += 1;
                 stats.items.insert(name.clone());
                 funcs.insert(name, Ok(rewritten));
             }
@@ -573,5 +575,64 @@ mod tests {
 
         assert_eq!(expand_copies(&mut caller, &interns, &contracts), 0);
         assert_eq!(caller, original, "the delayed copy remains intact");
+    }
+
+    #[test]
+    fn run_does_not_record_synthetic_witnesses() {
+        let mut interns = interns();
+        let callee_name = JsName::new("callee".to_owned());
+        let caller_name = JsName::new("caller".to_owned());
+        let link_name = interns.intern_str(callee_name.as_str());
+
+        let mut callee = FuncBuilder::new(item(1), signature(vec![I32, I32], PAIR));
+        let entry = FuncBuilder::ENTRY;
+        let first = callee.param(I32, O);
+        let second = callee.param(I32, O);
+        let pair = callee.op(
+            entry,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![first, second],
+            },
+            PAIR,
+            O,
+        );
+        callee.terminate(entry, RTerm::Return(Some(pair)));
+
+        let mut caller = FuncBuilder::new(item(2), signature(vec![I32, I32], PAIR));
+        let first_arg = caller.param(I32, O);
+        let second_arg = caller.param(I32, O);
+        let called = caller.op(
+            entry,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(1),
+                    link_name,
+                },
+                function: None,
+                args: vec![first_arg, second_arg],
+                track_caller: None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            PAIR,
+            O,
+        );
+        let copied = caller.op(entry, OpKind::Copy(called), PAIR, O);
+        caller.terminate(entry, RTerm::Return(Some(copied)));
+
+        let mut funcs = BTreeMap::from([
+            (callee_name.clone(), Ok(callee.finish())),
+            (caller_name.clone(), Ok(caller.finish())),
+        ]);
+        let interns_map =
+            BTreeMap::from([(callee_name, &interns), (caller_name.clone(), &interns)]);
+
+        let stats = run(&mut funcs, &interns_map);
+        assert!(stats.items.contains(&caller_name));
+        assert_eq!(stats.witnesses_recorded, 0);
+        assert_eq!(stats.witnesses_failed, 0);
     }
 }

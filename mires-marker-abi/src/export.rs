@@ -22,6 +22,152 @@ pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
 /// crate boundaries to `backend/src/{naming,value,const_raw,dts}.rs`.
 pub const EXPORT_FIELDS_CONST_NAME: &str = "__MIRES_EXPORT_FIELDS";
 
+/// Prefix on exported symbol names synthesized by `#[js_export] impl ClassName`.
+pub const CLASS_EXPORT_PREFIX: &str = "__mires_cls$";
+
+/// Kind of exported helper symbol belonging to a `#[js_export] impl ClassName` block.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClassExportOp<'a> {
+    /// Destructor freeing a class handle (`__drop`).
+    Drop,
+    /// Primary constructor (`new`).
+    Ctor,
+    /// `&self` / `&mut self` instance method.
+    Method(&'a str),
+    /// Consuming `self` instance method (`__take$<method>`).
+    ConsumingMethod(&'a str),
+    /// Static method returning a new class instance (`__static_ctor$<method>`).
+    StaticCtor(&'a str),
+    /// Plain static method (`__static$<method>`).
+    StaticMethod(&'a str),
+}
+
+fn needs_method_escape(method: &str) -> bool {
+    method == "__drop"
+        || method == "new"
+        || method.starts_with("__take$")
+        || method.starts_with("__static_ctor$")
+        || method.starts_with("__static$")
+        || method.starts_with("__m$")
+}
+
+/// Encodes a `(class_name, op)` pair into a synthesized export symbol name.
+///
+/// Class names without `$` use the compact form `__mires_cls$<ClassName>$<op>`. Class names
+/// containing `$` use a length prefix `__mires_cls$<len>$<ClassName>$<op>`: valid JavaScript
+/// identifiers never begin with an ASCII digit, so [`parse_class_export`] unambiguously
+/// distinguishes both forms while keeping all emitted characters valid JS identifier characters.
+///
+/// # Panics
+///
+/// Panics if `class_name` is empty or starts with an ASCII digit, or if an operation carries an
+/// empty method name.
+#[must_use]
+pub fn encode_class_export(class_name: &str, op: ClassExportOp<'_>) -> String {
+    assert!(
+        !class_name.is_empty() && !class_name.as_bytes()[0].is_ascii_digit(),
+        "invalid JS class name `{class_name}`"
+    );
+    let mut out = String::from(CLASS_EXPORT_PREFIX);
+    if class_name.contains('$') {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{}$", class_name.len());
+    }
+    out.push_str(class_name);
+    out.push('$');
+    match op {
+        ClassExportOp::Drop => out.push_str("__drop"),
+        ClassExportOp::Ctor => out.push_str("new"),
+        ClassExportOp::Method(method) => {
+            assert!(!method.is_empty(), "invalid empty JS method name");
+            if needs_method_escape(method) {
+                out.push_str("__m$");
+            }
+            out.push_str(method);
+        }
+        ClassExportOp::ConsumingMethod(method) => {
+            assert!(!method.is_empty(), "invalid empty JS method name");
+            out.push_str("__take$");
+            out.push_str(method);
+        }
+        ClassExportOp::StaticCtor(method) => {
+            assert!(!method.is_empty(), "invalid empty JS method name");
+            out.push_str("__static_ctor$");
+            out.push_str(method);
+        }
+        ClassExportOp::StaticMethod(method) => {
+            assert!(!method.is_empty(), "invalid empty JS method name");
+            out.push_str("__static$");
+            out.push_str(method);
+        }
+    }
+    out
+}
+
+/// Parses a synthesized class export symbol into `(class_name, op)`.
+///
+/// Accepts both the length-prefixed form `__mires_cls$<len>$<ClassName>$<op>` (required whenever
+/// `<ClassName>` contains `$`, valid for any class name) and the compact form
+/// `__mires_cls$<ClassName>$<op>` (when `<ClassName>` contains no `$`).
+#[must_use]
+pub fn parse_class_export(name: &str) -> Option<(&str, ClassExportOp<'_>)> {
+    let rest = name.strip_prefix(CLASS_EXPORT_PREFIX)?;
+    let (first, tail) = rest.split_once('$')?;
+    if first.is_empty() || tail.is_empty() {
+        return None;
+    }
+    let (class_name, op) = if first.as_bytes()[0].is_ascii_digit() {
+        if !first.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let len: usize = first.parse().ok()?;
+        if len == 0 || tail.len() <= len || !tail.is_char_boundary(len) {
+            return None;
+        }
+        if tail.as_bytes()[len] != b'$' {
+            return None;
+        }
+        let class_name = &tail[..len];
+        if class_name.as_bytes()[0].is_ascii_digit() {
+            return None;
+        }
+        (class_name, &tail[len + 1..])
+    } else {
+        (first, tail)
+    };
+    if op.is_empty() {
+        return None;
+    }
+    let kind = if op == "__drop" {
+        ClassExportOp::Drop
+    } else if op == "new" {
+        ClassExportOp::Ctor
+    } else if let Some(method) = op.strip_prefix("__take$") {
+        if method.is_empty() {
+            return None;
+        }
+        ClassExportOp::ConsumingMethod(method)
+    } else if let Some(method) = op.strip_prefix("__static_ctor$") {
+        if method.is_empty() {
+            return None;
+        }
+        ClassExportOp::StaticCtor(method)
+    } else if let Some(method) = op.strip_prefix("__static$") {
+        if method.is_empty() {
+            return None;
+        }
+        ClassExportOp::StaticMethod(method)
+    } else if let Some(method) = op.strip_prefix("__m$") {
+        if method.is_empty() {
+            return None;
+        }
+        ClassExportOp::Method(method)
+    } else {
+        ClassExportOp::Method(op)
+    };
+    Some((class_name, kind))
+}
+
 /// Deployment role declared on an attribute-discovered chunk entry point.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub enum ChunkRole {
@@ -139,14 +285,21 @@ fn parse_role_and_name(rest: &str) -> Option<ChunkSpec> {
     })
 }
 
-/// Encodes `(key, js_name)` field-rename pairs for [`EXPORT_FIELDS_CONST_NAME`].
+fn is_valid_export_field_token(token: &str) -> bool {
+    !token.is_empty() && !token.contains(['=', '\n', '\r'])
+}
+
+/// Fallibly encodes `(key, js_name)` field-rename pairs for [`EXPORT_FIELDS_CONST_NAME`].
 ///
-/// Struct entries use `key = rust_field`; enum struct-variant entries use
-/// `key = "{VariantName}.{rust_field}"`.
+/// Returns `None` if any key or `js_name` is empty or contains `'='`, `'\n'`, or `'\r'`, which
+/// would corrupt the line-delimited `key=value` wire table.
 #[must_use]
-pub fn encode_export_fields(entries: &[(&str, &str)]) -> String {
+pub fn try_encode_export_fields(entries: &[(&str, &str)]) -> Option<String> {
     let mut out = String::new();
     for (idx, (key, js_name)) in entries.iter().enumerate() {
+        if !is_valid_export_field_token(key) || !is_valid_export_field_token(js_name) {
+            return None;
+        }
         if idx > 0 {
             out.push('\n');
         }
@@ -154,7 +307,22 @@ pub fn encode_export_fields(entries: &[(&str, &str)]) -> String {
         out.push('=');
         out.push_str(js_name);
     }
-    out
+    Some(out)
+}
+
+/// Encodes `(key, js_name)` field-rename pairs for [`EXPORT_FIELDS_CONST_NAME`].
+///
+/// Struct entries use `key = rust_field`; enum struct-variant entries use
+/// `key = "{VariantName}.{rust_field}"`.
+///
+/// # Panics
+///
+/// Panics if any key or `js_name` is empty or contains `'='`, `'\n'`, or `'\r'`.
+#[must_use]
+pub fn encode_export_fields(entries: &[(&str, &str)]) -> String {
+    try_encode_export_fields(entries).expect(
+        "export field rename entries must be non-empty and must not contain '=', '\\n', or '\\r'",
+    )
 }
 
 /// Looks up the JavaScript property name for `rust_field` inside an [`EXPORT_FIELDS_CONST_NAME`]
@@ -171,7 +339,7 @@ pub fn lookup_export_field<'a>(
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        if value.is_empty() {
+        if key.is_empty() || value.is_empty() || value.contains('=') {
             continue;
         }
         let matched = match variant {
@@ -287,5 +455,144 @@ mod tests {
         );
         assert_eq!(parse_export_section("rcgjs.chunk.v1.shared.foo"), None);
         assert_eq!(parse_export_section("rcgjs.export.out.v1"), None);
+    }
+
+    #[test]
+    fn round_trips_class_exports_including_dollar_names_and_reserved_method_prefixes() {
+        for class_name in ["Counter", "Foo$Bar", "$Widget", "$", "A$$B$"] {
+            for op in [
+                ClassExportOp::Drop,
+                ClassExportOp::Ctor,
+                ClassExportOp::Method("increment"),
+                ClassExportOp::Method("$get"),
+                ClassExportOp::Method("my$method"),
+                ClassExportOp::Method("$"),
+                ClassExportOp::Method("new"),
+                ClassExportOp::Method("__drop"),
+                ClassExportOp::Method("__take$sneaky"),
+                ClassExportOp::Method("__static$sneaky"),
+                ClassExportOp::Method("__static_ctor$sneaky"),
+                ClassExportOp::Method("__m$nested"),
+                ClassExportOp::ConsumingMethod("intoValue"),
+                ClassExportOp::ConsumingMethod("$take"),
+                ClassExportOp::ConsumingMethod("take$all"),
+                ClassExportOp::StaticCtor("fromZero"),
+                ClassExportOp::StaticCtor("$create"),
+                ClassExportOp::StaticMethod("version"),
+                ClassExportOp::StaticMethod("$ver"),
+            ] {
+                let encoded = encode_class_export(class_name, op);
+                assert!(
+                    encoded.starts_with(CLASS_EXPORT_PREFIX),
+                    "missing prefix: {encoded}"
+                );
+                assert!(
+                    encoded
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')),
+                    "emitted symbol must remain a valid JS identifier: {encoded}"
+                );
+                assert_eq!(
+                    parse_class_export(&encoded),
+                    Some((class_name, op)),
+                    "failed round-trip for class `{class_name}` op `{op:?}` -> `{encoded}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parses_legacy_and_explicitly_length_prefixed_class_exports() {
+        assert_eq!(
+            parse_class_export("__mires_cls$Counter$__drop"),
+            Some(("Counter", ClassExportOp::Drop))
+        );
+        assert_eq!(
+            parse_class_export("__mires_cls$Counter$new"),
+            Some(("Counter", ClassExportOp::Ctor))
+        );
+        assert_eq!(
+            parse_class_export("__mires_cls$Counter$increment"),
+            Some(("Counter", ClassExportOp::Method("increment")))
+        );
+        assert_eq!(
+            parse_class_export("__mires_cls$Counter$__take$intoValue"),
+            Some(("Counter", ClassExportOp::ConsumingMethod("intoValue")))
+        );
+        assert_eq!(
+            parse_class_export("__mires_cls$Counter$__static_ctor$fromZero"),
+            Some(("Counter", ClassExportOp::StaticCtor("fromZero")))
+        );
+        assert_eq!(
+            parse_class_export("__mires_cls$Counter$__static$version"),
+            Some(("Counter", ClassExportOp::StaticMethod("version")))
+        );
+        // Length-prefixed form works even for class names without `$`.
+        assert_eq!(
+            parse_class_export("__mires_cls$7$Counter$new"),
+            Some(("Counter", ClassExportOp::Ctor))
+        );
+        // Dollar class names encode with length prefix and parse cleanly.
+        assert_eq!(
+            encode_class_export("Foo$Bar", ClassExportOp::ConsumingMethod("$take")),
+            "__mires_cls$7$Foo$Bar$__take$$take"
+        );
+        assert_eq!(
+            encode_class_export("$Widget", ClassExportOp::Method("$get")),
+            "__mires_cls$7$$Widget$$get"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_class_exports() {
+        for bad in [
+            "",
+            "Counter",
+            "__mires_cls$",
+            "__mires_cls$$new",
+            "__mires_cls$Counter$",
+            "__mires_cls$0$$new",
+            "__mires_cls$99$Foo$new",
+            "__mires_cls$3$FooBar$new",
+            "__mires_cls$3a$Foo$new",
+            "__mires_cls$3$123$new",
+            "__mires_cls$2$a🦀$new",
+            "__mires_cls$Counter$__take$",
+            "__mires_cls$Counter$__static$",
+            "__mires_cls$Counter$__static_ctor$",
+            "__mires_cls$Counter$__m$",
+        ] {
+            assert_eq!(
+                parse_class_export(bad),
+                None,
+                "malformed class export `{bad}` must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_export_field_entries() {
+        assert_eq!(try_encode_export_fields(&[("", "a")]), None);
+        assert_eq!(try_encode_export_fields(&[("a", "")]), None);
+        assert_eq!(try_encode_export_fields(&[("a=b", "c")]), None);
+        assert_eq!(try_encode_export_fields(&[("a", "b=c")]), None);
+        assert_eq!(try_encode_export_fields(&[("a\nb", "c")]), None);
+        assert_eq!(try_encode_export_fields(&[("a", "b\nc")]), None);
+        assert_eq!(try_encode_export_fields(&[("a\rb", "c")]), None);
+        assert_eq!(try_encode_export_fields(&[("a", "b\rc")]), None);
+
+        // Decoder also ignores malformed lines containing extra `=` or empty keys.
+        let corrupted = "=emptyKey\nbad=a=b\ngood_field=goodField\n";
+        assert_eq!(lookup_export_field(corrupted, None, "bad"), None);
+        assert_eq!(
+            lookup_export_field(corrupted, None, "good_field"),
+            Some("goodField")
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "export field rename entries")]
+    fn encode_export_fields_panics_on_delimiter_injection() {
+        let _ = encode_export_fields(&[("foo", "bar\nbaz=qux")]);
     }
 }

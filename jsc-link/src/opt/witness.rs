@@ -538,13 +538,44 @@ impl<'a> WitnessCheckCx<'a> {
         self.def_use().def_kind(self.func, v)
     }
 
-    fn cond_present(&self, cond: ValueId) -> bool {
-        self.func.blocks.iter().any(|b| {
-            matches!(&b.term, RTerm::Switch { scrut, .. } if *scrut == cond)
-                || b.ops
-                    .iter()
-                    .any(|op| matches!(&op.kind, OpKind::Assert { cond: c, .. } if *c == cond))
-        })
+    /// Verifies that `guard_block` itself establishes `cond`: either via an `Assert` op inside
+    /// `guard_block` (including an `Invoke`-protected trailing assert) or as the single-predecessor
+    /// target entered along exactly one arm of its predecessor's `Switch` on `cond` (`Site::Edge`).
+    fn cond_established_at(&self, guard_block: RBlockId, cond: ValueId) -> bool {
+        let Some(block) = self.func.blocks.get(guard_block.0 as usize) else {
+            return false;
+        };
+        if block
+            .ops
+            .iter()
+            .any(|op| matches!(&op.kind, OpKind::Assert { cond: c, .. } if *c == cond))
+        {
+            return true;
+        }
+        if guard_block.0 == 0 {
+            return false;
+        }
+        let [pred] = self.cfg().preds[guard_block.0 as usize].as_slice() else {
+            return false;
+        };
+        let RTerm::Switch {
+            scrut,
+            cases,
+            default,
+            ..
+        } = &self.func.blocks[pred.0 as usize].term
+        else {
+            return false;
+        };
+        if *scrut != cond {
+            return false;
+        }
+        let entering = cases
+            .iter()
+            .filter(|(_, target, _)| *target == guard_block)
+            .count()
+            + usize::from(default.0 == guard_block);
+        entering == 1
     }
 
     fn check_dominating_guard(
@@ -561,7 +592,7 @@ impl<'a> WitnessCheckCx<'a> {
                 target: target_block,
             });
         }
-        if !self.cond_present(guard_cond) {
+        if !self.cond_established_at(guard_block, guard_cond) {
             return Err(WitnessError::GuardConditionMissing {
                 role,
                 cond: guard_cond,
@@ -2885,5 +2916,199 @@ mod tests {
             },
         }];
         assert!(check_all_with_context(&bad_local_vec, &func, &tbl, None).is_err());
+    }
+
+    #[test]
+    fn dominating_guard_requires_cond_established_at_guard_block() {
+        let mut tbl = TypeTable::new();
+        const U32: TypeId = TypeId(101);
+        tbl.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 56,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![U32, U32, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let i = b.param(U32, OriginId(0));
+        let j = b.param(U32, OriginId(0));
+        let len = b.param(U32, OriginId(0));
+        let guarded = b.block();
+        let other = b.block();
+        let target = b.block();
+        let merged = b.block();
+
+        let cond_a = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: i,
+                r: len,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        let cond_b = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: j,
+                r: len,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond_a,
+                scrut_ty: U32,
+                cases: vec![(0, other, Vec::new())],
+                default: (guarded, Vec::new()),
+            },
+        );
+
+        // `guarded` is entered via a single arm of `entry`'s switch on `cond_a` and dominates
+        // `target`; it does NOT test `cond_b`.
+        b.terminate(guarded, RTerm::Goto(target, Vec::new()));
+        b.terminate(target, RTerm::Return(Some(i)));
+
+        // `other` asserts `cond_b` and then switches on `cond_b` with BOTH arms targeting `merged`.
+        b.effect(
+            other,
+            OpKind::Assert {
+                cond: cond_b,
+                expected: true,
+                msg: RAssertMessage::BoundsCheck {
+                    length: len,
+                    index: j,
+                },
+                track_caller: None,
+            },
+            OriginId(0),
+        );
+        b.terminate(
+            other,
+            RTerm::Switch {
+                scrut: cond_b,
+                scrut_ty: U32,
+                cases: vec![(0, merged, Vec::new())],
+                default: (merged, Vec::new()),
+            },
+        );
+        b.terminate(merged, RTerm::Return(Some(j)));
+
+        let func = b.finish();
+        let witness_at = |site_block, guard_block, cond| {
+            [Witness::BoundsRemoved {
+                block: site_block,
+                index: i,
+                length: len,
+                fact: BoundsFact::Dominating {
+                    block: guard_block,
+                    cond,
+                    offset_index: 0,
+                    offset_fact: 0,
+                    strict: true,
+                },
+            }]
+        };
+
+        // Valid `Site::Edge`: `guarded` is entered by a single arm of `entry`'s switch on `cond_a`.
+        assert!(check_all(&witness_at(target, guarded, cond_a), &func, &tbl).is_ok());
+
+        // Valid `Site::Assert`: `other` contains an `Assert` on `cond_b` and dominates `merged`.
+        assert!(check_all(&witness_at(merged, other, cond_b), &func, &tbl).is_ok());
+
+        // Rejected: `cond_b` exists in `other`, NOT established at `guarded`.
+        let err = check_all(&witness_at(target, guarded, cond_b), &func, &tbl)
+            .expect_err("unrelated cond tested in another block must be rejected");
+        assert!(matches!(
+            err,
+            WitnessError::Witness { cause, .. }
+                if matches!(
+                    *cause,
+                    WitnessError::GuardConditionMissing {
+                        role: "dominating fact",
+                        cond,
+                    } if cond == cond_b
+                )
+        ));
+
+        // Rejected: `entry` terminates with a `Switch` on `cond_a`, but citing `entry` itself
+        // dominates both branches (including the false branch `other`), so it must not pass.
+        let err = check_all(&witness_at(other, entry, cond_a), &func, &tbl)
+            .expect_err("switch block itself must not satisfy dominating guard check");
+        assert!(matches!(
+            err,
+            WitnessError::Witness { cause, .. }
+                if matches!(
+                    *cause,
+                    WitnessError::GuardConditionMissing {
+                        role: "dominating fact",
+                        cond,
+                    } if cond == cond_a
+                )
+        ));
+
+        // Rejected: `merged` is reached by BOTH arms of `other`'s switch on `cond_b`, so `cond_b`
+        // is not decided on entry to `merged`.
+        let err = check_all(&witness_at(merged, merged, cond_b), &func, &tbl)
+            .expect_err("multi-arm switch target must be rejected as an edge guard");
+        assert!(matches!(
+            err,
+            WitnessError::Witness { cause, .. }
+                if matches!(
+                    *cause,
+                    WitnessError::GuardConditionMissing {
+                        role: "dominating fact",
+                        cond,
+                    } if cond == cond_b
+                )
+        ));
     }
 }

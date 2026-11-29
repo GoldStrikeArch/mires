@@ -24,7 +24,7 @@
     reason = "structure module exposes diagnostic helpers consumed by unit tests"
 )]
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 use structurizer::{Block, BlockId, Cfg, Options, Term};
 
@@ -128,15 +128,14 @@ fn build_cfg(
                     });
                 // A switch edge with copies goes through a split block; the same target from
                 // several cases shares one.
-                let mut split_of: Vec<(RBlockId, BlockId)> = Vec::new();
-                let mut seen: BTreeSet<RBlockId> = BTreeSet::new();
+                let mut split_of: BTreeMap<RBlockId, BlockId> = BTreeMap::new();
                 let mut edge_block =
                     |target: RBlockId, splits: &mut Vec<Block<BlockPayload, RScrut>>| -> BlockId {
                         if !has_copies(target) {
                             return BlockId(target.0);
                         }
-                        if let Some((_, split)) = split_of.iter().find(|(t, _)| *t == target) {
-                            return *split;
+                        if let Some(&split) = split_of.get(&target) {
+                            return split;
                         }
                         let id = BlockId((n + splits.len()) as u32);
                         splits.push(Block {
@@ -148,8 +147,7 @@ fn build_cfg(
                             term: Term::Goto(BlockId(target.0)),
                             unwind: None,
                         });
-                        seen.insert(target);
-                        split_of.push((target, id));
+                        split_of.insert(target, id);
                         id
                     };
                 let is_bool = table

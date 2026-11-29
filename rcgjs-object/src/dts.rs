@@ -53,57 +53,9 @@ pub struct Dts {
 }
 // -------------------------------------------------------------------------------------------
 
-/// Prefix on exported symbol names synthesized by `#[js_export] impl ClassName`.
-pub const CLASS_EXPORT_PREFIX: &str = "__mires_cls$";
-
-/// Kind of exported helper symbol belonging to a `#[js_export] impl ClassName` block.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ClassExportOp<'a> {
-    /// `__mires_cls$<Class>$__drop`: destructor freeing a raw handle.
-    Drop,
-    /// `__mires_cls$<Class>$new`: primary constructor.
-    Ctor,
-    /// `__mires_cls$<Class>$<method>`: `&self` / `&mut self` instance method.
-    Method(&'a str),
-    /// `__mires_cls$<Class>$__take$<method>`: consuming `self` instance method.
-    ConsumingMethod(&'a str),
-    /// `__mires_cls$<Class>$__static_ctor$<method>`: static method returning a new class instance.
-    StaticCtor(&'a str),
-    /// `__mires_cls$<Class>$__static$<method>`: plain static method.
-    StaticMethod(&'a str),
-}
-
-/// Parses `__mires_cls$<ClassName>$<op>` into `(class_name, op)`.
-pub fn parse_class_export(name: &str) -> Option<(&str, ClassExportOp<'_>)> {
-    let rest = name.strip_prefix(CLASS_EXPORT_PREFIX)?;
-    let (class_name, op) = rest.split_once('$')?;
-    if class_name.is_empty() || op.is_empty() {
-        return None;
-    }
-    let kind = if op == "__drop" {
-        ClassExportOp::Drop
-    } else if op == "new" {
-        ClassExportOp::Ctor
-    } else if let Some(method) = op.strip_prefix("__take$") {
-        if method.is_empty() {
-            return None;
-        }
-        ClassExportOp::ConsumingMethod(method)
-    } else if let Some(method) = op.strip_prefix("__static_ctor$") {
-        if method.is_empty() {
-            return None;
-        }
-        ClassExportOp::StaticCtor(method)
-    } else if let Some(method) = op.strip_prefix("__static$") {
-        if method.is_empty() {
-            return None;
-        }
-        ClassExportOp::StaticMethod(method)
-    } else {
-        ClassExportOp::Method(op)
-    };
-    Some((class_name, kind))
-}
+pub use mires_marker_abi::export::{
+    encode_class_export, parse_class_export, ClassExportOp, CLASS_EXPORT_PREFIX,
+};
 
 #[derive(Default)]
 struct ClassDts<'a> {
@@ -1051,6 +1003,105 @@ export declare class Counter extends __MiresDisposableBase {
         assert!(text.contains("declare module \"chart.js\""), "{text}");
         assert!(
             text.contains("export const ext$Chart$h1: unknown;"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn module_dts_synthesizes_classes_and_methods_with_dollar_signs() {
+        use crate::item::{ItemKind, JsName, LinkItem, Linkage};
+
+        let make_item = |name: String, dts: Option<Dts>| LinkItem {
+            name: JsName::new(name.clone()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: Default::default(),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(name.clone()),
+            debug_path: name,
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: Default::default(),
+            dts,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+
+        let foo_drop = make_item(encode_class_export("Foo$Bar", ClassExportOp::Drop), None);
+        let foo_ctor = make_item(
+            encode_class_export("Foo$Bar", ClassExportOp::Ctor),
+            Some(Dts {
+                params: vec![("seed".to_owned(), "number".to_owned())],
+                ret: "number".to_owned(),
+                types: Vec::new(),
+                rust: "fn(i32) -> u32".to_owned(),
+                doc: None,
+            }),
+        );
+        let foo_get = make_item(
+            encode_class_export("Foo$Bar", ClassExportOp::Method("$get")),
+            Some(Dts {
+                params: vec![("__mires_self".to_owned(), "number".to_owned())],
+                ret: "number".to_owned(),
+                types: Vec::new(),
+                rust: "fn(u32) -> i32".to_owned(),
+                doc: None,
+            }),
+        );
+        let foo_take = make_item(
+            encode_class_export("Foo$Bar", ClassExportOp::ConsumingMethod("$take")),
+            Some(Dts {
+                params: vec![("__mires_self".to_owned(), "number".to_owned())],
+                ret: "string".to_owned(),
+                types: Vec::new(),
+                rust: "fn(u32) -> String".to_owned(),
+                doc: None,
+            }),
+        );
+        let widget_drop = make_item(encode_class_export("$Widget", ClassExportOp::Drop), None);
+        let widget_from = make_item(
+            encode_class_export("$Widget", ClassExportOp::StaticCtor("$from")),
+            Some(Dts {
+                params: Vec::new(),
+                ret: "number".to_owned(),
+                types: Vec::new(),
+                rust: "fn() -> u32".to_owned(),
+                doc: None,
+            }),
+        );
+
+        let text = module_dts(
+            "demo",
+            &[
+                &foo_drop,
+                &foo_ctor,
+                &foo_get,
+                &foo_take,
+                &widget_drop,
+                &widget_from,
+            ],
+        );
+        assert!(
+            !text.contains("__mires_cls$"),
+            "raw class helpers must not leak into .d.ts:\n{text}"
+        );
+        assert!(
+            text.contains(
+                "export declare class Foo$Bar extends __MiresDisposableBase {\n  \
+                 constructor(seed: number);\n  \
+                 $get(): number;\n  \
+                 $take(): string;\n  \
+                 free(): void;\n}\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "export declare class $Widget extends __MiresDisposableBase {\n  \
+                 static $from(): $Widget;\n  \
+                 free(): void;\n}\n"
+            ),
             "{text}"
         );
     }

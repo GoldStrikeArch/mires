@@ -200,14 +200,17 @@ impl ShimIndex {
         let dependencies = members
             .iter()
             .map(|(name, statement)| {
-                let mut dependencies = referenced_members(statement);
-                for token in
-                    statement.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-                {
-                    if let Some(owner) = bindings.get(token) {
-                        dependencies.insert(owner.clone());
+                let mut dependencies = BTreeSet::new();
+                scan_js(statement, |event| match event {
+                    JsScanEvent::RtMember(member) => {
+                        dependencies.insert(member.to_owned());
                     }
-                }
+                    JsScanEvent::Ident(token) => {
+                        if let Some(owner) = bindings.get(token) {
+                            dependencies.insert(owner.clone());
+                        }
+                    }
+                });
                 (name.clone(), dependencies)
             })
             .collect();
@@ -323,29 +326,419 @@ fn shim_helper_closure(source: &str, direct: &BTreeSet<String>) -> BTreeSet<Stri
     ShimIndex::of(source).closure(direct)
 }
 
-/// Every runtime member reference in one statement. The boundary check mirrors
-/// `minimal-shim.mjs`: a property embedded in a longer identifier or property chain is ignored.
+/// Every runtime member reference in JavaScript source, skipping strings, template literal text,
+/// comments, and regular expression literals. Mirrors `scripts/minimal-shim.mjs::referencedMembers`.
 fn referenced_members(source: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    let mut offset = 0;
-    while let Some(relative) = source[offset..].find("__rt.") {
-        let at = offset + relative;
-        let global = source[..at].ends_with("globalThis.");
-        let boundary = if global { at.saturating_sub(11) } else { at };
-        let before = source[..boundary].chars().next_back();
-        let valid_boundary =
-            before.is_none_or(|c| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.')));
-        let name_at = at + "__rt.".len();
-        let rest = &source[name_at..];
-        let end = rest
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
-            .unwrap_or(rest.len());
-        if valid_boundary && end > 0 {
-            found.insert(rest[..end].to_owned());
+    scan_js(source, |event| {
+        if let JsScanEvent::RtMember(member) = event {
+            found.insert(member.to_owned());
         }
-        offset = name_at + end.max(1);
-    }
+    });
     found
+}
+
+#[derive(Clone, Copy)]
+enum JsScanEvent<'a> {
+    RtMember(&'a str),
+    Ident(&'a str),
+}
+
+fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+fn is_js_ident_continue(b: u8) -> bool {
+    is_js_ident_start(b) || b.is_ascii_digit()
+}
+
+fn is_js_ascii_whitespace(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+fn is_regex_after_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "return"
+            | "case"
+            | "throw"
+            | "delete"
+            | "void"
+            | "typeof"
+            | "yield"
+            | "await"
+            | "in"
+            | "instanceof"
+            | "of"
+            | "new"
+            | "else"
+            | "do"
+            | "export"
+            | "default"
+    )
+}
+
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\n' || c == b'\r' {
+            break;
+        }
+        // Unicode line terminators U+2028 (LS) and U+2029 (PS) in UTF-8.
+        if c == 0xe2
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == 0x80
+            && matches!(bytes[i + 2], 0xa8 | 0xa9)
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn skip_block_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+        i += 1;
+    }
+    if i + 1 < bytes.len() {
+        i + 2
+    } else {
+        bytes.len()
+    }
+}
+
+fn skip_regex_literal(bytes: &[u8], mut i: usize) -> usize {
+    let mut in_class = false;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\n' || c == b'\r' {
+            break;
+        }
+        if c == b'\\' {
+            if i + 1 < bytes.len() && bytes[i + 1] != b'\n' && bytes[i + 1] != b'\r' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if in_class {
+            if c == b']' {
+                in_class = false;
+            }
+            i += 1;
+        } else if c == b'[' {
+            in_class = true;
+            i += 1;
+        } else if c == b'/' {
+            i += 1;
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    i
+}
+
+fn skip_quoted_string(bytes: &[u8], mut i: usize, quote: u8) -> usize {
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if c == quote {
+            i += 1;
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_number_literal(bytes: &[u8], mut i: usize) -> usize {
+    if bytes[i] == b'0'
+        && i + 1 < bytes.len()
+        && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+    {
+        i += 2;
+        while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        return i;
+    }
+    while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_template_text(bytes: &[u8], mut i: usize) -> (usize, bool) {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if b == b'`' {
+            return (i + 1, false);
+        } else if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            return (i + 2, true);
+        } else {
+            i += 1;
+        }
+    }
+    (i, false)
+}
+
+fn skip_non_ascii_ident(source: &str, bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i] < 0x80 {
+            if is_js_ident_continue(bytes[i]) {
+                i += 1;
+            } else {
+                break;
+            }
+        } else {
+            let next = source[i..].chars().next().expect("valid UTF-8");
+            if next.is_whitespace() || next == '\u{feff}' {
+                break;
+            }
+            i += next.len_utf8();
+        }
+    }
+    i
+}
+
+/// Scans JavaScript source once outside string literals, template literal text, comments, and
+/// regular expression literals, emitting [`JsScanEvent::RtMember`] for every
+/// `(globalThis.)?__rt.<name>` reference and [`JsScanEvent::Ident`] for every standalone
+/// (non-property-access) identifier.
+///
+/// Mirrors `scripts/minimal-shim.mjs::scanJs` so linker manifests and shim extraction agree
+/// exactly on runtime member references and lexical helper dependencies.
+fn scan_js<'a>(source: &'a str, mut on_event: impl FnMut(JsScanEvent<'a>)) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RtState {
+        None,
+        Dot,
+        GlobalThis,
+        GlobalThisDot,
+        Rt,
+        RtDot,
+    }
+
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut allow_regex = true;
+    let mut prev_was_control_kw = false;
+    let mut rt_state = RtState::None;
+    let mut paren_stack: Vec<bool> = Vec::new();
+    // `true` = `${` template interpolation, `false` = ordinary `{`.
+    let mut brace_stack: Vec<bool> = Vec::new();
+    let mut in_template = false;
+
+    while i < len {
+        if in_template {
+            let (next_i, entered_expr) = skip_template_text(bytes, i);
+            i = next_i;
+            in_template = false;
+            if entered_expr {
+                brace_stack.push(true);
+                allow_regex = true;
+            } else {
+                allow_regex = false;
+            }
+            prev_was_control_kw = false;
+            rt_state = RtState::None;
+            continue;
+        }
+
+        let b = bytes[i];
+        if is_js_ascii_whitespace(b) {
+            i += 1;
+            continue;
+        }
+
+        if b == b'/' {
+            if i + 1 < len && bytes[i + 1] == b'/' {
+                i = skip_line_comment(bytes, i + 2);
+                continue;
+            }
+            if i + 1 < len && bytes[i + 1] == b'*' {
+                i = skip_block_comment(bytes, i + 2);
+                continue;
+            }
+            if allow_regex {
+                i = skip_regex_literal(bytes, i + 1);
+                allow_regex = false;
+            } else {
+                i += if i + 1 < len && bytes[i + 1] == b'=' {
+                    2
+                } else {
+                    1
+                };
+                allow_regex = true;
+            }
+            prev_was_control_kw = false;
+            rt_state = RtState::None;
+            continue;
+        }
+
+        if b == b'\'' || b == b'"' {
+            i = skip_quoted_string(bytes, i + 1, b);
+            allow_regex = false;
+            prev_was_control_kw = false;
+            rt_state = RtState::None;
+            continue;
+        }
+
+        if b == b'`' {
+            i += 1;
+            in_template = true;
+            continue;
+        }
+
+        if b.is_ascii_digit() || (b == b'.' && i + 1 < len && bytes[i + 1].is_ascii_digit()) {
+            i = skip_number_literal(bytes, i);
+            allow_regex = false;
+            prev_was_control_kw = false;
+            rt_state = RtState::None;
+            continue;
+        }
+
+        if is_js_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_js_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            let name = &source[start..i];
+            let was_after_dot = matches!(
+                rt_state,
+                RtState::Dot | RtState::GlobalThisDot | RtState::RtDot
+            );
+            if rt_state == RtState::RtDot {
+                on_event(JsScanEvent::RtMember(name));
+                rt_state = RtState::None;
+            } else if rt_state == RtState::GlobalThisDot && name == "__rt" {
+                rt_state = RtState::Rt;
+            } else if !was_after_dot {
+                on_event(JsScanEvent::Ident(name));
+                rt_state = match name {
+                    "globalThis" => RtState::GlobalThis,
+                    "__rt" => RtState::Rt,
+                    _ => RtState::None,
+                };
+            } else {
+                rt_state = RtState::None;
+            }
+            prev_was_control_kw = !was_after_dot && matches!(name, "if" | "while" | "for" | "with");
+            allow_regex = !was_after_dot && is_regex_after_keyword(name);
+            continue;
+        }
+
+        if b >= 0x80 {
+            let ch = source[i..].chars().next().expect("valid UTF-8");
+            i += ch.len_utf8();
+            if ch.is_whitespace() || ch == '\u{feff}' {
+                continue;
+            }
+            i = skip_non_ascii_ident(source, bytes, i);
+            allow_regex = false;
+            prev_was_control_kw = false;
+            rt_state = RtState::None;
+            continue;
+        }
+
+        if b == b'\\' {
+            i += 1;
+            while i < len && is_js_ident_continue(bytes[i]) {
+                i += 1;
+            }
+            allow_regex = false;
+            prev_was_control_kw = false;
+            rt_state = RtState::None;
+            continue;
+        }
+
+        match b {
+            b'.' if i + 2 < len && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' => {
+                i += 3;
+                allow_regex = true;
+                rt_state = RtState::None;
+            }
+            b'.' => {
+                i += 1;
+                allow_regex = false;
+                rt_state = match rt_state {
+                    RtState::GlobalThis => RtState::GlobalThisDot,
+                    RtState::Rt => RtState::RtDot,
+                    _ => RtState::Dot,
+                };
+            }
+            b'(' => {
+                i += 1;
+                paren_stack.push(prev_was_control_kw);
+                allow_regex = true;
+                rt_state = RtState::None;
+            }
+            b')' => {
+                i += 1;
+                allow_regex = paren_stack.pop().unwrap_or(false);
+                rt_state = RtState::None;
+            }
+            b']' => {
+                i += 1;
+                allow_regex = false;
+                rt_state = RtState::None;
+            }
+            b'{' => {
+                i += 1;
+                brace_stack.push(false);
+                allow_regex = true;
+                rt_state = RtState::None;
+            }
+            b'}' => {
+                i += 1;
+                if brace_stack.pop() == Some(true) {
+                    in_template = true;
+                    continue;
+                }
+                allow_regex = true;
+                rt_state = RtState::None;
+            }
+            b'+' | b'-' if i + 1 < len && bytes[i + 1] == b => {
+                i += 2;
+                allow_regex = false;
+                rt_state = RtState::None;
+            }
+            _ => {
+                i += 1;
+                allow_regex = true;
+                rt_state = RtState::None;
+            }
+        }
+        prev_was_control_kw = false;
+    }
 }
 
 /// `  name: rest` at the top of one opening-literal entry, or `None`.
@@ -516,14 +909,17 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
             let Some(statement) = members.get(&name) else {
                 continue;
             };
-            let mut dependencies = referenced_members(statement);
-            for token in
-                statement.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-            {
-                if let Some(owner) = bindings.get(token) {
-                    dependencies.insert(owner.clone());
+            let mut dependencies = BTreeSet::new();
+            scan_js(statement, |event| match event {
+                JsScanEvent::RtMember(member) => {
+                    dependencies.insert(member.to_owned());
                 }
-            }
+                JsScanEvent::Ident(token) => {
+                    if let Some(owner) = bindings.get(token) {
+                        dependencies.insert(owner.clone());
+                    }
+                }
+            });
             for dependency in dependencies {
                 if needed.insert(dependency.clone()) {
                     queue.push(dependency);
@@ -652,5 +1048,129 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
                 "`{trigger}` must pull `_bv_enable`: {trigger_closure:?}"
             );
         }
+    }
+
+    #[test]
+    fn referenced_members_skips_strings_templates_comments_and_regex() {
+        let js = r#"
+const a = "__rt.not_a_helper";
+const b = '__rt.also_fake';
+const c = "escaped \" __rt.escaped_fake";
+// __rt.comment
+/* __rt.block */
+const d = `__rt.tpl`;
+const e = `escaped \${__rt.esc_tpl} ${__rt.inside_tpl}`;
+const f = `${ { k: 1 } } __rt.after_obj ${`inner ${__rt.nested_tpl} __rt.fake_inner`} __rt.fake_outer`;
+const g = /__rt.regex/;
+const h = /[a/]__rt.in_class/gi;
+if (cond) /__rt.after_if/.test(s);
+function r() { return /__rt.after_ret/.test(s); }
+const div1 = (x + y) / __rt.after_div();
+const div2 = x / __rt.after_ident_div();
+const div3 = x++ / __rt.after_inc_div();
+const div4 = obj.return / __rt.after_prop_div();
+const arr = [...__rt.spread];
+foo__rt.bar();
+obj.__rt.prop();
+obj.globalThis.__rt.prop2();
+λ__rt.unicode_prefix();
+__rt.real();
+globalThis.__rt.global_real();
+"#;
+        let expected: BTreeSet<String> = [
+            "inside_tpl",
+            "nested_tpl",
+            "after_div",
+            "after_ident_div",
+            "after_inc_div",
+            "after_prop_div",
+            "spread",
+            "real",
+            "global_real",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(referenced_members(js), expected);
+    }
+
+    #[test]
+    fn shim_index_skips_lexical_bindings_in_comments_strings_and_properties() {
+        let source = r#"globalThis.__rt = {
+};
+globalThis.__rt.owner = () => 0;
+const localHelper = () => 42;
+globalThis.__rt.clean = (obj) => {
+  // localHelper
+  /* localHelper */
+  const s = "localHelper";
+  const t = `localHelper`;
+  const r = /localHelper/;
+  return [s, t, r, obj.localHelper];
+};
+globalThis.__rt.tpl_caller = () => `${localHelper()}`;
+"#;
+        assert_eq!(
+            shim_helper_closure(source, &BTreeSet::from(["clean".to_owned()])),
+            BTreeSet::from(["clean".to_owned()])
+        );
+        assert_eq!(
+            shim_helper_closure(source, &BTreeSet::from(["tpl_caller".to_owned()])),
+            BTreeSet::from(["owner".to_owned(), "tpl_caller".to_owned()])
+        );
+    }
+
+    #[test]
+    fn bstr_and_byte_store_closures_do_not_leak_unrelated_helpers() {
+        let units = helper_closure(&BTreeSet::from(["_bstr_units".to_owned()]));
+        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+            assert!(
+                !units.contains(forbidden),
+                "`_bstr_units` unexpectedly pulled `{forbidden}`: {units:?}"
+            );
+        }
+        assert!(
+            !helper_program(&BTreeSet::from(["_bstr_units".to_owned()]))
+                .contains("_bstr_utf8_to_latin1"),
+            "`_bstr_units` should not carry `bstr_in`'s `_bstr_utf8_to_latin1` helper"
+        );
+
+        let bstr_in = helper_closure(&BTreeSet::from(["bstr_in".to_owned()]));
+        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+            assert!(
+                !bstr_in.contains(forbidden),
+                "`bstr_in` unexpectedly pulled `{forbidden}`: {bstr_in:?}"
+            );
+        }
+
+        let bstr_out = helper_closure(&BTreeSet::from(["bstr_out".to_owned()]));
+        assert!(
+            !bstr_out.contains("bytes_is_ascii"),
+            "`bstr_out` unexpectedly pulled `bytes_is_ascii`: {bstr_out:?}"
+        );
+
+        let bstr_utf8_bytes = helper_closure(&BTreeSet::from(["bstr_utf8_bytes".to_owned()]));
+        assert!(
+            !bstr_utf8_bytes.contains("_bstr_sub_reset"),
+            "`bstr_utf8_bytes` unexpectedly pulled `_bstr_sub_reset`: {bstr_utf8_bytes:?}"
+        );
+
+        let bstr_of = helper_closure(&BTreeSet::from(["bstr_of".to_owned()]));
+        for forbidden in ["bytes_str", "_ASCII_CHUNK", "_decoder"] {
+            assert!(
+                !bstr_of.contains(forbidden),
+                "`bstr_of` unexpectedly pulled `{forbidden}`: {bstr_of:?}"
+            );
+        }
+        assert!(
+            !helper_program(&BTreeSet::from(["bstr_of".to_owned()])).contains("_bstr_buf_from"),
+            "`bstr_of` / `_bstr_sub_reset` should not carry `bstr_bytes`'s `_bstr_buf_from` helper"
+        );
+
+        let byte_store = helper_closure(&BTreeSet::from(["_byte_store".to_owned()]));
+        assert!(
+            !byte_store.contains("_byte_load"),
+            "`_byte_store` unexpectedly pulled `_byte_load`: {byte_store:?}"
+        );
     }
 }

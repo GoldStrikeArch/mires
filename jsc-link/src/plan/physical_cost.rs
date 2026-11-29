@@ -15,7 +15,7 @@ use crate::item::{JsName, LinkItem};
 use crate::jir::hash::{Hash128, Hasher128};
 use crate::jir::repr::Func;
 use crate::jir::semantic::{ItemId, TypeId};
-use crate::opts::{MinifyMode, Modules, NameStyle, Opts, Profile};
+use crate::opts::{Opts, Profile};
 use crate::plan::abi_flat::AbiPlan;
 
 const COMPRESSED_GROWTH_BPS: u64 = 50;
@@ -25,9 +25,8 @@ const SPEED_SMALL_PROGRAM_SLACK_BYTES: u64 = 4_096;
 
 /// Streaming deterministic binary hash builder backed by [`Hasher128`].
 ///
-/// Feeds structured tags, little-endian integers, length-prefixed strings, and `serde::Serialize`
-/// values (via `postcard::to_io`) directly into SipHash-1-3-128 with zero `Debug` formatting and
-/// zero intermediate heap buffers.
+/// Feeds structured tags, little-endian integers, and length-prefixed strings directly into
+/// SipHash-1-3-128 with zero `Debug` formatting and zero intermediate heap buffers.
 pub(crate) struct HashFeed {
     hasher: Hasher128,
     bytes: usize,
@@ -102,31 +101,12 @@ impl HashFeed {
         }
     }
 
-    pub(crate) fn func(&mut self, value: &Func) {
-        postcard::to_io(value, self).expect("streaming Func into HashFeed is infallible");
-    }
-
-    pub(crate) fn decline(&mut self, value: &crate::jir::decline::Decline) {
-        postcard::to_io(value, self).expect("streaming Decline into HashFeed is infallible");
-    }
-
     pub(crate) fn bytes_written(&self) -> usize {
         self.bytes
     }
 
     pub(crate) fn finish(&self) -> Hash128 {
         self.hasher.finish()
-    }
-}
-
-impl std::io::Write for HashFeed {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.bytes(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
@@ -249,8 +229,9 @@ pub struct DecisionEvaluation {
     pub budget_consumed_bps: u64,
 }
 
-/// One-link cache. A complete input digest owns each measurement, so a hit cannot cross programs,
-/// physical label vectors, profiles, minifier settings, or helper-affecting item bodies.
+/// Stack-local cache for one [`evaluate_groups_with_screen`] invocation. The program items,
+/// function bodies, release profile, and link options are immutable for the lifetime of the call,
+/// so keying directly by the canonical [`AbiPlan`] digest uniquely identifies each measurement.
 #[derive(Default)]
 struct Cache {
     entries: BTreeMap<Hash128, Option<ProgramMetrics>>,
@@ -373,8 +354,8 @@ pub fn evaluate_groups(
 /// local-delta pre-screener + exact whole-program batch-and-bisect on large programs so compile
 /// time scales logarithmically instead of linearly with the number of candidate groups.
 pub(crate) fn evaluate_groups_with_screen(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>>,
+    _table: &BTreeMap<JsName, LinkItem>,
+    _funcs: &BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>>,
     candidate: &AbiPlan,
     opts: &Opts,
     applied: bool,
@@ -383,9 +364,8 @@ pub(crate) fn evaluate_groups_with_screen(
 ) -> (AbiPlan, Evaluation) {
     let profile = release_profile(opts);
     let mut cache = Cache::default();
-    let program = program_key(table, funcs, profile, opts);
     let baseline = AbiPlan::default();
-    let before = measure_cached(&mut cache, program, &baseline, &mut measure);
+    let before = measure_cached(&mut cache, &baseline, &mut measure);
     let groups = candidate.economic_groups();
 
     let use_batch_bisect = screen.is_some()
@@ -398,7 +378,6 @@ pub(crate) fn evaluate_groups_with_screen(
             candidate,
             profile,
             applied,
-            program,
             before,
             groups,
             &mut cache,
@@ -407,12 +386,12 @@ pub(crate) fn evaluate_groups_with_screen(
         );
     }
 
-    let full_after = measure_cached(&mut cache, program, candidate, &mut measure);
+    let full_after = measure_cached(&mut cache, candidate, &mut measure);
 
     let mut trials = Vec::new();
     for items in groups {
         let plan = candidate.subset(&items);
-        let after = measure_cached(&mut cache, program, &plan, &mut measure);
+        let after = measure_cached(&mut cache, &plan, &mut measure);
         let outcome = decide_for_plan(profile, &plan, before, after);
         trials.push(Trial {
             items,
@@ -439,7 +418,7 @@ pub(crate) fn evaluate_groups_with_screen(
         .collect();
     let combined = candidate.subset(&individually_selected);
     let combined_metrics = (!individually_selected.is_empty())
-        .then(|| measure_cached(&mut cache, program, &combined, &mut measure));
+        .then(|| measure_cached(&mut cache, &combined, &mut measure));
     let combined_accepted = combined_metrics
         .flatten()
         .is_some_and(|after| decide_for_plan(profile, &combined, before, Some(after)).accepted);
@@ -462,7 +441,7 @@ pub(crate) fn evaluate_groups_with_screen(
                 proposed.extend(&trial.items);
                 let proposed_plan = candidate.subset(&proposed);
                 let step_plan = candidate.subset(&trial.items);
-                let next = measure_cached(&mut cache, program, &proposed_plan, &mut measure);
+                let next = measure_cached(&mut cache, &proposed_plan, &mut measure);
                 let outcome = decide_incremental(profile, &step_plan, before, current, next);
                 (outcome, next)
             } else {
@@ -477,7 +456,7 @@ pub(crate) fn evaluate_groups_with_screen(
 
     // Replay the selected key through the cache to guard key completeness.
     let replay_plan = candidate.subset(&recorder.selected);
-    let replay = measure_cached(&mut cache, program, &replay_plan, &mut measure);
+    let replay = measure_cached(&mut cache, &replay_plan, &mut measure);
     debug_assert_eq!(replay, current);
     current = replay;
     let selected_plan = candidate.with_economic_selection(&recorder.selected, &recorder.reasons);
@@ -549,7 +528,6 @@ fn local_screen_benefit(profile: Profile, delta: LocalDelta) -> i64 {
 struct BisectCx<'a, F> {
     candidate: &'a AbiPlan,
     profile: Profile,
-    program: Hash128,
     before: Option<ProgramMetrics>,
     cache: &'a mut Cache,
     measure: &'a mut F,
@@ -570,7 +548,7 @@ impl<F: FnMut(&AbiPlan) -> Option<ProgramMetrics>> BisectCx<'_, F> {
         }
         let proposed_plan = self.candidate.subset(&proposed);
         let step_plan = self.candidate.subset(&step_items);
-        let next = measure_cached(self.cache, self.program, &proposed_plan, self.measure);
+        let next = measure_cached(self.cache, &proposed_plan, self.measure);
         let outcome = decide_incremental(self.profile, &step_plan, self.before, self.current, next);
         if outcome.accepted {
             let prev = self.current;
@@ -610,7 +588,6 @@ fn evaluate_groups_batch_bisect<M, S>(
     candidate: &AbiPlan,
     profile: Profile,
     applied: bool,
-    program: Hash128,
     before: Option<ProgramMetrics>,
     groups: Vec<BTreeSet<ItemId>>,
     cache: &mut Cache,
@@ -665,7 +642,6 @@ where
     let mut bisect = BisectCx {
         candidate,
         profile,
-        program,
         before,
         cache,
         measure,
@@ -675,7 +651,7 @@ where
     bisect.select_slice(&promising);
 
     let replay_plan = candidate.subset(&bisect.recorder.selected);
-    let current = measure_cached(bisect.cache, program, &replay_plan, bisect.measure);
+    let current = measure_cached(bisect.cache, &replay_plan, bisect.measure);
     debug_assert_eq!(current, bisect.current);
     let selected_plan =
         candidate.with_economic_selection(&bisect.recorder.selected, &bisect.recorder.reasons);
@@ -704,11 +680,10 @@ where
 
 fn measure_cached(
     cache: &mut Cache,
-    program: Hash128,
     plan: &AbiPlan,
     measure: &mut impl FnMut(&AbiPlan) -> Option<ProgramMetrics>,
 ) -> Option<ProgramMetrics> {
-    let key = cache_key(program, plan);
+    let key = cache_key(plan);
     cache.measure(key, || measure(plan))
 }
 
@@ -989,73 +964,11 @@ fn growth_bps(after: u64, before: u64) -> u64 {
         .div_ceil(before)
 }
 
-/// The digest of every key input that one [`evaluate_groups`] holds fixed: the release profile,
-/// the naming and minifier settings, every item, and every function body. Uses deterministic
-/// binary hashing with zero `Debug` formatting.
-fn program_key(
-    table: &BTreeMap<JsName, LinkItem>,
-    funcs: &BTreeMap<JsName, Result<Func, crate::jir::decline::Decline>>,
-    profile: Profile,
-    opts: &Opts,
-) -> Hash128 {
-    let _scope = crate::profile::scope("physical_cache.program_key");
-    let mut feed = HashFeed::new();
-    feed.u8(0x50); // domain tag
-    feed.str(profile.as_str());
-    feed.u8(match opts.names {
-        NameStyle::Readable => 1,
-        NameStyle::Mangled => 2,
-    });
-    feed.u8(match opts.modules {
-        Modules::Esm => 1,
-        Modules::Script => 2,
-    });
-    feed.u8(match opts.minify {
-        MinifyMode::Off => 0,
-        MinifyMode::Locals => 1,
-        MinifyMode::All => 2,
-    });
-
-    feed.u8(0x01);
-    feed.usize(table.len());
-    for (name, item) in table {
-        feed.str(name.as_str());
-        feed.opt(item.jir.summary.as_ref(), |f, summary| {
-            f.opt(summary.key.item, |f, item_id| f.item_id(item_id));
-            f.opt(summary.semantic_hash, |f, h| {
-                f.u64(h.lo);
-                f.u64(h.hi);
-            });
-        });
-        feed.u64(Hash128::of(item.js.as_bytes()).lo);
-    }
-
-    feed.u8(0x02);
-    feed.usize(funcs.len());
-    for (name, func) in funcs {
-        feed.str(name.as_str());
-        match func {
-            Ok(func) => {
-                feed.u8(1);
-                feed.func(func);
-            }
-            Err(decline) => {
-                feed.u8(0);
-                feed.decline(decline);
-            }
-        }
-    }
-
-    crate::profile::add(crate::profile::Counter::CacheKeyBytes, feed.bytes_written());
-    feed.finish()
-}
-
-/// The cache key of one measurement: the evaluation's fixed [`program_key`] and the ABI plan.
-fn cache_key(program: Hash128, abi: &AbiPlan) -> Hash128 {
+/// The cache key of one measurement within a single evaluation: the canonical [`AbiPlan`] digest.
+fn cache_key(abi: &AbiPlan) -> Hash128 {
     crate::profile::bump(crate::profile::Counter::CacheKeyCalls);
     let _scope = crate::profile::scope("physical_cache.key");
     let mut feed = HashFeed::new();
-    feed.bytes(&program.to_bytes());
     abi.extend_cost_key(&mut feed);
     crate::profile::add(crate::profile::Counter::CacheKeyBytes, feed.bytes_written());
     feed.finish()

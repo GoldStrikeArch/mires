@@ -533,7 +533,9 @@ fn verify_terminator(terminator: &Terminator, context: &Context<'_>) -> Result<(
             context.block(*target)?;
             verify_unwind(*unwind, context)?;
             if let Some(fact) = track_caller {
-                context.source_fact(*fact)?;
+                if !fact.is_sentinel() {
+                    context.source_fact(*fact)?;
+                }
             }
             Ok(())
         }
@@ -659,5 +661,136 @@ fn verify_assert_message(
         | AssertMessage::ResumedAfterDrop(_)
         | AssertMessage::NullPointer
         | AssertMessage::NullReference => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::origin::SourceFact;
+    use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Local, Signature};
+    use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+
+    fn bool_table() -> (Interns, TypeId) {
+        let mut interns = Interns::new();
+        let bool_ty = TypeId(1);
+        interns.intern_type(TypeDescriptor {
+            id: bool_ty,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts {
+                size: Some(1),
+                align: Some(1),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: bool_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        (interns, bool_ty)
+    }
+
+    fn assert_body(bool_ty: TypeId, track_caller: Option<SourceFactId>) -> Body {
+        Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            kind: BodyKind::Function,
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![bool_ty],
+                result: bool_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+            locals: vec![
+                Local {
+                    id: LocalId(0),
+                    role: LocalRole::Return,
+                    ty: bool_ty,
+                },
+                Local {
+                    id: LocalId(1),
+                    role: LocalRole::Argument,
+                    ty: bool_ty,
+                },
+            ],
+            blocks: vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Assert {
+                        condition: Operand {
+                            ty: bool_ty,
+                            kind: OperandKind::Copy(Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: bool_ty,
+                            }),
+                        },
+                        expected: true,
+                        message: AssertMessage::NullPointer,
+                        target: BlockId(1),
+                        unwind: Unwind::Continue,
+                        track_caller,
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn assert_terminator_allows_track_caller_sentinels_and_rejects_missing_facts() {
+        let (mut interns, bool_ty) = bool_table();
+        let file = interns.intern_str("src/lib.rs");
+        let valid_fact = interns.intern_source_fact(SourceFact {
+            file,
+            line: 10,
+            col: 2,
+        });
+
+        for track_caller in [
+            None,
+            Some(valid_fact),
+            Some(SourceFactId::FORWARD),
+            Some(SourceFactId::NOT_TRACKED),
+        ] {
+            assert_body(bool_ty, track_caller)
+                .verify(&interns.types, &interns)
+                .unwrap_or_else(|err| {
+                    panic!("Assert with track_caller={track_caller:?} should verify: {err}")
+                });
+        }
+
+        let err = assert_body(bool_ty, Some(SourceFactId(999)))
+            .verify(&interns.types, &interns)
+            .expect_err("missing non-sentinel source fact must fail verification");
+        assert!(err.message.contains("missing source fact"), "{err}");
     }
 }

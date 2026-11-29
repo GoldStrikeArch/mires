@@ -63,6 +63,364 @@ export function shimMembers(source) {
   return members;
 }
 
+const REGEX_AFTER_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "delete",
+  "void",
+  "typeof",
+  "yield",
+  "await",
+  "in",
+  "instanceof",
+  "of",
+  "new",
+  "else",
+  "do",
+  "export",
+  "default",
+]);
+const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+
+function isIdentStart(code) {
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+function isIdentContinue(code) {
+  return isIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+function isAsciiDigit(code) {
+  return code >= 48 && code <= 57;
+}
+
+function isAsciiAlpha(code) {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isAsciiWhitespace(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13 || code === 11 || code === 12;
+}
+
+/**
+ * Scans JavaScript source once outside string literals, template literal text, comments, and
+ * regular expression literals. Mirrors `jsc-link/src/plan/cost.rs::scan_js`.
+ *
+ * @param {string} source
+ * @param {((name: string, start: number, end: number) => void) | null} onRtMember
+ * @param {((ident: string) => void) | null} onIdent
+ */
+function scanJs(source, onRtMember, onIdent) {
+  const RT_NONE = 0;
+  const RT_DOT = 1;
+  const RT_GLOBAL_THIS = 2;
+  const RT_GLOBAL_THIS_DOT = 3;
+  const RT_RT = 4;
+  const RT_RT_DOT = 5;
+
+  const len = source.length;
+  let i = 0;
+  let allowRegex = true;
+  let prevWasControlKw = false;
+  let rtState = RT_NONE;
+  let rtStart = 0;
+  const parenStack = [];
+  // `true` = `${` template interpolation, `false` = ordinary `{`.
+  const braceStack = [];
+  let inTemplate = false;
+
+  while (i < len) {
+    if (inTemplate) {
+      const code = source.charCodeAt(i);
+      if (code === 92 /* \ */) {
+        i = Math.min(i + 2, len);
+      } else if (code === 96 /* ` */) {
+        i += 1;
+        inTemplate = false;
+        allowRegex = false;
+        prevWasControlKw = false;
+        rtState = RT_NONE;
+      } else if (code === 36 /* $ */ && i + 1 < len && source.charCodeAt(i + 1) === 123 /* { */) {
+        i += 2;
+        inTemplate = false;
+        braceStack.push(true);
+        allowRegex = true;
+        prevWasControlKw = false;
+        rtState = RT_NONE;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+
+    const code = source.charCodeAt(i);
+
+    if (isAsciiWhitespace(code)) {
+      i += 1;
+      continue;
+    }
+
+    // Comments, regex literals, or division operator.
+    if (code === 47 /* / */) {
+      if (i + 1 < len && source.charCodeAt(i + 1) === 47 /* / */) {
+        i += 2;
+        while (i < len) {
+          const c = source.charCodeAt(i);
+          if (c === 10 || c === 13 || c === 0x2028 || c === 0x2029) break;
+          i += 1;
+        }
+        continue;
+      }
+      if (i + 1 < len && source.charCodeAt(i + 1) === 42 /* * */) {
+        i += 2;
+        while (i + 1 < len && !(source.charCodeAt(i) === 42 && source.charCodeAt(i + 1) === 47)) {
+          i += 1;
+        }
+        i = i + 1 < len ? i + 2 : len;
+        continue;
+      }
+      if (allowRegex) {
+        i += 1;
+        let inClass = false;
+        while (i < len) {
+          const c = source.charCodeAt(i);
+          if (c === 10 || c === 13) break;
+          if (c === 92 /* \ */) {
+            if (i + 1 < len) {
+              const next = source.charCodeAt(i + 1);
+              if (next !== 10 && next !== 13) i += 2;
+              else i += 1;
+            } else {
+              i += 1;
+            }
+          } else if (inClass) {
+            if (c === 93 /* ] */) inClass = false;
+            i += 1;
+          } else if (c === 91 /* [ */) {
+            inClass = true;
+            i += 1;
+          } else if (c === 47 /* / */) {
+            i += 1;
+            break;
+          } else {
+            i += 1;
+          }
+        }
+        while (i < len && isAsciiAlpha(source.charCodeAt(i))) i += 1;
+        allowRegex = false;
+        prevWasControlKw = false;
+        rtState = RT_NONE;
+        continue;
+      }
+      i += i + 1 < len && source.charCodeAt(i + 1) === 61 /* = */ ? 2 : 1;
+      allowRegex = true;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+      continue;
+    }
+
+    // Single- or double-quoted string literal.
+    if (code === 39 /* ' */ || code === 34 /* " */) {
+      const quote = code;
+      i += 1;
+      while (i < len) {
+        const c = source.charCodeAt(i);
+        if (c === 92 /* \ */) {
+          i = Math.min(i + 2, len);
+        } else if (c === quote) {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      allowRegex = false;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+      continue;
+    }
+
+    // Template literal start.
+    if (code === 96 /* ` */) {
+      i += 1;
+      inTemplate = true;
+      continue;
+    }
+
+    // Numeric literal (including leading-dot decimals like `.5`).
+    if (isAsciiDigit(code) || (code === 46 /* . */ && i + 1 < len && isAsciiDigit(source.charCodeAt(i + 1)))) {
+      if (code === 48 /* 0 */ && i + 1 < len) {
+        const next = source.charCodeAt(i + 1);
+        if (next === 120 || next === 88 || next === 98 || next === 66 || next === 111 || next === 79) {
+          i += 2;
+          while (i < len) {
+            const c = source.charCodeAt(i);
+            if (isAsciiDigit(c) || isAsciiAlpha(c) || c === 95) i += 1;
+            else break;
+          }
+          allowRegex = false;
+          prevWasControlKw = false;
+          rtState = RT_NONE;
+          continue;
+        }
+      }
+      while (i < len && (isAsciiDigit(source.charCodeAt(i)) || source.charCodeAt(i) === 95)) i += 1;
+      if (i < len && source.charCodeAt(i) === 46 /* . */) {
+        i += 1;
+        while (i < len && (isAsciiDigit(source.charCodeAt(i)) || source.charCodeAt(i) === 95)) i += 1;
+      }
+      if (i < len && (source.charCodeAt(i) === 101 /* e */ || source.charCodeAt(i) === 69 /* E */)) {
+        i += 1;
+        if (i < len && (source.charCodeAt(i) === 43 /* + */ || source.charCodeAt(i) === 45 /* - */)) i += 1;
+        while (i < len && (isAsciiDigit(source.charCodeAt(i)) || source.charCodeAt(i) === 95)) i += 1;
+      }
+      if (i < len && source.charCodeAt(i) === 110 /* n */) i += 1;
+      allowRegex = false;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+      continue;
+    }
+
+    // Identifier or keyword.
+    if (isIdentStart(code)) {
+      const start = i;
+      i += 1;
+      while (i < len && isIdentContinue(source.charCodeAt(i))) i += 1;
+      const ident = source.slice(start, i);
+      const wasAfterDot =
+        rtState === RT_DOT || rtState === RT_GLOBAL_THIS_DOT || rtState === RT_RT_DOT;
+      if (rtState === RT_RT_DOT) {
+        if (onRtMember !== null) onRtMember(ident, rtStart, i);
+        rtState = RT_NONE;
+      } else if (rtState === RT_GLOBAL_THIS_DOT && ident === "__rt") {
+        rtState = RT_RT;
+      } else if (!wasAfterDot) {
+        if (onIdent !== null) onIdent(ident);
+        if (ident === "globalThis") {
+          rtState = RT_GLOBAL_THIS;
+          rtStart = start;
+        } else if (ident === "__rt") {
+          rtState = RT_RT;
+          rtStart = start;
+        } else {
+          rtState = RT_NONE;
+        }
+      } else {
+        rtState = RT_NONE;
+      }
+      if (wasAfterDot) {
+        allowRegex = false;
+        prevWasControlKw = false;
+      } else {
+        prevWasControlKw = CONTROL_PAREN_KEYWORDS.has(ident);
+        allowRegex = REGEX_AFTER_KEYWORDS.has(ident);
+      }
+      continue;
+    }
+
+    // Non-ASCII character outside literals/comments (Unicode whitespace or non-ASCII identifier).
+    if (code >= 0x80) {
+      if (/\s/.test(source[i])) {
+        i += 1;
+        continue;
+      }
+      i += 1;
+      while (i < len) {
+        const c = source.charCodeAt(i);
+        if (isIdentContinue(c) || (c >= 0x80 && !/\s/.test(source[i]))) i += 1;
+        else break;
+      }
+      allowRegex = false;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+      continue;
+    }
+
+    // Backslash unicode-escaped identifier outside literals/comments.
+    if (code === 92 /* \ */) {
+      i += 1;
+      while (i < len && isIdentContinue(source.charCodeAt(i))) i += 1;
+      allowRegex = false;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+      continue;
+    }
+
+    // Punctuators and operators.
+    if (code === 46 /* . */) {
+      if (i + 2 < len && source.charCodeAt(i + 1) === 46 && source.charCodeAt(i + 2) === 46) {
+        i += 3;
+        allowRegex = true;
+        rtState = RT_NONE;
+      } else {
+        i += 1;
+        allowRegex = false;
+        if (rtState === RT_GLOBAL_THIS) rtState = RT_GLOBAL_THIS_DOT;
+        else if (rtState === RT_RT) rtState = RT_RT_DOT;
+        else rtState = RT_DOT;
+      }
+      prevWasControlKw = false;
+    } else if (code === 40 /* ( */) {
+      i += 1;
+      parenStack.push(prevWasControlKw);
+      allowRegex = true;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+    } else if (code === 41 /* ) */) {
+      i += 1;
+      allowRegex = parenStack.length > 0 ? parenStack.pop() : false;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+    } else if (code === 91 /* [ */) {
+      i += 1;
+      allowRegex = true;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+    } else if (code === 93 /* ] */) {
+      i += 1;
+      allowRegex = false;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+    } else if (code === 123 /* { */) {
+      i += 1;
+      braceStack.push(false);
+      allowRegex = true;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+    } else if (code === 125 /* } */) {
+      i += 1;
+      if (braceStack.length > 0 && braceStack.pop()) {
+        inTemplate = true;
+      } else {
+        allowRegex = true;
+        prevWasControlKw = false;
+        rtState = RT_NONE;
+      }
+    } else if (code === 43 /* + */ || code === 45 /* - */) {
+      if (i + 1 < len && source.charCodeAt(i + 1) === code) {
+        i += 2;
+        allowRegex = false;
+      } else {
+        i += 1;
+        allowRegex = true;
+      }
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+    } else {
+      i += 1;
+      allowRegex = true;
+      prevWasControlKw = false;
+      rtState = RT_NONE;
+    }
+  }
+}
+
 /**
  * Every runtime member `source` reaches.
  *
@@ -71,10 +429,7 @@ export function shimMembers(source) {
  */
 export function referencedMembers(source) {
   const members = new Set();
-  for (const match of source.matchAll(/(?:globalThis\.)?__rt\.([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
-    const before = match.index === 0 ? "" : source[match.index - 1];
-    if (!/[A-Za-z0-9_$.]/.test(before)) members.add(match[1]);
-  }
+  scanJs(source, (name) => members.add(name), null);
   return members;
 }
 
@@ -108,10 +463,15 @@ export function minimalShim(programs, shimSource, { module = false, direct: decl
       missing.add(name);
       continue;
     }
-    const dependencies = referencedMembers(statement);
-    for (const token of statement.matchAll(/[A-Za-z_$][A-Za-z0-9_$]*/g)) {
-      if (bindings.has(token[0])) dependencies.add(bindings.get(token[0]));
-    }
+    const dependencies = new Set();
+    scanJs(
+      statement,
+      (dep) => dependencies.add(dep),
+      (ident) => {
+        const owner = bindings.get(ident);
+        if (owner !== undefined) dependencies.add(owner);
+      },
+    );
     for (const dependency of dependencies) {
       if (needed.has(dependency)) continue;
       needed.add(dependency);
@@ -142,8 +502,6 @@ export function minimalShim(programs, shimSource, { module = false, direct: decl
   const elideFlattenViews = !needed.has("_flatten_view");
   const elideBlocks = !needed.has("_register");
   const errPrefixPattern = /new Error\((\s*)"rustc_codegen_js: /g;
-  const rtRefPattern =
-    /'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|(?:globalThis\.)?__rt\.([A-Za-z_$][A-Za-z0-9_$]*)/g;
   const statements = names.map((name) => {
     if (elideBoxes && name === "_boxes") return "const $rt__boxes = null;";
     if (elideByteViews && name === "_bv") return "const $rt__bv = null;";
@@ -165,12 +523,17 @@ export function minimalShim(programs, shimSource, { module = false, direct: decl
       );
     }
     stmt = stmt.replace(/^globalThis\.__rt\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=/, "let $rt_$1 =");
-    return stmt.replace(rtRefPattern, (match, refName, offset, full) => {
-      if (refName === undefined) return match;
-      const before = offset === 0 ? "" : full[offset - 1];
-      if (/[A-Za-z0-9_$.]/.test(before)) return match;
-      return `$rt_${refName}`;
-    });
+    let out = "";
+    let last = 0;
+    scanJs(
+      stmt,
+      (refName, start, end) => {
+        out += stmt.slice(last, start) + `$rt_${refName}`;
+        last = end;
+      },
+      null,
+    );
+    return last === 0 ? stmt : out + stmt.slice(last);
   });
 
   let body = statements.join("\n");

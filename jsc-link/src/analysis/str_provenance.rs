@@ -133,12 +133,14 @@ pub fn analyze_reachable_with_mode(
             continue;
         };
         let reached = reachable_blocks(func, &interns.types);
+        let facts = FuncFacts::build(func, &reached);
         let is_std = is_std_item(item, &std_crate_ids);
         active_funcs.push(ActiveFunc {
             name,
             func,
             interns,
             reached,
+            facts,
             is_std,
         });
     }
@@ -211,6 +213,7 @@ struct ActiveFunc<'a> {
     func: &'a Func,
     interns: &'a Interns,
     reached: BTreeSet<RBlockId>,
+    facts: FuncFacts,
     is_std: bool,
 }
 
@@ -835,11 +838,11 @@ fn compute_summary(
     summaries: &BTreeMap<JsName, FuncSummary>,
     collect_obs: bool,
 ) -> FuncSummary {
-    let facts = FuncFacts::build(af.func, &af.reached);
-    let (val_taint, addr_taint) = propagate_summary_taint(af, &facts, std_crate_ids, summaries);
+    let facts = &af.facts;
+    let (val_taint, addr_taint) = propagate_summary_taint(af, facts, std_crate_ids, summaries);
     collect_summary_obs(
         af,
-        &facts,
+        facts,
         &val_taint,
         &addr_taint,
         std_crate_ids,
@@ -1531,8 +1534,8 @@ fn detect_func_demand(
     let func = af.func;
     let interns = af.interns;
     let ty_table = &interns.types;
-    let facts = FuncFacts::build(func, &af.reached);
-    let (val_taint, addr_taint) = propagate_demand_taint(af, &facts, std_crate_ids, summaries);
+    let facts = &af.facts;
+    let (val_taint, addr_taint) = propagate_demand_taint(af, facts, std_crate_ids, summaries);
 
     // Check demand sinks across all reachable blocks of this non-stdlib function.
     for &b_idx in &facts.reached_indices {
@@ -1542,7 +1545,7 @@ fn detect_func_demand(
                 func,
                 interns,
                 ty_table,
-                &facts,
+                facts,
                 &val_taint,
                 &addr_taint,
                 summaries,

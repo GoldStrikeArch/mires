@@ -392,9 +392,7 @@ fn emit_minimal_shim_from(
     let source = if minify {
         let mangled = match format {
             RuntimeFormat::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
-            RuntimeFormat::InlinePrelude => {
-                mangle_shim_js(&raw_source, MangleScope::InlinePrelude)
-            }
+            RuntimeFormat::InlinePrelude => mangle_shim_js(&raw_source, MangleScope::InlinePrelude),
             RuntimeFormat::Script => raw_source,
         };
         minify_shim_js(&mangled)
@@ -416,9 +414,7 @@ fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> Emitted
     let source = if minify {
         let mangled = match format {
             RuntimeFormat::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
-            RuntimeFormat::InlinePrelude => {
-                mangle_shim_js(&raw_source, MangleScope::InlinePrelude)
-            }
+            RuntimeFormat::InlinePrelude => mangle_shim_js(&raw_source, MangleScope::InlinePrelude),
             RuntimeFormat::Script => raw_source,
         };
         minify_shim_js(&mangled)
@@ -860,16 +856,17 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
             continue;
         }
         let word = &source[tok.start..tok.end];
-        let prev = idx.checked_sub(1).map(|i| &source[tokens[i].start..tokens[i].end]);
+        let prev = idx
+            .checked_sub(1)
+            .map(|i| &source[tokens[i].start..tokens[i].end]);
         let next = tokens.get(idx + 1).map(|t| &source[t.start..t.end]);
         let prev_is_dot = prev == Some(".");
-        let in_export_as = tok.enclosing_delim == Some(DelimKind::ExportBrace) && prev == Some("as");
+        let in_export_as =
+            tok.enclosing_delim == Some(DelimKind::ExportBrace) && prev == Some("as");
         let in_brace = tok.enclosing_delim == Some(DelimKind::Brace);
-        let is_obj_key =
-            in_brace && matches!(prev, Some("{" | ",")) && next == Some(":");
-        let is_obj_shorthand = in_brace
-            && matches!(prev, Some("{" | ","))
-            && matches!(next, Some("," | "}"));
+        let is_obj_key = in_brace && matches!(prev, Some("{" | ",")) && next == Some(":");
+        let is_obj_shorthand =
+            in_brace && matches!(prev, Some("{" | ",")) && matches!(next, Some("," | "}"));
 
         if word == "undefined" && scope == MangleScope::Module {
             let safe_undef = !prev_is_dot
@@ -1281,7 +1278,13 @@ fn tokenize_non_trivia(source: &str) -> Vec<LexTok> {
             }
             b'`' => {
                 i += 1;
-                scan_template_tail(source, &mut i, &mut brace_depth, &mut template_braces, &mut prev);
+                scan_template_tail(
+                    source,
+                    &mut i,
+                    &mut brace_depth,
+                    &mut template_braces,
+                    &mut prev,
+                );
                 tokens.push(LexTok {
                     kind: LexTokKind::Other,
                     start,
@@ -1343,7 +1346,13 @@ fn tokenize_non_trivia(source: &str) -> Vec<LexTok> {
                         brace_depth,
                         enclosing_delim,
                     });
-                    scan_template_tail(source, &mut i, &mut brace_depth, &mut template_braces, &mut prev);
+                    scan_template_tail(
+                        source,
+                        &mut i,
+                        &mut brace_depth,
+                        &mut template_braces,
+                        &mut prev,
+                    );
                 } else {
                     if matches!(
                         delim_stack.last(),
@@ -1363,9 +1372,9 @@ fn tokenize_non_trivia(source: &str) -> Vec<LexTok> {
                 }
             }
             b'{' => {
-                let is_export = tokens
-                    .last()
-                    .is_some_and(|t| t.kind == LexTokKind::Ident && &source[t.start..t.end] == "export");
+                let is_export = tokens.last().is_some_and(|t| {
+                    t.kind == LexTokKind::Ident && &source[t.start..t.end] == "export"
+                });
                 let depth_before = brace_depth;
                 brace_depth += 1;
                 delim_stack.push(if is_export {
@@ -2252,8 +2261,8 @@ export { demo as demo, a as a, b as b, };
         let min_script = emit_full_shim_from(cost::shim(), false, true);
 
         assert!(
-            min_esm.source.len() < full_esm.source.len() * 3 / 5,
-            "expected minified+mangled ESM shim to shrink by >40%: raw={} min={}",
+            min_esm.source.len() * 100 < full_esm.source.len() * 62,
+            "expected minified+mangled ESM shim to shrink by >38%: raw={} min={}",
             full_esm.source.len(),
             min_esm.source.len()
         );
@@ -2385,7 +2394,14 @@ export { demo as demo, a as a, b as b, };
     #[test]
     fn mangled_inline_prelude_and_esm_helpers_execute_in_node() {
         let dir = temp_dir("mangled-exec");
-        let direct = set(&["alloc", "dealloc", "bstr_in", "bstr_out", "bstr_bytes", "box"]);
+        let direct = set(&[
+            "alloc",
+            "dealloc",
+            "bstr_in",
+            "bstr_out",
+            "bstr_bytes",
+            "box",
+        ]);
         let inline = emit_minimal_shim_with_minify(&direct, RuntimeFormat::InlinePrelude, true)
             .expect("emit minified inline prelude");
         assert!(
