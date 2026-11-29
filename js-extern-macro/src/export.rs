@@ -1047,6 +1047,10 @@ fn expand_export_fn(args: &ExportAttr, function: ItemFn) -> syn::Result<TokenStr
     };
 
     Ok(quote! {
+        #[allow(
+            clippy::needless_pass_by_value,
+            reason = "JavaScript boundary exports take owned arguments by value"
+        )]
         #function
 
         #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
@@ -1089,6 +1093,10 @@ fn expand_export_async_fn(args: &ExportAttr, function: ItemFn) -> syn::Result<To
     let docs = doc_attrs(&function.attrs);
 
     Ok(quote! {
+        #[allow(
+            clippy::needless_pass_by_value,
+            reason = "JavaScript boundary exports take owned arguments by value"
+        )]
         #function
 
         #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
@@ -1414,6 +1422,12 @@ fn expand_export_impl(args: &ExportAttr, mut item_impl: ItemImpl) -> syn::Result
         {
             continue;
         }
+        method.attrs.push(syn::parse_quote! {
+            #[allow(
+                clippy::needless_pass_by_value,
+                reason = "JavaScript boundary exports take owned arguments by value"
+            )]
+        });
         let wrapper = build_class_method_wrapper(
             idx,
             method,
@@ -2676,6 +2690,47 @@ mod tests {
                 "-> :: core :: option :: Option < :: mires :: __export :: JsBTreeSetEntries < String > >"
             ),
             "{opt_bts}"
+        );
+    }
+
+    #[test]
+    fn export_allows_clippy_needless_pass_by_value_on_exported_fns_and_methods() {
+        let sync_fn = expand_str(
+            "",
+            "pub fn take_props(props: Props) -> usize { props.len() }",
+        )
+        .expect("expand sync fn");
+        assert!(
+            sync_fn.contains("clippy :: needless_pass_by_value"),
+            "sync fn missing allow attribute:\n{sync_fn}"
+        );
+
+        let async_fn = expand_str(
+            "",
+            "pub async fn take_async(props: Props) -> usize { props.len() }",
+        )
+        .expect("expand async fn");
+        assert!(
+            async_fn.contains("clippy :: needless_pass_by_value"),
+            "async fn missing allow attribute:\n{async_fn}"
+        );
+
+        let impl_block = expand_str(
+            "",
+            r#"
+            impl Widget {
+                pub fn update(&mut self, props: Props) {}
+
+                #[js_export(skip)]
+                pub fn internal_helper(&self, props: Props) {}
+            }
+            "#,
+        )
+        .expect("expand impl block");
+        assert_eq!(
+            impl_block.matches("clippy :: needless_pass_by_value").count(),
+            1,
+            "only non-skipped exported pub methods should allow needless_pass_by_value:\n{impl_block}"
         );
     }
 }

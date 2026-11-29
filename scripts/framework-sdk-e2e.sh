@@ -254,6 +254,16 @@ pub fn make_adder(offset: i32) -> JsFn<(i32,), i32> {
     JsFn::new(move |x: i32| x + offset)
 }
 
+/// Builds a stateful typed JS counter callback using `JsFn::new_mut`.
+#[js_export(rename_all = "camelCase")]
+pub fn make_counter(start: i32) -> JsFn<(i32,), i32> {
+    let mut count = start;
+    JsFn::new_mut(move |delta: i32| {
+        count += delta;
+        count
+    })
+}
+
 /// Applies a slice of typed JS transforms and optionally returns the first one.
 #[js_export(rename_all = "camelCase")]
 pub fn apply_pipeline(start: i32, steps: Vec<JsFn<(i32,), i32>>) -> (i32, Option<JsFn<(i32,), i32>>) {
@@ -457,6 +467,10 @@ assert.deepEqual(pkgJson.exports["./widget"], {
 });
 assert.equal(pkgJson.exports["./shared"], undefined, "shared internal chunk must not be a public subpath export");
 
+// Verify external runtime shim is minified in release mode (no unminified header comments).
+const shimText = fs.readFileSync(islandsBuild.runtime_file, "utf8");
+assert.ok(!shimText.includes("// The subset of runtime/shim.js"), "release external shim.mjs should be minified");
+
 // Execute auto-discovered island chunks directly in Node ESM!
 const counterMod = await import(counterChunk.path);
 const fakeEl = { tagName: "DIV" };
@@ -527,6 +541,11 @@ const add10 = storeMod.makeAdder(10);
 assert.equal(typeof add10, "function");
 assert.equal(add10(32), 42);
 
+const counter = storeMod.makeCounter(5);
+assert.equal(typeof counter, "function");
+assert.equal(counter(2), 7);
+assert.equal(counter(3), 10);
+
 const [piped, firstStep] = storeMod.applyPipeline(3, [(x) => x * 2, (x) => x + 1]);
 assert.equal(piped, 7);
 assert.equal(typeof firstStep, "function");
@@ -569,7 +588,7 @@ import type { BadgeData, CounterProps, UiAction } from "./islands-out/counter.mj
 import { mountSearch } from "./islands-out/search.mjs";
 import type { ReactiveOwner } from "./islands-out/search.mjs";
 import { Widget } from "./islands-out/widget.mjs";
-import { makeAdder, applyPipeline, Store } from "./store-out/store_lib.mjs";
+import { makeAdder, makeCounter, applyPipeline, Store } from "./store-out/store_lib.mjs";
 
 const data: BadgeData = { label: "ts", count: 1 };
 declare const el: HTMLElement;
@@ -592,13 +611,15 @@ widget.free();
 
 const fn: (x: number) => number = makeAdder(5);
 const sum: number = fn(3);
+const ctr: (d: number) => number = makeCounter(1);
+const ticked: number = ctr(4);
 const [piped, first]: [number, ((x: number) => number) | undefined] = applyPipeline(1, [fn]);
 const store = new Store(data);
 const badge: string = store.addItem(1);
 const banner: Promise<string> = Store.fetchBanner("hi");
 const summary: Promise<string> = store.intoFinalSummary();
 store.free();
-console.log(el2, txt, score, nextAction, owner2, q, bumped, sum, piped, first, badge, banner, summary);
+console.log(el2, txt, score, nextAction, owner2, q, bumped, sum, ticked, piped, first, badge, banner, summary);
 EOF
 	"$tsc_bin" --noEmit --strict --lib es2022,dom --module nodenext --moduleResolution nodenext "$tmp/check.mts"
 

@@ -3,9 +3,9 @@
 //! `jsc-link --manifest <path>` runs one link step and exits non-zero if it reported an error;
 //! `jsc-link --print-manifest <path>` dumps a manifest for inspection;
 //! `jsc-link --verify-artifacts <path>` checks an emitted artifact manifest;
-//! `jsc-link --emit-runtime [--module] [--full] --manifest <manifest.json> <out.js>` extracts a
-//! minimal (or full) canonical runtime shim from an artifact manifest. The dylib streams this
-//! process's stderr through unchanged, so the messages a user sees are the ones written here.
+//! `jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>`
+//! extracts a minimal (or full) canonical runtime shim from an artifact manifest. The dylib streams
+//! this process's stderr through unchanged, so the messages a user sees are the ones written here.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -13,7 +13,7 @@ use std::process::ExitCode;
 use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
 
 const USAGE: &str = "usage: jsc-link --manifest <path> | --print-manifest <path> | \
-    --verify-artifacts <path> | --emit-runtime [--module] [--full] --manifest <manifest.json> <out.js>";
+    --verify-artifacts <path> | --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -90,6 +90,7 @@ fn main() -> ExitCode {
 fn run_emit_runtime(args: &[String]) -> ExitCode {
     let mut module = false;
     let mut full = false;
+    let mut minify = false;
     let mut manifest_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
 
@@ -98,6 +99,7 @@ fn run_emit_runtime(args: &[String]) -> ExitCode {
         match args[i].as_str() {
             "--module" => module = true,
             "--full" => full = true,
+            "--minify" => minify = true,
             "--manifest" => {
                 i += 1;
                 let Some(path) = args.get(i) else {
@@ -130,11 +132,14 @@ fn run_emit_runtime(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     };
 
-    match jsc_link::runtime_emit::emit_runtime_from_manifest(
+    match jsc_link::runtime_emit::emit_runtime_from_manifest_with_options(
         &manifest_path,
         &out_path,
-        module,
-        full,
+        jsc_link::runtime_emit::EmitRuntimeOptions {
+            module,
+            full,
+            minify,
+        },
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

@@ -34,6 +34,17 @@ struct EmittedShim {
     source: String,
 }
 
+/// Options controlling manifest-driven runtime emission (`--emit-runtime`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EmitRuntimeOptions {
+    /// Emit an ES module (`export { ... }`) instead of a plain `globalThis.__rt` script.
+    pub module: bool,
+    /// Emit every canonical helper in `runtime/shim.js` instead of only the reachable subset.
+    pub full: bool,
+    /// Strip comments and unnecessary whitespace from the emitted JavaScript runtime.
+    pub minify: bool,
+}
+
 /// Emits the smallest closed subset of the bundled `runtime/shim.js` needed by `direct`.
 ///
 /// Member statements are emitted in original `runtime/shim.js` declaration order. Returns an error
@@ -42,13 +53,22 @@ pub fn emit_minimal_shim(
     direct: &BTreeSet<String>,
     format: RuntimeFormat,
 ) -> Result<String, String> {
-    emit_minimal_shim_from(cost::shim(), direct, format).map(|emitted| emitted.source)
+    emit_minimal_shim_with_minify(direct, format, false)
+}
+
+/// Like [`emit_minimal_shim`], with optional comment/whitespace minification for release builds.
+pub fn emit_minimal_shim_with_minify(
+    direct: &BTreeSet<String>,
+    format: RuntimeFormat,
+    minify: bool,
+) -> Result<String, String> {
+    emit_minimal_shim_from(cost::shim(), direct, format, minify).map(|emitted| emitted.source)
 }
 
 /// Emits every member of the bundled `runtime/shim.js` as either an ES module (`module == true`)
 /// or a plain script (`module == false`).
 pub fn emit_full_shim(module: bool) -> String {
-    emit_full_shim_from(cost::shim(), module).source
+    emit_full_shim_from(cost::shim(), module, false).source
 }
 
 /// Pure-Rust equivalent of `scripts/minimal-shim.mjs --manifest <manifest.json> <out.js>`.
@@ -63,6 +83,28 @@ pub fn emit_runtime_from_manifest(
     module: bool,
     full: bool,
 ) -> Result<(), String> {
+    emit_runtime_from_manifest_with_options(
+        manifest_path,
+        out_path,
+        EmitRuntimeOptions {
+            module,
+            full,
+            minify: false,
+        },
+    )
+}
+
+/// Manifest-driven runtime emission with explicit [`EmitRuntimeOptions`].
+pub fn emit_runtime_from_manifest_with_options(
+    manifest_path: &Path,
+    out_path: &Path,
+    options: EmitRuntimeOptions,
+) -> Result<(), String> {
+    let EmitRuntimeOptions {
+        module,
+        full,
+        minify,
+    } = options;
     let mut manifest = ArtifactManifest::read(manifest_path).map_err(|err| err.to_string())?;
     let manifest_dir = manifest_path
         .parent()
@@ -97,14 +139,14 @@ pub fn emit_runtime_from_manifest(
     )?;
 
     let emitted = if full {
-        emit_full_shim_from(index, module)
+        emit_full_shim_from(index, module, minify)
     } else {
         let format = if module {
             RuntimeFormat::EsmModule
         } else {
             RuntimeFormat::Script
         };
-        emit_minimal_shim_from(index, &direct, format)?
+        emit_minimal_shim_from(index, &direct, format, minify)?
     };
 
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -318,6 +360,7 @@ fn emit_minimal_shim_from(
     index: &ShimIndex,
     direct: &BTreeSet<String>,
     format: RuntimeFormat,
+    minify: bool,
 ) -> Result<EmittedShim, String> {
     if format == RuntimeFormat::InlinePrelude && direct.is_empty() {
         return Ok(EmittedShim {
@@ -345,11 +388,16 @@ fn emit_minimal_shim_from(
         .filter(|name| needed.contains(*name))
         .cloned()
         .collect();
-    let source = render_shim(index, &names, &needed, direct, format);
+    let raw_source = render_shim(index, &names, &needed, direct, format);
+    let source = if minify {
+        minify_shim_js(&raw_source)
+    } else {
+        raw_source
+    };
     Ok(EmittedShim { names, source })
 }
 
-fn emit_full_shim_from(index: &ShimIndex, module: bool) -> EmittedShim {
+fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> EmittedShim {
     let names = index.order.clone();
     let needed: BTreeSet<String> = names.iter().cloned().collect();
     let format = if module {
@@ -357,7 +405,12 @@ fn emit_full_shim_from(index: &ShimIndex, module: bool) -> EmittedShim {
     } else {
         RuntimeFormat::Script
     };
-    let source = render_shim(index, &names, &needed, &needed, format);
+    let raw_source = render_shim(index, &names, &needed, &needed, format);
+    let source = if minify {
+        minify_shim_js(&raw_source)
+    } else {
+        raw_source
+    };
     EmittedShim { names, source }
 }
 
@@ -702,6 +755,429 @@ const fn is_boundary_blocker(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.')
 }
 
+/// Minifies generated JavaScript runtime shim source by stripping comments and unnecessary
+/// whitespace while preserving strings, template literals, regex literals, and ASI boundaries.
+pub fn minify_shim_js(source: &str) -> String {
+    let mut minifier = JsMinifier::new(source);
+    minifier.run();
+    minifier.finish()
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PrevToken {
+    Start,
+    RegexKeyword,
+    IdentOrNum,
+    CloseDelim,
+    CloseBrace,
+    StringOrRe,
+    Plus,
+    Minus,
+    IncDec,
+    Slash,
+}
+
+impl PrevToken {
+    const fn allows_regex(self) -> bool {
+        matches!(
+            self,
+            Self::Start
+                | Self::RegexKeyword
+                | Self::CloseBrace
+                | Self::Plus
+                | Self::Minus
+                | Self::Slash
+        )
+    }
+
+    const fn may_end_stmt(self) -> bool {
+        matches!(
+            self,
+            Self::IdentOrNum
+                | Self::RegexKeyword
+                | Self::CloseDelim
+                | Self::CloseBrace
+                | Self::StringOrRe
+                | Self::IncDec
+        )
+    }
+}
+
+struct JsMinifier<'a> {
+    source: &'a str,
+    bytes: &'a [u8],
+    i: usize,
+    out: String,
+    prev: PrevToken,
+    prev_restricted_nl: bool,
+    prev_ended_word: bool,
+    prev_ended_digit: bool,
+    pending_space: bool,
+    pending_newline: bool,
+    brace_depth: usize,
+    template_braces: Vec<usize>,
+}
+
+impl<'a> JsMinifier<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            bytes: source.as_bytes(),
+            i: 0,
+            out: String::with_capacity(source.len() / 2),
+            prev: PrevToken::Start,
+            prev_restricted_nl: false,
+            prev_ended_word: false,
+            prev_ended_digit: false,
+            pending_space: false,
+            pending_newline: false,
+            brace_depth: 0,
+            template_braces: Vec::new(),
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if !self.out.is_empty() && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+        self.out
+    }
+
+    fn run(&mut self) {
+        while self.i < self.bytes.len() {
+            if self.skip_whitespace_and_comments() {
+                continue;
+            }
+            let b = self.bytes[self.i];
+            match b {
+                b'\'' | b'"' => self.scan_quoted(b),
+                b'`' => self.scan_template_start(),
+                b'/' if self.prev.allows_regex() => self.scan_regex(),
+                b'0'..=b'9' => self.scan_number(),
+                _ if is_js_ident_start(b) => self.scan_ident(),
+                _ => self.scan_punct(),
+            }
+        }
+    }
+
+    fn skip_whitespace_and_comments(&mut self) -> bool {
+        let b = self.bytes[self.i];
+        if b == b'\n' || b == b'\r' {
+            self.pending_newline = true;
+            self.pending_space = true;
+            self.i += 1;
+            return true;
+        }
+        if b == b' ' || b == b'\t' || b == 0x0c || b == 0x0b {
+            self.pending_space = true;
+            self.i += 1;
+            return true;
+        }
+        if b == b'/' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'/' {
+            self.i += 2;
+            while self.i < self.bytes.len()
+                && self.bytes[self.i] != b'\n'
+                && self.bytes[self.i] != b'\r'
+            {
+                self.i += 1;
+            }
+            self.pending_space = true;
+            return true;
+        }
+        if b == b'/' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'*' {
+            self.i += 2;
+            while self.i + 1 < self.bytes.len()
+                && !(self.bytes[self.i] == b'*' && self.bytes[self.i + 1] == b'/')
+            {
+                if self.bytes[self.i] == b'\n' || self.bytes[self.i] == b'\r' {
+                    self.pending_newline = true;
+                }
+                self.i += 1;
+            }
+            self.i = (self.i + 2).min(self.bytes.len());
+            self.pending_space = true;
+            return true;
+        }
+        false
+    }
+
+    fn emit_separator(&mut self, next_ch: u8, next_is_word: bool, next_is_regex: bool) {
+        if self.out.is_empty() {
+            self.pending_space = false;
+            self.pending_newline = false;
+            return;
+        }
+        let keep_newline = self.pending_newline
+            && (self.prev_restricted_nl
+                || (self.prev.may_end_stmt()
+                    && !matches!(
+                        next_ch,
+                        b';' | b',' | b')' | b']' | b'}' | b'.' | b':' | b'?'
+                    )));
+        if keep_newline {
+            self.out.push('\n');
+        } else if self.pending_space || self.pending_newline {
+            let need_space = (self.prev_ended_word && next_is_word)
+                || (self.prev == PrevToken::Plus && next_ch == b'+')
+                || (self.prev == PrevToken::Minus && next_ch == b'-')
+                || (self.prev == PrevToken::IncDec && matches!(next_ch, b'+' | b'-'))
+                || (self.prev == PrevToken::Slash && matches!(next_ch, b'/' | b'*'))
+                || (self.prev == PrevToken::RegexKeyword && next_is_regex)
+                || (self.prev_ended_digit && next_ch == b'.');
+            if need_space {
+                self.out.push(' ');
+            }
+        }
+        self.pending_space = false;
+        self.pending_newline = false;
+    }
+
+    fn set_token(&mut self, prev: PrevToken, restricted_nl: bool, word: bool, digit: bool) {
+        self.prev = prev;
+        self.prev_restricted_nl = restricted_nl;
+        self.prev_ended_word = word;
+        self.prev_ended_digit = digit;
+    }
+
+    fn scan_quoted(&mut self, quote: u8) {
+        self.emit_separator(quote, false, false);
+        let start = self.i;
+        self.i += 1;
+        while self.i < self.bytes.len() {
+            let b = self.bytes[self.i];
+            if b == b'\\' && self.i + 1 < self.bytes.len() {
+                self.i += 2;
+            } else if b == quote {
+                self.i += 1;
+                break;
+            } else {
+                self.i += 1;
+            }
+        }
+        self.out.push_str(&self.source[start..self.i]);
+        self.set_token(PrevToken::StringOrRe, false, false, false);
+    }
+
+    fn scan_template_start(&mut self) {
+        self.emit_separator(b'`', false, false);
+        self.out.push('`');
+        self.i += 1;
+        self.scan_template_text();
+    }
+
+    fn scan_template_text(&mut self) {
+        let start = self.i;
+        while self.i < self.bytes.len() {
+            let b = self.bytes[self.i];
+            if b == b'\\' && self.i + 1 < self.bytes.len() {
+                self.i += 1;
+                let ch = self.source[self.i..].chars().next().expect("non-empty");
+                self.i += ch.len_utf8();
+            } else if b == b'`' {
+                self.i += 1;
+                self.out.push_str(&self.source[start..self.i]);
+                self.set_token(PrevToken::StringOrRe, false, false, false);
+                return;
+            } else if b == b'$' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'{' {
+                self.i += 2;
+                self.out.push_str(&self.source[start..self.i]);
+                self.template_braces.push(self.brace_depth);
+                self.brace_depth += 1;
+                self.pending_space = false;
+                self.pending_newline = false;
+                self.set_token(PrevToken::Start, false, false, false);
+                return;
+            } else {
+                let ch = self.source[self.i..].chars().next().expect("non-empty");
+                self.i += ch.len_utf8();
+            }
+        }
+        self.out.push_str(&self.source[start..self.i]);
+        self.set_token(PrevToken::StringOrRe, false, false, false);
+    }
+
+    fn scan_regex(&mut self) {
+        self.emit_separator(b'/', false, true);
+        let start = self.i;
+        self.i += 1;
+        let mut in_class = false;
+        while self.i < self.bytes.len() {
+            let b = self.bytes[self.i];
+            if b == b'\\' && self.i + 1 < self.bytes.len() {
+                self.i += 2;
+            } else if b == b'[' {
+                in_class = true;
+                self.i += 1;
+            } else if b == b']' && in_class {
+                in_class = false;
+                self.i += 1;
+            } else if b == b'/' && !in_class {
+                self.i += 1;
+                break;
+            } else {
+                self.i += 1;
+            }
+        }
+        while self.i < self.bytes.len() && self.bytes[self.i].is_ascii_alphabetic() {
+            self.i += 1;
+        }
+        self.out.push_str(&self.source[start..self.i]);
+        self.set_token(PrevToken::StringOrRe, false, false, false);
+    }
+
+    fn scan_number(&mut self) {
+        self.emit_separator(self.bytes[self.i], true, false);
+        let start = self.i;
+        if self.bytes[self.i] == b'0'
+            && self.i + 1 < self.bytes.len()
+            && matches!(
+                self.bytes[self.i + 1],
+                b'x' | b'X' | b'b' | b'B' | b'o' | b'O'
+            )
+        {
+            self.i += 2;
+            while self.i < self.bytes.len()
+                && (self.bytes[self.i].is_ascii_hexdigit() || self.bytes[self.i] == b'_')
+            {
+                self.i += 1;
+            }
+        } else {
+            while self.i < self.bytes.len()
+                && (self.bytes[self.i].is_ascii_digit() || self.bytes[self.i] == b'_')
+            {
+                self.i += 1;
+            }
+            if self.i + 1 < self.bytes.len()
+                && self.bytes[self.i] == b'.'
+                && self.bytes[self.i + 1].is_ascii_digit()
+            {
+                self.i += 1;
+                while self.i < self.bytes.len()
+                    && (self.bytes[self.i].is_ascii_digit() || self.bytes[self.i] == b'_')
+                {
+                    self.i += 1;
+                }
+            }
+            if self.i < self.bytes.len() && matches!(self.bytes[self.i], b'e' | b'E') {
+                self.i += 1;
+                if self.i < self.bytes.len() && matches!(self.bytes[self.i], b'+' | b'-') {
+                    self.i += 1;
+                }
+                while self.i < self.bytes.len()
+                    && (self.bytes[self.i].is_ascii_digit() || self.bytes[self.i] == b'_')
+                {
+                    self.i += 1;
+                }
+            }
+        }
+        if self.i < self.bytes.len() && self.bytes[self.i] == b'n' {
+            self.i += 1;
+        }
+        let token = &self.source[start..self.i];
+        let ends_digit = token.as_bytes().last().is_some_and(u8::is_ascii_digit);
+        self.out.push_str(token);
+        self.set_token(PrevToken::IdentOrNum, false, true, ends_digit);
+    }
+
+    fn scan_ident(&mut self) {
+        self.emit_separator(self.bytes[self.i], true, false);
+        let start = self.i;
+        while self.i < self.bytes.len() && is_js_ident_continue(self.bytes[self.i]) {
+            let ch = self.source[self.i..].chars().next().expect("non-empty");
+            self.i += ch.len_utf8();
+        }
+        let word = &self.source[start..self.i];
+        self.out.push_str(word);
+        let restricted = matches!(word, "return" | "throw" | "break" | "continue" | "yield");
+        let prev = if is_regex_preceding_keyword(word) {
+            PrevToken::RegexKeyword
+        } else {
+            PrevToken::IdentOrNum
+        };
+        self.set_token(prev, restricted, true, false);
+    }
+
+    fn scan_punct(&mut self) {
+        let b = self.bytes[self.i];
+        if b == b'}' {
+            self.brace_depth = self.brace_depth.saturating_sub(1);
+            if self.template_braces.last() == Some(&self.brace_depth) {
+                self.template_braces.pop();
+                self.out.push('}');
+                self.i += 1;
+                self.pending_space = false;
+                self.pending_newline = false;
+                self.scan_template_text();
+                return;
+            }
+            self.emit_separator(b'}', false, false);
+            self.out.push('}');
+            self.i += 1;
+            self.set_token(PrevToken::CloseBrace, false, false, false);
+            return;
+        }
+        if b == b'{' {
+            self.brace_depth += 1;
+        }
+        if (b == b'+' || b == b'-') && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b
+        {
+            self.emit_separator(b, false, false);
+            self.out.push(b as char);
+            self.out.push(b as char);
+            self.i += 2;
+            self.set_token(PrevToken::IncDec, false, false, false);
+            return;
+        }
+        if b == b'=' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'>' {
+            self.emit_separator(b'=', false, false);
+            self.out.push_str("=>");
+            self.i += 2;
+            self.set_token(PrevToken::Start, false, false, false);
+            return;
+        }
+        self.emit_separator(b, false, false);
+        let ch = self.source[self.i..].chars().next().expect("non-empty");
+        self.out.push(ch);
+        self.i += ch.len_utf8();
+        let prev = match b {
+            b')' | b']' => PrevToken::CloseDelim,
+            b'+' => PrevToken::Plus,
+            b'-' => PrevToken::Minus,
+            b'/' => PrevToken::Slash,
+            _ => PrevToken::Start,
+        };
+        self.set_token(prev, false, false, false);
+    }
+}
+
+const fn is_js_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$') || byte >= 0x80
+}
+
+const fn is_js_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
+}
+
+fn is_regex_preceding_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "return"
+            | "throw"
+            | "case"
+            | "in"
+            | "instanceof"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "of"
+            | "yield"
+            | "await"
+            | "else"
+            | "do"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1012,5 +1488,166 @@ const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3));
 
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn minify_shim_js_preserves_strings_templates_regexes_and_asi() {
+        let src = r#"
+// Header comment that should vanish.
+const re = /^[1-9]\d*$/;
+/* multi-line
+   block comment */
+function demo(x, y) {
+  const s = "a // not a comment /* nope */";
+  const t = `nested ${`inner ${x + +y}`} end`;
+  return re.test(s) ? x - -y : t.replace(/\//g, "_");
+}
+const a = 1
+const b = 2
+export { demo as demo, a as a, b as b, };
+"#;
+        let min = minify_shim_js(src);
+        assert!(!min.contains("Header comment"), "{min}");
+        assert!(!min.contains("block comment"), "{min}");
+        assert!(min.contains("\"a // not a comment /* nope */\""), "{min}");
+        assert!(min.contains("`nested ${`inner ${x+ +y}`} end`"), "{min}");
+        assert!(min.contains("/^[1-9]\\d*$/"), "{min}");
+        assert!(min.contains(".replace(/\\//g,\"_\")"), "{min}");
+        assert!(min.contains("x- -y"), "{min}");
+        assert!(min.contains("const a=1\nconst b=2"), "{min}");
+        assert!(
+            min.contains("export{demo as demo,a as a,b as b,};"),
+            "{min}"
+        );
+    }
+
+    #[test]
+    fn minified_full_shim_parses_and_exports_match_unminified_in_node() {
+        let dir = temp_dir("minified-full");
+        let full_esm = emit_full_shim_from(cost::shim(), true, false);
+        let min_esm = emit_full_shim_from(cost::shim(), true, true);
+        let min_script = emit_full_shim_from(cost::shim(), false, true);
+
+        assert!(
+            min_esm.source.len() < full_esm.source.len() * 3 / 4,
+            "expected minified ESM shim to shrink by >25%: raw={} min={}",
+            full_esm.source.len(),
+            min_esm.source.len()
+        );
+        assert_eq!(min_esm.names, full_esm.names);
+
+        let full_path = dir.join("full.mjs");
+        let min_path = dir.join("min.mjs");
+        let script_path = dir.join("min.js");
+        fs::write(&full_path, &full_esm.source).expect("write full.mjs");
+        fs::write(&min_path, &min_esm.source).expect("write min.mjs");
+        fs::write(&script_path, &min_script.source).expect("write min.js");
+
+        let check = format!(
+            "import * as full from {full:?};\n\
+             import * as min from {min:?};\n\
+             const fk = Object.keys(full).sort();\n\
+             const mk = Object.keys(min).sort();\n\
+             if (JSON.stringify(fk) !== JSON.stringify(mk)) throw new Error('export mismatch');\n\
+             let caught = null;\n\
+             try {{ min.js_panic_error('boom'); }} catch (e) {{ caught = e; }}\n\
+             if (!caught || !String(caught.message).includes('boom')) throw new Error('panic helper failed');\n",
+            full = format!("file://{}", full_path.display()),
+            min = format!("file://{}", min_path.display()),
+        );
+        let check_path = dir.join("check.mjs");
+        fs::write(&check_path, check).expect("write check.mjs");
+
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node for ESM shim check");
+        assert!(
+            status.success(),
+            "minified ESM shim failed node import check"
+        );
+
+        let script_status = std::process::Command::new("node")
+            .arg("--check")
+            .arg(&script_path)
+            .status()
+            .expect("spawn node --check for script shim");
+        assert!(
+            script_status.success(),
+            "minified script shim failed node --check"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_runtime_from_manifest_minified_round_trips_and_verifies() {
+        let dir = temp_dir("manifest-min");
+        let program_name = "prog.mjs";
+        let program_js = "import * as __rt from \"./shim.mjs\";\nexport function main() { return __rt.bstr_bytes(\"hi\"); }\n";
+        fs::write(dir.join(program_name), program_js.as_bytes()).expect("write prog.mjs");
+
+        let direct = set(&["bstr_bytes"]);
+        let closure = cost::helper_closure(&direct);
+        let mut program_artifact = Artifact::new(ArtifactKind::Program, program_js.as_bytes());
+        program_artifact.items.insert("export:main".to_owned());
+        program_artifact.exports.insert("main".to_owned());
+        program_artifact
+            .imports
+            .insert("./shim.mjs".to_owned(), None);
+        program_artifact.runtime = Some(RuntimeRequirement {
+            module: Some("./shim.mjs".to_owned()),
+            source_sha256: cost::runtime_source_sha256(),
+            direct,
+            closure,
+            external: BTreeSet::new(),
+            artifact: None,
+        });
+        let manifest = ArtifactManifest {
+            schema: ARTIFACT_SCHEMA,
+            object_format: FORMAT_VERSION,
+            jir_schema: JIR_SCHEMA,
+            semantic_policy: "faithful".to_owned(),
+            syntax_ceiling: "latest".to_owned(),
+            entries: BTreeMap::from([(
+                "program".to_owned(),
+                Entry {
+                    role: EntryRole::Main,
+                    program: program_name.to_owned(),
+                    roots: BTreeMap::from([("main".to_owned(), "export:main".to_owned())]),
+                },
+            )]),
+            artifacts: BTreeMap::from([(program_name.to_owned(), program_artifact)]),
+        };
+        let manifest_path = dir.join("prog.mjs.artifacts.json");
+        manifest.write(&manifest_path).expect("write manifest");
+
+        let out_path = dir.join("shim.mjs");
+        emit_runtime_from_manifest_with_options(
+            &manifest_path,
+            &out_path,
+            EmitRuntimeOptions {
+                module: true,
+                full: false,
+                minify: true,
+            },
+        )
+        .expect("emit minified runtime from manifest");
+
+        let minified_text = fs::read_to_string(&out_path).expect("read shim.mjs");
+        let unminified_text =
+            emit_minimal_shim(&set(&["bstr_bytes"]), RuntimeFormat::EsmModule).unwrap();
+        assert!(
+            minified_text.len() < unminified_text.len(),
+            "expected minified manifest shim to be smaller than unminified"
+        );
+        assert!(!minified_text.contains("// The subset of runtime/shim.js"));
+
+        let reloaded = ArtifactManifest::read(&manifest_path).expect("read manifest");
+        reloaded
+            .verify(&dir)
+            .expect("verify manifest with minified shim");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

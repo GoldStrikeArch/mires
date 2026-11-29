@@ -16,6 +16,7 @@ pub trait HostValue: sealed::Sealed + Copy {
 pub(crate) mod sealed {
     pub trait Sealed {}
     pub trait SealedCallback<Args, R> {}
+    pub trait SealedMutCallback<Args, R> {}
     pub trait SealedArgs {}
 }
 
@@ -473,6 +474,142 @@ where
     f.into_js_callback()
 }
 
+/// Converts a mutable Rust closure (`FnMut`) taking 0 to 4 [`HostValue`] arguments and returning
+/// `()` or a [`HostValue`] into a JavaScript callback.
+///
+/// Captures are guarded by [`core::cell::RefCell`] so re-entrant JavaScript calls panic rather than
+/// aliasing `&mut`. This trait is sealed.
+pub trait IntoJsMutCallback<Args, R>: sealed::SealedMutCallback<Args, R> {
+    /// Boxes `self` behind a [`core::cell::RefCell`] and converts it into a host callback.
+    #[doc(hidden)]
+    fn into_js_mut_callback(self) -> JsValue;
+}
+
+impl<F, R> sealed::SealedMutCallback<(), R> for F
+where
+    F: FnMut() -> R + 'static,
+    R: HostReturn,
+{
+}
+
+impl<F, R> IntoJsMutCallback<(), R> for F
+where
+    F: FnMut() -> R + 'static,
+    R: HostReturn,
+{
+    fn into_js_mut_callback(self) -> JsValue {
+        let cell = core::cell::RefCell::new(self);
+        callback0(move || (cell.borrow_mut())().into_js_value())
+    }
+}
+
+impl<F, A0, R> sealed::SealedMutCallback<(A0,), R> for F
+where
+    F: FnMut(A0) -> R + 'static,
+    A0: HostValue,
+    R: HostReturn,
+{
+}
+
+impl<F, A0, R> IntoJsMutCallback<(A0,), R> for F
+where
+    F: FnMut(A0) -> R + 'static,
+    A0: HostValue,
+    R: HostReturn,
+{
+    fn into_js_mut_callback(self) -> JsValue {
+        let cell = core::cell::RefCell::new(self);
+        callback1(move |a0| (cell.borrow_mut())(a0.read()).into_js_value())
+    }
+}
+
+impl<F, A0, A1, R> sealed::SealedMutCallback<(A0, A1), R> for F
+where
+    F: FnMut(A0, A1) -> R + 'static,
+    A0: HostValue,
+    A1: HostValue,
+    R: HostReturn,
+{
+}
+
+impl<F, A0, A1, R> IntoJsMutCallback<(A0, A1), R> for F
+where
+    F: FnMut(A0, A1) -> R + 'static,
+    A0: HostValue,
+    A1: HostValue,
+    R: HostReturn,
+{
+    fn into_js_mut_callback(self) -> JsValue {
+        let cell = core::cell::RefCell::new(self);
+        callback2(move |a0, a1| (cell.borrow_mut())(a0.read(), a1.read()).into_js_value())
+    }
+}
+
+impl<F, A0, A1, A2, R> sealed::SealedMutCallback<(A0, A1, A2), R> for F
+where
+    F: FnMut(A0, A1, A2) -> R + 'static,
+    A0: HostValue,
+    A1: HostValue,
+    A2: HostValue,
+    R: HostReturn,
+{
+}
+
+impl<F, A0, A1, A2, R> IntoJsMutCallback<(A0, A1, A2), R> for F
+where
+    F: FnMut(A0, A1, A2) -> R + 'static,
+    A0: HostValue,
+    A1: HostValue,
+    A2: HostValue,
+    R: HostReturn,
+{
+    fn into_js_mut_callback(self) -> JsValue {
+        let cell = core::cell::RefCell::new(self);
+        callback3(move |a0, a1, a2| {
+            (cell.borrow_mut())(a0.read(), a1.read(), a2.read()).into_js_value()
+        })
+    }
+}
+
+impl<F, A0, A1, A2, A3, R> sealed::SealedMutCallback<(A0, A1, A2, A3), R> for F
+where
+    F: FnMut(A0, A1, A2, A3) -> R + 'static,
+    A0: HostValue,
+    A1: HostValue,
+    A2: HostValue,
+    A3: HostValue,
+    R: HostReturn,
+{
+}
+
+impl<F, A0, A1, A2, A3, R> IntoJsMutCallback<(A0, A1, A2, A3), R> for F
+where
+    F: FnMut(A0, A1, A2, A3) -> R + 'static,
+    A0: HostValue,
+    A1: HostValue,
+    A2: HostValue,
+    A3: HostValue,
+    R: HostReturn,
+{
+    fn into_js_mut_callback(self) -> JsValue {
+        let cell = core::cell::RefCell::new(self);
+        callback4(move |a0, a1, a2, a3| {
+            (cell.borrow_mut())(a0.read(), a1.read(), a2.read(), a3.read()).into_js_value()
+        })
+    }
+}
+
+/// Converts a mutable Rust closure (`FnMut`) taking 0 to 4 [`HostValue`] arguments into a
+/// JavaScript callback, guarding mutable captures with [`core::cell::RefCell`] against re-entrant
+/// invocation.
+#[must_use]
+pub fn callback_mut<Args, R, F>(f: F) -> JsValue
+where
+    F: IntoJsMutCallback<Args, R>,
+{
+    f.into_js_mut_callback()
+}
+
 /// A Rust return type accepted when invoking a [`JsFn`] from Rust: either `()` (ignoring the
 /// JavaScript return value) or any [`HostValue`] (checked and read via [`JsValue::read`]).
 ///
@@ -603,7 +740,23 @@ impl<Args, Ret> JsFn<Args, Ret> {
     where
         F: IntoJsCallback<Args, Ret>,
     {
-        let value = f.into_js_callback();
+        Self::from_callback_value(f.into_js_callback())
+    }
+
+    /// Creates a typed JavaScript callback from a mutable Rust closure (`FnMut`) taking 0 to 4
+    /// [`HostValue`] arguments and returning `()` or a [`HostValue`].
+    ///
+    /// Captures are guarded by [`core::cell::RefCell`] so re-entrant JavaScript dispatch cannot
+    /// alias `&mut` references.
+    #[must_use]
+    pub fn new_mut<F>(f: F) -> Self
+    where
+        F: IntoJsMutCallback<Args, Ret>,
+    {
+        Self::from_callback_value(f.into_js_mut_callback())
+    }
+
+    fn from_callback_value(value: JsValue) -> Self {
         #[cfg(mires)]
         {
             host_read(value)
@@ -1366,4 +1519,45 @@ where
     F: Fn(),
 {
     f();
+}
+
+#[cfg(test)]
+mod js_fn_mut_tests {
+    use super::{callback_mut, JsFn};
+
+    #[test]
+    fn js_fn_new_mut_and_callback_mut_compile_for_zero_to_four_args() {
+        let check_all = || {
+            let mut count = 0_i32;
+            let _f0: JsFn<(), i32> = JsFn::new_mut(move || {
+                count += 1;
+                count
+            });
+
+            let mut acc = 10_i32;
+            let _f1: JsFn<(i32,), i32> = JsFn::new_mut(move |delta: i32| {
+                acc += delta;
+                acc
+            });
+
+            let mut last = 0_i32;
+            let _f2: JsFn<(i32, i32), ()> = JsFn::new_mut(move |a: i32, b: i32| {
+                last += a + b;
+                let _ = last;
+            });
+
+            let mut total = 0_i32;
+            let _cb = callback_mut::<(i32, i32, i32), i32, _>(move |a, b, c| {
+                total += a + b + c;
+                total
+            });
+
+            let mut sum4 = 0_i32;
+            let _f4: JsFn<(i32, i32, i32, i32), i32> = JsFn::new_mut(move |a, b, c, d| {
+                sum4 += a + b + c + d;
+                sum4
+            });
+        };
+        let _ = check_all;
+    }
 }

@@ -1612,9 +1612,11 @@ fn apply_inline_runtime(dcx: &Sink, text: &mut String, starts: &mut [u32]) {
     if direct.is_empty() {
         return;
     }
-    match crate::runtime_emit::emit_minimal_shim(
+    let minify_runtime = crate::opts::get().minify != crate::opts::MinifyMode::Off;
+    match crate::runtime_emit::emit_minimal_shim_with_minify(
         &direct,
         crate::runtime_emit::RuntimeFormat::InlinePrelude,
+        minify_runtime,
     ) {
         Ok(prelude) if !prelude.is_empty() => {
             let prelude_lines = prelude.bytes().filter(|&b| b == b'\n').count() as u32;

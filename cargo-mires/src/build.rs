@@ -633,9 +633,16 @@ fn publish_artifacts(
                     raw_artifact.display()
                 )
             })?;
+            let minify_shim = matches!(
+                ctx.config.profile,
+                crate::cli::Profile::ReleaseSize
+                    | crate::cli::Profile::ReleaseBalanced
+                    | crate::cli::Profile::ReleaseSpeed
+            );
             let out_shim_path = publish_external_runtime_shim(
                 &toolchain.jsc_link_path,
                 ctx.config.format,
+                minify_shim,
                 manifest_path,
                 out_dir,
                 &shim_rel,
@@ -737,6 +744,7 @@ fn publish_artifacts(
 fn publish_external_runtime_shim(
     jsc_link: &Path,
     format: OutputFormat,
+    minify: bool,
     manifest_path: &Path,
     out_dir: &Path,
     shim_rel: &str,
@@ -746,7 +754,7 @@ fn publish_external_runtime_shim(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let staged_shim_path = manifest_dir.join(shim_rel);
-    emit_external_runtime(jsc_link, format, manifest_path, &staged_shim_path)?;
+    emit_external_runtime(jsc_link, format, minify, manifest_path, &staged_shim_path)?;
 
     let out_shim_path = out_dir.join(shim_rel);
     if let Some(parent) = out_shim_path.parent() {
@@ -772,6 +780,7 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
 fn emit_external_runtime(
     jsc_link: &Path,
     format: OutputFormat,
+    minify: bool,
     manifest_path: &Path,
     out_shim_path: &Path,
 ) -> Result<(), String> {
@@ -779,6 +788,9 @@ fn emit_external_runtime(
     cmd.arg("--emit-runtime");
     if format == OutputFormat::Esm {
         cmd.arg("--module");
+    }
+    if minify {
+        cmd.arg("--minify");
     }
     cmd.arg("--manifest")
         .arg(manifest_path)
