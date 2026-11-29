@@ -5961,6 +5961,209 @@ fn simplify_addr_zero_eq_lowers_to_ptr_is_null() {
 }
 
 #[test]
+fn simplify_addr_align_mask_lowers_bitand_and_rem() {
+    let mut interns = world();
+    let raw_u8 = TypeId(91);
+    interns.types.insert(descriptor(
+        raw_u8,
+        TypeKind::RawPointer {
+            pointee: U8,
+            mutable: false,
+        },
+        4,
+    ));
+
+    let mut b = FuncBuilder::new(item(1), signature(vec![raw_u8, RAW_I32], USIZE));
+    let p_u8 = b.param(raw_u8, NO_ORIGIN);
+    let p_i32 = b.param(RAW_I32, NO_ORIGIN);
+    let e = FuncBuilder::ENTRY;
+
+    // 1. `(p_u8 as usize) & 3` -> `__rt.ptr_align_mask(p_u8, 1, 3)`
+    let a1 = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v: p_u8,
+            from: raw_u8,
+            to: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let m3 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+        USIZE,
+        NO_ORIGIN,
+    );
+    let r1 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: a1,
+            r: m3,
+            ty: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+
+    // 2. `15 & (p_i32 as usize)` (commuted) -> `__rt.ptr_align_mask(p_i32, 4, 15)`
+    let a2 = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v: p_i32,
+            from: RAW_I32,
+            to: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let m15 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar { bits: 15, bytes: 4 }),
+        USIZE,
+        NO_ORIGIN,
+    );
+    let r2 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: m15,
+            r: a2,
+            ty: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+
+    // 3. `(p_u8 as usize) % 8` -> `__rt.ptr_align_mask(p_u8, 1, 7)`
+    let a3 = b.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v: p_u8,
+            from: raw_u8,
+            to: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let d8 = b.op(
+        e,
+        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+        USIZE,
+        NO_ORIGIN,
+    );
+    let r3 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Rem,
+            l: a3,
+            r: d8,
+            ty: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+
+    let s1 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: r1,
+            r: r2,
+            ty: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let s2 = b.op(
+        e,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: s1,
+            r: r3,
+            ty: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    b.terminate(e, RTerm::Return(Some(s2)));
+    let func = b.finish();
+    let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
+    let body = body_of(BodyKind::Function, func.sig.clone());
+    let js = lower_with(
+        &interns,
+        "check_aligns",
+        &body,
+        &func,
+        &plan,
+        straight(&func),
+        super::host::EMPTY_ITEMS,
+        &super::unsize::EMPTY_VTABLES,
+    );
+    assert!(!js.contains("__rt.addr("), "expected zero addr mints: {js}");
+    assert!(js.contains("__rt.ptr_align_mask("), "{js}");
+    assert!(js.contains(", 1, 3)"), "expected mask 3: {js}");
+    assert!(js.contains(", 4, 15)"), "expected align=4 mask 15: {js}");
+    assert!(js.contains(", 1, 7)"), "expected % 8 -> mask 7: {js}");
+
+    // Negative check: align > 16 (`& 31` or `% 32`) MUST keep `__rt.addr`.
+    let mut b_big = FuncBuilder::new(item(2), signature(vec![raw_u8], USIZE));
+    let p_big = b_big.param(raw_u8, NO_ORIGIN);
+    let eb = FuncBuilder::ENTRY;
+    let ab = b_big.op(
+        eb,
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v: p_big,
+            from: raw_u8,
+            to: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    let m31 = b_big.op(
+        eb,
+        OpKind::Const(ConstTree::Scalar { bits: 31, bytes: 4 }),
+        USIZE,
+        NO_ORIGIN,
+    );
+    let rb = b_big.op(
+        eb,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: ab,
+            r: m31,
+            ty: USIZE,
+        },
+        USIZE,
+        NO_ORIGIN,
+    );
+    b_big.terminate(eb, RTerm::Return(Some(rb)));
+    let func_big = b_big.finish();
+    let plan_big =
+        super::super::fuse::plan(&func_big, None, &interns.types, &interns, &Opts::default());
+    let body_big = body_of(BodyKind::Function, func_big.sig.clone());
+    let js_big = lower_with(
+        &interns,
+        "check_big_align",
+        &body_big,
+        &func_big,
+        &plan_big,
+        straight(&func_big),
+        super::host::EMPTY_ITEMS,
+        &super::unsize::EMPTY_VTABLES,
+    );
+    assert!(
+        js_big.contains("__rt.addr(") && !js_big.contains("__rt.ptr_align_mask("),
+        "mask > 15 must NOT use ptr_align_mask: {js_big}"
+    );
+}
+
+#[test]
 fn fuse_local_bytes_str_rejects_aliased_mutations_non_dominance_and_inner_fn() {
     use rcgjs_object::jsast::{ArrowBody, BinOp, Expr, Stmt};
     use std::collections::HashSet;

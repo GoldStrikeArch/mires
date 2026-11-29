@@ -3406,6 +3406,53 @@ fn unwrap_addr_ptr(expr: &Expr) -> Option<(Expr, Expr)> {
     }
 }
 
+fn exact_u32_lit(expr: &Expr) -> Option<u32> {
+    match expr {
+        Expr::Num(n)
+            if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= f64::from(u32::MAX) =>
+        {
+            Some(*n as u32)
+        }
+        Expr::RawNum(s) => s.parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn unwrap_addr_ptr_for_mask(expr: &Expr, mask: u32) -> Option<(Expr, Expr)> {
+    let mut cur = expr;
+    loop {
+        match cur {
+            Expr::Binary(BinOp::UShr | BinOp::BitOr, lhs, rhs) if is_zero_num(rhs) => {
+                cur = lhs.as_ref();
+            }
+            Expr::Binary(BinOp::BitAnd, lhs, rhs) => {
+                if let Some(m) = exact_u32_lit(rhs) {
+                    if (m & mask) == mask {
+                        cur = lhs.as_ref();
+                        continue;
+                    }
+                }
+                if let Some(m) = exact_u32_lit(lhs) {
+                    if (m & mask) == mask {
+                        cur = rhs.as_ref();
+                        continue;
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    let Expr::Call(callee, args) = cur else {
+        return None;
+    };
+    if args.len() == 2 && rt_member(callee) == Some("addr") && jsast::is_droppable(&args[1]) {
+        Some((args[0].clone(), args[1].clone()))
+    } else {
+        None
+    }
+}
+
 /// Matches a strict comparison between `__rt.addr(ptr, align)` (optionally `>>> 0`) and `0`,
 /// returning `__rt.ptr_is_null(ptr)` (or `__rt.ptr_is_null(ptr, align)` when `align != 1`) so
 /// callers avoid `_addr_mint`.
@@ -3423,6 +3470,23 @@ pub fn simplify_addr_zero_eq(lhs: &Expr, rhs: &Expr) -> Option<Expr> {
         vec![ptr, align]
     };
     Some(jsast::rt_call("ptr_is_null", args))
+}
+
+/// Matches `__rt.addr(ptr, size)` (optionally wrapped in `>>> 0`, `| 0`, or a wider bitmask)
+/// masked by a power-of-two alignment mask `mask` in `{1, 3, 7, 15}` (via `& mask` or unsigned
+/// `% (mask + 1)`), returning `__rt.ptr_align_mask(ptr, size, mask)` so callers avoid `_addr_mint`.
+///
+/// Sound because every synthetic base minted by `_addr_mint` is a multiple of at least 16
+/// (`k >= 4`), and `_zst_addr` (`2^29`) is also a multiple of 16.
+pub fn simplify_addr_align_mask(addr_expr: &Expr, mask: u32) -> Option<Expr> {
+    if !matches!(mask, 1 | 3 | 7 | 15) {
+        return None;
+    }
+    let (ptr, size) = unwrap_addr_ptr_for_mask(addr_expr, mask)?;
+    Some(jsast::rt_call(
+        "ptr_align_mask",
+        vec![ptr, size, jsast::num(f64::from(mask))],
+    ))
 }
 
 /// Whether reading `reads` off `value` several times costs no more than reading it once.

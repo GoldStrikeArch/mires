@@ -5,6 +5,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import vm from 'node:vm'
+import { minimalShim } from './minimal-shim.mjs'
 
 const source = await readFile(new URL('../runtime/shim.js', import.meta.url), 'utf8')
 function runtime(code = source) {
@@ -151,4 +152,217 @@ test('the top of the space is used to its last granule, then refused; freed gran
   assert.throws(() => nonNull(rt, rt.alloc(16, 1)), /address space is exhausted/)
   rt.dealloc(a, 16, 1)
   assert.equal(nonNull(rt, rt.alloc(16, 1)), 2 ** 32 - 32, 'a freed granule is reused even at the top')
+})
+
+test('ptr_align_mask matches (addr(p, size) & mask) across all pointer shapes without minting', () => {
+  for (const enableBv of [false, true]) {
+    const rt = runtime()
+    if (!enableBv) rt._bv = null
+
+    const stackArr = [10, 20, 30, 40, 50, 60, 70, 80]
+    const bytesU8 = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+    const heapPtr = rt.alloc(64, 4)
+    const typedHeap = rt.unscale(rt.alloc(64, 4), 4)
+    const dangling1 = rt._dangling(1)
+    const dangling4 = rt._dangling(4)
+    const dangling8 = rt._dangling(8)
+    const boxedObj = { a: 1, b: 2 }
+    const boxedSlot = rt.box(boxedObj)
+    const chunked = rt.chunk_slice({ $b: bytesU8, $o: 1, $l: 10 }, 3, 1)
+    const scalarBuf = new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    const scalarView = rt.scale_scalar({ $b: scalarBuf, $o: 1 }, 4, 'u32')
+    const splitRaw = new Uint8Array(64)
+    const splitBuf = [0, 0, 0, 0]
+    if (rt._split_of === null) rt._split_of = new WeakMap()
+    rt._split_of.set(splitBuf, { raw: splitRaw, pad: 13, es: 4 })
+
+    const cases = [
+      [0, 1],
+      [1, 1],
+      [5, 1],
+      [15, 4],
+      [4095, 1],
+      [0xfffffffd, 1],
+      [null, 1],
+      [undefined, 1],
+      [undefined, 8],
+      [{ $b: stackArr, $o: 0 }, 1],
+      [{ $b: stackArr, $o: 1 }, 1],
+      [{ $b: stackArr, $o: 3 }, 1],
+      [{ $b: stackArr, $o: 5 }, 3],
+      [{ $b: stackArr, $o: -1 }, 1],
+      [{ $b: stackArr, $o: -3 }, 4],
+      [{ $b: bytesU8, $o: 7 }, 1],
+      [{ $b: bytesU8, $o: 5, $s: 4 }, 4],
+      [heapPtr, 1],
+      [{ $b: heapPtr.$b, $o: 9 }, 1],
+      [typedHeap, 4],
+      [{ $b: typedHeap.$b, $o: 3 }, 4],
+      [{ $b: typedHeap.$b, $o: 5, $s: 4 }, 1],
+      [dangling1, 1],
+      [{ $b: dangling1.$b, $o: 2 }, 1],
+      [dangling4, 4],
+      [{ $b: dangling4.$b, $o: 1 }, 4],
+      [dangling8, 8],
+      [{ $pr: { $b: stackArr, $o: 3 }, $ps: 1 }, 4],
+      [{ $pr: 7, $ps: 1 }, 4],
+      [{ $pr: null, $ps: 1 }, 4],
+      [{ $pr: undefined, $ps: 1 }, 4],
+      [{ $b: 13, $o: 2 }, 4],
+      [boxedSlot, 8],
+      [boxedObj, 8],
+      [{ $b: chunked.$b, $o: 1 }, 3],
+      [{ $b: scalarView.$b, $o: 1 }, 4],
+      [{ $b: splitBuf, $o: 0 }, 4],
+      [{ $b: splitBuf, $o: 1 }, 4],
+      [{ $b: { x: 1 }, $o: 'x', $f: true }, 4],
+    ]
+
+    const addrNextBefore = rt._addrNext
+    const masks = [1, 3, 7, 15]
+    const got = []
+    for (const [p, size] of cases) {
+      for (const m of masks) {
+        got.push(rt.ptr_align_mask(p, size, m))
+      }
+    }
+    // Zero synthetic addresses minted during all ptr_align_mask calls!
+    assert.equal(rt._addrNext, addrNextBefore, `enableBv=${enableBv}: ptr_align_mask must not advance _addrNext`)
+    assert.equal(rt._addrs.has(stackArr), false, `enableBv=${enableBv}: stackArr must not be minted`)
+    assert.equal(rt._addrs.has(bytesU8), false, `enableBv=${enableBv}: bytesU8 must not be minted`)
+    assert.equal(rt._addrs.has(heapPtr.$b), false, `enableBv=${enableBv}: heapPtr must not be minted`)
+    assert.equal(rt._addrs.has(boxedObj), false, `enableBv=${enableBv}: boxedObj must not be minted`)
+
+    // Now compare every single result against `(rt.addr(p, size) >>> 0) & mask`.
+    let idx = 0
+    for (const [p, size] of cases) {
+      const a = rt.addr(p, size) >>> 0
+      for (const m of masks) {
+        assert.equal(got[idx], a & m, `enableBv=${enableBv} case idx=${idx} size=${size} mask=${m}`)
+        // And after minting, ptr_align_mask must STILL match identically!
+        assert.equal(rt.ptr_align_mask(p, size, m), a & m)
+        idx += 1
+      }
+    }
+
+    // Poisoned provenance-less pointer must throw just like addr().
+    assert.throws(() => rt.ptr_align_mask({ $b: undefined, $o: NaN }, 1, 3), /no provenance/)
+  }
+})
+
+test('minimalShim tree-shakes _addr_mint for ptr_align_mask-only and skips _live_addrs without resolve_addr', () => {
+  // 1. ptr_align_mask alone must NOT pull in _addr_mint, _addrs, _addrGone, _live_addrs, or resolve_addr.
+  const maskOnly = minimalShim(['__rt.ptr_align_mask(p, 1, 3);'], source)
+  assert.ok(maskOnly.names.includes('ptr_align_mask'))
+  for (const forbidden of ['addr', '_addr_mint', '_addrs', '_addrGone', '_live_addrs', 'resolve_addr']) {
+    assert.ok(!maskOnly.names.includes(forbidden), `unexpected member in ptr_align_mask shim: ${forbidden}`)
+  }
+  const maskRt = runtime(maskOnly.source)
+  assert.equal(maskRt.ptr_align_mask({ $b: [1, 2, 3, 4], $o: 3 }, 1, 3), 3)
+  assert.equal(maskRt.ptr_align_mask({ $b: [1, 2, 3, 4], $o: 2 }, 4, 15), 8)
+
+  // 2. addr without resolve_addr must NOT pull in resolve_addr and keeps _live_addrs === null.
+  const addrOnly = minimalShim(['__rt.addr(p, 4);'], source)
+  assert.ok(addrOnly.names.includes('addr'))
+  assert.ok(!addrOnly.names.includes('resolve_addr'), 'resolve_addr must be tree-shaken out')
+  const addrRt = runtime(addrOnly.source)
+  const a1 = addrRt.addr({ $b: [1, 2], $o: 0 }, 4)
+  assert.ok(a1 >= 4096)
+  assert.equal(addrRt._need_live_addrs, false)
+  assert.equal(addrRt._live_addrs, null, '_live_addrs must remain null when resolve_addr is absent')
+
+  // 3. addr + resolve_addr activates lazy _live_addrs on first mint.
+  const withResolve = minimalShim(['__rt.addr(p, 4); __rt.resolve_addr(a, 4);'], source)
+  assert.ok(withResolve.names.includes('resolve_addr'))
+  const resRt = runtime(withResolve.source)
+  assert.equal(resRt._need_live_addrs, true)
+  assert.equal(resRt._live_addrs, null, '_live_addrs stays null until first mint')
+  const arr = [10, 20, 30]
+  const addr = resRt.addr({ $b: arr, $o: 1 }, 4)
+  assert.notEqual(resRt._live_addrs, null)
+  const resolved = resRt.resolve_addr(addr, 4)
+  assert.equal(resolved.$b, arr)
+  assert.equal(resolved.$o, 1)
+})
+
+test('resolve_addr handles heap and live non-heap buffers and rejects freed/recycled addresses', () => {
+  const rt = runtime()
+  // Heap block: resolve -> dealloc -> must not resolve -> reuse -> resolves to new block.
+  const h1 = rt.alloc(32, 4)
+  const u1 = rt.unscale(h1, 4)
+  u1.$b[2] = 777
+  const a1 = rt.addr({ $b: u1.$b, $o: 2 }, 4)
+  const r1 = rt.resolve_addr(a1, 4)
+  assert.equal(r1.$b, u1.$b)
+  assert.equal(r1.$o, 2)
+  rt.dealloc(u1, 32, 4)
+  assert.equal(rt.resolve_addr(a1, 4), a1, 'freed heap address must not resolve')
+  const h2 = rt.alloc(32, 4)
+  const u2 = rt.unscale(h2, 4)
+  u2.$b[2] = 888
+  assert.equal(rt.addr({ $b: u2.$b, $o: 2 }, 4), a1)
+  const r2 = rt.resolve_addr(a1, 4)
+  assert.equal(r2.$b, u2.$b)
+  assert.equal(r2.$b[r2.$o], 888)
+
+  // Live non-heap buffer resolves cleanly.
+  const stack = [11, 22, 33, 44]
+  const sa = rt.addr({ $b: stack, $o: 3 }, 4)
+  const sr = rt.resolve_addr(sa, 4)
+  assert.equal(sr.$b, stack)
+  assert.equal(sr.$o, 3)
+})
+
+test('tight synchronous loop of 5,000,000 non-heap addr mints finishes fast with bounded memory', async () => {
+  const extracted = minimalShim(['__rt.addr(p, 4);'], source, { module: true })
+  const rt = await import(`data:text/javascript;base64,${Buffer.from(extracted.source).toString('base64')}`)
+  const heapBefore = process.memoryUsage().heapUsed
+  const t0 = Date.now()
+  let checksum = 0
+  for (let i = 0; i < 5_000_000; i++) {
+    checksum = (checksum + rt.addr({ $b: [i], $o: 0 }, 4)) | 0
+  }
+  const elapsedMs = Date.now() - t0
+  const heapDeltaMB = (process.memoryUsage().heapUsed - heapBefore) / (1024 * 1024)
+  assert.ok(typeof checksum === 'number')
+  // Bounded per-turn FinalizationRegistry cap keeps heap growth well below old ~412 MB leak.
+  assert.ok(heapDeltaMB < 80, `expected bounded heap delta (<80 MB), got ${heapDeltaMB.toFixed(1)} MB`)
+  // 5M * 16B = 80 MB out of 4 GiB synthetic space — nowhere near exhaustion.
+  assert.ok(rt._addrNext < 256 * 1024 * 1024, `_addrNext grew unexpectedly to ${rt._addrNext}`)
+  assert.equal(rt._live_addrs, null, '_live_addrs stays null when resolve_addr is tree-shaken out')
+  assert.ok(elapsedMs < 5_000, `5M sync non-heap mints took too long: ${elapsedMs} ms`)
+})
+
+test('tight synchronous loop of 10,000,000 ptr_align_mask calls does zero minting and finishes fast', async () => {
+  const extracted = minimalShim(['__rt.ptr_align_mask(p, 1, 3);'], source, { module: true })
+  const rt = await import(`data:text/javascript;base64,${Buffer.from(extracted.source).toString('base64')}`)
+  const t0 = Date.now()
+  let sum = 0
+  for (let i = 0; i < 10_000_000; i++) {
+    sum += rt.ptr_align_mask({ $b: [i & 255, (i + 1) & 255, (i + 2) & 255, (i + 3) & 255], $o: i & 3 }, 1, 3)
+  }
+  const elapsedMs = Date.now() - t0
+  assert.equal(sum, 10_000_000 / 4 * (0 + 1 + 2 + 3))
+  assert.equal('_addrNext' in rt, false, '_addrNext/_addr_mint must be tree-shaken out')
+  assert.ok(elapsedMs < 5_000, `10M ptr_align_mask took ${elapsedMs} ms`)
+})
+
+test('chunk_slice accepts uninitialized POD Vec spare capacity and rejects indirect heap blocks', () => {
+  const rt = runtime()
+  // Uninitialized POD byte heap block (`Vec<u8>::with_capacity(64)` spare capacity, all `undefined`).
+  const raw = rt.alloc(64, 1)
+  const cs = rt.chunk_slice({ $b: raw.$b, $o: 16, $w: 16 }, 3, 16)
+  assert.equal(cs.$l, 3)
+  cs.$b[0] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+  assert.equal(raw.$b[16], 1)
+  assert.equal(raw.$b[31], 16)
+
+  // Heap block carrying indirect (cloneable) elements must still refuse chunk granularity.
+  const ind = rt.alloc(32, 8)
+  const indBlock = rt._blk_get(ind.$b)
+  indBlock.cl = (x) => ({ ...x })
+  assert.throws(
+    () => rt.chunk_slice({ $b: ind.$b, $o: 0, $w: 2 }, 2, 2),
+    /holds no \[E; 2\] elements/,
+  )
 })

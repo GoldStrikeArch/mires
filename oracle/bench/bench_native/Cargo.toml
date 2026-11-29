@@ -1,0 +1,15 @@
+[package]
+name = "bench_native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+bench_serde_json = { path = "../bench_serde_json" }
+bench_pulldown_cmark = { path = "../bench_pulldown_cmark" }
+bench_regex = { path = "../bench_regex" }
+bench_toml = { path = "../bench_toml" }
+bench_yaml_rust2 = { path = "../bench_yaml_rust2" }
+bench_encoding_rs = { path = "../bench_encoding_rs" }
+bench_bytes = { path = "../bench_bytes" }
+ffi_core = { path = "../../js-ffi/ffi-core" }

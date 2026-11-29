@@ -1380,6 +1380,11 @@ impl<'a> JsCx<'a> {
                             return Ok(jsast::num(0.0));
                         }
                         if c >= 2 && c.is_power_of_two() {
+                            if let Some(align_rem) =
+                                super::ptr::simplify_addr_align_mask(&lhs, c - 1)
+                            {
+                                return Ok(align_rem);
+                            }
                             return Ok(jsast::binary(
                                 JsBinOp::BitAnd,
                                 strip32(lhs),
@@ -1390,7 +1395,21 @@ impl<'a> JsCx<'a> {
                 }
                 mask(jsast::binary(JsBinOp::Rem, lhs, rhs))
             }
-            BinaryOp::BitAnd => mask(jsast::binary(JsBinOp::BitAnd, strip32(lhs), strip32(rhs))),
+            BinaryOp::BitAnd => {
+                if repr == IntRepr::Number && bits <= 32 {
+                    if let Some(c) = self.const_u32_expr(&rhs, bits) {
+                        if let Some(align_rem) = super::ptr::simplify_addr_align_mask(&lhs, c) {
+                            return Ok(align_rem);
+                        }
+                    }
+                    if let Some(c) = self.const_u32_expr(&lhs, bits) {
+                        if let Some(align_rem) = super::ptr::simplify_addr_align_mask(&rhs, c) {
+                            return Ok(align_rem);
+                        }
+                    }
+                }
+                mask(jsast::binary(JsBinOp::BitAnd, strip32(lhs), strip32(rhs)))
+            }
             BinaryOp::BitOr => mask(jsast::binary(JsBinOp::BitOr, strip32(lhs), strip32(rhs))),
             BinaryOp::BitXor => mask(jsast::binary(JsBinOp::BitXor, strip32(lhs), strip32(rhs))),
             BinaryOp::Shl | BinaryOp::ShlUnchecked => {
