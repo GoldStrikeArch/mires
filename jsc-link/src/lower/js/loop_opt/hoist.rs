@@ -2,13 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
+use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, Visit, VisitMut};
 
 use super::super::ast_util::{
-    collect_written_idents_expr, collect_written_idents_stmts_opt as collect_written_idents_stmts,
-    exact_u32, expr_has_side_effect, stmts_definitely_diverge,
+    alloc_fresh_local, collect_written_idents_expr, collect_written_idents_stmts_with, exact_u32,
+    expr_has_side_effect, is_panic_callee, negate_bool_expr, rt_member, stmts_definitely_diverge,
+    WriteScanMode,
 };
-use super::super::post_opt::alloc_fresh_local;
 use super::unroll::detect_loop_counter;
 use super::util::{
     collect_any_prop_name_writes_expr, collect_any_prop_name_writes_stmts, expr_has_non_panic_call,
@@ -173,11 +173,11 @@ fn hoist_props_if(
     }
     let mut written = HashSet::new();
     let mut prop_w = HashSet::new();
-    collect_written_idents_stmts(a, &mut written, true);
+    collect_written_idents_stmts_with(a, &mut written, WriteScanMode::NON_DIVERGING);
     collect_any_prop_name_writes_stmts(a, &mut prop_w);
     let mut has_call = stmts_have_non_panic_call(a);
     if let Some(b) = b {
-        collect_written_idents_stmts(b, &mut written, true);
+        collect_written_idents_stmts_with(b, &mut written, WriteScanMode::NON_DIVERGING);
         collect_any_prop_name_writes_stmts(b, &mut prop_w);
         has_call |= stmts_have_non_panic_call(b);
     }
@@ -199,7 +199,7 @@ fn hoist_props_switch(
             let mut c_st = state.clone();
             hoist_props_in_block(&mut c.body, cx, &mut c_st);
         }
-        collect_written_idents_stmts(&c.body, &mut written, true);
+        collect_written_idents_stmts_with(&c.body, &mut written, WriteScanMode::NON_DIVERGING);
         collect_any_prop_name_writes_stmts(&c.body, &mut prop_w);
         has_call |= stmts_have_non_panic_call(&c.body);
     }
@@ -217,21 +217,21 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
                 hoist_props_in_block(body, cx, &mut b_st);
             }
             let mut written = HashSet::new();
-            collect_written_idents_stmts(body, &mut written, false);
+            collect_written_idents_stmts_with(body, &mut written, WriteScanMode::ALL);
             state.invalidate_effects(written, std::iter::empty(), true);
             if stmts_have_loop(handler) {
                 let mut h_st = state.clone();
                 hoist_props_in_block(handler, cx, &mut h_st);
             }
             let mut h_written = HashSet::new();
-            collect_written_idents_stmts(handler, &mut h_written, false);
+            collect_written_idents_stmts_with(handler, &mut h_written, WriteScanMode::ALL);
             state.invalidate_effects(h_written, std::iter::empty(), true);
         }
         Stmt::Labeled(_, inner) => match inner.as_mut() {
             Stmt::Block(b) => {
                 let mut written = HashSet::new();
                 let mut prop_w = HashSet::new();
-                collect_written_idents_stmts(b, &mut written, false);
+                collect_written_idents_stmts_with(b, &mut written, WriteScanMode::ALL);
                 collect_any_prop_name_writes_stmts(b, &mut prop_w);
                 let has_call = stmts_have_non_panic_call(b);
                 if stmts_have_loop(b) {
@@ -244,10 +244,10 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
             Stmt::If(cond, a, b) => hoist_props_if(cond, a, b, cx, state),
             _ => {
                 let mut written = HashSet::new();
-                collect_written_idents_stmts(
+                collect_written_idents_stmts_with(
                     std::slice::from_ref(inner.as_ref()),
                     &mut written,
-                    true,
+                    WriteScanMode::NON_DIVERGING,
                 );
                 state.invalidate_effects(written, std::iter::empty(), true);
             }
@@ -319,7 +319,7 @@ fn analyze_loop_hoist_candidates(
         collect_any_prop_name_writes_expr(c, &mut any_prop_name_written);
         collect_field_prop_reads_expr(c, &mut field_prop_reads);
     }
-    collect_written_idents_stmts(lp.body, &mut assigned_in_loop, true);
+    collect_written_idents_stmts_with(lp.body, &mut assigned_in_loop, WriteScanMode::NON_DIVERGING);
     collect_prop_writes_stmts(lp.body, &mut props_written_in_loop);
     collect_any_prop_name_writes_stmts(lp.body, &mut any_prop_name_written);
     collect_field_prop_reads_stmts(lp.body, &mut field_prop_reads);
@@ -567,7 +567,7 @@ fn hoist_loop_props(
             collect_written_idents_expr(cond, &mut written);
             collect_any_prop_name_writes_expr(cond, &mut prop_w);
         }
-        collect_written_idents_stmts(lp.body, &mut written, true);
+        collect_written_idents_stmts_with(lp.body, &mut written, WriteScanMode::NON_DIVERGING);
         collect_any_prop_name_writes_stmts(lp.body, &mut prop_w);
         let has_call = lp.cond.as_deref().is_some_and(expr_has_non_panic_call)
             || stmts_have_non_panic_call(lp.body);
@@ -631,11 +631,7 @@ fn is_guaranteed_non_null_rhs(expr: &Expr) -> bool {
                     || n == "$rt_bstr_bytes"
                     || n == "$rt_str_bytes"
             }
-            Expr::Member(obj, prop) => {
-                matches!(obj.as_ref(), Expr::Ident(m) if m == "__rt")
-                    && matches!(prop.as_str(), "sfp" | "bstr_bytes" | "str_bytes")
-            }
-            _ => false,
+            _ => matches!(rt_member(callee), Some("sfp" | "bstr_bytes" | "str_bytes")),
         },
         _ => false,
     }
@@ -871,9 +867,9 @@ fn propagate_loop_slice_aliases_stmts(
                     propagate_loop_slice_aliases_stmts(b, assigned_in_loop, &mut b_al);
                 }
                 let mut w = HashSet::new();
-                collect_written_idents_stmts(a, &mut w, true);
+                collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
                 if let Some(b) = b {
-                    collect_written_idents_stmts(b, &mut w, true);
+                    collect_written_idents_stmts_with(b, &mut w, WriteScanMode::NON_DIVERGING);
                 }
                 for k in w {
                     aliases.remove(&k);
@@ -888,14 +884,22 @@ fn propagate_loop_slice_aliases_stmts(
                     propagate_loop_slice_aliases_stmts(b, assigned_in_loop, &mut b_al);
                 }
                 let mut w = HashSet::new();
-                collect_written_idents_stmts(std::slice::from_ref(inner.as_ref()), &mut w, false);
+                collect_written_idents_stmts_with(
+                    std::slice::from_ref(inner.as_ref()),
+                    &mut w,
+                    WriteScanMode::ALL,
+                );
                 for k in w {
                     aliases.remove(&k);
                 }
             }
             other => {
                 let mut w = HashSet::new();
-                collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
+                collect_written_idents_stmts_with(
+                    std::slice::from_ref(other),
+                    &mut w,
+                    WriteScanMode::NON_DIVERGING,
+                );
                 for k in w {
                     aliases.remove(&k);
                 }
@@ -981,11 +985,7 @@ fn extract_iter0_guard_and_bases(stmt: &Stmt) -> Option<(Expr, HashSet<String>)>
                     && !expr_has_side_effect(c)
                     && stmts_definitely_exit_loop(exit_b, lp.label) =>
             {
-                let neg = match c {
-                    Expr::Unary(UnOp::Not, inner) => (**inner).clone(),
-                    other => Expr::Unary(UnOp::Not, Box::new(other.clone())),
-                };
-                (neg, rest)
+                (negate_bool_expr(c), rest)
             }
             _ => return None,
         }
@@ -1033,7 +1033,7 @@ fn collect_escaped_idents_stmts(stmts: &[Stmt], escaped: &mut HashSet<String>) {
                     }
                 }
                 Expr::Call(c, args) | Expr::New(c, args) => {
-                    if !matches!(c.as_ref(), Expr::Ident(n) if n.starts_with("core$panicking$")) {
+                    if !is_panic_callee(c) {
                         self.visit_expr(c);
                         for a in args {
                             self.visit_expr(a);

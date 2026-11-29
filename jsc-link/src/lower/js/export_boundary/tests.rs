@@ -1,0 +1,3280 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::process::Command;
+
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::repr::Func;
+use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+use rcgjs_object::jir::types::{
+    AllocatorIdentity, BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr,
+    JsFacts, LayoutFacts, NominalAbi, NominalForm, PinnedBoundary, PointerForm,
+    RepresentationCandidate, TransparentField, TypeDescriptor, TypeId, TypeKind, TypeMeta,
+    VariantDescriptor,
+};
+use rcgjs_object::jsast::{self, Stmt};
+
+use crate::analysis::heap::HeapPlan;
+
+use super::classify::{classify, classify_return, ConvertMode, Dir, MarshalPlan, ReturnPlan};
+use super::helpers::MarshalEmitter;
+use super::{
+    build_js_export_wrapper, build_js_export_wrapper_with_pool, lower_export_out_body,
+    needs_js_export_wrapper, needs_js_to_rust, needs_rust_to_js, BoundaryCx, MarshalPool,
+};
+
+/// Applies JS↔Rust boundary marshaling to a lowered `BodySemantic::JsExport` function body in
+/// place. Test-only helper covering direct body-rewriting semantics.
+fn wrap_js_export(
+    cx: &BoundaryCx<'_>,
+    func: &Func,
+    formal_params: &[String],
+    body: &mut Vec<Stmt>,
+) -> HashSet<String> {
+    let mut pool = MarshalPool::new();
+    if func.sig.abi.spread.is_none() {
+        let in_mode = ConvertMode {
+            dir: Dir::JsToRust,
+            convert_str_refs: false,
+        };
+        for &arg_ty in &func.sig.arguments {
+            pool.record_type(cx, arg_ty, in_mode);
+        }
+    }
+    let out_mode = ConvertMode {
+        dir: Dir::RustToJs,
+        convert_str_refs: false,
+    };
+    match classify_return(cx, func.sig.result) {
+        ReturnPlan::Result(res) => {
+            if !cx.table.is_zst(res.ok_ty) {
+                pool.record_type(cx, res.ok_ty, out_mode);
+            }
+            if !cx.table.is_zst(res.err_ty) {
+                pool.record_type(cx, res.err_ty, out_mode);
+            }
+        }
+        ReturnPlan::Zst => {}
+        ReturnPlan::Value(ty) => pool.record_type(cx, ty, out_mode),
+    }
+
+    let mut emitter = MarshalEmitter::new_in_place(cx, &mut pool);
+    let mut reassigned = HashSet::new();
+
+    if func.sig.abi.spread.is_none() {
+        let mut prelude = Vec::new();
+        for (param_name, &arg_ty) in formal_params.iter().zip(&func.sig.arguments) {
+            if needs_js_to_rust(cx, arg_ty) {
+                let converted = emitter.js_to_rust(jsast::id(param_name), arg_ty);
+                prelude.push(jsast::assign_stmt(jsast::id(param_name), converted));
+                reassigned.insert(param_name.clone());
+            }
+        }
+        if !prelude.is_empty() {
+            prelude.append(body);
+            *body = prelude;
+        }
+    }
+
+    match classify_return(cx, func.sig.result) {
+        ReturnPlan::Result(res) => emitter.rewrite_returns_result(body, &res),
+        ReturnPlan::Zst => {}
+        ReturnPlan::Value(ret_ty) if needs_rust_to_js(cx, ret_ty) => {
+            emitter.rewrite_returns_value(body, ret_ty);
+        }
+        ReturnPlan::Value(_) => {}
+    }
+
+    let helpers = pool.take_helpers();
+    if !helpers.is_empty() {
+        let mut combined: Vec<Stmt> = helpers.into_iter().map(|(_, stmt)| stmt).collect();
+        combined.append(body);
+        *body = combined;
+    }
+
+    reassigned
+}
+
+struct TestTypes {
+    interns: Interns,
+    next_ty: u128,
+    next_def: u64,
+}
+
+impl TestTypes {
+    fn new() -> Self {
+        Self {
+            interns: Interns::new(),
+            next_ty: 1,
+            next_def: 1,
+        }
+    }
+
+    fn id(&mut self) -> TypeId {
+        let id = TypeId(self.next_ty);
+        self.next_ty += 1;
+        id
+    }
+
+    fn def(&mut self) -> DefinitionId {
+        let def = DefinitionId {
+            crate_id: 1,
+            local_hash: self.next_def,
+        };
+        self.next_def += 1;
+        def
+    }
+
+    fn insert(&mut self, desc: TypeDescriptor) -> TypeId {
+        let id = desc.id;
+        self.interns.intern_type(desc);
+        id
+    }
+
+    fn unit(&mut self) -> TypeId {
+        let id = self.id();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                sized: true,
+                zst: true,
+                one_zst: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn bool_ty(&mut self) -> TypeId {
+        let id = self.id();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts {
+                size: Some(1),
+                align: Some(1),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn int(&mut self, signed: bool, bits: u32) -> TypeId {
+        let id = self.id();
+        let bytes = u64::from(bits / 8);
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer { signed, bits },
+            layout: LayoutFacts {
+                size: Some(bytes),
+                align: Some(bytes),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed,
+                    bits,
+                    repr: if bits > 32 {
+                        IntRepr::BigInt
+                    } else {
+                        IntRepr::Number
+                    },
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: bits == 8,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn host_value(&mut self, u32_ty: TypeId) -> TypeId {
+        let id = self.id();
+        let def = self.def();
+        let name = self.interns.intern_str("JsValue");
+        let handle = self.interns.intern_str("handle");
+        let field = FieldDescriptor {
+            key: FieldKey::Name(handle),
+            ty: u32_ty,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                boundary_kind: BoundaryKind::HostAny,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: u32_ty,
+                }),
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+
+    fn str_ref(&mut self) -> TypeId {
+        let str_id = self.id();
+        self.insert(TypeDescriptor {
+            id: str_id,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: str_id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let ref_id = self.id();
+        self.insert(TypeDescriptor {
+            id: ref_id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: str_id,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ref_id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: Some(PointerForm::Str),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn slice_ref(&mut self, elem: TypeId) -> TypeId {
+        let slice_id = self.id();
+        self.insert(TypeDescriptor {
+            id: slice_id,
+            name: None,
+            kind: TypeKind::Slice(elem),
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: slice_id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let ref_id = self.id();
+        self.insert(TypeDescriptor {
+            id: ref_id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: slice_id,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ref_id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: Some(PointerForm::FatSlice),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn option(&mut self, inner: TypeId, repr: EnumRepr) -> TypeId {
+        let id = self.id();
+        let def = self.def();
+        let s_none = self.interns.intern_str("None");
+        let s_some = self.interns.intern_str("Some");
+        let s_0 = self.interns.intern_str("_0");
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![inner],
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: inner,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                boundary_kind: BoundaryKind::Option,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: !repr.is_null_or_sentinel_niche(),
+                needs_clone: !repr.is_null_or_sentinel_niche(),
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: Some(repr),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn result(&mut self, ok: TypeId, err: TypeId) -> TypeId {
+        let id = self.id();
+        let def = self.def();
+        let s_ok = self.interns.intern_str("Ok");
+        let s_err = self.interns.intern_str("Err");
+        let s_0 = self.interns.intern_str("_0");
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![ok, err],
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_ok,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: ok,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: true,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_err,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: err,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(16),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                boundary_kind: BoundaryKind::Result,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: Some(EnumRepr::Tag { fieldless: false }),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn vec(&mut self, elem: TypeId, usize_ty: TypeId, unit_ty: TypeId) -> TypeId {
+        let ptr_ty = self.id();
+        self.insert(TypeDescriptor {
+            id: ptr_ty,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: elem,
+                mutable: true,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ptr_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: Some(PointerForm::Slot),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let inner_ty = self.plain_struct(
+            "RawVecInner",
+            &[("ptr", ptr_ty), ("cap", usize_ty), ("alloc", unit_ty)],
+        );
+        let raw_ty = self.plain_struct("RawVec", &[("inner", inner_ty), ("_marker", unit_ty)]);
+        let id = self.id();
+        let def = self.def();
+        let s_vec = self.interns.intern_str("Vec");
+        let s_buf = self.interns.intern_str("buf");
+        let s_len = self.interns.intern_str("len");
+        let fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_buf),
+                ty: raw_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_len),
+                ty: usize_ty,
+                offset: 8,
+            },
+        ];
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![elem],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_vec,
+                    fields: fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                needs_drop: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                boundary_kind: BoundaryKind::Vec,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields,
+            },
+        })
+    }
+
+    fn string(&mut self, u8_ty: TypeId, usize_ty: TypeId, unit_ty: TypeId) -> TypeId {
+        let vec_u8 = self.vec(u8_ty, usize_ty, unit_ty);
+        let id = self.id();
+        let def = self.def();
+        let s_string = self.interns.intern_str("String");
+        let s_vec = self.interns.intern_str("vec");
+        let fields = vec![FieldDescriptor {
+            key: FieldKey::Name(s_vec),
+            ty: vec_u8,
+            offset: 0,
+        }];
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_string,
+                    fields: fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                needs_drop: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                candidate: RepresentationCandidate::String,
+                allocator: AllocatorIdentity::Global,
+                boundary_kind: BoundaryKind::String,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields,
+            },
+        })
+    }
+
+    fn plain_struct(&mut self, name: &str, fields: &[(&str, TypeId)]) -> TypeId {
+        let id = self.id();
+        let def = self.def();
+        let s_name = self.interns.intern_str(name);
+        let fds: Vec<FieldDescriptor> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, (fname, fty))| FieldDescriptor {
+                key: FieldKey::Name(self.interns.intern_str(fname)),
+                ty: *fty,
+                offset: (i * 4) as u64,
+            })
+            .collect();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_name,
+                    fields: fds.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some((fields.len().max(1) * 4) as u64),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: fds,
+            },
+        })
+    }
+
+    fn tuple(&mut self, elems: Vec<TypeId>) -> TypeId {
+        let id = self.id();
+        let fields: Vec<FieldDescriptor> = elems
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| FieldDescriptor {
+                key: FieldKey::Index(i as u32),
+                ty,
+                offset: (i * 4) as u64,
+            })
+            .collect();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Tuple(elems.clone()),
+            layout: LayoutFacts {
+                size: Some((elems.len().max(1) * 4) as u64),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields,
+            },
+        })
+    }
+
+    fn raw_mut_ptr(&mut self, pointee: TypeId) -> TypeId {
+        let id = self.id();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee,
+                mutable: true,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: Some(PointerForm::Slot),
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn typed_promise(&mut self, inner: TypeId, u32_ty: TypeId) -> TypeId {
+        let promise_ty = self.host_value(u32_ty);
+        let id = self.id();
+        let def = self.def();
+        let name = self.interns.intern_str("TypedPromise");
+        let inner_key = self.interns.intern_str("inner");
+        let field = FieldDescriptor {
+            key: FieldKey::Name(inner_key),
+            ty: promise_ty,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![inner],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                boundary_kind: BoundaryKind::TypedPromise,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: promise_ty,
+                }),
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+
+    fn map_entries(
+        &mut self,
+        variant_name: &str,
+        key_ty: TypeId,
+        val_ty: TypeId,
+        usize_ty: TypeId,
+        unit_ty: TypeId,
+    ) -> TypeId {
+        let pair_ty = self.tuple(vec![key_ty, val_ty]);
+        let vec_ty = self.vec(pair_ty, usize_ty, unit_ty);
+        let id = self.id();
+        let def = self.def();
+        let v_name = self.interns.intern_str(variant_name);
+        let field = FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: vec_ty,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![key_ty, val_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: v_name,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                needs_drop: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                boundary_kind: if variant_name == "JsBTreeMapEntries" {
+                    BoundaryKind::JsBTreeMapEntries
+                } else {
+                    BoundaryKind::JsMapEntries
+                },
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: vec_ty,
+                }),
+                peeled: vec_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+
+    fn std_hash_map(
+        &mut self,
+        key_ty: TypeId,
+        val_ty: TypeId,
+        u64_ty: TypeId,
+        usize_ty: TypeId,
+        unit_ty: TypeId,
+        slot_repr: EnumRepr,
+    ) -> TypeId {
+        let slot_id = self.id();
+        let slot_def = self.def();
+        let s_empty = self.interns.intern_str("Empty");
+        let s_tomb = self.interns.intern_str("Tombstone");
+        let s_occ = self.interns.intern_str("Occupied");
+        let s_hash = self.interns.intern_str("hash");
+        let s_key = self.interns.intern_str("key");
+        let s_val = self.interns.intern_str("value");
+        self.insert(TypeDescriptor {
+            id: slot_id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: slot_def,
+                args: vec![key_ty, val_ty],
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_empty,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_tomb,
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_occ,
+                        fields: vec![
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_hash),
+                                ty: u64_ty,
+                                offset: 0,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_key),
+                                ty: key_ty,
+                                offset: 8,
+                            },
+                            FieldDescriptor {
+                                key: FieldKey::Name(s_val),
+                                ty: val_ty,
+                                offset: 16,
+                            },
+                        ],
+                        logical_discr: 2,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(24),
+                align: Some(8),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: slot_id,
+                unsized_tail: None,
+                enum_repr: Some(slot_repr),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let slots_vec = self.vec(slot_id, usize_ty, unit_ty);
+        let id = self.id();
+        let def = self.def();
+        let s_hm = self.interns.intern_str("HashMap");
+        let s_slots = self.interns.intern_str("slots");
+        let s_len = self.interns.intern_str("len");
+        let s_tombs = self.interns.intern_str("tombstones");
+        let s_hb = self.interns.intern_str("hash_builder");
+        let fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_slots),
+                ty: slots_vec,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_len),
+                ty: usize_ty,
+                offset: 12,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_tombs),
+                ty: usize_ty,
+                offset: 16,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_hb),
+                ty: unit_ty,
+                offset: 20,
+            },
+        ];
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![key_ty, val_ty, unit_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_hm,
+                    fields: fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(24),
+                align: Some(4),
+                sized: true,
+                needs_drop: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                boundary_kind: BoundaryKind::StdHashMap,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields,
+            },
+        })
+    }
+
+    fn mires_js_hash_map(&mut self, key_ty: TypeId, val_ty: TypeId, u32_ty: TypeId) -> TypeId {
+        let raw_map = self.host_value(u32_ty);
+        let id = self.id();
+        let def = self.def();
+        let s_hm = self.interns.intern_str("HashMap");
+        let s_raw = self.interns.intern_str("raw");
+        let field = FieldDescriptor {
+            key: FieldKey::Name(s_raw),
+            ty: raw_map,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![key_ty, val_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_hm,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                boundary_kind: BoundaryKind::HostHashMap,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: raw_map,
+                }),
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+
+    fn box_ty(&mut self, inner: TypeId) -> TypeId {
+        let ptr_ty = self.raw_mut_ptr(inner);
+        let id = self.id();
+        let def = self.def();
+        let s_box = self.interns.intern_str("Box");
+        let field = FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: ptr_ty,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![inner],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_box,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                needs_drop: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                allocator: AllocatorIdentity::Global,
+                boundary_kind: BoundaryKind::Box,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: ptr_ty,
+                }),
+                peeled: ptr_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: Some(PointerForm::Slot),
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+
+    fn set_entries(
+        &mut self,
+        variant_name: &str,
+        elem_ty: TypeId,
+        usize_ty: TypeId,
+        unit_ty: TypeId,
+    ) -> TypeId {
+        let vec_ty = self.vec(elem_ty, usize_ty, unit_ty);
+        let id = self.id();
+        let def = self.def();
+        let v_name = self.interns.intern_str(variant_name);
+        let field = FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: vec_ty,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![elem_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: v_name,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                needs_drop: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                boundary_kind: if variant_name == "JsBTreeSetEntries" {
+                    BoundaryKind::JsBTreeSetEntries
+                } else {
+                    BoundaryKind::JsSetEntries
+                },
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: vec_ty,
+                }),
+                peeled: vec_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+
+    fn std_hash_set(
+        &mut self,
+        elem_ty: TypeId,
+        u64_ty: TypeId,
+        usize_ty: TypeId,
+        unit_ty: TypeId,
+        slot_repr: EnumRepr,
+    ) -> TypeId {
+        let map_ty = self.std_hash_map(elem_ty, unit_ty, u64_ty, usize_ty, unit_ty, slot_repr);
+        let id = self.id();
+        let def = self.def();
+        let s_hs = self.interns.intern_str("HashSet");
+        let s_map = self.interns.intern_str("map");
+        let field = FieldDescriptor {
+            key: FieldKey::Name(s_map),
+            ty: map_ty,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![elem_ty, unit_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_hs,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(24),
+                align: Some(4),
+                sized: true,
+                needs_drop: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                boundary_kind: BoundaryKind::StdHashSet,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+
+    fn mires_js_hash_set(&mut self, elem_ty: TypeId, u32_ty: TypeId) -> TypeId {
+        let raw_map = self.host_value(u32_ty);
+        let id = self.id();
+        let def = self.def();
+        let s_hs = self.interns.intern_str("HashSet");
+        let s_raw = self.interns.intern_str("raw");
+        let field = FieldDescriptor {
+            key: FieldKey::Name(s_raw),
+            ty: raw_map,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: vec![elem_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_hs,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                boundary_kind: BoundaryKind::HostHashSet,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: raw_map,
+                }),
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+}
+
+fn dummy_func(args: Vec<TypeId>, result: TypeId) -> Func {
+    Func {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 1,
+            },
+            instantiation: 1,
+        },
+        sig: Signature {
+            arguments: args.clone(),
+            result,
+            abi: AbiSignature {
+                parameters: args.len() as u16,
+                ..AbiSignature::default()
+            },
+        },
+        params: Vec::new(),
+        values: rcgjs_object::index_vec::IndexVec::new(),
+        cells: rcgjs_object::index_vec::IndexVec::new(),
+        blocks: rcgjs_object::index_vec::IndexVec::new(),
+    }
+}
+
+fn shim_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("runtime")
+        .join("shim.js")
+}
+
+fn run_node_script(script: &str) {
+    let full = format!(
+        "const fs = require('fs');\n\
+         eval(fs.readFileSync({}, 'utf8'));\n\
+         const assert = require('assert');\n\
+         {script}\n",
+        serde_json::to_string(&shim_path().display().to_string()).expect("path json"),
+    );
+    let out = Command::new("node")
+        .arg("-e")
+        .arg(&full)
+        .output()
+        .expect("node executable must be available");
+    assert!(
+        out.status.success(),
+        "node failed:\n--- script ---\n{script}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+}
+
+#[test]
+fn identity_types_emit_zero_wrapper_overhead() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let b = tt.bool_ty();
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let js_val = tt.host_value(u32_ty);
+    let str_ref = tt.str_ref();
+    let point = tt.plain_struct("Point", &[("x", i32_ty), ("y", i32_ty)]);
+    let heap = HeapPlan::default();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: false,
+        fat_str: false,
+    };
+    for ty in [unit, b, i32_ty, js_val, str_ref, point] {
+        assert!(!needs_js_to_rust(&cx, ty));
+        assert!(!needs_rust_to_js(&cx, ty));
+    }
+
+    let func = dummy_func(vec![i32_ty, js_val, str_ref, point], i32_ty);
+    let orig_body = vec![jsast::ret(jsast::id("a"))];
+    let mut body = orig_body.clone();
+    let params = vec![
+        "a".to_owned(),
+        "b".to_owned(),
+        "c".to_owned(),
+        "d".to_owned(),
+    ];
+    let reassigned = wrap_js_export(&cx, &func, &params, &mut body);
+    assert!(reassigned.is_empty());
+    assert_eq!(body, orig_body);
+}
+
+#[test]
+fn option_tagged_and_niche_roundtrip_in_node() {
+    let mut tt = TestTypes::new();
+    let i32_ty = tt.int(true, 32);
+    let opt_tagged = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let opt_niche = tt.option(
+        i32_ty,
+        EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+    let heap = HeapPlan::default();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: false,
+        fat_str: false,
+    };
+
+    // Tagged Option<i32>: JS undefined/null <-> { TAG: "None" }, 42 <-> { TAG: "Some", _0: 42 }
+    let f_tagged = dummy_func(vec![opt_tagged], opt_tagged);
+    let mut body_tagged = vec![
+        jsast::if_(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(jsast::id("x"), "TAG"),
+                jsast::string("Some"),
+            ),
+            vec![jsast::ret(jsast::object_of(vec![
+                ("TAG", jsast::string("Some")),
+                (
+                    "_0",
+                    jsast::binary(
+                        jsast::BinOp::Add,
+                        jsast::member(jsast::id("x"), "_0"),
+                        jsast::num(1),
+                    ),
+                ),
+            ]))],
+        ),
+        jsast::ret(jsast::object_of(vec![("TAG", jsast::string("None"))])),
+    ];
+    wrap_js_export(&cx, &f_tagged, &["x".to_owned()], &mut body_tagged);
+    let decl_tagged = jsast::function("inc_tagged", vec!["x".to_owned()], body_tagged);
+
+    // NullNiche Option<i32>: JS undefined/null <-> null, 42 <-> 42
+    let f_niche = dummy_func(vec![opt_niche], opt_niche);
+    let mut body_niche = vec![
+        jsast::if_(
+            jsast::binary(jsast::BinOp::StrictEq, jsast::id("x"), jsast::null()),
+            vec![jsast::ret(jsast::null())],
+        ),
+        jsast::ret(jsast::binary(
+            jsast::BinOp::Add,
+            jsast::id("x"),
+            jsast::num(10),
+        )),
+    ];
+    wrap_js_export(&cx, &f_niche, &["x".to_owned()], &mut body_niche);
+    let decl_niche = jsast::function("inc_niche", vec!["x".to_owned()], body_niche);
+
+    let js = format!(
+        "{}\n{}\n\
+         assert.strictEqual(inc_tagged(undefined), undefined);\n\
+         assert.strictEqual(inc_tagged(null), undefined);\n\
+         assert.strictEqual(inc_tagged(41), 42);\n\
+         assert.strictEqual(inc_tagged(0), 1);\n\
+         assert.strictEqual(inc_niche(undefined), undefined);\n\
+         assert.strictEqual(inc_niche(null), undefined);\n\
+         assert.strictEqual(inc_niche(5), 15);\n",
+        jsast::stmt_to_string(&decl_tagged),
+        jsast::stmt_to_string(&decl_niche),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn result_ok_and_err_throw_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let bool_ty = tt.bool_ty();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let res_ty = tt.result(str_ty, str_ty);
+
+    let heap = HeapPlan {
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        typed_heap_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    let func = dummy_func(vec![bool_ty, str_ty], res_ty);
+    let mut body = vec![
+        jsast::if_(
+            jsast::id("ok"),
+            vec![jsast::ret(jsast::object_of(vec![
+                ("TAG", jsast::string("Ok")),
+                ("_0", jsast::id("msg")),
+            ]))],
+        ),
+        jsast::ret(jsast::object_of(vec![
+            ("TAG", jsast::string("Err")),
+            ("_0", jsast::id("msg")),
+        ])),
+    ];
+    wrap_js_export(&cx, &func, &["ok".to_owned(), "msg".to_owned()], &mut body);
+    let decl = jsast::function(
+        "check_result",
+        vec!["ok".to_owned(), "msg".to_owned()],
+        body,
+    );
+
+    let js = format!(
+        "{}\n\
+         assert.strictEqual(check_result(true, 'héllo 🚀'), 'héllo 🚀');\n\
+         assert.throws(() => check_result(false, 'boom 💥'), (err) => {{\n\
+           assert.ok(err instanceof Error);\n\
+           assert.strictEqual(err.message, 'boom 💥');\n\
+           return true;\n\
+         }});\n",
+        jsast::stmt_to_string(&decl),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn string_native_and_rawvec_and_bstr_roundtrip_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+
+    let configs = [
+        (
+            "echo_native",
+            HeapPlan {
+                typed_heap_enabled: true,
+                native_string_enabled: true,
+                native_vec_enabled: true,
+                ..HeapPlan::default()
+            },
+            true,
+        ),
+        (
+            "echo_nvec_utf16",
+            HeapPlan {
+                typed_heap_enabled: true,
+                native_string_enabled: false,
+                native_vec_enabled: true,
+                ..HeapPlan::default()
+            },
+            false,
+        ),
+        (
+            "echo_rawvec_utf16",
+            HeapPlan {
+                typed_heap_enabled: false,
+                native_string_enabled: false,
+                native_vec_enabled: false,
+                ..HeapPlan::default()
+            },
+            false,
+        ),
+        (
+            "echo_rawvec_bstr",
+            HeapPlan {
+                typed_heap_enabled: false,
+                native_string_enabled: false,
+                native_vec_enabled: false,
+                ..HeapPlan::default()
+            },
+            true,
+        ),
+    ];
+
+    let mut decls = String::new();
+    let mut checks = String::new();
+    for (name, heap, bstr) in configs {
+        let cx = BoundaryCx {
+            table: &tt.interns.types,
+            interns: &tt.interns,
+            heap: &heap,
+            bstr,
+            fat_str: false,
+        };
+        let func = dummy_func(vec![str_ty], str_ty);
+        let mut body = vec![jsast::ret(jsast::id("s"))];
+        wrap_js_export(&cx, &func, &["s".to_owned()], &mut body);
+        let decl = jsast::function(name, vec!["s".to_owned()], body);
+        decls.push_str(&jsast::stmt_to_string(&decl));
+        decls.push('\n');
+        checks.push_str(&format!(
+            "for (const t of ['', 'ascii', 'café', 'こんにちは🌍']) {{\n\
+               assert.strictEqual({name}(t), t, '{name}: ' + t);\n\
+             }}\n"
+        ));
+    }
+
+    // Also test RawVec dealloc on an incoming String to prove `_register` keeps `_blocks` valid.
+    let raw_heap = HeapPlan::default();
+    let cx_raw = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &raw_heap,
+        bstr: false,
+        fat_str: false,
+    };
+    let f_drop = dummy_func(vec![str_ty], unit);
+    let mut b_drop = vec![
+        jsast::expr_stmt(jsast::rt_call(
+            "dealloc",
+            vec![
+                jsast::member(
+                    jsast::member(
+                        jsast::member(jsast::member(jsast::id("s"), "vec"), "buf"),
+                        "inner",
+                    ),
+                    "ptr",
+                ),
+                jsast::member(jsast::member(jsast::id("s"), "vec"), "len"),
+                jsast::num(1),
+            ],
+        )),
+        jsast::ret_void(),
+    ];
+    wrap_js_export(&cx_raw, &f_drop, &["s".to_owned()], &mut b_drop);
+    decls.push_str(&jsast::stmt_to_string(&jsast::function(
+        "drop_raw_string",
+        vec!["s".to_owned()],
+        b_drop,
+    )));
+    checks.push_str("drop_raw_string('hello world');\n");
+
+    run_node_script(&format!("{decls}\n{checks}"));
+}
+
+#[test]
+fn vec_i32_and_vec_string_native_and_rawvec_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
+    let vec_str = tt.vec(str_ty, usize_ty, unit);
+
+    let native_heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let raw_heap = HeapPlan::default();
+
+    let make_echo = |name: &str, ty: TypeId, heap: &HeapPlan, bstr: bool| -> Stmt {
+        let cx = BoundaryCx {
+            table: &tt.interns.types,
+            interns: &tt.interns,
+            heap,
+            bstr,
+            fat_str: false,
+        };
+        let func = dummy_func(vec![ty], ty);
+        let mut body = vec![jsast::ret(jsast::id("v"))];
+        wrap_js_export(&cx, &func, &["v".to_owned()], &mut body);
+        jsast::function(name, vec!["v".to_owned()], body)
+    };
+
+    let d1 = make_echo("vec_i32_native", vec_i32, &native_heap, true);
+    let d2 = make_echo("vec_i32_raw", vec_i32, &raw_heap, false);
+    let d3 = make_echo("vec_str_native", vec_str, &native_heap, true);
+    let d4 = make_echo("vec_str_raw", vec_str, &raw_heap, false);
+
+    // Also test `&[i32]` slice param conversion.
+    let slice_i32 = tt.slice_ref(i32_ty);
+    let cx_slice = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &native_heap,
+        bstr: false,
+        fat_str: false,
+    };
+    let f_slice = dummy_func(vec![slice_i32], i32_ty);
+    let mut b_slice = vec![jsast::ret(jsast::binary(
+        jsast::BinOp::Add,
+        jsast::member(jsast::id("xs"), "$l"),
+        jsast::index(
+            jsast::member(jsast::id("xs"), "$b"),
+            jsast::member(jsast::id("xs"), "$o"),
+        ),
+    ))];
+    let reassigned = wrap_js_export(&cx_slice, &f_slice, &["xs".to_owned()], &mut b_slice);
+    assert!(reassigned.contains("xs"));
+    let d5 = jsast::function("slice_check", vec!["xs".to_owned()], b_slice);
+
+    let js = format!(
+        "{}\n{}\n{}\n{}\n{}\n\
+         assert.deepStrictEqual(vec_i32_native([]), []);\n\
+         assert.deepStrictEqual(vec_i32_native([1, -2, 3]), [1, -2, 3]);\n\
+         assert.ok(Array.isArray(vec_i32_native([1, 2])));\n\
+         assert.deepStrictEqual(vec_i32_raw([]), []);\n\
+         assert.deepStrictEqual(vec_i32_raw([10, 20, 30]), [10, 20, 30]);\n\
+         assert.deepStrictEqual(vec_str_native(['a', 'héllo', '🦀']), ['a', 'héllo', '🦀']);\n\
+         assert.deepStrictEqual(vec_str_raw(['x', 'über', '']), ['x', 'über', '']);\n\
+         assert.strictEqual(slice_check([100, 200, 300]), 103);\n",
+        jsast::stmt_to_string(&d1),
+        jsast::stmt_to_string(&d2),
+        jsast::stmt_to_string(&d3),
+        jsast::stmt_to_string(&d4),
+        jsast::stmt_to_string(&d5),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn parse_options_struct_with_optional_bools_roundtrip_in_node() {
+    let mut tt = TestTypes::new();
+    let bool_ty = tt.bool_ty();
+    let i32_ty = tt.int(true, 32);
+    let opt_bool = tt.option(bool_ty, EnumRepr::Tag { fieldless: false });
+    let opts_struct = tt.plain_struct("ParseOptions", &[("gfm", opt_bool), ("breaks", opt_bool)]);
+
+    let heap = HeapPlan::default();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: false,
+        fat_str: false,
+    };
+    assert!(needs_js_to_rust(&cx, opts_struct));
+    assert!(needs_rust_to_js(&cx, opts_struct));
+
+    let func = dummy_func(vec![opts_struct], opts_struct);
+    let mut body = vec![jsast::ret(jsast::id("opts"))];
+    wrap_js_export(&cx, &func, &["opts".to_owned()], &mut body);
+    let decl = jsast::function("echo_opts", vec!["opts".to_owned()], body);
+
+    // Also inspect the marshaled Rust shape directly via a helper that reads `.gfm.TAG`.
+    let f_inspect = dummy_func(vec![opts_struct], i32_ty);
+    let mut b_inspect = vec![jsast::ret(jsast::binary(
+        jsast::BinOp::Add,
+        jsast::cond(
+            jsast::binary(
+                jsast::BinOp::And,
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::member(jsast::member(jsast::id("opts"), "gfm"), "TAG"),
+                    jsast::string("Some"),
+                ),
+                jsast::member(jsast::member(jsast::id("opts"), "gfm"), "_0"),
+            ),
+            jsast::num(1),
+            jsast::num(0),
+        ),
+        jsast::cond(
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(jsast::member(jsast::id("opts"), "breaks"), "TAG"),
+                jsast::string("None"),
+            ),
+            jsast::num(10),
+            jsast::num(0),
+        ),
+    ))];
+    wrap_js_export(&cx, &f_inspect, &["opts".to_owned()], &mut b_inspect);
+    let d_inspect = jsast::function("inspect_opts", vec!["opts".to_owned()], b_inspect);
+
+    let js = format!(
+        "{}\n{}\n\
+         assert.deepStrictEqual(echo_opts({{ gfm: true }}), {{ gfm: true, breaks: undefined }});\n\
+         assert.deepStrictEqual(echo_opts({{ gfm: false, breaks: true }}), {{ gfm: false, breaks: true }});\n\
+         assert.deepStrictEqual(echo_opts(undefined), {{ gfm: undefined, breaks: undefined }});\n\
+         assert.strictEqual(inspect_opts({{ gfm: true }}), 11);\n\
+         assert.strictEqual(inspect_opts({{ gfm: false, breaks: false }}), 0);\n",
+        jsast::stmt_to_string(&decl),
+        jsast::stmt_to_string(&d_inspect),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn structured_result_error_and_payload_enum_roundtrip_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let usize_ty = tt.int(false, 32);
+    let bool_ty = tt.bool_ty();
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let opt_bool = tt.option(bool_ty, EnumRepr::Tag { fieldless: false });
+
+    // Structured error `{ message: String, line: i32 }`, plus `Result<(), i32>`.
+    let err_struct = tt.plain_struct("ParseError", &[("message", str_ty), ("line", i32_ty)]);
+    let res_struct_err = tt.result(unit, err_struct);
+    let res_int_err = tt.result(unit, i32_ty);
+
+    // Tagged payload enum `Action { Empty, Rename(String), SetFlag { flag: Option<bool> } }`.
+    let action_id = tt.id();
+    let action_def = tt.def();
+    let s_empty = tt.interns.intern_str("Empty");
+    let s_rename = tt.interns.intern_str("Rename");
+    let s_set_flag = tt.interns.intern_str("SetFlag");
+    let s_0 = tt.interns.intern_str("_0");
+    let s_flag = tt.interns.intern_str("flag");
+    tt.insert(TypeDescriptor {
+        id: action_id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: action_def,
+            args: Vec::new(),
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: s_empty,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_rename,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_0),
+                        ty: str_ty,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_set_flag,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_flag),
+                        ty: opt_bool,
+                        offset: 0,
+                    }],
+                    logical_discr: 2,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(16),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: action_id,
+            unsized_tail: None,
+            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    // SentinelNiche Option<i32>
+    tt.interns.types.set_sentinel_none(Some("$sn".to_owned()));
+    let opt_sentinel = tt.option(
+        i32_ty,
+        EnumRepr::SentinelNiche {
+            none_variant: 0,
+            some_variant: 1,
+            some_field: 0,
+        },
+    );
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    let f_struct_err = dummy_func(vec![bool_ty, err_struct], res_struct_err);
+    let mut b_struct_err = vec![
+        jsast::if_(
+            jsast::id("ok"),
+            vec![jsast::ret(jsast::object_of(vec![
+                ("TAG", jsast::string("Ok")),
+                ("_0", jsast::undefined()),
+            ]))],
+        ),
+        jsast::ret(jsast::object_of(vec![
+            ("TAG", jsast::string("Err")),
+            ("_0", jsast::id("err")),
+        ])),
+    ];
+    wrap_js_export(
+        &cx,
+        &f_struct_err,
+        &["ok".to_owned(), "err".to_owned()],
+        &mut b_struct_err,
+    );
+    let d_struct_err = jsast::function(
+        "check_struct_err",
+        vec!["ok".to_owned(), "err".to_owned()],
+        b_struct_err,
+    );
+
+    let f_int_err = dummy_func(vec![bool_ty, i32_ty], res_int_err);
+    let mut b_int_err = vec![
+        jsast::if_(
+            jsast::id("ok"),
+            vec![jsast::ret(jsast::object_of(vec![
+                ("TAG", jsast::string("Ok")),
+                ("_0", jsast::undefined()),
+            ]))],
+        ),
+        jsast::ret(jsast::object_of(vec![
+            ("TAG", jsast::string("Err")),
+            ("_0", jsast::id("code")),
+        ])),
+    ];
+    wrap_js_export(
+        &cx,
+        &f_int_err,
+        &["ok".to_owned(), "code".to_owned()],
+        &mut b_int_err,
+    );
+    let d_int_err = jsast::function(
+        "check_int_err",
+        vec!["ok".to_owned(), "code".to_owned()],
+        b_int_err,
+    );
+
+    let f_action = dummy_func(vec![action_id], action_id);
+    let mut b_action = vec![jsast::ret(jsast::id("a"))];
+    wrap_js_export(&cx, &f_action, &["a".to_owned()], &mut b_action);
+    let d_action = jsast::function("echo_action", vec!["a".to_owned()], b_action);
+
+    let f_sentinel = dummy_func(vec![opt_sentinel], opt_sentinel);
+    let mut b_sentinel = vec![
+        jsast::if_(
+            jsast::binary(jsast::BinOp::StrictEq, jsast::id("x"), jsast::id("$sn")),
+            vec![jsast::ret(jsast::id("$sn"))],
+        ),
+        jsast::ret(jsast::binary(
+            jsast::BinOp::Add,
+            jsast::id("x"),
+            jsast::num(1),
+        )),
+    ];
+    wrap_js_export(&cx, &f_sentinel, &["x".to_owned()], &mut b_sentinel);
+    let d_sentinel = jsast::function("inc_sentinel", vec!["x".to_owned()], b_sentinel);
+
+    let js = format!(
+        "const $sn = {{}};\n{}\n{}\n{}\n{}\n\
+         assert.strictEqual(check_struct_err(true, {{ message: 'unused', line: 0 }}), undefined);\n\
+         assert.throws(() => check_struct_err(false, {{ message: 'bad token', line: 7 }}), (e) => {{\n\
+           assert.ok(e instanceof Error);\n\
+           assert.strictEqual(e.message, 'bad token');\n\
+           assert.deepStrictEqual(e.cause, {{ message: 'bad token', line: 7 }});\n\
+           return true;\n\
+         }});\n\
+         assert.strictEqual(check_int_err(true, 0), undefined);\n\
+         assert.throws(() => check_int_err(false, 404), (e) => {{\n\
+           assert.ok(e instanceof Error);\n\
+           assert.strictEqual(e.message, '404');\n\
+           assert.strictEqual(e.cause, 404);\n\
+           return true;\n\
+         }});\n\
+         assert.deepStrictEqual(echo_action({{ TAG: 'Empty' }}), {{ TAG: 'Empty' }});\n\
+         assert.deepStrictEqual(echo_action({{ TAG: 'Rename', _0: 'café' }}), {{ TAG: 'Rename', _0: 'café' }});\n\
+         assert.deepStrictEqual(echo_action({{ TAG: 'SetFlag', flag: true }}), {{ TAG: 'SetFlag', flag: true }});\n\
+         assert.deepStrictEqual(echo_action({{ TAG: 'SetFlag' }}), {{ TAG: 'SetFlag', flag: undefined }});\n\
+         assert.strictEqual(inc_sentinel(undefined), undefined);\n\
+         assert.strictEqual(inc_sentinel(null), undefined);\n\
+         assert.strictEqual(inc_sentinel(9), 10);\n",
+        jsast::stmt_to_string(&d_struct_err),
+        jsast::stmt_to_string(&d_int_err),
+        jsast::stmt_to_string(&d_action),
+        jsast::stmt_to_string(&d_sentinel),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn export_out_body_handles_unit_plain_and_result_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let u32_ty = tt.int(false, 32);
+    let i32_ty = tt.int(true, 32);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let res_str = tt.result(str_ty, str_ty);
+    let promise_str = tt.typed_promise(str_ty, u32_ty);
+    let raw_ptr = tt.raw_mut_ptr(i32_ty);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    // TypedPromise and raw *mut T are identity at the JS export boundary.
+    assert!(!needs_rust_to_js(&cx, promise_str));
+    assert!(!needs_js_to_rust(&cx, raw_ptr));
+    assert!(!needs_rust_to_js(&cx, raw_ptr));
+
+    let unit_fn = jsast::function(
+        "out_unit",
+        vec!["$p0".to_owned()],
+        lower_export_out_body(&cx, "$p0", unit),
+    );
+    let str_fn = jsast::function(
+        "out_str",
+        vec!["$p0".to_owned()],
+        lower_export_out_body(&cx, "$p0", str_ty),
+    );
+    let res_fn = jsast::function(
+        "out_res",
+        vec!["$p0".to_owned()],
+        lower_export_out_body(&cx, "$p0", res_str),
+    );
+    let id_fn = jsast::function(
+        "out_i32",
+        vec!["$p0".to_owned()],
+        lower_export_out_body(&cx, "$p0", i32_ty),
+    );
+
+    let js = format!(
+        "{}\n{}\n{}\n{}\n\
+         const mkStr = (s) => {{ const b = __rt.bstr_in(s); return {{ s: b, cap: b.length }}; }};\n\
+         assert.strictEqual(out_unit(123), undefined);\n\
+         assert.strictEqual(out_i32(42), 42);\n\
+         assert.strictEqual(out_str(mkStr('async 🦀')), 'async 🦀');\n\
+         assert.strictEqual(out_res({{ TAG: 'Ok', _0: mkStr('done') }}), 'done');\n\
+         assert.throws(() => out_res({{ TAG: 'Err', _0: mkStr('async fail') }}), (e) => {{\n\
+           assert.ok(e instanceof Error);\n\
+           assert.strictEqual(e.message, 'async fail');\n\
+           return true;\n\
+         }});\n",
+        jsast::stmt_to_string(&unit_fn),
+        jsast::stmt_to_string(&str_fn),
+        jsast::stmt_to_string(&res_fn),
+        jsast::stmt_to_string(&id_fn),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn map_entries_and_hashmap_marshaling_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let u64_ty = tt.int(false, 64);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+
+    let entries_str_i32 = tt.map_entries("JsMapEntries", str_ty, i32_ty, usize_ty, unit);
+    let entries_i32_str = tt.map_entries("JsBTreeMapEntries", i32_ty, str_ty, usize_ty, unit);
+    let hm_str_u32_tag = tt.std_hash_map(
+        str_ty,
+        u32_ty,
+        u64_ty,
+        usize_ty,
+        unit,
+        EnumRepr::Tag { fieldless: false },
+    );
+    let hm_i32_str_int = tt.std_hash_map(
+        i32_ty,
+        str_ty,
+        u64_ty,
+        usize_ty,
+        unit,
+        EnumRepr::IntTag { fieldless: false },
+    );
+    let report_struct = tt.plain_struct("Report", &[("counts", hm_str_u32_tag), ("total", u32_ty)]);
+    let host_hm_str = tt.mires_js_hash_map(str_ty, str_ty, u32_ty);
+    let host_hm_i32 = tt.mires_js_hash_map(i32_ty, i32_ty, u32_ty);
+    let _opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+
+    let native_heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let raw_heap = HeapPlan::default();
+
+    let cx_native = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &native_heap,
+        bstr: true,
+        fat_str: false,
+    };
+    let cx_raw = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &raw_heap,
+        bstr: false,
+        fat_str: false,
+    };
+
+    assert!(needs_js_to_rust(&cx_native, entries_str_i32));
+    assert!(needs_js_to_rust(&cx_native, entries_i32_str));
+    assert!(needs_rust_to_js(&cx_native, hm_str_u32_tag));
+    assert!(!needs_js_to_rust(&cx_native, hm_str_u32_tag));
+    assert!(needs_rust_to_js(&cx_native, report_struct));
+    assert!(needs_rust_to_js(&cx_native, host_hm_str));
+    assert!(needs_rust_to_js(&cx_native, host_hm_i32));
+
+    // 1. JsMapEntries<String, i32> input (native Vec + native String) -> returns raw Vec for inspection
+    let f_in_str = dummy_func(vec![entries_str_i32], unit);
+    let mut b_in_str = vec![jsast::ret(jsast::id("m"))];
+    wrap_js_export(&cx_native, &f_in_str, &["m".to_owned()], &mut b_in_str);
+    let d_in_str = jsast::function("in_str_map_native", vec!["m".to_owned()], b_in_str);
+
+    // 2. JsMapEntries<String, i32> input (RawVec mode)
+    let mut b_in_raw = vec![jsast::ret(jsast::id("m"))];
+    wrap_js_export(&cx_raw, &f_in_str, &["m".to_owned()], &mut b_in_raw);
+    let d_in_raw = jsast::function("in_str_map_raw", vec!["m".to_owned()], b_in_raw);
+
+    // 3. JsBTreeMapEntries<i32, String> input (native Vec)
+    let f_in_i32 = dummy_func(vec![entries_i32_str], unit);
+    let mut b_in_i32 = vec![jsast::ret(jsast::id("m"))];
+    wrap_js_export(&cx_native, &f_in_i32, &["m".to_owned()], &mut b_in_i32);
+    let d_in_i32 = jsast::function("in_i32_map", vec!["m".to_owned()], b_in_i32);
+
+    // 4. mires-std HashMap<String, u32> nested inside Report struct (native Vec + Tag)
+    let f_rep = dummy_func(Vec::new(), report_struct);
+    let mut b_rep = vec![jsast::ret(jsast::id("r"))];
+    wrap_js_export(&cx_native, &f_rep, &[], &mut b_rep);
+    let d_rep = jsast::function("out_report_native", vec!["r".to_owned()], b_rep);
+
+    // 5. mires-std HashMap<i32, String> (RawVec + IntTag)
+    let f_hm_i32 = dummy_func(Vec::new(), hm_i32_str_int);
+    let mut b_hm_i32 = vec![jsast::ret(jsast::id("m"))];
+    wrap_js_export(&cx_raw, &f_hm_i32, &[], &mut b_hm_i32);
+    let d_hm_i32 = jsast::function("out_hm_i32_raw", vec!["m".to_owned()], b_hm_i32);
+
+    // 6. mires_js::collections::HashMap<String, String> & <i32, i32>
+    let f_host_str = dummy_func(Vec::new(), host_hm_str);
+    let mut b_host_str = vec![jsast::ret(jsast::id("m"))];
+    wrap_js_export(&cx_native, &f_host_str, &[], &mut b_host_str);
+    let d_host_str = jsast::function("out_host_hm_str", vec!["m".to_owned()], b_host_str);
+
+    let f_host_i32 = dummy_func(Vec::new(), host_hm_i32);
+    let mut b_host_i32 = vec![jsast::ret(jsast::id("m"))];
+    wrap_js_export(&cx_native, &f_host_i32, &[], &mut b_host_i32);
+    let d_host_i32 = jsast::function("out_host_hm_i32", vec!["m".to_owned()], b_host_i32);
+
+    let js = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}\n{}\n\
+         const mkNStr = (s) => {{ const b = __rt.bstr_in(s); return {{ s: b, cap: b.length }}; }};\n\
+         const mkRawStr = (s) => {{\n\
+           const b = __rt.str_bytes_mut(s);\n\
+           const ptr = b.$l === 0 ? 1 : __rt._register(b.$b, b.$l, false);\n\
+           return {{ vec: {{ buf: {{ inner: {{ ptr, cap: b.$l, alloc: undefined }}, _marker: undefined }}, len: b.$l }} }};\n\
+         }};\n\
+         // JsMapEntries<String, i32> from plain object, JS Map, and null\n\
+         const vObj = in_str_map_native({{ a: 1, 'café': 2 }});\n\
+         assert.strictEqual(vObj.len, 2);\n\
+         assert.strictEqual(__rt.bstr_out(vObj.buf[0][0].s), 'a');\n\
+         assert.strictEqual(vObj.buf[0][1], 1);\n\
+         assert.strictEqual(__rt.bstr_out(vObj.buf[1][0].s), 'café');\n\
+         assert.strictEqual(vObj.buf[1][1], 2);\n\
+         const vMap = in_str_map_native(new Map([['k', 99]]));\n\
+         assert.strictEqual(vMap.len, 1);\n\
+         assert.strictEqual(__rt.bstr_out(vMap.buf[0][0].s), 'k');\n\
+         assert.strictEqual(vMap.buf[0][1], 99);\n\
+         assert.strictEqual(in_str_map_native(undefined).len, 0);\n\
+         const vRaw = in_str_map_raw({{ hi: 7 }});\n\
+         assert.strictEqual(vRaw.len, 1);\n\
+         const rEntry = vRaw.buf.inner.ptr.$b[vRaw.buf.inner.ptr.$o];\n\
+         assert.strictEqual(rEntry[1], 7);\n\
+         // JsBTreeMapEntries<i32, String> from JS Map and entries array\n\
+         const bMap = in_i32_map(new Map([[10, 'ten'], [20, 'twenty']]));\n\
+         assert.strictEqual(bMap.len, 2);\n\
+         assert.strictEqual(bMap.buf[0][0], 10);\n\
+         assert.strictEqual(__rt.bstr_out(bMap.buf[0][1].s), 'ten');\n\
+         const bArr = in_i32_map([[3, 'three']]);\n\
+         assert.strictEqual(bArr.len, 1);\n\
+         assert.strictEqual(bArr.buf[0][0], 3);\n\
+         // Report {{ counts: HashMap<String, u32>, total: u32 }} (native Vec + Tag)\n\
+         const rep = out_report_native({{\n\
+           counts: {{\n\
+             slots: {{ buf: [\n\
+               {{ TAG: 'Empty' }},\n\
+               {{ TAG: 'Occupied', hash: 1n, key: mkNStr('rust'), value: 3 }},\n\
+               {{ TAG: 'Tombstone' }},\n\
+               {{ TAG: 'Occupied', hash: 2n, key: mkNStr('js'), value: 5 }},\n\
+             ], len: 4 }},\n\
+             len: 2, tombstones: 1, hash_builder: undefined\n\
+           }},\n\
+           total: 8\n\
+         }});\n\
+         assert.deepStrictEqual(rep, {{ counts: {{ rust: 3, js: 5 }}, total: 8 }});\n\
+         // Empty HashMap\n\
+         assert.deepStrictEqual(out_report_native({{\n\
+           counts: {{ slots: {{ buf: [], len: 0 }}, len: 0, tombstones: 0, hash_builder: undefined }},\n\
+           total: 0\n\
+         }}), {{ counts: {{}}, total: 0 }});\n\
+         // mires-std HashMap<i32, String> (RawVec + IntTag where Empty=0, Tombstone=1, Occupied=2)\n\
+         const rawSlots = [\n\
+           {{ TAG: 0 }},\n\
+           {{ TAG: 2, hash: 1n, key: 7, value: mkRawStr('seven') }},\n\
+           {{ TAG: 1 }},\n\
+           {{ TAG: 2, hash: 2n, key: 9, value: mkRawStr('nine') }},\n\
+         ];\n\
+         const outMap = out_hm_i32_raw({{\n\
+           slots: {{ buf: {{ inner: {{ ptr: {{ $b: rawSlots, $o: 0 }}, cap: 4, alloc: undefined }}, _marker: undefined }}, len: 4 }},\n\
+           len: 2, tombstones: 1, hash_builder: undefined\n\
+         }});\n\
+         assert.ok(outMap instanceof Map);\n\
+         assert.strictEqual(outMap.size, 2);\n\
+         assert.strictEqual(outMap.get(7), 'seven');\n\
+         assert.strictEqual(outMap.get(9), 'nine');\n\
+         const emptyRawMap = out_hm_i32_raw({{\n\
+           slots: {{ buf: {{ inner: {{ ptr: 8, cap: 0, alloc: undefined }}, _marker: undefined }}, len: 0 }},\n\
+           len: 0, tombstones: 0, hash_builder: undefined\n\
+         }});\n\
+         assert.ok(emptyRawMap instanceof Map && emptyRawMap.size === 0);\n\
+         // mires_js::collections::HashMap<String, String> (with Option<String> Tag in TypeTable)\n\
+         const hostStr = new Map([\n\
+           [__rt.bstr_in('greeting'), {{ value: {{ TAG: 'Some', _0: mkNStr('héllo') }} }}],\n\
+           [__rt.bstr_in('dead'), {{ value: {{ TAG: 'None' }} }}],\n\
+         ]);\n\
+         assert.deepStrictEqual(out_host_hm_str(hostStr), {{ greeting: 'héllo' }});\n\
+         // mires_js::collections::HashMap<i32, i32> (dynamic MapEntry unwrap: Tag + NullNiche)\n\
+         const hostI32 = new Map([\n\
+           [1, {{ value: {{ TAG: 'Some', _0: 100 }} }}],\n\
+           [2, {{ value: 200 }}],\n\
+           [3, {{ value: null }}],\n\
+         ]);\n\
+         const outHostI32 = out_host_hm_i32(hostI32);\n\
+         assert.ok(outHostI32 instanceof Map);\n\
+         assert.strictEqual(outHostI32.size, 2);\n\
+         assert.strictEqual(outHostI32.get(1), 100);\n\
+         assert.strictEqual(outHostI32.get(2), 200);\n",
+        jsast::stmt_to_string(&d_in_str),
+        jsast::stmt_to_string(&d_in_raw),
+        jsast::stmt_to_string(&d_in_i32),
+        jsast::stmt_to_string(&d_rep),
+        jsast::stmt_to_string(&d_hm_i32),
+        jsast::stmt_to_string(&d_host_str),
+        jsast::stmt_to_string(&d_host_i32),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn lower_item_short_circuits_js_export_out_and_collects_rt_refs() {
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{
+        BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, CallSemantic, Callee, Constant,
+        Local, LocalId, LocalRole, Operand, OperandKind, Place, Terminator, Unwind,
+    };
+
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let js_val = tt.host_value(u32_ty);
+    let dummy_callee = tt.interns.intern_str("never_emit_dummy_callee");
+
+    // Dummy MIR body calls `never_emit_dummy_callee` (simulating `ManuallyDrop::new` +
+    // `JsValue::undefined()`). `BodySemantic::JsExportOut` MUST short-circuit before lowering
+    // this MIR so `never_emit_dummy_callee` is absent from both JS and `refs`, while `__rt`
+    // (needed for `bstr_out` / `bytes_str`) IS recorded in `refs`.
+    let body = Body {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 1,
+        },
+        kind: BodyKind::Function {
+            locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                Local {
+                    id: LocalId(0),
+                    role: LocalRole::Return,
+                    ty: js_val,
+                },
+                Local {
+                    id: LocalId(1),
+                    role: LocalRole::Argument,
+                    ty: str_ty,
+                },
+            ]),
+            blocks: rcgjs_object::index_vec::IndexVec::from(vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: unit,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        },
+                        callee: Callee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 100,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: dummy_callee,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: Vec::new(),
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: js_val,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                        host: None,
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+        },
+        semantic: BodySemantic::JsExportOut,
+        signature: Signature {
+            arguments: vec![str_ty],
+            result: js_val,
+            abi: AbiSignature {
+                parameters: 1,
+                inline: rcgjs_object::jir::semantic::InlineHint::Never,
+                ..AbiSignature::default()
+            },
+        },
+    };
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let opts = crate::opts::Opts::default();
+    let name = JsName::new("__mires_export_out$h0123456789abcdef".to_owned());
+    let summary = rcgjs_object::jir::summary::ItemSummary {
+        key: rcgjs_object::jir::summary::SemanticKey {
+            link_name: name.as_str().to_owned(),
+            item: Some(body.item),
+        },
+        body_hash: None,
+        semantic_hash: None,
+        availability: rcgjs_object::jir::summary::Availability::Available,
+        deps: Vec::new(),
+        abi: Some(body.signature.abi),
+        physical: None,
+        kind: rcgjs_object::object::ItemKind::Fn,
+        linkage: rcgjs_object::object::Linkage::internal(),
+        order: None,
+        dts: false,
+        fallback: rcgjs_object::object::BlobRef {
+            offset: 0,
+            clen: 0,
+            ulen: 0,
+        },
+        body: None,
+        origin: None,
+        estimated_bytes: 0,
+        class: rcgjs_object::jir::summary::ItemClass::empty(),
+    };
+    let input = crate::lower::LowerInput {
+        name: &name,
+        body: &body,
+        origins: None,
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        opts: &opts,
+        summary: &summary,
+        items: crate::lower::js::host::EMPTY_ITEMS,
+        drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+        vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+        spills: &[],
+        abi: None,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        bigints: None,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        heap: Some(&heap),
+        nested_clone: crate::lower::NestedClone::default(),
+        fat_str: false,
+        final_lowering: true,
+    };
+    let lowered = crate::lower::lower_item(&input).expect("JsExportOut lowers cleanly");
+    let printed = jsast::stmt_to_string(&lowered.decl);
+    assert!(
+        !printed.contains("never_emit_dummy_callee"),
+        "dummy MIR body must be bypassed:\n{printed}"
+    );
+    assert!(
+        !lowered.refs.contains("never_emit_dummy_callee"),
+        "dummy callee must not appear in refs: {:?}",
+        lowered.refs
+    );
+    assert!(
+        lowered.refs.contains("__rt"),
+        "marshaled return must record `__rt` in refs: {:?}",
+        lowered.refs
+    );
+    assert!(
+        printed.contains("__rt.bstr_out($p0.s)"),
+        "expected native String conversion in body:\n{printed}"
+    );
+}
+
+#[test]
+fn separate_js_export_wrapper_skips_identity_and_wraps_marshaled_signatures() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let usize_ty = tt.int(false, 32);
+    let i32_ty = tt.int(true, 32);
+    let bool_ty = tt.bool_ty();
+    let str_ref = tt.str_ref();
+    let string_ty = tt.string(u8_ty, usize_ty, unit);
+    let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
+    let opt_string = tt.option(string_ty, EnumRepr::Tag { fieldless: false });
+    let res_vec_str = tt.result(vec_i32, string_ty);
+
+    let heap_default = HeapPlan::default();
+    let heap_native = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx_utf16 = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap_default,
+        bstr: false,
+        fat_str: false,
+    };
+    let cx_bstr = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap_native,
+        bstr: true,
+        fat_str: false,
+    };
+
+    // Identity-only signature under UTF-16 emits zero wrapper (None).
+    let id_sig = Signature {
+        arguments: vec![i32_ty, str_ref],
+        result: bool_ty,
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+    };
+    assert!(!needs_js_export_wrapper(&cx_utf16, &id_sig));
+    assert!(build_js_export_wrapper(&cx_utf16, "id_fn", "id_fn$rs", &id_sig, None).is_none());
+
+    // Under `js-str=bytes`, the `&str` parameter requires one thin wrapper with `__rt.bstr_in`.
+    assert!(needs_js_export_wrapper(&cx_bstr, &id_sig));
+    let bstr_id_decl = build_js_export_wrapper(&cx_bstr, "id_fn", "id_fn$rs", &id_sig, None)
+        .expect("bstr wrapper emitted");
+    let bstr_id_js = jsast::stmt_to_string(&bstr_id_decl);
+    assert!(
+        bstr_id_js.contains("function id_fn(a0, a1)"),
+        "{bstr_id_js}"
+    );
+    assert!(
+        bstr_id_js.contains("id_fn$rs(a0, __rt.bstr_in(a1))"),
+        "{bstr_id_js}"
+    );
+
+    // `fn render_markdown(&str) -> String` (npm-markdown shape):
+    // UTF-16 leaves `&str` untouched and converts return `String` via `__rt.bytes_str`.
+    let md_sig = Signature {
+        arguments: vec![str_ref],
+        result: string_ty,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let md_utf16 = jsast::stmt_to_string(
+        &build_js_export_wrapper(
+            &cx_utf16,
+            "render_markdown",
+            "render_markdown$rs",
+            &md_sig,
+            None,
+        )
+        .expect("utf16 wrapper"),
+    );
+    assert!(md_utf16.contains("render_markdown$rs(a0)"), "{md_utf16}");
+    assert!(md_utf16.contains("__rt.bytes_str"), "{md_utf16}");
+
+    // Under `bstr + native_string`, one wrapper does BOTH `bstr_in` and `bstr_out` with zero UTF-16 helpers.
+    let md_bstr = jsast::stmt_to_string(
+        &build_js_export_wrapper(
+            &cx_bstr,
+            "render_markdown",
+            "render_markdown$rs",
+            &md_sig,
+            None,
+        )
+        .expect("bstr wrapper"),
+    );
+    assert!(
+        md_bstr.contains("__rt.bstr_out(render_markdown$rs(__rt.bstr_in(a0)).s)"),
+        "{md_bstr}"
+    );
+    assert!(!md_bstr.contains("str_bytes"), "{md_bstr}");
+    assert!(!md_bstr.contains("bytes_str"), "{md_bstr}");
+
+    // Complex `fn(Option<String>) -> Result<Vec<i32>, String>` wrapper unwraps Ok / throws Err.
+    let complex_sig = Signature {
+        arguments: vec![opt_string],
+        result: res_vec_str,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let complex_js = jsast::stmt_to_string(
+        &build_js_export_wrapper(
+            &cx_bstr,
+            "parse_items",
+            "parse_items$rs",
+            &complex_sig,
+            None,
+        )
+        .expect("complex wrapper"),
+    );
+    assert!(complex_js.contains("parse_items$rs("), "{complex_js}");
+    assert!(complex_js.contains("throw "), "{complex_js}");
+}
+
+#[test]
+fn box_and_recursive_expr_tree_depth_25_roundtrip_in_node() {
+    let mut tt = TestTypes::new();
+    let i32_ty = tt.int(true, 32);
+    let unit_ty = tt.unit();
+    let box_unit = tt.box_ty(unit_ty);
+
+    // Self-recursive `enum ExprTree { Lit(i32), Neg(Box<ExprTree>), Add(Box<ExprTree>, Box<ExprTree>) }`.
+    let expr_id = tt.id();
+    let expr_def = tt.def();
+    let box_expr = tt.box_ty(expr_id);
+    let s_lit = tt.interns.intern_str("Lit");
+    let s_neg = tt.interns.intern_str("Neg");
+    let s_add = tt.interns.intern_str("Add");
+    let s_0 = tt.interns.intern_str("_0");
+    let s_1 = tt.interns.intern_str("_1");
+    tt.insert(TypeDescriptor {
+        id: expr_id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: expr_def,
+            args: Vec::new(),
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: s_lit,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_0),
+                        ty: i32_ty,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_neg,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_0),
+                        ty: box_expr,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: s_add,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: box_expr,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_1),
+                            ty: box_expr,
+                            offset: 4,
+                        },
+                    ],
+                    logical_discr: 2,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(12),
+            align: Some(4),
+            sized: true,
+            needs_drop: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: expr_id,
+            unsized_tail: None,
+            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let sig = Signature {
+        arguments: vec![expr_id],
+        result: expr_id,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let zst_sig = Signature {
+        arguments: vec![box_unit],
+        result: box_unit,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+
+    let mut script = String::new();
+    for (label, typed_heap) in [("typed", true), ("raw", false)] {
+        let heap = HeapPlan {
+            typed_heap_enabled: typed_heap,
+            native_vec_enabled: typed_heap,
+            native_string_enabled: typed_heap,
+            ..HeapPlan::default()
+        };
+        let cx = BoundaryCx {
+            table: &tt.interns.types,
+            interns: &tt.interns,
+            heap: &heap,
+            bstr: typed_heap,
+            fat_str: false,
+        };
+        let mut pool = MarshalPool::new();
+        pool.record_signature(&cx, &sig);
+        pool.record_signature(&cx, &zst_sig);
+        let export_name = format!("roundtrip_{label}");
+        let inner_name = format!("inner_{label}");
+        let decl = build_js_export_wrapper_with_pool(
+            &cx,
+            &export_name,
+            &inner_name,
+            &sig,
+            None,
+            &mut pool,
+        )
+        .expect("recursive ExprTree wrapper emitted");
+        let zst_name = format!("zst_{label}");
+        let zst_inner = format!("zst_inner_{label}");
+        let zst_decl = build_js_export_wrapper_with_pool(
+            &cx, &zst_name, &zst_inner, &zst_sig, None, &mut pool,
+        )
+        .expect("Box<()> wrapper emitted");
+        let helpers = pool.take_helpers();
+        assert!(
+            helpers.iter().any(|(n, _)| n.starts_with("$m_in_")),
+            "expected recursive JS->Rust helper for ExprTree ({label})"
+        );
+        assert!(
+            helpers.iter().any(|(n, _)| n.starts_with("$m_out_")),
+            "expected recursive Rust->JS helper for ExprTree ({label})"
+        );
+        let mut helpers_js = String::new();
+        for (_, h) in &helpers {
+            helpers_js.push_str(&jsast::stmt_to_string(h));
+            helpers_js.push('\n');
+        }
+        script.push_str(&format!(
+            "(() => {{\n\
+             {helpers_js}\n\
+             function {inner_name}(e) {{\n\
+               // Verify internal Box<ExprTree> representation: slot {{$b, $o}} and (in raw mode) _blocks entry.\n\
+               function checkBox(p) {{\n\
+                 assert.strictEqual(typeof p, 'object');\n\
+                 assert.ok(Array.isArray(p.$b));\n\
+                 assert.strictEqual(p.$o, 0);\n\
+                 if (!{typed_heap}) {{\n\
+                   const meta = __rt._blocks.get(p.$b);\n\
+                   assert.ok(meta, 'raw mode Box must be registered in __rt._blocks');\n\
+                   assert.strictEqual(meta.es, 12);\n\
+                   assert.strictEqual(meta.fresh, false);\n\
+                 }}\n\
+               }}\n\
+               let cur = e;\n\
+               let depth = 0;\n\
+               while (cur.TAG !== 'Lit') {{\n\
+                 depth++;\n\
+                 if (cur.TAG === 'Neg') {{ checkBox(cur._0); cur = cur._0.$b[cur._0.$o]; }}\n\
+                 else if (cur.TAG === 'Add') {{ checkBox(cur._0); checkBox(cur._1); cur = cur._1.$b[cur._1.$o]; }}\n\
+               }}\n\
+               assert.strictEqual(depth, 26);\n\
+               return e;\n\
+             }}\n\
+             function {zst_inner}(p) {{ assert.strictEqual(p, 1); return p; }}\n\
+             {}\n\
+             {}\n\
+             let tree = {{ TAG: 'Lit', _0: 7 }};\n\
+             for (let i = 0; i < 26; i++) {{\n\
+               tree = (i % 2 === 0)\n\
+                 ? {{ TAG: 'Neg', _0: tree }}\n\
+                 : {{ TAG: 'Add', _0: {{ TAG: 'Lit', _0: i }}, _1: tree }};\n\
+             }}\n\
+             const out = {export_name}(tree);\n\
+             assert.deepStrictEqual(out, tree);\n\
+             assert.strictEqual({zst_name}(undefined), undefined);\n\
+             }})();\n",
+            jsast::stmt_to_string(&decl),
+            jsast::stmt_to_string(&zst_decl),
+        ));
+    }
+    run_node_script(&script);
+}
+
+#[test]
+fn set_entries_std_hashset_and_host_hashset_roundtrip_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let u32_ty = tt.int(false, 32);
+    let i32_ty = tt.int(true, 32);
+    let u64_ty = tt.int(false, 64);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+
+    let js_set_str = tt.set_entries("JsSetEntries", str_ty, usize_ty, unit);
+    let js_bset_i32 = tt.set_entries("JsBTreeSetEntries", i32_ty, usize_ty, unit);
+    let std_hs_str = tt.std_hash_set(
+        str_ty,
+        u64_ty,
+        usize_ty,
+        unit,
+        EnumRepr::Tag { fieldless: false },
+    );
+    let tag_bag = tt.plain_struct("TagBag", &[("owner", str_ty), ("tags", std_hs_str)]);
+    let host_hs_str = tt.mires_js_hash_set(str_ty, u32_ty);
+
+    let heap_native = HeapPlan {
+        typed_heap_enabled: true,
+        native_vec_enabled: true,
+        native_string_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx_bstr = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap_native,
+        bstr: true,
+        fat_str: false,
+    };
+
+    let set_str_sig = Signature {
+        arguments: vec![js_set_str],
+        result: js_set_str,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let set_i32_sig = Signature {
+        arguments: vec![js_bset_i32],
+        result: js_bset_i32,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let bag_sig = Signature {
+        arguments: Vec::new(),
+        result: tag_bag,
+        abi: AbiSignature::default(),
+    };
+    let host_sig = Signature {
+        arguments: Vec::new(),
+        result: host_hs_str,
+        abi: AbiSignature::default(),
+    };
+
+    let d_str = build_js_export_wrapper(&cx_bstr, "echo_set_str", "id_rs", &set_str_sig, None)
+        .expect("set_str wrapper");
+    let d_i32 = build_js_export_wrapper(&cx_bstr, "echo_set_i32", "id_rs", &set_i32_sig, None)
+        .expect("set_i32 wrapper");
+    let d_bag = build_js_export_wrapper(&cx_bstr, "get_bag", "bag_rs", &bag_sig, None)
+        .expect("bag wrapper");
+    let d_host = build_js_export_wrapper(&cx_bstr, "get_host_set", "host_rs", &host_sig, None)
+        .expect("host_set wrapper");
+
+    let js = format!(
+        "function id_rs(x) {{ return x; }}\n\
+         function bag_rs() {{\n\
+           return {{\n\
+             owner: {{ s: __rt.bstr_in('alice'), cap: 5 }},\n\
+             tags: {{\n\
+               map: {{\n\
+                 slots: {{\n\
+                   buf: [\n\
+                     {{ TAG: 'Empty' }},\n\
+                     {{ TAG: 'Occupied', hash: 1n, key: {{ s: __rt.bstr_in('__proto__'), cap: 9 }}, value: undefined }},\n\
+                     {{ TAG: 'Tombstone' }},\n\
+                     {{ TAG: 'Occupied', hash: 2n, key: {{ s: __rt.bstr_in('rust🦀'), cap: 8 }}, value: undefined }}\n\
+                   ],\n\
+                   len: 4\n\
+                 }},\n\
+                 len: 2, tombstones: 1, hash_builder: undefined\n\
+               }}\n\
+             }}\n\
+           }};\n\
+         }}\n\
+         function host_rs() {{\n\
+           const m = new Map();\n\
+           m.set(__rt.bstr_in('alpha'), true);\n\
+           m.set(__rt.bstr_in('βeta'), true);\n\
+           return m;\n\
+         }}\n\
+         {}\n{}\n{}\n{}\n\
+         const s1 = echo_set_str(new Set(['__proto__', 'hello 🌍']));\n\
+         assert.ok(s1 instanceof Set);\n\
+         assert.deepStrictEqual(Array.from(s1), ['__proto__', 'hello 🌍']);\n\
+         const s1Arr = echo_set_str(['from-array']);\n\
+         assert.deepStrictEqual(Array.from(s1Arr), ['from-array']);\n\
+         assert.strictEqual(echo_set_str(null).size, 0);\n\
+         const s2 = echo_set_i32(new Set([-5, 0, 42]));\n\
+         assert.ok(s2 instanceof Set);\n\
+         assert.deepStrictEqual(Array.from(s2), [-5, 0, 42]);\n\
+         const bag = get_bag();\n\
+         assert.strictEqual(bag.owner, 'alice');\n\
+         assert.ok(bag.tags instanceof Set);\n\
+         assert.deepStrictEqual(Array.from(bag.tags), ['__proto__', 'rust🦀']);\n\
+         const hs = get_host_set();\n\
+         assert.ok(hs instanceof Set);\n\
+         assert.deepStrictEqual(Array.from(hs), ['alpha', 'βeta']);\n",
+        jsast::stmt_to_string(&d_str),
+        jsast::stmt_to_string(&d_i32),
+        jsast::stmt_to_string(&d_bag),
+        jsast::stmt_to_string(&d_host),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn shared_marshal_pool_deduplicates_helpers_across_exports() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let vec_str = tt.vec(str_ty, usize_ty, unit);
+    let user = tt.plain_struct("UserRecord", &[("name", str_ty), ("tags", vec_str)]);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_vec_enabled: true,
+        native_string_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+    let sig = Signature {
+        arguments: vec![user],
+        result: user,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+
+    let mut pool = MarshalPool::new();
+    pool.record_signature(&cx, &sig);
+    pool.record_signature(&cx, &sig);
+    pool.record_signature(&cx, &sig);
+    let w1 = build_js_export_wrapper_with_pool(&cx, "export_a", "id_rs", &sig, None, &mut pool)
+        .expect("export_a");
+    let w2 = build_js_export_wrapper_with_pool(&cx, "export_b", "id_rs", &sig, None, &mut pool)
+        .expect("export_b");
+    let w3 = build_js_export_wrapper_with_pool(&cx, "export_c", "id_rs", &sig, None, &mut pool)
+        .expect("export_c");
+    let helpers = pool.take_helpers();
+    let in_helpers: Vec<_> = helpers
+        .iter()
+        .filter(|(n, _)| n.starts_with("$m_in_"))
+        .collect();
+    let out_helpers: Vec<_> = helpers
+        .iter()
+        .filter(|(n, _)| n.starts_with("$m_out_"))
+        .collect();
+    // `UserRecord` (shared across 3 exports) + `String` (shared across `name` and `tags`) ->
+    // 2 JS->Rust helpers total across all 3 exports; 1 Rust->JS helper (`UserRecord`, since
+    // native `String` Rust->JS is a tiny inline `__rt.bstr_out(v.s)`).
+    assert_eq!(
+        in_helpers.len(),
+        2,
+        "JS->Rust helpers deduplicated across all 3 exports"
+    );
+    assert_eq!(
+        out_helpers.len(),
+        1,
+        "Rust->JS helper deduplicated across all 3 exports"
+    );
+
+    let w1_js = jsast::stmt_to_string(&w1);
+    let w2_js = jsast::stmt_to_string(&w2);
+    let w3_js = jsast::stmt_to_string(&w3);
+    for w_js in [&w1_js, &w2_js, &w3_js] {
+        assert!(w_js.contains("$m_in_0("), "{w_js}");
+        assert!(w_js.contains("$m_out_0("), "{w_js}");
+    }
+
+    let mut script = String::from("function id_rs(x) { return x; }\n");
+    for (_, h) in &helpers {
+        script.push_str(&jsast::stmt_to_string(h));
+        script.push('\n');
+    }
+    script.push_str(&w1_js);
+    script.push('\n');
+    script.push_str(&w2_js);
+    script.push('\n');
+    script.push_str(&w3_js);
+    script.push_str(
+        "\nconst input = { name: 'ada', tags: ['a', 'b'] };\n\
+         assert.deepStrictEqual(export_a(input), input);\n\
+         assert.deepStrictEqual(export_b(input), input);\n\
+         assert.deepStrictEqual(export_c(input), input);\n",
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn marshal_plan_unifies_classification_across_directions_and_modes() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let u64_ty = tt.int(false, 64);
+    let usize_ty = tt.int(false, 32);
+    let str_ref = tt.str_ref();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
+    let slice_i32 = tt.slice_ref(i32_ty);
+    let box_i32 = tt.box_ty(i32_ty);
+    let opt_i32 = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let map_entries = tt.map_entries("JsMapEntries", str_ty, i32_ty, usize_ty, unit);
+    let set_entries = tt.set_entries("JsSetEntries", str_ty, usize_ty, unit);
+    let std_hm = tt.std_hash_map(
+        str_ty,
+        u32_ty,
+        u64_ty,
+        usize_ty,
+        unit,
+        EnumRepr::Tag { fieldless: false },
+    );
+    let std_hs = tt.std_hash_set(
+        str_ty,
+        u64_ty,
+        usize_ty,
+        unit,
+        EnumRepr::Tag { fieldless: false },
+    );
+    let host_hm = tt.mires_js_hash_map(str_ty, i32_ty, u32_ty);
+    let host_hs = tt.mires_js_hash_set(str_ty, u32_ty);
+    let id_struct = tt.plain_struct("Point", &[("x", i32_ty), ("y", i32_ty)]);
+    let conv_struct = tt.plain_struct("Named", &[("name", str_ty), ("id", i32_ty)]);
+    let nested_res_id = tt.result(i32_ty, u32_ty);
+    let nested_res_conv = tt.result(str_ty, i32_ty);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    let in_utf16 = ConvertMode {
+        dir: Dir::JsToRust,
+        convert_str_refs: false,
+    };
+    let in_bstr = ConvertMode {
+        dir: Dir::JsToRust,
+        convert_str_refs: true,
+    };
+    let out_bstr = ConvertMode {
+        dir: Dir::RustToJs,
+        convert_str_refs: true,
+    };
+
+    assert!(classify(&cx, unit, in_utf16).1.is_identity());
+    assert!(classify(&cx, id_struct, in_utf16).1.is_identity());
+    assert!(classify(&cx, str_ref, in_utf16).1.is_identity());
+    assert!(matches!(
+        classify(&cx, str_ref, in_bstr).1,
+        MarshalPlan::StrRef
+    ));
+    assert!(matches!(
+        classify(&cx, str_ty, in_bstr).1,
+        MarshalPlan::String { .. }
+    ));
+    assert!(matches!(
+        classify(&cx, vec_i32, in_bstr).1,
+        MarshalPlan::Vec { .. }
+    ));
+    assert!(matches!(
+        classify(&cx, slice_i32, in_bstr).1,
+        MarshalPlan::Slice { .. }
+    ));
+    assert!(matches!(
+        classify(&cx, box_i32, in_bstr).1,
+        MarshalPlan::Box(_)
+    ));
+    assert!(matches!(
+        classify(&cx, opt_i32, in_bstr).1,
+        MarshalPlan::Option(_)
+    ));
+    assert!(matches!(
+        classify(&cx, map_entries, in_bstr).1,
+        MarshalPlan::MapEntries(_)
+    ));
+    assert!(matches!(
+        classify(&cx, set_entries, in_bstr).1,
+        MarshalPlan::SetEntries(_)
+    ));
+    // Rust→JS-only maps/sets are Identity in JsToRust and active in RustToJs.
+    for ty in [std_hm, std_hs, host_hm, host_hs] {
+        assert!(classify(&cx, ty, in_bstr).1.is_identity());
+    }
+    assert!(matches!(
+        classify(&cx, std_hm, out_bstr).1,
+        MarshalPlan::StdHashMap(_)
+    ));
+    assert!(matches!(
+        classify(&cx, std_hs, out_bstr).1,
+        MarshalPlan::StdHashSet(_)
+    ));
+    assert!(matches!(
+        classify(&cx, host_hm, out_bstr).1,
+        MarshalPlan::HostHashMap(_)
+    ));
+    assert!(matches!(
+        classify(&cx, host_hs, out_bstr).1,
+        MarshalPlan::HostHashSet(_)
+    ));
+    assert!(matches!(
+        classify(&cx, conv_struct, in_bstr).1,
+        MarshalPlan::Struct { .. }
+    ));
+    // Non-top-level Result<T, E> falls through to Enum classification.
+    assert!(classify(&cx, nested_res_id, in_bstr).1.is_identity());
+    assert!(matches!(
+        classify(&cx, nested_res_conv, in_bstr).1,
+        MarshalPlan::EnumTagged { .. }
+    ));
+    // Top-level ReturnPlan always captures Result<T, E> even when payloads are identity.
+    assert!(matches!(
+        classify_return(&cx, nested_res_id),
+        ReturnPlan::Result(_)
+    ));
+    assert!(matches!(classify_return(&cx, unit), ReturnPlan::Zst));
+    assert!(matches!(classify_return(&cx, str_ty), ReturnPlan::Value(_)));
+
+    // Verify hoisting policy matches native_string / typed_heap settings.
+    assert!(classify(&cx, str_ty, in_bstr)
+        .1
+        .is_worth_hoisting(&cx, Dir::JsToRust));
+    assert!(!classify(&cx, str_ty, out_bstr)
+        .1
+        .is_worth_hoisting(&cx, Dir::RustToJs));
+    assert!(!classify(&cx, box_i32, in_bstr)
+        .1
+        .is_worth_hoisting(&cx, Dir::JsToRust));
+    assert!(!classify(&cx, opt_i32, in_bstr)
+        .1
+        .is_worth_hoisting(&cx, Dir::JsToRust));
+}

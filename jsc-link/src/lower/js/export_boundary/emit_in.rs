@@ -1,0 +1,560 @@
+//! JS → Rust value marshaling driven exhaustively by [`MarshalPlan`].
+
+use rcgjs_object::jir::types::{AllocatorIdentity, FieldDescriptor, TypeId};
+use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
+
+use super::classify::{
+    field_key_str, is_str_ref_ty, is_string_key_ty, raw_vec_layout, string_vec_field, BoxInfo, Dir,
+    MapEntriesInfo, MarshalPlan, OptionInfo, SetEntriesInfo,
+};
+use super::helpers::MarshalEmitter;
+use crate::lower::js::ast_util::TA_CTORS;
+use crate::lower::js::value;
+
+/// Precomputed element layout facts for native `Vec<T, Global>` JS→Rust conversion.
+struct NativeVecElem {
+    elem_ty: TypeId,
+    is_zst: bool,
+    elem_needs: bool,
+    ta_kind: Option<u8>,
+    tracked: bool,
+}
+
+impl MarshalEmitter<'_, '_> {
+    pub(super) fn js_to_rust_plan(&mut self, expr: Expr, plan: &MarshalPlan<'_>) -> Expr {
+        match plan {
+            MarshalPlan::Identity
+            | MarshalPlan::StdHashMap(_)
+            | MarshalPlan::StdHashSet(_)
+            | MarshalPlan::HostHashMap(_)
+            | MarshalPlan::HostHashSet(_) => expr,
+            MarshalPlan::StrRef => self.cx.str_ref_in(expr),
+            MarshalPlan::String { ty } => self.string_js_to_rust(expr, *ty),
+            MarshalPlan::Vec {
+                ty,
+                elem_ty,
+                is_global,
+            } => self.vec_js_to_rust(expr, *ty, *elem_ty, *is_global),
+            MarshalPlan::Box(info) => self.box_js_to_rust(expr, info),
+            MarshalPlan::Option(opt) => self.option_js_to_rust(expr, opt),
+            MarshalPlan::Slice { elem_ty } => self.slice_js_to_rust(expr, *elem_ty),
+            MarshalPlan::MapEntries(info) => self.map_entries_js_to_rust(expr, info),
+            MarshalPlan::SetEntries(info) => self.set_entries_js_to_rust(expr, info),
+            MarshalPlan::Tuple(elems) => self.tuple_convert(expr, elems, Dir::JsToRust),
+            MarshalPlan::Array { elem_ty } => self.array_convert(expr, *elem_ty, Dir::JsToRust),
+            MarshalPlan::Struct { fields } => self.struct_js_to_rust(expr, fields),
+            MarshalPlan::EnumNiche { repr, payload_ty } => {
+                self.enum_niche_convert(expr, *repr, *payload_ty, Dir::JsToRust)
+            }
+            MarshalPlan::EnumTagged { ty, repr, variants } => {
+                self.enum_tagged_convert(expr, *ty, *repr, variants, Dir::JsToRust)
+            }
+        }
+    }
+
+    fn box_js_to_rust(&mut self, expr: Expr, info: &BoxInfo) -> Expr {
+        if info.is_zst {
+            return jsast::num(info.elem_align as f64);
+        }
+        let val = self.js_to_rust(expr, info.inner_ty);
+        let peeled_inner = self.cx.table.peeled(info.inner_ty);
+        let is_indirect = self.cx.table.is_indirect(peeled_inner);
+        let tracked = self
+            .cx
+            .heap
+            .needs_box_tracking(self.cx.table, info.inner_ty)
+            && is_indirect
+            && value::is_slot_pointee(self.cx.table, peeled_inner);
+        if self.cx.heap.typed_heap_enabled {
+            if tracked {
+                jsast::rt_call("t_box_new_tracked", vec![val])
+            } else {
+                rcgjs_object::ptr::slot(jsast::array(vec![val]), jsast::num(0))
+            }
+        } else {
+            let x_name = self.fresh("x");
+            let x_id = jsast::id(x_name.clone());
+            let b_name = self.fresh("b");
+            let b_id = jsast::id(b_name.clone());
+            let p_name = self.fresh("p");
+            let p_id = jsast::id(p_name.clone());
+            let m_name = self.fresh("m");
+            let m_id = jsast::id(m_name.clone());
+            let mut stmts = vec![
+                jsast::const_(b_name, jsast::array(vec![x_id.clone()])),
+                jsast::const_(
+                    p_name,
+                    jsast::rt_call(
+                        "_register",
+                        vec![
+                            b_id.clone(),
+                            jsast::num(info.elem_size as f64),
+                            jsast::boolean(false),
+                        ],
+                    ),
+                ),
+                jsast::const_(
+                    m_name,
+                    jsast::method_call(
+                        jsast::member(jsast::id("__rt"), "_blocks"),
+                        "get",
+                        vec![b_id],
+                    ),
+                ),
+            ];
+            if info.elem_size != 1 {
+                stmts.push(jsast::assign_stmt(
+                    jsast::member(m_id.clone(), "es"),
+                    jsast::num(info.elem_size as f64),
+                ));
+            } else if is_indirect {
+                stmts.push(jsast::assign_stmt(
+                    jsast::member(m_id.clone(), "ind1"),
+                    jsast::boolean(true),
+                ));
+            }
+            stmts.push(jsast::assign_stmt(
+                jsast::member(m_id, "fresh"),
+                jsast::boolean(false),
+            ));
+            if tracked {
+                let cond = jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::And,
+                        jsast::binary(BinOp::StrictNe, x_id.clone(), jsast::null()),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(UnOp::TypeOf, x_id.clone()),
+                            jsast::string("object"),
+                        ),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::member(jsast::id("__rt"), "_boxes"),
+                        jsast::null(),
+                    ),
+                );
+                stmts.push(jsast::if_(
+                    cond,
+                    vec![jsast::expr_stmt(jsast::method_call(
+                        jsast::member(jsast::id("__rt"), "_boxes"),
+                        "set",
+                        vec![x_id, p_id.clone()],
+                    ))],
+                ));
+            }
+            stmts.push(jsast::ret(p_id));
+            jsast::call(jsast::arrow_block(vec![x_name], stmts), vec![val])
+        }
+    }
+
+    fn option_js_to_rust(&mut self, expr: Expr, opt: &OptionInfo) -> Expr {
+        let Some(rust_none) = value::enum_value(
+            self.cx.table,
+            self.cx.interns,
+            opt.ty,
+            opt.none_idx,
+            Vec::new(),
+        ) else {
+            return expr;
+        };
+        self.bind_once(expr, "o", |this, v| {
+            let inner = if this.cx.table.is_zst(opt.inner_ty) {
+                jsast::undefined()
+            } else {
+                this.js_to_rust(v.clone(), opt.inner_ty)
+            };
+            let field_key = field_key_str(this.cx.interns, opt.some_field_key)
+                .unwrap_or_else(|| "_0".to_owned());
+            let Some(rust_some) = value::enum_value(
+                this.cx.table,
+                this.cx.interns,
+                opt.ty,
+                opt.some_idx,
+                vec![(field_key, inner)],
+            ) else {
+                return v;
+            };
+            let is_nullish = jsast::binary(BinOp::Eq, v, jsast::null());
+            jsast::cond(is_nullish, rust_none, rust_some)
+        })
+    }
+
+    fn string_js_to_rust(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
+        if self.cx.heap.native_string_enabled {
+            let s_name = self.fresh("s");
+            let s_id = jsast::id(s_name.clone());
+            let encoded = jsast::rt_call("bstr_in", vec![expr]);
+            let obj = jsast::object_of(vec![
+                ("s", s_id.clone()),
+                ("cap", jsast::member(s_id, "length")),
+            ]);
+            return jsast::call(jsast::arrow(vec![s_name], obj), vec![encoded]);
+        }
+
+        let (vec_key, vec_ty_opt, str_extras) =
+            string_vec_field(self.cx.table, self.cx.interns, str_ty);
+        let wrap_string = |vec_expr: Expr| {
+            let mut entries = vec![(vec_key.clone(), vec_expr)];
+            for key in &str_extras {
+                entries.push((key.clone(), jsast::undefined()));
+            }
+            jsast::object(entries)
+        };
+
+        let bytes_call = if self.cx.bstr {
+            jsast::rt_call(
+                "bstr_bytes_mut",
+                vec![jsast::rt_call("bstr_in", vec![expr])],
+            )
+        } else {
+            jsast::rt_call("str_bytes_mut", vec![expr])
+        };
+
+        let use_native_vec = self.cx.heap.native_vec_enabled
+            && vec_ty_opt.is_none_or(|vt| {
+                self.cx
+                    .table
+                    .get(self.cx.table.peeled(vt))
+                    .is_none_or(|d| d.meta.allocator != AllocatorIdentity::Custom)
+            });
+
+        let b_name = self.fresh("b");
+        let b_id = jsast::id(b_name.clone());
+        let vec_expr = if use_native_vec {
+            let buf_expr = if self.cx.bstr {
+                // `bstr_bytes_mut` already returns a fresh `Uint8Array`.
+                jsast::member(b_id.clone(), rcgjs_object::ptr::BUF)
+            } else {
+                // `str_bytes_mut` returns a fresh plain JS `Array`; native `Vec<u8>` uses `Uint8Array`.
+                jsast::new(
+                    jsast::id("Uint8Array"),
+                    vec![jsast::member(b_id.clone(), rcgjs_object::ptr::BUF)],
+                )
+            };
+            jsast::object_of(vec![
+                ("buf", buf_expr),
+                ("len", jsast::member(b_id, rcgjs_object::ptr::LEN)),
+            ])
+        } else {
+            let layout = vec_ty_opt.map_or_else(
+                || raw_vec_layout(self.cx.table, self.cx.interns, str_ty),
+                |vt| raw_vec_layout(self.cx.table, self.cx.interns, vt),
+            );
+            let len_expr = jsast::member(b_id.clone(), rcgjs_object::ptr::LEN);
+            let buf_expr = if self.cx.bstr && !self.cx.heap.typed_heap_enabled {
+                // RawVec debug `realloc` sets `active.length`, which requires a plain JS `Array`.
+                jsast::method_call(
+                    jsast::id("Array"),
+                    "from",
+                    vec![jsast::member(b_id, rcgjs_object::ptr::BUF)],
+                )
+            } else {
+                jsast::member(b_id, rcgjs_object::ptr::BUF)
+            };
+            let non_empty_ptr = if self.cx.heap.typed_heap_enabled {
+                rcgjs_object::ptr::slot(buf_expr, jsast::num(0))
+            } else {
+                jsast::rt_call(
+                    "_register",
+                    vec![buf_expr, len_expr.clone(), jsast::boolean(false)],
+                )
+            };
+            let ptr_expr = jsast::cond(
+                jsast::binary(BinOp::StrictEq, len_expr.clone(), jsast::num(0)),
+                jsast::num(1),
+                non_empty_ptr,
+            );
+            layout.build_object(ptr_expr, len_expr.clone(), len_expr)
+        };
+        jsast::call(
+            jsast::arrow(vec![b_name], wrap_string(vec_expr)),
+            vec![bytes_call],
+        )
+    }
+
+    fn vec_js_to_rust(
+        &mut self,
+        expr: Expr,
+        vec_ty: TypeId,
+        elem_ty: TypeId,
+        is_global: bool,
+    ) -> Expr {
+        let elem_desc = self.cx.table.get(elem_ty);
+        let is_zst = elem_desc.is_some_and(|d| d.layout.zst);
+        let elem_size = elem_desc.and_then(|d| d.layout.size).unwrap_or(1).max(1);
+        let elem_align = elem_desc.and_then(|d| d.layout.align).unwrap_or(1).max(1);
+        let elem_needs = !is_zst && self.needs_js_to_rust_value(elem_ty);
+        let ta_kind = if is_zst {
+            None
+        } else {
+            crate::analysis::heap::native_vec_ta_kind(self.cx.table, elem_ty)
+        };
+        let peeled_elem = self.cx.table.peeled(elem_ty);
+        let tracked = !is_zst
+            && ta_kind.is_none()
+            && self.cx.heap.needs_box_tracking(self.cx.table, elem_ty)
+            && self.cx.table.is_indirect(peeled_elem)
+            && value::is_slot_pointee(self.cx.table, peeled_elem);
+
+        let elem_info = NativeVecElem {
+            elem_ty,
+            is_zst,
+            elem_needs,
+            ta_kind,
+            tracked,
+        };
+        if self.cx.heap.native_vec_enabled && is_global {
+            return self.native_vec_js_to_rust(expr, elem_info);
+        }
+
+        let layout = raw_vec_layout(self.cx.table, self.cx.interns, vec_ty);
+        let a_name = self.fresh("a");
+        let n_name = self.fresh("n");
+        let a_id = jsast::id(a_name.clone());
+        let n_id = jsast::id(n_name.clone());
+        let mut stmts = vec![jsast::const_(n_name, jsast::member(a_id.clone(), "length"))];
+        if is_zst {
+            stmts.push(jsast::ret(layout.build_object(
+                jsast::num(elem_align as f64),
+                jsast::num(0),
+                n_id,
+            )));
+            return jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr]);
+        }
+
+        let p_name = self.fresh("p");
+        let p_id = jsast::id(p_name.clone());
+        stmts.push(jsast::let_(p_name, jsast::num(elem_align as f64)));
+
+        let b_name = self.fresh("b");
+        let b_id = jsast::id(b_name.clone());
+        let mut init_stmts = Vec::new();
+        let buf_init = if elem_needs {
+            let e_name = self.fresh("e");
+            let converted = self.js_to_rust(jsast::id(e_name.clone()), elem_ty);
+            let mapped =
+                jsast::method_call(a_id, "map", vec![jsast::arrow(vec![e_name], converted)]);
+            if self.cx.heap.typed_heap_enabled {
+                if let Some(k) = ta_kind {
+                    jsast::new(jsast::id(TA_CTORS[k as usize]), vec![mapped])
+                } else {
+                    mapped
+                }
+            } else {
+                mapped
+            }
+        } else if self.cx.heap.typed_heap_enabled {
+            if let Some(k) = ta_kind {
+                jsast::new(jsast::id(TA_CTORS[k as usize]), vec![a_id])
+            } else {
+                jsast::method_call(a_id, "slice", Vec::new())
+            }
+        } else {
+            jsast::method_call(jsast::id("Array"), "from", vec![a_id])
+        };
+        init_stmts.push(jsast::const_(b_name, buf_init));
+        if tracked {
+            init_stmts.push(jsast::expr_stmt(jsast::rt_call(
+                "nv_box_track_arr",
+                vec![b_id.clone()],
+            )));
+        }
+        if self.cx.heap.typed_heap_enabled {
+            init_stmts.push(jsast::assign_stmt(
+                p_id.clone(),
+                rcgjs_object::ptr::slot(b_id, jsast::num(0)),
+            ));
+        } else {
+            let total_bytes = if elem_size == 1 {
+                n_id.clone()
+            } else {
+                jsast::binary(BinOp::Mul, n_id.clone(), jsast::num(elem_size as f64))
+            };
+            init_stmts.push(jsast::assign_stmt(
+                p_id.clone(),
+                jsast::rt_call(
+                    "_register",
+                    vec![b_id.clone(), total_bytes, jsast::boolean(false)],
+                ),
+            ));
+            let m_name = self.fresh("m");
+            let m_id = jsast::id(m_name.clone());
+            init_stmts.push(jsast::const_(
+                m_name,
+                jsast::method_call(
+                    jsast::member(jsast::id("__rt"), "_blocks"),
+                    "get",
+                    vec![b_id],
+                ),
+            ));
+            if elem_size != 1 {
+                init_stmts.push(jsast::assign_stmt(
+                    jsast::member(m_id.clone(), "es"),
+                    jsast::num(elem_size as f64),
+                ));
+            }
+            init_stmts.push(jsast::assign_stmt(
+                jsast::member(m_id, "fresh"),
+                jsast::boolean(false),
+            ));
+        }
+        stmts.push(jsast::if_(
+            jsast::binary(BinOp::Gt, n_id.clone(), jsast::num(0)),
+            init_stmts,
+        ));
+        stmts.push(jsast::ret(layout.build_object(p_id, n_id.clone(), n_id)));
+        jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr])
+    }
+
+    fn native_vec_js_to_rust(&mut self, expr: Expr, info: NativeVecElem) -> Expr {
+        self.bind_once(expr, "a", |this, a| {
+            if info.is_zst {
+                return jsast::object_of(vec![
+                    ("buf", jsast::undefined()),
+                    ("len", jsast::member(a, "length")),
+                ]);
+            }
+            let len = jsast::member(a.clone(), "length");
+            let mapped = if info.elem_needs {
+                let e_name = this.fresh("e");
+                let converted = this.js_to_rust(jsast::id(e_name.clone()), info.elem_ty);
+                jsast::method_call(a, "map", vec![jsast::arrow(vec![e_name], converted)])
+            } else if info.ta_kind.is_some() {
+                a
+            } else {
+                jsast::method_call(a, "slice", Vec::new())
+            };
+            let mut buf = match info.ta_kind {
+                Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![mapped]),
+                None => mapped,
+            };
+            if info.tracked {
+                buf = jsast::rt_call("nv_box_track_arr", vec![buf]);
+            }
+            jsast::object_of(vec![("buf", buf), ("len", len)])
+        })
+    }
+
+    fn map_entries_js_to_rust(&mut self, expr: Expr, info: &MapEntriesInfo) -> Expr {
+        let string_key = is_string_key_ty(self.cx.table, info.key_ty);
+        let key_is_bstr_str = self.cx.converts_str_refs()
+            && !self.convert_str_refs
+            && is_str_ref_ty(self.cx.table, info.key_ty);
+        let entries_expr = self.bind_once(expr, "m", |_, v| {
+            let is_map = jsast::method_call(
+                jsast::member(jsast::id("Map"), "prototype"),
+                "isPrototypeOf",
+                vec![v.clone()],
+            );
+            let from_map = jsast::method_call(
+                jsast::id("Array"),
+                "from",
+                vec![jsast::method_call(v.clone(), "entries", Vec::new())],
+            );
+            let is_nullish = jsast::binary(BinOp::Eq, v.clone(), jsast::null());
+            let fallback = if string_key {
+                let safe_obj = jsast::cond(is_nullish, jsast::object(Vec::new()), v);
+                jsast::method_call(jsast::id("Object"), "entries", vec![safe_obj])
+            } else {
+                let safe_iter = jsast::cond(is_nullish, jsast::array(Vec::new()), v);
+                jsast::method_call(jsast::id("Array"), "from", vec![safe_iter])
+            };
+            jsast::cond(is_map, from_map, fallback)
+        });
+        let entries_expr = if key_is_bstr_str {
+            let p_name = self.fresh("p");
+            let p_id = jsast::id(p_name.clone());
+            let k_conv = self
+                .cx
+                .str_ref_in(jsast::index(p_id.clone(), jsast::num(0)));
+            let pair = jsast::array(vec![k_conv, jsast::index(p_id, jsast::num(1))]);
+            jsast::method_call(entries_expr, "map", vec![jsast::arrow(vec![p_name], pair)])
+        } else {
+            entries_expr
+        };
+        self.vec_js_to_rust(entries_expr, info.vec_ty, info.pair_ty, info.is_global)
+    }
+
+    fn set_entries_js_to_rust(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
+        let elem_is_bstr_str = self.cx.converts_str_refs()
+            && !self.convert_str_refs
+            && is_str_ref_ty(self.cx.table, info.elem_ty);
+        let items_expr = self.bind_once(expr, "s", |_, v| {
+            let is_nullish = jsast::binary(BinOp::Eq, v.clone(), jsast::null());
+            jsast::cond(
+                is_nullish,
+                jsast::array(Vec::new()),
+                jsast::method_call(jsast::id("Array"), "from", vec![v]),
+            )
+        });
+        let items_expr = if elem_is_bstr_str {
+            let e_name = self.fresh("e");
+            let e_id = jsast::id(e_name.clone());
+            jsast::method_call(
+                items_expr,
+                "map",
+                vec![jsast::arrow(vec![e_name], self.cx.str_ref_in(e_id))],
+            )
+        } else {
+            items_expr
+        };
+        self.vec_js_to_rust(items_expr, info.vec_ty, info.elem_ty, info.is_global)
+    }
+
+    fn slice_js_to_rust(&mut self, expr: Expr, elem_ty: TypeId) -> Expr {
+        let is_zst = self.cx.table.is_zst(elem_ty);
+        let elem_needs = !is_zst && self.needs_js_to_rust_value(elem_ty);
+        self.bind_once(expr, "a", |this, a| {
+            let len = jsast::member(a.clone(), "length");
+            let buf = if is_zst {
+                jsast::undefined()
+            } else if elem_needs {
+                let e_name = this.fresh("e");
+                let converted = this.js_to_rust(jsast::id(e_name.clone()), elem_ty);
+                jsast::method_call(a, "map", vec![jsast::arrow(vec![e_name], converted)])
+            } else {
+                a
+            };
+            rcgjs_object::ptr::fat_slice(buf, jsast::num(0), len)
+        })
+    }
+
+    fn struct_js_to_rust(&mut self, expr: Expr, fields: &[FieldDescriptor]) -> Expr {
+        let in_name = self.fresh("in");
+        let in_id = jsast::id(in_name.clone());
+        let v_name = self.fresh("st");
+        let v_id = jsast::id(v_name.clone());
+        let mut entries = Vec::with_capacity(fields.len());
+        for field in fields {
+            let Some(key) = field_key_str(self.cx.interns, field.key) else {
+                continue;
+            };
+            let val = if self.cx.table.is_zst(field.ty) {
+                jsast::undefined()
+            } else {
+                let raw = jsast::member(v_id.clone(), key.clone());
+                self.js_to_rust(raw, field.ty)
+            };
+            entries.push((key, val));
+        }
+        // Default `null`/`undefined` options objects to `{}` so omitted optional properties become
+        // `None` rather than throwing a `TypeError` on property read.
+        let safe_obj = jsast::cond(
+            jsast::binary(BinOp::Eq, in_id.clone(), jsast::null()),
+            jsast::object(Vec::new()),
+            in_id,
+        );
+        jsast::call(
+            jsast::arrow_block(
+                vec![in_name],
+                vec![
+                    jsast::const_(v_name, safe_obj),
+                    jsast::ret(jsast::object(entries)),
+                ],
+            ),
+            vec![expr],
+        )
+    }
+}

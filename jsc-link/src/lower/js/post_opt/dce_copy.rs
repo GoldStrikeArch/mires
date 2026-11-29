@@ -6,117 +6,16 @@ use std::collections::{HashMap, HashSet};
 use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
 
 use super::super::ast_util::{
-    collect_written_idents_expr, collect_written_idents_stmt, collect_written_idents_stmts,
-    count_ident_reads_expr, count_ident_reads_stmts, expr_has_side_effect,
-    stmts_definitely_diverge, subst_ident_stmts, visit_local_blocks_mut,
+    alloc_fresh_local, collect_written_idents_expr, collect_written_idents_stmt,
+    collect_written_idents_stmts, count_ident_reads_expr, count_ident_reads_stmts,
+    expr_has_side_effect, scan_local_rw_usage, stmts_definitely_diverge, subst_ident_stmts,
+    visit_local_blocks_mut,
 };
-use super::alloc_fresh_local;
 use super::fold::{fold_expr, fold_lvalue_expr, fold_stmt_list, is_pure_index_expr, SimpleLit};
 
 // =============================================================================================
 // Single-assign literal propagation & straight-line constant propagation
 // =============================================================================================
-
-#[derive(Default)]
-pub(super) struct LocalConstUsage {
-    pub(super) writes: usize,
-    pub(super) reads: usize,
-    pub(super) in_closure: bool,
-}
-
-pub(super) fn scan_const_usage_stmts(
-    stmts: &[Stmt],
-    locals: &HashSet<String>,
-    usage: &mut HashMap<String, LocalConstUsage>,
-) {
-    struct Scan<'a> {
-        locals: &'a HashSet<String>,
-        usage: &'a mut HashMap<String, LocalConstUsage>,
-        in_closure: bool,
-    }
-    impl Visit for Scan<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt {
-                Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
-                    if self.locals.contains(n) {
-                        let u = self.usage.entry(n.clone()).or_default();
-                        u.writes += 1;
-                        u.in_closure |= self.in_closure;
-                    }
-                    self.visit_expr(e);
-                }
-                Stmt::Lets(decls) => {
-                    for (n, init) in decls {
-                        if let Some(e) = init {
-                            if self.locals.contains(n) {
-                                let u = self.usage.entry(n.clone()).or_default();
-                                u.writes += 1;
-                                u.in_closure |= self.in_closure;
-                            }
-                            self.visit_expr(e);
-                        }
-                    }
-                }
-                Stmt::FunctionDecl { body, .. } => {
-                    let prev = self.in_closure;
-                    self.in_closure = true;
-                    self.visit_stmts(body);
-                    self.in_closure = prev;
-                }
-                _ => jsast::walk_stmt(self, stmt),
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Ident(n) => {
-                    if self.locals.contains(n) {
-                        let u = self.usage.entry(n.clone()).or_default();
-                        u.reads += 1;
-                        u.in_closure |= self.in_closure;
-                    }
-                }
-                Expr::Assign(lhs, rhs) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
-                        if self.locals.contains(n) {
-                            let u = self.usage.entry(n.clone()).or_default();
-                            u.writes += 1;
-                            u.in_closure |= self.in_closure;
-                        }
-                    } else {
-                        self.visit_expr(lhs);
-                    }
-                    self.visit_expr(rhs);
-                }
-                Expr::CompoundAssign(_, lhs, rhs) => {
-                    if let Expr::Ident(n) = lhs.as_ref() {
-                        if self.locals.contains(n) {
-                            let u = self.usage.entry(n.clone()).or_default();
-                            u.writes += 1;
-                            u.reads += 1;
-                            u.in_closure |= self.in_closure;
-                        }
-                    } else {
-                        self.visit_expr(lhs);
-                    }
-                    self.visit_expr(rhs);
-                }
-                Expr::Arrow(_, _) => {
-                    let prev = self.in_closure;
-                    self.in_closure = true;
-                    jsast::walk_expr(self, expr);
-                    self.in_closure = prev;
-                }
-                _ => jsast::walk_expr(self, expr),
-            }
-        }
-    }
-    Scan {
-        locals,
-        usage,
-        in_closure: false,
-    }
-    .visit_stmts(stmts);
-}
 
 fn is_lit_worth_inlining(lit: &SimpleLit, total_reads: usize) -> bool {
     match lit {
@@ -224,15 +123,17 @@ pub(super) fn fold_constants_and_switches(
     for _ in 0..3 {
         let mut changed = fold_stmt_list(body, local_names);
         if !uninit_locals.is_empty() {
-            let mut usage = HashMap::new();
-            scan_const_usage_stmts(body, uninit_locals, &mut usage);
-            let single_write_reads: HashMap<String, usize> = usage
-                .into_iter()
-                .filter(|(_, u)| u.writes == 1 && u.reads >= 1 && !u.in_closure)
-                .map(|(n, u)| (n, u.reads))
-                .collect();
-            if !single_write_reads.is_empty() {
-                changed |= prop_local_lits_in_block(body, &single_write_reads);
+            let rw = scan_local_rw_usage(body, Some(uninit_locals));
+            if !rw.has_raw {
+                let single_write_reads: HashMap<String, usize> = rw
+                    .usage
+                    .into_iter()
+                    .filter(|(_, u)| u.writes == 1 && u.reads >= 1 && !u.in_closure && !u.shadowed)
+                    .map(|(n, u)| (n, u.reads))
+                    .collect();
+                if !single_write_reads.is_empty() {
+                    changed |= prop_local_lits_in_block(body, &single_write_reads);
+                }
             }
         }
         if !changed {
@@ -589,108 +490,84 @@ fn first_unconditional_char_code_at_stmt(stmt: &Stmt) -> Option<(String, Expr)> 
     }
 }
 
-fn count_expr_eq_in_expr(expr: &Expr, target: &Expr) -> usize {
-    struct V<'a> {
-        target: &'a Expr,
-        count: usize,
-    }
-    impl Visit for V<'_> {
-        fn visit_expr(&mut self, expr: &Expr) {
-            if expr == self.target {
-                self.count += 1;
-                return;
-            }
-            if !matches!(expr, Expr::Arrow(..)) {
-                jsast::walk_expr(self, expr);
-            }
+struct ExprEqCounter<'a> {
+    target: &'a Expr,
+    count: usize,
+}
+
+impl Visit for ExprEqCounter<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::ExprStmt(_)
+            | Stmt::Return(Some(_))
+            | Stmt::Throw(_)
+            | Stmt::If(..)
+            | Stmt::Block(_)
+            | Stmt::Labeled(..)
+            | Stmt::Switch(..) => jsast::walk_stmt(self, stmt),
+            _ => {}
         }
     }
-    let mut v = V { target, count: 0 };
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if expr == self.target {
+            self.count += 1;
+            return;
+        }
+        if !matches!(expr, Expr::Arrow(..)) {
+            jsast::walk_expr(self, expr);
+        }
+    }
+}
+
+fn count_expr_eq_in_expr(expr: &Expr, target: &Expr) -> usize {
+    let mut v = ExprEqCounter { target, count: 0 };
     v.visit_expr(expr);
     v.count
 }
 
 fn count_expr_eq_in_stmt(stmt: &Stmt, target: &Expr) -> usize {
-    struct V<'a> {
-        target: &'a Expr,
-        count: usize,
-    }
-    impl Visit for V<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            match stmt {
-                Stmt::ExprStmt(_)
-                | Stmt::Return(Some(_))
-                | Stmt::Throw(_)
-                | Stmt::If(..)
-                | Stmt::Block(_)
-                | Stmt::Labeled(..)
-                | Stmt::Switch(..) => jsast::walk_stmt(self, stmt),
-                _ => {}
-            }
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if expr == self.target {
-                self.count += 1;
-                return;
-            }
-            if !matches!(expr, Expr::Arrow(..)) {
-                jsast::walk_expr(self, expr);
-            }
-        }
-    }
-    let mut v = V { target, count: 0 };
+    let mut v = ExprEqCounter { target, count: 0 };
     v.visit_stmt(stmt);
     v.count
 }
 
-fn replace_expr_eq_in_expr(expr: &mut Expr, target: &Expr, repl: &Expr) {
-    struct V<'a> {
-        target: &'a Expr,
-        repl: &'a Expr,
-    }
-    impl VisitMut for V<'_> {
-        fn visit_expr_mut(&mut self, expr: &mut Expr) {
-            if expr == self.target {
-                *expr = self.repl.clone();
-                return;
-            }
-            if !matches!(expr, Expr::Arrow(..)) {
-                jsast::walk_expr_mut(self, expr);
-            }
+struct ExprEqReplacer<'a> {
+    target: &'a Expr,
+    repl: &'a Expr,
+}
+
+impl VisitMut for ExprEqReplacer<'_> {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::ExprStmt(_)
+            | Stmt::Return(Some(_))
+            | Stmt::Throw(_)
+            | Stmt::If(..)
+            | Stmt::Block(_)
+            | Stmt::Labeled(..)
+            | Stmt::Switch(..) => jsast::walk_stmt_mut(self, stmt),
+            _ => {}
         }
     }
-    V { target, repl }.visit_expr_mut(expr);
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if expr == self.target {
+            *expr = self.repl.clone();
+            return;
+        }
+        if !matches!(expr, Expr::Arrow(..)) {
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+}
+
+fn replace_expr_eq_in_expr(expr: &mut Expr, target: &Expr, repl: &Expr) {
+    ExprEqReplacer { target, repl }.visit_expr_mut(expr);
 }
 
 fn replace_expr_eq_in_stmt(stmt: &mut Stmt, target: &Expr, repl: &Expr) {
-    struct V<'a> {
-        target: &'a Expr,
-        repl: &'a Expr,
-    }
-    impl VisitMut for V<'_> {
-        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-            match stmt {
-                Stmt::ExprStmt(_)
-                | Stmt::Return(Some(_))
-                | Stmt::Throw(_)
-                | Stmt::If(..)
-                | Stmt::Block(_)
-                | Stmt::Labeled(..)
-                | Stmt::Switch(..) => jsast::walk_stmt_mut(self, stmt),
-                _ => {}
-            }
-        }
-        fn visit_expr_mut(&mut self, expr: &mut Expr) {
-            if expr == self.target {
-                *expr = self.repl.clone();
-                return;
-            }
-            if !matches!(expr, Expr::Arrow(..)) {
-                jsast::walk_expr_mut(self, expr);
-            }
-        }
-    }
-    V { target, repl }.visit_stmt_mut(stmt);
+    ExprEqReplacer { target, repl }.visit_stmt_mut(stmt);
 }
 
 // =============================================================================================

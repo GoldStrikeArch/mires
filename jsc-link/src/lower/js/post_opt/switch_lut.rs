@@ -3,14 +3,12 @@
 
 use std::collections::HashSet;
 
-use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
+use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp, VisitMut};
 
 use super::super::ast_util::{
-    collect_written_idents_stmt, collect_written_idents_stmts, exact_i32, exact_u8,
-    has_unlabeled_switch_break, stmts_definitely_exit,
+    exact_i32, exact_u8, has_unlabeled_switch_break, num_expr_i32, stmts_definitely_exit,
 };
-use super::fold::num_expr_i32;
-use super::guards::{is_pure_range_operand, NumEnv};
+use super::guards::{is_pure_range_operand, walk_num_env_stmts, NumEnv, NumEnvVisitor};
 
 // =============================================================================================
 // Dense ASCII Delimiter Membership -> 128/256-Byte `Uint8Array` LUT
@@ -133,81 +131,6 @@ fn try_fold_byte_lut_chain(expr: &Expr, op: BinOp, env: &NumEnv) -> Option<Expr>
     let mut iter = out_terms.into_iter();
     let first = iter.next()?;
     Some(iter.fold(first, |acc, next| jsast::binary(op, acc, next)))
-}
-
-fn lower_lut_expr(expr: &mut Expr, env: &mut NumEnv) {
-    match expr {
-        Expr::Assign(lhs, rhs) => {
-            lower_lut_expr(rhs, env);
-            if let Expr::Ident(id) = lhs.as_ref() {
-                env.update_assign(id, rhs);
-            } else {
-                lower_lut_expr(lhs, env);
-            }
-        }
-        Expr::CompoundAssign(_, lhs, rhs) => {
-            lower_lut_expr(lhs, env);
-            lower_lut_expr(rhs, env);
-            if let Expr::Ident(id) = lhs.as_ref() {
-                env.invalidate(id);
-            }
-        }
-        Expr::Binary(op @ (BinOp::Or | BinOp::And), _, _) => {
-            let op = *op;
-            if let Some(folded) = try_fold_byte_lut_chain(expr, op, env) {
-                *expr = folded;
-                return;
-            }
-            if let Expr::Binary(_, l, r) = expr {
-                lower_lut_expr(l, env);
-                let mut r_env = env.clone();
-                r_env.apply_cond_facts(l, op == BinOp::And);
-                lower_lut_expr(r, &mut r_env);
-                env.invalidate_written_expr(r);
-            }
-        }
-        Expr::Cond(c, t, e) => {
-            lower_lut_expr(c, env);
-            let mut t_env = env.clone();
-            t_env.apply_cond_facts(c, true);
-            lower_lut_expr(t, &mut t_env);
-            let mut e_env = env.clone();
-            e_env.apply_cond_facts(c, false);
-            lower_lut_expr(e, &mut e_env);
-            env.invalidate_written_expr(t);
-            env.invalidate_written_expr(e);
-        }
-        Expr::Member(o, _) | Expr::Unary(_, o) => lower_lut_expr(o, env),
-        Expr::Index(o, i) | Expr::Binary(_, o, i) => {
-            lower_lut_expr(o, env);
-            lower_lut_expr(i, env);
-        }
-        Expr::Call(c, args) | Expr::New(c, args) => {
-            lower_lut_expr(c, env);
-            for a in args {
-                lower_lut_expr(a, env);
-            }
-        }
-        Expr::Array(items) | Expr::Seq(items) => {
-            for x in items {
-                lower_lut_expr(x, env);
-            }
-        }
-        Expr::Object(entries) => {
-            for (_, v) in entries {
-                lower_lut_expr(v, env);
-            }
-        }
-        Expr::Arrow(_, ArrowBody::Expr(b)) => {
-            let mut inner = NumEnv::default();
-            lower_lut_expr(b, &mut inner);
-        }
-        Expr::Arrow(_, ArrowBody::Block(s)) => {
-            let mut inner = NumEnv::default();
-            lower_lut_stmts(s, &mut inner);
-        }
-        _ => {}
-    }
 }
 
 /// Attempts to lower a 2-arm (or 1-arm) dense ASCII `switch (disc)` with `>= 6` distinct byte
@@ -342,120 +265,30 @@ fn try_lower_ascii_switch_to_lut(
     ))
 }
 
-fn lower_lut_stmts(stmts: &mut [Stmt], env: &mut NumEnv) {
-    for stmt in stmts.iter_mut() {
-        match stmt {
-            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => lower_lut_expr(e, env),
-            Stmt::Let(n, init) => {
-                if let Some(e) = init {
-                    lower_lut_expr(e, env);
-                    env.update_assign(n, e);
-                } else {
-                    env.invalidate(n);
-                }
-            }
-            Stmt::Const(n, e) => {
-                lower_lut_expr(e, env);
-                env.update_assign(n, e);
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if let Some(e) = init {
-                        lower_lut_expr(e, env);
-                        env.update_assign(n, e);
-                    } else {
-                        env.invalidate(n);
-                    }
-                }
-            }
-            Stmt::If(cond, then_b, else_b) => {
-                lower_lut_expr(cond, env);
-                let mut then_env = env.clone();
-                then_env.apply_cond_facts(cond, true);
-                lower_lut_stmts(then_b, &mut then_env);
-                let then_exits = stmts_definitely_exit(then_b);
-                let else_result = else_b.as_mut().map(|eb| {
-                    let mut else_env = env.clone();
-                    else_env.apply_cond_facts(cond, false);
-                    lower_lut_stmts(eb, &mut else_env);
-                    let else_exits = stmts_definitely_exit(eb);
-                    (else_env, else_exits)
-                });
-                env.merge_if_branches(cond, then_env, then_exits, else_result);
-            }
-            Stmt::Switch(disc, cases) => {
-                lower_lut_expr(disc, env);
-                let mut written = HashSet::new();
-                for c in cases.iter_mut() {
-                    for t in &mut c.tests {
-                        let mut te = env.clone();
-                        lower_lut_expr(t, &mut te);
-                    }
-                    let mut ce = env.clone();
-                    lower_lut_stmts(&mut c.body, &mut ce);
-                    collect_written_idents_stmts(&c.body, &mut written);
-                }
-                if let Some(rewritten) = try_lower_ascii_switch_to_lut(disc, cases, env) {
-                    *stmt = rewritten;
-                }
-                for w in written {
-                    env.invalidate(&w);
-                }
-            }
-            Stmt::Block(b) => lower_lut_stmts(b, env),
-            Stmt::Labeled(_, inner) => {
-                let mut written = HashSet::new();
-                collect_written_idents_stmt(inner, &mut written);
-                let mut ie = env.clone();
-                lower_lut_stmts(std::slice::from_mut(inner.as_mut()), &mut ie);
-                for w in written {
-                    env.invalidate(&w);
-                }
-            }
-            Stmt::LoopForever(_, b) => {
-                let mut le = env.prepare_for_loop(None, b);
-                lower_lut_stmts(b, &mut le);
-                env.invalidate_written_stmts(b);
-            }
-            Stmt::While(cond, b) => {
-                let mut le = env.prepare_for_loop(Some(cond), b);
-                lower_lut_expr(cond, &mut le);
-                let mut body_env = le.clone();
-                body_env.apply_cond_facts(cond, true);
-                lower_lut_stmts(b, &mut body_env);
-                env.invalidate_written_expr(cond);
-                env.invalidate_written_stmts(b);
-            }
-            Stmt::TryCatch {
-                body,
-                binding,
-                handler,
-            } => {
-                let mut written = HashSet::new();
-                collect_written_idents_stmts(body, &mut written);
-                collect_written_idents_stmts(handler, &mut written);
-                written.insert(binding.clone());
-                let mut be = env.clone();
-                lower_lut_stmts(body, &mut be);
-                let mut he = env.clone();
-                for w in &written {
-                    he.invalidate(w);
-                    env.invalidate(w);
-                }
-                lower_lut_stmts(handler, &mut he);
-            }
-            Stmt::FunctionDecl { body, .. } => {
-                let mut inner = NumEnv::default();
-                lower_lut_stmts(body, &mut inner);
-            }
-            _ => {}
+struct AsciiLutLowerer;
+
+impl NumEnvVisitor for AsciiLutLowerer {
+    fn pre_logical(&mut self, expr: &mut Expr, op: BinOp, env: &mut NumEnv) -> bool {
+        if let Some(folded) = try_fold_byte_lut_chain(expr, op, env) {
+            *expr = folded;
+            return true;
         }
+        false
+    }
+
+    fn rewrite_switch(
+        &mut self,
+        disc: &Expr,
+        cases: &[jsast::SwitchCase],
+        env: &NumEnv,
+    ) -> Option<Stmt> {
+        try_lower_ascii_switch_to_lut(disc, cases, env)
     }
 }
 
-pub(super) fn lower_dense_ascii_luts(body: &mut [Stmt]) {
+pub(super) fn lower_dense_ascii_luts(body: &mut Vec<Stmt>) {
     let mut env = NumEnv::default();
-    lower_lut_stmts(body, &mut env);
+    walk_num_env_stmts(&mut AsciiLutLowerer, body, &mut env, false);
 }
 
 // =============================================================================================

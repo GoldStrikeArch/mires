@@ -967,15 +967,10 @@ impl<'a> LaneDriver<'a> {
         let mut range_asserts: u64 = 0;
         let mut range_comparisons: u64 = 0;
         let mut witnesses_recorded: u64 = u64::from(
-            stage_b1.o_stats.witnesses_recorded
-                + stage_b1.o_stats.inline.witnesses_recorded
-                + stage_b1.o_stats.devirt.witnesses_recorded,
+            stage_b1.o_stats.witnesses_recorded + stage_b1.o_stats.inline.witnesses_recorded,
         );
-        let mut witnesses_failed: u64 = u64::from(
-            stage_b1.o_stats.witnesses_failed
-                + stage_b1.o_stats.inline.witnesses_failed
-                + stage_b1.o_stats.devirt.witnesses_failed,
-        );
+        let mut witnesses_failed: u64 =
+            u64::from(stage_b1.o_stats.witnesses_failed + stage_b1.o_stats.inline.witnesses_failed);
         let needs_telemetry = self.opts.needs_lane_telemetry();
         let mut outcomes = BTreeMap::new();
         for (name, lowering_res, stats, alloc) in result.lowered {

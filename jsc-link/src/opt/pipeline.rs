@@ -246,15 +246,19 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
     // exposes its inner one to the next round (a `Some((a, b))` merge takes two). The trailing
     // `dce` of the last round is the cleanup the escape analysis counts on: its optimistic
     // per-field parameters are deleted wherever nothing varies.
+    let mut dce_clean = false;
+    let mut pea_clean = false;
     for _ in 0..3 {
         let mut round = false;
         if runs_pea
+            && !func.cells.is_empty()
             && crate::profile::time("opt.promote_cell", || {
                 super::partial_escape::promote_cell_borrows(func, table)
             })
         {
             stats.sroa_changed = true;
             round = true;
+            dce_clean = false;
             verified(func, table, "sroa")?;
         }
         if runs_dce {
@@ -263,6 +267,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
             });
             stats.ast_dce_changed |= changed;
             round |= changed;
+            dce_clean = !changed;
             if changed {
                 verified(func, table, "ast-dce")?;
             }
@@ -274,34 +279,42 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
             stats.pea.escaped += pea.escaped;
             stats.pea.params_added += pea.params_added;
             if pea.scalarized > 0
-                || crate::profile::time("opt.unbox_cells", || {
-                    super::partial_escape::unbox_cells(func, table)
-                })
+                || (!func.cells.is_empty()
+                    && crate::profile::time("opt.unbox_cells", || {
+                        super::partial_escape::unbox_cells(func, table)
+                    }))
             {
                 stats.sroa_changed = true;
                 round = true;
+                dce_clean = false;
                 verified(func, table, "sroa")?;
             }
         }
         if !round {
+            pea_clean = true;
             break;
         }
     }
-    if stats.sroa_changed && runs_dce {
+    if stats.sroa_changed && runs_dce && !dce_clean {
         let changed = dce::run_with(func, table, &dce_options, &mut witnesses);
         stats.ast_dce_changed |= changed;
         if changed {
+            pea_clean = false;
             verified(func, table, "ast-dce")?;
         }
     }
 
-    if runs_dce && passes.slice_iter {
-        run_slice_iter(func, cx, &dce_options, &mut witnesses, stats)?;
+    if runs_dce
+        && passes.slice_iter
+        && run_slice_iter(func, cx, &dce_options, &mut witnesses, stats)?
+    {
+        pea_clean = false;
     }
 
     if runs_dce {
         let forwarded = super::slice_forward::run(func, table);
         if forwarded > 0 {
+            pea_clean = false;
             verified(func, table, "slice-forward")?;
             if dce::run_with(func, table, &dce_options, &mut witnesses) {
                 stats.ast_dce_changed = true;
@@ -315,6 +328,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
             range::run_with_interns_and_facts(func, table, interns, cx.facts, &mut witnesses)
         });
         if range.changed() {
+            pea_clean = false;
             stats.range_changed = true;
             stats.asserts_removed += range.asserts_removed;
             stats.range_comparisons_folded += range.comparisons_folded;
@@ -331,12 +345,13 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
     if stats.range_changed && runs_dce {
         let mut cleanup: Vec<Witness> = Vec::new();
         if dce::run_with(func, table, &dce_options, &mut cleanup) {
+            pea_clean = false;
             stats.ast_dce_changed = true;
             verified(func, table, "ast-dce")?;
         }
         checked(&mut cleanup, func, cx, stats)?;
     }
-    if runs_pea {
+    if runs_pea && !pea_clean && !func.cells.is_empty() {
         if super::partial_escape::promote_cell_borrows(func, table) {
             stats.sroa_changed = true;
             verified(func, table, "sroa")?;
@@ -358,17 +373,17 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
 }
 
 /// Runs `slice_iter` once, validates any cursor witnesses before DCE renumbers blocks,
-/// and cleans up the dead adapter graph.
+/// and cleans up the dead adapter graph. Returns whether any loop was lowered.
 fn run_slice_iter(
     func: &mut Func,
     cx: &PipelineCx<'_>,
     dce_options: &dce::Options,
     witnesses: &mut Vec<Witness>,
     stats: &mut OptStats,
-) -> Result<(), Decline> {
+) -> Result<bool, Decline> {
     let lowered = super::slice_iter::run(func, cx.table);
     if lowered.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
     stats.slice_iterator_loops_would_lower += lowered.len() as u32;
     if witness::enabled() && cx.inject_fault {
@@ -385,7 +400,8 @@ fn run_slice_iter(
     if dce::run_with(func, cx.table, dce_options, witnesses) {
         stats.ast_dce_changed = true;
     }
-    verified(func, cx.table, "slice-iterator-cursor")
+    verified(func, cx.table, "slice-iterator-cursor")?;
+    Ok(true)
 }
 
 /// Runs the independent witness checks over one batch, when they are enabled, and turns a

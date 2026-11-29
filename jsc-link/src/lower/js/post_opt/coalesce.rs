@@ -2,9 +2,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
+use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp, Visit};
 
-use super::super::ast_util::FunctionSafetyScan;
+use super::super::ast_util::{
+    math_member, rename_idents_local_stmts, visit_local_writes_stmts_with, FunctionSafetyScan,
+    LocalWrite, WriteScanMode,
+};
 
 // =============================================================================================
 // Dense bitset over candidate local indices
@@ -631,8 +634,11 @@ fn expr_bucket(expr: &Expr) -> ValueBucket {
             _,
         ) => ValueBucket::Number,
         Expr::Call(c, _) => {
-            if let Expr::Member(o, m) = c.as_ref() {
-                if m == "charCodeAt" || matches!(o.as_ref(), Expr::Ident(id) if id == "Math") {
+            if math_member(c).is_some() {
+                return ValueBucket::Number;
+            }
+            if let Expr::Member(_, m) = c.as_ref() {
+                if m == "charCodeAt" {
                     return ValueBucket::Number;
                 }
                 if m == "isArray" || m == "startsWith" || m == "endsWith" {
@@ -653,57 +659,23 @@ fn expr_bucket(expr: &Expr) -> ValueBucket {
     }
 }
 
-struct BucketScan<'a> {
-    cand_idx: &'a HashMap<String, usize>,
-    buckets: &'a mut [ValueBucket],
-}
-
-impl Visit for BucketScan<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-            jsast::walk_stmt(self, stmt);
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Arrow(..) => {}
-            Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
-                    if let Some(&idx) = self.cand_idx.get(n) {
-                        self.buckets[idx] = self.buckets[idx].join(expr_bucket(rhs));
-                    }
-                } else {
-                    self.visit_expr(lhs);
-                }
-                self.visit_expr(rhs);
-            }
-            Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
-                    if let Some(&idx) = self.cand_idx.get(n) {
-                        self.buckets[idx] = self.buckets[idx].join(ValueBucket::Number);
-                    }
-                } else {
-                    self.visit_expr(lhs);
-                }
-                self.visit_expr(rhs);
-            }
-            _ => jsast::walk_expr(self, expr),
-        }
-    }
-}
-
 fn classify_buckets(
     cand_idx: &HashMap<String, usize>,
     n: usize,
     stmts: &[Stmt],
 ) -> Vec<ValueBucket> {
     let mut buckets = vec![ValueBucket::Unseen; n];
-    BucketScan {
-        cand_idx,
-        buckets: &mut buckets,
-    }
-    .visit_stmts(stmts);
+    visit_local_writes_stmts_with(stmts, WriteScanMode::LOCAL_ONLY, |name, kind, _ctx| {
+        if let Some(&idx) = cand_idx.get(name) {
+            match kind {
+                LocalWrite::Assign(rhs) => buckets[idx] = buckets[idx].join(expr_bucket(rhs)),
+                LocalWrite::CompoundAssign => {
+                    buckets[idx] = buckets[idx].join(ValueBucket::Number);
+                }
+                _ => {}
+            }
+        }
+    });
     for b in &mut buckets {
         if *b == ValueBucket::Unseen {
             *b = ValueBucket::Other;
@@ -775,34 +747,12 @@ impl Coalescer<'_> {
     }
 }
 
-struct LocalRenamer<'a>(&'a HashMap<String, String>);
-
-impl VisitMut for LocalRenamer<'_> {
-    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-        if !matches!(stmt, Stmt::FunctionDecl { .. }) {
-            jsast::walk_stmt_mut(self, stmt);
-        }
-    }
-
-    fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        match expr {
-            Expr::Arrow(..) => {}
-            Expr::Ident(n) => {
-                if let Some(target) = self.0.get(n) {
-                    *n = target.clone();
-                }
-            }
-            _ => jsast::walk_expr_mut(self, expr),
-        }
-    }
-}
-
 fn apply_renames_and_prune(
     body: &mut Vec<Stmt>,
     mut prefix_end: usize,
     rename: &HashMap<String, String>,
 ) {
-    LocalRenamer(rename).visit_stmts_mut(&mut body[prefix_end..]);
+    rename_idents_local_stmts(&mut body[prefix_end..], rename);
     let mut i = 0;
     while i < prefix_end {
         let remove = match &mut body[i] {

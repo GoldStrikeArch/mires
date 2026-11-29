@@ -96,7 +96,7 @@ pub(super) fn run_local_passes(
 /// Runs post-SROA slot/offset/dead-write cleanup passes inside [`super::function::finish`].
 pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
     let _scope = crate::profile::scope("fn_opt.post_sroa_total");
-    let (local_names, uninit_locals) = collect_fn_locals(params, body);
+    let (local_names, uninit_locals) = super::ast_util::collect_fn_locals(params, body);
     crate::profile::time("fn_opt.zero_offset", || {
         slice_cse::fold_zero_offset_arith(body, &uninit_locals)
     });
@@ -117,14 +117,7 @@ pub(super) fn run_post_sroa_passes(params: &[String], body: &mut Vec<Stmt>) {
 /// Runs final zero-offset and dead-write cleanup after `ReleaseSpeed` post-optimizations inside
 /// [`super::function::finish`].
 pub(super) fn run_post_speed_cleanup(params: &[String], body: &mut Vec<Stmt>) {
-    let (local_names, uninit_locals) = collect_fn_locals(params, body);
+    let (local_names, uninit_locals) = super::ast_util::collect_fn_locals(params, body);
     slice_cse::fold_zero_offset_arith(body, &uninit_locals);
     misc::eliminate_dead_local_writes(body, &local_names);
-}
-
-fn collect_fn_locals(params: &[String], body: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
-    let mut local_names: HashSet<String> = params.iter().cloned().collect();
-    let mut uninit_locals: HashSet<String> = HashSet::new();
-    super::ast_util::collect_top_locals(body, &mut local_names, &mut uninit_locals);
-    (local_names, uninit_locals)
 }

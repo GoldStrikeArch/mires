@@ -4,7 +4,10 @@ use std::collections::HashSet;
 
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
 
-use super::super::ast_util::{exact_i32, FunctionSafetyScan};
+use super::super::ast_util::{
+    any_local_expr_in_stmts, exact_i32, math_member, visit_local_writes_stmts_with,
+    FunctionSafetyScan, LocalWrite, WriteScanMode,
+};
 
 /// Demotes `... >>> 0` to `... | 0` (or bare expression when already `Int32`) on declared locals
 /// whose EVERY read across the function transitively feeds bit-exact 32-bit consumers (`|`, `&`,
@@ -39,71 +42,6 @@ pub(in super::super) fn demote_bitexact_u32_wraps(body: &mut [Stmt], params: &[S
     .visit_stmts_mut(body);
 }
 
-#[derive(Default)]
-struct ArrAssignScan {
-    arr_only: HashSet<String>,
-    non_arr: HashSet<String>,
-    has_ushr_zero: bool,
-}
-
-impl ArrAssignScan {
-    fn record_assign(&mut self, name: &str, rhs: &Expr) {
-        if matches!(rhs, Expr::Array(_)) {
-            self.arr_only.insert(name.to_owned());
-        } else {
-            self.non_arr.insert(name.to_owned());
-        }
-    }
-}
-
-impl Visit for ArrAssignScan {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
-                self.record_assign(n, e);
-                self.visit_expr(e);
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if let Some(e) = init {
-                        self.record_assign(n, e);
-                        self.visit_expr(e);
-                    }
-                }
-            }
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                if let Expr::Ident(n) = lhs.as_ref() {
-                    self.record_assign(n, rhs);
-                }
-                self.visit_expr(lhs);
-                self.visit_expr(rhs);
-            }
-            Stmt::ExprStmt(Expr::Seq(items)) => {
-                for item in items {
-                    if let Expr::Assign(lhs, rhs) = item {
-                        if let Expr::Ident(n) = lhs.as_ref() {
-                            self.record_assign(n, rhs);
-                        }
-                    }
-                    self.visit_expr(item);
-                }
-            }
-            Stmt::FunctionDecl { .. } => {}
-            _ => jsast::walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        if matches!(expr, Expr::Arrow(..)) {
-            return;
-        }
-        if matches!(expr, Expr::Binary(BinOp::UShr, _, r) if exact_i32(r) == Some(0)) {
-            self.has_ushr_zero = true;
-        }
-        jsast::walk_expr(self, expr);
-    }
-}
-
 fn collect_demote_candidates(
     body: &[Stmt],
     params: &[String],
@@ -115,22 +53,39 @@ fn collect_demote_candidates(
         return None;
     }
 
-    let mut arr_scan = ArrAssignScan::default();
-    arr_scan.visit_stmts(body);
-    if !arr_scan.has_ushr_zero {
+    let has_ushr_zero = any_local_expr_in_stmts(
+        body,
+        |expr| matches!(expr, Expr::Binary(BinOp::UShr, _, r) if exact_i32(r) == Some(0)),
+    );
+    if !has_ushr_zero {
         return None;
     }
+
+    let mut arr_only_assigned: HashSet<String> = HashSet::new();
+    let mut non_arr_assigned: HashSet<String> = HashSet::new();
+    visit_local_writes_stmts_with(
+        body,
+        WriteScanMode::LOCAL_ONLY,
+        |name, kind, _ctx| match kind {
+            LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) | LocalWrite::ConstInit(rhs) => {
+                if matches!(rhs, Expr::Array(_)) {
+                    arr_only_assigned.insert(name.to_owned());
+                } else {
+                    non_arr_assigned.insert(name.to_owned());
+                }
+            }
+            LocalWrite::CompoundAssign => {
+                non_arr_assigned.insert(name.to_owned());
+            }
+            LocalWrite::LetUninit | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {}
+        },
+    );
 
     let FunctionSafetyScan {
         decl_counts,
         disqualified: forbidden,
         ..
     } = safety;
-    let ArrAssignScan {
-        arr_only: arr_only_assigned,
-        non_arr: non_arr_assigned,
-        ..
-    } = arr_scan;
 
     let mut var_cands: HashSet<String> = HashSet::new();
     let mut arr_cands: HashSet<String> = HashSet::new();
@@ -169,12 +124,7 @@ fn is_safe_int_add_sub_operand(e: &Expr) -> bool {
         Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
             is_safe_int_add_sub_operand(l) && is_safe_int_add_sub_operand(r)
         }
-        Expr::Call(callee, _) => matches!(
-            callee.as_ref(),
-            Expr::Member(obj, prop)
-                if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
-                    && matches!(prop.as_str(), "imul" | "clz32")
-        ),
+        Expr::Call(callee, _) => matches!(math_member(callee), Some("imul" | "clz32")),
         Expr::Cond(_, t, f) => is_safe_int_add_sub_operand(t) && is_safe_int_add_sub_operand(f),
         _ => false,
     }
@@ -366,11 +316,8 @@ impl PruneWalk<'_> {
             },
             Expr::Call(callee, args) => {
                 let is_bit32_math = matches!(
-                    callee.as_ref(),
-                    Expr::Member(obj, prop)
-                        if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
-                            && ((prop == "imul" && args.len() == 2)
-                                || (prop == "clz32" && args.len() == 1))
+                    (math_member(callee), args.len()),
+                    (Some("imul"), 2) | (Some("clz32"), 1)
                 );
                 if is_bit32_math {
                     for a in args {

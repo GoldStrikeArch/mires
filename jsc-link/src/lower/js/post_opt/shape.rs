@@ -4,18 +4,17 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
-use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, TryVisit, UnOp, VisitMut};
+use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut};
 
 use super::super::ast_util::{
-    collect_written_idents_stmts, count_ident_reads_expr, count_ident_reads_stmts, exact_i32,
-    exact_u32, expr_has_side_effect, is_panic_callee, is_zero_num, rt_member,
-    stmt_may_exit_non_throw, stmts_definitely_diverge, tally_ident_reads_stmt,
-    visit_local_blocks_mut,
+    alloc_fresh_local, collect_closure_captured, collect_written_idents_stmts,
+    count_ident_reads_expr, count_ident_reads_stmts, exact_f64_lit, exact_i32, exact_u32,
+    expr_has_side_effect, is_panic_callee, is_pos_zero, is_pure_atom, is_zero_num, math_call,
+    rt_member, scan_local_rw_usage, stmt_may_exit_non_throw, stmts_definitely_diverge,
+    tally_ident_reads_stmt, to_i32_bits, visit_local_blocks_mut, visit_local_writes_stmts,
+    ClosureShadowMode, LocalWrite,
 };
 use super::super::i64_pair;
-use super::dce_copy::{scan_const_usage_stmts, LocalConstUsage};
-use super::fold::{exact_f64_lit, is_pos_zero, to_i32_bits};
-use super::{alloc_fresh_local, tally_ident_reads};
 
 // =============================================================================================
 // `$__mires_i64_div` rem + div fusion into `$__mires_i64_divrem`
@@ -33,13 +32,6 @@ struct I64DivCall {
     rem: bool,
     /// Number of consecutive statements covered (1 if hi wasn't read, 2 if followed by `hi = $__mires_i64_hi`).
     span: usize,
-}
-
-fn is_pure_atom(e: &Expr) -> bool {
-    matches!(
-        e,
-        Expr::Ident(_) | Expr::Num(_) | Expr::Bool(_) | Expr::Unary(UnOp::Neg, _)
-    )
 }
 
 fn match_i64_div_at(stmts: &[Stmt], idx: usize) -> Option<I64DivCall> {
@@ -412,20 +404,8 @@ fn match_i32_range_guard(expr: &Expr) -> Option<&str> {
 }
 
 fn match_math_abs_call(expr: &Expr) -> Option<&str> {
-    let Expr::Call(callee, args) = expr else {
-        return None;
-    };
-    if args.len() != 1 {
-        return None;
-    }
-    let Expr::Member(obj, prop) = callee.as_ref() else {
-        return None;
-    };
-    if prop != "abs" || !matches!(obj.as_ref(), Expr::Ident(m) if m == "Math") {
-        return None;
-    }
-    match &args[0] {
-        Expr::Ident(id) => Some(id.as_str()),
+    match math_call(expr) {
+        Some(("abs", [Expr::Ident(id)])) => Some(id.as_str()),
         _ => None,
     }
 }
@@ -888,14 +868,20 @@ impl VisitMut for Int32DiamondFolder<'_> {
 }
 
 pub(super) fn fold_to_int32_diamonds(body: &mut [Stmt], local_names: &HashSet<String>) {
-    let total_reads = tally_ident_reads(body);
-    let mut usage: HashMap<String, LocalConstUsage> = HashMap::new();
-    scan_const_usage_stmts(body, local_names, &mut usage);
-    let closure_vars: HashSet<String> = usage
-        .into_iter()
-        .filter(|(_, u)| u.in_closure)
-        .map(|(n, _)| n)
-        .collect();
+    let rw = scan_local_rw_usage(body, None);
+    if rw.has_raw {
+        return;
+    }
+    let mut total_reads: HashMap<String, usize> = HashMap::with_capacity(rw.usage.len());
+    let mut closure_vars: HashSet<String> = HashSet::new();
+    for (name, u) in rw.usage {
+        if u.reads > 0 {
+            total_reads.insert(name.clone(), u.reads);
+        }
+        if (u.in_closure || u.shadowed) && local_names.contains(&name) {
+            closure_vars.insert(name);
+        }
+    }
     let mut folder = Int32DiamondFolder {
         local_names,
         total_reads,
@@ -1028,189 +1014,15 @@ impl VisitMut for InlineAddrMaskRewriter {
     }
 }
 
-#[derive(Default)]
-struct AddrLocalWrites {
-    writes: HashMap<String, usize>,
-    escaped: HashSet<String>,
-    has_raw: bool,
-    /// Candidate single-assign locals initialized to `__rt.addr(ptr, size)`.
-    addr_defs: HashMap<String, (Expr, Expr, bool)>,
-    /// Candidate single-assign temps `t = (a + m) & ~m`.
-    align_temps: HashMap<String, (String, u32)>,
-}
-
-impl AddrLocalWrites {
-    fn scan_stmts(&mut self, stmts: &[Stmt], in_closure: bool) {
-        for stmt in stmts {
-            self.scan_stmt(stmt, in_closure);
-        }
-    }
-
-    fn record_write(&mut self, name: &str, rhs: Option<&Expr>, in_closure: bool) {
-        if in_closure {
-            self.escaped.insert(name.to_owned());
-            return;
-        }
-        let count = self.writes.entry(name.to_owned()).or_insert(0);
-        *count += 1;
-        if *count > 1 {
-            self.addr_defs.remove(name);
-            self.align_temps.remove(name);
-            return;
-        }
-        if let Some(rhs_expr) = rhs {
-            if let Some(info) = match_addr_call_rhs(rhs_expr) {
-                self.addr_defs.insert(name.to_owned(), info);
-            } else if let Some((a, m)) = match_align_round_up(rhs_expr) {
-                if a != name {
-                    self.align_temps.insert(name.to_owned(), (a.to_owned(), m));
-                }
-            }
-        }
-    }
-
-    fn scan_stmt(&mut self, stmt: &Stmt, in_closure: bool) {
-        match stmt {
-            Stmt::Let(name, init) => {
-                if let Some(e) = init {
-                    self.scan_expr(e, in_closure);
-                    self.record_write(name, Some(e), in_closure);
-                }
-            }
-            Stmt::Const(name, init) => {
-                self.scan_expr(init, in_closure);
-                self.record_write(name, Some(init), in_closure);
-            }
-            Stmt::Lets(decls) => {
-                for (name, init) in decls {
-                    if let Some(e) = init {
-                        self.scan_expr(e, in_closure);
-                        self.record_write(name, Some(e), in_closure);
-                    }
-                }
-            }
-            Stmt::ExprStmt(e) | Stmt::Return(Some(e)) | Stmt::Throw(e) => {
-                self.scan_expr(e, in_closure);
-            }
-            Stmt::Return(None)
-            | Stmt::Break(_)
-            | Stmt::Continue(_)
-            | Stmt::FunctionDecl { .. }
-            | Stmt::Import { .. }
-            | Stmt::Comment(_)
-            | Stmt::Loc(_) => {}
-            Stmt::Raw(_) => {
-                self.has_raw = true;
-            }
-            Stmt::Block(b) | Stmt::LoopForever(_, b) => self.scan_stmts(b, in_closure),
-            Stmt::Labeled(_, inner) => self.scan_stmt(inner, in_closure),
-            Stmt::If(cond, then_branch, else_branch) => {
-                self.scan_expr(cond, in_closure);
-                self.scan_stmts(then_branch, in_closure);
-                if let Some(eb) = else_branch {
-                    self.scan_stmts(eb, in_closure);
-                }
-            }
-            Stmt::While(cond, body) => {
-                self.scan_expr(cond, in_closure);
-                self.scan_stmts(body, in_closure);
-            }
-            Stmt::Switch(discriminant, cases) => {
-                self.scan_expr(discriminant, in_closure);
-                for case in cases {
-                    for test in &case.tests {
-                        self.scan_expr(test, in_closure);
-                    }
-                    self.scan_stmts(&case.body, in_closure);
-                }
-            }
-            Stmt::TryCatch {
-                body,
-                binding,
-                handler,
-            } => {
-                self.scan_stmts(body, in_closure);
-                self.record_write(binding, None, in_closure);
-                self.scan_stmts(handler, in_closure);
-            }
-        }
-    }
-
-    fn scan_expr(&mut self, expr: &Expr, in_closure: bool) {
-        match expr {
-            Expr::Ident(name) => {
-                if in_closure {
-                    self.escaped.insert(name.clone());
-                }
-            }
-            Expr::Assign(lhs, rhs) => {
-                self.scan_expr(rhs, in_closure);
-                if let Expr::Ident(name) = lhs.as_ref() {
-                    self.record_write(name, Some(rhs), in_closure);
-                } else {
-                    self.scan_expr(lhs, in_closure);
-                }
-            }
-            Expr::CompoundAssign(_, lhs, rhs) => {
-                self.scan_expr(rhs, in_closure);
-                if let Expr::Ident(name) = lhs.as_ref() {
-                    self.record_write(name, None, in_closure);
-                } else {
-                    self.scan_expr(lhs, in_closure);
-                }
-            }
-            Expr::Arrow(_, body) => match body {
-                jsast::ArrowBody::Expr(e) => self.scan_expr(e, true),
-                jsast::ArrowBody::Block(b) => self.scan_stmts(b, true),
-            },
-            Expr::Unary(_, inner) | Expr::Member(inner, _) => {
-                self.scan_expr(inner, in_closure);
-            }
-            Expr::Binary(_, l, r) | Expr::Index(l, r) => {
-                self.scan_expr(l, in_closure);
-                self.scan_expr(r, in_closure);
-            }
-            Expr::Cond(c, t, e) => {
-                self.scan_expr(c, in_closure);
-                self.scan_expr(t, in_closure);
-                self.scan_expr(e, in_closure);
-            }
-            Expr::Call(callee, args) | Expr::New(callee, args) => {
-                self.scan_expr(callee, in_closure);
-                for arg in args {
-                    self.scan_expr(arg, in_closure);
-                }
-            }
-            Expr::Array(items) | Expr::Seq(items) => {
-                for item in items {
-                    self.scan_expr(item, in_closure);
-                }
-            }
-            Expr::Object(entries) => {
-                for (_, val) in entries {
-                    self.scan_expr(val, in_closure);
-                }
-            }
-            Expr::Raw(_) => {
-                self.has_raw = true;
-            }
-            Expr::Num(_)
-            | Expr::RawNum(_)
-            | Expr::BigInt(_)
-            | Expr::Str(_)
-            | Expr::Bool(_)
-            | Expr::Null
-            | Expr::Undefined => {}
-        }
-    }
-}
-
 struct AddrReadChecker<'a> {
     addr_defs: &'a HashMap<String, (Expr, Expr, bool)>,
     align_temps: &'a HashMap<String, (String, u32)>,
     /// Mask required for each candidate local (0 = no reads seen yet).
     req_mask: HashMap<String, u32>,
     invalid: HashSet<String>,
+    /// Aligned temps defined earlier in the current straight-line statement slice so
+    /// `t = (a + m) & ~m; ... (t - a) >>> 0` cannot span a loop back-edge or outer branch.
+    active_temps: HashSet<String>,
 }
 
 impl AddrReadChecker<'_> {
@@ -1225,119 +1037,77 @@ impl AddrReadChecker<'_> {
         self.invalid.insert(name.to_owned());
     }
 
-    fn check_stmts(&mut self, stmts: &[Stmt]) {
-        // Track aligned temps defined earlier in this exact straight-line statement slice
-        // so `t = (a + m) & ~m; ... (t - a) >>> 0` cannot span a loop back-edge.
-        let mut active_temps: HashSet<&str> = HashSet::new();
-        for stmt in stmts {
-            self.check_stmt(stmt, &mut active_temps);
-        }
-    }
-
-    fn clear_temps_for_addr(&self, addr_name: &str, active_temps: &mut HashSet<&str>) {
-        active_temps.retain(|t| {
+    fn clear_temps_for_addr(&mut self, addr_name: &str) {
+        self.active_temps.retain(|t| {
             self.align_temps
-                .get(*t)
+                .get(t.as_str())
                 .is_none_or(|(ta, _)| ta != addr_name)
         });
     }
 
-    fn check_stmt<'b>(&mut self, stmt: &'b Stmt, active_temps: &mut HashSet<&'b str>) {
-        match stmt {
-            Stmt::Let(name, Some(e)) | Stmt::Const(name, e) => {
-                if let Some((a, m)) = self.align_temps.get(name.as_str()) {
-                    self.note_mask(a, *m);
-                    active_temps.insert(name.as_str());
-                    return;
-                }
-                if self.addr_defs.contains_key(name.as_str()) {
-                    self.clear_temps_for_addr(name.as_str(), active_temps);
-                }
-                self.check_expr(e, active_temps);
+    fn check_named_def(&mut self, name: &str, rhs: &Expr) {
+        if let Some((a, m)) = self.align_temps.get(name) {
+            self.note_mask(a, *m);
+            self.active_temps.insert(name.to_owned());
+            return;
+        }
+        if self.addr_defs.contains_key(name) {
+            self.clear_temps_for_addr(name);
+        }
+        self.visit_expr(rhs);
+    }
+
+    fn with_empty_temps(&mut self, f: impl FnOnce(&mut Self)) {
+        let prev = std::mem::take(&mut self.active_temps);
+        f(self);
+        self.active_temps = prev;
+    }
+}
+
+impl jsast::Visit for AddrReadChecker<'_> {
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        self.with_empty_temps(|s| {
+            for stmt in stmts {
+                s.visit_stmt(stmt);
             }
-            Stmt::Let(_, None) => {}
+        });
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let(name, Some(e)) | Stmt::Const(name, e) => self.check_named_def(name, e),
             Stmt::Lets(decls) => {
                 for (name, init) in decls {
                     if let Some(e) = init {
-                        if let Some((a, m)) = self.align_temps.get(name.as_str()) {
-                            self.note_mask(a, *m);
-                            active_temps.insert(name.as_str());
-                            continue;
-                        }
-                        if self.addr_defs.contains_key(name.as_str()) {
-                            self.clear_temps_for_addr(name.as_str(), active_temps);
-                        }
-                        self.check_expr(e, active_temps);
+                        self.check_named_def(name, e);
                     }
                 }
             }
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
                 if let Expr::Ident(name) = lhs.as_ref() {
-                    if let Some((a, m)) = self.align_temps.get(name.as_str()) {
-                        self.note_mask(a, *m);
-                        active_temps.insert(name.as_str());
-                        return;
-                    }
-                    if self.addr_defs.contains_key(name.as_str()) {
-                        self.clear_temps_for_addr(name.as_str(), active_temps);
-                    }
-                    self.check_expr(rhs, active_temps);
-                    return;
-                }
-                self.check_expr(lhs, active_temps);
-                self.check_expr(rhs, active_temps);
-            }
-            Stmt::ExprStmt(e) | Stmt::Return(Some(e)) | Stmt::Throw(e) => {
-                self.check_expr(e, active_temps);
-            }
-            Stmt::Return(None)
-            | Stmt::Break(_)
-            | Stmt::Continue(_)
-            | Stmt::FunctionDecl { .. }
-            | Stmt::Import { .. }
-            | Stmt::Comment(_)
-            | Stmt::Raw(_)
-            | Stmt::Loc(_) => {}
-            Stmt::Block(b) | Stmt::LoopForever(_, b) => self.check_stmts(b),
-            Stmt::Labeled(_, inner) => {
-                let mut nested = HashSet::new();
-                self.check_stmt(inner, &mut nested);
-            }
-            Stmt::If(cond, then_branch, else_branch) => {
-                self.check_expr(cond, active_temps);
-                self.check_stmts(then_branch);
-                if let Some(eb) = else_branch {
-                    self.check_stmts(eb);
+                    self.check_named_def(name, rhs);
+                } else {
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
                 }
             }
-            Stmt::While(cond, body) => {
-                let empty = HashSet::new();
-                self.check_expr(cond, &empty);
-                self.check_stmts(body);
-            }
-            Stmt::Switch(discriminant, cases) => {
-                self.check_expr(discriminant, active_temps);
-                for case in cases {
-                    for test in &case.tests {
-                        self.check_expr(test, active_temps);
-                    }
-                    self.check_stmts(&case.body);
-                }
-            }
-            Stmt::TryCatch { body, handler, .. } => {
-                self.check_stmts(body);
-                self.check_stmts(handler);
-            }
+            Stmt::Labeled(_, inner) => self.with_empty_temps(|s| s.visit_stmt(inner)),
+            Stmt::While(cond, body) => self.with_empty_temps(|s| {
+                s.visit_expr(cond);
+                s.visit_stmts(body);
+            }),
+            Stmt::FunctionDecl { .. } => {}
+            _ => jsast::walk_stmt(self, stmt),
         }
     }
 
-    fn check_expr(&mut self, expr: &Expr, active_temps: &HashSet<&str>) {
+    fn visit_expr(&mut self, expr: &Expr) {
         // 1. Wrapped `align_offset` difference: `(aligned - a) >>> 0` or `(aligned - a) | 0`.
         if let Some(Expr::Binary(BinOp::Sub, lhs, rhs)) = is_wrapped_u32_or_i32(expr) {
             if let Expr::Ident(a) = strip_u32_or_i32(rhs) {
                 if self.addr_defs.contains_key(a.as_str()) {
                     if let Expr::Ident(t) = strip_u32_or_i32(lhs) {
-                        if active_temps.contains(t.as_str()) {
+                        if self.active_temps.contains(t.as_str()) {
                             if let Some((ta, m)) = self.align_temps.get(t.as_str()) {
                                 if ta == a {
                                     self.note_mask(a, *m);
@@ -1403,57 +1173,12 @@ impl AddrReadChecker<'_> {
             }
             Expr::Assign(lhs, rhs) => {
                 if !matches!(lhs.as_ref(), Expr::Ident(_)) {
-                    self.check_expr(lhs, active_temps);
+                    self.visit_expr(lhs);
                 }
-                self.check_expr(rhs, active_temps);
+                self.visit_expr(rhs);
             }
-            Expr::CompoundAssign(_, lhs, rhs) => {
-                self.check_expr(lhs, active_temps);
-                self.check_expr(rhs, active_temps);
-            }
-            Expr::Unary(_, inner) | Expr::Member(inner, _) => {
-                self.check_expr(inner, active_temps);
-            }
-            Expr::Binary(_, l, r) | Expr::Index(l, r) => {
-                self.check_expr(l, active_temps);
-                self.check_expr(r, active_temps);
-            }
-            Expr::Cond(c, t, e) => {
-                self.check_expr(c, active_temps);
-                self.check_expr(t, active_temps);
-                self.check_expr(e, active_temps);
-            }
-            Expr::Call(callee, args) | Expr::New(callee, args) => {
-                self.check_expr(callee, active_temps);
-                for arg in args {
-                    self.check_expr(arg, active_temps);
-                }
-            }
-            Expr::Array(items) | Expr::Seq(items) => {
-                for item in items {
-                    self.check_expr(item, active_temps);
-                }
-            }
-            Expr::Object(entries) => {
-                for (_, val) in entries {
-                    self.check_expr(val, active_temps);
-                }
-            }
-            Expr::Arrow(_, body) => match body {
-                jsast::ArrowBody::Expr(e) => {
-                    let empty = HashSet::new();
-                    self.check_expr(e, &empty);
-                }
-                jsast::ArrowBody::Block(b) => self.check_stmts(b),
-            },
-            Expr::Num(_)
-            | Expr::RawNum(_)
-            | Expr::BigInt(_)
-            | Expr::Str(_)
-            | Expr::Bool(_)
-            | Expr::Null
-            | Expr::Undefined
-            | Expr::Raw(_) => {}
+            Expr::Arrow(_, jsast::ArrowBody::Expr(e)) => self.with_empty_temps(|s| s.visit_expr(e)),
+            _ => jsast::walk_expr(self, expr),
         }
     }
 }
@@ -1523,39 +1248,84 @@ pub(super) fn lower_addr_align_mask_locals(
         inline.visit_stmt_mut(stmt);
     }
 
-    let mut writes = AddrLocalWrites::default();
-    writes.scan_stmts(body, false);
-    if writes.has_raw {
+    let mut writes: HashMap<String, usize> = HashMap::new();
+    let mut escaped: HashSet<String> = HashSet::new();
+    let mut addr_defs: HashMap<String, (Expr, Expr, bool)> = HashMap::new();
+    let mut align_temps: HashMap<String, (String, u32)> = HashMap::new();
+    let scan_res = visit_local_writes_stmts(body, |name, kind, ctx| {
+        if ctx.in_closure {
+            escaped.insert(name.to_owned());
+            return;
+        }
+        let rhs = match kind {
+            LocalWrite::Assign(e) | LocalWrite::LetInit(e) | LocalWrite::ConstInit(e) => Some(e),
+            LocalWrite::CompoundAssign | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
+                None
+            }
+            LocalWrite::LetUninit => return,
+        };
+        let count = writes.entry(name.to_owned()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            addr_defs.remove(name);
+            align_temps.remove(name);
+            return;
+        }
+        if let Some(rhs_expr) = rhs {
+            if let Some(info) = match_addr_call_rhs(rhs_expr) {
+                addr_defs.insert(name.to_owned(), info);
+            } else if let Some((a, m)) = match_align_round_up(rhs_expr) {
+                if a != name {
+                    align_temps.insert(name.to_owned(), (a.to_owned(), m));
+                }
+            }
+        }
+    });
+    if scan_res.has_raw {
         return;
     }
     let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
-    writes.addr_defs.retain(|name, _| {
+    addr_defs.retain(|name, _| {
         local_names.contains(name)
             && !param_set.contains(name.as_str())
-            && !writes.escaped.contains(name)
-            && writes.writes.get(name).copied() == Some(1)
+            && !escaped.contains(name)
+            && writes.get(name).copied() == Some(1)
     });
-    if writes.addr_defs.is_empty() {
+    if addr_defs.is_empty() {
         return;
     }
-    writes.align_temps.retain(|name, (a, _)| {
+    align_temps.retain(|name, (a, _)| {
         local_names.contains(name)
             && !param_set.contains(name.as_str())
-            && !writes.escaped.contains(name)
-            && writes.writes.get(name).copied() == Some(1)
-            && writes.addr_defs.contains_key(a.as_str())
+            && !escaped.contains(name)
+            && writes.get(name).copied() == Some(1)
+            && addr_defs.contains_key(a.as_str())
     });
 
+    // Exclude any surviving candidate referenced (even read-only) inside a nested closure.
+    let mut tracked: HashSet<String> = addr_defs.keys().cloned().collect();
+    tracked.extend(align_temps.keys().cloned());
+    let captured = collect_closure_captured(body, &tracked, ClosureShadowMode::Conservative);
+    if !captured.is_empty() {
+        addr_defs.retain(|name, _| !captured.contains(name));
+        align_temps
+            .retain(|name, (a, _)| !captured.contains(name) && addr_defs.contains_key(a.as_str()));
+        if addr_defs.is_empty() {
+            return;
+        }
+    }
+
     let mut checker = AddrReadChecker {
-        addr_defs: &writes.addr_defs,
-        align_temps: &writes.align_temps,
+        addr_defs: &addr_defs,
+        align_temps: &align_temps,
         req_mask: HashMap::new(),
         invalid: HashSet::new(),
+        active_temps: HashSet::new(),
     };
-    checker.check_stmts(body);
+    jsast::Visit::visit_stmts(&mut checker, body);
 
     let mut replacements: HashMap<String, Expr> = HashMap::new();
-    for (name, (ptr, size, _)) in &writes.addr_defs {
+    for (name, (ptr, size, _)) in &addr_defs {
         if checker.invalid.contains(name) {
             continue;
         }

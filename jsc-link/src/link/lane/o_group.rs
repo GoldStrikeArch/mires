@@ -32,8 +32,6 @@ pub(super) fn merge_o_stats(dst: &mut OGroup, src: OGroup) {
     dst.inline.bytes_after += src.inline.bytes_after;
     dst.inline.items.extend(src.inline.items);
     dst.devirt.applied += src.devirt.applied;
-    dst.devirt.witnesses_recorded += src.devirt.witnesses_recorded;
-    dst.devirt.witnesses_failed += src.devirt.witnesses_failed;
     dst.devirt.items.extend(src.devirt.items);
     dst.dce_items.extend(src.dce_items);
     dst.witnesses_recorded += src.witnesses_recorded;
@@ -450,8 +448,6 @@ fn run_post_inline_passes(
         round_devirt_applied = post_devirt.applied;
         dirty.extend(post_devirt.items.iter().cloned());
         group.devirt.applied += post_devirt.applied;
-        group.devirt.witnesses_recorded += post_devirt.witnesses_recorded;
-        group.devirt.witnesses_failed += post_devirt.witnesses_failed;
         group.devirt.items.extend(post_devirt.items);
     }
     if ocx.run_dce {
@@ -460,8 +456,6 @@ fn run_post_inline_passes(
         });
         dirty.extend(projection.items.iter().cloned());
         group.dce_items.extend(projection.items);
-        group.witnesses_recorded += projection.witnesses_recorded;
-        group.witnesses_failed += projection.witnesses_failed;
     }
     if round_inline_applied > 0 || round_devirt_applied > 0 {
         *graph = callgraph::build(funcs, &interns_map);
@@ -597,8 +591,6 @@ pub(super) fn o_group_with_cache(
             });
             pre_dirty.extend(pre_devirt.items.iter().cloned());
             group.devirt.applied += pre_devirt.applied;
-            group.devirt.witnesses_recorded += pre_devirt.witnesses_recorded;
-            group.devirt.witnesses_failed += pre_devirt.witnesses_failed;
             group.devirt.items.extend(pre_devirt.items);
         }
         let graph =

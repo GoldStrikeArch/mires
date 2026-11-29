@@ -7,7 +7,8 @@ use std::collections::HashSet;
 use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
 
 use super::super::ast_util::{
-    exact_i32, exact_u32, expr_has_side_effect, has_unlabeled_switch_break,
+    exact_i32, exact_u32, expr_has_side_effect, has_unlabeled_switch_break, is_pos_zero,
+    math_member, negate_bool_expr, num_expr_i32, to_i32_bits,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,29 +64,6 @@ impl SimpleLit {
     }
 }
 
-pub(super) fn exact_f64_lit(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Num(n) => Some(*n),
-        Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
-            Expr::Num(n) => Some(-*n),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-pub(super) fn to_i32_bits(expr: &Expr) -> Option<i32> {
-    exact_i32(expr).or_else(|| exact_u32(expr).map(|u| u as i32))
-}
-
-pub(super) fn num_expr_i32(v: i32) -> Expr {
-    if v < 0 {
-        Expr::Unary(UnOp::Neg, Box::new(Expr::Num(-(v as f64))))
-    } else {
-        Expr::Num(v as f64)
-    }
-}
-
 fn is_bool_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Bool(_) | Expr::Unary(UnOp::Not, _) => true,
@@ -134,16 +112,8 @@ pub(in super::super) fn is_already_i32_expr(expr: &Expr) -> bool {
             _,
         ) => true,
         Expr::Cond(_, t, e) => is_already_i32_expr(t) && is_already_i32_expr(e),
-        Expr::Call(callee, args) if args.len() == 2 => matches!(
-            callee.as_ref(),
-            Expr::Member(obj, prop)
-                if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") && prop == "imul"
-        ),
-        Expr::Call(callee, args) if args.len() == 1 => matches!(
-            callee.as_ref(),
-            Expr::Member(obj, prop)
-                if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") && prop == "clz32"
-        ),
+        Expr::Call(callee, args) if args.len() == 2 => math_member(callee) == Some("imul"),
+        Expr::Call(callee, args) if args.len() == 1 => math_member(callee) == Some("clz32"),
         _ => false,
     }
 }
@@ -166,11 +136,7 @@ pub(in super::super) fn is_proven_nonneg_i31(expr: &Expr) -> bool {
             is_proven_nonneg_i31(l) && is_proven_nonneg_i31(r)
         }
         Expr::Cond(_, t, e) => is_proven_nonneg_i31(t) && is_proven_nonneg_i31(e),
-        Expr::Call(callee, args) if args.len() == 1 => matches!(
-            callee.as_ref(),
-            Expr::Member(obj, prop)
-                if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") && prop == "clz32"
-        ),
+        Expr::Call(callee, args) if args.len() == 1 => math_member(callee) == Some("clz32"),
         _ => false,
     }
 }
@@ -179,14 +145,6 @@ fn is_proven_u32_int(expr: &Expr) -> bool {
     is_proven_nonneg_i31(expr)
         || exact_u32(expr).is_some()
         || matches!(expr, Expr::Binary(BinOp::UShr, _, _))
-}
-
-pub(super) fn is_pos_zero(expr: &Expr) -> bool {
-    match expr {
-        Expr::Num(n) => *n == 0.0 && !n.is_sign_negative(),
-        Expr::RawNum(s) => s == "0",
-        _ => false,
-    }
 }
 
 /// Returns `true` iff `expr` is guaranteed to evaluate to an exact integer (never a string, bool,
@@ -208,10 +166,8 @@ fn is_guaranteed_int_expr(expr: &Expr) -> bool {
             _,
         ) => true,
         Expr::Call(callee, args) => matches!(
-            callee.as_ref(),
-            Expr::Member(obj, prop)
-                if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
-                    && ((prop == "imul" && args.len() == 2) || (prop == "clz32" && args.len() == 1))
+            (math_member(callee), args.len()),
+            (Some("imul"), 2) | (Some("clz32"), 1)
         ),
         Expr::Cond(_, t, e) => is_guaranteed_int_expr(t) && is_guaranteed_int_expr(e),
         _ => false,
@@ -403,15 +359,7 @@ fn fold_member_or_index(expr: &mut Expr, changed: &mut bool) -> Option<Expr> {
 
 /// Folds `Math.imul(c1, c2)` -> exact i32 product and `Math.imul(x, 1)` / `Math.imul(1, x)` -> `x | 0`.
 fn fold_call(callee: &Expr, args: &[Expr]) -> Option<Expr> {
-    if args.len() != 2 {
-        return None;
-    }
-    let is_imul = matches!(
-        callee,
-        Expr::Member(obj, prop)
-            if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") && prop == "imul"
-    );
-    if !is_imul {
+    if args.len() != 2 || math_member(callee) != Some("imul") {
         return None;
     }
     let coerce_i32 = |arg: &Expr| {
@@ -740,13 +688,6 @@ fn try_fold_constant_switch(disc: &Expr, cases: &[jsast::SwitchCase]) -> Option<
     Some(collected)
 }
 
-fn negate_bool_cond(cond: &Expr) -> Expr {
-    match cond {
-        Expr::Unary(UnOp::Not, inner) => (**inner).clone(),
-        other => Expr::Unary(UnOp::Not, Box::new(other.clone())),
-    }
-}
-
 struct StmtFolder<'a> {
     local_names: &'a HashSet<String>,
     changed: bool,
@@ -805,7 +746,7 @@ impl VisitMut for StmtFolder<'_> {
                     continue;
                 }
                 Stmt::If(cond, then_b, Some(else_b)) if then_b.is_empty() && !else_b.is_empty() => {
-                    let mut neg = negate_bool_cond(cond);
+                    let mut neg = negate_bool_expr(cond);
                     fold_expr(&mut neg);
                     unwrap_double_not_cond(&mut neg);
                     stmts[i] = Stmt::If(neg, else_b.clone(), None);

@@ -1,0 +1,416 @@
+//! Dead op/cell sweeping, trivial and dead block-parameter elimination, and value compaction.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, RTerm, Root, ValueId};
+use crate::jir::semantic::{CallSemantic, Callee, ConstTree, DropGlue, TypeId};
+use crate::lower::fuse::{op_purity, Purity};
+
+use super::super::cfg::Cfg;
+use super::substitute;
+
+/// Deletes ops whose result nothing reads and whose own work is `Const` or `Read`.
+///
+/// Iterated to a fixpoint here rather than left to the outer rounds, so that a chain of dead
+/// definitions longer than [`super::ROUNDS`] goes in one call. `pure_call` is the D7 extension: a
+/// `Call` with an unused result is `Effect` to [`op_purity`], but an oracle backed by the
+/// effects summaries can vouch that a particular callee neither writes nor observes, and then
+/// the dead call goes too.
+pub(super) fn remove_dead_ops(
+    func: &mut Func,
+    pure_call: Option<&dyn Fn(&Callee) -> bool>,
+) -> bool {
+    let mut changed = false;
+    loop {
+        let mut used = vec![false; func.values.len()];
+        let mut used_cells = vec![false; func.cells.len()];
+        let mut observed_cells = vec![false; func.cells.len()];
+        let mark = |v: ValueId, used: &mut Vec<bool>| {
+            if let Some(slot) = used.get_mut(v.0 as usize) {
+                *slot = true;
+            }
+        };
+        let mark_cell = |c: CellId, cells: &mut Vec<bool>| {
+            if let Some(slot) = cells.get_mut(c.0 as usize) {
+                *slot = true;
+            }
+        };
+        for block in &func.blocks {
+            // The embedded Invoke op and its terminator form one exception boundary, even when a
+            // purity oracle says the call has no ordinary effects and its result is otherwise dead.
+            if let Some(result) = block.invoke_op().and_then(|op| op.result) {
+                mark(result, &mut used);
+            }
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::CellLoad(cell) => {
+                        mark_cell(*cell, &mut used_cells);
+                        mark_cell(*cell, &mut observed_cells);
+                    }
+                    OpKind::CellStore { cell, .. } => {
+                        mark_cell(*cell, &mut used_cells);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(cell),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(cell),
+                        ..
+                    } => {
+                        mark_cell(*cell, &mut used_cells);
+                        mark_cell(*cell, &mut observed_cells);
+                    }
+                    OpKind::Drop {
+                        root: Root::Cell(cell),
+                        glue,
+                        ..
+                    } => {
+                        mark_cell(*cell, &mut used_cells);
+                        if !matches!(glue, DropGlue::None) {
+                            mark_cell(*cell, &mut observed_cells);
+                        }
+                    }
+                    _ => {}
+                }
+                op.kind.for_each_use(|v| mark(v, &mut used));
+            }
+            block.term.for_each_use(|v| mark(v, &mut used));
+        }
+        let mut round = false;
+        for block in &mut func.blocks {
+            let before = block.plain_ops.len();
+            block.plain_ops.retain(|op| match op.result {
+                Some(result) if !used[result.0 as usize] => match &op.kind {
+                    // Only a plain call is the oracle's to vouch for. A call the lowering
+                    // intercepts — a host payload, a `rcgjs.tc.*`/`rcgjs.host.*` marker, raw
+                    // JavaScript — is summarized by its Rust body, which is NOT what runs: the
+                    // DOM lowering replaces it with template/effect emission whose deletion is
+                    // observable (the trace regression this guard pins). The inliner's
+                    // `collect_sites` spells the same refusal.
+                    OpKind::Call {
+                        callee,
+                        host: None,
+                        semantic:
+                            CallSemantic::Ordinary
+                            | CallSemantic::Standard(_)
+                            | CallSemantic::GlobalAllocator,
+                        ..
+                    } => !pure_call.is_some_and(|oracle| oracle(callee)),
+                    OpKind::Call { .. } => true,
+                    kind => op_purity(kind) == Purity::Effect,
+                },
+                None => match &op.kind {
+                    OpKind::CellAlloc(cell) => {
+                        used_cells.get(cell.0 as usize).copied().unwrap_or(true)
+                    }
+                    OpKind::CellStore { cell, .. } => {
+                        observed_cells.get(cell.0 as usize).copied().unwrap_or(true)
+                    }
+                    OpKind::Call {
+                        callee: Callee::Nop,
+                        host: None,
+                        semantic:
+                            CallSemantic::Ordinary
+                            | CallSemantic::Standard(_)
+                            | CallSemantic::GlobalAllocator,
+                        ..
+                    } => false,
+                    _ => true,
+                },
+                _ => true,
+            });
+            round |= block.plain_ops.len() != before;
+        }
+        changed |= round;
+        if !round {
+            return changed;
+        }
+    }
+}
+
+/// What a trivial parameter is replaced by.
+enum Replacement {
+    /// Every edge passes this one value.
+    Value(ValueId),
+    /// Every edge passes some `Const` op with this same tree at this same type; a fresh `Const`
+    /// at the block's head stands in for all of them, since none of the originals need dominate
+    /// the block.
+    Constant(ConstTree, TypeId),
+}
+
+/// Replaces a block parameter whose incoming edges all pass one value by that value.
+///
+/// The entry block is never touched: its parameters are the function's, and `Func::verify` holds
+/// them equal to `sig.abi.parameters`. A parameter that is passed itself on a back edge and one
+/// value everywhere else is trivial — that is the loop-invariant case rule 5 exists for. Edges
+/// that pass equal constant *values* through different `Const` ops (same tree, same type) are
+/// one value too: the merge folds to a fresh constant at the block's head.
+pub(super) fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bool {
+    let (dead_params, candidates) = {
+        // Incoming edge arguments per block, in (predecessor, edge) order. Only the values matter.
+        let incoming = Cfg::incoming_args(func);
+
+        // How many places name each value, and whether a value is a parameter or a constant. Both
+        // decide whether the replacement below is worth making; see `stays_named`. `constants` is
+        // what lets two different `Const` ops count as one incoming value.
+        let mut uses = vec![0usize; func.values.len()];
+        let mut leaf = vec![false; func.values.len()];
+        let mut is_view = vec![false; func.values.len()];
+        let mut constants: BTreeMap<ValueId, &ConstTree> = BTreeMap::new();
+        for block in &func.blocks {
+            for param in &block.params {
+                leaf[param.0 as usize] = true;
+            }
+            for op in block.all_ops() {
+                if let Some(result) = op.result {
+                    match &op.kind {
+                        OpKind::Const(tree) => {
+                            leaf[result.0 as usize] = true;
+                            constants.insert(result, tree);
+                        }
+                        OpKind::BorrowView { .. } | OpKind::RawView { .. } => {
+                            is_view[result.0 as usize] = true;
+                        }
+                        _ => {}
+                    }
+                }
+                op.kind.for_each_use(|v| uses[v.0 as usize] += 1);
+            }
+            block.term.for_each_use(|v| uses[v.0 as usize] += 1);
+        }
+
+        // Backward liveness over non-entry block parameters: any parameter with no use in an op or
+        // non-edge terminator (Return/Throw/Switch.scrut) — including a mutually recursive cycle of
+        // dead loop parameters — needs no replacement at all. Dropping all dead parameters together
+        // frees the value chains that fed them for `remove_dead_ops`.
+        let mut param_of: Vec<Option<(usize, usize)>> = vec![None; func.values.len()];
+        for block in func.blocks.iter().skip(1) {
+            let b_idx = block.id.0 as usize;
+            for (pos, &param) in block.params.iter().enumerate() {
+                param_of[param.0 as usize] = Some((b_idx, pos));
+            }
+        }
+        let mut live_param = vec![false; func.values.len()];
+        let mut work: Vec<ValueId> = Vec::new();
+        let mark_live = |v: ValueId, live_param: &mut [bool], work: &mut Vec<ValueId>| {
+            if param_of.get(v.0 as usize).copied().flatten().is_some() && !live_param[v.0 as usize]
+            {
+                live_param[v.0 as usize] = true;
+                work.push(v);
+            }
+        };
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                op.kind
+                    .for_each_use(|v| mark_live(v, &mut live_param, &mut work));
+            }
+            match &block.term {
+                RTerm::Switch { scrut, .. } => mark_live(*scrut, &mut live_param, &mut work),
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                    mark_live(*v, &mut live_param, &mut work);
+                }
+                _ => {}
+            }
+        }
+        while let Some(v) = work.pop() {
+            let Some((b_idx, pos)) = param_of[v.0 as usize] else {
+                continue;
+            };
+            for args in &incoming[b_idx] {
+                if let Some(&arg) = args.get(pos) {
+                    mark_live(arg, &mut live_param, &mut work);
+                }
+            }
+        }
+        let dead_params: BTreeSet<(usize, usize)> = func
+            .blocks
+            .iter()
+            .skip(1)
+            .flat_map(|block| {
+                let block_id = block.id.0 as usize;
+                let live_ref = &live_param;
+                block
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, param)| !live_ref[param.0 as usize])
+                    .map(move |(position, _)| (block_id, position))
+            })
+            .collect();
+
+        // Every parameter that could go, and what would replace it.
+        let mut candidates: Vec<(usize, usize, ValueId, Replacement)> = Vec::new();
+        for block in func.blocks.iter().skip(1) {
+            let index = block.id.0 as usize;
+            if incoming[index].is_empty() {
+                continue;
+            }
+            for (position, param) in block.params.iter().enumerate() {
+                if dead_params.contains(&(index, position)) {
+                    continue;
+                }
+                // The incoming values other than the parameter itself, one per edge.
+                let mut passed = Vec::with_capacity(incoming[index].len());
+                let mut complete = true;
+                for args in &incoming[index] {
+                    match args.get(position) {
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                        Some(arg) if arg == param => {}
+                        Some(arg) => passed.push(*arg),
+                    }
+                }
+                let (true, Some(&first)) = (complete, passed.first()) else {
+                    continue;
+                };
+                if passed.iter().all(|arg| *arg == first) {
+                    if stays_named(&uses, &leaf, first, passed.len())
+                        || (passed.len() == 1
+                            && uses[first.0 as usize] == 1
+                            && is_view[first.0 as usize])
+                    {
+                        candidates.push((index, position, *param, Replacement::Value(first)));
+                    }
+                } else if let (true, Some(&tree)) = (constant_merge, constants.get(&first)) {
+                    let ty = func.values[first].ty;
+                    let equal_constants = passed.iter().all(|arg| {
+                        func.values[*arg].ty == ty
+                            && constants.get(arg).is_some_and(|other| *other == tree)
+                    });
+                    if equal_constants
+                        && func.values[*param].ty == ty
+                        && func.values[*param].carrier == Carrier::Baseline
+                    {
+                        candidates.push((
+                            index,
+                            position,
+                            *param,
+                            Replacement::Constant(tree.clone(), ty),
+                        ));
+                    }
+                }
+            }
+        }
+        (dead_params, candidates)
+    };
+
+    // A parameter replaced by another parameter that is itself going would end up standing for
+    // whatever THAT one stands for, which is how the guard above gets bypassed — and a cycle of
+    // two such parameters would leave both undefined. Neither is worth chasing: the round loop
+    // above runs this pass again, and the chain resolves one link per round.
+    let going: BTreeSet<ValueId> = candidates.iter().map(|(_, _, param, _)| *param).collect();
+    let mut dropped: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
+    for (block, position) in &dead_params {
+        dropped[*block].push(*position);
+    }
+    let mut inserted: Vec<Vec<Op>> = vec![Vec::new(); func.blocks.len()];
+    let mut substitution: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    for (index, position, param, replacement) in candidates {
+        let value = match replacement {
+            Replacement::Value(value) => {
+                if going.contains(&value) {
+                    continue;
+                }
+                value
+            }
+            Replacement::Constant(tree, ty) => {
+                let def = func.values[param];
+                let fresh = func.push_value(ty, def.carrier, def.origin);
+                inserted[index].push(Op {
+                    result: Some(fresh),
+                    origin: def.origin,
+                    kind: OpKind::Const(tree),
+                });
+                fresh
+            }
+        };
+        dropped[index].push(position);
+        substitution.insert(param, value);
+    }
+    if substitution.is_empty() && dead_params.is_empty() {
+        return false;
+    }
+
+    for positions in &mut dropped {
+        positions.sort_unstable();
+        positions.dedup();
+    }
+    for block in &mut func.blocks {
+        let index = block.id.0 as usize;
+        for position in dropped[index].iter().rev() {
+            block.params.remove(*position);
+        }
+        for (offset, op) in std::mem::take(&mut inserted[index]).into_iter().enumerate() {
+            block.plain_ops.insert(offset, op);
+        }
+        block.term.edges_mut(|target, args| {
+            for position in dropped[target.0 as usize].iter().rev() {
+                if *position < args.len() {
+                    args.remove(*position);
+                }
+            }
+        });
+    }
+    substitute(func, &substitution);
+    true
+}
+
+/// Whether replacing a trivial parameter by `value` leaves `value` spelled as a name.
+///
+/// A block parameter is always a name, so removing one and putting an *expression* where it stood
+/// hands that expression to `fuse`, which inlines a single-use value into its reader — and a reader
+/// may spell its operand more than once (`js/value.rs` rebuilds an enum out of three reads of the
+/// same operand). Nest that a few deep and one parameter's removal multiplies the printed text: on
+/// `core-tests/39_native_vec_drop` it took `RawVec::grow_amortized` from 4.2 KB to 10.9 KB.
+///
+/// So the replacement is made only when it cannot start that: `value` is itself a parameter or a
+/// constant (a name or a literal either way), or it has a use besides the edge arguments this
+/// removes, which leaves it with two and `fuse` names anything used twice.
+fn stays_named(uses: &[usize], leaf: &[bool], value: ValueId, edges: usize) -> bool {
+    let index = value.0 as usize;
+    leaf.get(index).copied().unwrap_or(false) || uses.get(index).copied().unwrap_or(0) > edges
+}
+
+/// Whether `func.values` contains any entry with no defining block parameter or op.
+pub(super) fn has_orphaned_values(func: &Func) -> bool {
+    let mut defined = vec![false; func.values.len()];
+    for block in &func.blocks {
+        for param in &block.params {
+            if let Some(slot) = defined.get_mut(param.0 as usize) {
+                *slot = true;
+            }
+        }
+        for op in block.all_ops() {
+            if let Some(result) = op.result {
+                if let Some(slot) = defined.get_mut(result.0 as usize) {
+                    *slot = true;
+                }
+            }
+        }
+    }
+    defined.into_iter().any(|is_defined| !is_defined)
+}
+
+/// Drops the value-table entries of every definition the rounds above deleted.
+///
+/// Deleting an op, a block or a block parameter leaves its `ValueDef` behind with nothing defining
+/// it, and `Func::verify` rejects that ("value vN is never defined"). Every one of them is
+/// unreferenced by construction: a deleted op's result was unused, a removed parameter's uses were
+/// substituted first, and only unreachable blocks can name a value an unreachable block defined.
+pub(super) fn compact_values(func: &mut Func) {
+    let mut dead: BTreeSet<ValueId> = (0..func.values.len() as u32).map(ValueId).collect();
+    for block in &func.blocks {
+        for param in &block.params {
+            dead.remove(param);
+        }
+        for op in block.all_ops() {
+            if let Some(result) = op.result {
+                dead.remove(&result);
+            }
+        }
+    }
+    crate::lower::ssa::compact_values(func, &dead);
+}

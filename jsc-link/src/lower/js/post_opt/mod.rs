@@ -15,11 +15,11 @@ mod switch_lut;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use rcgjs_object::jsast::{self, Expr, Stmt};
 
-use super::ast_util::{collect_top_locals, tally_ident_reads_stmt};
+use super::ast_util::collect_fn_locals;
 use super::loop_opt;
 
 pub(crate) use coalesce::coalesce_disjoint_locals_decl;
@@ -47,9 +47,7 @@ pub(super) fn run_speed_post_opts_with_mode(
     let Stmt::FunctionDecl { params, body, .. } = decl else {
         return;
     };
-    let mut local_names: HashSet<String> = params.iter().cloned().collect();
-    let mut uninit_locals: HashSet<String> = HashSet::new();
-    collect_top_locals(body, &mut local_names, &mut uninit_locals);
+    let (mut local_names, uninit_locals) = collect_fn_locals(params, body);
 
     // 1. Fold constant expressions, constant array indexing (`[1][0]`), single-assign literal
     //    propagation (`ah = 14`, `E = "children"`, `k = "Some"`), and constant switches.
@@ -193,28 +191,4 @@ fn prepend_decls(body: &mut Vec<Stmt>, extra: Vec<(String, Option<Expr>)>) {
     } else {
         body.insert(0, jsast::lets(extra));
     }
-}
-
-pub(super) fn alloc_fresh_local(
-    local_names: &mut HashSet<String>,
-    extra_decls: &mut Vec<(String, Option<Expr>)>,
-    prefix: &str,
-) -> String {
-    let mut n = 0usize;
-    loop {
-        let name = format!("{prefix}{n}");
-        if local_names.insert(name.clone()) {
-            extra_decls.push((name.clone(), None));
-            return name;
-        }
-        n += 1;
-    }
-}
-
-pub(super) fn tally_ident_reads(stmts: &[Stmt]) -> HashMap<String, usize> {
-    let mut counts = HashMap::new();
-    for stmt in stmts {
-        tally_ident_reads_stmt(stmt, &mut counts);
-    }
-    counts
 }

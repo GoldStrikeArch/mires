@@ -1,0 +1,3183 @@
+#![allow(
+    clippy::too_many_lines,
+    reason = "unit tests build multi-block JIR fixtures inline"
+)]
+
+use super::cleanup::compact_values;
+use super::*;
+use crate::jir::origin::CallerLocation;
+use crate::jir::repr::{FuncBuilder, Proj, RBlockId, RTerm, Root};
+use crate::jir::semantic::{
+    AbiSignature, BinaryOp, CallSemantic, Callee, CastKind, DefinitionId, InlineHint, ItemId,
+    Signature, TypeId,
+};
+use crate::jir::types::{
+    IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
+};
+use crate::jir::{OriginId, StrId};
+
+fn split_payload_merges(func: &mut Func, table: &TypeTable) -> bool {
+    super::jump_thread::split_payload_merges(func, table, &mut CfgCache::new())
+}
+
+fn fold_signed_lt_step_overflow(func: &mut Func, table: &TypeTable) -> bool {
+    super::checked_arith::fold_signed_lt_step_overflow(func, table, &mut CfgCache::new())
+}
+
+fn thread_one_merge(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witness>) -> bool {
+    super::jump_thread::thread_one_merge(func, table, witnesses, &mut CfgCache::new())
+}
+
+const I32: TypeId = TypeId(1);
+const NO_ORIGIN: OriginId = OriginId(0);
+
+/// A table with one type: `i32`, which is what every value below is.
+fn table() -> TypeTable {
+    let mut table = TypeTable::new();
+    table.insert(TypeDescriptor {
+        id: I32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            bits: 32,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: true,
+                bits: 32,
+                repr: IntRepr::Number,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: I32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    table
+}
+
+fn builder() -> FuncBuilder {
+    FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 0,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 0,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: Vec::new(),
+            result: I32,
+        },
+    )
+}
+
+fn constant(value: u128) -> OpKind {
+    OpKind::Const(ConstTree::Scalar {
+        bits: value,
+        bytes: 4,
+    })
+}
+
+/// A projected unsigned checked add stays entirely scalar.
+#[test]
+fn unsigned_checked_add_pair_is_split_before_lowering() {
+    use crate::jir::types::{FieldDescriptor, FieldKey};
+
+    const U32: TypeId = TypeId(3);
+    const BOOL: TypeId = TypeId(4);
+    const CHECKED: TypeId = TypeId(5);
+
+    let scalar = |id, kind, int| TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    let mut types = TypeTable::new();
+    types.insert(scalar(
+        U32,
+        TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        Some(IntFacts {
+            signed: false,
+            bits: 32,
+            repr: IntRepr::Number,
+        }),
+    ));
+    types.insert(scalar(BOOL, TypeKind::Bool, None));
+    let mut checked = scalar(CHECKED, TypeKind::Tuple(vec![U32, BOOL]), None);
+    checked.js.is_indirect = true;
+    checked.js.needs_clone = true;
+    checked.js.fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: U32,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: BOOL,
+            offset: 4,
+        },
+    ];
+    types.insert(checked);
+
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let lhs = b.op(entry, constant(u128::from(u32::MAX)), U32, NO_ORIGIN);
+    let rhs = b.op(entry, constant(1), U32, NO_ORIGIN);
+    let pair = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::AddWithOverflow,
+            l: lhs,
+            r: rhs,
+            ty: U32,
+        },
+        CHECKED,
+        NO_ORIGIN,
+    );
+    let wrapped = b.op(
+        entry,
+        OpKind::Field {
+            base: pair,
+            variant: None,
+            field: 0,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let overflow = b.op(
+        entry,
+        OpKind::Field {
+            base: pair,
+            variant: None,
+            field: 1,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    let output = b.op(
+        entry,
+        OpKind::Aggregate {
+            ty: CHECKED,
+            variant: 0,
+            active_field: None,
+            fields: vec![wrapped, overflow],
+        },
+        CHECKED,
+        NO_ORIGIN,
+    );
+    b.terminate(entry, RTerm::Return(Some(output)));
+    let mut func = b.finish();
+    func.sig.result = CHECKED;
+    let mut witnesses = Vec::new();
+
+    assert!(run_with(
+        &mut func,
+        &types,
+        &Options::default(),
+        &mut witnesses
+    ));
+    func.verify(&types).expect("split checked add verifies");
+    assert!(!func.blocks[RBlockId(0)].all_ops().any(|op| matches!(
+        op.kind,
+        OpKind::Binary {
+            op: BinaryOp::AddWithOverflow,
+            ..
+        } | OpKind::Field { .. }
+    )));
+    assert!(func.blocks[RBlockId(0)].all_ops().any(|op| matches!(
+        op.kind,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            ..
+        }
+    )));
+    super::super::witness::check_all(&witnesses, &func, &types).expect("split witness checks");
+}
+
+/// A `switch` on a constant takes one edge, and the arms it did not take go away with the
+/// blocks that held them.
+#[test]
+fn a_constant_switch_folds_and_its_dead_arm_goes() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let scrut = b.op(entry, constant(1), I32, NO_ORIGIN);
+    let taken = b.block();
+    let dead = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut,
+            scrut_ty: I32,
+            cases: vec![(1, taken, Vec::new())],
+            default: (dead, Vec::new()),
+        },
+    );
+    let one = b.op(taken, constant(7), I32, NO_ORIGIN);
+    b.terminate(taken, RTerm::Return(Some(one)));
+    b.terminate(dead, RTerm::Unreachable);
+    let mut func = b.finish();
+
+    assert!(run(&mut func, &table()));
+    assert_eq!(func.blocks.len(), 2, "the default arm is unreachable");
+    assert!(matches!(
+        func.blocks[RBlockId(0)].term,
+        RTerm::Goto(RBlockId(1), _)
+    ));
+    // Block ids stay dense and equal to their index, which the verifier requires.
+    for (index, block) in func.blocks.iter().enumerate() {
+        assert_eq!(block.id.0 as usize, index);
+    }
+}
+
+/// An assert whose constant condition equals `expected` can never fire and goes; one whose
+/// constant disagrees always fires and stays, and one on a non-constant is never touched.
+#[test]
+fn settled_asserts_go_and_live_ones_stay() {
+    use crate::jir::repr::RAssertMessage;
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let truth = b.op(
+        entry,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+        I32,
+        NO_ORIGIN,
+    );
+    let falsity = b.op(
+        entry,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+        I32,
+        NO_ORIGIN,
+    );
+    // Not a `Const` op, so the pass has no verdict on it.
+    let unknown = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: truth,
+            r: falsity,
+            ty: I32,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let assert = |cond, expected| OpKind::Assert {
+        cond,
+        expected,
+        msg: RAssertMessage::NullPointer,
+        track_caller: CallerLocation::None,
+    };
+    b.effect(entry, assert(truth, true), NO_ORIGIN); // settled: goes
+    b.effect(entry, assert(falsity, false), NO_ORIGIN); // settled: goes
+    b.effect(entry, assert(truth, false), NO_ORIGIN); // always fires: stays
+    b.effect(entry, assert(unknown, true), NO_ORIGIN); // not constant: stays
+    let zero = b.op(entry, constant(0), I32, NO_ORIGIN);
+    b.terminate(entry, RTerm::Return(Some(zero)));
+    let mut func = b.finish();
+
+    assert!(run(&mut func, &table()));
+    let kept: Vec<bool> = func.blocks[RBlockId(0)]
+        .all_ops()
+        .filter_map(|op| match &op.kind {
+            OpKind::Assert { expected, .. } => Some(*expected),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        vec![false, true],
+        "the always-firing and the non-constant assert survive"
+    );
+}
+
+/// An unused pure op goes; an effectful one stays however unused its result is.
+#[test]
+fn dead_pure_ops_go_and_effects_stay() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let unused = b.op(entry, constant(1), I32, NO_ORIGIN);
+    // A chain: `dead` reads `unused`, and nothing reads `dead`. Both go, in one call.
+    let _dead = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: unused,
+            r: unused,
+            ty: I32,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let _call = b.op(
+        entry,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            function: None,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let kept = b.op(entry, constant(3), I32, NO_ORIGIN);
+    b.terminate(entry, RTerm::Return(Some(kept)));
+    let mut func = b.finish();
+
+    assert!(run(&mut func, &table()));
+    assert_eq!(
+        func.blocks[RBlockId(0)].plain_ops.len(),
+        2,
+        "the call and the return value"
+    );
+    assert!(matches!(
+        func.blocks[RBlockId(0)].plain_ops[0].kind,
+        OpKind::Call { .. }
+    ));
+}
+
+/// A loop-carried parameter whose only other incoming value is one constant is trivial: the
+/// self reference on the back edge does not count against it.
+#[test]
+fn a_loop_invariant_parameter_is_replaced_by_its_one_value() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let seed = b.op(entry, constant(5), I32, NO_ORIGIN);
+    let header = b.block();
+    let param = b.block_param(header, I32, NO_ORIGIN);
+    let exit = b.block();
+    b.terminate(entry, RTerm::Goto(header, vec![seed]));
+    // `header` loops back to itself passing the parameter, or leaves with it.
+    b.terminate(
+        header,
+        RTerm::Switch {
+            scrut: param,
+            scrut_ty: I32,
+            cases: vec![(0, header, vec![param])],
+            default: (exit, Vec::new()),
+        },
+    );
+    b.terminate(exit, RTerm::Return(Some(param)));
+    let mut func = b.finish();
+
+    assert!(run(&mut func, &table()));
+    assert!(
+        func.blocks[RBlockId(1)].params.is_empty(),
+        "the parameter is trivial"
+    );
+    assert!(matches!(
+        func.blocks[RBlockId(0)].term,
+        RTerm::Goto(_, ref args) if args.is_empty()
+    ));
+    assert!(matches!(
+        func.blocks[RBlockId(2)].term,
+        RTerm::Return(Some(v)) if v == seed
+    ));
+}
+
+/// A used trivial parameter and an unused neighbor are removed in one stable positional edit.
+#[test]
+fn a_dead_parameter_and_a_trivial_neighbor_drop_together() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let kept = b.op(entry, constant(5), I32, NO_ORIGIN);
+    let unused = b.op(entry, constant(9), I32, NO_ORIGIN);
+    let join = b.block();
+    let kept_param = b.block_param(join, I32, NO_ORIGIN);
+    let _dead_param = b.block_param(join, I32, NO_ORIGIN);
+    b.terminate(entry, RTerm::Goto(join, vec![kept, unused]));
+    b.terminate(join, RTerm::Return(Some(kept_param)));
+    let mut func = b.finish();
+
+    assert!(run(&mut func, &table()));
+    assert!(func.blocks[RBlockId(1)].params.is_empty());
+    assert!(matches!(
+        func.blocks[RBlockId(0)].term,
+        RTerm::Goto(_, ref args) if args.is_empty()
+    ));
+    assert!(matches!(
+        func.blocks[RBlockId(1)].term,
+        RTerm::Return(Some(value)) if value == kept
+    ));
+    func.verify(&table()).unwrap();
+}
+
+/// `assert!(0 < size && size <= isize::MAX)` is two literal comparisons after
+/// monomorphization. v1 folded them before it took the item's references, so a lane that did
+/// not would reference a `panic` the optimized program no longer contains.
+#[test]
+fn a_literal_comparison_folds_and_takes_the_panic_arm_with_it() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let zero = b.op(entry, constant(0), I32, NO_ORIGIN);
+    let four = b.op(entry, constant(4), I32, NO_ORIGIN);
+    let less = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: zero,
+            r: four,
+            ty: I32,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let ok = b.block();
+    let panics = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: less,
+            scrut_ty: I32,
+            // `0` is the false arm; a `bool` switch's default is the true one.
+            cases: vec![(0, panics, Vec::new())],
+            default: (ok, Vec::new()),
+        },
+    );
+    let result = b.op(ok, constant(7), I32, NO_ORIGIN);
+    b.terminate(ok, RTerm::Return(Some(result)));
+    b.terminate(panics, RTerm::Unreachable);
+    let mut func = b.finish();
+
+    assert!(run(&mut func, &table()));
+    assert_eq!(func.blocks.len(), 2, "the panic arm is unreachable");
+    // A signed comparison reads its operands sign-extended: `-1 < 4`, not `0xffff_ffff < 4`.
+    assert!(signed_value(u128::from(u32::MAX), 32) < 0);
+}
+
+/// `FuncBuilder::finish` with the JavaScript parameter count synced to the parameters the
+/// test actually added, which `Func::verify` checks.
+fn finished(b: FuncBuilder) -> Func {
+    let mut func = b.finish();
+    func.sig.abi.parameters = func.params.len() as u16;
+    func
+}
+
+const OPTION: TypeId = TypeId(2);
+
+/// The [`table`] plus an `Option`-shaped tagged enum: variant 0 carries nothing at
+/// discriminant 0, variant 1 carries one `i32` at discriminant 1.
+fn option_table() -> TypeTable {
+    use crate::jir::types::{FieldDescriptor, FieldKey, NominalDiscriminant, VariantDescriptor};
+    let mut table = table();
+    let tag = |bits| Some(NominalDiscriminant { bits, bytes: 1 });
+    table.insert(TypeDescriptor {
+        id: OPTION,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 7,
+            },
+            args: Vec::new(),
+            form: crate::jir::types::NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: StrId(0),
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                    physical_tag: tag(0),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: StrId(0),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: I32,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: tag(1),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: OPTION,
+            unsized_tail: None,
+            enum_repr: Some(crate::jir::types::EnumRepr::Tag { fieldless: false }),
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    table
+}
+
+/// The merge-then-switch shape: an option built as `Some` on one edge and `None` on the
+/// other, discriminated immediately at the merge. Returns the builder plus the ids of the
+/// creation blocks and the option values, with the merge at the returned block id.
+fn merge_shape(b: &mut FuncBuilder) -> (RBlockId, RBlockId, ValueId, ValueId, RBlockId) {
+    let entry = FuncBuilder::ENTRY;
+    let scrut = b.param(I32, NO_ORIGIN);
+    let some_bb = b.block();
+    let none_bb = b.block();
+    let merge = b.block();
+    let param = b.block_param(merge, OPTION, NO_ORIGIN);
+    let some_arm = b.block();
+    let arm_param = b.block_param(some_arm, OPTION, NO_ORIGIN);
+    let none_arm = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut,
+            scrut_ty: I32,
+            cases: vec![(0, none_bb, Vec::new())],
+            default: (some_bb, Vec::new()),
+        },
+    );
+    let payload = b.op(some_bb, constant(7), I32, NO_ORIGIN);
+    let some_value = b.op(
+        some_bb,
+        OpKind::Aggregate {
+            ty: OPTION,
+            variant: 1,
+            active_field: None,
+            fields: vec![payload],
+        },
+        OPTION,
+        NO_ORIGIN,
+    );
+    b.terminate(some_bb, RTerm::Goto(merge, vec![some_value]));
+    let none_value = b.op(
+        none_bb,
+        OpKind::Aggregate {
+            ty: OPTION,
+            variant: 0,
+            active_field: None,
+            fields: Vec::new(),
+        },
+        OPTION,
+        NO_ORIGIN,
+    );
+    b.terminate(none_bb, RTerm::Goto(merge, vec![none_value]));
+    let discr = b.op(merge, OpKind::Discriminant(param), I32, NO_ORIGIN);
+    b.terminate(
+        merge,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: I32,
+            cases: vec![(0, none_arm, Vec::new())],
+            default: (some_arm, vec![param]),
+        },
+    );
+    let field = b.op(
+        some_arm,
+        OpKind::Field {
+            base: arm_param,
+            variant: Some(1),
+            field: 0,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    b.terminate(some_arm, RTerm::Return(Some(field)));
+    let fallback = b.op(none_arm, constant(9), I32, NO_ORIGIN);
+    b.terminate(none_arm, RTerm::Return(Some(fallback)));
+    (some_bb, none_bb, some_value, none_value, merge)
+}
+
+/// How many `Discriminant` ops the function still holds.
+fn discriminants(func: &Func) -> usize {
+    func.blocks
+        .iter()
+        .flat_map(|block| block.all_ops())
+        .filter(|op| matches!(op.kind, OpKind::Discriminant(_)))
+        .count()
+}
+
+/// Both creation edges of a merge-then-switch jump straight to their arms, the merge dies,
+/// and the function still verifies.
+#[test]
+fn a_variant_merge_is_threaded_per_edge() {
+    let mut b = builder();
+    merge_shape(&mut b);
+    let mut func = finished(b);
+    let table = option_table();
+
+    assert!(run(&mut func, &table));
+    assert_eq!(discriminants(&func), 0, "the merge block is gone");
+    func.verify(&table).expect("threaded function verifies");
+    // The `Some` path returns the payload's constant, the `None` path the fallback: both
+    // arms are reached directly now, so both return constants survive.
+    let returned: Vec<ValueId> = func
+        .blocks
+        .iter()
+        .filter_map(|block| match block.term {
+            RTerm::Return(Some(v)) => Some(v),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(returned.len(), 2, "both arms stay reachable");
+}
+
+#[test]
+fn threading_preserves_the_private_normal_successor() {
+    let mut b = builder();
+    let (some, other, some_value, other_value, normal) = merge_shape(&mut b);
+    let cleanup = b.block();
+    let payload = b.op(other, constant(9), I32, NO_ORIGIN);
+    b.invoke_effect(
+        some,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            function: None,
+            args: vec![],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        NO_ORIGIN,
+        (normal, vec![some_value]),
+        (cleanup, vec![]),
+    );
+    b.terminate(cleanup, RTerm::Throw(None));
+    let mut func = finished(b);
+    let RTerm::Switch {
+        default: (shared, _),
+        ..
+    } = func.blocks[normal].term
+    else {
+        unreachable!()
+    };
+    let other = &mut func.blocks[other];
+    other.plain_ops.rotate_right(1);
+    let OpKind::Aggregate {
+        variant, fields, ..
+    } = &mut other.plain_ops[1].kind
+    else {
+        unreachable!()
+    };
+    *variant = 1;
+    *fields = vec![payload];
+    other.term = RTerm::Goto(shared, vec![other_value]);
+    let table = option_table();
+    func.verify(&table).unwrap();
+    assert!(!thread_one_merge(&mut func, &table, &mut vec![]));
+    run(&mut func, &table);
+    func.verify(&table).unwrap();
+}
+
+/// A value whose storage escapes its ssa name (here through `SetDiscriminant`) is never
+/// threaded on, while the other edge still is.
+#[test]
+fn an_escaping_discriminant_is_not_threaded() {
+    let mut b = builder();
+    let (some_bb, _, some_value, _, _) = merge_shape(&mut b);
+    b.effect(
+        some_bb,
+        OpKind::SetDiscriminant {
+            base: some_value,
+            variant: 1,
+        },
+        NO_ORIGIN,
+    );
+    let mut func = finished(b);
+    let table = option_table();
+
+    run(&mut func, &table);
+    assert_eq!(
+        discriminants(&func),
+        1,
+        "the merge survives for the pinned edge"
+    );
+    func.verify(&table).expect("still verifies");
+}
+
+/// A merge block with any op besides the one `Discriminant` is refused whole: retargeting
+/// would skip that op, and duplicating it is not this rule's business.
+#[test]
+fn a_merge_with_extra_work_is_not_threaded() {
+    let mut b = builder();
+    let (_, _, _, _, merge) = merge_shape(&mut b);
+    // An extra op in the merge, kept alive by an arm's return below.
+    let extra = b.op(merge, constant(5), I32, NO_ORIGIN);
+    // Reroute the none arm to return the merge-defined value so nothing deletes it.
+    let none_arm = RBlockId(func_none_arm(&b));
+    b.terminate(none_arm, RTerm::Return(Some(extra)));
+    let mut func = finished(b);
+    let table = option_table();
+
+    run(&mut func, &table);
+    assert_eq!(discriminants(&func), 1, "the merge is untouched");
+    func.verify(&table).expect("still verifies");
+}
+
+/// The none arm's block id in the [`merge_shape`] layout.
+fn func_none_arm(b: &FuncBuilder) -> u32 {
+    (b.func().blocks.len() - 1) as u32
+}
+
+/// An arm edge that wants a value the merge defines (the discriminant itself) refuses the
+/// thread for that edge.
+#[test]
+fn an_arm_wanting_the_discriminant_is_not_threaded() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let scrut = b.param(I32, NO_ORIGIN);
+    let some_bb = b.block();
+    let merge = b.block();
+    let param = b.block_param(merge, OPTION, NO_ORIGIN);
+    let arm = b.block();
+    let arm_param = b.block_param(arm, I32, NO_ORIGIN);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut,
+            scrut_ty: I32,
+            cases: vec![(0, some_bb, Vec::new())],
+            default: (some_bb, Vec::new()),
+        },
+    );
+    let some_value = b.op(
+        some_bb,
+        OpKind::Aggregate {
+            ty: OPTION,
+            variant: 1,
+            active_field: None,
+            fields: Vec::new(),
+        },
+        OPTION,
+        NO_ORIGIN,
+    );
+    b.terminate(some_bb, RTerm::Goto(merge, vec![some_value]));
+    let discr = b.op(merge, OpKind::Discriminant(param), I32, NO_ORIGIN);
+    b.terminate(
+        merge,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: I32,
+            cases: Vec::new(),
+            default: (arm, vec![discr]),
+        },
+    );
+    b.terminate(arm, RTerm::Return(Some(arm_param)));
+    let mut func = finished(b);
+    let table = option_table();
+
+    run(&mut func, &table);
+    assert_eq!(discriminants(&func), 1, "the edge is refused");
+    func.verify(&table).expect("still verifies");
+}
+
+/// Two edges passing the same constant value through two different `Const` ops fold like a
+/// single value: the parameter goes and a constant at the block's head stands in.
+#[test]
+fn a_parameter_fed_one_constant_value_twice_folds() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let scrut = b.param(I32, NO_ORIGIN);
+    let left = b.block();
+    let right = b.block();
+    let join = b.block();
+    let param = b.block_param(join, I32, NO_ORIGIN);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut,
+            scrut_ty: I32,
+            cases: vec![(0, left, Vec::new())],
+            default: (right, Vec::new()),
+        },
+    );
+    let a = b.op(left, constant(7), I32, NO_ORIGIN);
+    b.terminate(left, RTerm::Goto(join, vec![a]));
+    let c = b.op(right, constant(7), I32, NO_ORIGIN);
+    b.terminate(right, RTerm::Goto(join, vec![c]));
+    b.terminate(join, RTerm::Return(Some(param)));
+    let mut func = finished(b);
+
+    assert!(run(&mut func, &table()));
+    let join_block = &func.blocks[RBlockId(3)];
+    assert!(join_block.params.is_empty(), "the parameter folded");
+    assert!(
+        matches!(join_block.term, RTerm::Return(Some(v))
+        if matches!(
+            func.blocks.iter().flat_map(|b| b.all_ops()).find(|op| op.result == Some(v)),
+            Some(op) if matches!(op.kind, OpKind::Const(_))
+        )),
+        "the return reads a constant"
+    );
+    func.verify(&table()).expect("still verifies");
+}
+
+/// Two different constant values do not fold, exactly as two different values never did.
+#[test]
+fn different_constant_values_do_not_fold() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let scrut = b.param(I32, NO_ORIGIN);
+    let left = b.block();
+    let right = b.block();
+    let join = b.block();
+    let param = b.block_param(join, I32, NO_ORIGIN);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut,
+            scrut_ty: I32,
+            cases: vec![(0, left, Vec::new())],
+            default: (right, Vec::new()),
+        },
+    );
+    let a = b.op(left, constant(7), I32, NO_ORIGIN);
+    b.terminate(left, RTerm::Goto(join, vec![a]));
+    let c = b.op(right, constant(8), I32, NO_ORIGIN);
+    b.terminate(right, RTerm::Goto(join, vec![c]));
+    b.terminate(join, RTerm::Return(Some(param)));
+    let mut func = finished(b);
+
+    assert!(!run(&mut func, &table()), "nothing here folds");
+    assert_eq!(func.blocks[RBlockId(3)].params.len(), 1);
+}
+
+/// A dead call goes only when the oracle vouches for its callee, and stays without one.
+#[test]
+fn a_dead_call_needs_the_purity_oracle() {
+    let call = || OpKind::Call {
+        callee: Callee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            link_name: StrId(0),
+        },
+        function: None,
+        args: Vec::new(),
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Ordinary,
+        host: None,
+    };
+    let build = || {
+        let mut b = builder();
+        let entry = FuncBuilder::ENTRY;
+        let _dead = b.op(entry, call(), I32, NO_ORIGIN);
+        let kept = b.op(entry, constant(3), I32, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(kept)));
+        b.finish()
+    };
+
+    let mut without = build();
+    run(&mut without, &table());
+    assert_eq!(
+        without.blocks[RBlockId(0)].plain_ops.len(),
+        2,
+        "no oracle, the call stays"
+    );
+
+    let mut with = build();
+    let oracle = |_: &Callee| true;
+    let options = Options {
+        pure_call: Some(&oracle),
+        ..Options::default()
+    };
+    assert!(run_with(&mut with, &table(), &options, &mut Vec::new()));
+    assert_eq!(
+        with.blocks[RBlockId(0)].plain_ops.len(),
+        1,
+        "the oracle deletes the call"
+    );
+    assert!(matches!(
+        with.blocks[RBlockId(0)].plain_ops[0].kind,
+        OpKind::Const(_)
+    ));
+}
+
+#[test]
+fn a_dead_protected_call_keeps_its_exception_boundary() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let normal = b.block();
+    let cleanup = b.block();
+    let kept = b.op(entry, constant(3), I32, NO_ORIGIN);
+    b.op(entry, constant(9), I32, NO_ORIGIN);
+    b.invoke_op(
+        entry,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 1,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(0),
+            },
+            function: None,
+            args: vec![],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        I32,
+        NO_ORIGIN,
+        (normal, vec![]),
+        (cleanup, vec![]),
+    );
+    b.terminate(normal, RTerm::Return(Some(kept)));
+    b.terminate(cleanup, RTerm::Throw(None));
+    let mut func = b.finish();
+    func.verify(&table()).unwrap();
+    let oracle = |_: &Callee| true;
+    let options = Options {
+        pure_call: Some(&oracle),
+        ..Options::default()
+    };
+    assert!(run_with(&mut func, &table(), &options, &mut vec![]));
+    func.verify(&table()).unwrap();
+    assert_eq!(func.blocks[RBlockId(0)].op_count(), 2);
+    assert!(matches!(
+        func.blocks[RBlockId(0)].invoke_op().unwrap().kind,
+        OpKind::Call { .. }
+    ));
+    assert!(matches!(
+        func.blocks[RBlockId(0)].term,
+        RTerm::Invoke { .. }
+    ));
+}
+
+/// An intercepted call — a host-semantic callee here — is never the oracle's to vouch
+/// dead, purity notwithstanding: the summary describes the Rust body, and the lowering
+/// replaces that body with observable template/effect emission.
+#[test]
+fn the_pure_call_oracle_never_vouches_an_intercepted_call() {
+    let call = || OpKind::Call {
+        callee: Callee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            link_name: StrId(0),
+        },
+        function: None,
+        args: Vec::new(),
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Host,
+        host: None,
+    };
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let _dead = b.op(entry, call(), I32, NO_ORIGIN);
+    let kept = b.op(entry, constant(3), I32, NO_ORIGIN);
+    b.terminate(entry, RTerm::Return(Some(kept)));
+    let mut func = b.finish();
+
+    let oracle = |_: &Callee| true;
+    let options = Options {
+        pure_call: Some(&oracle),
+        ..Options::default()
+    };
+    run_with(&mut func, &table(), &options, &mut Vec::new());
+    assert_eq!(
+        func.blocks[RBlockId(0)].plain_ops.len(),
+        2,
+        "the intercepted call stays, oracle or no oracle"
+    );
+}
+
+/// Every fold records a witness, the witnesses check against the final function, and a
+/// corrupted one is rejected.
+#[test]
+fn folds_record_checkable_witnesses() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let zero = b.op(entry, constant(0), I32, NO_ORIGIN);
+    let four = b.op(entry, constant(4), I32, NO_ORIGIN);
+    let less = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: zero,
+            r: four,
+            ty: I32,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    let ok = b.block();
+    let panics = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: less,
+            scrut_ty: I32,
+            cases: vec![(0, panics, Vec::new())],
+            default: (ok, Vec::new()),
+        },
+    );
+    let result = b.op(ok, constant(7), I32, NO_ORIGIN);
+    b.terminate(ok, RTerm::Return(Some(result)));
+    b.terminate(panics, RTerm::Unreachable);
+    let mut func = b.finish();
+    let table = table();
+    let mut witnesses = Vec::new();
+
+    assert!(run_with(
+        &mut func,
+        &table,
+        &Options::default(),
+        &mut witnesses
+    ));
+    assert!(
+        witnesses
+            .iter()
+            .any(|w| matches!(w, super::super::witness::Witness::ConstFold { .. })),
+        "the comparison fold is witnessed"
+    );
+    assert!(
+        witnesses
+            .iter()
+            .any(|w| matches!(w, super::super::witness::Witness::BranchFold { .. })),
+        "the switch fold is witnessed"
+    );
+    super::super::witness::check_all(&witnesses, &func, &table).expect("witnesses check");
+
+    // Corrupt the fold's recorded result: the independent evaluator disagrees.
+    for witness in &mut witnesses {
+        if let super::super::witness::Witness::ConstFold { result, .. } = witness {
+            *result = !*result;
+        }
+    }
+    assert!(super::super::witness::check_all(&witnesses, &func, &table).is_err());
+}
+
+/// A parameter that genuinely merges two values stays, and so does its edge argument. The
+/// switch is on a function parameter, so nothing folds it.
+#[test]
+fn a_real_merge_parameter_stays() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let scrut = b.param(I32, NO_ORIGIN);
+    let left = b.block();
+    let right = b.block();
+    let join = b.block();
+    let param = b.block_param(join, I32, NO_ORIGIN);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut,
+            scrut_ty: I32,
+            cases: vec![(0, left, Vec::new())],
+            default: (right, Vec::new()),
+        },
+    );
+    let a = b.op(left, constant(1), I32, NO_ORIGIN);
+    b.terminate(left, RTerm::Goto(join, vec![a]));
+    let c = b.op(right, constant(2), I32, NO_ORIGIN);
+    b.terminate(right, RTerm::Goto(join, vec![c]));
+    b.terminate(join, RTerm::Return(Some(param)));
+    let mut func = b.finish();
+
+    assert!(!run(&mut func, &table()), "nothing here is dead");
+    assert_eq!(func.blocks.len(), 4);
+    assert_eq!(func.blocks[RBlockId(3)].params, vec![param]);
+    assert!(matches!(
+        func.blocks[RBlockId(3)].term,
+        RTerm::Return(Some(v)) if v == param
+    ));
+}
+
+/// A merge parameter read only as the `Some` payload is split per edge: the creation edge
+/// passes the payload straight from its `Aggregate`, the switch-proven opaque edge reads it
+/// in a block of its own, and no option value crosses the merge any more.
+#[test]
+fn a_payload_only_merge_is_split_per_edge() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let selector = b.param(I32, NO_ORIGIN);
+    // A caller-supplied option: a real value no escape analysis can virtualize, which is
+    // exactly the `nth`-call shape the rule exists for.
+    let opaque = b.param(OPTION, NO_ORIGIN);
+    let agg_bb = b.block();
+    let switch_bb = b.block();
+    let merge = b.block();
+    let param = b.block_param(merge, OPTION, NO_ORIGIN);
+    let none_arm = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: selector,
+            scrut_ty: I32,
+            cases: vec![(0, agg_bb, Vec::new())],
+            default: (switch_bb, Vec::new()),
+        },
+    );
+    let payload = b.op(agg_bb, constant(7), I32, NO_ORIGIN);
+    let some_value = b.op(
+        agg_bb,
+        OpKind::Aggregate {
+            ty: OPTION,
+            variant: 1,
+            active_field: None,
+            fields: vec![payload],
+        },
+        OPTION,
+        NO_ORIGIN,
+    );
+    b.terminate(agg_bb, RTerm::Goto(merge, vec![some_value]));
+    let discr = b.op(switch_bb, OpKind::Discriminant(opaque), I32, NO_ORIGIN);
+    b.terminate(
+        switch_bb,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: I32,
+            cases: vec![(1, merge, vec![opaque])],
+            default: (none_arm, Vec::new()),
+        },
+    );
+    let field = b.op(
+        merge,
+        OpKind::Field {
+            base: param,
+            variant: Some(1),
+            field: 0,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    b.terminate(merge, RTerm::Return(Some(field)));
+    let fallback = b.op(none_arm, constant(9), I32, NO_ORIGIN);
+    b.terminate(none_arm, RTerm::Return(Some(fallback)));
+    let mut func = finished(b);
+    let table = option_table();
+
+    assert!(split_payload_merges(&mut func, &table), "the rule fires");
+    // The merge takes the payload now: its parameter is the old projection result, and no
+    // edge passes an option-typed value into it any more. (The ids are read before
+    // `compact_values` renumbers them, exactly like the pipeline's witness checks.)
+    let merge = func
+        .blocks
+        .iter()
+        .find(|block| block.params.contains(&field))
+        .expect("the projection result became a parameter");
+    assert!(matches!(merge.term, RTerm::Return(Some(v)) if v == field));
+    for block in &func.blocks {
+        for (target, args) in block.term.edges() {
+            if target == merge.id {
+                assert!(
+                    !args.contains(&some_value) && !args.contains(&opaque),
+                    "no option crosses the merge"
+                );
+            }
+        }
+    }
+    // The opaque edge got its own block: a `Field` of the opaque value, then the jump.
+    assert!(
+        func.blocks.iter().any(|block| {
+            block
+                .all_ops()
+                .any(|op| matches!(op.kind, OpKind::Field { base, .. } if base == opaque))
+                && matches!(block.term, RTerm::Goto(target, _) if target == merge.id)
+        }),
+        "the switch-proven edge reads the payload in a split block"
+    );
+    compact_values(&mut func);
+    func.verify(&table).expect("split function verifies");
+}
+
+/// A switch proves the opaque argument's variant, but not that another whole-value use left
+/// the reachable storage unchanged. Such an argument must not be projected on a split edge.
+#[test]
+fn a_pinned_switch_value_is_not_split() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let selector = b.param(I32, NO_ORIGIN);
+    let opaque = b.param(OPTION, NO_ORIGIN);
+    let agg_bb = b.block();
+    let switch_bb = b.block();
+    let merge = b.block();
+    let param = b.block_param(merge, OPTION, NO_ORIGIN);
+    let none_arm = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: selector,
+            scrut_ty: I32,
+            cases: vec![(0, agg_bb, Vec::new())],
+            default: (switch_bb, Vec::new()),
+        },
+    );
+    let payload = b.op(agg_bb, constant(7), I32, NO_ORIGIN);
+    let some_value = b.op(
+        agg_bb,
+        OpKind::Aggregate {
+            ty: OPTION,
+            variant: 1,
+            active_field: None,
+            fields: vec![payload],
+        },
+        OPTION,
+        NO_ORIGIN,
+    );
+    b.terminate(agg_bb, RTerm::Goto(merge, vec![some_value]));
+    let _materialized = b.op(switch_bb, OpKind::Materialize(opaque), OPTION, NO_ORIGIN);
+    let discr = b.op(switch_bb, OpKind::Discriminant(opaque), I32, NO_ORIGIN);
+    b.terminate(
+        switch_bb,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: I32,
+            cases: vec![(1, merge, vec![opaque])],
+            default: (none_arm, Vec::new()),
+        },
+    );
+    let field = b.op(
+        merge,
+        OpKind::Field {
+            base: param,
+            variant: Some(1),
+            field: 0,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    b.terminate(merge, RTerm::Return(Some(field)));
+    let fallback = b.op(none_arm, constant(9), I32, NO_ORIGIN);
+    b.terminate(none_arm, RTerm::Return(Some(fallback)));
+    let mut func = finished(b);
+    let table = option_table();
+
+    assert!(
+        !split_payload_merges(&mut func, &table),
+        "the whole-value use pins the switch argument"
+    );
+    func.verify(&table).expect("untouched function verifies");
+}
+
+/// A merge parameter with any use besides same-variant `Field` projections — here its own
+/// `Discriminant`, and an arm edge passing it on — is refused whole.
+#[test]
+fn a_discriminated_merge_is_not_split() {
+    let mut b = builder();
+    merge_shape(&mut b);
+    let mut func = finished(b);
+    let table = option_table();
+
+    assert!(
+        !split_payload_merges(&mut func, &table),
+        "a discriminant use keeps the object whole"
+    );
+    func.verify(&table).expect("untouched function verifies");
+}
+
+#[test]
+fn orphaned_value_defs_compact_even_when_no_deletions_is_set() {
+    let mut b = builder();
+    let arg = b.param(I32, NO_ORIGIN);
+    let orphan = b.op(FuncBuilder::ENTRY, constant(7), I32, NO_ORIGIN);
+    let _ = orphan;
+    b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(arg)));
+    let mut func = finished(b);
+    // Simulate an upstream pass (such as `slice_iter`) removing an op/param while leaving its
+    // `ValueDef` in `func.values` for witness checking.
+    func.blocks[RBlockId(0)].plain_ops.clear();
+    let table = option_table();
+
+    let opts = Options {
+        no_deletions: true,
+        ..Options::default()
+    };
+    let mut witnesses = Vec::new();
+    let changed = run_with(&mut func, &table, &opts, &mut witnesses);
+    assert!(!changed);
+    func.verify(&table)
+        .expect("compacts orphaned ValueDefs even when no_deletions = true");
+}
+
+#[test]
+fn single_use_borrow_view_trivial_param_eliminates_so_pea_scalarizes() {
+    use crate::jir::repr::{OpKind, Root};
+    use crate::jir::types::{FieldDescriptor, FieldKey, NominalForm, VariantDescriptor};
+
+    const PAIR: TypeId = TypeId(3);
+    const MUT_REF_PAIR: TypeId = TypeId(4);
+    let mut tbl = table();
+    let fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: I32,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: I32,
+            offset: 4,
+        },
+    ];
+    tbl.insert(TypeDescriptor {
+        id: PAIR,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: StrId(0),
+                fields: fields.clone(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: PAIR,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields,
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_REF_PAIR,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: PAIR,
+            mutable: true,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: MUT_REF_PAIR,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let mut b = builder();
+    let callee_entry = b.block();
+    let exit = b.block();
+    let entry = FuncBuilder::ENTRY;
+
+    let f0 = b.op(entry, constant(42), I32, NO_ORIGIN);
+    let f1 = b.op(entry, constant(7), I32, NO_ORIGIN);
+    let iter = b.op(
+        entry,
+        OpKind::Aggregate {
+            ty: PAIR,
+            variant: 0,
+            active_field: None,
+            fields: vec![f0, f1],
+        },
+        PAIR,
+        NO_ORIGIN,
+    );
+    let view = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(iter),
+            path: Vec::new(),
+            mutable: true,
+        },
+        MUT_REF_PAIR,
+        NO_ORIGIN,
+    );
+    b.terminate(entry, RTerm::Goto(callee_entry, vec![view]));
+
+    let self_param = b.block_param(callee_entry, MUT_REF_PAIR, NO_ORIGIN);
+    let deref_val = b.op(callee_entry, OpKind::Deref(self_param), PAIR, NO_ORIGIN);
+    let read0 = b.op(
+        callee_entry,
+        OpKind::Field {
+            base: deref_val,
+            variant: None,
+            field: 0,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    b.terminate(callee_entry, RTerm::Goto(exit, vec![]));
+    let _ = (read0, exit);
+    b.terminate(exit, RTerm::Return(Some(read0)));
+
+    let mut func = finished(b);
+    func.verify(&tbl).expect("pre-dce Func::verify");
+    assert!(super::run(&mut func, &tbl));
+    assert!(
+        func.blocks[callee_entry].params.is_empty(),
+        "single-use BorrowView trivial param should be eliminated"
+    );
+    func.verify(&tbl).expect("post-dce Func::verify");
+
+    let pea = crate::opt::partial_escape::run(&mut func, &tbl);
+    assert_eq!(
+        pea.scalarized, 1,
+        "iter should scalarize once view edge is removed"
+    );
+    assert_eq!(pea.escaped, 0);
+    func.verify(&tbl).expect("post-pea Func::verify");
+}
+
+#[test]
+fn unused_cell_alloc_is_eliminated() {
+    use crate::jir::repr::{OpKind, Root};
+
+    const REF_I32: TypeId = TypeId(3);
+    let mut tbl = table();
+    tbl.insert(TypeDescriptor {
+        id: REF_I32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: I32,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: REF_I32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let zero = b.op(entry, constant(0), I32, NO_ORIGIN);
+    let cell = b.cell(I32, false, NO_ORIGIN);
+    b.effect(entry, OpKind::CellAlloc(cell), NO_ORIGIN);
+    let dead_view = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: false,
+        },
+        REF_I32,
+        NO_ORIGIN,
+    );
+    let _ = dead_view;
+    b.terminate(entry, RTerm::Return(Some(zero)));
+
+    let mut func = finished(b);
+    func.verify(&tbl).expect("pre-dce Func::verify");
+    assert!(super::run(&mut func, &tbl));
+    assert!(
+        !func.blocks[entry]
+            .all_ops()
+            .any(|op| matches!(op.kind, OpKind::CellAlloc(_))),
+        "dead CellAlloc should be removed once dead BorrowView drops"
+    );
+    func.verify(&tbl).expect("post-dce Func::verify");
+}
+
+fn signed_and_checked_table() -> TypeTable {
+    use crate::jir::types::{FieldDescriptor, FieldKey};
+
+    const BOOL: TypeId = TypeId(2);
+    const U32: TypeId = TypeId(3);
+    const CHECKED_I32: TypeId = TypeId(4);
+    const I64: TypeId = TypeId(5);
+    const CHECKED_I64: TypeId = TypeId(6);
+    const STRUCT: TypeId = TypeId(7);
+    const CHECKED_U32: TypeId = TypeId(8);
+    const FOUR_STRUCT: TypeId = TypeId(9);
+
+    let mut tbl = table();
+    let make = |id, kind, int| TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    tbl.insert(make(BOOL, TypeKind::Bool, None));
+    tbl.insert(make(
+        U32,
+        TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        Some(IntFacts {
+            signed: false,
+            bits: 32,
+            repr: IntRepr::Number,
+        }),
+    ));
+    tbl.insert(make(
+        I64,
+        TypeKind::Integer {
+            signed: true,
+            bits: 64,
+        },
+        Some(IntFacts {
+            signed: true,
+            bits: 64,
+            repr: IntRepr::BigInt,
+        }),
+    ));
+    for (pair_id, elem_ty, elem_bytes) in [
+        (CHECKED_I32, I32, 4u64),
+        (CHECKED_U32, U32, 4u64),
+        (CHECKED_I64, I64, 8u64),
+    ] {
+        let mut d = make(pair_id, TypeKind::Tuple(vec![elem_ty, BOOL]), None);
+        d.js.is_indirect = true;
+        d.js.needs_clone = true;
+        d.js.fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Index(0),
+                ty: elem_ty,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Index(1),
+                ty: BOOL,
+                offset: elem_bytes,
+            },
+        ];
+        tbl.insert(d);
+    }
+    let mut st = make(STRUCT, TypeKind::Tuple(vec![I32]), None);
+    st.js.is_indirect = true;
+    st.js.needs_clone = true;
+    st.js.fields = vec![FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: I32,
+        offset: 0,
+    }];
+    tbl.insert(st);
+    let mut four = make(
+        FOUR_STRUCT,
+        TypeKind::Tuple(vec![STRUCT, STRUCT, STRUCT, STRUCT]),
+        None,
+    );
+    four.js.is_indirect = true;
+    four.js.needs_clone = true;
+    four.js.fields = (0..4)
+        .map(|i| FieldDescriptor {
+            key: FieldKey::Index(i),
+            ty: STRUCT,
+            offset: u64::from(i) * 4,
+        })
+        .collect();
+    tbl.insert(four);
+    tbl
+}
+
+#[test]
+fn signed_lt_step_overflow_folds_i32_and_i64_and_rejects_unsafe_shapes() {
+    use crate::jir::repr::RAssertMessage;
+
+    const BOOL: TypeId = TypeId(2);
+    const U32: TypeId = TypeId(3);
+    const CHECKED_I32: TypeId = TypeId(4);
+    const I64: TypeId = TypeId(5);
+    const CHECKED_I64: TypeId = TypeId(6);
+    const CHECKED_U32: TypeId = TypeId(8);
+    let tbl = signed_and_checked_table();
+
+    let run_case = |val_ty: TypeId,
+                    pair_ty: TypeId,
+                    cmp_op: BinaryOp,
+                    cmp_left_is_x: bool,
+                    step: u128,
+                    join_from_both: bool| {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 201,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![val_ty, val_ty],
+                result: val_ty,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let body = b.block();
+        let exit = b.block();
+        let x = b.param(val_ty, NO_ORIGIN);
+        let y = b.param(val_ty, NO_ORIGIN);
+        let (l, r) = if cmp_left_is_x { (x, y) } else { (y, x) };
+        let cmp = b.op(
+            entry,
+            OpKind::Binary {
+                op: cmp_op,
+                l,
+                r,
+                ty: val_ty,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        let fallback = if join_from_both { body } else { exit };
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cmp,
+                scrut_ty: BOOL,
+                cases: vec![(0, fallback, Vec::new())],
+                default: (body, Vec::new()),
+            },
+        );
+        let bytes = if val_ty == I64 { 8 } else { 4 };
+        let step_val = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: step, bytes }),
+            val_ty,
+            NO_ORIGIN,
+        );
+        let pair = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::AddWithOverflow,
+                l: x,
+                r: step_val,
+                ty: val_ty,
+            },
+            pair_ty,
+            NO_ORIGIN,
+        );
+        let sum = b.op(
+            body,
+            OpKind::Field {
+                base: pair,
+                variant: None,
+                field: 0,
+            },
+            val_ty,
+            NO_ORIGIN,
+        );
+        let ovf = b.op(
+            body,
+            OpKind::Field {
+                base: pair,
+                variant: None,
+                field: 1,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.effect(
+            body,
+            OpKind::Assert {
+                cond: ovf,
+                expected: false,
+                msg: RAssertMessage::Overflow {
+                    op: BinaryOp::Add,
+                    left: x,
+                    right: step_val,
+                },
+                track_caller: CallerLocation::None,
+            },
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Return(Some(sum)));
+        b.terminate(exit, RTerm::Return(Some(x)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce Func::verify");
+        let mut probe = func.clone();
+        let folded_signed = fold_signed_lt_step_overflow(&mut probe, &tbl);
+        let changed = super::run(&mut func, &tbl);
+        func.verify(&tbl).expect("post-dce Func::verify");
+        let has_ovf_add = func.blocks.iter().any(|blk| {
+            blk.all_ops().any(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Binary {
+                        op: BinaryOp::AddWithOverflow,
+                        ..
+                    }
+                )
+            })
+        });
+        let has_assert = func.blocks.iter().any(|blk| {
+            blk.all_ops()
+                .any(|op| matches!(op.kind, OpKind::Assert { .. }))
+        });
+        (folded_signed, changed, has_ovf_add, has_assert)
+    };
+
+    // Positive cases: signed i32 Lt (`x < y`), signed i32 Gt (`y > x`), signed i64 Lt (`x < y`).
+    for (ty, pair_ty, cmp_op, left_x) in [
+        (I32, CHECKED_I32, BinaryOp::Lt, true),
+        (I32, CHECKED_I32, BinaryOp::Gt, false),
+        (I64, CHECKED_I64, BinaryOp::Lt, true),
+    ] {
+        let (folded_signed, changed, has_ovf_add, has_assert) =
+            run_case(ty, pair_ty, cmp_op, left_x, 1, false);
+        assert!(folded_signed);
+        assert!(changed);
+        assert!(
+            !has_ovf_add,
+            "signed x < y step + 1 should fold AddWithOverflow"
+        );
+        assert!(
+            !has_assert,
+            "signed x < y step + 1 overflow assert should fold away"
+        );
+    }
+
+    // Negative cases: unsigned Lt, signed Le (`x <= y`), step + 2, non-dominated join block.
+    for (label, ty, pair_ty, cmp_op, step, join) in [
+        ("unsigned Lt", U32, CHECKED_U32, BinaryOp::Lt, 1u128, false),
+        ("signed Le", I32, CHECKED_I32, BinaryOp::Le, 1u128, false),
+        ("step + 2", I32, CHECKED_I32, BinaryOp::Lt, 2u128, false),
+        ("non-dominated", I32, CHECKED_I32, BinaryOp::Lt, 1u128, true),
+    ] {
+        let (folded_signed, _, _, has_assert) = run_case(ty, pair_ty, cmp_op, true, step, join);
+        assert!(
+            !folded_signed,
+            "{label} must not trigger fold_signed_lt_step_overflow"
+        );
+        assert!(has_assert, "{label} must preserve overflow Assert");
+    }
+}
+
+#[test]
+fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
+    const STRUCT: TypeId = TypeId(7);
+    const FOUR_STRUCT: TypeId = TypeId(9);
+    let tbl = signed_and_checked_table();
+
+    // Positive: `Aggregate` -> `Copy` -> `Copy` -> `Return` becomes `Move`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 202,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![I32],
+                result: STRUCT,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(I32, NO_ORIGIN);
+        let agg = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: STRUCT,
+                variant: 0,
+                active_field: None,
+                fields: vec![x],
+            },
+            STRUCT,
+            NO_ORIGIN,
+        );
+        let c1 = b.op(entry, OpKind::Copy(agg), STRUCT, NO_ORIGIN);
+        let c2 = b.op(entry, OpKind::Copy(c1), STRUCT, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(c2)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce Func::verify");
+        assert!(super::run(&mut func, &tbl));
+        let copy_count = func.blocks[entry]
+            .all_ops()
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            copy_count, 0,
+            "chained copies of fresh aggregate must become Move"
+        );
+    }
+
+    // Negative: param copy, 2-use copy, cross-block copy must stay Copy.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 203,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![I32, STRUCT],
+                result: FOUR_STRUCT,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let next = b.block();
+        let x = b.param(I32, NO_ORIGIN);
+        let p_struct = b.param(STRUCT, NO_ORIGIN);
+        let copy_param = b.op(entry, OpKind::Copy(p_struct), STRUCT, NO_ORIGIN);
+        let two_use_agg = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: STRUCT,
+                variant: 0,
+                active_field: None,
+                fields: vec![x],
+            },
+            STRUCT,
+            NO_ORIGIN,
+        );
+        let u1 = b.op(entry, OpKind::Copy(two_use_agg), STRUCT, NO_ORIGIN);
+        let u2 = b.op(entry, OpKind::Copy(two_use_agg), STRUCT, NO_ORIGIN);
+        let cross_agg = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: STRUCT,
+                variant: 0,
+                active_field: None,
+                fields: vec![x],
+            },
+            STRUCT,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Goto(next, Vec::new()));
+        let cross_copy = b.op(next, OpKind::Copy(cross_agg), STRUCT, NO_ORIGIN);
+        let out = b.op(
+            next,
+            OpKind::Aggregate {
+                ty: FOUR_STRUCT,
+                variant: 0,
+                active_field: None,
+                fields: vec![copy_param, u1, u2, cross_copy],
+            },
+            FOUR_STRUCT,
+            NO_ORIGIN,
+        );
+        b.terminate(next, RTerm::Return(Some(out)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce Func::verify");
+        assert!(!super::run(&mut func, &tbl));
+        let remaining_copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            remaining_copies, 4,
+            "param, 2-use, and cross-block Copy must remain Copy"
+        );
+    }
+}
+
+#[test]
+fn const_ref_null_niche_deref_and_discriminant_fold() {
+    use crate::jir::types::{EnumRepr, FieldDescriptor, FieldKey, PointerForm, VariantDescriptor};
+
+    const I8: TypeId = TypeId(10);
+    const BOOL: TypeId = TypeId(11);
+    const ORDERING: TypeId = TypeId(12);
+    const OPT_ORDERING: TypeId = TypeId(13);
+    const REF_OPT_ORDERING: TypeId = TypeId(14);
+    const REF_ORDERING: TypeId = TypeId(15);
+
+    let def_id = |local_hash| DefinitionId {
+        crate_id: 0,
+        local_hash,
+    };
+    let mut tbl = table();
+    let base_js = |id| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        is_primitive_enum: false,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    tbl.insert(TypeDescriptor {
+        id: I8,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: true,
+            bits: 8,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(1),
+            align: Some(1),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: true,
+                bits: 8,
+                repr: IntRepr::Number,
+            }),
+            ..base_js(I8)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: BOOL,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(1),
+            align: Some(1),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: base_js(BOOL),
+    });
+    tbl.insert(TypeDescriptor {
+        id: ORDERING,
+        name: None,
+        kind: TypeKind::Adt {
+            def: def_id(410),
+            form: NominalForm::Enum,
+            args: Vec::new(),
+            variants: vec![
+                VariantDescriptor {
+                    name: StrId(1),
+                    logical_discr: -1,
+                    physical_tag: None,
+                    fields: Vec::new(),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: StrId(2),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    fields: Vec::new(),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: StrId(3),
+                    logical_discr: 1,
+                    physical_tag: None,
+                    fields: Vec::new(),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(1),
+            align: Some(1),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            enum_repr: Some(EnumRepr::Number {
+                signed: true,
+                bits: 8,
+            }),
+            is_primitive_enum: true,
+            ..base_js(ORDERING)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: OPT_ORDERING,
+        name: None,
+        kind: TypeKind::Adt {
+            def: def_id(411),
+            form: NominalForm::Enum,
+            args: Vec::new(),
+            variants: vec![
+                VariantDescriptor {
+                    name: StrId(4),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    fields: Vec::new(),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: StrId(5),
+                    logical_discr: 1,
+                    physical_tag: None,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: ORDERING,
+                        offset: 0,
+                    }],
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(1),
+            align: Some(1),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            enum_repr: Some(EnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            }),
+            ..base_js(OPT_ORDERING)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_OPT_ORDERING,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: OPT_ORDERING,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(4),
+            align: Some(4),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..base_js(REF_OPT_ORDERING)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: REF_ORDERING,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: ORDERING,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(4),
+            align: Some(4),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..base_js(REF_ORDERING)
+        },
+    });
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: def_id(400),
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![ORDERING],
+            result: BOOL,
+        },
+    );
+    let lhs_ord = b.param(ORDERING, NO_ORIGIN);
+    let entry = FuncBuilder::ENTRY;
+    let rhs_ref = b.op(
+        entry,
+        OpKind::Const(ConstTree::Reference(Box::new(ConstTree::Variant {
+            variant: 1,
+            fields: vec![ConstTree::Variant {
+                variant: 0,
+                fields: Vec::new(),
+            }],
+        }))),
+        REF_OPT_ORDERING,
+        NO_ORIGIN,
+    );
+    let rhs_opt = b.op(entry, OpKind::Deref(rhs_ref), OPT_ORDERING, NO_ORIGIN);
+    let rhs_opt_discr = b.op(entry, OpKind::Discriminant(rhs_opt), I8, NO_ORIGIN);
+    let some_blk = b.block();
+    let none_blk = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: rhs_opt_discr,
+            scrut_ty: I8,
+            cases: vec![(0, none_blk, Vec::new())],
+            default: (some_blk, Vec::new()),
+        },
+    );
+    let f_val = b.op(
+        none_blk,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(none_blk, RTerm::Return(Some(f_val)));
+
+    let rhs_ord_ref = b.op(
+        some_blk,
+        OpKind::BorrowView {
+            root: Root::Value(rhs_ref),
+            path: vec![
+                Proj::Deref,
+                Proj::Downcast { variant: 1 },
+                Proj::Field {
+                    field: 0,
+                    ty: ORDERING,
+                },
+            ],
+            mutable: false,
+        },
+        REF_ORDERING,
+        NO_ORIGIN,
+    );
+    let rhs_ord = b.op(some_blk, OpKind::Deref(rhs_ord_ref), ORDERING, NO_ORIGIN);
+    let lhs_d = b.op(some_blk, OpKind::Discriminant(lhs_ord), I8, NO_ORIGIN);
+    let rhs_d = b.op(some_blk, OpKind::Discriminant(rhs_ord), I8, NO_ORIGIN);
+    let eq = b.op(
+        some_blk,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: lhs_d,
+            r: rhs_d,
+            ty: I8,
+        },
+        BOOL,
+        NO_ORIGIN,
+    );
+    b.terminate(some_blk, RTerm::Return(Some(eq)));
+
+    let mut func = b.finish();
+    func.verify(&tbl).expect("pre-dce Func::verify");
+    assert!(super::run(&mut func, &tbl));
+    func.verify(&tbl).expect("post-dce Func::verify");
+    for blk in &func.blocks {
+        for op in blk.all_ops() {
+            assert!(
+                !matches!(op.kind, OpKind::Const(ConstTree::Reference(_))),
+                "promoted constant reference must be eliminated: {op:?}"
+            );
+            assert!(
+                !matches!(op.kind, OpKind::Deref(_) | OpKind::BorrowView { .. }),
+                "deref/borrow of promoted constant must be eliminated: {op:?}"
+            );
+        }
+    }
+    assert!(
+        func.blocks.iter().flat_map(|blk| blk.all_ops()).any(|op| {
+            matches!(
+                op.kind,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: 255,
+                    bytes: 1
+                })
+            )
+        }),
+        "Ordering::Less discriminant must fold to -1i8 (255u8)"
+    );
+}
+
+#[test]
+fn async_resume_ty_ref_raw_roundtrip_elided_across_invoke() {
+    use crate::jir::types::{FieldDescriptor, FieldKey, PointerForm, VariantDescriptor};
+
+    const CONTEXT: TypeId = TypeId(20);
+    const MUT_CONTEXT: TypeId = TypeId(21);
+    const RAW_CONTEXT: TypeId = TypeId(22);
+    const NONNULL_CONTEXT: TypeId = TypeId(23);
+    const RESUME_TY: TypeId = TypeId(24);
+
+    let def_id = |local_hash| DefinitionId {
+        crate_id: 0,
+        local_hash,
+    };
+    let mut tbl = table();
+    let base_js = |id| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        is_primitive_enum: false,
+        pointer_form: None,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    let ctx_fields = vec![FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: I32,
+        offset: 0,
+    }];
+    tbl.insert(TypeDescriptor {
+        id: CONTEXT,
+        name: None,
+        kind: TypeKind::Adt {
+            def: def_id(420),
+            form: NominalForm::Struct,
+            args: Vec::new(),
+            variants: vec![VariantDescriptor {
+                name: StrId(1),
+                logical_discr: 0,
+                physical_tag: None,
+                fields: ctx_fields.clone(),
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(4),
+            align: Some(4),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            fields: ctx_fields,
+            ..base_js(CONTEXT)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: MUT_CONTEXT,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: CONTEXT,
+            mutable: true,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(4),
+            align: Some(4),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Thin),
+            ..base_js(MUT_CONTEXT)
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: RAW_CONTEXT,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: CONTEXT,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(4),
+            align: Some(4),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            pointer_form: Some(PointerForm::Slot),
+            ..base_js(RAW_CONTEXT)
+        },
+    });
+    let nn_fields = vec![FieldDescriptor {
+        key: FieldKey::Transparent,
+        ty: RAW_CONTEXT,
+        offset: 0,
+    }];
+    tbl.insert(TypeDescriptor {
+        id: NONNULL_CONTEXT,
+        name: None,
+        kind: TypeKind::Adt {
+            def: def_id(421),
+            form: NominalForm::Struct,
+            args: Vec::new(),
+            variants: vec![VariantDescriptor {
+                name: StrId(2),
+                logical_discr: 0,
+                physical_tag: None,
+                fields: nn_fields.clone(),
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(4),
+            align: Some(4),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            peeled: RAW_CONTEXT,
+            pointer_form: Some(PointerForm::Slot),
+            fields: nn_fields,
+            ..base_js(NONNULL_CONTEXT)
+        },
+    });
+    let rt_fields = vec![FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: NONNULL_CONTEXT,
+        offset: 0,
+    }];
+    tbl.insert(TypeDescriptor {
+        id: RESUME_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: def_id(422),
+            form: NominalForm::Struct,
+            args: Vec::new(),
+            variants: vec![VariantDescriptor {
+                name: StrId(3),
+                logical_discr: 0,
+                physical_tag: None,
+                fields: rt_fields.clone(),
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(4),
+            align: Some(4),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            is_indirect: true,
+            needs_clone: true,
+            fields: rt_fields,
+            ..base_js(RESUME_TY)
+        },
+    });
+
+    // Positive case: async coroutine ResumeTy round-trip across Switch + Move + Invoke.
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: def_id(401),
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![I32, MUT_CONTEXT],
+            result: I32,
+        },
+    );
+    let tag = b.param(I32, NO_ORIGIN);
+    let cx = b.param(MUT_CONTEXT, NO_ORIGIN);
+    let entry = FuncBuilder::ENTRY;
+    let nn = b.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: cx,
+            from: MUT_CONTEXT,
+            to: NONNULL_CONTEXT,
+        },
+        NONNULL_CONTEXT,
+        NO_ORIGIN,
+    );
+    let resume = b.op(
+        entry,
+        OpKind::Aggregate {
+            ty: RESUME_TY,
+            variant: 0,
+            active_field: None,
+            fields: vec![nn],
+        },
+        RESUME_TY,
+        NO_ORIGIN,
+    );
+    let arm0 = b.block();
+    let arm1 = b.block();
+    let poll_blk = b.block();
+    let done_blk = b.block();
+    let unwind_blk = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: tag,
+            scrut_ty: I32,
+            cases: vec![(0, arm0, Vec::new())],
+            default: (arm1, Vec::new()),
+        },
+    );
+    b.terminate(arm0, RTerm::Goto(poll_blk, vec![resume]));
+    let moved_resume = b.op(arm1, OpKind::Move(resume), RESUME_TY, NO_ORIGIN);
+    b.terminate(arm1, RTerm::Goto(poll_blk, vec![moved_resume]));
+
+    let rt_param = b.block_param(poll_blk, RESUME_TY, NO_ORIGIN);
+    let extracted_nn = b.op(
+        poll_blk,
+        OpKind::Field {
+            base: rt_param,
+            variant: None,
+            field: 0,
+        },
+        NONNULL_CONTEXT,
+        NO_ORIGIN,
+    );
+    let recovered_cx = b.op(
+        poll_blk,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: extracted_nn,
+            from: NONNULL_CONTEXT,
+            to: MUT_CONTEXT,
+        },
+        MUT_CONTEXT,
+        NO_ORIGIN,
+    );
+    let poll_res = b.invoke_op(
+        poll_blk,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: ItemId {
+                    definition: def_id(402),
+                    instantiation: 0,
+                },
+                link_name: StrId(10),
+            },
+            function: None,
+            args: vec![recovered_cx],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        I32,
+        NO_ORIGIN,
+        (done_blk, Vec::new()),
+        (unwind_blk, Vec::new()),
+    );
+    b.terminate(done_blk, RTerm::Return(Some(poll_res)));
+    b.terminate(unwind_blk, RTerm::Throw(None));
+
+    let mut func = b.finish();
+    func.verify(&tbl).expect("pre-dce Func::verify");
+    assert!(super::run(&mut func, &tbl));
+    func.verify(&tbl).expect("post-dce Func::verify");
+    for blk in &func.blocks {
+        for op in blk.all_ops() {
+            assert!(
+                !matches!(
+                    op.kind,
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        ..
+                    }
+                ),
+                "ResumeTy ref->raw->ref Transmute must be elided: {op:?}"
+            );
+            assert!(
+                !matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == RESUME_TY),
+                "ResumeTy wrapper Aggregate must be elided: {op:?}"
+            );
+        }
+    }
+
+    // Loop-carried cycle case: mutually recursive ResumeTy block parameters across `loop_hdr <-> poll_blk`
+    // (matching `while ... { fut.await }` coroutines).
+    let mut b_loop = FuncBuilder::new(
+        ItemId {
+            definition: def_id(406),
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![I32, MUT_CONTEXT],
+            result: I32,
+        },
+    );
+    let l_tag = b_loop.param(I32, NO_ORIGIN);
+    let l_cx = b_loop.param(MUT_CONTEXT, NO_ORIGIN);
+    let l_entry = FuncBuilder::ENTRY;
+    let l_nn = b_loop.op(
+        l_entry,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: l_cx,
+            from: MUT_CONTEXT,
+            to: NONNULL_CONTEXT,
+        },
+        NONNULL_CONTEXT,
+        NO_ORIGIN,
+    );
+    let l_resume = b_loop.op(
+        l_entry,
+        OpKind::Aggregate {
+            ty: RESUME_TY,
+            variant: 0,
+            active_field: None,
+            fields: vec![l_nn],
+        },
+        RESUME_TY,
+        NO_ORIGIN,
+    );
+    let l_hdr = b_loop.block();
+    let l_poll = b_loop.block();
+    let l_done = b_loop.block();
+    let l_unwind = b_loop.block();
+    b_loop.terminate(
+        l_entry,
+        RTerm::Switch {
+            scrut: l_tag,
+            scrut_ty: I32,
+            cases: vec![(0, l_hdr, vec![l_resume])],
+            default: (l_poll, vec![l_resume]),
+        },
+    );
+    let hdr_rt = b_loop.block_param(l_hdr, RESUME_TY, NO_ORIGIN);
+    b_loop.terminate(l_hdr, RTerm::Goto(l_poll, vec![hdr_rt]));
+    let poll_rt = b_loop.block_param(l_poll, RESUME_TY, NO_ORIGIN);
+    let poll_nn = b_loop.op(
+        l_poll,
+        OpKind::Field {
+            base: poll_rt,
+            variant: None,
+            field: 0,
+        },
+        NONNULL_CONTEXT,
+        NO_ORIGIN,
+    );
+    let poll_cx = b_loop.op(
+        l_poll,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: poll_nn,
+            from: NONNULL_CONTEXT,
+            to: MUT_CONTEXT,
+        },
+        MUT_CONTEXT,
+        NO_ORIGIN,
+    );
+    let poll_out = b_loop.invoke_op(
+        l_poll,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: ItemId {
+                    definition: def_id(407),
+                    instantiation: 0,
+                },
+                link_name: StrId(12),
+            },
+            function: None,
+            args: vec![poll_cx],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        I32,
+        NO_ORIGIN,
+        (l_done, Vec::new()),
+        (l_unwind, Vec::new()),
+    );
+    b_loop.terminate(
+        l_done,
+        RTerm::Switch {
+            scrut: poll_out,
+            scrut_ty: I32,
+            cases: vec![(0, l_hdr, vec![poll_rt])],
+            default: (l_unwind, Vec::new()),
+        },
+    );
+    b_loop.terminate(l_unwind, RTerm::Return(Some(l_tag)));
+
+    let mut func_loop = b_loop.finish();
+    func_loop.verify(&tbl).expect("pre-dce loop Func::verify");
+    assert!(super::run(&mut func_loop, &tbl));
+    func_loop.verify(&tbl).expect("post-dce loop Func::verify");
+    for blk in &func_loop.blocks {
+        for op in blk.all_ops() {
+            assert!(
+                !matches!(
+                    op.kind,
+                    OpKind::Cast {
+                        kind: CastKind::Transmute,
+                        ..
+                    }
+                ),
+                "loop-carried ResumeTy Transmute must be elided: {op:?}"
+            );
+            assert!(
+                !matches!(op.kind, OpKind::Aggregate { ty, .. } if ty == RESUME_TY),
+                "loop-carried ResumeTy Aggregate must be elided: {op:?}"
+            );
+        }
+    }
+
+    // Negative case: escaping `NonNull<Context>` passed to an external call must stay boxed.
+    let mut b2 = FuncBuilder::new(
+        ItemId {
+            definition: def_id(403),
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![MUT_CONTEXT],
+            result: I32,
+        },
+    );
+    let cx2 = b2.param(MUT_CONTEXT, NO_ORIGIN);
+    let nn2 = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: cx2,
+            from: MUT_CONTEXT,
+            to: NONNULL_CONTEXT,
+        },
+        NONNULL_CONTEXT,
+        NO_ORIGIN,
+    );
+    let back_ref = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: nn2,
+            from: NONNULL_CONTEXT,
+            to: MUT_CONTEXT,
+        },
+        MUT_CONTEXT,
+        NO_ORIGIN,
+    );
+    let res2 = b2.op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: ItemId {
+                    definition: def_id(404),
+                    instantiation: 0,
+                },
+                link_name: StrId(11),
+            },
+            function: None,
+            args: vec![nn2, back_ref],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        I32,
+        NO_ORIGIN,
+    );
+    b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(res2)));
+
+    let mut func2 = b2.finish();
+    func2.verify(&tbl).expect("pre-dce neg Func::verify");
+    assert!(!super::run(&mut func2, &tbl));
+    let transmute_count = func2.blocks[RBlockId(0)]
+        .all_ops()
+        .filter(|op| {
+            matches!(
+                op.kind,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(
+        transmute_count, 2,
+        "escaping NonNull must preserve ref->raw and raw->ref"
+    );
+}
+
+#[test]
+fn dead_nop_call_and_single_store_cell_are_eliminated() {
+    use crate::jir::types::PointerForm;
+
+    const RAW_I32: TypeId = TypeId(30);
+    let mut tbl = table();
+    tbl.insert(TypeDescriptor {
+        id: RAW_I32,
+        name: None,
+        kind: TypeKind::RawPointer {
+            pointee: I32,
+            mutable: true,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            size: Some(4),
+            align: Some(4),
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: RAW_I32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: Some(PointerForm::Slot),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 405,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![I32],
+            result: I32,
+        },
+    );
+    let x = b.param(I32, NO_ORIGIN);
+    let cell = b.cell(I32, true, NO_ORIGIN);
+    let entry = FuncBuilder::ENTRY;
+    b.effect(entry, OpKind::CellAlloc(cell), NO_ORIGIN);
+    b.effect(entry, OpKind::CellStore { cell, v: x }, NO_ORIGIN);
+    let raw = b.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: true,
+        },
+        RAW_I32,
+        NO_ORIGIN,
+    );
+    b.effect(
+        entry,
+        OpKind::Call {
+            callee: Callee::Nop,
+            function: None,
+            args: vec![raw],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        NO_ORIGIN,
+    );
+    let loaded = b.op(entry, OpKind::CellLoad(cell), I32, NO_ORIGIN);
+    b.terminate(entry, RTerm::Return(Some(loaded)));
+
+    let mut func = b.finish();
+    func.verify(&tbl).expect("pre-dce Func::verify");
+    assert!(super::run(&mut func, &tbl));
+    func.verify(&tbl).expect("post-dce Func::verify");
+    for op in func.blocks[RBlockId(0)].all_ops() {
+        assert!(
+            !matches!(
+                op.kind,
+                OpKind::Call {
+                    callee: Callee::Nop,
+                    ..
+                } | OpKind::RawView { .. }
+                    | OpKind::CellAlloc(_)
+                    | OpKind::CellStore { .. }
+                    | OpKind::CellLoad(_)
+            ),
+            "dead Nop call, RawView, and single-store cell must all vanish: {op:?}"
+        );
+    }
+}
+
+#[test]
+fn cfg_cache_reuses_and_invalidates_on_cfg_change() {
+    let tbl = table();
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let live = b.block();
+    let dead = b.block();
+    let scrut = b.op(entry, constant(1), I32, NO_ORIGIN);
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut,
+            scrut_ty: I32,
+            cases: vec![(1, live, Vec::new())],
+            default: (dead, Vec::new()),
+        },
+    );
+    let ret = b.op(live, constant(7), I32, NO_ORIGIN);
+    b.terminate(live, RTerm::Return(Some(ret)));
+    let dead_v = b.op(dead, constant(9), I32, NO_ORIGIN);
+    b.terminate(dead, RTerm::Return(Some(dead_v)));
+
+    let mut func = b.finish();
+    let mut cfg = CfgCache::new();
+    assert!(cfg.get_cached().is_none());
+    assert_eq!(cfg.doms(&func).rpo.len(), 3);
+    assert!(cfg.get_cached().is_some());
+
+    // Folding the constant switch mutates the CFG; invalidating drops the stale dominators.
+    let mut witnesses = Vec::new();
+    assert!(super::const_fold::fold_constant_switches(
+        &mut func,
+        &tbl,
+        &mut witnesses,
+    ));
+    cfg.invalidate();
+    assert!(cfg.get_cached().is_none());
+    assert_eq!(cfg.doms(&func).rpo.len(), 2);
+
+    assert!(super::jump_thread::remove_unreachable_blocks(
+        &mut func, &cfg
+    ));
+    cfg.invalidate();
+    assert_eq!(cfg.doms(&func).rpo.len(), 2);
+    assert_eq!(func.blocks.len(), 2);
+    assert!(!super::jump_thread::remove_unreachable_blocks(
+        &mut func, &cfg
+    ));
+}
+
+/// The corpus property test: every fixture function the pass changes still verifies and still
+/// means the same thing.
+///
+/// The verify half is the one that earns its keep — deleting a definition and leaving its
+/// `ValueDef` behind is what `Func::verify` rejects with "value vN is never defined", and it
+/// declines the item rather than failing the build, so nothing else would notice. The corpus is
+/// whatever `build/` holds; on a checkout that has not run the suites the test finds nothing and
+/// passes, and says so — unless `RCGJS_SSA_FIXTURES_REQUIRED=1` says the corpus must be there.
+mod corpus {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use rcgjs_interp::Value;
+    use rcgjs_object::object;
+
+    use crate::jir::interns::StrId;
+    use crate::jir::repr::Func;
+    use crate::jir::semantic::TypeId;
+    use crate::jir::types::TypeTable;
+    use crate::lower::ssa;
+
+    /// Argument vectors and interpreter steps per function: the interpreter runs twice per vector.
+    const SETS: usize = 4;
+    const STEPS: u64 = 5_000;
+
+    #[derive(Default)]
+    struct Counts {
+        functions: usize,
+        changed: usize,
+        agreed: usize,
+        skipped: usize,
+        verify_failures: Vec<String>,
+        mismatches: Vec<String>,
+    }
+
+    #[test]
+    fn dce_preserves_fixture_semantics() {
+        // A deep body recurses through its blocks on the way up.
+        std::thread::Builder::new()
+            .stack_size(512 << 20)
+            .spawn(run_corpus)
+            .expect("spawn")
+            .join()
+            .expect("fixture thread");
+    }
+
+    fn run_corpus() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
+        let mut paths = Vec::new();
+        walk(&root, &mut paths);
+        let mut counts = Counts::default();
+        for path in &paths {
+            check_object(&path.display().to_string(), path, &mut counts);
+        }
+        eprintln!(
+            "dce property: {} functions, {} changed, {} argument sets agreed, {} skipped, \
+             {} verify failures, {} mismatches",
+            counts.functions,
+            counts.changed,
+            counts.agreed,
+            counts.skipped,
+            counts.verify_failures.len(),
+            counts.mismatches.len(),
+        );
+        for failure in counts.verify_failures.iter().take(10) {
+            eprintln!("  VERIFY   {failure}");
+        }
+        for mismatch in counts.mismatches.iter().take(10) {
+            eprintln!("  MISMATCH {mismatch}");
+        }
+        ssa::check::require_fixtures(counts.functions, "dce property");
+        assert!(counts.verify_failures.is_empty(), "verify failures");
+        assert!(counts.mismatches.is_empty(), "functions changed meaning");
+    }
+
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            if path.is_dir() {
+                if matches!(
+                    name.as_deref(),
+                    Some("hostmacro-discover" | "sysroot-cache" | "sysroots" | "target")
+                ) {
+                    continue;
+                }
+                walk(&path, out);
+            } else if path.extension().is_some_and(|ext| ext == "o") {
+                out.push(path);
+            }
+        }
+    }
+
+    fn check_object(label: &str, path: &Path, counts: &mut Counts) {
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        if !object::is_object(&bytes) {
+            return;
+        }
+        let Ok(Some(object)) = object::read(&bytes) else {
+            return;
+        };
+        let table = &object.interns.types;
+        let interns = &object.interns;
+        // The result type of every function in the object, so a stubbed call can return a value
+        // of the type the caller reads back rather than one opaque token for all of them.
+        let mut decoded = Vec::new();
+        let mut results: BTreeMap<StrId, TypeId> = BTreeMap::new();
+        for item in &object.summaries {
+            let Ok(Some((body, origins))) = object.decode_verified(item) else {
+                continue;
+            };
+            if !body.kind.is_function() {
+                continue;
+            }
+            if let Some(index) = interns
+                .strings
+                .iter()
+                .position(|string| string == &item.key.link_name)
+            {
+                results.insert(StrId(index as u32), body.signature.result);
+            }
+            decoded.push((item.key.link_name.clone(), body, origins));
+        }
+        for (name, body, origins) in decoded {
+            let Ok(before) = ssa::build(&body, Some(&origins), table, interns) else {
+                continue;
+            };
+            counts.functions += 1;
+            let mut after = before.clone();
+            if !super::super::run(&mut after, table) {
+                continue;
+            }
+            counts.changed += 1;
+            if let Err(error) = after.verify(table) {
+                counts
+                    .verify_failures
+                    .push(format!("{label} {name}: {error}"));
+                continue;
+            }
+            let Some(sets) = ssa::check::argument_sets(
+                &before
+                    .params
+                    .iter()
+                    .map(|param| before.values[*param].ty)
+                    .collect::<Vec<_>>(),
+                table,
+            ) else {
+                continue;
+            };
+            for set in sets.iter().take(SETS) {
+                match compare(&before, &after, table, interns, &results, set) {
+                    None => counts.agreed += 1,
+                    Some(None) => counts.skipped += 1,
+                    Some(Some(why)) => counts.mismatches.push(format!("{label} {name}: {why}")),
+                }
+            }
+        }
+    }
+
+    /// `None` when the two runs agree, `Some(None)` when the comparison says nothing.
+    #[allow(
+        clippy::option_option,
+        reason = "distinguishes agreement (None), inconclusive (Some(None)), and divergence (Some(Some(_)))"
+    )]
+    fn compare(
+        before: &Func,
+        after: &Func,
+        table: &TypeTable,
+        interns: &crate::jir::interns::Interns,
+        results: &BTreeMap<StrId, TypeId>,
+        set: &[(Value, Option<Value>)],
+    ) -> Option<Option<String>> {
+        match ssa::check::compare_funcs(before, after, table, interns, results, set, STEPS) {
+            ssa::check::Verdict::Agree => None,
+            ssa::check::Verdict::Skipped(_) => Some(None),
+            ssa::check::Verdict::Mismatch(why) => Some(Some(why)),
+        }
+    }
+}

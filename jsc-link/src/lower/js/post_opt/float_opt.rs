@@ -6,10 +6,9 @@ use std::collections::{HashMap, HashSet};
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp};
 
 use super::super::ast_util::{
-    collect_written_idents_stmt, collect_written_idents_stmts, exact_i32, visit_local_blocks_mut,
+    collect_written_idents_stmt, collect_written_idents_stmts, exact_f64_lit, exact_i32,
+    num_expr_i32, tally_ident_reads_stmts, to_i32_bits, visit_local_blocks_mut,
 };
-use super::fold::{exact_f64_lit, num_expr_i32, to_i32_bits};
-use super::tally_ident_reads;
 
 // =============================================================================================
 // Dead-`lo` `$__mires_i64_f64_to_bits(x)` sign-bit fast-path
@@ -26,7 +25,7 @@ use super::tally_ident_reads;
 /// - General variables guard NaN via `x === x ? (x < 0 || x === 0 && 1 / x < 0) : ...` so
 ///   `-NaN` sign bits remain bit-exact while non-NaN floats never call `f64_to_bits`.
 pub(super) fn fast_path_f64_sign_bit(body: &mut Vec<Stmt>) -> bool {
-    let read_counts = tally_ident_reads(body);
+    let read_counts = tally_ident_reads_stmts(body);
     let mut non_nan: HashSet<String> = HashSet::new();
     let mut known_nonzero: HashMap<String, f64> = HashMap::new();
     fast_path_f64_sign_bit_stmts(body, &read_counts, &mut non_nan, &mut known_nonzero)
@@ -339,7 +338,7 @@ fn fast_path_f64_sign_bit_stmts(
 /// into `dst = Math.max(a, b)` / `dst = Math.min(a, b)`, preserving exact `NaN` and `-0.0`/`+0.0`
 /// semantics.
 pub(super) fn fold_ieee_max_min(body: &mut Vec<Stmt>) {
-    let read_counts = tally_ident_reads(body);
+    let read_counts = tally_ident_reads_stmts(body);
     visit_local_blocks_mut(body, false, |block| {
         fold_ieee_max_min_block(block, &read_counts);
     });

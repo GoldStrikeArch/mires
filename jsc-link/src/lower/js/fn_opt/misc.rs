@@ -7,12 +7,11 @@
 use std::collections::{HashMap, HashSet};
 
 use rcgjs_object::jsast::{
-    self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, ArrowBody, Expr, Stmt, Visit,
-    VisitMut,
+    self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, Expr, Stmt, Visit, VisitMut,
 };
 use rcgjs_object::ptr;
 
-use super::super::ast_util;
+use super::super::ast_util::{self, ClosureShadowMode, LocalUseMatch, LocalUsePolicy, LocalWrite};
 
 fn seq_tail(expr: &Expr) -> Option<&Expr> {
     match expr {
@@ -22,34 +21,16 @@ fn seq_tail(expr: &Expr) -> Option<&Expr> {
 }
 
 fn rt_unary_call<'a>(expr: &'a Expr, method: &str) -> Option<&'a Expr> {
-    let Expr::Call(callee, args) = expr else {
-        return None;
-    };
-    let [arg] = args.as_slice() else {
-        return None;
-    };
-    let Expr::Member(obj, name) = callee.as_ref() else {
-        return None;
-    };
-    (name == method && matches!(obj.as_ref(), Expr::Ident(rt) if rt == "__rt")).then_some(arg)
+    match ast_util::rt_call(expr) {
+        Some((m, [arg])) if m == method => Some(arg),
+        _ => None,
+    }
 }
 
 fn str_view_call_target(expr: &Expr) -> Option<(&'static str, &str)> {
-    let Expr::Call(callee, args) = expr else {
-        return None;
-    };
-    let [Expr::Ident(arg)] = args.as_slice() else {
-        return None;
-    };
-    let Expr::Member(obj, method) = callee.as_ref() else {
-        return None;
-    };
-    if !matches!(obj.as_ref(), Expr::Ident(rt) if rt == "__rt") {
-        return None;
-    }
-    match method.as_str() {
-        "str_bytes" => Some(("str_bytes", arg.as_str())),
-        "str_len" => Some(("str_len", arg.as_str())),
+    match ast_util::rt_call(expr) {
+        Some(("str_bytes", [Expr::Ident(arg)])) => Some(("str_bytes", arg.as_str())),
+        Some(("str_len", [Expr::Ident(arg)])) => Some(("str_len", arg.as_str())),
         _ => None,
     }
 }
@@ -382,109 +363,56 @@ struct LocalFuseUsage {
     disqualified: bool,
 }
 
-struct LocalFuseScanner<'a> {
-    locals: &'a HashSet<String>,
+struct LocalFuseScan<'a> {
     policy: &'a LocalFusePolicy,
     usage: HashMap<String, LocalFuseUsage>,
+    has_raw: bool,
 }
 
-impl LocalFuseScanner<'_> {
-    fn record_write(&mut self, name: &str, rhs: &Expr) {
+impl LocalUsePolicy for LocalFuseScan<'_> {
+    const SHADOW_MODE: ClosureShadowMode = ClosureShadowMode::RespectShadowing;
+
+    fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
         let entry = self.usage.entry(name.to_owned()).or_default();
         if (self.policy.peel_rhs)(rhs) {
             entry.writes += 1;
         } else {
             entry.disqualified = true;
         }
+        true
     }
 
-    fn scan_nested_scope(&mut self, params: &[String], f: impl FnOnce(&mut LocalFuseScanner<'_>)) {
-        let shadow: HashSet<String> = self
-            .locals
-            .iter()
-            .filter(|n| !params.contains(*n))
-            .cloned()
-            .collect();
-        let mut inner = LocalFuseScanner {
-            locals: &shadow,
-            policy: self.policy,
-            usage: HashMap::new(),
-        };
-        f(&mut inner);
-        for (name, u) in inner.usage {
-            if u.writes > 0 || u.reads > 0 || u.disqualified {
-                self.usage.entry(name).or_default().disqualified = true;
-            }
-        }
-    }
-}
-
-impl Visit for LocalFuseScanner<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(n) if self.locals.contains(n)) =>
-            {
-                let Expr::Ident(name) = lhs.as_ref() else {
-                    unreachable!()
-                };
-                self.record_write(name, rhs);
-                self.visit_expr(rhs);
-            }
-            Stmt::Let(name, Some(init)) if self.locals.contains(name) => {
-                self.record_write(name, init);
-                self.visit_expr(init);
-            }
-            Stmt::Lets(decls) => {
-                for (name, init) in decls {
-                    if let Some(init) = init {
-                        if self.locals.contains(name) {
-                            self.record_write(name, init);
-                        }
-                        self.visit_expr(init);
-                    }
-                }
-            }
-            Stmt::TryCatch {
-                body,
-                binding,
-                handler,
-            } => {
-                if self.locals.contains(binding) {
-                    self.usage.entry(binding.clone()).or_default().disqualified = true;
-                }
-                self.visit_stmts(body);
-                self.visit_stmts(handler);
-            }
-            Stmt::FunctionDecl { params, body, .. } => {
-                self.scan_nested_scope(params, |inner| inner.visit_stmts(body));
-            }
-            _ => walk_stmt(self, stmt),
+    fn on_decl_binding(&mut self, name: &str, kind: LocalWrite<'_>, in_closure: bool) {
+        if in_closure
+            || matches!(
+                kind,
+                LocalWrite::CatchBinding | LocalWrite::ConstInit(_) | LocalWrite::FunctionDecl
+            )
+        {
+            self.usage.entry(name.to_owned()).or_default().disqualified = true;
         }
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
+    fn match_expr<'a>(&mut self, expr: &'a Expr, locals: &HashSet<String>) -> LocalUseMatch<'a> {
         if let Some((method, arg)) = (self.policy.read_call)(expr) {
-            if self.locals.contains(arg) {
+            if locals.contains(arg) {
                 let entry = self.usage.entry(arg.to_owned()).or_default();
                 entry.reads += 1;
                 if method == "str_bytes" {
                     entry.str_bytes_reads += 1;
                 }
-                return;
+                return LocalUseMatch::Consumed;
             }
         }
-        match expr {
-            Expr::Ident(name) if self.locals.contains(name) => {
-                self.usage.entry(name.clone()).or_default().disqualified = true;
-            }
-            Expr::Arrow(params, body) => {
-                self.scan_nested_scope(params, |inner| match body {
-                    ArrowBody::Expr(b) => inner.visit_expr(b),
-                    ArrowBody::Block(s) => inner.visit_stmts(s),
-                });
-            }
-            _ => walk_expr(self, expr),
-        }
+        LocalUseMatch::NoMatch
+    }
+
+    fn on_other_use(&mut self, name: &str, _in_closure: bool) {
+        self.usage.entry(name.to_owned()).or_default().disqualified = true;
+    }
+
+    fn on_raw(&mut self) {
+        self.has_raw = true;
     }
 }
 
@@ -493,12 +421,15 @@ fn scan_local_fuse_usage(
     locals: &HashSet<String>,
     policy: &LocalFusePolicy,
 ) -> HashMap<String, LocalFuseUsage> {
-    let mut scan = LocalFuseScanner {
-        locals,
+    let mut scan = LocalFuseScan {
         policy,
         usage: HashMap::new(),
+        has_raw: false,
     };
-    scan.visit_stmts(stmts);
+    ast_util::scan_local_uses(stmts, locals, &mut scan);
+    if scan.has_raw {
+        return HashMap::new();
+    }
     scan.usage
 }
 
@@ -558,19 +489,8 @@ fn rewrite_local_fuse(
 }
 
 fn peel_bytes_str(expr: &Expr) -> bool {
-    let Some(tail) = seq_tail(expr) else {
-        return false;
-    };
-    matches!(
-        tail,
-        Expr::Call(callee, args)
-            if args.len() == 3
-                && matches!(
-                    callee.as_ref(),
-                    Expr::Member(obj, name)
-                        if name == "bytes_str" && matches!(obj.as_ref(), Expr::Ident(rt) if rt == "__rt")
-                )
-    )
+    seq_tail(expr)
+        .is_some_and(|tail| matches!(ast_util::rt_call(tail), Some(("bytes_str", [_, _, _]))))
 }
 
 fn rewrite_bytes_str_rhs(expr: &mut Expr) {
@@ -663,12 +583,7 @@ impl VisitMut for BstrInBytesFolder {
         let inner = std::mem::replace(&mut args[0], Expr::Undefined);
         match inner {
             Expr::Call(ref c, ref inner_args)
-                if inner_args.len() == 1
-                    && matches!(
-                        c.as_ref(),
-                        Expr::Member(obj, name)
-                            if name == "bstr_in" && matches!(obj.as_ref(), Expr::Ident(rt) if rt == "__rt")
-                    ) =>
+                if inner_args.len() == 1 && ast_util::rt_member(c) == Some("bstr_in") =>
             {
                 let mut inner_args = match inner {
                     Expr::Call(_, a) => a,
@@ -722,12 +637,7 @@ fn unwrap_bstr_in_rhs(expr: &mut Expr) {
     };
     let unwrapped = match tail {
         Expr::Call(c, mut args)
-            if args.len() == 1
-                && matches!(
-                    c.as_ref(),
-                    Expr::Member(obj, name)
-                        if name == "bstr_in" && matches!(obj.as_ref(), Expr::Ident(rt) if rt == "__rt")
-                ) =>
+            if args.len() == 1 && ast_util::rt_member(&c) == Some("bstr_in") =>
         {
             args.swap_remove(0)
         }
@@ -926,12 +836,7 @@ fn remove_unread_writes(body: &mut Vec<Stmt>, unread: &HashSet<String>) -> bool 
 /// structurizer's final spelling.
 pub(super) fn eliminate_dead_local_writes(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
     loop {
-        let mut mentions: HashMap<String, usize> = HashMap::new();
-        for stmt in body.iter() {
-            jsast::visit_idents(stmt, &mut |name| {
-                *mentions.entry(name.to_owned()).or_default() += 1;
-            });
-        }
+        let mentions = ast_util::tally_ident_mentions(body);
         let mut writes: HashMap<String, usize> = HashMap::new();
         count_simple_writes(body, &mut writes);
         let unread: HashSet<String> = writes
@@ -955,14 +860,8 @@ fn is_slot_deref_of(expr: &Expr, tmp: &str) -> bool {
     let Expr::Index(buf, off) = expr else {
         return false;
     };
-    matches!(
-        (buf.as_ref(), off.as_ref()),
-        (Expr::Member(b_obj, b_prop), Expr::Member(o_obj, o_prop))
-            if b_prop == rcgjs_object::ptr::BUF
-                && o_prop == rcgjs_object::ptr::OFF
-                && matches!(b_obj.as_ref(), Expr::Ident(a) if a == tmp)
-                && matches!(o_obj.as_ref(), Expr::Ident(b) if b == tmp)
-    )
+    ast_util::ident_member(buf, rcgjs_object::ptr::BUF) == Some(tmp)
+        && ast_util::ident_member(off, rcgjs_object::ptr::OFF) == Some(tmp)
 }
 
 struct EphemeralBoxCollapser<'a> {
@@ -1015,12 +914,7 @@ impl VisitMut for EphemeralBoxCollapser<'_> {
 /// Collapses ephemeral `(tmp = __rt.box(inner), tmp.buf[tmp.off])` expressions into `inner` when
 /// `tmp` is an uninitialized compiler temporary used nowhere else in the function body.
 pub(super) fn collapse_ephemeral_rt_box_deref(body: &mut [Stmt], locals: &HashSet<String>) {
-    let mut mentions: HashMap<String, usize> = HashMap::new();
-    for stmt in body.iter() {
-        jsast::visit_idents(stmt, &mut |name| {
-            *mentions.entry(name.to_owned()).or_default() += 1;
-        });
-    }
+    let mentions = ast_util::tally_ident_mentions(body);
     EphemeralBoxCollapser {
         locals,
         mentions: &mentions,
@@ -1028,64 +922,36 @@ pub(super) fn collapse_ephemeral_rt_box_deref(body: &mut [Stmt], locals: &HashSe
     .visit_stmts_mut(body);
 }
 
-struct SingleSlotArrayScan<'a> {
-    candidates: &'a HashSet<String>,
-    in_closure: bool,
+#[derive(Default)]
+struct SingleSlotArrayScan {
     disqualified: HashSet<String>,
     slot_uses: HashSet<String>,
+    has_raw: bool,
 }
 
-impl Visit for SingleSlotArrayScan<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Const(name, _) | Stmt::Let(name, _) if self.candidates.contains(name) => {
-                self.disqualified.insert(name.clone());
-            }
-            Stmt::Lets(decls) => {
-                for (name, _) in decls {
-                    if self.candidates.contains(name) {
-                        self.disqualified.insert(name.clone());
-                    }
-                }
-            }
-            Stmt::TryCatch { binding, .. } if self.candidates.contains(binding) => {
-                self.disqualified.insert(binding.clone());
-            }
-            Stmt::FunctionDecl { body, .. } => {
-                let prev = self.in_closure;
-                self.in_closure = true;
-                self.visit_stmts(body);
-                self.in_closure = prev;
-                return;
-            }
-            _ => {}
-        }
-        walk_stmt(self, stmt);
+impl LocalUsePolicy for SingleSlotArrayScan {
+    fn on_decl_binding(&mut self, name: &str, _kind: LocalWrite<'_>, _in_closure: bool) {
+        self.disqualified.insert(name.to_owned());
     }
 
-    fn visit_expr(&mut self, expr: &Expr) {
-        if !self.in_closure {
-            if let Expr::Index(obj, idx) = expr {
-                if let Expr::Ident(name) = obj.as_ref() {
-                    if self.candidates.contains(name) && ast_util::is_zero_num(idx) {
-                        self.slot_uses.insert(name.clone());
-                        return;
-                    }
+    fn match_expr<'a>(&mut self, expr: &'a Expr, locals: &HashSet<String>) -> LocalUseMatch<'a> {
+        if let Expr::Index(obj, idx) = expr {
+            if let Expr::Ident(name) = obj.as_ref() {
+                if locals.contains(name) && ast_util::is_zero_num(idx) {
+                    self.slot_uses.insert(name.clone());
+                    return LocalUseMatch::Consumed;
                 }
             }
         }
-        match expr {
-            Expr::Ident(name) if self.candidates.contains(name) => {
-                self.disqualified.insert(name.clone());
-            }
-            Expr::Arrow(_, _) => {
-                let prev = self.in_closure;
-                self.in_closure = true;
-                walk_expr(self, expr);
-                self.in_closure = prev;
-            }
-            _ => walk_expr(self, expr),
-        }
+        LocalUseMatch::NoMatch
+    }
+
+    fn on_other_use(&mut self, name: &str, _in_closure: bool) {
+        self.disqualified.insert(name.to_owned());
+    }
+
+    fn on_raw(&mut self) {
+        self.has_raw = true;
     }
 }
 
@@ -1131,13 +997,11 @@ pub(super) fn unbox_single_slot_array_locals(
     if candidates.is_empty() {
         return;
     }
-    let mut scan = SingleSlotArrayScan {
-        candidates: &candidates,
-        in_closure: false,
-        disqualified: HashSet::new(),
-        slot_uses: HashSet::new(),
-    };
-    scan.visit_stmts(body);
+    let mut scan = SingleSlotArrayScan::default();
+    ast_util::scan_local_uses(body, &candidates, &mut scan);
+    if scan.has_raw {
+        return;
+    }
     let SingleSlotArrayScan {
         disqualified,
         slot_uses,

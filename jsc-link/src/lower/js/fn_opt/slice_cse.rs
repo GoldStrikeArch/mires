@@ -11,19 +11,11 @@ use rcgjs_object::jsast::{
     VisitMut,
 };
 
-use super::super::ast_util;
+use super::super::ast_util::{self, LocalWrite};
 
 // ---------------------------------------------------------------------------
 // fold_zero_offset_arith
 // ---------------------------------------------------------------------------
-
-fn is_pos_zero(expr: &Expr) -> bool {
-    match expr {
-        Expr::Num(n) => *n == 0.0 && !n.is_sign_negative(),
-        Expr::RawNum(s) => s == "0",
-        _ => false,
-    }
-}
 
 #[derive(Default)]
 struct ZeroWriteInfo {
@@ -32,97 +24,13 @@ struct ZeroWriteInfo {
     disqualified: bool,
 }
 
-struct ZeroWriteScan<'a> {
-    locals: &'a HashSet<String>,
-    in_closure: bool,
-    info: HashMap<String, ZeroWriteInfo>,
-}
-
-impl ZeroWriteScan<'_> {
-    fn record_write(&mut self, name: &str, rhs: &Expr) {
-        if self.locals.contains(name) {
-            let e = self.info.entry(name.to_owned()).or_default();
-            e.writes += 1;
-            if self.in_closure {
-                e.disqualified = true;
-            } else if is_pos_zero(rhs) {
-                e.zero_writes += 1;
-            }
-        }
-    }
-}
-
-impl Visit for ZeroWriteScan<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Const(name, e) => {
-                if self.locals.contains(name) {
-                    self.info.entry(name.clone()).or_default().disqualified = true;
-                }
-                self.visit_expr(e);
-            }
-            Stmt::Let(name, Some(e)) => {
-                self.record_write(name, e);
-                self.visit_expr(e);
-            }
-            Stmt::Lets(decls) => {
-                for (name, init) in decls {
-                    if let Some(e) = init {
-                        self.record_write(name, e);
-                        self.visit_expr(e);
-                    }
-                }
-            }
-            Stmt::FunctionDecl { body, .. } => {
-                let prev = self.in_closure;
-                self.in_closure = true;
-                self.visit_stmts(body);
-                self.in_closure = prev;
-            }
-            _ => walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(name) = lhs.as_ref() {
-                    self.record_write(name, rhs);
-                } else {
-                    self.visit_expr(lhs);
-                }
-                self.visit_expr(rhs);
-            }
-            Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Ident(name) = lhs.as_ref() {
-                    if self.locals.contains(name) {
-                        let e = self.info.entry(name.clone()).or_default();
-                        e.writes += 1;
-                        e.disqualified = true;
-                    }
-                } else {
-                    self.visit_expr(lhs);
-                }
-                self.visit_expr(rhs);
-            }
-            Expr::Arrow(_, _) => {
-                let prev = self.in_closure;
-                self.in_closure = true;
-                walk_expr(self, expr);
-                self.in_closure = prev;
-            }
-            _ => walk_expr(self, expr),
-        }
-    }
-}
-
 fn is_numeric_offset_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Num(n) => n.is_finite() && !(*n == 0.0 && n.is_sign_negative()),
         Expr::RawNum(_) | Expr::Ident(_) | Expr::Member(_, _) | Expr::Index(_, _) => true,
         Expr::Unary(jsast::UnOp::BitNot, inner) => is_numeric_offset_expr(inner),
         Expr::Unary(jsast::UnOp::Neg, inner) => {
-            !is_pos_zero(inner) && is_numeric_offset_expr(inner)
+            !ast_util::is_pos_zero(inner) && is_numeric_offset_expr(inner)
         }
         Expr::Binary(
             jsast::BinOp::Add
@@ -140,22 +48,18 @@ fn is_numeric_offset_expr(expr: &Expr) -> bool {
             r,
         ) => is_numeric_offset_expr(l) && is_numeric_offset_expr(r),
         Expr::Cond(_, t, e) => is_numeric_offset_expr(t) && is_numeric_offset_expr(e),
-        Expr::Call(callee, args) => matches!(
-            callee.as_ref(),
-            Expr::Member(obj, prop)
-                if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math")
-                    && ((prop == "imul" && args.len() == 2)
-                        || (prop == "clz32" && args.len() == 1))
+        _ => matches!(
+            ast_util::math_call(expr),
+            Some(("imul", [_, _]) | ("clz32", [_]))
         ),
-        _ => false,
     }
 }
 
 fn simplify_offset(expr: &mut Expr) {
     if let Expr::Binary(jsast::BinOp::Add, l, r) = expr {
-        if is_pos_zero(l) && is_numeric_offset_expr(r) {
+        if ast_util::is_pos_zero(l) && is_numeric_offset_expr(r) {
             *expr = (**r).clone();
-        } else if is_pos_zero(r) && is_numeric_offset_expr(l) {
+        } else if ast_util::is_pos_zero(r) && is_numeric_offset_expr(l) {
             *expr = (**l).clone();
         }
     }
@@ -225,7 +129,7 @@ fn fold_zero_seq_stmt_expr(
     fold_zero_expr(expr, active_zeros);
     if let Expr::Assign(lhs, rhs) = expr {
         if let Expr::Ident(name) = lhs.as_ref() {
-            if zero_candidates.contains(name) && is_pos_zero(rhs) {
+            if zero_candidates.contains(name) && ast_util::is_pos_zero(rhs) {
                 active_zeros.insert(name.clone());
             }
         }
@@ -245,7 +149,7 @@ fn fold_zero_stmts(
             }
             Stmt::Let(name, Some(e)) => {
                 fold_zero_expr(e, active_zeros);
-                if zero_candidates.contains(name) && is_pos_zero(e) {
+                if zero_candidates.contains(name) && ast_util::is_pos_zero(e) {
                     active_zeros.insert(name.clone());
                 }
             }
@@ -253,7 +157,7 @@ fn fold_zero_stmts(
                 for (name, init) in decls {
                     if let Some(e) = init {
                         fold_zero_expr(e, active_zeros);
-                        if zero_candidates.contains(name) && is_pos_zero(e) {
+                        if zero_candidates.contains(name) && ast_util::is_pos_zero(e) {
                             active_zeros.insert(name.clone());
                         }
                     }
@@ -314,14 +218,36 @@ fn collect_zero_candidates(body: &[Stmt], uninit_locals: &HashSet<String>) -> Ha
     if uninit_locals.is_empty() {
         return HashSet::new();
     }
-    let mut scan = ZeroWriteScan {
-        locals: uninit_locals,
-        in_closure: false,
-        info: HashMap::new(),
-    };
-    scan.visit_stmts(body);
-    scan.info
-        .into_iter()
+    let mut info: HashMap<String, ZeroWriteInfo> = HashMap::new();
+    let res = ast_util::visit_local_writes_stmts(body, |name, kind, ctx| {
+        if !uninit_locals.contains(name) {
+            return;
+        }
+        match kind {
+            LocalWrite::Assign(rhs) | LocalWrite::LetInit(rhs) => {
+                let e = info.entry(name.to_owned()).or_default();
+                e.writes += 1;
+                if ctx.in_closure {
+                    e.disqualified = true;
+                } else if ast_util::is_pos_zero(rhs) {
+                    e.zero_writes += 1;
+                }
+            }
+            LocalWrite::CompoundAssign => {
+                let e = info.entry(name.to_owned()).or_default();
+                e.writes += 1;
+                e.disqualified = true;
+            }
+            LocalWrite::ConstInit(_) | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
+                info.entry(name.to_owned()).or_default().disqualified = true;
+            }
+            LocalWrite::LetUninit => {}
+        }
+    });
+    if res.has_raw {
+        return HashSet::new();
+    }
+    info.into_iter()
         .filter(|(_, w)| w.writes == 1 && w.zero_writes == 1 && !w.disqualified)
         .map(|(name, _)| name)
         .collect()
@@ -396,39 +322,36 @@ fn match_slice_load(expr: &Expr) -> Option<SliceLoadKey> {
 }
 
 fn is_non_mutating_call(callee: &Expr) -> bool {
-    match callee {
-        Expr::Member(obj, method) if matches!(obj.as_ref(), Expr::Ident(m) if m == "Math") => {
-            matches!(
-                method.as_str(),
-                "abs"
-                    | "imul"
-                    | "min"
-                    | "max"
-                    | "sqrt"
-                    | "floor"
-                    | "ceil"
-                    | "trunc"
-                    | "fround"
-                    | "round"
-                    | "clz32"
-            )
-        }
-        _ if matches!(
-            ast_util::rt_member(callee),
-            Some("bstr_bytes" | "str_bytes")
-        ) =>
-        {
-            true
-        }
-        Expr::Ident(name) => {
-            name.contains("panic_bounds_check")
+    if matches!(
+        ast_util::math_member(callee),
+        Some(
+            "abs"
+                | "imul"
+                | "min"
+                | "max"
+                | "sqrt"
+                | "floor"
+                | "ceil"
+                | "trunc"
+                | "fround"
+                | "round"
+                | "clz32"
+        )
+    ) || matches!(
+        ast_util::rt_member(callee),
+        Some("bstr_bytes" | "str_bytes")
+    ) {
+        return true;
+    }
+    matches!(
+        callee,
+        Expr::Ident(name)
+            if name.contains("panic_bounds_check")
                 || name.contains("panic_const_")
                 || name.contains("slice_index_")
                 || name.contains("panic_explicit")
                 || name.contains("rust_begin_unwind")
-        }
-        _ => false,
-    }
+    )
 }
 
 /// Collects `SliceLoadKey`s unconditionally evaluated as `arr[off + idx].prop` inside `expr`
@@ -598,21 +521,6 @@ impl VisitMut for SliceLoadReplacer<'_> {
     }
 }
 
-fn fresh_slice_temp(
-    counter: &mut usize,
-    declarations: &mut Vec<(String, Option<Expr>)>,
-    local_names: &mut HashSet<String>,
-) -> String {
-    loop {
-        let candidate = format!("$sl{}", *counter);
-        *counter += 1;
-        if local_names.insert(candidate.clone()) {
-            declarations.push((candidate.clone(), None));
-            return candidate;
-        }
-    }
-}
-
 fn cse_slice_loads_in_block(
     stmts: &mut Vec<Stmt>,
     counter: &mut usize,
@@ -645,7 +553,7 @@ fn cse_slice_loads_in_block(
             if !valid_start || total_count < 2 {
                 continue;
             }
-            let var = fresh_slice_temp(counter, declarations, local_names);
+            let var = ast_util::alloc_fresh_local_from(local_names, declarations, "$sl", counter);
             let mut replacer = SliceLoadReplacer {
                 key: &key,
                 var: &var,

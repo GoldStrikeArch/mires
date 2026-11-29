@@ -1,0 +1,2553 @@
+#![allow(
+    clippy::too_many_lines,
+    reason = "unit tests build multi-block slice-iterator fixtures inline"
+)]
+
+use super::*;
+use crate::jir::origin::CallerLocation;
+use crate::jir::repr::{FuncBuilder, RAssertMessage};
+use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature, UnaryOp};
+use crate::jir::types::{
+    FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
+    TypeDescriptor, TypeMeta, VariantDescriptor,
+};
+use crate::jir::StrId;
+
+const BOOL: TypeId = TypeId(1);
+const U8: TypeId = TypeId(2);
+const USIZE: TypeId = TypeId(3);
+const ZST: TypeId = TypeId(4);
+const SLICE: TypeId = TypeId(5);
+const REF_SLICE: TypeId = TypeId(6);
+const RAW_U8: TypeId = TypeId(7);
+const REF_U8: TypeId = TypeId(8);
+const ISIZE: TypeId = TypeId(14);
+const U32: TypeId = TypeId(15);
+const SLICE_U32: TypeId = TypeId(16);
+const REF_SLICE_U32: TypeId = TypeId(17);
+const RAW_U32: TypeId = TypeId(18);
+const REF_U32: TypeId = TypeId(19);
+const NON_NULL_U8: TypeId = TypeId(22);
+const O: OriginId = OriginId(1);
+
+fn js(id: TypeId, int: Option<IntFacts>, fields: Vec<FieldDescriptor>) -> JsFacts {
+    JsFacts {
+        int,
+        is_indirect: !fields.is_empty(),
+        needs_clone: !fields.is_empty(),
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled: id,
+        unsized_tail: None,
+        enum_repr: None,
+        is_primitive_enum: false,
+        pointer_form: None,
+        byte_element: id == U8,
+        fields,
+    }
+}
+
+fn field(ty: TypeId, index: u32) -> FieldDescriptor {
+    FieldDescriptor {
+        key: FieldKey::Index(index),
+        ty,
+        offset: 0,
+    }
+}
+
+fn scalar(id: TypeId, kind: TypeKind, int: Option<IntFacts>) -> TypeDescriptor {
+    TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: js(id, int, Vec::new()),
+    }
+}
+
+fn aggregate_type(
+    id: TypeId,
+    args: Vec<TypeId>,
+    fields: Vec<FieldDescriptor>,
+    iterator: IteratorIdentity,
+) -> TypeDescriptor {
+    TypeDescriptor {
+        id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: id.0 as u64,
+            },
+            args,
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: StrId(0),
+                fields: fields.clone(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta {
+            iterator,
+            ..TypeMeta::default()
+        },
+        js: js(id, None, fields),
+    }
+}
+
+fn table() -> TypeTable {
+    let number = |bits| {
+        Some(IntFacts {
+            signed: false,
+            bits,
+            repr: IntRepr::Number,
+        })
+    };
+    let mut table = TypeTable::new();
+    table.insert(scalar(BOOL, TypeKind::Bool, None));
+    table.insert(scalar(
+        U8,
+        TypeKind::Integer {
+            signed: false,
+            bits: 8,
+        },
+        number(8),
+    ));
+    table.insert(scalar(
+        USIZE,
+        TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        number(32),
+    ));
+    table.insert(scalar(
+        ISIZE,
+        TypeKind::Integer {
+            signed: true,
+            bits: 32,
+        },
+        Some(IntFacts {
+            signed: true,
+            bits: 32,
+            repr: IntRepr::Number,
+        }),
+    ));
+    table.insert(scalar(
+        U32,
+        TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        number(32),
+    ));
+    let mut zst = scalar(ZST, TypeKind::Tuple(Vec::new()), None);
+    zst.layout.zst = true;
+    table.insert(zst);
+    table.insert(scalar(SLICE, TypeKind::Slice(U8), None));
+    table.insert(scalar(
+        REF_SLICE,
+        TypeKind::Reference {
+            pointee: SLICE,
+            mutable: false,
+        },
+        None,
+    ));
+    table.insert(scalar(
+        RAW_U8,
+        TypeKind::RawPointer {
+            pointee: U8,
+            mutable: false,
+        },
+        None,
+    ));
+    table.insert(scalar(
+        REF_U8,
+        TypeKind::Reference {
+            pointee: U8,
+            mutable: false,
+        },
+        None,
+    ));
+    table.insert(scalar(SLICE_U32, TypeKind::Slice(U32), None));
+    table.insert(scalar(
+        REF_SLICE_U32,
+        TypeKind::Reference {
+            pointee: SLICE_U32,
+            mutable: false,
+        },
+        None,
+    ));
+    table.insert(scalar(
+        RAW_U32,
+        TypeKind::RawPointer {
+            pointee: U32,
+            mutable: false,
+        },
+        None,
+    ));
+    table.insert(scalar(
+        REF_U32,
+        TypeKind::Reference {
+            pointee: U32,
+            mutable: false,
+        },
+        None,
+    ));
+    let mut non_null_u8 = aggregate_type(
+        NON_NULL_U8,
+        vec![U8],
+        vec![field(ZST, 0), field(RAW_U8, 1)],
+        IteratorIdentity::None,
+    );
+    non_null_u8.js.peeled = RAW_U8;
+    table.insert(non_null_u8);
+    table
+}
+
+fn constant(builder: &mut FuncBuilder, block: RBlockId, bits: u128) -> ValueId {
+    builder.op(
+        block,
+        OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }),
+        USIZE,
+        O,
+    )
+}
+
+#[test]
+fn complete_rewrite_regions_and_preheaders_cannot_overlap() {
+    let mut occupied = BTreeSet::new();
+    let b = |id| RBlockId(id);
+    assert!(reserve_region(
+        &BTreeSet::from([b(1), b(2), b(3)]),
+        b(0),
+        &mut occupied
+    ));
+    assert!(!reserve_region(
+        &BTreeSet::from([b(3), b(4)]),
+        b(5),
+        &mut occupied
+    ));
+    assert!(!reserve_region(
+        &BTreeSet::from([b(6), b(7)]),
+        b(2),
+        &mut occupied
+    ));
+    assert!(reserve_region(
+        &BTreeSet::from([b(8), b(9)]),
+        b(10),
+        &mut occupied
+    ));
+}
+
+fn build_scalarized_slice_loop(
+    elem_ty: TypeId,
+    slice_ref_ty: TypeId,
+    raw_ty: TypeId,
+    ref_ty: TypeId,
+    with_enumerate: bool,
+) -> (Func, TypeTable) {
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 42,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![slice_ref_ty],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let header = builder.block();
+    let body = builder.block();
+    let exit = builder.block();
+
+    let source = builder.param(slice_ref_ty, O);
+    let length = builder.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: source,
+            ty: slice_ref_ty,
+        },
+        USIZE,
+        O,
+    );
+    let raw = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(source),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        raw_ty,
+        O,
+    );
+    let end = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: raw,
+            r: length,
+            ty: raw_ty,
+        },
+        raw_ty,
+        O,
+    );
+    let sum_init = constant(&mut builder, entry, 0);
+    let mut entry_args = vec![sum_init, raw];
+    if with_enumerate {
+        let idx_init = constant(&mut builder, entry, 0);
+        entry_args.push(idx_init);
+    }
+    builder.terminate(entry, RTerm::Goto(header, entry_args));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let ptr_param = builder.block_param(header, raw_ty, O);
+    let idx_param = with_enumerate.then(|| builder.block_param(header, USIZE, O));
+    let eq = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: ptr_param,
+            r: end,
+            ty: raw_ty,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: eq,
+            scrut_ty: BOOL,
+            cases: vec![(0, body, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, body, 1);
+    let next_ptr = builder.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: ptr_param,
+            r: one,
+            ty: raw_ty,
+        },
+        raw_ty,
+        O,
+    );
+    let item_ref = builder.op(
+        body,
+        OpKind::BorrowView {
+            root: Root::Value(ptr_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        ref_ty,
+        O,
+    );
+    let elem = builder.op(body, OpKind::Deref(item_ref), elem_ty, O);
+    let elem_u = if elem_ty == U8 {
+        builder.op(
+            body,
+            OpKind::Cast {
+                kind: CastKind::IntToInt,
+                v: elem,
+                from: U8,
+                to: USIZE,
+            },
+            USIZE,
+            O,
+        )
+    } else {
+        elem
+    };
+    let mut next_sum = builder.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: elem_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let back_args = if let Some(idx_p) = idx_param {
+        next_sum = builder.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: next_sum,
+                r: idx_p,
+                ty: USIZE,
+            },
+            USIZE,
+            O,
+        );
+        let idx_one = constant(&mut builder, body, 1);
+        let next_idx = builder.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: idx_p,
+                r: idx_one,
+                ty: USIZE,
+            },
+            USIZE,
+            O,
+        );
+        let ovf = builder.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Lt,
+                l: next_idx,
+                r: idx_p,
+                ty: USIZE,
+            },
+            BOOL,
+            O,
+        );
+        let checked = builder.op(body, OpKind::Copy(ovf), BOOL, O);
+        builder.effect(
+            body,
+            OpKind::Assert {
+                cond: checked,
+                expected: false,
+                msg: RAssertMessage::Overflow {
+                    op: BinaryOp::Add,
+                    left: idx_p,
+                    right: idx_one,
+                },
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        vec![next_sum, next_ptr, next_idx]
+    } else {
+        vec![next_sum, next_ptr]
+    };
+    builder.terminate(body, RTerm::Goto(header, back_args));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+    (builder.finish(), table())
+}
+
+#[test]
+fn scalarized_plain_slice_iter_u8_lowers_to_smi_i32_cursor() {
+    let (mut func, table) = build_scalarized_slice_loop(U8, REF_SLICE, RAW_U8, REF_U8, false);
+    let loops = run(&mut func, &table);
+    assert_eq!(loops.len(), 1);
+    let header = loops[0].header;
+    let expected_cursor = loops[0].cursor;
+    let expected_adapter = loops[0].adapter;
+    let expected_cursor_ty = loops[0].cursor_ty;
+    let expected_byte_ty = loops[0].byte_ty;
+    assert_eq!(expected_adapter, IteratorIdentity::Slice);
+    assert_eq!(expected_cursor_ty, ISIZE);
+    assert_eq!(expected_byte_ty, U8);
+    assert_eq!(
+        func.blocks[header].params.as_slice(),
+        &[func.blocks[header].params[0], expected_cursor]
+    );
+    crate::opt::dce::run(&mut func, &table);
+    func.verify(&table).expect("Func::verify");
+}
+
+#[test]
+fn scalarized_plain_slice_iter_u32_lowers_to_smi_i32_cursor() {
+    let (mut func, table) =
+        build_scalarized_slice_loop(U32, REF_SLICE_U32, RAW_U32, REF_U32, false);
+    let loops = run(&mut func, &table);
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].adapter, IteratorIdentity::Slice);
+    assert_eq!(loops[0].cursor_ty, ISIZE);
+    assert_eq!(loops[0].byte_ty, U32);
+    crate::opt::dce::run(&mut func, &table);
+    func.verify(&table).expect("Func::verify");
+}
+
+#[test]
+fn scalarized_enumerate_slice_iter_u8_lowers_to_smi_i32_cursor() {
+    let (mut func, table) = build_scalarized_slice_loop(U8, REF_SLICE, RAW_U8, REF_U8, true);
+    let loops = run(&mut func, &table);
+    assert_eq!(loops.len(), 1);
+    let loop_ = &loops[0];
+    assert_eq!(loop_.adapter, IteratorIdentity::Enumerate);
+    assert_eq!(loop_.cursor_ty, ISIZE);
+    assert!(matches!(
+        func.blocks[loop_.direct].plain_ops[0].kind,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v,
+            from: ISIZE,
+            to: USIZE,
+        } if v == loop_.body_cursor
+    ));
+    crate::opt::dce::run(&mut func, &table);
+    func.verify(&table).expect("Func::verify");
+}
+
+#[test]
+fn scalarized_slice_loop_using_ptr_param_inside_body_is_declined() {
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 100,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![REF_SLICE],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let header = builder.block();
+    let body = builder.block();
+    let exit = builder.block();
+
+    let source = builder.param(REF_SLICE, O);
+    let length = builder.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: source,
+            ty: REF_SLICE,
+        },
+        USIZE,
+        O,
+    );
+    let raw = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(source),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        RAW_U8,
+        O,
+    );
+    let end = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: raw,
+            r: length,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let sum_init = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header, vec![sum_init, raw]));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let ptr_param = builder.block_param(header, RAW_U8, O);
+    let eq = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: ptr_param,
+            r: end,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: eq,
+            scrut_ty: BOOL,
+            cases: vec![(0, body, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, body, 1);
+    let next_ptr = builder.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: ptr_param,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        body,
+        OpKind::BorrowView {
+            root: Root::Value(ptr_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let elem = builder.op(body, OpKind::Deref(item_ref), U8, O);
+    let elem_u = builder.op(
+        body,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: elem,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    // Extra read of `ptr_param` inside `body` (`ptr_param == end`).
+    let extra_cmp = builder.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: ptr_param,
+            r: end,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.effect(
+        body,
+        OpKind::Assert {
+            cond: extra_cmp,
+            expected: false,
+            msg: crate::jir::repr::RAssertMessage::MisalignedPointer {
+                required: ptr_param,
+                found: end,
+            },
+            track_caller: CallerLocation::None,
+        },
+        O,
+    );
+    let next_sum = builder.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: elem_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(body, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    let tbl = table();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    let loops = run(&mut func, &tbl);
+    assert!(loops.is_empty());
+    func.verify(&tbl).expect("declined Func::verify");
+}
+
+#[test]
+fn scalarized_slice_driver_bypass_pass_item_ref_clears_driver_term() {
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 101,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![REF_SLICE],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let header = builder.block();
+    let driver = builder.block();
+    let body = builder.block();
+    let exit = builder.block();
+
+    let source = builder.param(REF_SLICE, O);
+    let length = builder.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: source,
+            ty: REF_SLICE,
+        },
+        USIZE,
+        O,
+    );
+    let raw = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(source),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        RAW_U8,
+        O,
+    );
+    let end = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: raw,
+            r: length,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let sum_init = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header, vec![sum_init, raw]));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let ptr_param = builder.block_param(header, RAW_U8, O);
+    let eq = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: ptr_param,
+            r: end,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: eq,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, driver, 1);
+    let next_ptr = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: ptr_param,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(ptr_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    builder.terminate(driver, RTerm::Goto(body, vec![item_ref]));
+
+    let item_param = builder.block_param(body, REF_U8, O);
+    let elem = builder.op(body, OpKind::Deref(item_param), U8, O);
+    let elem_u = builder.op(
+        body,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: elem,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: elem_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(body, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    let tbl = table();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    let loops = run(&mut func, &tbl);
+    assert_eq!(loops.len(), 1);
+    assert_eq!(func.blocks[driver].term, RTerm::Unreachable);
+    crate::opt::dce::run_with(
+        &mut func,
+        &tbl,
+        &crate::opt::dce::Options {
+            no_deletions: true,
+            ..Default::default()
+        },
+        &mut Vec::new(),
+    );
+    func.verify(&tbl).expect("post-dce Func::verify");
+}
+
+#[test]
+fn scalarized_slice_two_loops_sharing_raw_end_compact_under_no_deletions() {
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 102,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+            arguments: vec![REF_SLICE],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let header1 = builder.block();
+    let body1 = builder.block();
+    let between = builder.block();
+    let header2 = builder.block();
+    let body2 = builder.block();
+    let exit = builder.block();
+
+    let source = builder.param(REF_SLICE, O);
+    let length = builder.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: source,
+            ty: REF_SLICE,
+        },
+        USIZE,
+        O,
+    );
+    let raw = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(source),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        RAW_U8,
+        O,
+    );
+    let end = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: raw,
+            r: length,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let init1 = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header1, vec![init1, raw]));
+
+    let sum1 = builder.block_param(header1, USIZE, O);
+    let ptr1 = builder.block_param(header1, RAW_U8, O);
+    let eq1 = builder.op(
+        header1,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: ptr1,
+            r: end,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header1,
+        RTerm::Switch {
+            scrut: eq1,
+            scrut_ty: BOOL,
+            cases: vec![(0, body1, Vec::new())],
+            default: (between, Vec::new()),
+        },
+    );
+    let one1 = constant(&mut builder, body1, 1);
+    let next_ptr1 = builder.op(
+        body1,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: ptr1,
+            r: one1,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let ref1 = builder.op(
+        body1,
+        OpKind::BorrowView {
+            root: Root::Value(ptr1),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let elem1 = builder.op(body1, OpKind::Deref(ref1), U8, O);
+    let elem1_u = builder.op(
+        body1,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: elem1,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum1 = builder.op(
+        body1,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum1,
+            r: elem1_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(body1, RTerm::Goto(header1, vec![next_sum1, next_ptr1]));
+
+    builder.terminate(between, RTerm::Goto(header2, vec![sum1, raw]));
+
+    let sum2 = builder.block_param(header2, USIZE, O);
+    let ptr2 = builder.block_param(header2, RAW_U8, O);
+    let eq2 = builder.op(
+        header2,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: ptr2,
+            r: end,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header2,
+        RTerm::Switch {
+            scrut: eq2,
+            scrut_ty: BOOL,
+            cases: vec![(0, body2, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+    let one2 = constant(&mut builder, body2, 1);
+    let next_ptr2 = builder.op(
+        body2,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: ptr2,
+            r: one2,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let ref2 = builder.op(
+        body2,
+        OpKind::BorrowView {
+            root: Root::Value(ptr2),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let elem2 = builder.op(body2, OpKind::Deref(ref2), U8, O);
+    let elem2_u = builder.op(
+        body2,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: elem2,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum2 = builder.op(
+        body2,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum2,
+            r: elem2_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(body2, RTerm::Goto(header2, vec![next_sum2, next_ptr2]));
+    builder.terminate(exit, RTerm::Return(Some(sum2)));
+
+    let mut func = builder.finish();
+    let tbl = table();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    let loops = run(&mut func, &tbl);
+    assert_eq!(loops.len(), 2);
+    crate::opt::dce::run_with(
+        &mut func,
+        &tbl,
+        &crate::opt::dce::Options {
+            no_deletions: true,
+            ..Default::default()
+        },
+        &mut Vec::new(),
+    );
+    func.verify(&tbl).expect("post-dce Func::verify");
+}
+
+#[test]
+fn scalarized_loop_with_raw_parts_header_copies_and_multi_field_nonnull_lowers() {
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 103,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![RAW_U8, USIZE],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let header = builder.block();
+    let driver = builder.block();
+    let body = builder.block();
+    let exit = builder.block();
+
+    let buf_ptr = builder.param(RAW_U8, O);
+    let slice_len = builder.param(USIZE, O);
+    let source = builder.op(
+        entry,
+        OpKind::Call {
+            callee: rcgjs_object::jir::Callee::Runtime {
+                member: StrId(0),
+                sysroot: true,
+            },
+            function: None,
+            args: vec![buf_ptr, slice_len],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::RawParts,
+            host: None,
+        },
+        REF_SLICE,
+        O,
+    );
+    let raw = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(source),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        RAW_U8,
+        O,
+    );
+    let zst_entry = builder.op(entry, OpKind::Const(ConstTree::Unit), ZST, O);
+    let init_nn = builder.op(
+        entry,
+        OpKind::Aggregate {
+            ty: NON_NULL_U8,
+            variant: 0,
+            active_field: None,
+            fields: vec![zst_entry, raw],
+        },
+        NON_NULL_U8,
+        O,
+    );
+    let end = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: raw,
+            r: slice_len,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let sum_init = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header, vec![sum_init, init_nn]));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let nn_param = builder.block_param(header, NON_NULL_U8, O);
+    let k = builder.op(
+        header,
+        OpKind::Field {
+            base: nn_param,
+            variant: None,
+            field: 1,
+        },
+        RAW_U8,
+        O,
+    );
+    let e = builder.op(header, OpKind::Copy(k), RAW_U8, O);
+    let eq = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: e,
+            r: end,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: eq,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, driver, 1);
+    let next_ptr = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: e,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let zst_driver = builder.op(driver, OpKind::Const(ConstTree::Unit), ZST, O);
+    let next_nn = builder.op(
+        driver,
+        OpKind::Aggregate {
+            ty: NON_NULL_U8,
+            variant: 0,
+            active_field: None,
+            fields: vec![zst_driver, next_ptr],
+        },
+        NON_NULL_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(k),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    builder.terminate(driver, RTerm::Goto(body, vec![item_ref]));
+
+    let item_param = builder.block_param(body, REF_U8, O);
+    let elem = builder.op(body, OpKind::Deref(item_param), U8, O);
+    let elem_u = builder.op(
+        body,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: elem,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: elem_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(body, RTerm::Goto(header, vec![next_sum, next_nn]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    let tbl = table();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    let loops = run(&mut func, &tbl);
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].cursor_ty, ISIZE);
+    assert_eq!(func.blocks[driver].term, RTerm::Unreachable);
+    crate::opt::dce::run(&mut func, &tbl);
+    func.verify(&tbl).expect("post-dce Func::verify");
+}
+
+#[test]
+fn scalarized_loop_with_invariant_end_param_and_slice_view_source_lowers() {
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 104,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![RAW_U8, USIZE],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let ptr_arg = builder.param(RAW_U8, O);
+    let len_arg = builder.param(USIZE, O);
+    let header = builder.block();
+    let driver = builder.block();
+    let exit = builder.block();
+
+    let slice = builder.op(
+        entry,
+        OpKind::SliceView {
+            ptr: ptr_arg,
+            len: len_arg,
+        },
+        REF_SLICE,
+        O,
+    );
+    // Simulate rustc's direct PtrToPtr from SliceView (&[u8]) to *const u8 without RawView.
+    let start_ptr = builder.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: slice,
+            from: REF_SLICE,
+            to: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let end_ptr = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: start_ptr,
+            r: len_arg,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let zero = builder.op(
+        entry,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        USIZE,
+        O,
+    );
+    builder.terminate(entry, RTerm::Goto(header, vec![zero, start_ptr, end_ptr]));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let cur_param = builder.block_param(header, RAW_U8, O);
+    let end_param = builder.block_param(header, RAW_U8, O);
+    let cur_copy = builder.op(header, OpKind::Copy(cur_param), RAW_U8, O);
+    let end_copy = builder.op(header, OpKind::Copy(end_param), RAW_U8, O);
+    let done = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: cur_copy,
+            r: end_copy,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: done,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = builder.op(
+        driver,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+        USIZE,
+        O,
+    );
+    let next_ptr = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: cur_copy,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(cur_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let item = builder.op(driver, OpKind::Deref(item_ref), U8, O);
+    let item_u = builder.op(
+        driver,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: item,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: item_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(
+        driver,
+        RTerm::Goto(header, vec![next_sum, next_ptr, end_param]),
+    );
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    let tbl = table();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    let loops = run(&mut func, &tbl);
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].cursor_ty, ISIZE);
+    assert_eq!(func.blocks[header].params.len(), 2);
+    crate::opt::dce::run(&mut func, &tbl);
+    func.verify(&tbl).expect("post-dce Func::verify");
+}
+
+fn base_scalarized_sig() -> Signature {
+    Signature {
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+        arguments: vec![RAW_U8, USIZE],
+        result: USIZE,
+    }
+}
+
+#[test]
+fn scalarized_truncated_int_cast_u8_compare_does_not_lower() {
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 105,
+            },
+            instantiation: 0,
+        },
+        base_scalarized_sig(),
+    );
+    let entry = FuncBuilder::ENTRY;
+    let ptr_arg = builder.param(RAW_U8, O);
+    let len_arg = builder.param(USIZE, O);
+    let header = builder.block();
+    let driver = builder.block();
+    let exit = builder.block();
+
+    let slice = builder.op(
+        entry,
+        OpKind::SliceView {
+            ptr: ptr_arg,
+            len: len_arg,
+        },
+        REF_SLICE,
+        O,
+    );
+    let raw = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(slice),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        RAW_U8,
+        O,
+    );
+    let end = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: raw,
+            r: len_arg,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let zero = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header, vec![zero, raw]));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let cur_param = builder.block_param(header, RAW_U8, O);
+    let cur_addr = builder.op(
+        header,
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v: cur_param,
+            from: RAW_U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let cur_u8 = builder.op(
+        header,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: cur_addr,
+            from: USIZE,
+            to: U8,
+        },
+        U8,
+        O,
+    );
+    let end_addr = builder.op(
+        header,
+        OpKind::Cast {
+            kind: CastKind::PointerExposeProvenance,
+            v: end,
+            from: RAW_U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let end_u8 = builder.op(
+        header,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: end_addr,
+            from: USIZE,
+            to: U8,
+        },
+        U8,
+        O,
+    );
+    let done = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: cur_u8,
+            r: end_u8,
+            ty: U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: done,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, driver, 1);
+    let next_ptr = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: cur_param,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(cur_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let item = builder.op(driver, OpKind::Deref(item_ref), U8, O);
+    let item_u = builder.op(
+        driver,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: item,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: item_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    let tbl = table();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    assert!(run(&mut func, &tbl).is_empty());
+}
+
+#[test]
+fn scalarized_wrong_stride_zst_ptr_offset_does_not_lower() {
+    const RAW_ZST: TypeId = TypeId(23);
+    let mut tbl = table();
+    tbl.insert(scalar(
+        RAW_ZST,
+        TypeKind::RawPointer {
+            pointee: ZST,
+            mutable: false,
+        },
+        None,
+    ));
+
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 106,
+            },
+            instantiation: 0,
+        },
+        base_scalarized_sig(),
+    );
+    let entry = FuncBuilder::ENTRY;
+    let ptr_arg = builder.param(RAW_U8, O);
+    let len_arg = builder.param(USIZE, O);
+    let header = builder.block();
+    let driver = builder.block();
+    let exit = builder.block();
+
+    let slice = builder.op(
+        entry,
+        OpKind::SliceView {
+            ptr: ptr_arg,
+            len: len_arg,
+        },
+        REF_SLICE,
+        O,
+    );
+    let raw_u8 = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(slice),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        RAW_U8,
+        O,
+    );
+    let start_u = builder.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: raw_u8,
+            from: RAW_U8,
+            to: RAW_ZST,
+        },
+        RAW_ZST,
+        O,
+    );
+    let end_u = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: start_u,
+            r: len_arg,
+            ty: RAW_ZST,
+        },
+        RAW_ZST,
+        O,
+    );
+    let zero = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header, vec![zero, start_u]));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let cur_param = builder.block_param(header, RAW_ZST, O);
+    let done = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: cur_param,
+            r: end_u,
+            ty: RAW_ZST,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: done,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, driver, 1);
+    let next_u = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: cur_param,
+            r: one,
+            ty: RAW_ZST,
+        },
+        RAW_ZST,
+        O,
+    );
+    let cur_u8 = builder.op(
+        driver,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: cur_param,
+            from: RAW_ZST,
+            to: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(cur_u8),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let item = builder.op(driver, OpKind::Deref(item_ref), U8, O);
+    let item_u = builder.op(
+        driver,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: item,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: item_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_u]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    assert!(run(&mut func, &tbl).is_empty());
+}
+
+#[test]
+fn transparent_unsized_bytes_wrapper_does_not_lower() {
+    const BYTES: TypeId = TypeId(23);
+    const REF_BYTES: TypeId = TypeId(24);
+    const RAW_BYTES: TypeId = TypeId(25);
+    let mut tbl = table();
+    let mut bytes_desc = aggregate_type(
+        BYTES,
+        Vec::new(),
+        vec![field(SLICE, 0)],
+        IteratorIdentity::None,
+    );
+    bytes_desc.layout.sized = false;
+    bytes_desc.js.peeled = SLICE;
+    tbl.insert(bytes_desc);
+    let mut ref_bytes = scalar(
+        REF_BYTES,
+        TypeKind::Reference {
+            pointee: BYTES,
+            mutable: false,
+        },
+        None,
+    );
+    ref_bytes.js.peeled = REF_SLICE;
+    tbl.insert(ref_bytes);
+    tbl.insert(scalar(
+        RAW_BYTES,
+        TypeKind::RawPointer {
+            pointee: BYTES,
+            mutable: false,
+        },
+        None,
+    ));
+
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 107,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![REF_BYTES, USIZE],
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let bytes_ref = builder.param(REF_BYTES, O);
+    let len_arg = builder.param(USIZE, O);
+    let header = builder.block();
+    let driver = builder.block();
+    let exit = builder.block();
+
+    let raw_bytes = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(bytes_ref),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        RAW_BYTES,
+        O,
+    );
+    let raw_u8 = builder.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: raw_bytes,
+            from: RAW_BYTES,
+            to: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let end = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: raw_u8,
+            r: len_arg,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let zero = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header, vec![zero, raw_u8]));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let cur_param = builder.block_param(header, RAW_U8, O);
+    let done = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: cur_param,
+            r: end,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: done,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, driver, 1);
+    let next_ptr = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: cur_param,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(cur_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let item = builder.op(driver, OpKind::Deref(item_ref), U8, O);
+    let item_u = builder.op(
+        driver,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: item,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: item_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    assert!(run(&mut func, &tbl).is_empty());
+}
+
+#[test]
+fn direct_call_with_raw_parts_semantic_does_not_match_source_length() {
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 108,
+            },
+            instantiation: 0,
+        },
+        base_scalarized_sig(),
+    );
+    let entry = FuncBuilder::ENTRY;
+    let ptr_arg = builder.param(RAW_U8, O);
+    let len_arg = builder.param(USIZE, O);
+    let header = builder.block();
+    let driver = builder.block();
+    let exit = builder.block();
+
+    let source = builder.op(
+        entry,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 777,
+                    },
+                    instantiation: 0,
+                },
+                link_name: StrId(1),
+            },
+            function: None,
+            args: vec![ptr_arg, len_arg],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::RawParts,
+            host: None,
+        },
+        REF_SLICE,
+        O,
+    );
+    let raw = builder.op(
+        entry,
+        OpKind::RawView {
+            root: Root::Value(source),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        RAW_U8,
+        O,
+    );
+    let end = builder.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: raw,
+            r: len_arg,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let zero = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header, vec![zero, raw]));
+
+    let sum_param = builder.block_param(header, USIZE, O);
+    let cur_param = builder.block_param(header, RAW_U8, O);
+    let done = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: cur_param,
+            r: end,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: done,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, driver, 1);
+    let next_ptr = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: cur_param,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(cur_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let item = builder.op(driver, OpKind::Deref(item_ref), U8, O);
+    let item_u = builder.op(
+        driver,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: item,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: item_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    let tbl = table();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    assert!(run(&mut func, &tbl).is_empty());
+}
+
+#[test]
+fn scalarized_spliced_iter_new_single_edge_lowers() {
+    let tbl = table();
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 109,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![RAW_U8, USIZE],
+            result: USIZE,
+        },
+    );
+    let b_new = FuncBuilder::ENTRY;
+    let ptr_arg = builder.param(RAW_U8, O);
+    let len_arg = builder.param(USIZE, O);
+    let b_after_new = builder.block();
+    let start_param_after = builder.block_param(b_after_new, RAW_U8, O);
+    let end_param_after = builder.block_param(b_after_new, RAW_U8, O);
+    let preheader = builder.block();
+    let header = builder.block();
+    let sum_param = builder.block_param(header, USIZE, O);
+    let cur_param = builder.block_param(header, RAW_U8, O);
+    let driver = builder.block();
+    let exit = builder.block();
+
+    // Spliced `Iter::new` computes `raw`, `end = Offset(raw, len)`, wraps `PtrToPtr`,
+    // and passes them via a single-edge continuation to `b_after_new`.
+    let slice = builder.op(
+        b_new,
+        OpKind::SliceView {
+            ptr: ptr_arg,
+            len: len_arg,
+        },
+        REF_SLICE,
+        O,
+    );
+    let start_raw = builder.op(
+        b_new,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: slice,
+            from: REF_SLICE,
+            to: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let end_raw = builder.op(
+        b_new,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: start_raw,
+            r: len_arg,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let end_cast = builder.op(
+        b_new,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: end_raw,
+            from: RAW_U8,
+            to: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    builder.terminate(b_new, RTerm::Goto(b_after_new, vec![start_raw, end_cast]));
+
+    // `b_after_new` forwards via `Goto(preheader, [])`.
+    builder.terminate(b_after_new, RTerm::Goto(preheader, Vec::new()));
+
+    let zero = constant(&mut builder, preheader, 0);
+    builder.terminate(
+        preheader,
+        RTerm::Goto(header, vec![zero, start_param_after]),
+    );
+
+    let done = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: cur_param,
+            r: end_param_after,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: done,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, driver, 1);
+    let next_ptr = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: cur_param,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(cur_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let item = builder.op(driver, OpKind::Deref(item_ref), U8, O);
+    let item_u = builder.op(
+        driver,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: item,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: item_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    let loops = run(&mut func, &tbl);
+    assert_eq!(loops.len(), 1);
+    assert_eq!(loops[0].cursor_ty, ISIZE);
+    crate::opt::dce::run(&mut func, &tbl);
+    func.verify(&tbl).expect("post-dce Func::verify");
+}
+
+#[derive(Clone, Copy)]
+enum ParamSourceKind {
+    RefSlice,
+    MutRefSlice,
+    StrCast,
+    RawPartsSysrootTrue,
+    RawPartsSysrootFalse,
+    RawPartsInsideLoop,
+}
+
+fn run_scalarized_source_case(kind: ParamSourceKind) -> (Func, TypeTable, Vec<SliceIteratorLoop>) {
+    use crate::jir::semantic::{CallSemantic, Callee};
+
+    const STR: TypeId = TypeId(23);
+    const REF_STR: TypeId = TypeId(24);
+    const MUT_REF_SLICE: TypeId = TypeId(25);
+
+    let mut tbl = table();
+    tbl.insert(scalar(STR, TypeKind::Str, None));
+    tbl.insert(scalar(
+        REF_STR,
+        TypeKind::Reference {
+            pointee: STR,
+            mutable: false,
+        },
+        None,
+    ));
+    tbl.insert(scalar(
+        MUT_REF_SLICE,
+        TypeKind::Reference {
+            pointee: SLICE,
+            mutable: true,
+        },
+        None,
+    ));
+
+    let (arg_tys, param_count) = match kind {
+        ParamSourceKind::RefSlice => (vec![REF_SLICE], 1),
+        ParamSourceKind::MutRefSlice => (vec![MUT_REF_SLICE], 1),
+        ParamSourceKind::StrCast => (vec![REF_STR], 1),
+        ParamSourceKind::RawPartsSysrootTrue
+        | ParamSourceKind::RawPartsSysrootFalse
+        | ParamSourceKind::RawPartsInsideLoop => (vec![RAW_U8, USIZE], 2),
+    };
+
+    let mut builder = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 320,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: param_count,
+                ..AbiSignature::default()
+            },
+            arguments: arg_tys.clone(),
+            result: USIZE,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let header = builder.block();
+    let sum_param = builder.block_param(header, USIZE, O);
+    let cur_param = builder.block_param(header, RAW_U8, O);
+    let driver = builder.block();
+    let exit = builder.block();
+
+    let (raw_pre, end_pre, raw_ptr_opt, raw_len_opt) = match kind {
+        ParamSourceKind::RefSlice | ParamSourceKind::MutRefSlice => {
+            let slice = builder.param(arg_tys[0], O);
+            let len = builder.op(
+                entry,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: slice,
+                    ty: arg_tys[0],
+                },
+                USIZE,
+                O,
+            );
+            let start_raw = builder.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: slice,
+                    from: arg_tys[0],
+                    to: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            let end_raw = builder.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: start_raw,
+                    r: len,
+                    ty: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            (start_raw, end_raw, None, None)
+        }
+        ParamSourceKind::StrCast => {
+            let s = builder.param(REF_STR, O);
+            let len = builder.op(
+                entry,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: s,
+                    ty: REF_STR,
+                },
+                USIZE,
+                O,
+            );
+            let slice = builder.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::Transmute,
+                    v: s,
+                    from: REF_STR,
+                    to: REF_SLICE,
+                },
+                REF_SLICE,
+                O,
+            );
+            let start_raw = builder.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: slice,
+                    from: REF_SLICE,
+                    to: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            let end_raw = builder.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: start_raw,
+                    r: len,
+                    ty: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            (start_raw, end_raw, None, None)
+        }
+        ParamSourceKind::RawPartsSysrootTrue | ParamSourceKind::RawPartsSysrootFalse => {
+            let ptr_arg = builder.param(RAW_U8, O);
+            let len_arg = builder.param(USIZE, O);
+            let slice = builder.op(
+                entry,
+                OpKind::Call {
+                    callee: Callee::Runtime {
+                        member: StrId(0),
+                        sysroot: matches!(kind, ParamSourceKind::RawPartsSysrootTrue),
+                    },
+                    function: None,
+                    args: vec![ptr_arg, len_arg],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::RawParts,
+                    host: None,
+                },
+                REF_SLICE,
+                O,
+            );
+            let start_raw = builder.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: slice,
+                    from: REF_SLICE,
+                    to: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            let end_raw = builder.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: start_raw,
+                    r: len_arg,
+                    ty: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            (start_raw, end_raw, None, None)
+        }
+        ParamSourceKind::RawPartsInsideLoop => {
+            let ptr_arg = builder.param(RAW_U8, O);
+            let len_arg = builder.param(USIZE, O);
+            let end_raw = builder.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: ptr_arg,
+                    r: len_arg,
+                    ty: RAW_U8,
+                },
+                RAW_U8,
+                O,
+            );
+            (ptr_arg, end_raw, Some(ptr_arg), Some(len_arg))
+        }
+    };
+
+    let zero = constant(&mut builder, entry, 0);
+    builder.terminate(entry, RTerm::Goto(header, vec![zero, raw_pre]));
+
+    if let (Some(p), Some(l)) = (raw_ptr_opt, raw_len_opt) {
+        let _in_loop_src = builder.op(
+            header,
+            OpKind::Call {
+                callee: Callee::Runtime {
+                    member: StrId(0),
+                    sysroot: true,
+                },
+                function: None,
+                args: vec![p, l],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::RawParts,
+                host: None,
+            },
+            REF_SLICE,
+            O,
+        );
+    }
+
+    let done = builder.op(
+        header,
+        OpKind::Binary {
+            op: BinaryOp::Eq,
+            l: cur_param,
+            r: end_pre,
+            ty: RAW_U8,
+        },
+        BOOL,
+        O,
+    );
+    builder.terminate(
+        header,
+        RTerm::Switch {
+            scrut: done,
+            scrut_ty: BOOL,
+            cases: vec![(0, driver, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut builder, driver, 1);
+    let next_ptr = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Offset,
+            l: cur_param,
+            r: one,
+            ty: RAW_U8,
+        },
+        RAW_U8,
+        O,
+    );
+    let item_ref = builder.op(
+        driver,
+        OpKind::BorrowView {
+            root: Root::Value(cur_param),
+            path: vec![Proj::Deref],
+            mutable: false,
+        },
+        REF_U8,
+        O,
+    );
+    let item = builder.op(driver, OpKind::Deref(item_ref), U8, O);
+    let item_u = builder.op(
+        driver,
+        OpKind::Cast {
+            kind: CastKind::IntToInt,
+            v: item,
+            from: U8,
+            to: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    let next_sum = builder.op(
+        driver,
+        OpKind::Binary {
+            op: BinaryOp::Add,
+            l: sum_param,
+            r: item_u,
+            ty: USIZE,
+        },
+        USIZE,
+        O,
+    );
+    builder.terminate(driver, RTerm::Goto(header, vec![next_sum, next_ptr]));
+    builder.terminate(exit, RTerm::Return(Some(sum_param)));
+
+    let mut func = builder.finish();
+    func.verify(&tbl).expect("pre-pass Func::verify");
+    let loops = run(&mut func, &tbl);
+    (func, tbl, loops)
+}
+
+#[test]
+fn scalarized_ref_slice_str_cast_and_raw_parts_sources_lower_and_reject_unsafe() {
+    for (label, kind) in [
+        ("ref_slice_param", ParamSourceKind::RefSlice),
+        ("str_cast", ParamSourceKind::StrCast),
+        (
+            "raw_parts_sysroot_true",
+            ParamSourceKind::RawPartsSysrootTrue,
+        ),
+    ] {
+        let (mut func, tbl, loops) = run_scalarized_source_case(kind);
+        assert_eq!(loops.len(), 1, "{label} must lower to scalarized loop");
+        assert_eq!(loops[0].cursor_ty, ISIZE);
+        crate::opt::dce::run(&mut func, &tbl);
+        func.verify(&tbl).expect("post-dce Func::verify");
+    }
+
+    for (label, kind) in [
+        ("mut_ref_slice", ParamSourceKind::MutRefSlice),
+        (
+            "raw_parts_sysroot_false",
+            ParamSourceKind::RawPartsSysrootFalse,
+        ),
+        ("raw_parts_inside_loop", ParamSourceKind::RawPartsInsideLoop),
+    ] {
+        let (_func, _tbl, loops) = run_scalarized_source_case(kind);
+        assert!(loops.is_empty(), "{label} must NOT lower");
+    }
+}

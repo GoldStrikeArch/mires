@@ -5,126 +5,12 @@
 //!   observable reads are element dereferences `v.buf[v.off ...]` (and immediate `v.len` reads).
 
 use std::collections::{HashMap, HashSet};
-use std::marker::PhantomData;
 
 use rcgjs_object::jsast::{
     self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, Expr, Stmt, Visit, VisitMut,
 };
 
-use super::super::ast_util;
-
-/// Shared write + closure-aware usage scanner parameterized by a [`LocalUsagePolicy`].
-trait LocalUsagePolicy: Sized {
-    type Usage: Default;
-
-    fn record_write(usage: &mut Self::Usage, name: &str, rhs: &Expr);
-    fn record_other_use(usage: &mut Self::Usage);
-    fn record_closure_use(_usage: &mut Self::Usage) {}
-    fn try_match_expr(scanner: &mut LocalUsageScanner<'_, Self>, expr: &Expr) -> bool;
-    fn try_match_assign_lhs(scanner: &mut LocalUsageScanner<'_, Self>, lhs: &Expr) -> bool;
-}
-
-struct LocalUsageScanner<'a, P: LocalUsagePolicy> {
-    locals: &'a HashSet<String>,
-    in_closure: bool,
-    usage: HashMap<String, P::Usage>,
-    _policy: PhantomData<P>,
-}
-
-impl<'a, P: LocalUsagePolicy> LocalUsageScanner<'a, P> {
-    fn scan(stmts: &[Stmt], locals: &'a HashSet<String>) -> HashMap<String, P::Usage> {
-        let mut scanner = Self {
-            locals,
-            in_closure: false,
-            usage: HashMap::new(),
-            _policy: PhantomData,
-        };
-        scanner.visit_stmts(stmts);
-        scanner.usage
-    }
-
-    fn record_write(&mut self, name: &str, rhs: &Expr) {
-        P::record_write(self.usage.entry(name.to_owned()).or_default(), name, rhs);
-    }
-}
-
-impl<P: LocalUsagePolicy> Visit for LocalUsageScanner<'_, P> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs))
-                if !self.in_closure
-                    && matches!(lhs.as_ref(), Expr::Ident(n) if self.locals.contains(n)) =>
-            {
-                let Expr::Ident(name) = lhs.as_ref() else {
-                    unreachable!()
-                };
-                self.record_write(name, rhs);
-                self.visit_expr(rhs);
-            }
-            Stmt::Let(name, Some(init)) if !self.in_closure && self.locals.contains(name) => {
-                self.record_write(name, init);
-                self.visit_expr(init);
-            }
-            Stmt::Lets(decls) => {
-                for (name, init) in decls {
-                    if let Some(init) = init {
-                        if !self.in_closure && self.locals.contains(name) {
-                            self.record_write(name, init);
-                        }
-                        self.visit_expr(init);
-                    }
-                }
-            }
-            Stmt::FunctionDecl { body, .. } => {
-                let prev = self.in_closure;
-                self.in_closure = true;
-                self.visit_stmts(body);
-                self.in_closure = prev;
-            }
-            _ => walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        if !self.in_closure && P::try_match_expr(self, expr) {
-            return;
-        }
-        match expr {
-            Expr::Ident(name) if self.locals.contains(name) => {
-                let entry = self.usage.entry(name.clone()).or_default();
-                if self.in_closure {
-                    P::record_closure_use(entry);
-                }
-                P::record_other_use(entry);
-            }
-            Expr::Assign(lhs, rhs) => {
-                if !self.in_closure && P::try_match_assign_lhs(self, lhs) {
-                    self.visit_expr(rhs);
-                    return;
-                }
-                self.visit_expr(lhs);
-                self.visit_expr(rhs);
-            }
-            Expr::Arrow(_, _) => {
-                let prev = self.in_closure;
-                self.in_closure = true;
-                walk_expr(self, expr);
-                self.in_closure = prev;
-            }
-            _ => walk_expr(self, expr),
-        }
-    }
-}
-
-fn is_v_member<'a>(expr: &'a Expr, prop: &str) -> Option<&'a str> {
-    match expr {
-        Expr::Member(obj, p) if p == prop => match obj.as_ref() {
-            Expr::Ident(name) => Some(name.as_str()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+use super::super::ast_util::{self, LocalUseMatch, LocalUsePolicy, LocalWrite};
 
 // ---------------------------------------------------------------------------
 // fold_offset_slot_derefs
@@ -138,38 +24,52 @@ struct SlotUsage {
     other_uses: usize,
 }
 
-struct SlotUsagePolicy;
+#[derive(Default)]
+struct SlotUsageScan {
+    usage: HashMap<String, SlotUsage>,
+    has_raw: bool,
+}
 
-impl LocalUsagePolicy for SlotUsagePolicy {
-    type Usage = SlotUsage;
-
-    fn record_write(usage: &mut Self::Usage, name: &str, rhs: &Expr) {
+impl LocalUsePolicy for SlotUsageScan {
+    fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
+        let usage = self.usage.entry(name.to_owned()).or_default();
         usage.writes += 1;
         if match_slot_def(name, rhs).is_some() {
             usage.slot_def_writes += 1;
         }
+        true
     }
 
-    fn record_other_use(usage: &mut Self::Usage) {
-        usage.other_uses += 1;
+    fn on_decl_binding(&mut self, name: &str, kind: LocalWrite<'_>, in_closure: bool) {
+        if in_closure || !matches!(kind, LocalWrite::LetUninit) {
+            self.usage.entry(name.to_owned()).or_default().other_uses += 1;
+        }
     }
 
-    fn try_match_expr(scanner: &mut LocalUsageScanner<'_, Self>, expr: &Expr) -> bool {
+    fn match_expr<'a>(&mut self, expr: &'a Expr, locals: &HashSet<String>) -> LocalUseMatch<'a> {
         if let Some(name) = match_slot_deref(expr) {
-            if scanner.locals.contains(name) {
-                scanner
-                    .usage
-                    .entry(name.to_owned())
-                    .or_default()
-                    .slot_derefs += 1;
-                return true;
+            if locals.contains(name) {
+                self.usage.entry(name.to_owned()).or_default().slot_derefs += 1;
+                return LocalUseMatch::Consumed;
             }
         }
-        false
+        LocalUseMatch::NoMatch
     }
 
-    fn try_match_assign_lhs(scanner: &mut LocalUsageScanner<'_, Self>, lhs: &Expr) -> bool {
-        Self::try_match_expr(scanner, lhs)
+    fn match_assign_lhs<'a>(
+        &mut self,
+        lhs: &'a Expr,
+        locals: &HashSet<String>,
+    ) -> LocalUseMatch<'a> {
+        self.match_expr(lhs, locals)
+    }
+
+    fn on_other_use(&mut self, name: &str, _in_closure: bool) {
+        self.usage.entry(name.to_owned()).or_default().other_uses += 1;
+    }
+
+    fn on_raw(&mut self) {
+        self.has_raw = true;
     }
 }
 
@@ -327,8 +227,8 @@ fn match_slot_deref(expr: &Expr) -> Option<&str> {
     let Expr::Index(obj, idx) = expr else {
         return None;
     };
-    let b = is_v_member(obj, rcgjs_object::ptr::BUF)?;
-    let o = is_v_member(idx, rcgjs_object::ptr::OFF)?;
+    let b = ast_util::ident_member(obj, rcgjs_object::ptr::BUF)?;
+    let o = ast_util::ident_member(idx, rcgjs_object::ptr::OFF)?;
     (b == o).then_some(b)
 }
 
@@ -647,8 +547,13 @@ fn rewrite_offset_slot_block(stmts: &mut Vec<Stmt>, eligible: &HashMap<String, u
 /// `vec::IntoIter`, and `slice::swap` even across `Invoke` block boundaries where `fuse.rs` keeps
 /// the offset result materialized.
 pub(in super::super) fn fold_offset_slot_derefs(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
-    let usage = LocalUsageScanner::<SlotUsagePolicy>::scan(body, locals);
-    let eligible: HashMap<String, usize> = usage
+    let mut scan = SlotUsageScan::default();
+    ast_util::scan_local_uses(body, locals, &mut scan);
+    if scan.has_raw {
+        return;
+    }
+    let eligible: HashMap<String, usize> = scan
+        .usage
         .into_iter()
         .filter(|(_, u)| {
             u.writes == 1 && u.slot_def_writes == 1 && u.slot_derefs >= 1 && u.other_uses == 0
@@ -676,52 +581,75 @@ struct SfpUsage {
     closure_used: bool,
 }
 
-struct SfpUsagePolicy;
+#[derive(Default)]
+struct SfpUsageScan {
+    usage: HashMap<String, SfpUsage>,
+    has_raw: bool,
+}
 
-impl LocalUsagePolicy for SfpUsagePolicy {
-    type Usage = SfpUsage;
-
-    fn record_write(usage: &mut Self::Usage, _name: &str, rhs: &Expr) {
+impl LocalUsePolicy for SfpUsageScan {
+    fn on_stmt_write(&mut self, name: &str, rhs: &Expr) -> bool {
+        let usage = self.usage.entry(name.to_owned()).or_default();
         usage.writes += 1;
         if match_sfp_call(rhs).is_some() {
             usage.sfp_writes += 1;
         }
+        true
     }
 
-    fn record_other_use(usage: &mut Self::Usage) {
-        usage.other_uses += 1;
-    }
-
-    fn record_closure_use(usage: &mut Self::Usage) {
-        usage.closure_used = true;
-    }
-
-    fn try_match_expr(scanner: &mut LocalUsageScanner<'_, Self>, expr: &Expr) -> bool {
-        if Self::try_match_assign_lhs(scanner, expr) {
-            return true;
+    fn on_decl_binding(&mut self, name: &str, kind: LocalWrite<'_>, in_closure: bool) {
+        if in_closure || !matches!(kind, LocalWrite::LetUninit) {
+            let usage = self.usage.entry(name.to_owned()).or_default();
+            if in_closure {
+                usage.closure_used = true;
+            }
+            usage.other_uses += 1;
         }
-        if let Some(name) = is_v_member(expr, rcgjs_object::ptr::LEN) {
-            if scanner.locals.contains(name) {
-                scanner.usage.entry(name.to_owned()).or_default().len_reads += 1;
-                return true;
+    }
+
+    fn match_expr<'a>(&mut self, expr: &'a Expr, locals: &HashSet<String>) -> LocalUseMatch<'a> {
+        let lhs_match = self.match_assign_lhs(expr, locals);
+        if !matches!(lhs_match, LocalUseMatch::NoMatch) {
+            return lhs_match;
+        }
+        if let Some(name) = ast_util::ident_member(expr, rcgjs_object::ptr::LEN) {
+            if locals.contains(name) {
+                self.usage.entry(name.to_owned()).or_default().len_reads += 1;
+                return LocalUseMatch::Consumed;
             }
         }
-        false
+        LocalUseMatch::NoMatch
     }
 
-    fn try_match_assign_lhs(scanner: &mut LocalUsageScanner<'_, Self>, lhs: &Expr) -> bool {
+    fn match_assign_lhs<'a>(
+        &mut self,
+        lhs: &'a Expr,
+        locals: &HashSet<String>,
+    ) -> LocalUseMatch<'a> {
         if let Expr::Index(obj, idx) = lhs {
-            if let Some(name) = is_v_member(obj, rcgjs_object::ptr::BUF) {
-                if scanner.locals.contains(name) && is_v_off_index(idx, name) {
-                    scanner.usage.entry(name.to_owned()).or_default().index_uses += 1;
+            if let Some(name) = ast_util::ident_member(obj, rcgjs_object::ptr::BUF) {
+                if locals.contains(name) && is_v_off_index(idx, name) {
+                    self.usage.entry(name.to_owned()).or_default().index_uses += 1;
                     if let Expr::Binary(_, _, r) = idx.as_ref() {
-                        scanner.visit_expr(r);
+                        return LocalUseMatch::ConsumedAndVisit(r);
                     }
-                    return true;
+                    return LocalUseMatch::Consumed;
                 }
             }
         }
-        false
+        LocalUseMatch::NoMatch
+    }
+
+    fn on_other_use(&mut self, name: &str, in_closure: bool) {
+        let usage = self.usage.entry(name.to_owned()).or_default();
+        if in_closure {
+            usage.closure_used = true;
+        }
+        usage.other_uses += 1;
+    }
+
+    fn on_raw(&mut self) {
+        self.has_raw = true;
     }
 }
 
@@ -796,7 +724,7 @@ struct VLenMultiReplacer<'a> {
 
 impl VisitMut for VLenMultiReplacer<'_> {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
-        if let Some(var) = is_v_member(expr, rcgjs_object::ptr::LEN) {
+        if let Some(var) = ast_util::ident_member(expr, rcgjs_object::ptr::LEN) {
             if let Some((replacement, _)) = self.active.get(var) {
                 self.folded_len_vars.insert(var.to_owned());
                 *expr = replacement.clone();
@@ -935,18 +863,6 @@ impl<'a> SfpLenFolder<'a> {
     }
 }
 
-fn count_ident_mentions(stmts: &[Stmt], target: &str) -> usize {
-    let mut n = 0usize;
-    for stmt in stmts {
-        jsast::visit_idents(stmt, &mut |id| {
-            if id == target {
-                n += 1;
-            }
-        });
-    }
-    n
-}
-
 fn propagate_sfp_aliases_in_block(
     stmts: &mut Vec<Stmt>,
     sfp_vars: &HashSet<String>,
@@ -966,7 +882,8 @@ fn propagate_sfp_aliases_in_block(
                 }
                 if let Expr::Ident(src) = rhs.as_ref() {
                     if single_write_aliases.contains(target) && active_sfp.contains(src) {
-                        let after_mentions = count_ident_mentions(&stmts[i + 1..], target);
+                        let after_mentions =
+                            ast_util::count_ident_mentions(&stmts[i + 1..], target);
                         if total_mentions.get(target).copied() == Some(after_mentions + 1) {
                             let from = target.clone();
                             let to = src.clone();
@@ -992,11 +909,7 @@ fn propagate_sfp_aliases_in_block(
 fn propagate_sfp_aliases(body: &mut Vec<Stmt>, usage: &HashMap<String, SfpUsage>) -> bool {
     let sfp_vars: HashSet<String> = usage
         .iter()
-        .filter(|(name, u)| {
-            u.writes == 1
-                && u.sfp_writes == 1
-                && !(u.closure_used && ast_util::has_closure_use(body, name))
-        })
+        .filter(|(_, u)| u.writes == 1 && u.sfp_writes == 1 && !u.closure_used)
         .map(|(name, _)| name.clone())
         .collect();
     if sfp_vars.is_empty() {
@@ -1004,26 +917,19 @@ fn propagate_sfp_aliases(body: &mut Vec<Stmt>, usage: &HashMap<String, SfpUsage>
     }
     let single_write_aliases: HashSet<String> = usage
         .iter()
-        .filter(|(name, u)| {
+        .filter(|(_, u)| {
             u.writes == 1
                 && u.sfp_writes == 0
                 && (u.index_uses > 0 || u.len_reads > 0)
                 && u.other_uses == 0
-                && !(u.closure_used && ast_util::has_closure_use(body, name))
+                && !u.closure_used
         })
         .map(|(name, _)| name.clone())
         .collect();
     if single_write_aliases.is_empty() {
         return false;
     }
-    let mut total_mentions: HashMap<String, usize> = HashMap::new();
-    for stmt in body.iter() {
-        jsast::visit_idents(stmt, &mut |id| {
-            if single_write_aliases.contains(id) {
-                *total_mentions.entry(id.to_owned()).or_default() += 1;
-            }
-        });
-    }
+    let total_mentions = ast_util::tally_ident_mentions_in(body, &single_write_aliases);
     let mut changed = false;
     ast_util::visit_local_blocks_mut(body, true, |stmts| {
         changed |= propagate_sfp_aliases_in_block(
@@ -1036,6 +942,12 @@ fn propagate_sfp_aliases(body: &mut Vec<Stmt>, usage: &HashMap<String, SfpUsage>
     changed
 }
 
+fn scan_sfp_usage(body: &[Stmt], locals: &HashSet<String>) -> Option<HashMap<String, SfpUsage>> {
+    let mut scan = SfpUsageScan::default();
+    ast_util::scan_local_uses(body, locals, &mut scan);
+    (!scan.has_raw).then_some(scan.usage)
+}
+
 /// Eliminates `__rt.sfp(ptr, len)` allocations on single-assignment locals whose only observable
 /// reads are element dereferences `v.buf[...]` (and optionally `v.len` within the same block while
 /// `len` is unmodified).
@@ -1046,12 +958,17 @@ fn propagate_sfp_aliases(body: &mut Vec<Stmt>, usage: &HashMap<String, SfpUsage>
 /// `{ buf, off, len }` allocation — including on empty slices (`len == 0`) where `ptr` is a
 /// dangling integer that the loop never dereferences.
 pub(in super::super) fn fold_sfp_deref_only(body: &mut Vec<Stmt>, locals: &HashSet<String>) {
-    let mut usage = LocalUsageScanner::<SfpUsagePolicy>::scan(body, locals);
+    let Some(mut usage) = scan_sfp_usage(body, locals) else {
+        return;
+    };
     if usage.values().all(|u| u.sfp_writes == 0) {
         return;
     }
     if propagate_sfp_aliases(body, &usage) {
-        usage = LocalUsageScanner::<SfpUsagePolicy>::scan(body, locals);
+        let Some(rescanned) = scan_sfp_usage(body, locals) else {
+            return;
+        };
+        usage = rescanned;
     }
 
     let len_candidates: HashSet<String> = usage
@@ -1070,7 +987,10 @@ pub(in super::super) fn fold_sfp_deref_only(body: &mut Vec<Stmt>, locals: &HashS
         let mut active = HashMap::new();
         folder.fold_stmts(body, &mut active);
         if !folder.folded_len_vars.is_empty() {
-            usage = LocalUsageScanner::<SfpUsagePolicy>::scan(body, locals);
+            let Some(rescanned) = scan_sfp_usage(body, locals) else {
+                return;
+            };
+            usage = rescanned;
         }
     }
     let deref_only: HashSet<String> = usage

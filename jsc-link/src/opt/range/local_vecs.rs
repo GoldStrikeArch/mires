@@ -462,9 +462,9 @@ impl Analysis {
     fn collect_writes_and_escapes(&self, func: &Func, tracker: &mut LocalVecTracker) {
         for &b in &self.doms.rpo {
             let blk = &func.blocks[b];
-            for u in blk.term.uses() {
+            blk.term.for_each_use(|u| {
                 tracker.disqualify_value(u);
-            }
+            });
             for (oi, op) in blk.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::Deref(ptr) => {
@@ -568,9 +568,9 @@ impl Analysis {
                     | OpKind::BorrowView { .. }
                     | OpKind::Drop { .. } => {}
                     _ => {
-                        for u in op.kind.uses() {
+                        op.kind.for_each_use(|u| {
                             tracker.disqualify_value(u);
-                        }
+                        });
                     }
                 }
             }

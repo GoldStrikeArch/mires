@@ -192,11 +192,11 @@ impl VecLenTracker {
                         ..
                     } if matches!(path.as_slice(), [] | [Proj::Deref]) => {}
                     _ => {
-                        for u in op.kind.uses() {
+                        op.kind.for_each_use(|u| {
                             if let Some(&cid) = cell_borrows.get(&u) {
                                 cell_len_mutated.insert(cid);
                             }
-                        }
+                        });
                     }
                 }
             }

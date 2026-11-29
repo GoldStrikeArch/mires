@@ -24,11 +24,6 @@ use super::tx::{try_rewrite_func, TxOutcome};
 #[derive(Clone, Debug, Default)]
 pub struct ProjectionStats {
     pub items: BTreeSet<JsName>,
-    /// Independent proof witnesses recorded (always 0: projection forwarding validates rewrites
-    /// solely via carrier verification and does not emit proof witnesses).
-    pub witnesses_recorded: u32,
-    /// Independent proof witnesses that failed verification (always 0).
-    pub witnesses_failed: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -575,7 +570,7 @@ mod tests {
     }
 
     #[test]
-    fn run_does_not_record_synthetic_witnesses() {
+    fn run_records_modified_caller_items() {
         let mut interns = interns();
         let callee_name = JsName::new("callee".to_owned());
         let caller_name = JsName::new("caller".to_owned());
@@ -629,7 +624,5 @@ mod tests {
 
         let stats = run(&mut funcs, &interns_map);
         assert!(stats.items.contains(&caller_name));
-        assert_eq!(stats.witnesses_recorded, 0);
-        assert_eq!(stats.witnesses_failed, 0);
     }
 }

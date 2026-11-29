@@ -3,14 +3,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit};
+use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp};
 
 use super::super::ast_util::{
     collect_written_idents_expr, collect_written_idents_stmt, collect_written_idents_stmts,
-    exact_i32, exact_u32, stmts_definitely_exit,
+    exact_f64_lit, exact_i32, exact_u32, ident_member, is_pos_zero, math_member,
+    stmts_definitely_exit, tally_ident_reads_stmts, visit_local_writes_expr_with,
+    visit_local_writes_stmts, LocalWrite, WriteScanMode,
 };
-use super::fold::{exact_f64_lit, is_pos_zero, is_pure_index_expr};
-use super::tally_ident_reads;
+use super::fold::is_pure_index_expr;
 
 // =============================================================================================
 // Flow-sensitive numeric/integer domain tracking (shared by range folding & ASCII LUTs)
@@ -51,79 +52,6 @@ impl NumKind {
 
     fn is_nonneg_int(self) -> bool {
         matches!(self, Self::NonNegI31 | Self::U32)
-    }
-}
-
-/// Collects simple `v = rhs` assignments inside a loop body while disqualifying variables with
-/// compound assignments, local redeclarations, or writes inside nested closures/functions.
-#[derive(Default)]
-struct LoopWriteScan {
-    in_closure: bool,
-    rhs_map: HashMap<String, Vec<Expr>>,
-    disq: HashSet<String>,
-}
-
-impl Visit for LoopWriteScan {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Let(n, _) | Stmt::Const(n, _) => {
-                self.disq.insert(n.clone());
-                jsast::walk_stmt(self, stmt);
-            }
-            Stmt::Lets(decls) => {
-                for (n, _) in decls {
-                    self.disq.insert(n.clone());
-                }
-                jsast::walk_stmt(self, stmt);
-            }
-            Stmt::TryCatch { binding, .. } => {
-                self.disq.insert(binding.clone());
-                jsast::walk_stmt(self, stmt);
-            }
-            Stmt::FunctionDecl { name, body, .. } => {
-                self.disq.insert(name.clone());
-                let prev = self.in_closure;
-                self.in_closure = true;
-                self.visit_stmts(body);
-                self.in_closure = prev;
-            }
-            _ => jsast::walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Assign(lhs, rhs) => {
-                if let Expr::Ident(id) = lhs.as_ref() {
-                    if self.in_closure {
-                        self.disq.insert(id.clone());
-                    } else {
-                        self.rhs_map
-                            .entry(id.clone())
-                            .or_default()
-                            .push((**rhs).clone());
-                    }
-                } else {
-                    self.visit_expr(lhs);
-                }
-                self.visit_expr(rhs);
-            }
-            Expr::CompoundAssign(_, lhs, rhs) => {
-                if let Expr::Ident(id) = lhs.as_ref() {
-                    self.disq.insert(id.clone());
-                } else {
-                    self.visit_expr(lhs);
-                }
-                self.visit_expr(rhs);
-            }
-            Expr::Arrow(_, _) => {
-                let prev = self.in_closure;
-                self.in_closure = true;
-                jsast::walk_expr(self, expr);
-                self.in_closure = prev;
-            }
-            _ => jsast::walk_expr(self, expr),
-        }
     }
 }
 
@@ -172,11 +100,10 @@ impl NumEnv {
     }
 
     fn resolve_str_len(&self, expr: &Expr) -> Option<String> {
+        if let Some(s) = ident_member(expr, "length") {
+            return Some(s.to_owned());
+        }
         match expr {
-            Expr::Member(obj, prop) if prop == "length" => match obj.as_ref() {
-                Expr::Ident(s) => Some(s.clone()),
-                _ => None,
-            },
             Expr::Ident(d) => self.str_lens.get(d).cloned(),
             _ => None,
         }
@@ -280,29 +207,23 @@ impl NumEnv {
                     None
                 }
             }
-            Expr::Call(callee, args) => match callee.as_ref() {
-                Expr::Member(obj, prop) => {
-                    if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") {
-                        if prop == "clz32" && args.len() == 1 {
-                            return Some(NumKind::NonNegI31);
-                        }
-                        if prop == "imul" && args.len() == 2 {
-                            return Some(NumKind::I32);
-                        }
-                    }
-                    if prop == "charCodeAt"
-                        && args.len() == 1
-                        && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_))
+            Expr::Call(callee, args) => match (math_member(callee), args.len()) {
+                (Some("clz32"), 1) => Some(NumKind::NonNegI31),
+                (Some("imul"), 2) => Some(NumKind::I32),
+                _ => match callee.as_ref() {
+                    Expr::Member(obj, prop)
+                        if prop == "charCodeAt"
+                            && args.len() == 1
+                            && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_)) =>
                     {
-                        return Some(if self.is_char_code_at_in_bounds(obj, &args[0]) {
+                        Some(if self.is_char_code_at_in_bounds(obj, &args[0]) {
                             NumKind::NonNegI31
                         } else {
                             NumKind::NonNegI31OrNan
-                        });
+                        })
                     }
-                    None
-                }
-                _ => None,
+                    _ => None,
+                },
             },
             Expr::Cond(_, t, e) => match (self.classify_expr(t), self.classify_expr(e)) {
                 (Some(a), Some(b)) => Some(a.join(b)),
@@ -314,13 +235,7 @@ impl NumEnv {
 
     pub(super) fn update_assign(&mut self, dst: &str, rhs: &Expr) {
         let kind = self.classify_expr(rhs);
-        let str_len_src = match rhs {
-            Expr::Member(obj, prop) if prop == "length" => match obj.as_ref() {
-                Expr::Ident(s) => Some(s.clone()),
-                _ => None,
-            },
-            _ => None,
-        };
+        let str_len_src = ident_member(rhs, "length").map(str::to_owned);
         self.invalidate(dst);
         if let Some(k) = kind {
             self.vars.insert(dst.to_owned(), k);
@@ -472,12 +387,32 @@ impl NumEnv {
             loop_env.nonempty_strs.remove(w);
         }
 
-        let mut scan = LoopWriteScan::default();
+        let mut rhs_map: HashMap<String, Vec<Expr>> = HashMap::new();
+        let mut disq: HashSet<String> = HashSet::new();
+        let mut record_write =
+            |name: &str, kind: LocalWrite<'_>, ctx: super::super::ast_util::LocalWriteCtx| {
+                match kind {
+                    LocalWrite::Assign(rhs) if !ctx.in_closure => {
+                        rhs_map
+                            .entry(name.to_owned())
+                            .or_default()
+                            .push(rhs.clone());
+                    }
+                    _ => {
+                        disq.insert(name.to_owned());
+                    }
+                }
+            };
+        let mut has_raw = false;
         if let Some(c) = cond {
-            scan.visit_expr(c);
+            has_raw |=
+                visit_local_writes_expr_with(c, WriteScanMode::ALL, &mut record_write).has_raw;
         }
-        scan.visit_stmts(body);
-        let LoopWriteScan { rhs_map, disq, .. } = scan;
+        has_raw |= visit_local_writes_stmts(body, &mut record_write).has_raw;
+        if has_raw {
+            loop_env.vars.clear();
+            return loop_env;
+        }
 
         // Fixed point over written vars that already had a `NumKind` on loop entry.
         for w in &written {
@@ -532,25 +467,17 @@ pub(super) fn is_pure_range_operand(expr: &Expr) -> bool {
             l,
             r,
         ) => is_pure_index_expr(l) && is_pure_index_expr(r),
-        Expr::Call(callee, args) => match callee.as_ref() {
-            Expr::Member(obj, prop) => {
-                if prop == "charCodeAt"
-                    && args.len() == 1
-                    && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_))
-                {
-                    return is_pure_index_expr(&args[0]);
-                }
-                if matches!(obj.as_ref(), Expr::Ident(id) if id == "Math") {
-                    if prop == "clz32" && args.len() == 1 {
-                        return is_pure_index_expr(&args[0]);
-                    }
-                    if prop == "imul" && args.len() == 2 {
-                        return is_pure_index_expr(&args[0]) && is_pure_index_expr(&args[1]);
-                    }
-                }
-                false
-            }
-            _ => false,
+        Expr::Call(callee, args) => match (math_member(callee), args.len()) {
+            (Some("clz32"), 1) => is_pure_index_expr(&args[0]),
+            (Some("imul"), 2) => is_pure_index_expr(&args[0]) && is_pure_index_expr(&args[1]),
+            _ => matches!(
+                callee.as_ref(),
+                Expr::Member(obj, prop)
+                    if prop == "charCodeAt"
+                        && args.len() == 1
+                        && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_))
+                        && is_pure_index_expr(&args[0])
+            ),
         },
         _ => false,
     }
@@ -725,111 +652,258 @@ fn build_folded_range_check(
     None
 }
 
-fn fold_range_logical(expr: &mut Expr, op: BinOp, env: &mut NumEnv) {
-    let negated = op == BinOp::Or;
-    let replacement = {
-        let Expr::Binary(_, l, r) = expr else {
-            return;
-        };
-        fold_range_expr(l, env);
-        let mut r_env = env.clone();
-        r_env.apply_cond_facts(l, !negated);
-        fold_range_expr(r, &mut r_env);
-        env.invalidate_written_expr(r);
+/// Policy hooks for flow-sensitive [`NumEnv`] AST traversals shared by range folding and dense
+/// ASCII LUT lowering.
+pub(super) trait NumEnvVisitor {
+    /// Optional pre-order hook on `&&` / `||`; return `true` if `expr` was rewritten and default
+    /// child traversal should be skipped.
+    fn pre_logical(&mut self, _expr: &mut Expr, _op: BinOp, _env: &mut NumEnv) -> bool {
+        false
+    }
 
-        // 1. Direct `cmp1 && cmp2` / `cmp1 || cmp2`:
-        let mut out = try_fold_range_pair(l, r, negated, env);
-        // 2. Left-associated `(P op cmp1) op cmp2`:
-        if out.is_none() {
-            if let Expr::Binary(lop, p, cmp1) = l.as_ref() {
-                if *lop == op {
-                    let mut p_env = env.clone();
-                    p_env.apply_cond_facts(p, !negated);
-                    out = try_fold_range_pair(cmp1, r, negated, &p_env)
-                        .map(|folded| jsast::binary(op, (**p).clone(), folded));
-                }
-            }
-        }
-        // 3. Right-associated `cmp1 op (cmp2 op Q)`:
-        if out.is_none() {
-            if let Expr::Binary(rop, cmp2, q) = r.as_ref() {
-                if *rop == op {
-                    out = try_fold_range_pair(l, cmp2, negated, env)
-                        .map(|folded| jsast::binary(op, folded, (**q).clone()));
-                }
-            }
-        }
-        out
-    };
-    if let Some(repl) = replacement {
-        *expr = repl;
+    /// Optional post-order hook on `&&` / `||`, invoked after walking both operands and
+    /// invalidating writes from the RHS in `env`.
+    fn post_logical(&mut self, _expr: &mut Expr, _op: BinOp, _env: &NumEnv) {}
+
+    /// Optional statement-slice rewrite at `stmts[i]`; returns `Some((consumed, replacement))`.
+    fn rewrite_stmt_at(
+        &mut self,
+        _stmts: &[Stmt],
+        _i: usize,
+        _env: &NumEnv,
+        _in_nested_fn: bool,
+    ) -> Option<(usize, Vec<Stmt>)> {
+        None
+    }
+
+    /// Optional rewrite of a `Stmt::Switch` after its discriminant, tests, and case bodies have
+    /// been visited, with `env` still holding pre-switch facts.
+    fn rewrite_switch(
+        &mut self,
+        _disc: &Expr,
+        _cases: &[jsast::SwitchCase],
+        _env: &NumEnv,
+    ) -> Option<Stmt> {
+        None
     }
 }
 
-fn fold_range_expr(expr: &mut Expr, env: &mut NumEnv) {
+/// Flow-sensitive [`NumEnv`] traversal over an expression, invoking `visitor` hooks.
+pub(super) fn walk_num_env_expr<V: NumEnvVisitor>(
+    visitor: &mut V,
+    expr: &mut Expr,
+    env: &mut NumEnv,
+) {
     match expr {
         Expr::Assign(lhs, rhs) => {
-            fold_range_expr(rhs, env);
+            walk_num_env_expr(visitor, rhs, env);
             if let Expr::Ident(id) = lhs.as_ref() {
                 env.update_assign(id, rhs);
             } else {
-                fold_range_expr(lhs, env);
+                walk_num_env_expr(visitor, lhs, env);
             }
         }
         Expr::CompoundAssign(_, lhs, rhs) => {
-            fold_range_expr(lhs, env);
-            fold_range_expr(rhs, env);
+            walk_num_env_expr(visitor, lhs, env);
+            walk_num_env_expr(visitor, rhs, env);
             if let Expr::Ident(id) = lhs.as_ref() {
                 env.invalidate(id);
             }
         }
         Expr::Binary(op @ (BinOp::And | BinOp::Or), _, _) => {
             let op = *op;
-            fold_range_logical(expr, op, env);
+            if visitor.pre_logical(expr, op, env) {
+                return;
+            }
+            if let Expr::Binary(_, l, r) = expr {
+                walk_num_env_expr(visitor, l, env);
+                let mut r_env = env.clone();
+                r_env.apply_cond_facts(l, op == BinOp::And);
+                walk_num_env_expr(visitor, r, &mut r_env);
+                env.invalidate_written_expr(r);
+            }
+            visitor.post_logical(expr, op, env);
         }
         Expr::Cond(c, t, e) => {
-            fold_range_expr(c, env);
+            walk_num_env_expr(visitor, c, env);
             let mut t_env = env.clone();
             t_env.apply_cond_facts(c, true);
-            fold_range_expr(t, &mut t_env);
+            walk_num_env_expr(visitor, t, &mut t_env);
             let mut e_env = env.clone();
             e_env.apply_cond_facts(c, false);
-            fold_range_expr(e, &mut e_env);
+            walk_num_env_expr(visitor, e, &mut e_env);
             env.invalidate_written_expr(t);
             env.invalidate_written_expr(e);
         }
-        Expr::Member(o, _) | Expr::Unary(_, o) => fold_range_expr(o, env),
+        Expr::Member(o, _) | Expr::Unary(_, o) => walk_num_env_expr(visitor, o, env),
         Expr::Index(o, i) | Expr::Binary(_, o, i) => {
-            fold_range_expr(o, env);
-            fold_range_expr(i, env);
+            walk_num_env_expr(visitor, o, env);
+            walk_num_env_expr(visitor, i, env);
         }
         Expr::Call(c, args) | Expr::New(c, args) => {
-            fold_range_expr(c, env);
+            walk_num_env_expr(visitor, c, env);
             for a in args {
-                fold_range_expr(a, env);
+                walk_num_env_expr(visitor, a, env);
             }
         }
         Expr::Array(items) | Expr::Seq(items) => {
             for x in items {
-                fold_range_expr(x, env);
+                walk_num_env_expr(visitor, x, env);
             }
         }
         Expr::Object(entries) => {
             for (_, v) in entries {
-                fold_range_expr(v, env);
+                walk_num_env_expr(visitor, v, env);
             }
         }
         Expr::Arrow(_, ArrowBody::Expr(b)) => {
             let mut inner = NumEnv::default();
-            fold_range_expr(b, &mut inner);
+            walk_num_env_expr(visitor, b, &mut inner);
         }
         Expr::Arrow(_, ArrowBody::Block(s)) => {
             let mut inner = NumEnv::default();
-            let empty = HashSet::new();
-            let empty_rc = HashMap::new();
-            fold_range_stmts(s, &mut inner, &empty, &empty_rc);
+            walk_num_env_stmts(visitor, s, &mut inner, true);
         }
         _ => {}
+    }
+}
+
+/// Flow-sensitive [`NumEnv`] traversal over a statement block, invoking `visitor` hooks.
+pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
+    visitor: &mut V,
+    stmts: &mut Vec<Stmt>,
+    env: &mut NumEnv,
+    in_nested_fn: bool,
+) {
+    let mut i = 0usize;
+    while i < stmts.len() {
+        if let Some((consumed, repl)) = visitor.rewrite_stmt_at(stmts, i, env, in_nested_fn) {
+            if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = repl.first() {
+                if let Expr::Ident(dst) = lhs.as_ref() {
+                    env.update_assign(dst, rhs);
+                }
+            }
+            let n = repl.len();
+            stmts.splice(i..i + consumed, repl);
+            i += n;
+            continue;
+        }
+
+        match &mut stmts[i] {
+            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
+                walk_num_env_expr(visitor, e, env);
+            }
+            Stmt::Let(n, init) => {
+                if let Some(e) = init {
+                    walk_num_env_expr(visitor, e, env);
+                    env.update_assign(n, e);
+                } else {
+                    env.invalidate(n);
+                }
+            }
+            Stmt::Const(n, e) => {
+                walk_num_env_expr(visitor, e, env);
+                env.update_assign(n, e);
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if let Some(e) = init {
+                        walk_num_env_expr(visitor, e, env);
+                        env.update_assign(n, e);
+                    } else {
+                        env.invalidate(n);
+                    }
+                }
+            }
+            Stmt::If(cond, then_b, else_b) => {
+                walk_num_env_expr(visitor, cond, env);
+                let mut then_env = env.clone();
+                then_env.apply_cond_facts(cond, true);
+                walk_num_env_stmts(visitor, then_b, &mut then_env, in_nested_fn);
+                let then_exits = stmts_definitely_exit(then_b);
+                let else_result = else_b.as_mut().map(|eb| {
+                    let mut else_env = env.clone();
+                    else_env.apply_cond_facts(cond, false);
+                    walk_num_env_stmts(visitor, eb, &mut else_env, in_nested_fn);
+                    let else_exits = stmts_definitely_exit(eb);
+                    (else_env, else_exits)
+                });
+                env.merge_if_branches(cond, then_env, then_exits, else_result);
+            }
+            Stmt::Switch(disc, cases) => {
+                walk_num_env_expr(visitor, disc, env);
+                let mut written = HashSet::new();
+                for c in cases.iter_mut() {
+                    for t in &mut c.tests {
+                        let mut te = env.clone();
+                        walk_num_env_expr(visitor, t, &mut te);
+                    }
+                    let mut ce = env.clone();
+                    walk_num_env_stmts(visitor, &mut c.body, &mut ce, in_nested_fn);
+                    collect_written_idents_stmts(&c.body, &mut written);
+                }
+                if let Some(rewritten) = visitor.rewrite_switch(disc, cases, env) {
+                    stmts[i] = rewritten;
+                }
+                for w in written {
+                    env.invalidate(&w);
+                }
+            }
+            Stmt::Block(b) => walk_num_env_stmts(visitor, b, env, in_nested_fn),
+            Stmt::Labeled(_, inner) => {
+                let mut written = HashSet::new();
+                collect_written_idents_stmt(inner, &mut written);
+                let mut ie = env.clone();
+                let placeholder = Stmt::Block(Vec::new());
+                let mut tmp = vec![std::mem::replace(inner.as_mut(), placeholder)];
+                walk_num_env_stmts(visitor, &mut tmp, &mut ie, in_nested_fn);
+                *inner.as_mut() = match <[Stmt; 1]>::try_from(tmp) {
+                    Ok([single]) => single,
+                    Err(stmts) => Stmt::Block(stmts),
+                };
+                for w in written {
+                    env.invalidate(&w);
+                }
+            }
+            Stmt::LoopForever(_, b) => {
+                let mut le = env.prepare_for_loop(None, b);
+                walk_num_env_stmts(visitor, b, &mut le, in_nested_fn);
+                env.invalidate_written_stmts(b);
+            }
+            Stmt::While(cond, b) => {
+                let mut le = env.prepare_for_loop(Some(cond), b);
+                walk_num_env_expr(visitor, cond, &mut le);
+                let mut body_env = le.clone();
+                body_env.apply_cond_facts(cond, true);
+                walk_num_env_stmts(visitor, b, &mut body_env, in_nested_fn);
+                env.invalidate_written_expr(cond);
+                env.invalidate_written_stmts(b);
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                let mut written = HashSet::new();
+                collect_written_idents_stmts(body, &mut written);
+                collect_written_idents_stmts(handler, &mut written);
+                written.insert(binding.clone());
+                let mut be = env.clone();
+                walk_num_env_stmts(visitor, body, &mut be, in_nested_fn);
+                let mut he = env.clone();
+                for w in &written {
+                    he.invalidate(w);
+                    env.invalidate(w);
+                }
+                walk_num_env_stmts(visitor, handler, &mut he, in_nested_fn);
+            }
+            Stmt::FunctionDecl { body, .. } => {
+                let mut inner = NumEnv::default();
+                walk_num_env_stmts(visitor, body, &mut inner, true);
+            }
+            _ => {}
+        }
+        i += 1;
     }
 }
 
@@ -904,182 +978,90 @@ fn try_fold_range_if_assign(
     Some(out)
 }
 
-fn try_fold_range_stmt_at(
-    stmts: &[Stmt],
-    i: usize,
-    env: &NumEnv,
-    local_names: &HashSet<String>,
-    read_counts: &HashMap<String, usize>,
-) -> Option<(usize, Vec<Stmt>)> {
-    // Pattern 1S-b: `tmp = cmp1; if (tmp) { dst = cmp2; [break L;] } else { dst = false; [break L;] }`
-    // where `tmp` is a single-read local temp (`jmespath`, `diff`).
-    if i + 1 < stmts.len() {
-        if let (
-            Stmt::ExprStmt(Expr::Assign(lhs, cmp1)),
-            Stmt::If(Expr::Ident(cond_id), then_b, Some(else_b)),
-        ) = (&stmts[i], &stmts[i + 1])
-        {
-            if let Expr::Ident(tmp) = lhs.as_ref() {
-                if tmp == cond_id
-                    && local_names.contains(tmp)
-                    && read_counts.get(tmp).copied().unwrap_or(0) == 1
-                {
-                    if let Some(repl) = try_fold_range_if_assign(cmp1, then_b, else_b, env) {
-                        return Some((2, repl));
-                    }
-                }
-            }
-        }
-    }
-
-    // Pattern 1S-a: `if (cmp1) { dst = cmp2; [break L;] } else { dst = false; [break L;] }`
-    if let Stmt::If(cond, then_b, Some(else_b)) = &stmts[i] {
-        if let Some(repl) = try_fold_range_if_assign(cond, then_b, else_b, env) {
-            return Some((1, repl));
-        }
-    }
-    None
+struct RangeCheckFolder<'a> {
+    local_names: &'a HashSet<String>,
+    read_counts: HashMap<String, usize>,
 }
 
-fn fold_range_stmts(
-    stmts: &mut Vec<Stmt>,
-    env: &mut NumEnv,
-    local_names: &HashSet<String>,
-    read_counts: &HashMap<String, usize>,
-) {
-    let mut i = 0usize;
-    while i < stmts.len() {
-        if let Some((consumed, repl)) =
-            try_fold_range_stmt_at(stmts, i, env, local_names, read_counts)
-        {
-            if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = repl.first() {
-                if let Expr::Ident(dst) = lhs.as_ref() {
-                    env.update_assign(dst, rhs);
+impl NumEnvVisitor for RangeCheckFolder<'_> {
+    fn post_logical(&mut self, expr: &mut Expr, op: BinOp, env: &NumEnv) {
+        let negated = op == BinOp::Or;
+        let replacement = {
+            let Expr::Binary(_, l, r) = expr else {
+                return;
+            };
+            // 1. Direct `cmp1 && cmp2` / `cmp1 || cmp2`:
+            let mut out = try_fold_range_pair(l, r, negated, env);
+            // 2. Left-associated `(P op cmp1) op cmp2`:
+            if out.is_none() {
+                if let Expr::Binary(lop, p, cmp1) = l.as_ref() {
+                    if *lop == op {
+                        let mut p_env = env.clone();
+                        p_env.apply_cond_facts(p, !negated);
+                        out = try_fold_range_pair(cmp1, r, negated, &p_env)
+                            .map(|folded| jsast::binary(op, (**p).clone(), folded));
+                    }
                 }
             }
-            let n = repl.len();
-            stmts.splice(i..i + consumed, repl);
-            i += n;
-            continue;
+            // 3. Right-associated `cmp1 op (cmp2 op Q)`:
+            if out.is_none() {
+                if let Expr::Binary(rop, cmp2, q) = r.as_ref() {
+                    if *rop == op {
+                        out = try_fold_range_pair(l, cmp2, negated, env)
+                            .map(|folded| jsast::binary(op, folded, (**q).clone()));
+                    }
+                }
+            }
+            out
+        };
+        if let Some(repl) = replacement {
+            *expr = repl;
+        }
+    }
+
+    fn rewrite_stmt_at(
+        &mut self,
+        stmts: &[Stmt],
+        i: usize,
+        env: &NumEnv,
+        in_nested_fn: bool,
+    ) -> Option<(usize, Vec<Stmt>)> {
+        // Pattern 1S-b: `tmp = cmp1; if (tmp) { dst = cmp2; [break L;] } else { dst = false; [break L;] }`
+        // where `tmp` is a single-read local temp (`jmespath`, `diff`).
+        if !in_nested_fn && i + 1 < stmts.len() {
+            if let (
+                Stmt::ExprStmt(Expr::Assign(lhs, cmp1)),
+                Stmt::If(Expr::Ident(cond_id), then_b, Some(else_b)),
+            ) = (&stmts[i], &stmts[i + 1])
+            {
+                if let Expr::Ident(tmp) = lhs.as_ref() {
+                    if tmp == cond_id
+                        && self.local_names.contains(tmp)
+                        && self.read_counts.get(tmp).copied().unwrap_or(0) == 1
+                    {
+                        if let Some(repl) = try_fold_range_if_assign(cmp1, then_b, else_b, env) {
+                            return Some((2, repl));
+                        }
+                    }
+                }
+            }
         }
 
-        match &mut stmts[i] {
-            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => fold_range_expr(e, env),
-            Stmt::Let(n, init) => {
-                if let Some(e) = init {
-                    fold_range_expr(e, env);
-                    env.update_assign(n, e);
-                } else {
-                    env.invalidate(n);
-                }
+        // Pattern 1S-a: `if (cmp1) { dst = cmp2; [break L;] } else { dst = false; [break L;] }`
+        if let Stmt::If(cond, then_b, Some(else_b)) = &stmts[i] {
+            if let Some(repl) = try_fold_range_if_assign(cond, then_b, else_b, env) {
+                return Some((1, repl));
             }
-            Stmt::Const(n, e) => {
-                fold_range_expr(e, env);
-                env.update_assign(n, e);
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    if let Some(e) = init {
-                        fold_range_expr(e, env);
-                        env.update_assign(n, e);
-                    } else {
-                        env.invalidate(n);
-                    }
-                }
-            }
-            Stmt::If(cond, then_b, else_b) => {
-                fold_range_expr(cond, env);
-                let mut then_env = env.clone();
-                then_env.apply_cond_facts(cond, true);
-                fold_range_stmts(then_b, &mut then_env, local_names, read_counts);
-                let then_exits = stmts_definitely_exit(then_b);
-                let else_result = else_b.as_mut().map(|eb| {
-                    let mut else_env = env.clone();
-                    else_env.apply_cond_facts(cond, false);
-                    fold_range_stmts(eb, &mut else_env, local_names, read_counts);
-                    let else_exits = stmts_definitely_exit(eb);
-                    (else_env, else_exits)
-                });
-                env.merge_if_branches(cond, then_env, then_exits, else_result);
-            }
-            Stmt::Switch(disc, cases) => {
-                fold_range_expr(disc, env);
-                let mut written = HashSet::new();
-                for c in cases.iter_mut() {
-                    for t in &mut c.tests {
-                        let mut te = env.clone();
-                        fold_range_expr(t, &mut te);
-                    }
-                    let mut ce = env.clone();
-                    fold_range_stmts(&mut c.body, &mut ce, local_names, read_counts);
-                    collect_written_idents_stmts(&c.body, &mut written);
-                }
-                for w in written {
-                    env.invalidate(&w);
-                }
-            }
-            Stmt::Block(b) => fold_range_stmts(b, env, local_names, read_counts),
-            Stmt::Labeled(_, inner) => {
-                let mut written = HashSet::new();
-                collect_written_idents_stmt(inner, &mut written);
-                let mut ie = env.clone();
-                let mut tmp = vec![inner.as_ref().clone()];
-                fold_range_stmts(&mut tmp, &mut ie, local_names, read_counts);
-                if tmp.len() == 1 {
-                    *inner.as_mut() = tmp.pop().unwrap();
-                } else {
-                    *inner.as_mut() = Stmt::Block(tmp);
-                }
-                for w in written {
-                    env.invalidate(&w);
-                }
-            }
-            Stmt::LoopForever(_, b) => {
-                let mut le = env.prepare_for_loop(None, b);
-                fold_range_stmts(b, &mut le, local_names, read_counts);
-                env.invalidate_written_stmts(b);
-            }
-            Stmt::While(cond, b) => {
-                let mut le = env.prepare_for_loop(Some(cond), b);
-                fold_range_expr(cond, &mut le);
-                let mut body_env = le.clone();
-                body_env.apply_cond_facts(cond, true);
-                fold_range_stmts(b, &mut body_env, local_names, read_counts);
-                env.invalidate_written_expr(cond);
-                env.invalidate_written_stmts(b);
-            }
-            Stmt::TryCatch {
-                body,
-                binding,
-                handler,
-            } => {
-                let mut written = HashSet::new();
-                collect_written_idents_stmts(body, &mut written);
-                collect_written_idents_stmts(handler, &mut written);
-                written.insert(binding.clone());
-                let mut be = env.clone();
-                fold_range_stmts(body, &mut be, local_names, read_counts);
-                let mut he = env.clone();
-                for w in &written {
-                    he.invalidate(w);
-                    env.invalidate(w);
-                }
-                fold_range_stmts(handler, &mut he, local_names, read_counts);
-            }
-            Stmt::FunctionDecl { body, .. } => {
-                let mut inner = NumEnv::default();
-                let empty = HashSet::new();
-                let empty_rc = HashMap::new();
-                fold_range_stmts(body, &mut inner, &empty, &empty_rc);
-            }
-            _ => {}
         }
-        i += 1;
+        None
     }
 }
 
 pub(super) fn fold_unsigned_range_checks(body: &mut Vec<Stmt>, local_names: &HashSet<String>) {
-    let read_counts = tally_ident_reads(body);
+    let mut folder = RangeCheckFolder {
+        local_names,
+        read_counts: tally_ident_reads_stmts(body),
+    };
     let mut env = NumEnv::default();
-    fold_range_stmts(body, &mut env, local_names, &read_counts);
+    walk_num_env_stmts(&mut folder, body, &mut env, false);
 }

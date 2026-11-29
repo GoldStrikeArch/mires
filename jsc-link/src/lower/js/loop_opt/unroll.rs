@@ -7,14 +7,15 @@ use std::collections::{HashMap, HashSet};
 use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, VisitMut};
 
 use super::super::ast_util::{
-    collect_written_idents_expr, collect_written_idents_stmts_opt as collect_written_idents_stmts,
-    exact_i32, exact_u32, visit_local_blocks_mut,
+    collect_written_idents_expr, collect_written_idents_stmts_with, exact_i32, exact_u32,
+    expr_mentions_any_local_ident, expr_reads_ident, expr_writes_ident, math_member,
+    scan_local_rw_usage, stmts_read_ident, subst_ident_stmt, visit_local_blocks_mut, LocalRwUsage,
+    WriteScanMode,
 };
 use super::util::{
-    count_rw_stmts, count_stmts, expr_has_non_panic_call, expr_reads_any_in, expr_reads_ident,
-    expr_writes_ident, extract_iter0_then_body_mut, stmts_definitely_exit_loop,
+    count_stmts, expr_has_non_panic_call, extract_iter0_then_body_mut, stmts_definitely_exit_loop,
     stmts_have_control_flow, stmts_have_loop, stmts_have_mutating_nested_fn,
-    stmts_have_non_panic_call, stmts_have_var_decl, stmts_read_ident, subst_ident_in_stmt,
+    stmts_have_non_panic_call, stmts_have_var_decl,
 };
 
 // =================================================================================================
@@ -174,9 +175,9 @@ fn all_iv_writes_are_plus_one(stmts: &[Stmt], iv: &str) -> bool {
                         }
                     }
                     let mut w = HashSet::new();
-                    collect_written_idents_stmts(a, &mut w, true);
+                    collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
                     if let Some(b) = b {
-                        collect_written_idents_stmts(b, &mut w, true);
+                        collect_written_idents_stmts_with(b, &mut w, WriteScanMode::NON_DIVERGING);
                     }
                     for k in w {
                         local_plus_one.remove(&k);
@@ -199,7 +200,7 @@ fn all_iv_writes_are_plus_one(stmts: &[Stmt], iv: &str) -> bool {
                 }
                 Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
                     let mut w = HashSet::new();
-                    collect_written_idents_stmts(b, &mut w, true);
+                    collect_written_idents_stmts_with(b, &mut w, WriteScanMode::NON_DIVERGING);
                     if w.contains(iv) {
                         return false;
                     }
@@ -213,7 +214,11 @@ fn all_iv_writes_are_plus_one(stmts: &[Stmt], iv: &str) -> bool {
                     }
                     for c in cases {
                         let mut w = HashSet::new();
-                        collect_written_idents_stmts(&c.body, &mut w, true);
+                        collect_written_idents_stmts_with(
+                            &c.body,
+                            &mut w,
+                            WriteScanMode::NON_DIVERGING,
+                        );
                         if w.contains(iv) {
                             return false;
                         }
@@ -390,7 +395,7 @@ fn fold_f2i_in_stmts(stmts: &mut [Stmt], in_i32_range: &mut HashSet<String>) {
             if let Some(cond) = lp.cond.as_deref() {
                 collect_written_idents_expr(cond, &mut written);
             }
-            collect_written_idents_stmts(lp.body, &mut written, false);
+            collect_written_idents_stmts_with(lp.body, &mut written, WriteScanMode::ALL);
             for w in &written {
                 in_i32_range.remove(w);
             }
@@ -438,9 +443,9 @@ fn fold_f2i_in_stmts(stmts: &mut [Stmt], in_i32_range: &mut HashSet<String>) {
                     fold_f2i_in_stmts(eb, &mut else_set);
                 }
                 let mut written = HashSet::new();
-                collect_written_idents_stmts(then_body, &mut written, false);
+                collect_written_idents_stmts_with(then_body, &mut written, WriteScanMode::ALL);
                 if let Some(eb) = else_body {
-                    collect_written_idents_stmts(eb, &mut written, false);
+                    collect_written_idents_stmts_with(eb, &mut written, WriteScanMode::ALL);
                 }
                 for w in written {
                     in_i32_range.remove(&w);
@@ -452,7 +457,7 @@ fn fold_f2i_in_stmts(stmts: &mut [Stmt], in_i32_range: &mut HashSet<String>) {
                 for c in cases.iter_mut() {
                     let mut c_set = in_i32_range.clone();
                     fold_f2i_in_stmts(&mut c.body, &mut c_set);
-                    collect_written_idents_stmts(&c.body, &mut written, false);
+                    collect_written_idents_stmts_with(&c.body, &mut written, WriteScanMode::ALL);
                 }
                 for w in written {
                     in_i32_range.remove(&w);
@@ -461,10 +466,10 @@ fn fold_f2i_in_stmts(stmts: &mut [Stmt], in_i32_range: &mut HashSet<String>) {
             Stmt::Block(b) => fold_f2i_in_stmts(b, in_i32_range),
             Stmt::Labeled(_, inner) => {
                 let mut written = HashSet::new();
-                collect_written_idents_stmts(
+                collect_written_idents_stmts_with(
                     std::slice::from_ref(inner.as_ref()),
                     &mut written,
-                    false,
+                    WriteScanMode::ALL,
                 );
                 let mut inner_set = in_i32_range.clone();
                 fold_f2i_in_stmts(std::slice::from_mut(inner.as_mut()), &mut inner_set);
@@ -474,8 +479,8 @@ fn fold_f2i_in_stmts(stmts: &mut [Stmt], in_i32_range: &mut HashSet<String>) {
             }
             Stmt::TryCatch { body, handler, .. } => {
                 let mut written = HashSet::new();
-                collect_written_idents_stmts(body, &mut written, false);
-                collect_written_idents_stmts(handler, &mut written, false);
+                collect_written_idents_stmts_with(body, &mut written, WriteScanMode::ALL);
+                collect_written_idents_stmts_with(handler, &mut written, WriteScanMode::ALL);
                 let mut b_set = in_i32_range.clone();
                 fold_f2i_in_stmts(body, &mut b_set);
                 let mut h_set = in_i32_range.clone();
@@ -500,13 +505,12 @@ pub(in super::super) fn elide_dead_fresh_slice_clones(
 ) {
     // Run up to 3 rounds so chained `aC = [...]; Z = aC.slice(); data: Z.slice()` collapses fully.
     for _ in 0..3 {
-        let mut reads: HashMap<String, usize> = HashMap::new();
-        let mut writes: HashMap<String, usize> = HashMap::new();
-        count_rw_stmts(stmts, &mut reads, &mut writes);
+        let rw = scan_local_rw_usage(stmts, Some(local_names));
+        if rw.has_raw {
+            return;
+        }
         let mut elider = FreshSliceElider {
-            local_names,
-            reads: &reads,
-            writes: &writes,
+            usage: &rw.usage,
             changed: false,
         };
         elider.visit_slice(stmts);
@@ -724,9 +728,7 @@ fn replace_ident_slice_call_stmt(
 }
 
 struct FreshSliceElider<'a> {
-    local_names: &'a HashSet<String>,
-    reads: &'a HashMap<String, usize>,
-    writes: &'a HashMap<String, usize>,
+    usage: &'a HashMap<String, LocalRwUsage>,
     changed: bool,
 }
 
@@ -740,9 +742,10 @@ impl FreshSliceElider<'_> {
             if let Some((v, obj_keys)) =
                 extract_fresh_array_def(&stmts[i], &fresh_vars, &fresh_obj_keys)
             {
-                if self.local_names.contains(&v)
-                    && self.writes.get(&v).copied() == Some(1)
-                    && self.reads.get(&v).copied() == Some(1)
+                if self
+                    .usage
+                    .get(&v)
+                    .is_some_and(|u| u.writes == 1 && u.reads == 1 && !u.in_closure && !u.shadowed)
                 {
                     fresh_vars.insert(v.clone());
                     if let Some(ref k) = obj_keys {
@@ -827,7 +830,7 @@ fn try_unroll_loop_at(stmts: &[Stmt], loop_idx: usize) -> Option<Vec<Stmt>> {
     for k in parsed.c_start..parsed.c_end {
         for s in &parsed.iter_body {
             let mut cloned = s.clone();
-            subst_ident_in_stmt(&mut cloned, &parsed.iv, &Expr::Num(f64::from(k)));
+            subst_ident_stmt(&mut cloned, &parsed.iv, &Expr::Num(f64::from(k)));
             out.push(cloned);
         }
     }
@@ -928,7 +931,7 @@ fn parse_small_const_loop(stmts: &[Stmt], loop_idx: usize) -> Option<ParsedConst
             return None;
         }
         let mut rest_written = HashSet::new();
-        collect_written_idents_stmts(&iter_body[1..], &mut rest_written, false);
+        collect_written_idents_stmts_with(&iter_body[1..], &mut rest_written, WriteScanMode::ALL);
         if rest_written.contains(next_var) {
             return None;
         }
@@ -947,7 +950,7 @@ fn parse_small_const_loop(stmts: &[Stmt], loop_idx: usize) -> Option<ParsedConst
     // Ensure `iv` is never modified inside `iter_body`, and no `let`/`const` declarations exist
     // inside `iter_body` that would collide across unrolled copies.
     let mut body_written = HashSet::new();
-    collect_written_idents_stmts(&iter_body, &mut body_written, false);
+    collect_written_idents_stmts_with(&iter_body, &mut body_written, WriteScanMode::ALL);
     if body_written.contains(&iv) || stmts_have_var_decl(&iter_body) {
         return None;
     }
@@ -1046,12 +1049,7 @@ fn classify_smi_bound_expr(expr: &Expr, env: &SmiEnv) -> Option<SmiBoundKind> {
         }
         Expr::Binary(BinOp::Sub, l, r) if exact_u32(r).is_some() => classify_smi_bound_expr(l, env),
         Expr::Call(callee, args) if args.len() == 2 => {
-            let is_min = matches!(
-                callee.as_ref(),
-                Expr::Member(obj, prop)
-                    if matches!(obj.as_ref(), Expr::Ident(m) if m == "Math") && prop == "min"
-            );
-            if !is_min {
+            if math_member(callee) != Some("min") {
                 return None;
             }
             match (
@@ -1213,7 +1211,7 @@ fn extract_smi_loop_guard(
         Expr::Binary(BinOp::Ge, l, r) => (r.as_ref(), l.as_ref(), false),
         _ => return None,
     };
-    if expr_reads_any_in(rhs, assigned_in_loop) {
+    if expr_mentions_any_local_ident(rhs, assigned_in_loop) {
         return None;
     }
     match lhs {
@@ -1339,9 +1337,9 @@ fn max_step_writes_per_iter(stmts: &[Stmt], iv: &str, max_step: u32) -> Option<u
                     };
                     total += a_n.max(b_n);
                     let mut w = HashSet::new();
-                    collect_written_idents_stmts(a, &mut w, true);
+                    collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
                     if let Some(b) = b {
-                        collect_written_idents_stmts(b, &mut w, true);
+                        collect_written_idents_stmts_with(b, &mut w, WriteScanMode::NON_DIVERGING);
                     }
                     if w.contains(iv) {
                         local_steps.clear();
@@ -1362,7 +1360,7 @@ fn max_step_writes_per_iter(stmts: &[Stmt], iv: &str, max_step: u32) -> Option<u
                 }
                 Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
                     let mut w = HashSet::new();
-                    collect_written_idents_stmts(b, &mut w, true);
+                    collect_written_idents_stmts_with(b, &mut w, WriteScanMode::NON_DIVERGING);
                     if w.contains(iv) {
                         return None;
                     }
@@ -1376,7 +1374,11 @@ fn max_step_writes_per_iter(stmts: &[Stmt], iv: &str, max_step: u32) -> Option<u
                     }
                     for c in cases {
                         let mut w = HashSet::new();
-                        collect_written_idents_stmts(&c.body, &mut w, true);
+                        collect_written_idents_stmts_with(
+                            &c.body,
+                            &mut w,
+                            WriteScanMode::NON_DIVERGING,
+                        );
                         if w.contains(iv) {
                             return None;
                         }
@@ -1385,8 +1387,8 @@ fn max_step_writes_per_iter(stmts: &[Stmt], iv: &str, max_step: u32) -> Option<u
                 }
                 Stmt::TryCatch { body, handler, .. } => {
                     let mut w = HashSet::new();
-                    collect_written_idents_stmts(body, &mut w, false);
-                    collect_written_idents_stmts(handler, &mut w, false);
+                    collect_written_idents_stmts_with(body, &mut w, WriteScanMode::ALL);
+                    collect_written_idents_stmts_with(handler, &mut w, WriteScanMode::ALL);
                     if w.contains(iv) {
                         return None;
                     }
@@ -1451,7 +1453,7 @@ fn try_smi_ize_loop(stmts: &mut [Stmt], idx: usize, env: &SmiEnv) {
     if let Some(c) = lp.cond {
         collect_written_idents_expr(c, &mut assigned_in_loop);
     }
-    collect_written_idents_stmts(lp.body, &mut assigned_in_loop, true);
+    collect_written_idents_stmts_with(lp.body, &mut assigned_in_loop, WriteScanMode::NON_DIVERGING);
     let guard_expr: Option<Expr> = if let Some(c) = lp.cond {
         Some(c.clone())
     } else {
@@ -1511,7 +1513,7 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
                 if let Some(c) = lp.cond.as_deref() {
                     collect_written_idents_expr(c, &mut w);
                 }
-                collect_written_idents_stmts(lp.body, &mut w, true);
+                collect_written_idents_stmts_with(lp.body, &mut w, WriteScanMode::NON_DIVERGING);
                 env.invalidate_all(&w);
                 if stmts_have_loop(lp.body) {
                     let mut inner_env = env.clone();
@@ -1556,13 +1558,13 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
                     let mut a_env = env.clone();
                     smi_ize_in_block(a, &mut a_env);
                 }
-                collect_written_idents_stmts(a, &mut w, true);
+                collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
                 if let Some(b) = b {
                     if stmts_have_loop(b) {
                         let mut b_env = env.clone();
                         smi_ize_in_block(b, &mut b_env);
                     }
-                    collect_written_idents_stmts(b, &mut w, true);
+                    collect_written_idents_stmts_with(b, &mut w, WriteScanMode::NON_DIVERGING);
                 }
                 env.invalidate_all(&w);
             }
@@ -1575,7 +1577,11 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
                         let mut c_env = env.clone();
                         smi_ize_in_block(&mut c.body, &mut c_env);
                     }
-                    collect_written_idents_stmts(&c.body, &mut w, true);
+                    collect_written_idents_stmts_with(
+                        &c.body,
+                        &mut w,
+                        WriteScanMode::NON_DIVERGING,
+                    );
                 }
                 env.invalidate_all(&w);
             }
@@ -1583,7 +1589,7 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
             Stmt::Labeled(_, inner) => match inner.as_mut() {
                 Stmt::Block(b) => {
                     let mut w = HashSet::new();
-                    collect_written_idents_stmts(b, &mut w, false);
+                    collect_written_idents_stmts_with(b, &mut w, WriteScanMode::ALL);
                     if stmts_have_loop(b) {
                         let mut b_env = env.clone();
                         smi_ize_in_block(b, &mut b_env);
@@ -1596,7 +1602,11 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
                         smi_ize_in_block(std::slice::from_mut(other), &mut inner_env);
                     }
                     let mut w = HashSet::new();
-                    collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
+                    collect_written_idents_stmts_with(
+                        std::slice::from_ref(other),
+                        &mut w,
+                        WriteScanMode::NON_DIVERGING,
+                    );
                     env.invalidate_all(&w);
                 }
             },
@@ -1606,18 +1616,22 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
                     smi_ize_in_block(body, &mut b_env);
                 }
                 let mut w = HashSet::new();
-                collect_written_idents_stmts(body, &mut w, false);
+                collect_written_idents_stmts_with(body, &mut w, WriteScanMode::ALL);
                 env.invalidate_all(&w);
                 if stmts_have_loop(handler) {
                     let mut h_env = env.clone();
                     smi_ize_in_block(handler, &mut h_env);
                 }
-                collect_written_idents_stmts(handler, &mut w, false);
+                collect_written_idents_stmts_with(handler, &mut w, WriteScanMode::ALL);
                 env.invalidate_all(&w);
             }
             other => {
                 let mut w = HashSet::new();
-                collect_written_idents_stmts(std::slice::from_ref(other), &mut w, true);
+                collect_written_idents_stmts_with(
+                    std::slice::from_ref(other),
+                    &mut w,
+                    WriteScanMode::NON_DIVERGING,
+                );
                 env.invalidate_all(&w);
             }
         }

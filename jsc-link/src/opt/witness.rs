@@ -18,18 +18,18 @@ use crate::item::AllocatorProvider;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{CellId, Func, Op, OpKind, RAssertMessage, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, BodyKind, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue,
-    HostPayload, ItemId, TypeId, UnaryOp, VtableEntry,
+    BinaryOp, BodyKind, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, ItemId, TypeId,
+    UnaryOp, VtableEntry,
 };
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 
 use super::cfg::{mask, mask_bits, sign_extend, Cfg, DefUse};
 use super::prune_invoke::{
-    check_noop_unwind_chain, host_payload_cannot_throw, is_non_throwing_sysroot_shim_member,
-    is_panic_impl_item, program_has_unwinding_panic, type_contains_fn_ptr,
+    check_noop_unwind_chain, classify_op_throw, is_empty_return_func, is_panic_impl_item,
+    op_fn_ptr_boundary_args, program_has_unwinding_panic, type_contains_fn_ptr, OpThrow,
 };
 
 /// Raw scalar constant bits paired with their byte width for [`Witness::ConstFold`].
@@ -82,6 +82,14 @@ pub enum WitnessError {
     OperandsOutOfRange,
     NumericBoundInvalid {
         index_hi: u128,
+        length_lo: u128,
+    },
+    NumericIndexConstExceedsBound {
+        actual: u128,
+        index_hi: u128,
+    },
+    NumericLengthConstBelowBound {
+        actual: u128,
         length_lo: u128,
     },
     DominatingOffsetNotImplied {
@@ -185,6 +193,14 @@ impl fmt::Display for WitnessError {
                 index_hi,
                 length_lo,
             } => write!(f, "{index_hi} is not below {length_lo}"),
+            Self::NumericIndexConstExceedsBound { actual, index_hi } => write!(
+                f,
+                "constant index {actual} exceeds claimed upper bound {index_hi}"
+            ),
+            Self::NumericLengthConstBelowBound { actual, length_lo } => write!(
+                f,
+                "constant length {actual} is below claimed lower bound {length_lo}"
+            ),
             Self::DominatingOffsetNotImplied {
                 offset_index,
                 offset_fact,
@@ -776,7 +792,7 @@ fn check_bounds_removed(
         BoundsFact::Numeric {
             index_hi,
             length_lo,
-        } => check_bounds_numeric(*index_hi, *length_lo),
+        } => check_bounds_numeric(cx, table, site, *index_hi, *length_lo),
         BoundsFact::Dominating {
             block: fact_block,
             cond,
@@ -819,15 +835,49 @@ fn check_bounds_removed(
     }
 }
 
-fn check_bounds_numeric(index_hi: u128, length_lo: u128) -> Result<(), WitnessError> {
-    if index_hi < length_lo {
-        Ok(())
-    } else {
-        Err(WitnessError::NumericBoundInvalid {
+/// Decodes `v` as an unsigned integer constant when it transparently peels to a direct
+/// `OpKind::Const(ConstTree::Scalar { .. })` of an unsigned integer type.
+fn const_unsigned_int(cx: &WitnessCheckCx<'_>, table: &TypeTable, v: ValueId) -> Option<u128> {
+    let peeled = peel_transparent(cx, table, v);
+    let (false, width) = table.int_info(table.peeled(cx.func.values.get(peeled)?.ty))? else {
+        return None;
+    };
+    let OpKind::Const(ConstTree::Scalar { bits, bytes }) = cx.def_kind(peeled)? else {
+        return None;
+    };
+    Some(mask_bits(mask(*bits, *bytes), width))
+}
+
+fn check_bounds_numeric(
+    cx: &WitnessCheckCx<'_>,
+    table: &TypeTable,
+    site: BoundsSite,
+    index_hi: u128,
+    length_lo: u128,
+) -> Result<(), WitnessError> {
+    if index_hi >= length_lo {
+        return Err(WitnessError::NumericBoundInvalid {
             index_hi,
             length_lo,
-        })
+        });
     }
+    if let Some(const_idx) = const_unsigned_int(cx, table, site.index) {
+        if const_idx > index_hi {
+            return Err(WitnessError::NumericIndexConstExceedsBound {
+                actual: const_idx,
+                index_hi,
+            });
+        }
+    }
+    if let Some(const_len) = const_unsigned_int(cx, table, site.length) {
+        if const_len < length_lo {
+            return Err(WitnessError::NumericLengthConstBelowBound {
+                actual: const_len,
+                length_lo,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn check_bounds_dominating(
@@ -1700,10 +1750,7 @@ fn verify_empty_return_callee(
         .get(name)
         .and_then(|res| res.as_ref().ok())
         .ok_or_else(|| format!("unwind callee `{name}` has no compiled JIR body"))?;
-    if callee.blocks.len() == 1
-        && callee.blocks[RBlockId(0)].plain_ops.is_empty()
-        && matches!(callee.blocks[RBlockId(0)].term, RTerm::Return(None))
-    {
+    if is_empty_return_func(callee) {
         Ok(())
     } else {
         Err(format!("unwind callee `{name}` is not an empty return"))
@@ -1716,6 +1763,7 @@ struct InvokeCheckCx<'a> {
     live: &'a BTreeSet<JsName>,
     extra_roots: &'a [String],
     has_custom_allocator: bool,
+    has_unwinding_panic: Option<bool>,
     vtable_scope: Option<Result<WitnessVtableScope, String>>,
     indirect_scope: Option<Result<WitnessIndirectScope, String>>,
 }
@@ -1750,9 +1798,16 @@ impl<'a> InvokeCheckCx<'a> {
             live,
             extra_roots,
             has_custom_allocator,
+            has_unwinding_panic: None,
             vtable_scope: None,
             indirect_scope: None,
         }
+    }
+
+    fn has_unwinding_panic(&mut self) -> bool {
+        *self
+            .has_unwinding_panic
+            .get_or_insert_with(|| program_has_unwinding_panic(self.table, self.pre_funcs))
     }
 
     fn vtables(&mut self) -> Result<&WitnessVtableScope, String> {
@@ -1863,10 +1918,8 @@ fn build_witness_indirect_scope(
     for (name, res) in pre_funcs {
         let Ok(func) = res else { continue };
         by_item.entry(func.item).or_default().push(name.clone());
-        let types = table
-            .get(name)
-            .and_then(|it| it.jir.interns())
-            .map(|i| &i.types);
+        let interns = table.get(name).and_then(|it| it.jir.interns());
+        let types = interns.map(|i| &i.types);
         if let (Some(item), Some(types)) = (table.get(name), types) {
             let is_root = item.linkage.root || extra_roots.iter().any(|r| r == name.as_str());
             if is_root
@@ -1884,33 +1937,9 @@ fn build_witness_indirect_scope(
         for block in &func.blocks {
             for op in block.all_ops() {
                 refs::scan_op(func, op, types, &mut scan);
-                let fn_ptr_boundary = match &op.kind {
-                    OpKind::Host { args, .. }
-                    | OpKind::Call {
-                        host: Some(_),
-                        args,
-                        ..
-                    } => Some(args.as_slice()),
-                    OpKind::Call {
-                        callee: Callee::Runtime { sysroot: false, .. },
-                        args,
-                        ..
-                    } => Some(args.as_slice()),
-                    OpKind::Call {
-                        callee: Callee::Foreign { symbol, .. },
-                        args,
-                        ..
-                    } => {
-                        let known_ok = table
-                            .get(name)
-                            .and_then(|it| it.jir.interns())
-                            .and_then(|i| i.str(*symbol))
-                            .is_some_and(|s| pre_funcs.get(s).is_some_and(Result::is_ok));
-                        (!known_ok).then_some(args.as_slice())
-                    }
-                    _ => None,
-                };
-                if let Some(args) = fn_ptr_boundary {
+                if let Some(args) = op_fn_ptr_boundary_args(op, interns, |s| {
+                    pre_funcs.get(s).is_some_and(Result::is_ok)
+                }) {
                     let Some(types) = types else {
                         return Err(format!(
                             "unbounded indirect call: missing types for `{name}`"
@@ -2092,62 +2121,6 @@ fn enqueue_callee_str(name: &str, visited: &mut BTreeSet<JsName>, queue: &mut Ve
     }
 }
 
-fn check_intrinsic_without_fallback(
-    func: &Func,
-    name: StrId,
-    args: &[ValueId],
-    interns: &Interns,
-    visited: &mut BTreeSet<JsName>,
-    queue: &mut VecDeque<JsName>,
-) -> Result<(), String> {
-    let sym = interns
-        .str(name)
-        .ok_or_else(|| format!("unresolvable intrinsic str#{}", name.0))?;
-    match sym {
-        "catch_unwind" => Err("intrinsic `catch_unwind` calls closure uncaught".to_owned()),
-        "const_eval_select" => {
-            let runtime_arg = args
-                .get(2)
-                .ok_or_else(|| "const_eval_select missing runtime arm".to_owned())?;
-            let vdef = func
-                .values
-                .get(*runtime_arg)
-                .ok_or_else(|| "const_eval_select runtime arm value missing".to_owned())?;
-            let peeled = interns.types.peeled(vdef.ty);
-            let desc = interns
-                .types
-                .get(peeled)
-                .ok_or_else(|| "const_eval_select runtime arm type missing".to_owned())?;
-            let TypeKind::FnDef {
-                instance: Some(instance),
-                ..
-            } = &desc.kind
-            else {
-                return Err("const_eval_select runtime arm is not a resolved FnDef".to_owned());
-            };
-            let target = interns
-                .str(instance.link_name)
-                .ok_or_else(|| "const_eval_select target link_name unresolvable".to_owned())?;
-            if crate::lower::js::host::is_marker_name(target) {
-                return Err(format!(
-                    "const_eval_select target `{target}` is a host marker"
-                ));
-            }
-            enqueue_callee_str(target, visited, queue);
-            Ok(())
-        }
-        _ => Ok(()),
-    }
-}
-
-fn verify_host_payload_no_throw(payload: &HostPayload, interns: &Interns) -> Result<(), String> {
-    if host_payload_cannot_throw(payload, interns) {
-        Ok(())
-    } else {
-        Err("host payload may throw".to_owned())
-    }
-}
-
 fn check_op_no_throw(
     func: &Func,
     op: &Op,
@@ -2156,152 +2129,60 @@ fn check_op_no_throw(
     visited: &mut BTreeSet<JsName>,
     queue: &mut VecDeque<JsName>,
 ) -> Result<(), String> {
-    let resolve = |id: StrId, label: &str| -> Result<&str, String> {
-        interns
-            .str(id)
-            .ok_or_else(|| format!("unresolvable {label} str#{}", id.0))
-    };
-    match &op.kind {
-        OpKind::Host { payload, .. } => verify_host_payload_no_throw(payload, interns),
-        OpKind::Intrinsic {
-            fallback: Some(d), ..
-        } => {
-            enqueue_callee_str(resolve(d.link_name, "intrinsic fallback")?, visited, queue);
+    match classify_op_throw(func, op, interns, || cx.has_unwinding_panic()) {
+        OpThrow::CannotThrow => Ok(()),
+        OpThrow::DirectThrow(reason) => Err(reason.to_string()),
+        OpThrow::DirectCallee(name) => {
+            enqueue_callee_str(name, visited, queue);
             Ok(())
         }
-        OpKind::Intrinsic {
-            name,
-            fallback: None,
-            args,
-            ..
-        } => check_intrinsic_without_fallback(func, *name, args, interns, visited, queue),
-        OpKind::Drop { glue, .. } => match glue {
-            DropGlue::None => Ok(()),
-            DropGlue::Direct { link_name, .. } => {
-                enqueue_callee_str(resolve(*link_name, "direct drop")?, visited, queue);
-                Ok(())
+        OpThrow::ForeignCallee(sym) => {
+            if !cx.table.contains_key(sym) {
+                return Err(format!("unresolved foreign symbol `{sym}` may throw"));
             }
-            DropGlue::Dynamic => {
-                for name in cx.vtables()?.drops.clone() {
-                    enqueue_callee(name, visited, queue);
-                }
-                Ok(())
-            }
-        },
-        OpKind::Call {
-            callee,
-            args,
-            semantic,
-            host,
-            ..
-        } => {
-            if let Some(hp) = host {
-                return verify_host_payload_no_throw(hp, interns);
-            }
-            if matches!(semantic, CallSemantic::Host | CallSemantic::RawJavaScript) {
-                return Err(format!("call semantic {semantic:?} may throw"));
-            }
-            match callee {
-                Callee::Nop => Ok(()),
-                Callee::Direct { link_name, .. } => {
-                    let s = interns
-                        .str(*link_name)
-                        .ok_or_else(|| format!("unresolvable direct call str#{}", link_name.0))?;
-                    if crate::lower::js::host::is_marker_name(s) {
-                        return Err(format!("marker-named direct call `{s}` may throw"));
-                    }
-                    enqueue_callee_str(s, visited, queue);
-                    Ok(())
-                }
-                Callee::Intrinsic {
-                    fallback: Some(d), ..
-                } => {
-                    enqueue_callee_str(resolve(d.link_name, "intrinsic fallback")?, visited, queue);
-                    Ok(())
-                }
-                Callee::Intrinsic {
-                    name,
-                    fallback: None,
-                    ..
-                } => check_intrinsic_without_fallback(func, *name, args, interns, visited, queue),
-                Callee::Runtime { member, sysroot } => {
-                    if !*sysroot {
-                        let m = interns.str(*member).unwrap_or("<invalid>");
-                        return Err(format!("non-sysroot Callee::Runtime `{m}` may throw"));
-                    }
-                    let m = interns
-                        .str(*member)
-                        .ok_or_else(|| format!("unresolvable runtime member str#{}", member.0))?;
-                    if !is_non_throwing_sysroot_shim_member(m) {
-                        return Err(format!("sysroot runtime member `{m}` may throw"));
-                    }
-                    Ok(())
-                }
-                Callee::Foreign { symbol, .. } => {
-                    let sym = interns
-                        .str(*symbol)
-                        .ok_or_else(|| format!("unresolvable foreign symbol str#{}", symbol.0))?;
-                    if !cx.table.contains_key(sym) {
-                        return Err(format!("unresolved foreign symbol `{sym}` may throw"));
-                    }
-                    enqueue_callee_str(sym, visited, queue);
-                    Ok(())
-                }
-                Callee::Virtual { slot, .. } => {
-                    let targets = cx
-                        .vtables()?
-                        .methods
-                        .get(slot)
-                        .ok_or_else(|| format!("unbounded virtual call at slot {slot}"))?
-                        .clone();
-                    for name in targets {
-                        enqueue_callee(name, visited, queue);
-                    }
-                    Ok(())
-                }
-                Callee::Indirect { signature } => {
-                    let indirect = cx.indirect()?;
-                    let targets =
-                        indirect
-                            .scan
-                            .fn_pointer_targets
-                            .get(signature)
-                            .ok_or_else(|| {
-                                format!("unbounded indirect call for signature ty#{}", signature.0)
-                            })?;
-                    let mut names = indirect.static_fn_refs.clone();
-                    for item_id in indirect.scan.named.iter().chain(targets.iter()) {
-                        let item_names = indirect.by_item.get(item_id).ok_or_else(|| {
-                            format!("indirect target {item_id:?} has no JIR item")
-                        })?;
-                        names.extend(item_names.iter().cloned());
-                    }
-                    for name in names {
-                        enqueue_callee(name, visited, queue);
-                    }
-                    Ok(())
-                }
-            }
+            enqueue_callee_str(sym, visited, queue);
+            Ok(())
         }
-        OpKind::Assert { msg, .. } => {
-            if matches!(
-                msg,
-                RAssertMessage::Overflow {
-                    op: BinaryOp::Add
-                        | BinaryOp::Sub
-                        | BinaryOp::Mul
-                        | BinaryOp::Shl
-                        | BinaryOp::Shr,
-                    ..
-                }
-            ) || !program_has_unwinding_panic(cx.table, cx.pre_funcs)
-            {
-                Ok(())
-            } else {
-                Err("assert may throw catchable panic".to_owned())
+        OpThrow::DynamicDrop => {
+            for name in cx.vtables()?.drops.clone() {
+                enqueue_callee(name, visited, queue);
             }
+            Ok(())
         }
-        _ => Ok(()),
+        OpThrow::VirtualCall { slot } => {
+            let targets = cx
+                .vtables()?
+                .methods
+                .get(&slot)
+                .ok_or_else(|| format!("unbounded virtual call at slot {slot}"))?
+                .clone();
+            for name in targets {
+                enqueue_callee(name, visited, queue);
+            }
+            Ok(())
+        }
+        OpThrow::IndirectCall { signature } => {
+            let indirect = cx.indirect()?;
+            let targets = indirect
+                .scan
+                .fn_pointer_targets
+                .get(&signature)
+                .ok_or_else(|| {
+                    format!("unbounded indirect call for signature ty#{}", signature.0)
+                })?;
+            let mut names = indirect.static_fn_refs.clone();
+            for item_id in indirect.scan.named.iter().chain(targets.iter()) {
+                let item_names = indirect
+                    .by_item
+                    .get(item_id)
+                    .ok_or_else(|| format!("indirect target {item_id:?} has no JIR item"))?;
+                names.extend(item_names.iter().cloned());
+            }
+            for name in names {
+                enqueue_callee(name, visited, queue);
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2313,12 +2194,13 @@ fn check_op_no_throw(
 mod tests {
     use super::*;
     use crate::jir::origin::CallerLocation;
-    use crate::jir::repr::FuncBuilder;
-    use crate::jir::semantic::{AbiSignature, Signature};
+    use crate::jir::repr::{FuncBuilder, RAssertMessage};
+    use crate::jir::semantic::{AbiSignature, DropGlue, HostPayload, Signature};
     use crate::jir::types::{
         IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
     };
     use crate::jir::OriginId;
+    use crate::opt::prune_invoke::is_non_throwing_sysroot_shim_member;
 
     const I32: TypeId = TypeId(1);
 
@@ -3103,6 +2985,161 @@ mod tests {
                         role: "dominating fact",
                         cond,
                     } if cond == cond_b
+                )
+        ));
+    }
+
+    #[test]
+    fn numeric_bounds_witness_cross_checks_concrete_const_operands() {
+        let mut tbl = TypeTable::new();
+        const U32: TypeId = TypeId(102);
+        tbl.insert(TypeDescriptor {
+            id: U32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: U32,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 57,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![U32, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let p_idx = b.param(U32, OriginId(0));
+        let p_len = b.param(U32, OriginId(0));
+        let c3 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+            U32,
+            OriginId(0),
+        );
+        let c4 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+            U32,
+            OriginId(0),
+        );
+        let c4_copy = b.op(entry, OpKind::Copy(c4), U32, OriginId(0));
+        let c8 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+            U32,
+            OriginId(0),
+        );
+        let c10 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+            U32,
+            OriginId(0),
+        );
+        let c10_copy = b.op(entry, OpKind::Copy(c10), U32, OriginId(0));
+        b.terminate(entry, RTerm::Return(Some(p_idx)));
+        let func = b.finish();
+
+        let mk = |index, length, index_hi, length_lo| {
+            [Witness::BoundsRemoved {
+                block: entry,
+                index,
+                length,
+                fact: BoundsFact::Numeric {
+                    index_hi,
+                    length_lo,
+                },
+            }]
+        };
+
+        // Valid exact and conservative bounds against concrete Const operands.
+        assert!(check_all(&mk(c3, c8, 3, 8), &func, &tbl).is_ok());
+        assert!(check_all(&mk(c3, c8, 5, 6), &func, &tbl).is_ok());
+        // Valid non-constant range-inferred bounds are never false-rejected.
+        assert!(check_all(&mk(p_idx, p_len, 3, 8), &func, &tbl).is_ok());
+        assert!(check_all(&mk(c3, p_len, 3, 8), &func, &tbl).is_ok());
+        assert!(check_all(&mk(p_idx, c8, 3, 8), &func, &tbl).is_ok());
+
+        // Forged `Numeric` witness claiming `index_hi = 3` when concrete `index = 10` (direct + Copy).
+        for idx in [c10, c10_copy] {
+            let err = check_all(&mk(idx, c8, 3, 8), &func, &tbl)
+                .expect_err("forged index_hi below concrete Const index must be rejected");
+            assert!(matches!(
+                err,
+                WitnessError::Witness { cause, .. }
+                    if matches!(
+                        *cause,
+                        WitnessError::NumericIndexConstExceedsBound {
+                            actual: 10,
+                            index_hi: 3,
+                        }
+                    )
+            ));
+        }
+
+        // Forged `Numeric` witness claiming `length_lo = 8` when concrete `length = 4` (direct + Copy).
+        for len in [c4, c4_copy] {
+            let err = check_all(&mk(c3, len, 3, 8), &func, &tbl)
+                .expect_err("forged length_lo above concrete Const length must be rejected");
+            assert!(matches!(
+                err,
+                WitnessError::Witness { cause, .. }
+                    if matches!(
+                        *cause,
+                        WitnessError::NumericLengthConstBelowBound {
+                            actual: 4,
+                            length_lo: 8,
+                        }
+                    )
+            ));
+        }
+
+        // Invalid ordering (`index_hi >= length_lo`) remains rejected.
+        let err = check_all(&mk(c3, c8, 8, 8), &func, &tbl)
+            .expect_err("index_hi == length_lo must be rejected");
+        assert!(matches!(
+            err,
+            WitnessError::Witness { cause, .. }
+                if matches!(
+                    *cause,
+                    WitnessError::NumericBoundInvalid {
+                        index_hi: 8,
+                        length_lo: 8,
+                    }
                 )
         ));
     }

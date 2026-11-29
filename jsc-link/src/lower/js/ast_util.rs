@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use rcgjs_object::jsast::{
-    self, try_walk_expr, walk_block_mut, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut,
-    ArrowBody, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut,
+    self, try_walk_expr, try_walk_stmt, walk_block_mut, walk_expr, walk_expr_mut, walk_stmt,
+    walk_stmt_mut, ArrowBody, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut,
 };
 
 /// JavaScript TypedArray constructors indexed by `TypedArrayKind as usize`.
@@ -23,6 +23,10 @@ pub const TA_CTORS: [&str; 8] = [
 /// Short TypedArray helper suffixes indexed by `TypedArrayKind as usize`.
 pub const TA_SUFFIXES: [&str; 8] = ["u8", "i8", "u16", "i16", "u32", "i32", "f32", "f64"];
 
+// =================================================================================================
+// Literal, atom, and callee predicates
+// =================================================================================================
+
 /// Whether `expr` is a simple atomic value (identifier or primitive literal) that is free and
 /// side-effect-free to re-read.
 pub fn is_simple_atom(expr: &Expr) -> bool {
@@ -39,14 +43,48 @@ pub fn is_simple_atom(expr: &Expr) -> bool {
     )
 }
 
-/// Whether `expr` is a numeric literal equal to `0` (`0` or `RawNum("0")`).
+/// Whether `expr` is a pure atomic value or negated numeric literal (e.g. `-1`, represented as
+/// `Unary(Neg, Num)`), safe to re-read without side effects or hidden identifier dependencies.
+pub fn is_pure_atom(expr: &Expr) -> bool {
+    is_simple_atom(expr)
+        || matches!(
+            expr,
+            Expr::Unary(UnOp::Neg, inner) if matches!(inner.as_ref(), Expr::Num(_) | Expr::RawNum(_))
+        )
+}
+
+/// Whether `expr` is a numeric literal equal to `0` (`+0`, `-0`, or `RawNum("0")`).
 pub fn is_zero_num(expr: &Expr) -> bool {
     matches!(expr, Expr::Num(n) if *n == 0.0) || matches!(expr, Expr::RawNum(s) if s == "0")
+}
+
+/// Whether `expr` is a positive zero literal (`+0`, rejecting `-0.0`, or `RawNum("0")`).
+///
+/// Unlike [`is_zero_num`], this rejects `-0.0`, which is required for IEEE-754-exact
+/// simplifications such as `0 + x`, `0 - x`, and index offset folding.
+pub fn is_pos_zero(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(n) => *n == 0.0 && !n.is_sign_negative(),
+        Expr::RawNum(s) => s == "0",
+        _ => false,
+    }
 }
 
 /// Whether `expr` is a numeric literal equal to `1` (`1` or `RawNum("1")`).
 pub fn is_one_num(expr: &Expr) -> bool {
     matches!(expr, Expr::Num(n) if *n == 1.0) || matches!(expr, Expr::RawNum(s) if s == "1")
+}
+
+/// If `expr` is a numeric `f64` literal (optionally negated via unary `-`), returns its value.
+pub fn exact_f64_lit(expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Num(n) => Some(*n),
+        Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
+            Expr::Num(n) => Some(-*n),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// If `expr` is an exact IEEE-754 safe integer literal (`-(2^53 - 1)..=(2^53 - 1)`),
@@ -93,6 +131,21 @@ pub fn exact_u32(expr: &Expr) -> Option<u32> {
     exact_int_lit(expr).and_then(|v| u32::try_from(v).ok())
 }
 
+/// If `expr` is an exact 32-bit integer literal (signed or unsigned), returns its two's-complement
+/// `i32` bit pattern.
+pub fn to_i32_bits(expr: &Expr) -> Option<i32> {
+    exact_i32(expr).or_else(|| exact_u32(expr).map(|u| u as i32))
+}
+
+/// Builds a canonical JS numeric literal expression for `v` (using unary `-` for negative values).
+pub fn num_expr_i32(v: i32) -> Expr {
+    if v < 0 {
+        Expr::Unary(UnOp::Neg, Box::new(Expr::Num(-(v as f64))))
+    } else {
+        Expr::Num(v as f64)
+    }
+}
+
 /// If `expr` is an exact non-negative safe integer literal (`0..=2^53 - 1`), returns its `u64` value.
 pub fn exact_u64(expr: &Expr) -> Option<u64> {
     exact_int_lit(expr).and_then(|v| u64::try_from(v).ok())
@@ -101,6 +154,17 @@ pub fn exact_u64(expr: &Expr) -> Option<u64> {
 /// If `expr` is an exact byte literal (`0..=255`), returns its `u8` value.
 pub fn exact_u8(expr: &Expr) -> Option<u8> {
     exact_int_lit(expr).and_then(|v| u8::try_from(v).ok())
+}
+
+/// If `expr` is `<ident>.<prop>` matching `prop`, returns `Some(ident)`.
+pub fn ident_member<'a>(expr: &'a Expr, prop: &str) -> Option<&'a str> {
+    match expr {
+        Expr::Member(obj, p) if p == prop => match obj.as_ref() {
+            Expr::Ident(name) => Some(name.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// If `callee` is `__rt.<method>`, returns `Some(method)`.
@@ -121,10 +185,48 @@ pub fn rt_call(expr: &Expr) -> Option<(&str, &[Expr])> {
     Some((rt_member(callee)?, args.as_slice()))
 }
 
+/// If `callee` is `Math.<method>`, returns `Some(method)`.
+pub fn math_member(callee: &Expr) -> Option<&str> {
+    match callee {
+        Expr::Member(obj, method) if matches!(obj.as_ref(), Expr::Ident(m) if m == "Math") => {
+            Some(method.as_str())
+        }
+        _ => None,
+    }
+}
+
+/// If `expr` is `Math.<method>(args...)`, returns `Some((method, args))`.
+pub fn math_call(expr: &Expr) -> Option<(&str, &[Expr])> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    Some((math_member(callee)?, args.as_slice()))
+}
+
+/// Whether `callee` is a side-effect-free `Math.{imul, clz32, abs, min, max}` builtin.
+pub fn is_pure_math_callee(callee: &Expr) -> bool {
+    matches!(
+        math_member(callee),
+        Some("imul" | "clz32" | "abs" | "min" | "max")
+    )
+}
+
 /// Whether `callee` names a Rust `core::panicking::*` diverging helper.
 pub fn is_panic_callee(callee: &Expr) -> bool {
     matches!(callee, Expr::Ident(name) if name.starts_with("core$panicking$"))
 }
+
+/// Logically negates a boolean condition, unwrapping an outer `!` when present.
+pub fn negate_bool_expr(expr: &Expr) -> Expr {
+    match expr {
+        Expr::Unary(UnOp::Not, inner) => (**inner).clone(),
+        other => Expr::Unary(UnOp::Not, Box::new(other.clone())),
+    }
+}
+
+// =================================================================================================
+// Structural & side-effect queries
+// =================================================================================================
 
 /// Whether `expr` mentions identifier `target` (conservatively `true` for `Expr::Raw`).
 pub fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
@@ -133,6 +235,46 @@ pub fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
         Expr::Raw(_) => true,
         _ => false,
     })
+}
+
+/// Whether `expr` mentions any identifier in `set` outside nested `Expr::Arrow` bodies
+/// (conservatively `true` for `Expr::Raw`).
+pub fn expr_mentions_any_local_ident(expr: &Expr, set: &HashSet<String>) -> bool {
+    struct Finder<'a>(&'a HashSet<String>);
+    impl TryVisit for Finder<'_> {
+        type Break = ();
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Ident(id) if self.0.contains(id) => ControlFlow::Break(()),
+                Expr::Raw(_) => ControlFlow::Break(()),
+                Expr::Arrow(..) => ControlFlow::Continue(()),
+                _ => try_walk_expr(self, expr),
+            }
+        }
+    }
+    Finder(set).visit_expr(expr).is_break()
+}
+
+/// Whether `expr` writes `target` via assignment or compound assignment (conservatively `true` for
+/// `Expr::Raw`; skips writes shadowed inside nested `Expr::Arrow` / `Stmt::FunctionDecl`).
+pub fn expr_writes_ident(expr: &Expr, target: &str) -> bool {
+    let mut written = false;
+    let res = visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
+        if name == target && (!ctx.in_closure || !ctx.shadowed_in_closure) {
+            written = true;
+        }
+    });
+    written || res.has_raw
+}
+
+/// Whether `expr` reads `target` (excluding plain assignment LHS `target = ...`).
+pub fn expr_reads_ident(expr: &Expr, target: &str) -> bool {
+    count_ident_reads_expr(expr, target) > 0
+}
+
+/// Whether `stmts` reads `target` (excluding plain assignment LHS `target = ...`).
+pub fn stmts_read_ident(stmts: &[Stmt], target: &str) -> bool {
+    count_ident_reads_stmts(stmts, target) > 0
 }
 
 /// Whether evaluating `expr` directly invokes a call, constructor (`new`), or verbatim JS fragment.
@@ -166,13 +308,7 @@ pub fn expr_has_side_effect(expr: &Expr) -> bool {
                     ControlFlow::Break(())
                 }
                 Expr::Call(callee, args) => {
-                    let is_pure_math = matches!(
-                        callee.as_ref(),
-                        Expr::Member(obj, prop)
-                            if matches!(obj.as_ref(), Expr::Ident(m) if m == "Math")
-                                && matches!(prop.as_str(), "imul" | "clz32" | "abs" | "min" | "max")
-                    );
-                    if !is_pure_math {
+                    if !is_pure_math_callee(callee) {
                         return ControlFlow::Break(());
                     }
                     for arg in args {
@@ -191,6 +327,54 @@ pub fn expr_has_side_effect(expr: &Expr) -> bool {
 /// Inverse of [`expr_has_side_effect`].
 pub fn is_side_effect_free_expr(expr: &Expr) -> bool {
     !expr_has_side_effect(expr)
+}
+
+/// Returns `true` if any statement in `stmts` (outside nested `Stmt::FunctionDecl` bodies and
+/// expressions) satisfies `pred`. `pred` is tested on `Stmt::FunctionDecl` itself before skipping
+/// its body.
+pub fn any_local_stmt(stmts: &[Stmt], pred: impl Fn(&Stmt) -> bool) -> bool {
+    struct Finder<F>(F);
+    impl<F: Fn(&Stmt) -> bool> TryVisit for Finder<F> {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+            if (self.0)(stmt) {
+                return ControlFlow::Break(());
+            }
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return ControlFlow::Continue(());
+            }
+            try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, _: &Expr) -> ControlFlow<()> {
+            ControlFlow::Continue(())
+        }
+    }
+    Finder(pred).visit_stmts(stmts).is_break()
+}
+
+/// Returns `true` if any expression in `stmts` outside nested `Stmt::FunctionDecl` and
+/// `Expr::Arrow` bodies satisfies `pred`.
+pub fn any_local_expr_in_stmts(stmts: &[Stmt], pred: impl Fn(&Expr) -> bool) -> bool {
+    struct Finder<F>(F);
+    impl<F: Fn(&Expr) -> bool> TryVisit for Finder<F> {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return ControlFlow::Continue(());
+            }
+            try_walk_stmt(self, stmt)
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if matches!(expr, Expr::Arrow(..)) {
+                return ControlFlow::Continue(());
+            }
+            if (self.0)(expr) {
+                return ControlFlow::Break(());
+            }
+            try_walk_expr(self, expr)
+        }
+    }
+    Finder(pred).visit_stmts(stmts).is_break()
 }
 
 /// Whether `stmts` contains an unlabeled `break;` targeting the immediately enclosing `switch`.
@@ -306,6 +490,103 @@ pub fn stmts_definitely_exit(stmts: &[Stmt]) -> bool {
     false
 }
 
+// =================================================================================================
+// Local declaration & fresh-name helpers
+// =================================================================================================
+
+/// Collects leading top-level `let`/`lets`/`const` declarations in `stmts` (recording uninitialized
+/// `let`s in `uninit_locals`), stopping at the first non-declaration statement.
+pub fn collect_top_locals(
+    stmts: &[Stmt],
+    all_locals: &mut HashSet<String>,
+    uninit_locals: &mut HashSet<String>,
+) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Let(n, init) => {
+                all_locals.insert(n.clone());
+                if init.is_none() {
+                    uninit_locals.insert(n.clone());
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    all_locals.insert(n.clone());
+                    if init.is_none() {
+                        uninit_locals.insert(n.clone());
+                    }
+                }
+            }
+            Stmt::Const(n, _) => {
+                all_locals.insert(n.clone());
+            }
+            _ => break,
+        }
+    }
+}
+
+/// Collects `(all_locals, uninit_locals)` for a function with `params` and `body`.
+pub fn collect_fn_locals(params: &[String], body: &[Stmt]) -> (HashSet<String>, HashSet<String>) {
+    let mut local_names: HashSet<String> = params.iter().cloned().collect();
+    let mut uninit_locals: HashSet<String> = HashSet::new();
+    collect_top_locals(body, &mut local_names, &mut uninit_locals);
+    (local_names, uninit_locals)
+}
+
+/// Allocates a fresh uninitialized local named `{prefix}{n}` (probing from `0`), registering it in
+/// `local_names` and appending `(name, None)` to `extra_decls`.
+pub fn alloc_fresh_local(
+    local_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+    prefix: &str,
+) -> String {
+    let mut counter = 0usize;
+    alloc_fresh_local_from(local_names, extra_decls, prefix, &mut counter)
+}
+
+/// Like [`alloc_fresh_local`], continuing from and advancing `counter` across repeated allocations.
+pub fn alloc_fresh_local_from(
+    local_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+    prefix: &str,
+    counter: &mut usize,
+) -> String {
+    loop {
+        let name = format!("{prefix}{}", *counter);
+        *counter += 1;
+        if local_names.insert(name.clone()) {
+            extra_decls.push((name.clone(), None));
+            return name;
+        }
+    }
+}
+
+/// Appends directly declared block-scoped binding names from `stmts` into `out` (mirroring JS
+/// lexical block declaration hoisting for `let`, `const`, and `function`).
+fn collect_direct_block_decls(stmts: &[Stmt], out: &mut Vec<String>) {
+    fn declare_stmt(stmt: &Stmt, out: &mut Vec<String>) {
+        match stmt {
+            Stmt::Let(n, _) | Stmt::Const(n, _) | Stmt::FunctionDecl { name: n, .. } => {
+                out.push(n.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (n, _) in decls {
+                    out.push(n.clone());
+                }
+            }
+            Stmt::Labeled(_, inner) => declare_stmt(inner, out),
+            _ => {}
+        }
+    }
+    for stmt in stmts {
+        declare_stmt(stmt, out);
+    }
+}
+
+// =================================================================================================
+// Whole-function safety & closure-aware scanners
+// =================================================================================================
+
 /// Whole-function safety and scope-shadowing scan shared by post-lowering passes.
 ///
 /// Detects verbatim JavaScript (`Stmt::Raw` or `Expr::Raw` anywhere, including inside closures),
@@ -322,6 +603,17 @@ pub struct FunctionSafetyScan {
     pub used_outside_nested: HashSet<String>,
 }
 
+impl FunctionSafetyScan {
+    fn record_decl(&mut self, name: &str) {
+        if self.in_nested {
+            self.disqualified.insert(name.to_owned());
+        } else {
+            *self.decl_counts.entry(name.to_owned()).or_default() += 1;
+            self.declared.insert(name.to_owned());
+        }
+    }
+}
+
 impl Visit for FunctionSafetyScan {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         if self.has_raw {
@@ -330,22 +622,12 @@ impl Visit for FunctionSafetyScan {
         match stmt {
             Stmt::Raw(_) => self.has_raw = true,
             Stmt::Let(n, _) | Stmt::Const(n, _) => {
-                if self.in_nested {
-                    self.disqualified.insert(n.clone());
-                } else {
-                    *self.decl_counts.entry(n.clone()).or_default() += 1;
-                    self.declared.insert(n.clone());
-                }
+                self.record_decl(n);
                 walk_stmt(self, stmt);
             }
             Stmt::Lets(decls) => {
                 for (n, _) in decls {
-                    if self.in_nested {
-                        self.disqualified.insert(n.clone());
-                    } else {
-                        *self.decl_counts.entry(n.clone()).or_default() += 1;
-                        self.declared.insert(n.clone());
-                    }
+                    self.record_decl(n);
                 }
                 walk_stmt(self, stmt);
             }
@@ -390,6 +672,943 @@ impl Visit for FunctionSafetyScan {
     }
 }
 
+/// Controls how closure-aware scanners treat parameters and inner lexical declarations inside
+/// nested `Expr::Arrow` and `Stmt::FunctionDecl` scopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosureShadowMode {
+    /// Conservatively treat any matching identifier or binding inside a nested closure as
+    /// referencing the outer name, even when shadowed by a closure parameter or inner binding.
+    Conservative,
+    /// Respect JavaScript lexical scoping inside nested closures: arrow/function parameters,
+    /// `catch` bindings, and inner `let`/`const`/`function` declarations shadow outer names.
+    RespectShadowing,
+}
+
+/// Controls how local-write scans handle nested `Expr::Arrow` and `Stmt::FunctionDecl` bodies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosureWritePolicy {
+    /// Descend into nested closures, reporting each write with its [`LocalWriteCtx`].
+    IncludeFree,
+    /// Do not descend into nested `Expr::Arrow` or `Stmt::FunctionDecl` bodies.
+    Ignore,
+}
+
+/// Parameterizes [`visit_local_writes_stmts_with`] and [`collect_written_idents_stmts_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteScanMode {
+    /// Skip `if` branches proven to unconditionally diverge ([`stmts_definitely_diverge`]),
+    /// automatically resetting to `false` inside `try { ... } catch { ... }`.
+    pub ignore_diverging_branches: bool,
+    /// How nested `Expr::Arrow` and `Stmt::FunctionDecl` bodies are handled.
+    pub closures: ClosureWritePolicy,
+}
+
+impl WriteScanMode {
+    pub const ALL: Self = Self {
+        ignore_diverging_branches: false,
+        closures: ClosureWritePolicy::IncludeFree,
+    };
+    pub const NON_DIVERGING: Self = Self {
+        ignore_diverging_branches: true,
+        closures: ClosureWritePolicy::IncludeFree,
+    };
+    pub const LOCAL_ONLY: Self = Self {
+        ignore_diverging_branches: false,
+        closures: ClosureWritePolicy::Ignore,
+    };
+}
+
+/// Classification of a local write or binding observed by [`visit_local_writes_stmts_with`].
+#[derive(Clone, Copy, Debug)]
+pub enum LocalWrite<'a> {
+    Assign(&'a Expr),
+    CompoundAssign,
+    LetInit(&'a Expr),
+    LetUninit,
+    ConstInit(&'a Expr),
+    CatchBinding,
+    FunctionDecl,
+}
+
+/// Scope context delivered with each [`LocalWrite`] event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalWriteCtx {
+    pub in_closure: bool,
+    pub shadowed_in_closure: bool,
+}
+
+/// Summary returned by [`visit_local_writes_stmts_with`] / [`visit_local_writes_expr_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteScanResult {
+    pub has_raw: bool,
+}
+
+/// Shared JS lexical scope & closure tracker used by all closure-aware AST scanners.
+struct ClosureScope {
+    respect_shadowing: bool,
+    in_closure: bool,
+    shadowed: Vec<String>,
+}
+
+impl ClosureScope {
+    fn new(shadow: ClosureShadowMode) -> Self {
+        Self {
+            respect_shadowing: shadow == ClosureShadowMode::RespectShadowing,
+            in_closure: false,
+            shadowed: Vec::new(),
+        }
+    }
+
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.in_closure && self.respect_shadowing && self.shadowed.iter().any(|s| s == name)
+    }
+
+    fn push_block(&mut self, stmts: &[Stmt]) -> usize {
+        let mark = self.shadowed.len();
+        if self.in_closure && self.respect_shadowing {
+            collect_direct_block_decls(stmts, &mut self.shadowed);
+        }
+        mark
+    }
+
+    fn push_switch(&mut self, cases: &[jsast::SwitchCase]) -> usize {
+        let mark = self.shadowed.len();
+        if self.in_closure && self.respect_shadowing {
+            for case in cases {
+                collect_direct_block_decls(&case.body, &mut self.shadowed);
+            }
+        }
+        mark
+    }
+
+    fn push_catch(&mut self, binding: &str) -> usize {
+        let mark = self.shadowed.len();
+        if self.in_closure && self.respect_shadowing {
+            self.shadowed.push(binding.to_owned());
+        }
+        mark
+    }
+
+    fn enter_closure(&mut self, params: &[String]) -> (bool, usize) {
+        let prev = (self.in_closure, self.shadowed.len());
+        self.in_closure = true;
+        if self.respect_shadowing {
+            self.shadowed.extend(params.iter().cloned());
+        }
+        prev
+    }
+
+    fn leave_closure(&mut self, (prev_cl, mark): (bool, usize)) {
+        self.shadowed.truncate(mark);
+        self.in_closure = prev_cl;
+    }
+
+    fn pop(&mut self, mark: usize) {
+        self.shadowed.truncate(mark);
+    }
+}
+
+struct LocalWriteScanner<F> {
+    mode: WriteScanMode,
+    scope: ClosureScope,
+    ignore_diverging: bool,
+    has_raw: bool,
+    on_write: F,
+}
+
+impl<F: FnMut(&str, LocalWrite<'_>, LocalWriteCtx)> LocalWriteScanner<F> {
+    fn new(mode: WriteScanMode, on_write: F) -> Self {
+        Self {
+            mode,
+            scope: ClosureScope::new(ClosureShadowMode::RespectShadowing),
+            ignore_diverging: mode.ignore_diverging_branches,
+            has_raw: false,
+            on_write,
+        }
+    }
+
+    fn emit(&mut self, name: &str, kind: LocalWrite<'_>) {
+        (self.on_write)(
+            name,
+            kind,
+            LocalWriteCtx {
+                in_closure: self.scope.in_closure,
+                shadowed_in_closure: self.scope.is_shadowed(name),
+            },
+        );
+    }
+
+    fn visit_let_decl(&mut self, name: &str, init: &Option<Expr>) {
+        if let Some(e) = init {
+            self.emit(name, LocalWrite::LetInit(e));
+            self.visit_expr(e);
+        } else {
+            self.emit(name, LocalWrite::LetUninit);
+        }
+    }
+
+    fn enter_closure(&mut self, params: &[String], body: impl FnOnce(&mut Self)) {
+        if self.mode.closures == ClosureWritePolicy::Ignore {
+            return;
+        }
+        let prev_div = self.ignore_diverging;
+        let saved = self.scope.enter_closure(params);
+        self.ignore_diverging = false;
+        body(self);
+        self.scope.leave_closure(saved);
+        self.ignore_diverging = prev_div;
+    }
+}
+
+impl<F: FnMut(&str, LocalWrite<'_>, LocalWriteCtx)> Visit for LocalWriteScanner<F> {
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        let mark = self.scope.push_block(stmts);
+        for stmt in stmts {
+            self.visit_stmt(stmt);
+        }
+        self.scope.pop(mark);
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Raw(_) => self.has_raw = true,
+            Stmt::Let(n, init) => self.visit_let_decl(n, init),
+            Stmt::Const(n, e) => {
+                self.emit(n, LocalWrite::ConstInit(e));
+                self.visit_expr(e);
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    self.visit_let_decl(n, init);
+                }
+            }
+            Stmt::If(c, t, e) if self.ignore_diverging => {
+                self.visit_expr(c);
+                if !stmts_definitely_diverge(t) {
+                    self.visit_stmts(t);
+                }
+                if let Some(el) = e.as_deref().filter(|el| !stmts_definitely_diverge(el)) {
+                    self.visit_stmts(el);
+                }
+            }
+            Stmt::Switch(disc, cases) if self.scope.in_closure => {
+                self.visit_expr(disc);
+                let mark = self.scope.push_switch(cases);
+                for case in cases {
+                    for test in &case.tests {
+                        self.visit_expr(test);
+                    }
+                    for s in &case.body {
+                        self.visit_stmt(s);
+                    }
+                }
+                self.scope.pop(mark);
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                (self.on_write)(
+                    binding,
+                    LocalWrite::CatchBinding,
+                    LocalWriteCtx {
+                        in_closure: self.scope.in_closure,
+                        shadowed_in_closure: self.scope.in_closure,
+                    },
+                );
+                let prev_div = self.ignore_diverging;
+                self.ignore_diverging = false;
+                self.visit_stmts(body);
+                let mark = self.scope.push_catch(binding);
+                self.visit_stmts(handler);
+                self.scope.pop(mark);
+                self.ignore_diverging = prev_div;
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                self.emit(name, LocalWrite::FunctionDecl);
+                self.enter_closure(params, |s| s.visit_stmts(body));
+            }
+            _ => walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Raw(_) => self.has_raw = true,
+            Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    let kind = if matches!(expr, Expr::Assign(..)) {
+                        LocalWrite::Assign(rhs)
+                    } else {
+                        LocalWrite::CompoundAssign
+                    };
+                    self.emit(id, kind);
+                } else {
+                    self.visit_expr(lhs);
+                }
+                self.visit_expr(rhs);
+            }
+            Expr::Arrow(params, body) => self.enter_closure(params, |s| match body {
+                ArrowBody::Expr(e) => s.visit_expr(e),
+                ArrowBody::Block(stmts) => s.visit_stmts(stmts),
+            }),
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// Visits every local write and binding inside `expr` under `mode`.
+pub fn visit_local_writes_expr_with(
+    expr: &Expr,
+    mode: WriteScanMode,
+    on_write: impl FnMut(&str, LocalWrite<'_>, LocalWriteCtx),
+) -> WriteScanResult {
+    let mut scan = LocalWriteScanner::new(mode, on_write);
+    scan.visit_expr(expr);
+    WriteScanResult {
+        has_raw: scan.has_raw,
+    }
+}
+
+/// Visits every local write and binding inside `stmts` under `mode`.
+pub fn visit_local_writes_stmts_with(
+    stmts: &[Stmt],
+    mode: WriteScanMode,
+    on_write: impl FnMut(&str, LocalWrite<'_>, LocalWriteCtx),
+) -> WriteScanResult {
+    let mut scan = LocalWriteScanner::new(mode, on_write);
+    scan.visit_stmts(stmts);
+    WriteScanResult {
+        has_raw: scan.has_raw,
+    }
+}
+
+/// Visits every local write and binding inside `stmts` (with [`WriteScanMode::ALL`]).
+pub fn visit_local_writes_stmts(
+    stmts: &[Stmt],
+    on_write: impl FnMut(&str, LocalWrite<'_>, LocalWriteCtx),
+) -> WriteScanResult {
+    visit_local_writes_stmts_with(stmts, WriteScanMode::ALL, on_write)
+}
+
+/// Collects every identifier written (assigned, compound-assigned, declared, or catch-bound)
+/// inside `expr`, including free outer writes inside nested closures.
+pub fn collect_written_idents_expr(expr: &Expr, out: &mut HashSet<String>) -> WriteScanResult {
+    visit_local_writes_expr_with(expr, WriteScanMode::ALL, |name, _kind, ctx| {
+        if !ctx.in_closure || !ctx.shadowed_in_closure {
+            out.insert(name.to_owned());
+        }
+    })
+}
+
+/// Collects every identifier written inside `stmt`.
+pub fn collect_written_idents_stmt(stmt: &Stmt, out: &mut HashSet<String>) -> WriteScanResult {
+    collect_written_idents_stmts_with(std::slice::from_ref(stmt), out, WriteScanMode::ALL)
+}
+
+/// Collects every identifier written inside `stmts`.
+pub fn collect_written_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) -> WriteScanResult {
+    collect_written_idents_stmts_with(stmts, out, WriteScanMode::ALL)
+}
+
+/// Like [`collect_written_idents_stmts`], parameterized by [`WriteScanMode`].
+pub fn collect_written_idents_stmts_with(
+    stmts: &[Stmt],
+    out: &mut HashSet<String>,
+    mode: WriteScanMode,
+) -> WriteScanResult {
+    visit_local_writes_stmts_with(stmts, mode, |name, _kind, ctx| {
+        if !ctx.in_closure || !ctx.shadowed_in_closure {
+            out.insert(name.to_owned());
+        }
+    })
+}
+
+// =================================================================================================
+// Closure-aware read/write usage & mention/read counters
+// =================================================================================================
+
+/// Per-identifier read/write/closure/shadowing counts produced by [`scan_local_rw_usage`].
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalRwUsage {
+    /// Initialized writes (`x = rhs`, `x op= rhs`, `let x = init`, `const x = init`).
+    /// Uninitialized `let x;` declarations are NOT counted as writes.
+    pub writes: usize,
+    /// Read occurrences (`Expr::Ident(x)`, including `x op= rhs`, excluding plain `x = rhs` LHS).
+    pub reads: usize,
+    /// `true` if `x` is referenced, written, or bound inside a nested `Arrow` or `FunctionDecl`.
+    pub in_closure: bool,
+    /// `true` if `x` is shadowed by a `catch (x)`, nested `function x`, or arrow/function param.
+    pub shadowed: bool,
+}
+
+/// Result of [`scan_local_rw_usage`].
+#[derive(Default, Debug)]
+pub struct LocalRwSummary {
+    pub usage: HashMap<String, LocalRwUsage>,
+    pub has_raw: bool,
+}
+
+/// Scans `stmts` in a single pass, collecting per-identifier read counts, initialized-write
+/// counts, closure capture flags, shadowing flags, and raw-JS presence.
+pub fn scan_local_rw_usage(stmts: &[Stmt], filter: Option<&HashSet<String>>) -> LocalRwSummary {
+    struct Scan<'a> {
+        filter: Option<&'a HashSet<String>>,
+        summary: LocalRwSummary,
+        in_closure: bool,
+    }
+    impl Scan<'_> {
+        fn entry(&mut self, name: &str) -> Option<&mut LocalRwUsage> {
+            self.filter
+                .is_none_or(|f| f.contains(name))
+                .then(|| self.summary.usage.entry(name.to_owned()).or_default())
+        }
+        fn note_write(&mut self, name: &str) {
+            let in_cl = self.in_closure;
+            if let Some(u) = self.entry(name) {
+                u.writes += 1;
+                u.in_closure |= in_cl;
+            }
+        }
+        fn note_shadow(&mut self, name: &str, in_cl: bool) {
+            if let Some(u) = self.entry(name) {
+                u.shadowed = true;
+                u.in_closure |= in_cl;
+            }
+        }
+        fn enter_closure(&mut self, params: &[String], body: impl FnOnce(&mut Self)) {
+            for p in params {
+                self.note_shadow(p, true);
+            }
+            let prev = self.in_closure;
+            self.in_closure = true;
+            body(self);
+            self.in_closure = prev;
+        }
+    }
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Raw(_) => self.summary.has_raw = true,
+                Stmt::Let(n, Some(e)) | Stmt::Const(n, e) => {
+                    self.note_write(n);
+                    self.visit_expr(e);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(e) = init {
+                            self.note_write(n);
+                            self.visit_expr(e);
+                        }
+                    }
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    self.note_shadow(binding, self.in_closure);
+                    self.visit_stmts(body);
+                    self.visit_stmts(handler);
+                }
+                Stmt::FunctionDecl { name, params, body } => {
+                    self.note_shadow(name, self.in_closure);
+                    self.enter_closure(params, |s| s.visit_stmts(body));
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Raw(_) => self.summary.has_raw = true,
+                Expr::Ident(n) => {
+                    let in_cl = self.in_closure;
+                    if let Some(u) = self.entry(n) {
+                        u.reads += 1;
+                        u.in_closure |= in_cl;
+                    }
+                }
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let Expr::Ident(n) = lhs.as_ref() {
+                        let in_cl = self.in_closure;
+                        let is_compound = matches!(expr, Expr::CompoundAssign(..));
+                        if let Some(u) = self.entry(n) {
+                            u.writes += 1;
+                            if is_compound {
+                                u.reads += 1;
+                            }
+                            u.in_closure |= in_cl;
+                        }
+                    } else {
+                        self.visit_expr(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Arrow(params, body) => self.enter_closure(params, |s| match body {
+                    ArrowBody::Expr(e) => s.visit_expr(e),
+                    ArrowBody::Block(stmts) => s.visit_stmts(stmts),
+                }),
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut scan = Scan {
+        filter,
+        summary: LocalRwSummary::default(),
+        in_closure: false,
+    };
+    scan.visit_stmts(stmts);
+    scan.summary
+}
+
+struct IdentReadVisitor<F>(F);
+
+impl<F: FnMut(&str)> Visit for IdentReadVisitor<F> {
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Ident(id) => (self.0)(id),
+            Expr::Assign(lhs, rhs) => {
+                if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+                    self.visit_expr(lhs);
+                }
+                self.visit_expr(rhs);
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// Counts reads of `target` in `expr` (excluding plain assignment LHS `target = ...`).
+pub fn count_ident_reads_expr(expr: &Expr, target: &str) -> usize {
+    let mut count = 0usize;
+    IdentReadVisitor(|id: &str| count += usize::from(id == target)).visit_expr(expr);
+    count
+}
+
+/// Counts reads of `target` in `stmts` (excluding plain assignment LHS `target = ...`).
+pub fn count_ident_reads_stmts(stmts: &[Stmt], target: &str) -> usize {
+    let mut count = 0usize;
+    IdentReadVisitor(|id: &str| count += usize::from(id == target)).visit_stmts(stmts);
+    count
+}
+
+/// Tallies read occurrences of every identifier in `stmt` (excluding plain assignment LHS).
+pub fn tally_ident_reads_stmt(stmt: &Stmt, counts: &mut HashMap<String, usize>) {
+    IdentReadVisitor(|id: &str| *counts.entry(id.to_owned()).or_insert(0) += 1).visit_stmt(stmt);
+}
+
+/// Tallies read occurrences of every identifier in `stmts` (excluding plain assignment LHS).
+pub fn tally_ident_reads_stmts(stmts: &[Stmt]) -> HashMap<String, usize> {
+    let mut counts = HashMap::new();
+    IdentReadVisitor(|id: &str| *counts.entry(id.to_owned()).or_insert(0) += 1).visit_stmts(stmts);
+    counts
+}
+
+/// Counts total `Expr::Ident(target)` mentions across `stmts` (both reads and assignment LHS).
+pub fn count_ident_mentions(stmts: &[Stmt], target: &str) -> usize {
+    let mut n = 0usize;
+    for stmt in stmts {
+        jsast::visit_idents(stmt, &mut |id| {
+            if id == target {
+                n += 1;
+            }
+        });
+    }
+    n
+}
+
+/// Tallies total `Expr::Ident` mentions across `stmts` (both reads and assignment LHS).
+pub fn tally_ident_mentions(stmts: &[Stmt]) -> HashMap<String, usize> {
+    let mut mentions = HashMap::new();
+    for stmt in stmts {
+        jsast::visit_idents(stmt, &mut |name| {
+            *mentions.entry(name.to_owned()).or_default() += 1;
+        });
+    }
+    mentions
+}
+
+/// Like [`tally_ident_mentions`], recording only identifiers in `filter`.
+pub fn tally_ident_mentions_in(stmts: &[Stmt], filter: &HashSet<String>) -> HashMap<String, usize> {
+    let mut mentions = HashMap::new();
+    for stmt in stmts {
+        jsast::visit_idents(stmt, &mut |name| {
+            if filter.contains(name) {
+                *mentions.entry(name.to_owned()).or_default() += 1;
+            }
+        });
+    }
+    mentions
+}
+
+// =================================================================================================
+// Closure-capture scanners
+// =================================================================================================
+
+struct ClosureCaptureVisitor<F> {
+    scope: ClosureScope,
+    has_raw: bool,
+    on_ident: F,
+}
+
+impl<F: FnMut(&str) -> ControlFlow<()>> ClosureCaptureVisitor<F> {
+    fn new(shadow: ClosureShadowMode, on_ident: F) -> Self {
+        Self {
+            scope: ClosureScope::new(shadow),
+            has_raw: false,
+            on_ident,
+        }
+    }
+
+    fn enter_closure(
+        &mut self,
+        params: &[String],
+        body: impl FnOnce(&mut Self) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        let saved = self.scope.enter_closure(params);
+        let res = body(self);
+        self.scope.leave_closure(saved);
+        res
+    }
+}
+
+impl<F: FnMut(&str) -> ControlFlow<()>> TryVisit for ClosureCaptureVisitor<F> {
+    type Break = ();
+
+    fn visit_stmts(&mut self, stmts: &[Stmt]) -> ControlFlow<()> {
+        let mark = self.scope.push_block(stmts);
+        for stmt in stmts {
+            self.visit_stmt(stmt)?;
+        }
+        self.scope.pop(mark);
+        ControlFlow::Continue(())
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+        match stmt {
+            Stmt::Raw(_) => {
+                self.has_raw = true;
+                ControlFlow::Break(())
+            }
+            Stmt::Switch(disc, cases) if self.scope.in_closure && self.scope.respect_shadowing => {
+                self.visit_expr(disc)?;
+                let mark = self.scope.push_switch(cases);
+                for case in cases {
+                    for test in &case.tests {
+                        self.visit_expr(test)?;
+                    }
+                    for s in &case.body {
+                        self.visit_stmt(s)?;
+                    }
+                }
+                self.scope.pop(mark);
+                ControlFlow::Continue(())
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } if self.scope.in_closure && self.scope.respect_shadowing => {
+                self.visit_stmts(body)?;
+                let mark = self.scope.push_catch(binding);
+                let res = self.visit_stmts(handler);
+                self.scope.pop(mark);
+                res
+            }
+            Stmt::FunctionDecl { params, body, .. } => {
+                self.enter_closure(params, |s| s.visit_stmts(body))
+            }
+            _ => try_walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        match expr {
+            Expr::Raw(_) => {
+                self.has_raw = true;
+                ControlFlow::Break(())
+            }
+            Expr::Ident(n) if self.scope.in_closure && !self.scope.is_shadowed(n) => {
+                (self.on_ident)(n)
+            }
+            Expr::Arrow(params, body) => self.enter_closure(params, |s| match body {
+                ArrowBody::Expr(e) => s.visit_expr(e),
+                ArrowBody::Block(stmts) => s.visit_stmts(stmts),
+            }),
+            _ => try_walk_expr(self, expr),
+        }
+    }
+}
+
+/// Collects every local in `locals` referenced inside any nested `Expr::Arrow` or
+/// `Stmt::FunctionDecl` within `stmts`, parameterized by [`ClosureShadowMode`].
+/// Conservatively returns all of `locals` if verbatim JS (`Stmt::Raw` / `Expr::Raw`) is present.
+pub fn collect_closure_captured(
+    stmts: &[Stmt],
+    locals: &HashSet<String>,
+    shadow: ClosureShadowMode,
+) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let mut v = ClosureCaptureVisitor::new(shadow, |name| {
+        if locals.contains(name) {
+            out.insert(name.to_owned());
+        }
+        ControlFlow::Continue(())
+    });
+    let _ = v.visit_stmts(stmts);
+    if v.has_raw {
+        return locals.clone();
+    }
+    out
+}
+
+/// Collects every local in `locals` referenced inside any nested `Expr::Arrow` or
+/// `Stmt::FunctionDecl` within `stmts` (conservatively marking all `locals` on `Raw`).
+pub fn collect_closure_captured_btree(
+    stmts: &[Stmt],
+    locals: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let mut v = ClosureCaptureVisitor::new(ClosureShadowMode::Conservative, |name| {
+        if locals.contains(name) {
+            out.insert(name.to_owned());
+        }
+        ControlFlow::Continue(())
+    });
+    let _ = v.visit_stmts(stmts);
+    if v.has_raw {
+        out.extend(locals.iter().cloned());
+    }
+}
+
+// =================================================================================================
+// Policy-driven closure-aware local pattern scanner (shared by fn_opt passes)
+// =================================================================================================
+
+/// Outcome returned by [`LocalUsePolicy::match_expr`] and [`LocalUsePolicy::match_assign_lhs`].
+pub enum LocalUseMatch<'a> {
+    NoMatch,
+    Consumed,
+    ConsumedAndVisit(&'a Expr),
+}
+
+/// Policy hooks for [`scan_local_uses`], unifying closure-aware usage scanning across slot,
+/// slice-fat-pointer, string-fusion, and single-slot-array passes.
+pub trait LocalUsePolicy: Sized {
+    const SHADOW_MODE: ClosureShadowMode = ClosureShadowMode::Conservative;
+
+    fn on_stmt_write(&mut self, _name: &str, _rhs: &Expr) -> bool {
+        false
+    }
+    fn on_decl_binding(&mut self, _name: &str, _kind: LocalWrite<'_>, _in_closure: bool) {}
+    fn match_expr<'a>(&mut self, _expr: &'a Expr, _locals: &HashSet<String>) -> LocalUseMatch<'a> {
+        LocalUseMatch::NoMatch
+    }
+    fn match_assign_lhs<'a>(
+        &mut self,
+        _lhs: &'a Expr,
+        _locals: &HashSet<String>,
+    ) -> LocalUseMatch<'a> {
+        LocalUseMatch::NoMatch
+    }
+    fn on_other_use(&mut self, name: &str, in_closure: bool);
+    fn on_raw(&mut self) {}
+}
+
+/// Runs `policy` over `stmts` tracking candidate identifiers in `locals` with full closure and
+/// verbatim-JS awareness.
+pub fn scan_local_uses<P: LocalUsePolicy>(
+    stmts: &[Stmt],
+    locals: &HashSet<String>,
+    policy: &mut P,
+) {
+    struct Scanner<'a, P> {
+        locals: &'a HashSet<String>,
+        scope: ClosureScope,
+        policy: &'a mut P,
+    }
+    impl<P: LocalUsePolicy> Scanner<'_, P> {
+        fn tracks(&self, name: &str) -> bool {
+            self.locals.contains(name) && !self.scope.is_shadowed(name)
+        }
+        fn visit_let_decl(&mut self, name: &str, init: &Option<Expr>) {
+            if self.tracks(name) {
+                match init {
+                    Some(rhs) if !self.scope.in_closure && self.policy.on_stmt_write(name, rhs) => {
+                    }
+                    Some(rhs) => {
+                        self.policy.on_decl_binding(
+                            name,
+                            LocalWrite::LetInit(rhs),
+                            self.scope.in_closure,
+                        );
+                    }
+                    None => {
+                        self.policy.on_decl_binding(
+                            name,
+                            LocalWrite::LetUninit,
+                            self.scope.in_closure,
+                        );
+                    }
+                }
+            }
+            if let Some(rhs) = init {
+                self.visit_expr(rhs);
+            }
+        }
+        fn enter_closure(&mut self, params: &[String], body: impl FnOnce(&mut Self)) {
+            let saved = self.scope.enter_closure(params);
+            body(self);
+            self.scope.leave_closure(saved);
+        }
+        fn handle_match(&mut self, matched: LocalUseMatch<'_>) -> bool {
+            match matched {
+                LocalUseMatch::NoMatch => false,
+                LocalUseMatch::Consumed => true,
+                LocalUseMatch::ConsumedAndVisit(sub) => {
+                    self.visit_expr(sub);
+                    true
+                }
+            }
+        }
+    }
+    impl<P: LocalUsePolicy> Visit for Scanner<'_, P> {
+        fn visit_stmts(&mut self, stmts: &[Stmt]) {
+            let mark = self.scope.push_block(stmts);
+            for stmt in stmts {
+                self.visit_stmt(stmt);
+            }
+            self.scope.pop(mark);
+        }
+
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Raw(_) => self.policy.on_raw(),
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs))
+                    if !self.scope.in_closure
+                        && matches!(lhs.as_ref(), Expr::Ident(n) if self.tracks(n)) =>
+                {
+                    let Expr::Ident(name) = lhs.as_ref() else {
+                        unreachable!()
+                    };
+                    if self.policy.on_stmt_write(name, rhs) {
+                        self.visit_expr(rhs);
+                    } else {
+                        walk_stmt(self, stmt);
+                    }
+                }
+                Stmt::Let(name, init) => self.visit_let_decl(name, init),
+                Stmt::Const(name, rhs) => {
+                    if self.tracks(name) {
+                        self.policy.on_decl_binding(
+                            name,
+                            LocalWrite::ConstInit(rhs),
+                            self.scope.in_closure,
+                        );
+                    }
+                    self.visit_expr(rhs);
+                }
+                Stmt::Lets(decls) => {
+                    for (name, init) in decls {
+                        self.visit_let_decl(name, init);
+                    }
+                }
+                Stmt::Switch(disc, cases)
+                    if self.scope.in_closure && self.scope.respect_shadowing =>
+                {
+                    self.visit_expr(disc);
+                    let mark = self.scope.push_switch(cases);
+                    for case in cases {
+                        for test in &case.tests {
+                            self.visit_expr(test);
+                        }
+                        for s in &case.body {
+                            self.visit_stmt(s);
+                        }
+                    }
+                    self.scope.pop(mark);
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    if (!self.scope.in_closure || !self.scope.respect_shadowing)
+                        && self.tracks(binding)
+                    {
+                        self.policy.on_decl_binding(
+                            binding,
+                            LocalWrite::CatchBinding,
+                            self.scope.in_closure,
+                        );
+                    }
+                    self.visit_stmts(body);
+                    let mark = self.scope.push_catch(binding);
+                    self.visit_stmts(handler);
+                    self.scope.pop(mark);
+                }
+                Stmt::FunctionDecl { name, params, body } => {
+                    if self.tracks(name) {
+                        self.policy.on_decl_binding(
+                            name,
+                            LocalWrite::FunctionDecl,
+                            self.scope.in_closure,
+                        );
+                    }
+                    self.enter_closure(params, |s| s.visit_stmts(body));
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Raw(_)) {
+                self.policy.on_raw();
+                return;
+            }
+            if !self.scope.in_closure {
+                let matched = self.policy.match_expr(expr, self.locals);
+                if self.handle_match(matched) {
+                    return;
+                }
+            }
+            match expr {
+                Expr::Ident(name) if self.tracks(name) => {
+                    self.policy.on_other_use(name, self.scope.in_closure);
+                }
+                Expr::Assign(lhs, rhs) => {
+                    let matched = if self.scope.in_closure {
+                        LocalUseMatch::NoMatch
+                    } else {
+                        self.policy.match_assign_lhs(lhs, self.locals)
+                    };
+                    if !self.handle_match(matched) {
+                        self.visit_expr(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Arrow(params, body) => self.enter_closure(params, |s| match body {
+                    ArrowBody::Expr(e) => s.visit_expr(e),
+                    ArrowBody::Block(stmts) => s.visit_stmts(stmts),
+                }),
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    Scanner {
+        locals,
+        scope: ClosureScope::new(P::SHADOW_MODE),
+        policy,
+    }
+    .visit_stmts(stmts);
+}
+
+// =================================================================================================
+// Block traversal & identifier substitution / renaming helpers
+// =================================================================================================
+
 /// Invokes `f` on every `Vec<Stmt>` block in `stmts` in pre-order (`pre_order = true`) or
 /// post-order (`pre_order = false`), unwrapping arbitrary `Stmt::Labeled` wrappers and skipping
 /// nested `Stmt::FunctionDecl` and `Expr::Arrow` bodies.
@@ -430,172 +1649,10 @@ pub fn visit_local_blocks_mut(
     LocalBlockVisitor { pre_order, f }.visit_block_mut(stmts);
 }
 
-/// Collects every identifier written (assigned, compound-assigned, declared, or catch-bound)
-/// inside `expr`.
-pub fn collect_written_idents_expr(expr: &Expr, out: &mut HashSet<String>) {
-    WrittenCollector {
-        out,
-        ignore_diverging_branches: false,
-    }
-    .visit_expr(expr);
-}
-
-/// Collects every identifier written inside `stmt`.
-pub fn collect_written_idents_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
-    WrittenCollector {
-        out,
-        ignore_diverging_branches: false,
-    }
-    .visit_stmt(stmt);
-}
-
-/// Collects every identifier written inside `stmts`.
-pub fn collect_written_idents_stmts(stmts: &[Stmt], out: &mut HashSet<String>) {
-    WrittenCollector {
-        out,
-        ignore_diverging_branches: false,
-    }
-    .visit_stmts(stmts);
-}
-
-/// Like [`collect_written_idents_stmts`], optionally ignoring `if` branches that always exit.
-pub fn collect_written_idents_stmts_opt(
-    stmts: &[Stmt],
-    out: &mut HashSet<String>,
-    ignore_diverging_branches: bool,
-) {
-    WrittenCollector {
-        out,
-        ignore_diverging_branches,
-    }
-    .visit_stmts(stmts);
-}
-
-struct WrittenCollector<'a> {
-    out: &'a mut HashSet<String>,
-    ignore_diverging_branches: bool,
-}
-
-impl Visit for WrittenCollector<'_> {
-    fn visit_stmt(&mut self, stmt: &Stmt) {
-        match stmt {
-            Stmt::Let(n, init) => {
-                self.out.insert(n.clone());
-                if let Some(e) = init {
-                    self.visit_expr(e);
-                }
-            }
-            Stmt::Const(n, e) => {
-                self.out.insert(n.clone());
-                self.visit_expr(e);
-            }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    self.out.insert(n.clone());
-                    if let Some(e) = init {
-                        self.visit_expr(e);
-                    }
-                }
-            }
-            Stmt::If(c, t, e) if self.ignore_diverging_branches => {
-                self.visit_expr(c);
-                if !stmts_definitely_diverge(t) {
-                    self.visit_stmts(t);
-                }
-                if let Some(el) = e {
-                    if !stmts_definitely_diverge(el) {
-                        self.visit_stmts(el);
-                    }
-                }
-            }
-            Stmt::TryCatch {
-                body,
-                binding,
-                handler,
-            } => {
-                self.out.insert(binding.clone());
-                let prev = self.ignore_diverging_branches;
-                self.ignore_diverging_branches = false;
-                self.visit_stmts(body);
-                self.visit_stmts(handler);
-                self.ignore_diverging_branches = prev;
-            }
-            _ => walk_stmt(self, stmt),
-        }
-    }
-
-    fn visit_expr(&mut self, expr: &Expr) {
-        if let Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) = expr {
-            if let Expr::Ident(id) = lhs.as_ref() {
-                self.out.insert(id.clone());
-            } else {
-                self.visit_expr(lhs);
-            }
-            self.visit_expr(rhs);
-            return;
-        }
-        walk_expr(self, expr);
-    }
-}
-
-/// Counts reads of `target` in `expr` (excluding plain assignment LHS `target = ...`).
-pub fn count_ident_reads_expr(expr: &Expr, target: &str) -> usize {
-    let mut v = ReadCounter { target, count: 0 };
-    v.visit_expr(expr);
-    v.count
-}
-
-/// Counts reads of `target` in `stmts` (excluding plain assignment LHS `target = ...`).
-pub fn count_ident_reads_stmts(stmts: &[Stmt], target: &str) -> usize {
-    let mut v = ReadCounter { target, count: 0 };
-    v.visit_stmts(stmts);
-    v.count
-}
-
-struct ReadCounter<'a> {
-    target: &'a str,
-    count: usize,
-}
-
-impl Visit for ReadCounter<'_> {
-    fn visit_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Ident(n) => {
-                if n == self.target {
-                    self.count += 1;
-                }
-            }
-            Expr::Assign(lhs, rhs) => {
-                if !matches!(lhs.as_ref(), Expr::Ident(n) if n == self.target) {
-                    self.visit_expr(lhs);
-                }
-                self.visit_expr(rhs);
-            }
-            _ => walk_expr(self, expr),
-        }
-    }
-}
-
-/// Tallies read occurrences of every identifier in `stmt` (excluding plain assignment LHS).
-pub fn tally_ident_reads_stmt(stmt: &Stmt, counts: &mut HashMap<String, usize>) {
-    ReadTallier(counts).visit_stmt(stmt);
-}
-
-struct ReadTallier<'a>(&'a mut HashMap<String, usize>);
-
-impl Visit for ReadTallier<'_> {
-    fn visit_expr(&mut self, expr: &Expr) {
-        match expr {
-            Expr::Ident(id) => *self.0.entry(id.clone()).or_insert(0) += 1,
-            Expr::Assign(lhs, rhs) => {
-                if !matches!(lhs.as_ref(), Expr::Ident(_)) {
-                    self.visit_expr(lhs);
-                }
-                self.visit_expr(rhs);
-            }
-            _ => walk_expr(self, expr),
-        }
-    }
+/// Replaces read occurrences of `target` with `repl` inside `stmt`, skipping plain assignment
+/// LHS `target = ...` and nested function/arrow bodies.
+pub fn subst_ident_stmt(stmt: &mut Stmt, target: &str, repl: &Expr) {
+    subst_ident_stmts(std::slice::from_mut(stmt), target, repl);
 }
 
 /// Replaces read occurrences of `target` with `repl` inside `stmts`, skipping plain assignment
@@ -646,132 +1703,608 @@ pub fn rename_ident_stmts(stmts: &mut [Stmt], from: &str, to: &str) {
     });
 }
 
-/// Collects top-level `let`/`lets`/`const` declarations in `stmts` (recording uninitialized `let`s
-/// in `uninit_locals`).
-pub fn collect_top_locals(
-    stmts: &[Stmt],
-    all_locals: &mut HashSet<String>,
-    uninit_locals: &mut HashSet<String>,
-) {
-    for stmt in stmts {
-        match stmt {
-            Stmt::Let(n, init) => {
-                all_locals.insert(n.clone());
-                if init.is_none() {
-                    uninit_locals.insert(n.clone());
-                }
+/// Renames every `Expr::Ident` present as a key in `rename` across `stmts`, skipping nested
+/// `Stmt::FunctionDecl` and `Expr::Arrow` bodies.
+pub fn rename_idents_local_stmts(stmts: &mut [Stmt], rename: &HashMap<String, String>) {
+    struct LocalRenamer<'a>(&'a HashMap<String, String>);
+    impl VisitMut for LocalRenamer<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                walk_stmt_mut(self, stmt);
             }
-            Stmt::Lets(decls) => {
-                for (n, init) in decls {
-                    all_locals.insert(n.clone());
-                    if init.is_none() {
-                        uninit_locals.insert(n.clone());
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Ident(n) => {
+                    if let Some(target) = self.0.get(n) {
+                        *n = target.clone();
                     }
                 }
+                _ => walk_expr_mut(self, expr),
             }
-            Stmt::Const(n, _) => {
-                all_locals.insert(n.clone());
-            }
-            _ => break,
         }
     }
+    LocalRenamer(rename).visit_stmts_mut(stmts);
 }
 
-/// Returns `true` if `target` is referenced inside any nested `Expr::Arrow` or
-/// `Stmt::FunctionDecl` within `stmts`.
-pub fn has_closure_use(stmts: &[Stmt], target: &str) -> bool {
-    struct V<'a> {
-        target: &'a str,
-        in_fn: bool,
-        found: bool,
-    }
-    impl Visit for V<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if self.found {
-                return;
-            }
-            if let Stmt::FunctionDecl { body, .. } = stmt {
-                let prev = self.in_fn;
-                self.in_fn = true;
-                self.visit_stmts(body);
-                self.in_fn = prev;
-                return;
-            }
-            walk_stmt(self, stmt);
-        }
-        fn visit_expr(&mut self, expr: &Expr) {
-            if self.found {
-                return;
-            }
-            match expr {
-                Expr::Ident(n) if self.in_fn && n == self.target => self.found = true,
-                Expr::Arrow(_, body) => {
-                    let prev = self.in_fn;
-                    self.in_fn = true;
-                    match body {
-                        ArrowBody::Expr(e) => self.visit_expr(e),
-                        ArrowBody::Block(s) => self.visit_stmts(s),
-                    }
-                    self.in_fn = prev;
-                }
-                _ => walk_expr(self, expr),
-            }
-        }
-    }
-    let mut v = V {
-        target,
-        in_fn: false,
-        found: false,
-    };
-    v.visit_stmts(stmts);
-    v.found
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgjs_object::jsast::{BinOp, CompoundOp, SwitchCase};
 
-/// Collects every local in `locals` referenced inside any nested `Expr::Arrow` or
-/// `Stmt::FunctionDecl` within `stmts`.
-pub fn collect_closure_captured_btree(
-    stmts: &[Stmt],
-    locals: &BTreeSet<String>,
-    out: &mut BTreeSet<String>,
-) {
-    struct Cap<'a> {
-        locals: &'a BTreeSet<String>,
-        out: &'a mut BTreeSet<String>,
-        in_closure: bool,
+    fn set(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
     }
-    impl Visit for Cap<'_> {
-        fn visit_stmt(&mut self, stmt: &Stmt) {
-            if let Stmt::FunctionDecl { body, .. } = stmt {
-                let prev = self.in_closure;
-                self.in_closure = true;
-                self.visit_stmts(body);
-                self.in_closure = prev;
-                return;
+
+    fn btree(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    fn assign(name: &str, val: Expr) -> Stmt {
+        jsast::assign_stmt(jsast::id(name), val)
+    }
+
+    fn compound_assign(name: &str, op: CompoundOp, val: Expr) -> Stmt {
+        Stmt::ExprStmt(Expr::CompoundAssign(
+            op,
+            Box::new(jsast::id(name)),
+            Box::new(val),
+        ))
+    }
+
+    #[test]
+    fn write_scanner_tracks_closures_shadowing_and_modes() {
+        let stmts = vec![
+            // Free write inside arrow expr body (`() => (free_expr = 1)`).
+            Stmt::ExprStmt(Expr::Arrow(
+                vec![],
+                ArrowBody::Expr(Box::new(Expr::Assign(
+                    Box::new(jsast::id("free_expr")),
+                    Box::new(jsast::num(1.0)),
+                ))),
+            )),
+            // Arrow block: shadowed param `p`, block-scoped `let b`, switch-scoped `let sw`,
+            // `try { t = 1 } catch (t) { t = 2 }`, and free write `free_blk = 3`.
+            Stmt::ExprStmt(Expr::Arrow(
+                vec!["p".to_owned()],
+                ArrowBody::Block(vec![
+                    assign("p", jsast::num(1.0)),
+                    Stmt::Let("b".to_owned(), Some(jsast::num(2.0))),
+                    assign("b", jsast::num(3.0)),
+                    Stmt::Switch(
+                        jsast::id("k"),
+                        vec![
+                            SwitchCase {
+                                tests: vec![jsast::num(0.0)],
+                                body: vec![Stmt::Let("sw".to_owned(), Some(jsast::num(1.0)))],
+                            },
+                            SwitchCase {
+                                tests: vec![jsast::num(1.0)],
+                                body: vec![assign("sw", jsast::num(2.0))],
+                            },
+                        ],
+                    ),
+                    Stmt::TryCatch {
+                        body: vec![assign("t_outer", jsast::num(1.0))],
+                        binding: "t_outer".to_owned(),
+                        handler: vec![assign("t_outer", jsast::num(2.0))],
+                    },
+                    assign("free_blk", jsast::num(4.0)),
+                ]),
+            )),
+            // Nested FunctionDecl: `fn_name` declared in outer scope, `fp` shadowed, `g` free.
+            Stmt::FunctionDecl {
+                name: "fn_name".to_owned(),
+                params: vec!["fp".to_owned()],
+                body: vec![assign("fp", jsast::num(1.0)), assign("g", jsast::num(2.0))],
+            },
+            // Outer direct write.
+            assign("outer", jsast::num(0.0)),
+        ];
+
+        // `WriteScanMode::ALL` collects outer writes and free closure writes, excluding shadowed
+        // inner bindings (`p`, `b`, `sw`, `fp`) while keeping `t_outer` written in `try` body.
+        let mut all_written = HashSet::new();
+        let res = collect_written_idents_stmts_with(&stmts, &mut all_written, WriteScanMode::ALL);
+        assert!(!res.has_raw);
+        assert_eq!(
+            all_written,
+            set(&["free_expr", "t_outer", "free_blk", "fn_name", "g", "outer"])
+        );
+
+        // `WriteScanMode::LOCAL_ONLY` skips nested arrows and FunctionDecl bodies, while still
+        // recording the outer `FunctionDecl` name binding and outer assignments.
+        let mut local_written = HashSet::new();
+        collect_written_idents_stmts_with(&stmts, &mut local_written, WriteScanMode::LOCAL_ONLY);
+        assert_eq!(local_written, set(&["fn_name", "outer"]));
+
+        // Verify `LocalWriteCtx` distinguishes free vs shadowed writes inside the try/catch.
+        let mut t_outer_events = Vec::new();
+        visit_local_writes_stmts(&stmts, |name, _kind, ctx| {
+            if name == "t_outer" {
+                t_outer_events.push((ctx.in_closure, ctx.shadowed_in_closure));
             }
-            walk_stmt(self, stmt);
+        });
+        assert_eq!(
+            t_outer_events,
+            vec![
+                (true, true),  // CatchBinding inside closure
+                (true, false), // `t_outer = 1` in `try` body (free!)
+                (true, true),  // `t_outer = 2` in `catch (t_outer)` handler (shadowed!)
+            ]
+        );
+    }
+
+    #[test]
+    fn write_scanner_handles_diverging_branches_try_catch_compound_and_loops() {
+        let stmts = vec![
+            // Diverging `if` outside `try`: `div_throw` and `div_panic` skipped in NON_DIVERGING.
+            Stmt::If(
+                jsast::id("cond"),
+                vec![
+                    assign("div_throw", jsast::num(1.0)),
+                    Stmt::Throw(Expr::Str("boom".to_owned())),
+                ],
+                Some(vec![
+                    assign("div_panic", jsast::num(2.0)),
+                    Stmt::ExprStmt(jsast::call(jsast::id("core$panicking$panic"), vec![])),
+                ]),
+            ),
+            // Inside `try { if (c) { in_try = 1; throw "e"; } } catch (err) { in_catch = 2; }`:
+            // diverging branches MUST NOT be skipped because `throw` transfers to `handler`.
+            Stmt::TryCatch {
+                body: vec![Stmt::If(
+                    jsast::id("cond"),
+                    vec![
+                        assign("in_try", jsast::num(1.0)),
+                        Stmt::Throw(Expr::Str("e".to_owned())),
+                    ],
+                    None,
+                )],
+                binding: "err".to_owned(),
+                handler: vec![assign("in_catch", jsast::num(2.0))],
+            },
+            // Compound assignment and loop header/body writes.
+            compound_assign("acc", CompoundOp::Add, jsast::num(1.0)),
+            Stmt::While(
+                Expr::Binary(
+                    BinOp::StrictNe,
+                    Box::new(Expr::Assign(
+                        Box::new(jsast::id("hdr_w")),
+                        Box::new(jsast::call(jsast::id("next"), vec![])),
+                    )),
+                    Box::new(jsast::num(0.0)),
+                ),
+                vec![assign("while_body", jsast::num(1.0))],
+            ),
+            Stmt::LoopForever(None, vec![assign("loop_body", jsast::num(1.0))]),
+        ];
+
+        let mut all_w = HashSet::new();
+        collect_written_idents_stmts_with(&stmts, &mut all_w, WriteScanMode::ALL);
+        assert_eq!(
+            all_w,
+            set(&[
+                "div_throw",
+                "div_panic",
+                "in_try",
+                "err",
+                "in_catch",
+                "acc",
+                "hdr_w",
+                "while_body",
+                "loop_body",
+            ])
+        );
+
+        let mut non_div = HashSet::new();
+        collect_written_idents_stmts_with(&stmts, &mut non_div, WriteScanMode::NON_DIVERGING);
+        assert_eq!(
+            non_div,
+            set(&[
+                "in_try",
+                "err",
+                "in_catch",
+                "acc",
+                "hdr_w",
+                "while_body",
+                "loop_body",
+            ])
+        );
+    }
+
+    #[test]
+    fn raw_js_is_conservative_across_all_scanners() {
+        let raw_expr = Expr::Raw("/* opaque */".to_owned());
+        let raw_stmt_list = vec![Stmt::Raw("x = 1;".to_owned())];
+        let raw_expr_stmts = vec![Stmt::ExprStmt(raw_expr.clone())];
+        let locals = set(&["a", "b"]);
+        let btree_locals = btree(&["a", "b"]);
+
+        let mut out = HashSet::new();
+        assert!(collect_written_idents_stmts(&raw_stmt_list, &mut out).has_raw);
+        assert!(collect_written_idents_expr(&raw_expr, &mut out).has_raw);
+        assert!(expr_writes_ident(&raw_expr, "a"));
+        assert!(expr_mentions_ident(&raw_expr, "a"));
+        assert!(expr_mentions_any_local_ident(&raw_expr, &locals));
+
+        assert!(scan_local_rw_usage(&raw_stmt_list, None).has_raw);
+        assert!(scan_local_rw_usage(&raw_expr_stmts, None).has_raw);
+
+        assert_eq!(
+            collect_closure_captured(&raw_stmt_list, &locals, ClosureShadowMode::RespectShadowing),
+            locals
+        );
+        assert_eq!(
+            collect_closure_captured(&raw_expr_stmts, &locals, ClosureShadowMode::Conservative),
+            locals
+        );
+        let mut btree_out = BTreeSet::new();
+        collect_closure_captured_btree(&raw_expr_stmts, &btree_locals, &mut btree_out);
+        assert_eq!(btree_out, btree_locals);
+
+        struct RawProbe(usize);
+        impl LocalUsePolicy for RawProbe {
+            fn on_other_use(&mut self, _name: &str, _in_closure: bool) {}
+            fn on_raw(&mut self) {
+                self.0 += 1;
+            }
         }
-        fn visit_expr(&mut self, expr: &Expr) {
-            match expr {
-                Expr::Ident(n) if self.in_closure && self.locals.contains(n) => {
-                    self.out.insert(n.clone());
-                }
-                Expr::Arrow(_, body) => {
-                    let prev = self.in_closure;
-                    self.in_closure = true;
-                    match body {
-                        ArrowBody::Expr(e) => self.visit_expr(e),
-                        ArrowBody::Block(s) => self.visit_stmts(s),
+        let mut probe = RawProbe(0);
+        scan_local_uses(&raw_stmt_list, &locals, &mut probe);
+        scan_local_uses(&raw_expr_stmts, &locals, &mut probe);
+        assert_eq!(probe.0, 2);
+    }
+
+    #[test]
+    fn scan_local_rw_usage_respects_uninit_compound_closures_and_filter() {
+        let stmts = vec![
+            Stmt::Let("uninit".to_owned(), None),
+            Stmt::Lets(vec![
+                ("u2".to_owned(), None),
+                ("init_v".to_owned(), Some(jsast::num(1.0))),
+            ]),
+            Stmt::Const("c".to_owned(), jsast::id("init_v")),
+            assign("uninit", jsast::id("c")),
+            compound_assign("uninit", CompoundOp::Add, jsast::num(5.0)),
+            Stmt::TryCatch {
+                body: vec![],
+                binding: "err".to_owned(),
+                handler: vec![Stmt::ExprStmt(jsast::id("err"))],
+            },
+            Stmt::ExprStmt(Expr::Arrow(
+                vec!["p".to_owned()],
+                ArrowBody::Expr(Box::new(Expr::Binary(
+                    BinOp::Add,
+                    Box::new(jsast::id("p")),
+                    Box::new(jsast::id("cap")),
+                ))),
+            )),
+        ];
+
+        let summary = scan_local_rw_usage(&stmts, None);
+        assert!(!summary.has_raw);
+        // `let u2;` is uninitialized and never assigned, so it is not recorded as a write.
+        assert!(!summary.usage.contains_key("u2"));
+        // `let uninit;` does not count as a write; `uninit = c` adds 1 write (0 reads);
+        // `uninit += 5` adds 1 write AND 1 read.
+        assert_eq!(
+            summary.usage["uninit"],
+            LocalRwUsage {
+                writes: 2,
+                reads: 1,
+                in_closure: false,
+                shadowed: false,
+            }
+        );
+        assert_eq!(summary.usage["init_v"].writes, 1);
+        assert_eq!(summary.usage["init_v"].reads, 1);
+        assert_eq!(summary.usage["c"].writes, 1);
+        assert_eq!(summary.usage["c"].reads, 1);
+        assert!(summary.usage["err"].shadowed);
+        assert!(!summary.usage["err"].in_closure);
+        assert!(summary.usage["p"].shadowed);
+        assert!(summary.usage["p"].in_closure);
+        assert_eq!(summary.usage["cap"].reads, 1);
+        assert!(summary.usage["cap"].in_closure);
+
+        // Filtered scan tracks only names in `filter`.
+        let filter = set(&["uninit", "cap"]);
+        let filtered = scan_local_rw_usage(&stmts, Some(&filter));
+        assert_eq!(filtered.usage.len(), 2);
+        assert!(filtered.usage.contains_key("uninit"));
+        assert!(filtered.usage.contains_key("cap"));
+    }
+
+    #[test]
+    fn closure_capture_distinguishes_conservative_and_shadowing_modes() {
+        let stmts = vec![
+            Stmt::ExprStmt(Expr::Arrow(
+                vec!["param".to_owned()],
+                ArrowBody::Block(vec![
+                    Stmt::Let("inner".to_owned(), Some(jsast::num(1.0))),
+                    Stmt::Switch(
+                        jsast::num(0.0),
+                        vec![
+                            SwitchCase {
+                                tests: vec![jsast::num(0.0)],
+                                body: vec![Stmt::Let("sw".to_owned(), Some(jsast::num(2.0)))],
+                            },
+                            SwitchCase {
+                                tests: vec![jsast::num(1.0)],
+                                body: vec![Stmt::ExprStmt(jsast::id("sw"))],
+                            },
+                        ],
+                    ),
+                    Stmt::TryCatch {
+                        body: vec![Stmt::ExprStmt(jsast::id("in_try"))],
+                        binding: "c_bind".to_owned(),
+                        handler: vec![Stmt::ExprStmt(jsast::id("c_bind"))],
+                    },
+                    Stmt::Return(Some(Expr::Binary(
+                        BinOp::Add,
+                        Box::new(Expr::Binary(
+                            BinOp::Add,
+                            Box::new(jsast::id("param")),
+                            Box::new(jsast::id("inner")),
+                        )),
+                        Box::new(jsast::id("free")),
+                    ))),
+                ]),
+            )),
+            // Outer reference outside any closure must never count as captured.
+            Stmt::ExprStmt(jsast::id("outer_only")),
+        ];
+        let locals = set(&[
+            "param",
+            "inner",
+            "sw",
+            "in_try",
+            "c_bind",
+            "free",
+            "outer_only",
+        ]);
+
+        let respect =
+            collect_closure_captured(&stmts, &locals, ClosureShadowMode::RespectShadowing);
+        assert_eq!(respect, set(&["in_try", "free"]));
+
+        let conservative =
+            collect_closure_captured(&stmts, &locals, ClosureShadowMode::Conservative);
+        assert_eq!(
+            conservative,
+            set(&["param", "inner", "sw", "in_try", "c_bind", "free"])
+        );
+
+        let mut btree_out = BTreeSet::new();
+        collect_closure_captured_btree(
+            &stmts,
+            &btree(&[
+                "param",
+                "inner",
+                "sw",
+                "in_try",
+                "c_bind",
+                "free",
+                "outer_only",
+            ]),
+            &mut btree_out,
+        );
+        assert_eq!(
+            btree_out,
+            btree(&["param", "inner", "sw", "in_try", "c_bind", "free"])
+        );
+    }
+
+    #[test]
+    fn scan_local_uses_policy_respects_consumed_patterns_and_shadow_modes() {
+        #[derive(Default)]
+        struct Probe {
+            writes: Vec<String>,
+            consumed_reads: Vec<String>,
+            consumed_lhs: Vec<String>,
+            other_uses: Vec<(String, bool)>,
+            decl_bindings: Vec<(String, bool)>,
+        }
+
+        struct ConservativeProbe(Probe);
+        impl LocalUsePolicy for ConservativeProbe {
+            const SHADOW_MODE: ClosureShadowMode = ClosureShadowMode::Conservative;
+            fn on_stmt_write(&mut self, name: &str, _rhs: &Expr) -> bool {
+                self.0.writes.push(name.to_owned());
+                true
+            }
+            fn on_decl_binding(&mut self, name: &str, _kind: LocalWrite<'_>, in_closure: bool) {
+                self.0.decl_bindings.push((name.to_owned(), in_closure));
+            }
+            fn match_expr<'a>(
+                &mut self,
+                expr: &'a Expr,
+                locals: &HashSet<String>,
+            ) -> LocalUseMatch<'a> {
+                if let Some(id) = ident_member(expr, "v") {
+                    if locals.contains(id) {
+                        self.0.consumed_reads.push(id.to_owned());
+                        return LocalUseMatch::Consumed;
                     }
-                    self.in_closure = prev;
                 }
-                _ => walk_expr(self, expr),
+                LocalUseMatch::NoMatch
+            }
+            fn match_assign_lhs<'a>(
+                &mut self,
+                lhs: &'a Expr,
+                locals: &HashSet<String>,
+            ) -> LocalUseMatch<'a> {
+                if let Some(id) = ident_member(lhs, "v") {
+                    if locals.contains(id) {
+                        self.0.consumed_lhs.push(id.to_owned());
+                        return LocalUseMatch::Consumed;
+                    }
+                }
+                LocalUseMatch::NoMatch
+            }
+            fn on_other_use(&mut self, name: &str, in_closure: bool) {
+                self.0.other_uses.push((name.to_owned(), in_closure));
             }
         }
+
+        struct ShadowRespectingProbe(Probe);
+        impl LocalUsePolicy for ShadowRespectingProbe {
+            const SHADOW_MODE: ClosureShadowMode = ClosureShadowMode::RespectShadowing;
+            fn on_stmt_write(&mut self, name: &str, _rhs: &Expr) -> bool {
+                self.0.writes.push(name.to_owned());
+                true
+            }
+            fn on_decl_binding(&mut self, name: &str, _kind: LocalWrite<'_>, in_closure: bool) {
+                self.0.decl_bindings.push((name.to_owned(), in_closure));
+            }
+            fn on_other_use(&mut self, name: &str, in_closure: bool) {
+                self.0.other_uses.push((name.to_owned(), in_closure));
+            }
+        }
+
+        let stmts = vec![
+            assign("x", jsast::num(1.0)),
+            Stmt::ExprStmt(Expr::Assign(
+                Box::new(jsast::member(jsast::id("x"), "v")),
+                Box::new(jsast::member(jsast::id("y"), "v")),
+            )),
+            // Shadowed param `x` and block `let y` inside arrow; free `z` inside arrow.
+            Stmt::ExprStmt(Expr::Arrow(
+                vec!["x".to_owned()],
+                ArrowBody::Block(vec![
+                    Stmt::Let("y".to_owned(), Some(jsast::num(0.0))),
+                    Stmt::ExprStmt(jsast::id("x")),
+                    Stmt::ExprStmt(jsast::id("y")),
+                    Stmt::ExprStmt(jsast::id("z")),
+                ]),
+            )),
+        ];
+        let locals = set(&["x", "y", "z"]);
+
+        let mut cons = ConservativeProbe(Probe::default());
+        scan_local_uses(&stmts, &locals, &mut cons);
+        assert_eq!(cons.0.writes, vec!["x"]);
+        assert_eq!(cons.0.consumed_lhs, vec!["x"]);
+        assert_eq!(cons.0.consumed_reads, vec!["y"]);
+        // Conservative mode reports `x`, `y`, and `z` inside the closure (and `let y`).
+        assert_eq!(cons.0.decl_bindings, vec![("y".to_owned(), true)]);
+        assert_eq!(
+            cons.0.other_uses,
+            vec![
+                ("x".to_owned(), true),
+                ("y".to_owned(), true),
+                ("z".to_owned(), true),
+            ]
+        );
+
+        let mut resp = ShadowRespectingProbe(Probe::default());
+        scan_local_uses(&stmts, &locals, &mut resp);
+        assert!(resp.0.decl_bindings.is_empty());
+        // `x` and `y` in the arrow are shadowed, so only outer `x.v`/`y.v` and free closure `z` fire.
+        assert_eq!(
+            resp.0.other_uses,
+            vec![
+                ("x".to_owned(), false),
+                ("y".to_owned(), false),
+                ("z".to_owned(), true),
+            ]
+        );
     }
-    Cap {
-        locals,
-        out,
-        in_closure: false,
+
+    #[test]
+    fn predicates_literals_and_ident_helpers_preserve_edge_cases() {
+        // Signed zero vs positive zero.
+        let neg_zero = Expr::Num(-0.0);
+        let pos_zero = Expr::Num(0.0);
+        assert!(is_zero_num(&neg_zero));
+        assert!(!is_pos_zero(&neg_zero));
+        assert!(is_pos_zero(&pos_zero));
+        assert!(is_pos_zero(&Expr::RawNum("0".to_owned())));
+
+        // Pure atoms vs simple atoms.
+        let neg_one = Expr::Unary(UnOp::Neg, Box::new(Expr::Num(1.0)));
+        assert!(!is_simple_atom(&neg_one));
+        assert!(is_pure_atom(&neg_one));
+        assert!(!is_pure_atom(&Expr::Unary(
+            UnOp::Neg,
+            Box::new(jsast::id("x"))
+        )));
+
+        // Integer & f64 literal extraction.
+        assert_eq!(exact_f64_lit(&neg_one), Some(-1.0));
+        assert_eq!(exact_i32(&neg_one), Some(-1));
+        assert_eq!(exact_u32(&Expr::Num(4_294_967_295.0)), Some(u32::MAX));
+        assert_eq!(to_i32_bits(&Expr::Num(4_294_967_295.0)), Some(-1));
+        assert_eq!(to_i32_bits(&neg_one), Some(-1));
+        assert_eq!(
+            num_expr_i32(-5),
+            Expr::Unary(UnOp::Neg, Box::new(Expr::Num(5.0)))
+        );
+        assert_eq!(num_expr_i32(7), Expr::Num(7.0));
+
+        // Callee & bool helpers.
+        let abs_call = jsast::call(
+            jsast::member(jsast::id("Math"), "abs"),
+            vec![jsast::id("x")],
+        );
+        assert_eq!(
+            math_call(&abs_call).map(|(m, a)| (m, a.len())),
+            Some(("abs", 1))
+        );
+        assert!(is_pure_math_callee(&jsast::member(
+            jsast::id("Math"),
+            "imul"
+        )));
+        assert!(!is_pure_math_callee(&jsast::member(
+            jsast::id("Math"),
+            "random"
+        )));
+        assert_eq!(
+            negate_bool_expr(&Expr::Unary(UnOp::Not, Box::new(jsast::id("flag")))),
+            jsast::id("flag")
+        );
+
+        // Read counting, substitution, and local renaming skip plain assignment LHS and closures.
+        let mut stmts = vec![
+            assign("x", jsast::id("y")),
+            Stmt::ExprStmt(Expr::Arrow(
+                vec![],
+                ArrowBody::Expr(Box::new(jsast::id("y"))),
+            )),
+        ];
+        assert!(!stmts_read_ident(&stmts, "x"));
+        assert!(stmts_read_ident(&stmts, "y"));
+        assert_eq!(tally_ident_reads_stmts(&stmts).get("y"), Some(&2));
+
+        subst_ident_stmt(&mut stmts[0], "x", &jsast::num(9.0));
+        assert_eq!(stmts[0], assign("x", jsast::id("y"))); // LHS untouched
+        subst_ident_stmt(&mut stmts[0], "y", &jsast::num(9.0));
+        assert_eq!(stmts[0], assign("x", jsast::num(9.0)));
+
+        let rename = HashMap::from([("y".to_owned(), "y2".to_owned())]);
+        rename_idents_local_stmts(&mut stmts, &rename);
+        // Arrow body `y` was skipped by `rename_idents_local_stmts`.
+        assert_eq!(
+            stmts[1],
+            Stmt::ExprStmt(Expr::Arrow(
+                vec![],
+                ArrowBody::Expr(Box::new(jsast::id("y")))
+            ))
+        );
+
+        // Local collection & fresh name allocation.
+        let body = vec![
+            Stmt::Let("a".to_owned(), None),
+            Stmt::Const("t0".to_owned(), jsast::num(1.0)),
+            assign("a", jsast::num(2.0)),
+        ];
+        let (mut locals, uninit) = collect_fn_locals(&["p".to_owned()], &body);
+        assert_eq!(locals, set(&["p", "a", "t0"]));
+        assert_eq!(uninit, set(&["a"]));
+        let mut extra = Vec::new();
+        assert_eq!(alloc_fresh_local(&mut locals, &mut extra, "t"), "t1");
+        assert_eq!(extra, vec![("t1".to_owned(), None)]);
     }
-    .visit_stmts(stmts);
 }
