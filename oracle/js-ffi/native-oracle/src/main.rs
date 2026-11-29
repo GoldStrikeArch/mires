@@ -10,9 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use ffi_chunks::{
-    alpha_push, alpha_reset, beta_bump, beta_summary, beta_take_drops, ChunkCounter,
-};
+use ffi_chunks::{alpha_push, alpha_reset, beta_bump, beta_summary, beta_take_drops, ChunkCounter};
 use ffi_core::{
     array_and_tuple_parity, big_int_arith, big_ints_parity, box_primitives_and_record,
     btreemap_i32_in_parity, btreemap_i32_return_parity, btreemap_str_in_parity,
@@ -166,7 +164,11 @@ fn j_f64_tag(x: f64) -> String {
     if x.is_nan() {
         j_str("NaN")
     } else if x.is_infinite() {
-        j_str(if x.is_sign_negative() { "-Infinity" } else { "Infinity" })
+        j_str(if x.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        })
     } else if x == 0.0 && x.is_sign_negative() {
         j_str("-0")
     } else {
@@ -178,7 +180,11 @@ fn j_f32_tag(x: f32) -> String {
     if x.is_nan() {
         j_str("NaN")
     } else if x.is_infinite() {
-        j_str(if x.is_sign_negative() { "-Infinity" } else { "Infinity" })
+        j_str(if x.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        })
     } else if x == 0.0 && x.is_sign_negative() {
         j_str("-0")
     } else {
@@ -237,7 +243,10 @@ fn main() {
         },
         HttpBucket::ClientErr,
     );
-    let act4 = process_action(WorkflowAction::Nested(sample_user(true)), HttpBucket::ServerErr);
+    let act4 = process_action(
+        WorkflowAction::Nested(sample_user(true)),
+        HttpBucket::ServerErr,
+    );
     cases.push((
         "enums_actions",
         j_arr(&[
@@ -500,14 +509,33 @@ fn main() {
             ("emptyLen", b_empty_len.to_string()),
             ("emptyOutLen", b_empty.len().to_string()),
             ("largeHash", b_large_hash.to_string()),
-            ("largeHead", j_arr(&b_large[..8].iter().map(|b| b.to_string()).collect::<Vec<_>>())),
+            (
+                "largeHead",
+                j_arr(
+                    &b_large[..8]
+                        .iter()
+                        .map(|b| b.to_string())
+                        .collect::<Vec<_>>(),
+                ),
+            ),
             ("largeLen", b_large_len.to_string()),
-            ("largeTail", j_arr(&b_large[2040..].iter().map(|b| b.to_string()).collect::<Vec<_>>())),
+            (
+                "largeTail",
+                j_arr(
+                    &b_large[2040..]
+                        .iter()
+                        .map(|b| b.to_string())
+                        .collect::<Vec<_>>(),
+                ),
+            ),
             ("sliceHash", slice_hash.to_string()),
             ("sliceLen", slice_len.to_string()),
             ("smallHash", b_small_hash.to_string()),
             ("smallLen", b_small_len.to_string()),
-            ("smallOut", j_arr(&b_small.iter().map(|b| b.to_string()).collect::<Vec<_>>())),
+            (
+                "smallOut",
+                j_arr(&b_small.iter().map(|b| b.to_string()).collect::<Vec<_>>()),
+            ),
         ]),
     ));
 
@@ -517,9 +545,28 @@ fn main() {
     cases.push((
         "vec_array_tuple",
         j_obj(&[
-            ("arrOut", j_arr(&arr_out.iter().map(|x| x.to_string()).collect::<Vec<_>>())),
-            ("nestedLens", j_arr(&nested_out.iter().map(|r| r.len().to_string()).collect::<Vec<_>>())),
-            ("nestedRow1", j_arr(&nested_out[1].iter().map(|x| x.to_string()).collect::<Vec<_>>())),
+            (
+                "arrOut",
+                j_arr(&arr_out.iter().map(|x| x.to_string()).collect::<Vec<_>>()),
+            ),
+            (
+                "nestedLens",
+                j_arr(
+                    &nested_out
+                        .iter()
+                        .map(|r| r.len().to_string())
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            (
+                "nestedRow1",
+                j_arr(
+                    &nested_out[1]
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>(),
+                ),
+            ),
             ("nestedRow2Tail", nested_out[2][1199].to_string()),
             ("nestedSum", j_str(&nested_sum.to_string())),
             (
@@ -557,7 +604,12 @@ fn main() {
 
     // BTreeMap<String, i32> and BTreeMap<i32, String>
     let mut bt_str = BTreeMap::new();
-    for (k, v) in [("zeta", 1), ("alpha", 2), ("constructor", 3), ("toString", 4)] {
+    for (k, v) in [
+        ("zeta", 1),
+        ("alpha", 2),
+        ("constructor", 3),
+        ("toString", 4),
+    ] {
         bt_str.insert(k.to_owned(), v);
     }
     let (bt_str_entries, bt_str_sum) = btreemap_str_in_parity(bt_str);
@@ -607,7 +659,10 @@ fn main() {
             ),
             ("btStrRetEntries", j_arr(&bt_str_ret_entries)),
             ("btStrSum", j_str(&bt_str_sum.to_string())),
-            ("hmI32First", j_arr(&[hm_i32_pairs[0].0.to_string(), j_str(&hm_i32_pairs[0].1)])),
+            (
+                "hmI32First",
+                j_arr(&[hm_i32_pairs[0].0.to_string(), j_str(&hm_i32_pairs[0].1)]),
+            ),
             (
                 "hmI32Last",
                 j_arr(&[
@@ -640,7 +695,10 @@ fn main() {
             ("s1Counter", s1.shared_counter.to_string()),
             ("s2Counter", s2.shared_counter.to_string()),
             ("s2ItemCount", s2.item_count.to_string()),
-            ("s2Items", j_arr(&s2.items.iter().map(|s| j_str(s)).collect::<Vec<_>>())),
+            (
+                "s2Items",
+                j_arr(&s2.items.iter().map(|s| j_str(s)).collect::<Vec<_>>()),
+            ),
             ("step", j_arr(&[step.0.to_string(), step.1.to_string()])),
         ]),
     ));
@@ -772,13 +830,33 @@ fn main() {
     cases.push((
         "sets",
         j_obj(&[
-            ("btI32", j_arr(&bt_set_i32_out.iter().map(|x| x.to_string()).collect::<Vec<_>>())),
-            ("btStr", j_arr(&bt_set_str_out.iter().map(|s| j_str(s)).collect::<Vec<_>>())),
+            (
+                "btI32",
+                j_arr(
+                    &bt_set_i32_out
+                        .iter()
+                        .map(|x| x.to_string())
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            (
+                "btStr",
+                j_arr(&bt_set_str_out.iter().map(|s| j_str(s)).collect::<Vec<_>>()),
+            ),
             ("btStrEmptyErr", j_str(&bt_set_str_empty_err)),
-            ("hsI32", j_arr(&hs_i32_out.iter().map(|x| x.to_string()).collect::<Vec<_>>())),
-            ("hsStr", j_arr(&hs_str_out.iter().map(|s| j_str(s)).collect::<Vec<_>>())),
+            (
+                "hsI32",
+                j_arr(&hs_i32_out.iter().map(|x| x.to_string()).collect::<Vec<_>>()),
+            ),
+            (
+                "hsStr",
+                j_arr(&hs_str_out.iter().map(|s| j_str(s)).collect::<Vec<_>>()),
+            ),
             ("tagBagOwner", j_str(&bag.owner)),
-            ("tagBagTags", j_arr(&bag_tags.iter().map(|s| j_str(s)).collect::<Vec<_>>())),
+            (
+                "tagBagTags",
+                j_arr(&bag_tags.iter().map(|s| j_str(s)).collect::<Vec<_>>()),
+            ),
         ]),
     ));
 

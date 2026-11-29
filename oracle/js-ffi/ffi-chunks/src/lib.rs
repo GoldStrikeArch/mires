@@ -160,5 +160,8 @@ pub async fn rpc_fetch_summary(tag: &str) -> String {
         let _ = Promise::resolve(JsValue::erase(1_i32)).await;
     }
     let snap = shared_state::snapshot();
-    format!("{tag}:counter={}:items={}", snap.shared_counter, snap.item_count)
+    format!(
+        "{tag}:counter={}:items={}",
+        snap.shared_counter, snap.item_count
+    )
 }

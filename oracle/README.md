@@ -65,6 +65,12 @@ node oracle/run-js-ffi.mjs --tier fast --require-tsc
 node oracle/run-js-ffi.mjs --tier full --engines node,bun,deno --require-tsc
 ```
 
+Run the **real-crate benchmark & bundle-size baseline** (raw / gzip-9 / Brotli-11 sizes + Node/Bun/Deno vs LLVM `wasm32` & native Rust throughput with bit-exact checksum parity; see [`oracle/BENCHMARKS.md`](BENCHMARKS.md)):
+
+```bash
+node oracle/run-bench.mjs
+```
+
 You can also filter to specific suites or profiles (`dev`, `release-balanced`, `release-speed`):
 
 ```bash

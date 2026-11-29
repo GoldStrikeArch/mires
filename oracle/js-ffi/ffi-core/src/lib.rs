@@ -1072,7 +1072,9 @@ pub fn hashset_str_parity(mut set: HashSet<String>, extra: String) -> HashSet<St
 /// Transforms `HashSet<i32>` (JS `Set<number>`).
 #[js_export(rename_all = "camelCase")]
 pub fn hashset_i32_parity(set: HashSet<i32>) -> HashSet<i32> {
-    set.into_iter().map(|x| x.wrapping_mul(2).wrapping_add(1)).collect()
+    set.into_iter()
+        .map(|x| x.wrapping_mul(2).wrapping_add(1))
+        .collect()
 }
 
 /// Round-trips `BTreeSet<String>` inside `Result` (guaranteed sorted JS `Set<string>`, throws on empty).
