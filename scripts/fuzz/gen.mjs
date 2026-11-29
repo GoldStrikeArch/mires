@@ -2,7 +2,7 @@
 //
 // The wasm32-LLVM-vs-JS differential fuzzer's program generator.
 //
-//   node scripts/fuzz/gen.mjs <seed> [--family a|b|c|d|e|f|g|h] [--include-large-enums] > prog.rs
+//   node scripts/fuzz/gen.mjs <seed> [--family a|b|c|d|e|f|g|h|i] [--include-large-enums] > prog.rs
 //
 // Emits one self-contained `#![no_std]` `#![no_main]` crate in the shape of an
 // `examples/core-tests/` fixture: the same `extern "C"` print helpers, the same panic handler that
@@ -20,8 +20,8 @@
 // `minNum`/`maxNum` signed-zero tie-breaking. Panics are emitted on purpose in exactly one place:
 // the family `c` finale, where the program must abort on both sides after printing the same lines.
 //
-// THE EIGHT SEED FAMILIES
-// -----------------------
+// THE NINE SEED FAMILIES
+// ----------------------
 //   a  expanded arithmetic: ALL 12 integer widths (i8..i128, u8..u128, isize, usize) + f32 & f64
 //      (including -0.0, INFINITY, NEG_INFINITY, NAN, subnormals, to_bits/from_bits), wrapping /
 //      checked / saturating / overflowing ops, shifts, rotates, bit ops, casts, comparisons.
@@ -54,17 +54,23 @@
 //      nested zero-padding #[repr(C)] byte views via slice::from_raw_parts(_mut), Ipv6Addr,
 //      NonZero<char>, u32::from_ne_bytes, manual Future polling (async blocks + combinators with
 //      Waker::noop), and safe #[track_caller] forwarding chains across generics & trait methods.
+//   i  Phase 5 architectural surfaces (`extern crate alloc`): bit-tagged integer <-> pointer
+//      provenance (`_live_addrs` / `resolve_addr`), flat & nested POD `slice::as_chunks(_mut)`,
+//      guaranteed-aligned `align_to(_mut)` & recursive POD wrappers, 1-byte `#[repr(u8)]` enum
+//      byte views, selective fat-slice `&str` pointer/offset provenance (`fat_str = true`), deep
+//      recursive `Box<T>` trees (depth 18..26) with `Drop` counting & `BTreeSet` set ops, and
+//      uninhabited `Result<Impossible, E>` across generic boundaries.
 //
-// The family is chosen from `seed % 8` unless `--family` names one, so a run of N seeds covers all
-// eight. Output is a pure function of (seed, family, flags): the same seed always produces the same
+// The family is chosen from `seed % 9` unless `--family` names one, so a run of N seeds covers all
+// nine. Output is a pure function of (seed, family, flags): the same seed always produces the same
 // file, which makes any reported mismatch reproducible from its seed alone.
 
-const FAMILIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']
+const FAMILIES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']
 
 const argv = process.argv.slice(2)
 const seed = Number(argv[0])
 if (!Number.isInteger(seed) || seed < 0) {
-  console.error('usage: gen.mjs <seed> [--family a|b|c|d|e|f|g|h] [--include-large-enums]')
+  console.error('usage: gen.mjs <seed> [--family a|b|c|d|e|f|g|h|i] [--include-large-enums]')
   process.exit(2)
 }
 
@@ -2179,6 +2185,1067 @@ fn forward_outer<T: CallerProbe>(item: &T, salt: i32) -> i32 {
   return { body: lines.join('\n'), items, abort: false, usesAlloc: true }
 }
 
+// ---------------------------------------------------------------------------- family i
+
+function familyI() {
+  const items = `
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::hint::black_box;
+use core::marker::PhantomData;
+use core::mem::{self, MaybeUninit};
+use core::ptr;
+use core::slice;
+use core::str::FromStr;
+use core::sync::atomic::{AtomicUsize, Ordering};
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct TaggedRec {
+    id: u32,
+    weight: i32,
+    stamp: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct ElemPair {
+    key: u32,
+    val: i32,
+}
+
+#[inline(never)]
+fn pack_tag<T>(p: *mut T, tag: usize) -> usize {
+    (p as usize) | tag
+}
+
+#[inline(never)]
+fn unpack_tag(tagged: usize, mask: usize) -> usize {
+    tagged & mask
+}
+
+#[inline(never)]
+fn unpack_ptr<T>(tagged: usize, mask: usize) -> *mut T {
+    (tagged & !mask) as *mut T
+}
+
+#[inline(never)]
+fn ranges_disjoint(a_base: usize, a_bytes: usize, b_base: usize, b_bytes: usize) -> bool {
+    a_base.saturating_add(a_bytes) <= b_base || b_base.saturating_add(b_bytes) <= a_base
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct PodPair(u16, u16);
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct PodQuad([i32; 4]);
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Arr2<T>(T, T);
+
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq)]
+struct Arr4<T>(Arr2<T>, Arr2<T>);
+
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct AlignedBytes16([u8; 16]);
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq)]
+enum TagByte {
+    A = b'A',
+    B = b'B',
+    C = b'C',
+    D = b'D',
+    X = 0x58,
+    Z = 0x7a,
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct TinyCode([TagByte; 4]);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TagFrame {
+    head: TagByte,
+    body: [TagByte; 3],
+    tail: TagByte,
+}
+
+fn tag_byte_score(t: TagByte) -> u32 {
+    match t {
+        TagByte::A => 11,
+        TagByte::B => 22,
+        TagByte::C => 33,
+        TagByte::D => 44,
+        TagByte::X => 55,
+        TagByte::Z => 66,
+    }
+}
+
+#[inline(never)]
+fn str_sub_offset(base: &str, sub: &str) -> usize {
+    (sub.as_ptr() as usize) - (base.as_ptr() as usize)
+}
+
+#[inline(never)]
+fn str_sub_offset_from(base: &str, sub: &str) -> i32 {
+    unsafe { sub.as_ptr().offset_from(base.as_ptr()) as i32 }
+}
+
+static TREE_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+enum Tree {
+    Leaf(i32),
+    Node {
+        val: i32,
+        left: Option<Box<Tree>>,
+        right: Option<Box<Tree>>,
+    },
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let weight = match self {
+            Tree::Leaf(v) => ((v.unsigned_abs() & 7) as usize) + 1,
+            Tree::Node { val, .. } => ((val.unsigned_abs() & 3) as usize) + 1,
+        };
+        TREE_DROPS.fetch_add(weight, Ordering::Relaxed);
+    }
+}
+
+#[inline(never)]
+fn build_deep_tree(depth: u32, seed: u32) -> Tree {
+    if depth == 0 {
+        return Tree::Leaf(((seed & 0x3ff) as i32).wrapping_mul(3).wrapping_sub(7));
+    }
+    let next_seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+    let val = (((seed >> 8) & 0x3ff) as i32) - 512;
+    let go_left = (seed & 1) == 0;
+    let deep_child = Some(Box::new(build_deep_tree(depth - 1, next_seed)));
+    let side_child = if (seed & 6) == 2 {
+        Some(Box::new(Tree::Leaf(val.wrapping_neg())))
+    } else if depth > 4 && (seed & 15) == 0 {
+        Some(Box::new(build_deep_tree(2, next_seed ^ 0x5a5au32)))
+    } else {
+        None
+    };
+    if go_left {
+        Tree::Node { val, left: deep_child, right: side_child }
+    } else {
+        Tree::Node { val, left: side_child, right: deep_child }
+    }
+}
+
+#[inline(never)]
+fn tree_depth(t: &Tree) -> u32 {
+    match t {
+        Tree::Leaf(_) => 0,
+        Tree::Node { left, right, .. } => {
+            let ld = left.as_deref().map_or(0, |c| tree_depth(c) + 1);
+            let rd = right.as_deref().map_or(0, |c| tree_depth(c) + 1);
+            if ld > rd { ld } else { rd }
+        }
+    }
+}
+
+#[inline(never)]
+fn tree_sum(t: &Tree) -> i32 {
+    match t {
+        Tree::Leaf(v) => *v,
+        Tree::Node { val, left, right } => {
+            let ls = left.as_deref().map_or(0, tree_sum);
+            let rs = right.as_deref().map_or(0, tree_sum);
+            val.wrapping_add(ls.wrapping_mul(3)).wrapping_add(rs.wrapping_mul(5))
+        }
+    }
+}
+
+#[inline(never)]
+fn tree_mutate(t: &mut Tree, delta: i32, flip_mod: i32) {
+    match t {
+        Tree::Leaf(v) => {
+            *v = v.wrapping_add(delta);
+        }
+        Tree::Node { val, left, right } => {
+            *val = val.wrapping_add(delta);
+            if flip_mod != 0 && (*val % flip_mod == 0) {
+                mem::swap(left, right);
+            }
+            if let Some(c) = left.as_deref_mut() {
+                tree_mutate(c, delta.wrapping_add(1), flip_mod);
+            }
+            if let Some(c) = right.as_deref_mut() {
+                tree_mutate(c, delta.wrapping_sub(1), flip_mod);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn tree_collect_set(t: &Tree, out: &mut BTreeSet<i32>) {
+    match t {
+        Tree::Leaf(v) => {
+            out.insert(*v);
+        }
+        Tree::Node { val, left, right } => {
+            out.insert(*val);
+            if let Some(c) = left.as_deref() {
+                tree_collect_set(c, out);
+            }
+            if let Some(c) = right.as_deref() {
+                tree_collect_set(c, out);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Void {}
+
+#[derive(Debug)]
+struct Impossible<T> {
+    _void: Void,
+    _marker: PhantomData<T>,
+}
+
+trait FallibleSink {
+    type Ok;
+    type Err;
+    fn emit(self, code: i32) -> Result<Self::Ok, Self::Err>;
+}
+
+struct RejectSink {
+    bias: i32,
+}
+
+impl FallibleSink for RejectSink {
+    type Ok = Impossible<i32>;
+    type Err = i32;
+
+    #[inline(never)]
+    fn emit(self, code: i32) -> Result<Self::Ok, Self::Err> {
+        Err(code.wrapping_add(self.bias))
+    }
+}
+
+#[inline(never)]
+fn fail_impossible<T>(code: i32) -> Result<Impossible<T>, i32> {
+    Err(code)
+}
+
+#[inline(never)]
+fn fail_void_pair(a: i32, b: u32) -> Result<Void, (i32, u32)> {
+    Err((a, b))
+}
+
+#[inline(never)]
+fn inspect_impossible<T, E, F: FnOnce(E) -> i32>(
+    res: Result<Impossible<T>, E>,
+    on_err: F,
+) -> (bool, bool, i32) {
+    let ok = res.is_ok();
+    let err = res.is_err();
+    let code = match res {
+        Ok(imp) => match imp._void {},
+        Err(e) => on_err(e),
+    };
+    (ok, err, code)
+}
+
+#[inline(never)]
+fn invoke_sink<S: FallibleSink<Err = i32>>(sink: S, code: i32) -> Result<S::Ok, i32> {
+    sink.emit(code)
+}
+`
+  const fnDefs = []
+  const entryLines = []
+  let next = 0
+  const name = () => `i${next++}`
+  const addSection = (tag, bodyLines) => {
+    const fnName = `run_${tag}_${next++}`
+    fnDefs.push(`#[inline(never)]\nfn ${fnName}() {\n${bodyLines.join('\n')}\n}\n`)
+    entryLines.push(`    ${fnName}();`)
+  }
+
+  const tagVariants = [
+    ['TagByte::A', 65],
+    ['TagByte::B', 66],
+    ['TagByte::C', 67],
+    ['TagByte::D', 68],
+    ['TagByte::X', 0x58],
+    ['TagByte::Z', 0x7a],
+  ]
+
+  const asciiStrSpecs = [
+    { tok: 'tok', sep1: ' + ', sep2: ' :: ', other: 'end' },
+    { tok: 'foo', sep1: '::', sep2: ' | ', other: 'bar' },
+    { tok: 'ab', sep1: '-cd-', sep2: '-ef-', other: 'gh' },
+    { tok: 'mires', sep1: '/', sep2: '//', other: 'js' },
+  ]
+
+  const utf8StrSpecs = [
+    { tok: 'café', sep1: ' 🦀 ', sep2: ' → ', other: '★' },
+    { tok: 'αβ', sep1: '🚀', sep2: '::𝄞::', other: 'ω' },
+    { tok: '日本語', sep1: ':🦀:', sep2: ':★:', other: '終' },
+    { tok: '🦀é', sep1: ' + ', sep2: ' / ', other: 'π' },
+  ]
+
+  const utf8ByteLen = (s) => Buffer.byteLength(s, 'utf8')
+
+  const recipes = [
+    // 0: Bit-tagged Box::into_raw provenance across u16, u32, i64, and #[repr(C)] TaggedRec
+    () => {
+      const lines = []
+      const p = name()
+      const u16Tag = int(0, 1)
+      const u32Tag = int(0, 3)
+      const i64Tag = int(0, 7)
+      const recTag = int(1, 7)
+      lines.push(`    let ${p}_raw16 = Box::into_raw(Box::new(${int(10, 50000)}u16));`)
+      lines.push(`    let ${p}_tag16 = black_box(pack_tag(${p}_raw16, ${u16Tag}usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_tag16, 1usize));`)
+      lines.push(`    let ${p}_un16: *mut u16 = unpack_ptr(${p}_tag16, 1usize);`)
+      lines.push(`    print_bool(ptr::eq(${p}_un16, ${p}_raw16));`)
+      lines.push(`    unsafe { *${p}_un16 = (*${p}_un16).wrapping_add(${int(1, 500)}u16); }`)
+      lines.push(`    let ${p}_box16 = unsafe { Box::from_raw(${p}_un16) };`)
+      lines.push(`    print_u32(*${p}_box16 as u32);`)
+      lines.push(`    drop(${p}_box16);`)
+
+      lines.push(`    let ${p}_raw32 = Box::into_raw(Box::new(${int(100, 100000)}u32));`)
+      lines.push(`    let ${p}_tag32 = black_box(pack_tag(${p}_raw32, ${u32Tag}usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_tag32, 3usize));`)
+      lines.push(`    let ${p}_un32: *mut u32 = unpack_ptr(${p}_tag32, 3usize);`)
+      lines.push(`    print_bool(ptr::eq(${p}_un32, ${p}_raw32));`)
+      lines.push(`    unsafe { *${p}_un32 = (*${p}_un32).wrapping_mul(3).wrapping_add(${int(1, 99)}u32); }`)
+      lines.push(`    let ${p}_box32 = unsafe { Box::from_raw(${p}_un32) };`)
+      lines.push(`    print_u32(*${p}_box32);`)
+      lines.push(`    drop(${p}_box32);`)
+
+      lines.push(`    let ${p}_raw64 = Box::into_raw(Box::new(${int(-50000, 50000)}i64.wrapping_mul(1000003)));`)
+      lines.push(`    let ${p}_tag64 = black_box(pack_tag(${p}_raw64, ${i64Tag}usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_tag64, 7usize));`)
+      lines.push(`    let ${p}_un64: *mut i64 = unpack_ptr(${p}_tag64, 7usize);`)
+      lines.push(`    print_bool(ptr::eq(${p}_un64, ${p}_raw64));`)
+      lines.push(`    unsafe { *${p}_un64 = (*${p}_un64).wrapping_sub(${int(1, 5000)}i64); }`)
+      lines.push(`    let ${p}_box64 = unsafe { Box::from_raw(${p}_un64) };`)
+      lines.push(`    print_i64(*${p}_box64);`)
+      lines.push(`    drop(${p}_box64);`)
+
+      lines.push(`    let ${p}_rawrec = Box::into_raw(Box::new(TaggedRec { id: ${int(1, 999)}u32, weight: ${int(-200, 200)}i32, stamp: ${int(-10000, 10000)}i64 }));`)
+      lines.push(`    let ${p}_tagrec = black_box(pack_tag(${p}_rawrec, ${recTag}usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_tagrec, 7usize));`)
+      lines.push(`    let ${p}_unrec: *mut TaggedRec = unpack_ptr(${p}_tagrec, 7usize);`)
+      lines.push(`    print_bool(ptr::eq(${p}_unrec, ${p}_rawrec));`)
+      lines.push(`    unsafe {`)
+      lines.push(`        (*${p}_unrec).weight = (*${p}_unrec).weight.wrapping_add(${int(-50, 50)}i32);`)
+      lines.push(`        (*${p}_unrec).stamp = (*${p}_unrec).stamp.wrapping_mul(5);`)
+      lines.push(`        let erased: *mut () = black_box(${p}_unrec.cast::<()>());`)
+      lines.push(`        let id_ptr: *mut u32 = black_box(erased.cast::<u32>());`)
+      lines.push(`        *id_ptr = (*id_ptr).wrapping_add(${int(1, 50)}u32);`)
+      lines.push(`    }`)
+      lines.push(`    let ${p}_boxrec = unsafe { Box::from_raw(${p}_unrec) };`)
+      lines.push(`    print_u32(${p}_boxrec.id);`)
+      lines.push(`    print_i32(${p}_boxrec.weight);`)
+      lines.push(`    print_i64(${p}_boxrec.stamp);`)
+      lines.push(`    drop(${p}_boxrec);`)
+      addSection('addr_box', lines)
+    },
+
+    // 1: Bit-tagged Box<[T]> & Vec::into_raw_parts + slice::from_raw_parts + address offset roundtrips
+    () => {
+      const lines = []
+      const p = name()
+      const bsVals = Array.from({ length: int(4, 7) }, () => int(10, 40000))
+      const bsK = int(0, bsVals.length - 1)
+      lines.push(`    let ${p}_bs: Box<[u16]> = vec![${bsVals.map((v) => `${v}u16`).join(', ')}].into_boxed_slice();`)
+      lines.push(`    let ${p}_bs_len = ${p}_bs.len();`)
+      lines.push(`    let ${p}_bs_raw = Box::into_raw(${p}_bs) as *mut u16;`)
+      lines.push(`    let ${p}_bs_tagged = black_box(pack_tag(${p}_bs_raw, 1usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_bs_tagged, 1usize));`)
+      lines.push(`    let ${p}_bs_un: *mut u16 = unpack_ptr(${p}_bs_tagged, 1usize);`)
+      lines.push(`    {`)
+      lines.push(`        let ro = unsafe { slice::from_raw_parts(${p}_bs_un as *const u16, ${p}_bs_len) };`)
+      lines.push(`        let mut acc = 0u32;`)
+      lines.push(`        for &x in ro { acc = acc.wrapping_add(x as u32); }`)
+      lines.push(`        print_u32(acc);`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let rw = unsafe { slice::from_raw_parts_mut(${p}_bs_un, ${p}_bs_len) };`)
+      lines.push(`        rw[${bsK}] = rw[${bsK}].wrapping_add(${int(7, 250)}u16);`)
+      lines.push(`    }`)
+      lines.push(`    let ${p}_bs_kaddr = black_box((${p}_bs_un as usize) + ${bsK}usize * mem::size_of::<u16>());`)
+      lines.push(`    let ${p}_bs_kptr = ${p}_bs_kaddr as *const u16;`)
+      lines.push(`    print_usize((${p}_bs_kptr as usize) - (${p}_bs_un as usize));`)
+      lines.push(`    print_i32(unsafe { ${p}_bs_kptr.offset_from(${p}_bs_un) } as i32);`)
+      lines.push(`    print_bool(ptr::eq(${p}_bs_kptr, unsafe { ${p}_bs_un.add(${bsK}) }));`)
+      lines.push(`    print_u32(unsafe { *${p}_bs_kptr } as u32);`)
+      lines.push(`    let ${p}_bs_back: Box<[u16]> = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(${p}_bs_un, ${p}_bs_len)) };`)
+      lines.push(`    print_u32(${p}_bs_back[${bsK}] as u32);`)
+      lines.push(`    drop(${p}_bs_back);`)
+
+      const v32Vals = Array.from({ length: int(4, 7) }, () => int(1, 50000))
+      const v32K = int(0, v32Vals.length - 1)
+      const v32Tag = int(1, 3)
+      lines.push(`    let ${p}_v32: Vec<u32> = vec![${v32Vals.map((v) => `${v}u32`).join(', ')}];`)
+      lines.push(`    let (${p}_v32_ptr, ${p}_v32_len, ${p}_v32_cap) = ${p}_v32.into_raw_parts();`)
+      lines.push(`    let ${p}_v32_tag = black_box(pack_tag(${p}_v32_ptr, ${v32Tag}usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_v32_tag, 3usize));`)
+      lines.push(`    let ${p}_v32_un: *mut u32 = unpack_ptr(${p}_v32_tag, 3usize);`)
+      lines.push(`    let ${p}_v32_kptr = black_box((${p}_v32_un as usize) + ${v32K}usize * mem::size_of::<u32>()) as *mut u32;`)
+      lines.push(`    print_usize((${p}_v32_kptr as usize) - (${p}_v32_un as usize));`)
+      lines.push(`    print_i32(unsafe { ${p}_v32_kptr.offset_from(${p}_v32_un) } as i32);`)
+      lines.push(`    unsafe { *${p}_v32_kptr = (*${p}_v32_kptr).wrapping_add(${int(11, 999)}u32); }`)
+      lines.push(`    {`)
+      lines.push(`        let s = unsafe { slice::from_raw_parts(${p}_v32_un as *const u32, ${p}_v32_len) };`)
+      lines.push(`        print_u32(s[${v32K}]);`)
+      lines.push(`    }`)
+      lines.push(`    let ${p}_v32_back = unsafe { Vec::from_raw_parts(${p}_v32_un, ${p}_v32_len, ${p}_v32_cap) };`)
+      lines.push(`    print_u32(${p}_v32_back.iter().copied().fold(0u32, |a, b| a.wrapping_add(b)));`)
+      lines.push(`    drop(${p}_v32_back);`)
+
+      const epCount = int(3, 6)
+      const epK = int(0, epCount - 1)
+      const epTag = int(1, 3)
+      lines.push(`    let ${p}_vep: Vec<ElemPair> = vec![`)
+      for (let i = 0; i < epCount; i += 1) {
+        lines.push(`        ElemPair { key: ${int(1, 9000)}u32, val: ${int(-500, 500)}i32 },`)
+      }
+      lines.push(`    ];`)
+      lines.push(`    let (${p}_ep_ptr, ${p}_ep_len, ${p}_ep_cap) = ${p}_vep.into_raw_parts();`)
+      lines.push(`    let ${p}_ep_tag = black_box(pack_tag(${p}_ep_ptr, ${epTag}usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_ep_tag, 3usize));`)
+      lines.push(`    let ${p}_ep_un: *mut ElemPair = unpack_ptr(${p}_ep_tag, 3usize);`)
+      lines.push(`    let ${p}_ep_kptr = black_box((${p}_ep_un as usize) + ${epK}usize * mem::size_of::<ElemPair>()) as *mut ElemPair;`)
+      lines.push(`    print_usize((${p}_ep_kptr as usize) - (${p}_ep_un as usize));`)
+      lines.push(`    print_bool(ptr::eq(${p}_ep_kptr, unsafe { ${p}_ep_un.add(${epK}) }));`)
+      lines.push(`    unsafe {`)
+      lines.push(`        (*${p}_ep_kptr).key = (*${p}_ep_kptr).key.wrapping_add(${int(5, 75)}u32);`)
+      lines.push(`        (*${p}_ep_kptr).val = (*${p}_ep_kptr).val.wrapping_sub(${int(5, 75)}i32);`)
+      lines.push(`    }`)
+      lines.push(`    let ${p}_ep_back = unsafe { Vec::from_raw_parts(${p}_ep_un, ${p}_ep_len, ${p}_ep_cap) };`)
+      lines.push(`    print_u32(${p}_ep_back[${epK}].key);`)
+      lines.push(`    print_i32(${p}_ep_back[${epK}].val);`)
+      lines.push(`    drop(${p}_ep_back);`)
+      addSection('addr_slices', lines)
+    },
+
+    // 2: Multiple simultaneous live heap allocations non-overlap + >4 KiB buffer interior offset
+    () => {
+      const lines = []
+      const p = name()
+      const m64Vals = Array.from({ length: int(3, 5) }, () => int(-2000, 2000))
+      const m64K = int(0, m64Vals.length - 1)
+      lines.push(`    let ${p}_m0_raw = Box::into_raw(Box::new(${int(10, 9999)}u32));`)
+      lines.push(`    let (${p}_m1_raw, ${p}_m1_len, ${p}_m1_cap) = vec![${int(1, 900)}u16, ${int(1, 900)}u16, ${int(1, 900)}u16, ${int(1, 900)}u16].into_raw_parts();`)
+      lines.push(`    let (${p}_m2_raw, ${p}_m2_len, ${p}_m2_cap) = vec![${m64Vals.map((v) => `${v}i64`).join(', ')}].into_raw_parts();`)
+      lines.push(`    let ${p}_m3_box: Box<[ElemPair]> = vec![ElemPair { key: ${int(1, 99)}u32, val: ${int(-99, 99)}i32 }, ElemPair { key: ${int(1, 99)}u32, val: ${int(-99, 99)}i32 }].into_boxed_slice();`)
+      lines.push(`    let ${p}_m3_len = ${p}_m3_box.len();`)
+      lines.push(`    let ${p}_m3_raw = Box::into_raw(${p}_m3_box) as *mut ElemPair;`)
+      lines.push(`    let ${p}_tags = [`)
+      lines.push(`        black_box(pack_tag(${p}_m0_raw, 2usize)),`)
+      lines.push(`        black_box(pack_tag(${p}_m1_raw, 1usize)),`)
+      lines.push(`        black_box(pack_tag(${p}_m2_raw, 5usize)),`)
+      lines.push(`        black_box(pack_tag(${p}_m3_raw, 3usize)),`)
+      lines.push(`    ];`)
+      lines.push(`    print_usize(unpack_tag(${p}_tags[0], 3usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_tags[1], 1usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_tags[2], 7usize));`)
+      lines.push(`    print_usize(unpack_tag(${p}_tags[3], 3usize));`)
+      lines.push(`    let ${p}_u0: *mut u32 = unpack_ptr(${p}_tags[0], 3usize);`)
+      lines.push(`    let ${p}_u1: *mut u16 = unpack_ptr(${p}_tags[1], 1usize);`)
+      lines.push(`    let ${p}_u2: *mut i64 = unpack_ptr(${p}_tags[2], 7usize);`)
+      lines.push(`    let ${p}_u3: *mut ElemPair = unpack_ptr(${p}_tags[3], 3usize);`)
+      lines.push(`    let ${p}_bases = [${p}_u0 as usize, ${p}_u1 as usize, ${p}_u2 as usize, ${p}_u3 as usize];`)
+      lines.push(`    let ${p}_sizes = [mem::size_of::<u32>(), ${p}_m1_len * mem::size_of::<u16>(), ${p}_m2_len * mem::size_of::<i64>(), ${p}_m3_len * mem::size_of::<ElemPair>()];`)
+      lines.push(`    for a in 0..4usize {`)
+      lines.push(`        for b in (a + 1)..4usize {`)
+      lines.push(`            print_bool(ranges_disjoint(${p}_bases[a], ${p}_sizes[a], ${p}_bases[b], ${p}_sizes[b]));`)
+      lines.push(`            print_bool(!ptr::eq(${p}_bases[a] as *const (), ${p}_bases[b] as *const ()));`)
+      lines.push(`        }`)
+      lines.push(`    }`)
+      lines.push(`    let ${p}_m2_kptr = black_box((${p}_u2 as usize) + ${m64K}usize * mem::size_of::<i64>()) as *mut i64;`)
+      lines.push(`    unsafe {`)
+      lines.push(`        *${p}_u0 = (*${p}_u0).wrapping_add(17);`)
+      lines.push(`        *${p}_u1.add(2) = (*${p}_u1.add(2)).wrapping_add(23);`)
+      lines.push(`        *${p}_m2_kptr = (*${p}_m2_kptr).wrapping_add(1001i64);`)
+      lines.push(`        (*${p}_u3.add(1)).val = (*${p}_u3.add(1)).val.wrapping_add(31);`)
+      lines.push(`    }`)
+      lines.push(`    let ${p}_r0 = unsafe { Box::from_raw(${p}_u0) };`)
+      lines.push(`    let ${p}_r1 = unsafe { Vec::from_raw_parts(${p}_u1, ${p}_m1_len, ${p}_m1_cap) };`)
+      lines.push(`    let ${p}_r2 = unsafe { Vec::from_raw_parts(${p}_u2, ${p}_m2_len, ${p}_m2_cap) };`)
+      lines.push(`    let ${p}_r3 = unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(${p}_u3, ${p}_m3_len)) };`)
+      lines.push(`    print_u32(*${p}_r0);`)
+      lines.push(`    print_u32(${p}_r1[2] as u32);`)
+      lines.push(`    print_i64(${p}_r2[${m64K}]);`)
+      lines.push(`    print_i32(${p}_r3[1].val);`)
+      lines.push(`    drop(${p}_r0);`)
+      lines.push(`    drop(${p}_r1);`)
+      lines.push(`    drop(${p}_r2);`)
+      lines.push(`    drop(${p}_r3);`)
+
+      const bigLen = int(4300, 5000)
+      const bigK = int(4100, bigLen - 1)
+      const bigVal = int(1, 250)
+      lines.push(`    let mut ${p}_big = vec![0u8; ${bigLen}usize];`)
+      lines.push(`    ${p}_big[${bigK}] = ${bigVal}u8;`)
+      lines.push(`    let ${p}_big_ptr = black_box((${p}_big.as_ptr() as usize) + ${bigK}usize) as *const u8;`)
+      lines.push(`    print_usize((${p}_big_ptr as usize) - (${p}_big.as_ptr() as usize));`)
+      lines.push(`    print_bool(ptr::eq(${p}_big_ptr, unsafe { ${p}_big.as_ptr().add(${bigK}) }));`)
+      lines.push(`    print_u32(unsafe { *${p}_big_ptr } as u32);`)
+      lines.push(`    drop(${p}_big);`)
+      addSection('addr_multi', lines)
+    },
+
+    // 3: Flat POD `slice::as_chunks` / `as_chunks_mut` across u8, u16, u32, i32 (N in {2, 3, 4})
+    () => {
+      const lines = []
+      const c = name()
+      const widths = [2, 3, 4]
+      for (let i = widths.length - 1; i > 0; i -= 1) {
+        const j = int(0, i)
+        const tmp = widths[i]
+        widths[i] = widths[j]
+        widths[j] = tmp
+      }
+      const nU8 = widths[0]
+      const nU16 = widths[1]
+      const nU32 = widths[2]
+      const nI32 = pick([2, 3, 4])
+
+      const bVals = Array.from({ length: int(7, 13) }, () => int(0, 255))
+      const bSubStart = int(1, 3)
+      lines.push(`    let mut ${c}_u8 = black_box([${bVals.map((v) => `${v}u8`).join(', ')}]);`)
+      lines.push(`    {`)
+      lines.push(`        let (chunks, rem) = ${c}_u8.as_chunks::<${nU8}>();`)
+      lines.push(`        print_usize(chunks.len());`)
+      lines.push(`        print_usize(rem.len());`)
+      lines.push(`        print_bool(ptr::eq(chunks.as_ptr().cast::<u8>(), ${c}_u8.as_ptr()));`)
+      lines.push(`        print_bool(chunks.as_flattened() == &${c}_u8[..chunks.len() * ${nU8}]);`)
+      lines.push(`        let mut acc = 0u32;`)
+      lines.push(`        for ch in chunks {`)
+      lines.push(`            for &b in ch { acc = acc.wrapping_mul(31).wrapping_add(b as u32); }`)
+      lines.push(`        }`)
+      lines.push(`        for &b in rem { acc = acc.wrapping_mul(17).wrapping_add(b as u32); }`)
+      lines.push(`        print_u32(acc);`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let (chunks_m, rem_m) = ${c}_u8[${bSubStart}..].as_chunks_mut::<${nU8}>();`)
+      lines.push(`        for (ci, ch) in chunks_m.iter_mut().enumerate() {`)
+      lines.push(`            for (ei, b) in ch.iter_mut().enumerate() {`)
+      lines.push(`                *b = b.wrapping_add(((ci * ${nU8} + ei) as u8) ^ ${int(1, 127)}u8);`)
+      lines.push(`            }`)
+      lines.push(`        }`)
+      lines.push(`        if let Some(first_ch) = chunks_m.first_mut() {`)
+      lines.push(`            *first_ch = [${Array.from({ length: nU8 }, () => `${int(1, 250)}u8`).join(', ')}];`)
+      lines.push(`        }`)
+      lines.push(`        for b in rem_m.iter_mut() { *b = b.wrapping_add(7); }`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${c}_u8.iter().enumerate().fold(0u32, |a, (i, &b)| a.wrapping_mul(13).wrapping_add((b as u32) ^ (i as u32))));`)
+
+      const u16Vals = Array.from({ length: int(6, 11) }, () => int(0, 60000))
+      lines.push(`    let mut ${c}_u16: Vec<u16> = black_box(vec![${u16Vals.map((v) => `${v}u16`).join(', ')}]);`)
+      lines.push(`    {`)
+      lines.push(`        let (chunks, rem) = ${c}_u16.as_chunks::<${nU16}>();`)
+      lines.push(`        print_usize(chunks.len());`)
+      lines.push(`        print_usize(rem.len());`)
+      lines.push(`        print_bool(chunks.as_flattened() == &${c}_u16[..chunks.len() * ${nU16}]);`)
+      lines.push(`        let mut acc = 0u32;`)
+      lines.push(`        for ch in chunks { for &v in ch { acc = acc.wrapping_add(v as u32); } }`)
+      lines.push(`        for &v in rem { acc = acc.wrapping_sub(v as u32); }`)
+      lines.push(`        print_u32(acc);`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let (chunks_m, rem_m) = ${c}_u16.as_chunks_mut::<${nU16}>();`)
+      lines.push(`        for ch in chunks_m.iter_mut() { ch[0] = ch[0].wrapping_add(${int(10, 500)}u16); }`)
+      lines.push(`        for r in rem_m.iter_mut() { *r = r.wrapping_add(19u16); }`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${c}_u16.iter().copied().fold(0u32, |a, v| a.wrapping_mul(17).wrapping_add(v as u32)));`)
+
+      const u32Vals = Array.from({ length: int(5, 10) }, () => int(0, 100000))
+      lines.push(`    let mut ${c}_u32 = black_box([${u32Vals.map((v) => `${v}u32`).join(', ')}]);`)
+      lines.push(`    {`)
+      lines.push(`        let (chunks, rem) = ${c}_u32.as_chunks::<${nU32}>();`)
+      lines.push(`        print_usize(chunks.len());`)
+      lines.push(`        print_usize(rem.len());`)
+      lines.push(`        print_bool(ptr::eq(chunks.as_ptr().cast::<u32>(), ${c}_u32.as_ptr()));`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let (chunks_m, rem_m) = ${c}_u32.as_chunks_mut::<${nU32}>();`)
+      lines.push(`        for (i, ch) in chunks_m.iter_mut().enumerate() {`)
+      lines.push(`            ch[${nU32 - 1}] = ch[${nU32 - 1}].wrapping_add(((i as u32) + 1).wrapping_mul(101));`)
+      lines.push(`        }`)
+      lines.push(`        if let Some(last) = rem_m.last_mut() { *last = last.wrapping_add(37); }`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${c}_u32.iter().copied().fold(0u32, |a, v| a.wrapping_mul(7).wrapping_add(v)));`)
+
+      const i32Vals = Array.from({ length: int(5, 10) }, () => int(-2000, 2000))
+      lines.push(`    let mut ${c}_i32: Vec<i32> = black_box(vec![${i32Vals.map((v) => `${v}i32`).join(', ')}]);`)
+      lines.push(`    {`)
+      lines.push(`        let (chunks_m, rem_m) = ${c}_i32.as_chunks_mut::<${nI32}>();`)
+      lines.push(`        print_usize(chunks_m.len());`)
+      lines.push(`        print_usize(rem_m.len());`)
+      lines.push(`        for ch in chunks_m.iter_mut() {`)
+      lines.push(`            ch[0] = ch[0].wrapping_sub(${int(-50, 50)}i32);`)
+      lines.push(`            ch[1] = ch[1].wrapping_add(${int(-50, 50)}i32);`)
+      lines.push(`        }`)
+      lines.push(`        for r in rem_m.iter_mut() { *r = r.wrapping_neg(); }`)
+      lines.push(`    }`)
+      lines.push(`    print_i32(${c}_i32.iter().copied().fold(0i32, |a, v| a.wrapping_mul(11).wrapping_add(v)));`)
+      lines.push(`    let ${c}_short = black_box([${int(1, 90)}u16, ${int(1, 90)}u16]);`)
+      lines.push(`    let (${c}_sc, ${c}_sr) = ${c}_short.as_chunks::<3>();`)
+      lines.push(`    print_usize(${c}_sc.len());`)
+      lines.push(`    print_usize(${c}_sr.len());`)
+      addSection('chunks_flat', lines)
+    },
+
+    // 4: Nested POD chunks (`as_chunks::<2>` on `&[[u8; 2]]`, `as_chunks_mut::<2>` on `&mut [[u16; 2]]`, 4->2)
+    () => {
+      const lines = []
+      const c = name()
+      const nb8 = Array.from({ length: int(10, 15) }, () => int(1, 250))
+      lines.push(`    let ${c}_nb8: Vec<u8> = black_box(vec![${nb8.map((v) => `${v}u8`).join(', ')}]);`)
+      lines.push(`    let (${c}_c2, ${c}_r2) = ${c}_nb8.as_chunks::<2>();`)
+      lines.push(`    let (${c}_c2x2, ${c}_r2x2) = ${c}_c2.as_chunks::<2>();`)
+      lines.push(`    print_usize(${c}_c2x2.len());`)
+      lines.push(`    print_usize(${c}_r2x2.len());`)
+      lines.push(`    print_usize(${c}_r2.len());`)
+      lines.push(`    let mut ${c}_n8acc = 0u32;`)
+      lines.push(`    for blk in ${c}_c2x2 {`)
+      lines.push(`        for pair in blk {`)
+      lines.push(`            ${c}_n8acc = ${c}_n8acc.wrapping_mul(29).wrapping_add((pair[0] as u32) + ((pair[1] as u32) << 8));`)
+      lines.push(`        }`)
+      lines.push(`    }`)
+      lines.push(`    for pair in ${c}_r2x2 { ${c}_n8acc = ${c}_n8acc.wrapping_add((pair[0] as u32) + (pair[1] as u32)); }`)
+      lines.push(`    print_u32(${c}_n8acc);`)
+
+      const nb16 = Array.from({ length: int(9, 14) }, () => int(10, 30000))
+      lines.push(`    let mut ${c}_nb16: Vec<u16> = black_box(vec![${nb16.map((v) => `${v}u16`).join(', ')}]);`)
+      lines.push(`    {`)
+      lines.push(`        let (m2, rm2) = ${c}_nb16.as_chunks_mut::<2>();`)
+      lines.push(`        let (m2x2, rm2x2) = m2.as_chunks_mut::<2>();`)
+      lines.push(`        print_usize(m2x2.len());`)
+      lines.push(`        print_usize(rm2x2.len());`)
+      lines.push(`        for (i, blk) in m2x2.iter_mut().enumerate() {`)
+      lines.push(`            blk[0][1] = blk[0][1].wrapping_add((i as u16) + 5);`)
+      lines.push(`            blk[1][0] = blk[1][0].wrapping_add(13);`)
+      lines.push(`        }`)
+      lines.push(`        if let Some(tail_pair) = rm2x2.first_mut() { tail_pair[0] = tail_pair[0].wrapping_add(21); }`)
+      lines.push(`        if let Some(odd) = rm2.first_mut() { *odd = odd.wrapping_add(3); }`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${c}_nb16.iter().copied().fold(0u32, |a, v| a.wrapping_mul(19).wrapping_add(v as u32)));`)
+
+      const nb4 = Array.from({ length: int(16, 20) }, () => int(1, 200))
+      lines.push(`    let mut ${c}_nb4: Vec<u8> = black_box(vec![${nb4.map((v) => `${v}u8`).join(', ')}]);`)
+      lines.push(`    {`)
+      lines.push(`        let (c4, _) = ${c}_nb4.as_chunks_mut::<4>();`)
+      lines.push(`        let (c2x4, rem2x4) = c4.as_chunks_mut::<2>();`)
+      lines.push(`        print_usize(c2x4.len());`)
+      lines.push(`        print_usize(rem2x4.len());`)
+      lines.push(`        for grp in c2x4.iter_mut() {`)
+      lines.push(`            grp[0][0] = grp[0][0].wrapping_add(1);`)
+      lines.push(`            grp[1][3] = grp[1][3].wrapping_add(2);`)
+      lines.push(`        }`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${c}_nb4.iter().copied().fold(0u32, |a, b| a.wrapping_mul(23).wrapping_add(b as u32)));`)
+      addSection('chunks_nested', lines)
+    },
+
+    // 5: Homogeneous POD wrappers (`PodElemDag` / `PodQuad` / `PodPair` / recursive `Arr2`/`Arr4`)
+    () => {
+      const lines = []
+      const d = name()
+      const qCount = int(2, 4)
+      lines.push(`    let mut ${d}_quads: Vec<PodQuad> = black_box(vec![`)
+      for (let i = 0; i < qCount; i += 1) {
+        lines.push(`        PodQuad([${int(-200, 200)}i32, ${int(-200, 200)}i32, ${int(-200, 200)}i32, ${int(-200, 200)}i32]),`)
+      }
+      lines.push(`    ]);`)
+      lines.push(`    {`)
+      lines.push(`        let (pre, mid, suf) = unsafe { ${d}_quads.align_to::<i32>() };`)
+      lines.push(`        print_bool(pre.is_empty() && suf.is_empty());`)
+      lines.push(`        print_usize(mid.len());`)
+      lines.push(`        print_i32(mid.iter().copied().fold(0i32, |a, v| a.wrapping_add(v)));`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let (pre, mid, suf) = unsafe { ${d}_quads.align_to_mut::<i32>() };`)
+      lines.push(`        print_bool(pre.is_empty() && suf.is_empty());`)
+      lines.push(`        for (idx, slot) in mid.iter_mut().enumerate() { *slot = slot.wrapping_add((idx as i32) * 3); }`)
+      lines.push(`    }`)
+      lines.push(`    print_i32(${d}_quads[0].0[2].wrapping_add(${d}_quads[${qCount - 1}].0[3]));`)
+
+      const flat8 = Array.from({ length: 8 }, () => int(-500, 500))
+      lines.push(`    let ${d}_flat8 = black_box([${flat8.map((v) => `${v}i32`).join(', ')}]);`)
+      lines.push(`    let (${d}_qp, ${d}_qm, ${d}_qs) = unsafe { ${d}_flat8.align_to::<PodQuad>() };`)
+      lines.push(`    print_bool(${d}_qp.is_empty() && ${d}_qs.is_empty());`)
+      lines.push(`    print_usize(${d}_qm.len());`)
+      lines.push(`    print_i32(${d}_qm[0].0[1].wrapping_add(${d}_qm[1].0[2]));`)
+      lines.push(`    let (${d}_ap, ${d}_am, ${d}_as) = unsafe { ${d}_flat8.align_to::<Arr4<i32>>() };`)
+      lines.push(`    print_bool(${d}_ap.is_empty() && ${d}_as.is_empty());`)
+      lines.push(`    print_i32(${d}_am[0].0.0.wrapping_add(${d}_am[0].1.1).wrapping_add(${d}_am[1].0.1).wrapping_add(${d}_am[1].1.0));`)
+
+      const u32Words = Array.from({ length: int(3, 6) }, () => (int(0, 65535) << 16) | int(0, 65535))
+      lines.push(`    let ${d}_words: Vec<u32> = black_box(vec![${u32Words.map((v) => `${v >>> 0}u32`).join(', ')}]);`)
+      lines.push(`    let (${d}_pp, ${d}_pm, ${d}_ps) = unsafe { ${d}_words.align_to::<PodPair>() };`)
+      lines.push(`    print_bool(${d}_pp.is_empty() && ${d}_ps.is_empty());`)
+      lines.push(`    print_usize(${d}_pm.len());`)
+      lines.push(`    for (idx, pair) in ${d}_pm.iter().enumerate() {`)
+      lines.push(`        let w = ${d}_words[idx];`)
+      lines.push(`        print_bool(pair.0 == (w & 0xffff) as u16 && pair.1 == (w >> 16) as u16);`)
+      lines.push(`    }`)
+
+      lines.push(`    let mut ${d}_arr4 = black_box(Arr4(Arr2(${int(-100, 100)}i32, ${int(-100, 100)}i32), Arr2(${int(-100, 100)}i32, ${int(-100, 100)}i32)));`)
+      lines.push(`    {`)
+      lines.push(`        let ro = unsafe { slice::from_raw_parts((&${d}_arr4 as *const Arr4<i32>).cast::<i32>(), 4) };`)
+      lines.push(`        print_i32(ro[0].wrapping_add(ro[1]).wrapping_add(ro[2]).wrapping_add(ro[3]));`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let rw = unsafe { slice::from_raw_parts_mut((&mut ${d}_arr4 as *mut Arr4<i32>).cast::<i32>(), 4) };`)
+      lines.push(`        rw[1] = rw[1].wrapping_add(40);`)
+      lines.push(`        rw[3] = rw[3].wrapping_sub(15);`)
+      lines.push(`    }`)
+      lines.push(`    print_i32(${d}_arr4.0.1);`)
+      lines.push(`    print_i32(${d}_arr4.1.1);`)
+
+      lines.push(`    let mut ${d}_arr4_u16 = black_box(Arr4(Arr2(${int(1, 9000)}u16, ${int(1, 9000)}u16), Arr2(${int(1, 9000)}u16, ${int(1, 9000)}u16)));`)
+      lines.push(`    {`)
+      lines.push(`        let rw = unsafe { slice::from_raw_parts_mut((&mut ${d}_arr4_u16 as *mut Arr4<u16>).cast::<u16>(), 4) };`)
+      lines.push(`        rw.rotate_left(1);`)
+      lines.push(`    }`)
+      lines.push(`    print_u32((${d}_arr4_u16.0.0 as u32) + (${d}_arr4_u16.1.1 as u32));`)
+
+      lines.push(`    let mut ${d}_mu64: MaybeUninit<Arr4<u64>> = MaybeUninit::uninit();`)
+      lines.push(`    unsafe {`)
+      lines.push(`        let dst = slice::from_raw_parts_mut(${d}_mu64.as_mut_ptr().cast::<u64>(), 4);`)
+      lines.push(`        dst[0] = ${int(1, 50000)}u64;`)
+      lines.push(`        dst[1] = 9007199254740993u64;`)
+      lines.push(`        dst[2] = ${int(1, 50000)}u64;`)
+      lines.push(`        dst[3] = ${int(1, 50000)}u64.wrapping_mul(1000003);`)
+      lines.push(`    }`)
+      lines.push(`    let ${d}_init64 = unsafe { ${d}_mu64.assume_init() };`)
+      lines.push(`    print_u64(${d}_init64.0.0.wrapping_add(${d}_init64.0.1).wrapping_add(${d}_init64.1.0).wrapping_add(${d}_init64.1.1));`)
+      addSection('pod_wrappers', lines)
+    },
+
+    // 6: Guaranteed-aligned `AlignedBytes16` `align_to`, alignment-invariant `align_to`, & 1-byte `#[repr(u8)]` enum views
+    () => {
+      const lines = []
+      const d = name()
+      const ab16 = Array.from({ length: 16 }, () => int(0, 255))
+      lines.push(`    let mut ${d}_ab = black_box(AlignedBytes16([${ab16.map((v) => `${v}u8`).join(', ')}]));`)
+      lines.push(`    {`)
+      lines.push(`        let (p32, m32, s32) = unsafe { ${d}_ab.0.align_to::<u32>() };`)
+      lines.push(`        print_bool(p32.is_empty() && s32.is_empty());`)
+      lines.push(`        print_usize(m32.len());`)
+      lines.push(`        print_u32(m32[0] ^ m32[3]);`)
+      lines.push(`        let (p64, m64, s64) = unsafe { ${d}_ab.0.align_to::<u64>() };`)
+      lines.push(`        print_bool(p64.is_empty() && s64.is_empty());`)
+      lines.push(`        print_usize(m64.len());`)
+      lines.push(`        print_u64(m64[0] ^ m64[1]);`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let (pm, mm, sm) = unsafe { ${d}_ab.0.align_to_mut::<u32>() };`)
+      lines.push(`        print_bool(pm.is_empty() && sm.is_empty());`)
+      lines.push(`        mm[1] = mm[1].wrapping_add(0x0102_0304u32);`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(${d}_ab.0.iter().enumerate().fold(0u32, |a, (i, &b)| a.wrapping_mul(31).wrapping_add((b as u32) + (i as u32))));`)
+
+      const unal13 = Array.from({ length: 13 }, () => int(0, 255))
+      lines.push(`    let ${d}_u13 = black_box([${unal13.map((v) => `${v}u8`).join(', ')}]);`)
+      lines.push(`    let (${d}_up, ${d}_um, ${d}_us) = unsafe { ${d}_u13.align_to::<u32>() };`)
+      lines.push(`    print_bool(${d}_up.len() + ${d}_um.len() * 4 + ${d}_us.len() == ${d}_u13.len());`)
+      lines.push(`    print_bool(ptr::eq(unsafe { ${d}_u13.as_ptr().add(${d}_up.len()) }.cast::<()>(), ${d}_um.as_ptr().cast::<()>()));`)
+      lines.push(`    let mut ${d}_recon = Vec::with_capacity(13);`)
+      lines.push(`    ${d}_recon.extend_from_slice(${d}_up);`)
+      lines.push(`    for &w in ${d}_um { ${d}_recon.extend_from_slice(&w.to_ne_bytes()); }`)
+      lines.push(`    ${d}_recon.extend_from_slice(${d}_us);`)
+      lines.push(`    print_bool(${d}_recon.as_slice() == ${d}_u13.as_slice());`)
+
+      const tcPick = Array.from({ length: 4 }, () => pick(tagVariants))
+      const tfPick = Array.from({ length: 5 }, () => pick(tagVariants))
+      const tfMut0 = pick(tagVariants)
+      const tfMut4 = pick(tagVariants)
+      const tsPick = Array.from({ length: 6 }, () => pick(tagVariants))
+      lines.push(`    let ${d}_tc = black_box(TinyCode([${tcPick.map(([v]) => v).join(', ')}]));`)
+      lines.push(`    let ${d}_tc_bytes = unsafe { slice::from_raw_parts((&${d}_tc as *const TinyCode).cast::<u8>(), 4) };`)
+      lines.push(`    print_bool(${d}_tc_bytes == &[${tcPick.map(([, b]) => `${b}u8`).join(', ')}]);`)
+      lines.push(`    let ${d}_tc_arr: &[u8; 4] = unsafe { &*(&${d}_tc as *const TinyCode as *const [u8; 4]) };`)
+      lines.push(`    print_u32((${d}_tc_arr[0] as u32) + (${d}_tc_arr[1] as u32) + (${d}_tc_arr[2] as u32) + (${d}_tc_arr[3] as u32));`)
+
+      lines.push(`    let mut ${d}_tf = black_box(TagFrame {`)
+      lines.push(`        head: ${tfPick[0][0]},`)
+      lines.push(`        body: [${tfPick[1][0]}, ${tfPick[2][0]}, ${tfPick[3][0]}],`)
+      lines.push(`        tail: ${tfPick[4][0]},`)
+      lines.push(`    });`)
+      lines.push(`    {`)
+      lines.push(`        let ro = unsafe { slice::from_raw_parts((&${d}_tf as *const TagFrame).cast::<u8>(), mem::size_of::<TagFrame>()) };`)
+      lines.push(`        print_usize(ro.len());`)
+      lines.push(`        print_bool(ro == &[${tfPick.map(([, b]) => `${b}u8`).join(', ')}]);`)
+      lines.push(`    }`)
+      lines.push(`    {`)
+      lines.push(`        let rw = unsafe { slice::from_raw_parts_mut((&mut ${d}_tf as *mut TagFrame).cast::<u8>(), mem::size_of::<TagFrame>()) };`)
+      lines.push(`        rw[0] = ${tfMut0[1]}u8;`)
+      lines.push(`        rw[4] = ${tfMut4[1]}u8;`)
+      lines.push(`    }`)
+      lines.push(`    print_u32(tag_byte_score(${d}_tf.head) + tag_byte_score(${d}_tf.body[1]) + tag_byte_score(${d}_tf.tail));`)
+
+      lines.push(`    let ${d}_ts = black_box([${tsPick.map(([v]) => v).join(', ')}]);`)
+      lines.push(`    let (${d}_ep, ${d}_em, ${d}_es) = unsafe { ${d}_ts.align_to::<u8>() };`)
+      lines.push(`    print_bool(${d}_ep.is_empty() && ${d}_es.is_empty());`)
+      lines.push(`    print_bool(${d}_em == &[${tsPick.map(([, b]) => `${b}u8`).join(', ')}]);`)
+      addSection('pod_enum_align', lines)
+    },
+
+    // 7: Selective fat-slice `&str` pointer/offset provenance (literals, heap String, encode_utf8, from_str)
+    () => {
+      const lines = []
+      const s = name()
+      const asc = pick(asciiStrSpecs)
+      const ascBase = `${asc.tok}${asc.sep1}${asc.tok}${asc.sep2}${asc.tok}:${asc.other}`
+      const ascLen = utf8ByteLen(asc.tok)
+      const ascOff1 = ascLen + utf8ByteLen(asc.sep1)
+      const ascOff2 = ascOff1 + ascLen + utf8ByteLen(asc.sep2)
+
+      const utf = pick(utf8StrSpecs)
+      const utfBase = `${utf.tok}${utf.sep1}${utf.tok}${utf.sep2}${utf.tok}|${utf.other}`
+      const utfLen = utf8ByteLen(utf.tok)
+      const utfOff1 = utfLen + utf8ByteLen(utf.sep1)
+      const utfOff2 = utfOff1 + utfLen + utf8ByteLen(utf.sep2)
+
+      lines.push(`    let ${s}_asc: &str = black_box("${ascBase}");`)
+      lines.push(`    let ${s}_a1 = black_box(&${s}_asc[0..${ascLen}]);`)
+      lines.push(`    let ${s}_a1_dup = black_box(&${s}_asc[0..${ascLen}]);`)
+      lines.push(`    let ${s}_a2 = black_box(&${s}_asc[${ascOff1}..${ascOff1 + ascLen}]);`)
+      lines.push(`    let ${s}_a3 = black_box(&${s}_asc[${ascOff2}..${ascOff2 + ascLen}]);`)
+      lines.push(`    let ${s}_a_end = black_box(&${s}_asc[${s}_asc.len()..]);`)
+      lines.push(`    print_bool(${s}_a1 == ${s}_a2 && ${s}_a2 == ${s}_a3);`)
+      lines.push(`    print_bool(ptr::eq(${s}_a1, ${s}_a1_dup));`)
+      lines.push(`    print_bool(!ptr::eq(${s}_a1, ${s}_a2));`)
+      lines.push(`    print_bool(!ptr::eq(${s}_a2, ${s}_a3));`)
+      lines.push(`    print_bool(ptr::eq(${s}_a1.as_ptr(), ${s}_a1_dup.as_ptr()));`)
+      lines.push(`    print_bool(!ptr::eq(${s}_a1.as_ptr(), ${s}_a2.as_ptr()));`)
+      lines.push(`    print_usize((${s}_a2.as_ptr() as usize) - (${s}_asc.as_ptr() as usize));`)
+      lines.push(`    print_usize(str_sub_offset(${s}_asc, ${s}_a3));`)
+      lines.push(`    print_i32(str_sub_offset_from(${s}_asc, ${s}_a2));`)
+      lines.push(`    print_i32(unsafe { ${s}_a3.as_ptr().offset_from(${s}_asc.as_ptr()) } as i32);`)
+      lines.push(`    print_usize(str_sub_offset(${s}_asc, ${s}_a_end));`)
+      lines.push(`    print_bool(str_sub_offset(${s}_asc, ${s}_a_end) == ${s}_asc.len());`)
+      lines.push(`    print_str(${s}_asc);`)
+      lines.push(`    print_str(${s}_a2);`)
+
+      lines.push(`    let ${s}_utf: &str = black_box("${utfBase}");`)
+      lines.push(`    let ${s}_u1 = black_box(&${s}_utf[0..${utfLen}]);`)
+      lines.push(`    let ${s}_u1_dup = black_box(&${s}_utf[0..${utfLen}]);`)
+      lines.push(`    let ${s}_u2 = black_box(&${s}_utf[${utfOff1}..${utfOff1 + utfLen}]);`)
+      lines.push(`    let ${s}_u3 = black_box(&${s}_utf[${utfOff2}..${utfOff2 + utfLen}]);`)
+      lines.push(`    let ${s}_u_end = black_box(&${s}_utf[${s}_utf.len()..]);`)
+      lines.push(`    print_bool(${s}_u1 == ${s}_u2 && ${s}_u2 == ${s}_u3);`)
+      lines.push(`    print_bool(ptr::eq(${s}_u1, ${s}_u1_dup));`)
+      lines.push(`    print_bool(!ptr::eq(${s}_u1, ${s}_u2));`)
+      lines.push(`    print_bool(!ptr::eq(${s}_u1, ${s}_u3));`)
+      lines.push(`    print_usize(str_sub_offset(${s}_utf, ${s}_u2));`)
+      lines.push(`    print_usize(str_sub_offset(${s}_utf, ${s}_u3));`)
+      lines.push(`    print_i32(str_sub_offset_from(${s}_utf, ${s}_u_end));`)
+      lines.push(`    print_str(${s}_utf);`)
+      lines.push(`    print_str(${s}_u3);`)
+
+      lines.push(`    let ${s}_owned = black_box(String::from("${utfBase}"));`)
+      lines.push(`    let ${s}_owned_ptr = ${s}_owned.as_ptr();`)
+      lines.push(`    let ${s}_oref: &str = black_box(${s}_owned.as_str());`)
+      lines.push(`    print_bool(ptr::eq(${s}_owned_ptr, ${s}_oref.as_ptr()));`)
+      lines.push(`    let ${s}_o1 = black_box(&${s}_oref[0..${utfLen}]);`)
+      lines.push(`    let ${s}_o2 = black_box(&${s}_oref[${utfOff1}..${utfOff1 + utfLen}]);`)
+      lines.push(`    let ${s}_o_end = black_box(&${s}_oref[${s}_oref.len()..]);`)
+      lines.push(`    print_bool(${s}_o1 == ${s}_o2 && !ptr::eq(${s}_o1, ${s}_o2));`)
+      lines.push(`    print_usize((${s}_o2.as_ptr() as usize) - (${s}_owned_ptr as usize));`)
+      lines.push(`    print_i32(unsafe { ${s}_o_end.as_ptr().offset_from(${s}_owned_ptr) } as i32);`)
+      lines.push(`    let (${s}_sp_l, ${s}_sp_r) = ${s}_oref.split_at(${utfOff1});`)
+      lines.push(`    print_bool(ptr::eq(${s}_sp_l.as_ptr(), ${s}_owned_ptr));`)
+      lines.push(`    print_usize((${s}_sp_r.as_ptr() as usize) - (${s}_owned_ptr as usize));`)
+      lines.push(`    print_str(&format!("{}:{}:{}", ${s}_a1, ${s}_u2, ${s}_o2));`)
+
+      const encChar = pick(['A', 'é', 'π', '日', '→', '🦀', '🚀', '𝄞'])
+      lines.push(`    let mut ${s}_cbuf = black_box([0u8; 4]);`)
+      lines.push(`    let ${s}_cbuf_ptr = ${s}_cbuf.as_ptr();`)
+      lines.push(`    let ${s}_enc_mut: &mut str = '${encChar}'.encode_utf8(&mut ${s}_cbuf);`)
+      lines.push(`    let ${s}_enc_ref: &str = black_box(&*${s}_enc_mut);`)
+      lines.push(`    print_bool(ptr::eq(${s}_enc_ref.as_ptr(), ${s}_cbuf_ptr));`)
+      lines.push(`    print_usize(${s}_enc_ref.len());`)
+      lines.push(`    print_str(${s}_enc_ref);`)
+
+      const f64Str = pick(['-12.75', '3.14159265', '0.125', '-0.0', '1.25e3', '42.625'])
+      const f32Str = pick(['-3.5', '0.25', '128.125', '-0.0', '2.5e2', '7.75'])
+      const numBase = `a=${f64Str};b=${f32Str};end`
+      const f64Start = 2
+      const f64End = f64Start + f64Str.length
+      const f32Start = f64End + 3
+      const f32End = f32Start + f32Str.length
+      lines.push(`    let ${s}_nums: &str = black_box("${numBase}");`)
+      lines.push(`    let ${s}_pf64 = f64::from_str(black_box(&${s}_nums[${f64Start}..${f64End}])).unwrap();`)
+      lines.push(`    let ${s}_pf32 = f32::from_str(black_box(&${s}_nums[${f32Start}..${f32End}])).unwrap();`)
+      lines.push(`    print_f64(${s}_pf64);`)
+      lines.push(`    print_u64(${s}_pf64.to_bits());`)
+      lines.push(`    print_f64(${s}_pf32 as f64);`)
+      lines.push(`    print_u32(${s}_pf32.to_bits());`)
+      addSection('fat_str_ops', lines)
+    },
+
+    // 8: BTreeMap<&str, i32> & BTreeSet<&str> key provenance + BTreeMap<String, i32> lookup by &str
+    () => {
+      const lines = []
+      const s = name()
+      const asc = pick(asciiStrSpecs)
+      const ascBase = `${asc.tok}${asc.sep1}${asc.tok}${asc.sep2}${asc.tok}:${asc.other}`
+      const ascLen = utf8ByteLen(asc.tok)
+      const ascOff1 = ascLen + utf8ByteLen(asc.sep1)
+      const ascOff2 = ascOff1 + ascLen + utf8ByteLen(asc.sep2)
+      const ascOtherOff = ascOff2 + ascLen + 1
+      const ascOtherLen = utf8ByteLen(asc.other)
+
+      const utf = pick(utf8StrSpecs)
+      const utfBase = `${utf.tok}${utf.sep1}${utf.tok}${utf.sep2}${utf.tok}|${utf.other}`
+      const utfLen = utf8ByteLen(utf.tok)
+      const utfOff1 = utfLen + utf8ByteLen(utf.sep1)
+      const utfOff2 = utfOff1 + utfLen + utf8ByteLen(utf.sep2)
+      const utfOtherOff = utfOff2 + utfLen + 1
+      const utfOtherLen = utf8ByteLen(utf.other)
+
+      const mv1 = int(-200, 200)
+      const mv2 = int(-200, 200)
+      const mv3 = int(-200, 200)
+      lines.push(`    let ${s}_asc: &str = black_box("${ascBase}");`)
+      lines.push(`    let ${s}_a1 = black_box(&${s}_asc[0..${ascLen}]);`)
+      lines.push(`    let ${s}_a2 = black_box(&${s}_asc[${ascOff1}..${ascOff1 + ascLen}]);`)
+      lines.push(`    let ${s}_a3 = black_box(&${s}_asc[${ascOff2}..${ascOff2 + ascLen}]);`)
+      lines.push(`    let ${s}_a_other = black_box(&${s}_asc[${ascOtherOff}..${ascOtherOff + ascOtherLen}]);`)
+      lines.push(`    let ${s}_utf: &str = black_box("${utfBase}");`)
+      lines.push(`    let ${s}_u1 = black_box(&${s}_utf[0..${utfLen}]);`)
+      lines.push(`    let ${s}_u2 = black_box(&${s}_utf[${utfOff1}..${utfOff1 + utfLen}]);`)
+      lines.push(`    let ${s}_u3 = black_box(&${s}_utf[${utfOff2}..${utfOff2 + utfLen}]);`)
+      lines.push(`    let ${s}_u_other = black_box(&${s}_utf[${utfOtherOff}..${utfOtherOff + utfOtherLen}]);`)
+      lines.push(`    let mut ${s}_rmap: BTreeMap<&str, i32> = BTreeMap::new();`)
+      lines.push(`    ${s}_rmap.insert(${s}_a2, ${mv1}i32);`)
+      lines.push(`    ${s}_rmap.insert(${s}_a_other, ${mv2}i32);`)
+      lines.push(`    ${s}_rmap.insert(${s}_u3, ${mv3}i32);`)
+      lines.push(`    let (&${s}_rk, &${s}_rv) = ${s}_rmap.get_key_value(${s}_a1).unwrap();`)
+      lines.push(`    print_i32(${s}_rv);`)
+      lines.push(`    print_bool(ptr::eq(${s}_rk, ${s}_a2));`)
+      lines.push(`    print_bool(!ptr::eq(${s}_rk, ${s}_a1));`)
+      lines.push(`    print_usize(str_sub_offset(${s}_asc, ${s}_rk));`)
+      lines.push(`    let (&${s}_uk, &${s}_uv) = ${s}_rmap.get_key_value(${s}_u1).unwrap();`)
+      lines.push(`    print_i32(${s}_uv);`)
+      lines.push(`    print_bool(ptr::eq(${s}_uk, ${s}_u3));`)
+      lines.push(`    print_usize(str_sub_offset(${s}_utf, ${s}_uk));`)
+
+      lines.push(`    let mut ${s}_smap: BTreeMap<String, i32> = BTreeMap::new();`)
+      lines.push(`    ${s}_smap.insert(String::from(${s}_a1), ${mv1}i32);`)
+      lines.push(`    ${s}_smap.insert(String::from(${s}_u1), ${mv3}i32);`)
+      lines.push(`    ${s}_smap.insert(String::from(${s}_u_other), ${mv2}i32);`)
+      lines.push(`    if let Some(slot) = ${s}_smap.get_mut(${s}_a3) { *slot = slot.wrapping_add(11); }`)
+      lines.push(`    print_i32(*${s}_smap.get(${s}_a2).unwrap());`)
+      lines.push(`    print_i32(*${s}_smap.get(${s}_u2).unwrap());`)
+      lines.push(`    print_bool(${s}_smap.contains_key(${s}_u3));`)
+      lines.push(`    print_bool(${s}_smap.contains_key("__missing__"));`)
+      addSection('fat_str_maps', lines)
+    },
+
+    // 9: Deep recursive `Box<T>` trees (depth 18..26), `Drop` counting, `BTreeSet` set ops, & `Result<Impossible, E>`
+    () => {
+      const lines = []
+      const t = name()
+      const depth = int(18, 26)
+      const tSeed = int(1, 0x7fff_ffff)
+      const delta = int(-15, 15)
+      const flipMod = int(2, 7)
+      lines.push(`    TREE_DROPS.store(0, Ordering::Relaxed);`)
+      lines.push(`    let mut ${t}_tree = build_deep_tree(${depth}u32, ${tSeed}u32);`)
+      lines.push(`    print_u32(tree_depth(&${t}_tree));`)
+      lines.push(`    print_i32(tree_sum(&${t}_tree));`)
+      lines.push(`    tree_mutate(&mut ${t}_tree, ${delta}i32, ${flipMod}i32);`)
+      lines.push(`    print_u32(tree_depth(&${t}_tree));`)
+      lines.push(`    print_i32(tree_sum(&${t}_tree));`)
+      lines.push(`    let mut ${t}_set_a: BTreeSet<i32> = BTreeSet::new();`)
+      lines.push(`    tree_collect_set(&${t}_tree, &mut ${t}_set_a);`)
+      lines.push(`    print_usize(TREE_DROPS.load(Ordering::Relaxed));`)
+      lines.push(`    drop(${t}_tree);`)
+      lines.push(`    print_usize(TREE_DROPS.load(Ordering::Relaxed));`)
+
+      const sharedAB = Array.from({ length: int(2, 4) }, () => int(-15, 15))
+      const extraA = Array.from({ length: int(4, 7) }, () => int(-20, 20))
+      const valsB = Array.from({ length: int(8, 13) }, () => int(-20, 20))
+      lines.push(`    for x in [${[...sharedAB, ...extraA].map((v) => `${v}i32`).join(', ')}] { ${t}_set_a.insert(x); }`)
+      lines.push(`    let mut ${t}_set_b: BTreeSet<i32> = BTreeSet::new();`)
+      lines.push(`    for x in [${[...sharedAB, ...valsB].map((v) => `${v}i32`).join(', ')}] { ${t}_set_b.insert(x); }`)
+      lines.push(`    let ${t}_u_cnt = ${t}_set_a.union(&${t}_set_b).count();`)
+      lines.push(`    let ${t}_u_sum = ${t}_set_a.union(&${t}_set_b).copied().fold(0i32, |a, b| a.wrapping_mul(3).wrapping_add(b));`)
+      lines.push(`    let ${t}_i_sum = ${t}_set_a.intersection(&${t}_set_b).copied().fold(0i32, |a, b| a.wrapping_mul(5).wrapping_add(b));`)
+      lines.push(`    let ${t}_d_sum = ${t}_set_a.difference(&${t}_set_b).copied().fold(0i32, |a, b| a.wrapping_mul(7).wrapping_add(b));`)
+      lines.push(`    let ${t}_s_sum = ${t}_set_a.symmetric_difference(&${t}_set_b).copied().fold(0i32, |a, b| a.wrapping_mul(11).wrapping_add(b));`)
+      lines.push(`    print_usize(${t}_u_cnt);`)
+      lines.push(`    print_i32(${t}_u_sum);`)
+      lines.push(`    print_i32(${t}_i_sum);`)
+      lines.push(`    print_i32(${t}_d_sum);`)
+      lines.push(`    print_i32(${t}_s_sum);`)
+      lines.push(`    print_bool(${t}_set_a.is_subset(&${t}_set_b));`)
+      lines.push(`    print_bool(${t}_set_a.is_superset(&${t}_set_b));`)
+      lines.push(`    print_bool(${t}_set_a.is_disjoint(&${t}_set_b));`)
+      lines.push(`    print_i32(${t}_set_b.pop_first().unwrap_or(-9999));`)
+      lines.push(`    print_i32(${t}_set_b.pop_last().unwrap_or(-9999));`)
+      lines.push(`    print_usize(${t}_set_b.len());`)
+
+      const err1 = int(-500, 500)
+      const err2 = int(-500, 500)
+      const bias = int(-50, 50)
+      const pairA = int(-300, 300)
+      const pairB = int(1, 5000)
+      lines.push(`    let ${t}_imp1 = black_box(fail_impossible::<i32>(${err1}i32));`)
+      lines.push(`    print_bool(${t}_imp1.is_ok());`)
+      lines.push(`    print_bool(${t}_imp1.is_err());`)
+      lines.push(`    print_i32(${t}_imp1.unwrap_err());`)
+      lines.push(`    let (${t}_ok2, ${t}_err2, ${t}_code2) = inspect_impossible(black_box(fail_impossible::<String>(${err2}i32)), |e| e.wrapping_mul(3).wrapping_add(7));`)
+      lines.push(`    print_bool(${t}_ok2);`)
+      lines.push(`    print_bool(${t}_err2);`)
+      lines.push(`    print_i32(${t}_code2);`)
+      lines.push(`    let ${t}_sink_res = black_box(invoke_sink(RejectSink { bias: ${bias}i32 }, ${err1}i32));`)
+      lines.push(`    let ${t}_mapped = ${t}_sink_res.map_err(|e| e.wrapping_sub(9));`)
+      lines.push(`    print_bool(${t}_mapped.is_err());`)
+      lines.push(`    match ${t}_mapped {`)
+      lines.push(`        Ok(imp) => match imp._void {},`)
+      lines.push(`        Err(v) => print_i32(v),`)
+      lines.push(`    }`)
+      lines.push(`    let ${t}_void_res = black_box(fail_void_pair(${pairA}i32, ${pairB}u32));`)
+      lines.push(`    print_bool(${t}_void_res.is_err());`)
+      lines.push(`    match ${t}_void_res {`)
+      lines.push(`        Ok(v) => match v {},`)
+      lines.push(`        Err((a, b)) => { print_i32(a); print_u32(b); }`)
+      lines.push(`    }`)
+      lines.push(`    let ${t}_opt_imp: Option<Impossible<i32>> = black_box(None);`)
+      lines.push(`    print_bool(${t}_opt_imp.is_none());`)
+      lines.push(`    print_bool(${t}_opt_imp.is_some());`)
+      addSection('tree_set_imp', lines)
+    },
+  ]
+
+  // Exercise all 10 Phase 5 architectural surface sections on every family-i seed.
+  for (let i = 0; i < recipes.length; i += 1) recipes[i]()
+
+  return {
+    body: entryLines.join('\n'),
+    items: items + '\n' + fnDefs.join('\n'),
+    abort: false,
+    usesAlloc: true,
+  }
+}
+
 // ---------------------------------------------------------------------------- assembly
 
 const generators = {
@@ -2190,6 +3257,7 @@ const generators = {
   f: familyF,
   g: familyG,
   h: familyH,
+  i: familyI,
 }
 
 const generated = generators[family]()
