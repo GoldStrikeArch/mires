@@ -127,12 +127,17 @@ FAST_FIXTURES=(
 	479_split_region_rawtable_alloc
 	480_union_subfield_and_arc_from_box_dyn
 	481_zst_slice_and_u32_max_len_loop
+	482_tagged_ptr_live_addr_roundtrip
+	483_slice_as_chunks_pod
+	484_generic_array_scalar_and_tinystr_byte_view
+	485_nested_chunks_and_offset0_prefix_erasure
+	guard_as_chunks
 	guard_custom_allocator
 	guard_heap_retype
 )
 
 # Fixtures that intentionally trigger mires-specific runtime safety refusals
-# (use-after-free, non-scalar byte view / heap retype, as_chunks guard). In
+# (use-after-free, non-scalar byte view / heap retype). In
 # LLVM wasm32 linear memory these either exhibit UB or permit raw byte access
 # rather than trapping, so they are cross-checked across all 5 mires profiles
 # and skipped only for the llvm-wasm32 oracle.
@@ -141,7 +146,6 @@ LLVM_WASM32_RUNTIME_GUARD_SKIP=(
 	370_retyped_alloc_write_bytes_abort
 	396_lazy_proxy_non_scalar_abort
 	404_realloc_scaled_non_scalar_abort
-	guard_as_chunks
 	guard_heap_retype
 	guard_use_after_free
 	guard_zeroed_retype

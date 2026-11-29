@@ -165,7 +165,6 @@
     "slice::swap_panics::index_a_greater_than_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
     "slice::swap_panics::index_b_equals_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
     "slice::swap_panics::index_b_greater_than_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
-    "slice::test_align_to_mut_aliasing": "guard_as_chunks fail-closed boundary on align_to_mut::<[u8; 2]>()",
     "slice::test_copy_within_panics_src_inverted": "0001-panic-without-formatting.patch strips formatted copy_within panic message",
     "slice::test_copy_within_panics_src_too_long": "0001-panic-without-formatting.patch strips formatted copy_within panic message",
     "slice::test_flatten_mut_size_overflow": "0001-panic-without-formatting.patch strips formatted slice::as_flattened_mut overflow message",

@@ -66,6 +66,15 @@
       "skippedTests": {}
     },
     {
+      "name": "brotli-decompressor",
+      "version": "5.0.3",
+      "category": "compression",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
+    },
+    {
       "name": "bytes",
       "version": "1.12.2",
       "category": "buffers",
@@ -75,43 +84,20 @@
         "test_buf",
         "test_buf_mut",
         "test_bytes",
+        "test_bytes_odd_alloc",
         "test_chain",
+        "test_debug",
         "test_iter",
         "test_limit",
         "test_reader",
         "test_take",
         "test_writer"
       ],
-      "notes": "Excludes test_serde (needs serde_test), test_bytes_vec_alloc (oversized static LEDGER constant), test_bytes_odd_alloc (mires-std System::alloc recursion with custom #[global_allocator]), and test_debug (1 test hitting Bytes::from(Vec) low-bit pointer tagging).",
+      "notes": "Excludes test_serde (needs serde_test) and test_bytes_vec_alloc (oversized static LEDGER constant). All 26 prior compiler skips (KIND_VEC, BytesMut::freeze, owned_*, test_debug, test_bytes_odd_alloc) resolved by Phase 5 Root 2.",
       "skippedTests": {
+        "advance_bytes_mut_remaining_capacity": "Runs a 2.86M-iteration allocation loop (verified passing; skipped in continuous CI for runtime budget).",
         "buf::buf_impl::tests::sign_extend_more_than_eight_bytes_panics_in_debug": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
-        "copy_to_bytes": "Compiler/runtime limit: Bytes::from(Vec)/BytesMut::freeze tags bit 0 (KIND_VEC) on raw pointers, stripping JS heap block provenance on dealloc.",
-        "test_bytes_mut_reuse": "Compiler/runtime limit: Bytes::from(Vec)/BytesMut::freeze low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "advance_vec": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "arc_is_unique": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "freeze_after_advance": "Compiler/runtime limit: BytesMut::freeze low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "freeze_clone_unique": "Compiler/runtime limit: BytesMut::freeze low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "owned_buf_sharing": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
-        "owned_buf_slicing": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
-        "owned_dropped_exactly_once": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
-        "owned_into_vec": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
-        "owned_is_unique_always_false": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
-        "owned_safe_drop_on_as_ref_panic": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
-        "owned_to_mut": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
-        "owned_to_vec": "Compiler/runtime limit: Bytes::from_owner pointer provenance on dealloc.",
-        "shared_is_unique": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "slice_empty_addr": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "split_off_empty_addr": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "split_to_1": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "split_to_empty_addr": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "stress": "Gated on #[cfg(not(target_arch = \"wasm32\"))] (uses multi-threaded std::thread::spawn).",
-        "test_bytes_capacity_len": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "test_bytes_into_vec_promotable_even": "Compiler/runtime limit: Bytes checks LSB alignment (ptr as usize & 1 == 0) and untags pointer.",
-        "test_bytesmut_from_bytes_": "Compiler/runtime limit: Bytes checks LSB alignment (ptr as usize & 1 == 0) for promotable even-pointer path.",
-        "vec_is_unique": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "chain_get_bytes": "Compiler/runtime limit: copy_to_bytes/BytesMut::freeze low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "collect_two_bufs": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc.",
-        "take_chunks_vectored": "Compiler/runtime limit: Bytes::from(Vec) low-bit pointer tagging strips JS heap block provenance on dealloc."
+        "stress": "Gated on #[cfg(not(target_arch = \"wasm32\"))] (uses multi-threaded std::thread::spawn)."
       }
     },
     {
@@ -194,6 +180,17 @@
       "skippedTests": {}
     },
     {
+      "name": "encoding_rs",
+      "version": "0.8.44",
+      "category": "encoding",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {
+        "mem::tests::test_convert_utf8_to_latin1_lossy_panics": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off."
+      }
+    },
+    {
       "name": "flate2",
       "version": "1.1.11",
       "category": "compression",
@@ -216,6 +213,15 @@
       "skippedTests": {
         "test_extract_success": "Reads .gz fixture files via std::fs (filesystem operations are unsupported on JS targets)."
       }
+    },
+    {
+      "name": "generic-array",
+      "version": "0.14.7",
+      "category": "data-structures",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "skippedTests": {}
     },
     {
       "name": "globset",
@@ -274,10 +280,7 @@
       "lib": true,
       "tests": ["equivalent_trait", "macros_full_path", "tests"],
       "notes": "tests/quick.rs requires quickcheck.",
-      "skippedTests": {
-        "map::tests::partial_eq_and_eq": "Compiler/runtime bug: heap block retype error (4-byte elements read as 8-byte ones) during IndexMap clone/swap_remove/PartialEq.",
-        "set::tests::partial_eq_and_eq": "Compiler/runtime bug: heap block retype error (4-byte elements read as 8-byte ones) during IndexSet clone/swap_remove/PartialEq."
-      }
+      "skippedTests": {}
     },
     {
       "name": "itertools",
@@ -386,8 +389,6 @@
         "modpow",
         "roots"
       ],
-      "noDefaultFeatures": true,
-      "notes": "Built with --no-default-features (same as oracle/crates) because mires-std lacks inherent f64::cbrt used by num-integer's std feature.",
       "skippedTests": {}
     },
     {
@@ -397,9 +398,7 @@
       "tier": "full",
       "lib": true,
       "tests": ["average", "roots"],
-      "noDefaultFeatures": true,
       "features": ["i128"],
-      "notes": "Built with --no-default-features --features i128 because mires-std lacks inherent f64::cbrt used under std feature.",
       "skippedTests": {}
     },
     {
@@ -419,9 +418,7 @@
       "tier": "full",
       "lib": true,
       "tests": ["cast"],
-      "noDefaultFeatures": true,
       "features": ["i128"],
-      "notes": "Built with --no-default-features --features i128 because mires-std lacks inherent f32/f64::abs_sub used by Float impls under std feature.",
       "skippedTests": {
         "clamp_max_nan_max": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
         "clamp_min_nan_min": "Gated on #[cfg(debug_assertions)], which cargo-mires disables via -Cdebug-assertions=off.",
@@ -697,9 +694,7 @@
       "lib": true,
       "tests": [],
       "dropOptDeps": ["arbitrary", "malloc_size_of", "serde"],
-      "skippedTests": {
-        "tests::test_retain": "Compiler bug: SmallVec::retain panics in tests::test_retain (inline/spilled union ptr::copy_nonoverlapping + drop_in_place)."
-      }
+      "skippedTests": {}
     },
     {
       "name": "strsim",
@@ -708,6 +703,18 @@
       "tier": "full",
       "lib": true,
       "tests": ["lib"],
+      "skippedTests": {}
+    },
+    {
+      "name": "tinystr",
+      "version": "0.8.5",
+      "category": "strings",
+      "tier": "full",
+      "lib": false,
+      "tests": ["serde"],
+      "features": ["serde"],
+      "dropDevDeps": ["rand"],
+      "notes": "Lib tests use rand (getrandom on wasm32); serde integration suite verifies 1-byte POD byte-view serialization roundtrips.",
       "skippedTests": {}
     },
     {
@@ -774,10 +781,7 @@
       "lib": true,
       "tests": ["basic", "emitter", "scanner", "spec_test", "test_round_trip"],
       "notes": "tests/quickcheck.rs requires quickcheck and tests/yaml-test-suite.rs requires libtest-mimic.",
-      "skippedTests": {
-        "yaml::test::test_read_bom": "Compiler/runtime bug: encoding_rs calls slice::as_chunks::<16>() on flat &[u8], aborted by __rt.chunk_slice.",
-        "yaml::test::test_read_trap": "Compiler/runtime bug: encoding_rs calls slice::as_chunks::<16>() on flat &[u8], aborted by __rt.chunk_slice."
-      }
+      "skippedTests": {}
     }
   ]
 }

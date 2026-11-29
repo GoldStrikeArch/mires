@@ -190,7 +190,7 @@ impl JsCx<'_> {
         value: Expr,
         depth: usize,
     ) -> Res<Option<Expr>> {
-        if from_ty == to_ty {
+        if from_ty == to_ty || self.table.peeled(from_ty) == self.table.peeled(to_ty) {
             return Ok(Some(value));
         }
         if depth >= 16 {
