@@ -1,12 +1,7 @@
-//! `.d.ts` synthesis, tcx side: the TypeScript a Rust signature comes out as.
+//! `.d.ts` synthesis, `TyCtxt` side: maps Rust function signatures to [`Dts`] records.
 //!
-//! The [`Dts`] value this produces and the writer that turns a module's worth of them into the
-//! finished `.d.ts` text live in [`rcgjs_object::dts`]; the link step has no `TyCtxt` to compute a
-//! signature with, and this half has nothing to print.
-//!
-//! A compiled island is an ES module with exported entry points and imports of its own, and nothing
-//! about it says what those entries take or answer. This writes that down, beside the `.js`, from
-//! the Rust types the entries were compiled from.
+//! The [`Dts`] wire types and the link-time writer live in [`rcgjs_object::dts`]; the link step
+//! has no `TyCtxt` to walk Rust types with, and this half writes nothing to disk.
 //!
 //! # Why the representation makes this worth having
 //!
@@ -14,15 +9,6 @@
 //! NAME, so it is a union of string literals and TypeScript narrows it; an enum with a payload is
 //! an object under [`TAG`], so it is a discriminated union and TypeScript narrows that too. Before
 //! the string-tag migration both were integers, and every one of them would have been `number`.
-//!
-//! # Where it is computed, and where it is written
-//!
-//! The signature is computed during codegen, where `TyCtxt` is, and travels in the object file
-//! beside the item. The link step assembles the file: it is the only place that knows which items
-//! survived and which module they ended up in, which is exactly what a `.d.ts` describes.
-//!
-//! `js-dts=on` turns it on. It is NOT emit affecting: nothing about the JavaScript changes, so it
-//! does not have to agree with the sysroot's flags.
 //!
 //! # What is opaque, and why that is the honest answer
 //!
@@ -41,6 +27,7 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 
+use rcgjs_object::dts::{DtsParam, DtsTypeDecl};
 use rcgjs_object::jir::types::BoundaryKind;
 
 use crate::jir::classify::classify_boundary;
@@ -64,7 +51,7 @@ enum OpaqueTs {
 /// with automatic full-path disambiguation on intra-signature collisions.
 struct DtsState<'tcx> {
     tcx: TyCtxt<'tcx>,
-    types: BTreeMap<String, String>,
+    types: BTreeMap<String, DtsTypeDecl>,
     name_owners: BTreeMap<String, Ty<'tcx>>,
     resolved_names: FxHashMap<Ty<'tcx>, String>,
 }
@@ -158,13 +145,22 @@ pub(crate) fn signature<'tcx>(
         .map(|(idx, (name, ty))| {
             if is_js_export && idx >= optional_tail_start {
                 if let Some(inner) = option_inner_ty(tcx, *ty) {
-                    return (format!("{name}?"), ts_type(&mut state, inner, 0, true));
+                    return DtsParam {
+                        name: name.clone(),
+                        ty: ts_type(&mut state, inner, 0, true),
+                        optional: true,
+                    };
                 }
             }
-            (name.clone(), ts_type(&mut state, *ty, 0, is_js_export))
+            DtsParam {
+                name: name.clone(),
+                ty: ts_type(&mut state, *ty, 0, is_js_export),
+                optional: false,
+            }
         })
         .collect();
-    let mut rust = format!("{sig}");
+    let rust = format!("{sig}");
+    let mut throws = None;
     let ret = if is_js_export {
         if let Some(inner_ty) = typed_promise_inner(tcx, sig.output()) {
             if let Some((ok_ty, err_ty)) = result_type_args(tcx, inner_ty) {
@@ -173,8 +169,7 @@ pub(crate) fn signature<'tcx>(
                 } else {
                     ts_type(&mut state, ok_ty, 0, true)
                 };
-                let err_ts = ts_type(&mut state, err_ty, 0, true);
-                rust = format!("{sig}\n@throws {{{err_ts}}}");
+                throws = Some(ts_type(&mut state, err_ty, 0, true));
                 format!("Promise<{ok_ts}>")
             } else if inner_ty.is_unit() {
                 "Promise<void>".to_owned()
@@ -187,8 +182,7 @@ pub(crate) fn signature<'tcx>(
             } else {
                 ts_type(&mut state, ok_ty, 0, true)
             };
-            let err_ts = ts_type(&mut state, err_ty, 0, true);
-            rust = format!("{sig}\n@throws {{{err_ts}}}");
+            throws = Some(ts_type(&mut state, err_ty, 0, true));
             ok_ts
         } else if sig.output().is_unit() {
             "void".to_owned()
@@ -205,16 +199,20 @@ pub(crate) fn signature<'tcx>(
     Some(Dts {
         params: named,
         ret,
-        types: state.types.into_iter().collect(),
+        types: state.types,
         rust,
-        doc: extract_doc(tcx, instance),
+        throws,
+        docs: extract_doc(tcx, instance),
     })
 }
 
-/// Extracts `///` doc comments from an exported function item, if any.
-fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<String> {
+/// Extracts raw `///` doc comment lines from an exported function item, if any.
+///
+/// Comment-closing `*/` sequences are left unescaped here and escaped once on render in
+/// [`rcgjs_object::dts`].
+fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<String> {
     let ty::InstanceKind::Item(def_id) = instance.def else {
-        return None;
+        return Vec::new();
     };
     let mut lines = Vec::new();
     #[allow(
@@ -229,15 +227,11 @@ fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Option<Stri
         for line in doc.as_str().lines() {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                lines.push(trimmed.replace("*/", "*\\/"));
+                lines.push(trimmed.to_owned());
             }
         }
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
-    }
+    lines
 }
 
 /// Formats `inner` as a TypeScript array type, parenthesizing unions and function types.
@@ -270,16 +264,6 @@ fn result_type_args<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
     }
     let mut types = args.types();
     Some((types.next()?, types.next()?))
-}
-
-/// Formats a registered named type key for [`Dts::types`]. `#[js_export]` modules prefix named
-/// types with `"export "` so `rcgjs_object::dts::module_dts` emits `export type Name = ...;`.
-fn type_key(name: &str, is_js_export: bool) -> String {
-    if is_js_export {
-        format!("export {name}")
-    } else {
-        name.to_owned()
-    }
 }
 
 /// If `ty` is `mires_js::promise::TypedPromise<R>`, returns `Some(R)`.
@@ -572,8 +556,11 @@ fn ts_type<'tcx>(
                                 state.claim_name(ty, preferred)
                             };
                             state.types.insert(
-                                type_key(&name, is_js_export),
-                                format!("{{ readonly __{name}: unique symbol }}"),
+                                name.clone(),
+                                DtsTypeDecl {
+                                    exported: is_js_export,
+                                    body: format!("{{ readonly __{name}: unique symbol }}"),
+                                },
                             );
                             name
                         }
@@ -631,9 +618,14 @@ fn ts_struct<'tcx>(
     if already_registered {
         return name;
     }
-    let key = type_key(&name, is_js_export);
     // Registered before the fields are walked, so a struct that mentions itself terminates.
-    state.types.insert(key.clone(), "unknown".to_owned());
+    state.types.insert(
+        name.clone(),
+        DtsTypeDecl {
+            exported: is_js_export,
+            body: "unknown".to_owned(),
+        },
+    );
     let members: Vec<String> = variant
         .fields
         .iter_enumerated()
@@ -651,12 +643,22 @@ fn ts_struct<'tcx>(
             format!("{field_name}: {field_ty}")
         })
         .collect();
-    state.types.insert(key, object(&members));
+    state.types.insert(
+        name.clone(),
+        DtsTypeDecl {
+            exported: is_js_export,
+            body: object(&members),
+        },
+    );
     name
 }
 
-/// Formats a struct or variant field name for TypeScript, honoring `#[js_export(rename_all /
-/// rename)]` first and falling back to `_0` for positional fields on `#[js_export]` boundaries.
+/// Formats a struct or variant field name for TypeScript.
+///
+/// Explicit `#[js_export(rename_all / rename)]` entries win first. On `#[js_export]` boundaries
+/// unrenamed fields delegate to [`crate::naming::Namer::field_name`] so positional `_0` fields,
+/// `TAG_` escaping, and JS reserved-word sanitization match the marshaled runtime object shape.
+/// Raw signatures keep Rust's bare field names for compatibility with raw `.d.ts` goldens.
 fn ts_field_name(
     tcx: TyCtxt<'_>,
     def_id: DefId,
@@ -670,13 +672,10 @@ fn ts_field_name(
     {
         return renamed;
     }
-    let name = variant.fields[field_idx].name.as_str();
-    if is_js_export && name.starts_with(|c: char| c.is_ascii_digit()) {
-        format!("_{name}")
-    } else if is_js_export && name == TAG {
-        format!("{name}_")
+    if is_js_export {
+        crate::naming::Namer::field_name(variant, field_idx)
     } else {
-        name.to_owned()
+        variant.fields[field_idx].name.as_str().to_owned()
     }
 }
 
@@ -717,8 +716,13 @@ fn ts_enum<'tcx>(
     if already_registered {
         return name;
     }
-    let key = type_key(&name, is_js_export);
-    state.types.insert(key.clone(), "unknown".to_owned());
+    state.types.insert(
+        name.clone(),
+        DtsTypeDecl {
+            exported: is_js_export,
+            body: "unknown".to_owned(),
+        },
+    );
 
     let fieldless = matches!(repr, EnumRepr::Tag { fieldless: true });
     let arms: Vec<String> = def
@@ -749,7 +753,13 @@ fn ts_enum<'tcx>(
             object(&members)
         })
         .collect();
-    state.types.insert(key, arms.join(" | "));
+    state.types.insert(
+        name.clone(),
+        DtsTypeDecl {
+            exported: is_js_export,
+            body: arms.join(" | "),
+        },
+    );
     name
 }
 
@@ -821,6 +831,3 @@ fn ts_name<'tcx>(_tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
         false => out,
     }
 }
-
-// -------------------------------------------------------------------------------------------
-// The file

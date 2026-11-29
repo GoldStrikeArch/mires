@@ -1,7 +1,7 @@
 //! Pure-Rust runtime shim trimmer and emitter.
 //!
 //! Replaces `scripts/minimal-shim.mjs` with an in-process implementation over the bundled
-//! `runtime/shim.js` index (`crate::plan::cost::shim()`). Supports three output formats:
+//! `runtime/shim.js` index (`crate::runtime_shim::shim()`). Supports three output formats:
 //!
 //! * [`RuntimeFormat::Script`] — plain script assigning `globalThis.__rt.<name> = ...`.
 //! * [`RuntimeFormat::EsmModule`] — lexical `$rt_<name>` ES module with dead-feature elisions and
@@ -15,8 +15,9 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use rcgjs_object::artifact::{Artifact, ArtifactKind, ArtifactManifest};
+use rcgjs_object::jslex::{self, TokenKind};
 
-use crate::plan::cost::{self, ShimIndex};
+use crate::runtime_shim::{self, ShimIndex};
 
 /// Output shape for [`emit_minimal_shim`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,13 +63,14 @@ pub fn emit_minimal_shim_with_minify(
     format: RuntimeFormat,
     minify: bool,
 ) -> Result<String, String> {
-    emit_minimal_shim_from(cost::shim(), direct, format, minify).map(|emitted| emitted.source)
+    emit_minimal_shim_from(runtime_shim::shim(), direct, format, minify)
+        .map(|emitted| emitted.source)
 }
 
 /// Emits every member of the bundled `runtime/shim.js` as either an ES module (`module == true`)
 /// or a plain script (`module == false`).
 pub fn emit_full_shim(module: bool) -> String {
-    emit_full_shim_from(cost::shim(), module, false).source
+    emit_full_shim_from(runtime_shim::shim(), module, false).source
 }
 
 /// Pure-Rust equivalent of `scripts/minimal-shim.mjs --manifest <manifest.json> <out.js>`.
@@ -126,8 +128,8 @@ pub fn emit_runtime_from_manifest_with_options(
         resources.extend(reachable);
     }
 
-    let index = cost::shim();
-    let canonical_sha256 = cost::runtime_source_sha256();
+    let index = runtime_shim::shim();
+    let canonical_sha256 = runtime_shim::runtime_source_sha256();
     let (direct, requirements) = collect_manifest_requirements(
         &manifest,
         &directory,
@@ -263,7 +265,7 @@ fn collect_manifest_requirements(
         }
         let program_text = fs::read_to_string(directory.join(name))
             .map_err(|err| format!("{name}: error reading program artifact: {err}"))?;
-        let observed = cost::runtime_members(&program_text);
+        let observed = runtime_shim::runtime_members(&program_text);
         let declared: BTreeSet<String> = artifact
             .runtime
             .as_ref()
@@ -548,83 +550,65 @@ fn rewrite_leading_assignment(stmt: &str) -> String {
     format!("let $rt_{name} ={rhs}")
 }
 
-/// Rewrites `(globalThis.)?__rt.<ident>` references outside string literals and comments to
-/// `$rt_<ident>`, ignoring references embedded in a larger identifier or property chain.
+/// Rewrites `(globalThis.)?__rt.<ident>` references outside string literals, static template text,
+/// comments, and regular expression literals to `$rt_<ident>`, ignoring references embedded in a
+/// larger identifier or property chain.
 fn rewrite_rt_refs(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\'' | b'"' => {
-                let quote = bytes[i];
-                let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                        i += source[i..].chars().next().map_or(1, char::len_utf8);
-                        continue;
-                    }
-                    let ch = bytes[i];
-                    i += 1;
-                    if ch == quote {
-                        break;
-                    }
-                }
-                out.push_str(&source[start..i]);
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
-                let start = i;
-                i += 2;
-                while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                    i += 1;
-                }
-                out.push_str(&source[start..i]);
-            }
-            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
-                let start = i;
-                i += 2;
-                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                    i += 1;
-                }
-                if i + 1 < bytes.len() {
-                    i += 2;
-                } else {
-                    i = bytes.len();
-                }
-                out.push_str(&source[start..i]);
-            }
-            _ => {
-                let rest = &source[i..];
-                let prefix_len = if rest.starts_with("globalThis.__rt.") {
-                    Some("globalThis.__rt.".len())
-                } else if rest.starts_with("__rt.") {
-                    Some("__rt.".len())
-                } else {
-                    None
-                };
-                if let Some(plen) = prefix_len {
-                    let after = &rest[plen..];
-                    let id_len = ident_prefix_len(after);
-                    if id_len > 0 {
-                        let blocked = i > 0 && is_boundary_blocker(bytes[i - 1]);
-                        if blocked {
-                            out.push_str(&rest[..plen + id_len]);
-                        } else {
-                            out.push_str("$rt_");
-                            out.push_str(&after[..id_len]);
-                        }
-                        i += plen + id_len;
-                        continue;
-                    }
-                }
-                let ch = rest.chars().next().expect("i < bytes.len()");
-                out.push(ch);
-                i += ch.len_utf8();
-            }
-        }
+    #[derive(Clone, Copy)]
+    enum RtMatch {
+        None,
+        Dot,
+        GlobalThis(usize),
+        GlobalThisDot(usize),
+        Rt(usize),
+        RtDot(usize),
     }
+
+    let mut out = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    let mut state = RtMatch::None;
+
+    jslex::for_each_non_trivia_token(source, |tok, text| match tok.kind {
+        TokenKind::Ident => match state {
+            RtMatch::RtDot(span_start) => {
+                if jslex::is_ascii_ident(text) {
+                    out.push_str(&source[cursor..span_start]);
+                    out.push_str("$rt_");
+                    out.push_str(text);
+                    cursor = tok.end;
+                }
+                state = RtMatch::None;
+            }
+            RtMatch::GlobalThisDot(span_start) if text == "__rt" => {
+                state = RtMatch::Rt(span_start);
+            }
+            RtMatch::Dot | RtMatch::GlobalThisDot(_) => {
+                state = RtMatch::None;
+            }
+            RtMatch::None | RtMatch::GlobalThis(_) | RtMatch::Rt(_) => {
+                state = match text {
+                    "globalThis" => RtMatch::GlobalThis(tok.start),
+                    "__rt" => RtMatch::Rt(tok.start),
+                    _ => RtMatch::None,
+                };
+            }
+        },
+        TokenKind::Punct if text == "." => {
+            state = match state {
+                RtMatch::GlobalThis(start) => RtMatch::GlobalThisDot(start),
+                RtMatch::Rt(start) => RtMatch::RtDot(start),
+                _ => RtMatch::Dot,
+            };
+        }
+        TokenKind::Punct if text == "?." => {
+            state = RtMatch::Dot;
+        }
+        _ => {
+            state = RtMatch::None;
+        }
+    });
+
+    out.push_str(&source[cursor..]);
     out
 }
 
@@ -761,10 +745,6 @@ fn ident_prefix_len(s: &str) -> usize {
         .count()
 }
 
-const fn is_boundary_blocker(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.')
-}
-
 /// Minifies generated JavaScript runtime shim source by stripping comments and unnecessary
 /// whitespace while preserving strings, template literals, regex literals, and ASI boundaries.
 pub fn minify_shim_js(source: &str) -> String {
@@ -785,25 +765,17 @@ enum MangleScope {
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
-enum LexTokKind {
-    Ident,
-    Other,
-    Punct,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
 enum DelimKind {
     Brace,
     ExportBrace,
     Paren,
     Bracket,
+    TemplateExpr,
 }
 
 #[derive(Clone, Copy)]
-struct LexTok {
-    kind: LexTokKind,
-    start: usize,
-    end: usize,
+struct MangleTok {
+    token: jslex::Token,
     brace_depth: usize,
     enclosing_delim: Option<DelimKind>,
 }
@@ -813,7 +785,7 @@ struct LexTok {
 /// key in `const __rt = { <name>: ... }`, and every string, template literal, regex, and property
 /// access.
 fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
-    let tokens = tokenize_non_trivia(source);
+    let tokens = collect_mangle_tokens(source);
     if tokens.is_empty() {
         return source.to_owned();
     }
@@ -822,19 +794,19 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
     let mut declared_top: BTreeSet<&str> = BTreeSet::new();
 
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok.kind != LexTokKind::Ident {
+        if tok.token.kind != TokenKind::Ident {
             continue;
         }
-        let word = &source[tok.start..tok.end];
+        let word = tok.token.text(source);
         all_idents.insert(word);
 
         if tok.brace_depth == 0
             && word != "__rt"
             && (word.starts_with("$rt_") || word.starts_with('_'))
             && idx > 0
-            && tokens[idx - 1].kind == LexTokKind::Ident
+            && tokens[idx - 1].token.kind == TokenKind::Ident
             && matches!(
-                &source[tokens[idx - 1].start..tokens[idx - 1].end],
+                tokens[idx - 1].token.text(source),
                 "let" | "const" | "var" | "function"
             )
         {
@@ -852,15 +824,13 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
     let mut safe_undefined_positions: Vec<usize> = Vec::new();
 
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok.kind != LexTokKind::Ident {
+        if tok.token.kind != TokenKind::Ident {
             continue;
         }
-        let word = &source[tok.start..tok.end];
-        let prev = idx
-            .checked_sub(1)
-            .map(|i| &source[tokens[i].start..tokens[i].end]);
-        let next = tokens.get(idx + 1).map(|t| &source[t.start..t.end]);
-        let prev_is_dot = prev == Some(".");
+        let word = tok.token.text(source);
+        let prev = idx.checked_sub(1).map(|i| tokens[i].token.text(source));
+        let next = tokens.get(idx + 1).map(|t| t.token.text(source));
+        let prev_is_dot = matches!(prev, Some("." | "?."));
         let in_export_as =
             tok.enclosing_delim == Some(DelimKind::ExportBrace) && prev == Some("as");
         let in_brace = tok.enclosing_delim == Some(DelimKind::Brace);
@@ -947,19 +917,17 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
 
     let mut cursor = 0;
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok.kind != LexTokKind::Ident {
+        if tok.token.kind != TokenKind::Ident {
             continue;
         }
         let replacement: Option<&str> = if undef_set.contains(&idx) {
             undef_alias.as_deref()
         } else {
-            let word = &source[tok.start..tok.end];
+            let word = tok.token.text(source);
             if let Some(mangled) = rename_map.get(word) {
-                let prev = idx
-                    .checked_sub(1)
-                    .map(|i| &source[tokens[i].start..tokens[i].end]);
-                let next = tokens.get(idx + 1).map(|t| &source[t.start..t.end]);
-                let prev_is_dot = prev == Some(".");
+                let prev = idx.checked_sub(1).map(|i| tokens[i].token.text(source));
+                let next = tokens.get(idx + 1).map(|t| t.token.text(source));
+                let prev_is_dot = matches!(prev, Some("." | "?."));
                 let in_export_as =
                     tok.enclosing_delim == Some(DelimKind::ExportBrace) && prev == Some("as");
                 let is_obj_key = tok.enclosing_delim == Some(DelimKind::Brace)
@@ -976,9 +944,9 @@ fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
         };
 
         if let Some(rep) = replacement {
-            out.push_str(&source[cursor..tok.start]);
+            out.push_str(&source[cursor..tok.token.start]);
             out.push_str(rep);
-            cursor = tok.end;
+            cursor = tok.token.end;
         }
     }
     out.push_str(&source[cursor..]);
@@ -1113,384 +1081,118 @@ fn is_reserved_js_name(word: &str) -> bool {
     )
 }
 
-fn scan_quoted_end(bytes: &[u8], mut i: usize, quote: u8) -> usize {
-    i += 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-        } else if bytes[i] == quote {
-            i += 1;
-            break;
-        } else {
-            i += 1;
-        }
-    }
-    i
-}
-
-fn scan_regex_end(bytes: &[u8], mut i: usize) -> usize {
-    i += 1;
-    let mut in_class = false;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-        } else if bytes[i] == b'[' {
-            in_class = true;
-            i += 1;
-        } else if bytes[i] == b']' && in_class {
-            in_class = false;
-            i += 1;
-        } else if bytes[i] == b'/' && !in_class {
-            i += 1;
-            break;
-        } else {
-            i += 1;
-        }
-    }
-    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
-        i += 1;
-    }
-    i
-}
-
-fn scan_number_end(bytes: &[u8], mut i: usize) -> usize {
-    if bytes[i] == b'0'
-        && i + 1 < bytes.len()
-        && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
-    {
-        i += 2;
-        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
-            i += 1;
-        }
-    } else {
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-            i += 1;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
-            i += 1;
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                i += 1;
-            }
-        }
-        if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-            i += 1;
-            if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-                i += 1;
-            }
-            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                i += 1;
-            }
-        }
-    }
-    if i < bytes.len() && bytes[i] == b'n' {
-        i += 1;
-    }
-    i
-}
-
-fn skip_trivia_at(bytes: &[u8], mut i: usize) -> usize {
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_whitespace() || b == 0x0c || b == 0x0b {
-            i += 1;
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
-                i += 1;
-            }
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-        } else {
-            break;
-        }
-    }
-    i
-}
-
-fn scan_template_tail(
-    source: &str,
-    i: &mut usize,
-    brace_depth: &mut usize,
-    template_braces: &mut Vec<usize>,
-    prev: &mut PrevToken,
-) {
-    let bytes = source.as_bytes();
-    while *i < bytes.len() {
-        let b = bytes[*i];
-        if b == b'\\' && *i + 1 < bytes.len() {
-            *i += 1;
-            let ch = source[*i..].chars().next().expect("non-empty");
-            *i += ch.len_utf8();
-        } else if b == b'`' {
-            *i += 1;
-            *prev = PrevToken::StringOrRe;
-            return;
-        } else if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
-            *i += 2;
-            template_braces.push(*brace_depth);
-            *brace_depth += 1;
-            *prev = PrevToken::Start;
-            return;
-        } else {
-            let ch = source[*i..].chars().next().expect("non-empty");
-            *i += ch.len_utf8();
-        }
-    }
-    *prev = PrevToken::StringOrRe;
-}
-
-/// Tokenizes JavaScript source into non-trivia tokens with brace depth and delimiter stack
-/// context, accurately skipping comments, strings, regex literals, and static template text
-/// while descending into `${ ... }` template interpolations.
-fn tokenize_non_trivia(source: &str) -> Vec<LexTok> {
-    let bytes = source.as_bytes();
-    let mut i = 0usize;
-    let mut tokens: Vec<LexTok> = Vec::with_capacity(source.len() / 6);
-    let mut prev = PrevToken::Start;
+/// Collects non-trivia tokens with brace depth and delimiter stack context using
+/// [`rcgjs_object::jslex::Lexer`].
+fn collect_mangle_tokens(source: &str) -> Vec<MangleTok> {
+    let mut tokens: Vec<MangleTok> = Vec::with_capacity(source.len() / 6);
     let mut brace_depth = 0usize;
-    let mut template_braces: Vec<usize> = Vec::new();
     let mut delim_stack: Vec<DelimKind> = Vec::new();
 
-    while i < bytes.len() {
-        i = skip_trivia_at(bytes, i);
-        if i >= bytes.len() {
-            break;
-        }
-
-        let b = bytes[i];
-        let start = i;
+    jslex::for_each_non_trivia_token(source, |token, text| {
         let enclosing_delim = delim_stack.last().copied();
-        match b {
-            b'\'' | b'"' => {
-                i = scan_quoted_end(bytes, i, b);
-                tokens.push(LexTok {
-                    kind: LexTokKind::Other,
-                    start,
-                    end: i,
+        match (token.kind, text) {
+            (TokenKind::TemplateHead, _) => {
+                tokens.push(MangleTok {
+                    token,
                     brace_depth,
                     enclosing_delim,
                 });
-                prev = PrevToken::StringOrRe;
+                brace_depth += 1;
+                delim_stack.push(DelimKind::TemplateExpr);
             }
-            b'`' => {
-                i += 1;
-                scan_template_tail(
-                    source,
-                    &mut i,
-                    &mut brace_depth,
-                    &mut template_braces,
-                    &mut prev,
-                );
-                tokens.push(LexTok {
-                    kind: LexTokKind::Other,
-                    start,
-                    end: i,
-                    brace_depth,
+            (TokenKind::TemplateMiddle, _) => {
+                tokens.push(MangleTok {
+                    token,
+                    brace_depth: brace_depth.saturating_sub(1),
                     enclosing_delim,
                 });
             }
-            b'/' if prev.allows_regex() => {
-                i = scan_regex_end(bytes, i);
-                tokens.push(LexTok {
-                    kind: LexTokKind::Other,
-                    start,
-                    end: i,
-                    brace_depth,
-                    enclosing_delim,
-                });
-                prev = PrevToken::StringOrRe;
-            }
-            b'0'..=b'9' => {
-                i = scan_number_end(bytes, i);
-                tokens.push(LexTok {
-                    kind: LexTokKind::Other,
-                    start,
-                    end: i,
-                    brace_depth,
-                    enclosing_delim,
-                });
-                prev = PrevToken::IdentOrNum;
-            }
-            _ if is_js_ident_start(b) => {
-                while i < bytes.len() && is_js_ident_continue(bytes[i]) {
-                    let ch = source[i..].chars().next().expect("non-empty");
-                    i += ch.len_utf8();
-                }
-                let word = &source[start..i];
-                tokens.push(LexTok {
-                    kind: LexTokKind::Ident,
-                    start,
-                    end: i,
-                    brace_depth,
-                    enclosing_delim,
-                });
-                prev = if is_regex_preceding_keyword(word) {
-                    PrevToken::RegexKeyword
-                } else {
-                    PrevToken::IdentOrNum
-                };
-            }
-            b'}' => {
+            (TokenKind::TemplateTail, _) => {
                 brace_depth = brace_depth.saturating_sub(1);
-                if template_braces.last() == Some(&brace_depth) {
-                    template_braces.pop();
-                    i += 1;
-                    tokens.push(LexTok {
-                        kind: LexTokKind::Punct,
-                        start,
-                        end: i,
-                        brace_depth,
-                        enclosing_delim,
-                    });
-                    scan_template_tail(
-                        source,
-                        &mut i,
-                        &mut brace_depth,
-                        &mut template_braces,
-                        &mut prev,
-                    );
-                } else {
-                    if matches!(
-                        delim_stack.last(),
-                        Some(DelimKind::Brace | DelimKind::ExportBrace)
-                    ) {
-                        delim_stack.pop();
-                    }
-                    i += 1;
-                    tokens.push(LexTok {
-                        kind: LexTokKind::Punct,
-                        start,
-                        end: i,
-                        brace_depth,
-                        enclosing_delim,
-                    });
-                    prev = PrevToken::CloseBrace;
+                if delim_stack.last() == Some(&DelimKind::TemplateExpr) {
+                    delim_stack.pop();
                 }
-            }
-            b'{' => {
-                let is_export = tokens.last().is_some_and(|t| {
-                    t.kind == LexTokKind::Ident && &source[t.start..t.end] == "export"
+                tokens.push(MangleTok {
+                    token,
+                    brace_depth,
+                    enclosing_delim,
                 });
-                let depth_before = brace_depth;
+            }
+            (TokenKind::Punct, "{") => {
+                let is_export = tokens.last().is_some_and(|t| {
+                    t.token.kind == TokenKind::Ident && t.token.text(source) == "export"
+                });
+                tokens.push(MangleTok {
+                    token,
+                    brace_depth,
+                    enclosing_delim,
+                });
                 brace_depth += 1;
                 delim_stack.push(if is_export {
                     DelimKind::ExportBrace
                 } else {
                     DelimKind::Brace
                 });
-                i += 1;
-                tokens.push(LexTok {
-                    kind: LexTokKind::Punct,
-                    start,
-                    end: i,
-                    brace_depth: depth_before,
-                    enclosing_delim,
-                });
-                prev = PrevToken::Start;
             }
-            b'(' => {
-                delim_stack.push(DelimKind::Paren);
-                i += 1;
-                tokens.push(LexTok {
-                    kind: LexTokKind::Punct,
-                    start,
-                    end: i,
+            (TokenKind::Punct, "}") => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if matches!(
+                    delim_stack.last(),
+                    Some(DelimKind::Brace | DelimKind::ExportBrace)
+                ) {
+                    delim_stack.pop();
+                }
+                tokens.push(MangleTok {
+                    token,
                     brace_depth,
                     enclosing_delim,
                 });
-                prev = PrevToken::Start;
             }
-            b')' => {
+            (TokenKind::Punct, "(") => {
+                delim_stack.push(DelimKind::Paren);
+                tokens.push(MangleTok {
+                    token,
+                    brace_depth,
+                    enclosing_delim,
+                });
+            }
+            (TokenKind::Punct, ")") => {
                 if delim_stack.last() == Some(&DelimKind::Paren) {
                     delim_stack.pop();
                 }
-                i += 1;
-                tokens.push(LexTok {
-                    kind: LexTokKind::Punct,
-                    start,
-                    end: i,
+                tokens.push(MangleTok {
+                    token,
                     brace_depth,
                     enclosing_delim,
                 });
-                prev = PrevToken::CloseDelim;
             }
-            b'[' => {
+            (TokenKind::Punct, "[") => {
                 delim_stack.push(DelimKind::Bracket);
-                i += 1;
-                tokens.push(LexTok {
-                    kind: LexTokKind::Punct,
-                    start,
-                    end: i,
+                tokens.push(MangleTok {
+                    token,
                     brace_depth,
                     enclosing_delim,
                 });
-                prev = PrevToken::Start;
             }
-            b']' => {
+            (TokenKind::Punct, "]") => {
                 if delim_stack.last() == Some(&DelimKind::Bracket) {
                     delim_stack.pop();
                 }
-                i += 1;
-                tokens.push(LexTok {
-                    kind: LexTokKind::Punct,
-                    start,
-                    end: i,
+                tokens.push(MangleTok {
+                    token,
                     brace_depth,
                     enclosing_delim,
                 });
-                prev = PrevToken::CloseDelim;
-            }
-            b'=' => {
-                if i + 2 < bytes.len() && bytes[i + 1] == b'=' && bytes[i + 2] == b'=' {
-                    i += 3;
-                } else if i + 1 < bytes.len() && matches!(bytes[i + 1], b'=' | b'>') {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                tokens.push(LexTok {
-                    kind: LexTokKind::Punct,
-                    start,
-                    end: i,
-                    brace_depth,
-                    enclosing_delim,
-                });
-                prev = PrevToken::Start;
-            }
-            b'+' | b'-' if i + 1 < bytes.len() && bytes[i + 1] == b => {
-                i += 2;
-                tokens.push(LexTok {
-                    kind: LexTokKind::Punct,
-                    start,
-                    end: i,
-                    brace_depth,
-                    enclosing_delim,
-                });
-                prev = PrevToken::IncDec;
             }
             _ => {
-                let ch = source[i..].chars().next().expect("non-empty");
-                i += ch.len_utf8();
-                tokens.push(LexTok {
-                    kind: LexTokKind::Punct,
-                    start,
-                    end: i,
+                tokens.push(MangleTok {
+                    token,
                     brace_depth,
                     enclosing_delim,
                 });
-                prev = match b {
-                    b'+' => PrevToken::Plus,
-                    b'-' => PrevToken::Minus,
-                    b'/' => PrevToken::Slash,
-                    _ => PrevToken::Start,
-                };
             }
         }
-    }
+    });
 
     tokens
 }
@@ -1510,18 +1212,6 @@ enum PrevToken {
 }
 
 impl PrevToken {
-    const fn allows_regex(self) -> bool {
-        matches!(
-            self,
-            Self::Start
-                | Self::RegexKeyword
-                | Self::CloseBrace
-                | Self::Plus
-                | Self::Minus
-                | Self::Slash
-        )
-    }
-
     const fn may_end_stmt(self) -> bool {
         matches!(
             self,
@@ -1535,36 +1225,37 @@ impl PrevToken {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NextSep {
+    Other,
+    Word,
+    Regex,
+}
+
 struct JsMinifier<'a> {
     source: &'a str,
-    bytes: &'a [u8],
-    i: usize,
     out: String,
     prev: PrevToken,
     prev_restricted_nl: bool,
     prev_ended_word: bool,
     prev_ended_digit: bool,
+    prev_was_dot: bool,
     pending_space: bool,
     pending_newline: bool,
-    brace_depth: usize,
-    template_braces: Vec<usize>,
 }
 
 impl<'a> JsMinifier<'a> {
     fn new(source: &'a str) -> Self {
         Self {
             source,
-            bytes: source.as_bytes(),
-            i: 0,
             out: String::with_capacity(source.len() / 2),
             prev: PrevToken::Start,
             prev_restricted_nl: false,
             prev_ended_word: false,
             prev_ended_digit: false,
+            prev_was_dot: false,
             pending_space: false,
             pending_newline: false,
-            brace_depth: 0,
-            template_braces: Vec::new(),
         }
     }
 
@@ -1575,65 +1266,7 @@ impl<'a> JsMinifier<'a> {
         self.out
     }
 
-    fn run(&mut self) {
-        while self.i < self.bytes.len() {
-            if self.skip_whitespace_and_comments() {
-                continue;
-            }
-            let b = self.bytes[self.i];
-            match b {
-                b'\'' | b'"' => self.scan_quoted(b),
-                b'`' => self.scan_template_start(),
-                b'/' if self.prev.allows_regex() => self.scan_regex(),
-                b'0'..=b'9' => self.scan_number(),
-                _ if is_js_ident_start(b) => self.scan_ident(),
-                _ => self.scan_punct(),
-            }
-        }
-    }
-
-    fn skip_whitespace_and_comments(&mut self) -> bool {
-        let b = self.bytes[self.i];
-        if b == b'\n' || b == b'\r' {
-            self.pending_newline = true;
-            self.pending_space = true;
-            self.i += 1;
-            return true;
-        }
-        if b == b' ' || b == b'\t' || b == 0x0c || b == 0x0b {
-            self.pending_space = true;
-            self.i += 1;
-            return true;
-        }
-        if b == b'/' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'/' {
-            self.i += 2;
-            while self.i < self.bytes.len()
-                && self.bytes[self.i] != b'\n'
-                && self.bytes[self.i] != b'\r'
-            {
-                self.i += 1;
-            }
-            self.pending_space = true;
-            return true;
-        }
-        if b == b'/' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'*' {
-            self.i += 2;
-            while self.i + 1 < self.bytes.len()
-                && !(self.bytes[self.i] == b'*' && self.bytes[self.i + 1] == b'/')
-            {
-                if self.bytes[self.i] == b'\n' || self.bytes[self.i] == b'\r' {
-                    self.pending_newline = true;
-                }
-                self.i += 1;
-            }
-            self.i = (self.i + 2).min(self.bytes.len());
-            self.pending_space = true;
-            return true;
-        }
-        false
-    }
-
-    fn emit_separator(&mut self, next_ch: u8, next_is_word: bool, next_is_regex: bool) {
+    fn emit_separator(&mut self, next_ch: u8, next: NextSep) {
         if self.out.is_empty() {
             self.pending_space = false;
             self.pending_newline = false;
@@ -1649,12 +1282,12 @@ impl<'a> JsMinifier<'a> {
         if keep_newline {
             self.out.push('\n');
         } else if self.pending_space || self.pending_newline {
-            let need_space = (self.prev_ended_word && next_is_word)
+            let need_space = (self.prev_ended_word && next == NextSep::Word)
                 || (self.prev == PrevToken::Plus && next_ch == b'+')
                 || (self.prev == PrevToken::Minus && next_ch == b'-')
                 || (self.prev == PrevToken::IncDec && matches!(next_ch, b'+' | b'-'))
                 || (self.prev == PrevToken::Slash && matches!(next_ch, b'/' | b'*'))
-                || (self.prev == PrevToken::RegexKeyword && next_is_regex)
+                || (self.prev == PrevToken::RegexKeyword && next == NextSep::Regex)
                 || (self.prev_ended_digit && next_ch == b'.');
             if need_space {
                 self.out.push(' ');
@@ -1664,250 +1297,99 @@ impl<'a> JsMinifier<'a> {
         self.pending_newline = false;
     }
 
-    fn set_token(&mut self, prev: PrevToken, restricted_nl: bool, word: bool, digit: bool) {
+    fn reset_prev(&mut self, prev: PrevToken) {
         self.prev = prev;
-        self.prev_restricted_nl = restricted_nl;
-        self.prev_ended_word = word;
-        self.prev_ended_digit = digit;
+        self.prev_restricted_nl = false;
+        self.prev_ended_word = false;
+        self.prev_ended_digit = false;
+        self.prev_was_dot = false;
     }
 
-    fn scan_quoted(&mut self, quote: u8) {
-        self.emit_separator(quote, false, false);
-        let start = self.i;
-        self.i += 1;
-        while self.i < self.bytes.len() {
-            let b = self.bytes[self.i];
-            if b == b'\\' && self.i + 1 < self.bytes.len() {
-                self.i += 2;
-            } else if b == quote {
-                self.i += 1;
-                break;
-            } else {
-                self.i += 1;
-            }
-        }
-        self.out.push_str(&self.source[start..self.i]);
-        self.set_token(PrevToken::StringOrRe, false, false, false);
-    }
-
-    fn scan_template_start(&mut self) {
-        self.emit_separator(b'`', false, false);
-        self.out.push('`');
-        self.i += 1;
-        self.scan_template_text();
-    }
-
-    fn scan_template_text(&mut self) {
-        let start = self.i;
-        while self.i < self.bytes.len() {
-            let b = self.bytes[self.i];
-            if b == b'\\' && self.i + 1 < self.bytes.len() {
-                self.i += 1;
-                let ch = self.source[self.i..].chars().next().expect("non-empty");
-                self.i += ch.len_utf8();
-            } else if b == b'`' {
-                self.i += 1;
-                self.out.push_str(&self.source[start..self.i]);
-                self.set_token(PrevToken::StringOrRe, false, false, false);
-                return;
-            } else if b == b'$' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'{' {
-                self.i += 2;
-                self.out.push_str(&self.source[start..self.i]);
-                self.template_braces.push(self.brace_depth);
-                self.brace_depth += 1;
-                self.pending_space = false;
-                self.pending_newline = false;
-                self.set_token(PrevToken::Start, false, false, false);
-                return;
-            } else {
-                let ch = self.source[self.i..].chars().next().expect("non-empty");
-                self.i += ch.len_utf8();
-            }
-        }
-        self.out.push_str(&self.source[start..self.i]);
-        self.set_token(PrevToken::StringOrRe, false, false, false);
-    }
-
-    fn scan_regex(&mut self) {
-        self.emit_separator(b'/', false, true);
-        let start = self.i;
-        self.i += 1;
-        let mut in_class = false;
-        while self.i < self.bytes.len() {
-            let b = self.bytes[self.i];
-            if b == b'\\' && self.i + 1 < self.bytes.len() {
-                self.i += 2;
-            } else if b == b'[' {
-                in_class = true;
-                self.i += 1;
-            } else if b == b']' && in_class {
-                in_class = false;
-                self.i += 1;
-            } else if b == b'/' && !in_class {
-                self.i += 1;
-                break;
-            } else {
-                self.i += 1;
-            }
-        }
-        while self.i < self.bytes.len() && self.bytes[self.i].is_ascii_alphabetic() {
-            self.i += 1;
-        }
-        self.out.push_str(&self.source[start..self.i]);
-        self.set_token(PrevToken::StringOrRe, false, false, false);
-    }
-
-    fn scan_number(&mut self) {
-        self.emit_separator(self.bytes[self.i], true, false);
-        let start = self.i;
-        if self.bytes[self.i] == b'0'
-            && self.i + 1 < self.bytes.len()
-            && matches!(
-                self.bytes[self.i + 1],
-                b'x' | b'X' | b'b' | b'B' | b'o' | b'O'
-            )
-        {
-            self.i += 2;
-            while self.i < self.bytes.len()
-                && (self.bytes[self.i].is_ascii_hexdigit() || self.bytes[self.i] == b'_')
-            {
-                self.i += 1;
-            }
-        } else {
-            while self.i < self.bytes.len()
-                && (self.bytes[self.i].is_ascii_digit() || self.bytes[self.i] == b'_')
-            {
-                self.i += 1;
-            }
-            if self.i + 1 < self.bytes.len()
-                && self.bytes[self.i] == b'.'
-                && self.bytes[self.i + 1].is_ascii_digit()
-            {
-                self.i += 1;
-                while self.i < self.bytes.len()
-                    && (self.bytes[self.i].is_ascii_digit() || self.bytes[self.i] == b'_')
-                {
-                    self.i += 1;
+    fn run(&mut self) {
+        for tok in jslex::Lexer::new(self.source) {
+            let text = tok.text(self.source);
+            match tok.kind {
+                TokenKind::Newline => {
+                    self.pending_newline = true;
+                    self.pending_space = true;
                 }
-            }
-            if self.i < self.bytes.len() && matches!(self.bytes[self.i], b'e' | b'E') {
-                self.i += 1;
-                if self.i < self.bytes.len() && matches!(self.bytes[self.i], b'+' | b'-') {
-                    self.i += 1;
+                TokenKind::Whitespace | TokenKind::LineComment => {
+                    self.pending_space = true;
                 }
-                while self.i < self.bytes.len()
-                    && (self.bytes[self.i].is_ascii_digit() || self.bytes[self.i] == b'_')
-                {
-                    self.i += 1;
+                TokenKind::BlockComment => {
+                    if jslex::contains_line_terminator(text) {
+                        self.pending_newline = true;
+                    }
+                    self.pending_space = true;
+                }
+                TokenKind::String | TokenKind::TemplateNoSub => {
+                    self.emit_separator(text.as_bytes()[0], NextSep::Other);
+                    self.out.push_str(text);
+                    self.reset_prev(PrevToken::StringOrRe);
+                }
+                TokenKind::TemplateHead => {
+                    self.emit_separator(b'`', NextSep::Other);
+                    self.out.push_str(text);
+                    self.reset_prev(PrevToken::Start);
+                }
+                TokenKind::TemplateMiddle => {
+                    self.pending_space = false;
+                    self.pending_newline = false;
+                    self.out.push_str(text);
+                    self.reset_prev(PrevToken::Start);
+                }
+                TokenKind::TemplateTail => {
+                    self.pending_space = false;
+                    self.pending_newline = false;
+                    self.out.push_str(text);
+                    self.reset_prev(PrevToken::StringOrRe);
+                }
+                TokenKind::Regex => {
+                    self.emit_separator(b'/', NextSep::Regex);
+                    self.out.push_str(text);
+                    self.reset_prev(PrevToken::StringOrRe);
+                }
+                TokenKind::Number => {
+                    self.emit_separator(text.as_bytes()[0], NextSep::Word);
+                    self.out.push_str(text);
+                    self.prev = PrevToken::IdentOrNum;
+                    self.prev_restricted_nl = false;
+                    self.prev_ended_word = true;
+                    self.prev_ended_digit = text.as_bytes().last().is_some_and(u8::is_ascii_digit);
+                    self.prev_was_dot = false;
+                }
+                TokenKind::Ident => {
+                    self.emit_separator(text.as_bytes()[0], NextSep::Word);
+                    self.out.push_str(text);
+                    self.prev_restricted_nl = !self.prev_was_dot
+                        && matches!(text, "return" | "throw" | "break" | "continue" | "yield");
+                    self.prev = if !self.prev_was_dot && jslex::is_regex_preceding_keyword(text) {
+                        PrevToken::RegexKeyword
+                    } else {
+                        PrevToken::IdentOrNum
+                    };
+                    self.prev_ended_word = true;
+                    self.prev_ended_digit = false;
+                    self.prev_was_dot = false;
+                }
+                TokenKind::Punct => {
+                    self.emit_separator(text.as_bytes()[0], NextSep::Other);
+                    self.out.push_str(text);
+                    let next_prev = match text {
+                        "}" => PrevToken::CloseBrace,
+                        ")" | "]" => PrevToken::CloseDelim,
+                        "+" => PrevToken::Plus,
+                        "-" => PrevToken::Minus,
+                        "++" | "--" => PrevToken::IncDec,
+                        "/" => PrevToken::Slash,
+                        _ => PrevToken::Start,
+                    };
+                    self.reset_prev(next_prev);
+                    self.prev_was_dot = matches!(text, "." | "?.");
                 }
             }
         }
-        if self.i < self.bytes.len() && self.bytes[self.i] == b'n' {
-            self.i += 1;
-        }
-        let token = &self.source[start..self.i];
-        let ends_digit = token.as_bytes().last().is_some_and(u8::is_ascii_digit);
-        self.out.push_str(token);
-        self.set_token(PrevToken::IdentOrNum, false, true, ends_digit);
     }
-
-    fn scan_ident(&mut self) {
-        self.emit_separator(self.bytes[self.i], true, false);
-        let start = self.i;
-        while self.i < self.bytes.len() && is_js_ident_continue(self.bytes[self.i]) {
-            let ch = self.source[self.i..].chars().next().expect("non-empty");
-            self.i += ch.len_utf8();
-        }
-        let word = &self.source[start..self.i];
-        self.out.push_str(word);
-        let restricted = matches!(word, "return" | "throw" | "break" | "continue" | "yield");
-        let prev = if is_regex_preceding_keyword(word) {
-            PrevToken::RegexKeyword
-        } else {
-            PrevToken::IdentOrNum
-        };
-        self.set_token(prev, restricted, true, false);
-    }
-
-    fn scan_punct(&mut self) {
-        let b = self.bytes[self.i];
-        if b == b'}' {
-            self.brace_depth = self.brace_depth.saturating_sub(1);
-            if self.template_braces.last() == Some(&self.brace_depth) {
-                self.template_braces.pop();
-                self.out.push('}');
-                self.i += 1;
-                self.pending_space = false;
-                self.pending_newline = false;
-                self.scan_template_text();
-                return;
-            }
-            self.emit_separator(b'}', false, false);
-            self.out.push('}');
-            self.i += 1;
-            self.set_token(PrevToken::CloseBrace, false, false, false);
-            return;
-        }
-        if b == b'{' {
-            self.brace_depth += 1;
-        }
-        if (b == b'+' || b == b'-') && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b
-        {
-            self.emit_separator(b, false, false);
-            self.out.push(b as char);
-            self.out.push(b as char);
-            self.i += 2;
-            self.set_token(PrevToken::IncDec, false, false, false);
-            return;
-        }
-        if b == b'=' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'>' {
-            self.emit_separator(b'=', false, false);
-            self.out.push_str("=>");
-            self.i += 2;
-            self.set_token(PrevToken::Start, false, false, false);
-            return;
-        }
-        self.emit_separator(b, false, false);
-        let ch = self.source[self.i..].chars().next().expect("non-empty");
-        self.out.push(ch);
-        self.i += ch.len_utf8();
-        let prev = match b {
-            b')' | b']' => PrevToken::CloseDelim,
-            b'+' => PrevToken::Plus,
-            b'-' => PrevToken::Minus,
-            b'/' => PrevToken::Slash,
-            _ => PrevToken::Start,
-        };
-        self.set_token(prev, false, false, false);
-    }
-}
-
-const fn is_js_ident_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$') || byte >= 0x80
-}
-
-const fn is_js_ident_continue(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$') || byte >= 0x80
-}
-
-fn is_regex_preceding_keyword(word: &str) -> bool {
-    matches!(
-        word,
-        "return"
-            | "throw"
-            | "case"
-            | "in"
-            | "instanceof"
-            | "typeof"
-            | "void"
-            | "delete"
-            | "new"
-            | "of"
-            | "yield"
-            | "await"
-            | "else"
-            | "do"
-    )
 }
 
 #[cfg(test)]
@@ -2069,8 +1551,10 @@ const d = 'escaped \' globalThis.__rt.still_single \' end';
 // __rt.in_line_comment globalThis.__rt.also_line
 /* __rt.in_block_comment
    globalThis.__rt.also_block */
-const e = foo__rt.nope + obj.__rt.nope2 + obj.globalThis.__rt.nope3;
-const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3));
+const tpl = `__rt.in_tpl ${__rt.in_tpl_expr} globalThis.__rt.also_tpl`;
+const re = /__rt.in_regex/;
+const e = foo__rt.nope + obj.__rt.nope2 + obj.globalThis.__rt.nope3 + obj?.__rt.nope4;
+const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3), [...__rt.yes4]);
 "#;
         let rewritten = rewrite_rt_refs(input);
         assert!(rewritten.contains("\"__rt.in_double\""));
@@ -2079,8 +1563,24 @@ const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3));
         assert!(rewritten.contains("'escaped \\' globalThis.__rt.still_single \\' end'"));
         assert!(rewritten.contains("// __rt.in_line_comment globalThis.__rt.also_line"));
         assert!(rewritten.contains("/* __rt.in_block_comment\n   globalThis.__rt.also_block */"));
-        assert!(rewritten.contains("foo__rt.nope + obj.__rt.nope2 + obj.globalThis.__rt.nope3"));
-        assert!(rewritten.contains("const f = $rt_yes1($rt_yes2, ($rt_yes3));"));
+        assert!(
+            rewritten.contains("`__rt.in_tpl ${$rt_in_tpl_expr} globalThis.__rt.also_tpl`"),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains("const re = /__rt.in_regex/;"),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(
+                "foo__rt.nope + obj.__rt.nope2 + obj.globalThis.__rt.nope3 + obj?.__rt.nope4"
+            ),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains("const f = $rt_yes1($rt_yes2, ($rt_yes3), [...$rt_yes4]);"),
+            "{rewritten}"
+        );
     }
 
     #[test]
@@ -2129,7 +1629,7 @@ const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3));
             fs::write(dir.join(program_name), program_js.as_bytes()).expect("write program");
 
             let direct = set(&["js_catch_unwind", "js_panic_error"]);
-            let closure = cost::helper_closure(&direct);
+            let closure = runtime_shim::helper_closure(&direct);
             let mut program_artifact = Artifact::new(ArtifactKind::Program, program_js.as_bytes());
             program_artifact.items.insert("export:main".to_owned());
             program_artifact.exports.insert("main".to_owned());
@@ -2140,7 +1640,7 @@ const f = __rt.yes1(globalThis.__rt.yes2, (__rt.yes3));
             }
             program_artifact.runtime = Some(RuntimeRequirement {
                 module: module.then(|| "./shim.js".to_owned()),
-                source_sha256: cost::runtime_source_sha256(),
+                source_sha256: runtime_shim::runtime_source_sha256(),
                 direct,
                 closure,
                 external: BTreeSet::new(),
@@ -2256,9 +1756,9 @@ export { demo as demo, a as a, b as b, };
     #[test]
     fn minified_full_shim_parses_and_exports_match_unminified_in_node() {
         let dir = temp_dir("minified-full");
-        let full_esm = emit_full_shim_from(cost::shim(), true, false);
-        let min_esm = emit_full_shim_from(cost::shim(), true, true);
-        let min_script = emit_full_shim_from(cost::shim(), false, true);
+        let full_esm = emit_full_shim_from(runtime_shim::shim(), true, false);
+        let min_esm = emit_full_shim_from(runtime_shim::shim(), true, true);
+        let min_script = emit_full_shim_from(runtime_shim::shim(), false, true);
 
         assert!(
             min_esm.source.len() * 100 < full_esm.source.len() * 62,
@@ -2328,7 +1828,7 @@ export { demo as demo, a as a, b as b, };
         fs::write(dir.join(program_name), program_js.as_bytes()).expect("write prog.mjs");
 
         let direct = set(&["bstr_bytes"]);
-        let closure = cost::helper_closure(&direct);
+        let closure = runtime_shim::helper_closure(&direct);
         let mut program_artifact = Artifact::new(ArtifactKind::Program, program_js.as_bytes());
         program_artifact.items.insert("export:main".to_owned());
         program_artifact.exports.insert("main".to_owned());
@@ -2337,7 +1837,7 @@ export { demo as demo, a as a, b as b, };
             .insert("./shim.mjs".to_owned(), None);
         program_artifact.runtime = Some(RuntimeRequirement {
             module: Some("./shim.mjs".to_owned()),
-            source_sha256: cost::runtime_source_sha256(),
+            source_sha256: runtime_shim::runtime_source_sha256(),
             direct,
             closure,
             external: BTreeSet::new(),

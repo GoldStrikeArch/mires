@@ -1,14 +1,15 @@
-//! The byte level primitives every constant reader in the backend shares.
+//! The byte-level primitives for decoding const-evaluated allocations.
 //!
-//! Two readers decode the same const evaluated allocations for different consumers: the one in
-//! [`crate::constant`] builds JavaScript expressions, and the one in [`crate::constread`] builds
-//! Rust values the backend itself inspects. They must agree byte for byte, so the parts that read
-//! bytes live here and neither reader has a decoder of its own.
+//! Shared by JIR constant encoding ([`crate::jir::encode`]) and compile-time string-constant
+//! queries ([`crate::naming::eval_str_const`]) so every consumer agrees byte for byte.
 //!
 //! Nothing here reports anything. A function returns what it found or an error describing what it
-//! could not read, and the caller turns that into whichever kind of diagnostic it deals in.
+//! could not read, and the caller turns that into whichever kind of diagnostic or decline it deals
+//! in.
 
-use rustc_abi::{Align, Size, TagEncoding, VariantIdx, Variants};
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::semantic::StaticStep;
+use rustc_abi::{Align, FieldIdx, Size, TagEncoding, VariantIdx, Variants};
 use rustc_middle::mir::interpret::{
     alloc_range, read_target_uint, write_target_uint, AllocId, Allocation, CtfeProvenance,
     GlobalAlloc, Scalar,
@@ -17,6 +18,7 @@ use rustc_middle::mir::Mutability;
 use rustc_middle::ty::layout::TyAndLayout;
 use rustc_middle::ty::{self, ScalarInt, Ty, TyCtxt};
 
+use crate::naming::Namer;
 use crate::value::typing_env;
 
 /// Reads `size` bytes at `offset` as an integer of that width.
@@ -233,7 +235,7 @@ fn may_be_null(tcx: TyCtxt<'_>, alloc_id: AllocId, offset: Size) -> bool {
 /// Whether a pointer to this type carries metadata, and so occupies two pointer sized slots.
 pub(crate) fn is_wide_pointee<'tcx>(tcx: TyCtxt<'tcx>, pointee: Ty<'tcx>) -> bool {
     matches!(
-        crate::value::peel_pattern(crate::value::peel_transparent(tcx, pointee)).kind(),
+        crate::value::peel_transparent(tcx, pointee).kind(),
         ty::Str | ty::Slice(_) | ty::Dynamic(..)
     ) || crate::value::unsized_tail(tcx, pointee).is_some()
 }
@@ -342,40 +344,219 @@ pub(crate) fn read_vtable<'tcx>(
 /// Maximum nesting depth when resolving a constant pointer into fields/elements of a `static`.
 const MAX_STATIC_PATH_DEPTH: u32 = 32;
 
-/// One JavaScript projection step from a `static` binding down to a nested field or element.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum StaticPathStep {
-    /// A struct field (named or tuple-struct), already escaped via [`crate::naming::Namer::field_name`].
-    Field(String),
-    /// A tuple or array element at numeric index `index`.
-    Index(u32),
-}
-
-/// Peels patterns and ONLY non-union transparent wrappers (`#[repr(transparent)]` structs,
-/// `UnsafeCell`, `Cell`, `ManuallyDrop`, `NonNull`, `Box`, packed single-field newtypes), stopping
-/// at any `union` (`MaybeUninit<T>`, user 1-live-field unions) so a static pointer never silently
-/// crosses a union boundary.
-fn peel_non_union_transparent<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Ty<'tcx> {
-    ty = crate::value::peel_pattern(ty);
-    for _ in 0..16 {
-        if matches!(ty.kind(), ty::Adt(def, _) if def.is_union()) {
-            break;
-        }
-        let Some((_, field_ty)) = crate::value::transparent_field_indexed(tcx, ty) else {
-            break;
-        };
-        ty = crate::value::peel_pattern(field_ty);
-    }
-    ty
-}
-
 /// Whether `cur_ty` and `pointee` have the same JS value shape and boxing (`peel_transparent` /
 /// `peel_pattern` / `is_indirect`) without crossing any union (`MaybeUninit` / `union`) boundary.
 fn static_types_match<'tcx>(tcx: TyCtxt<'tcx>, cur_ty: Ty<'tcx>, pointee: Ty<'tcx>) -> bool {
-    let cur_peeled = tcx.erase_and_anonymize_regions(peel_non_union_transparent(tcx, cur_ty));
-    let pointee_peeled = tcx.erase_and_anonymize_regions(peel_non_union_transparent(tcx, pointee));
+    let cur_peeled =
+        tcx.erase_and_anonymize_regions(crate::value::peel_non_union_transparent(tcx, cur_ty));
+    let pointee_peeled =
+        tcx.erase_and_anonymize_regions(crate::value::peel_non_union_transparent(tcx, pointee));
     cur_peeled == pointee_peeled
         && crate::value::is_indirect(tcx, cur_ty) == crate::value::is_indirect(tcx, pointee)
+}
+
+fn checked_sub_size(lhs: Size, rhs: Size) -> Option<Size> {
+    lhs.bytes().checked_sub(rhs.bytes()).map(Size::from_bytes)
+}
+
+fn fits_in_field(sub_offset: Size, target_bytes: u64, field_size: Size) -> bool {
+    sub_offset
+        .bytes()
+        .checked_add(target_bytes)
+        .is_some_and(|end| end <= field_size.bytes())
+}
+
+fn prepend_step(
+    step: StaticStep,
+    (mut tail, start): (Vec<StaticStep>, u32),
+) -> (Vec<StaticStep>, u32) {
+    let mut path = Vec::with_capacity(1 + tail.len());
+    path.push(step);
+    path.append(&mut tail);
+    (path, start)
+}
+
+#[derive(Clone, Copy)]
+enum StaticQuery<'tcx> {
+    Pointee {
+        pointee: Ty<'tcx>,
+        pointee_bytes: u64,
+    },
+    Slice {
+        element_ty: Ty<'tcx>,
+        stride: u64,
+        length: u64,
+        slice_bytes: u64,
+    },
+}
+
+impl<'tcx> StaticQuery<'tcx> {
+    fn target_bytes(self) -> u64 {
+        match self {
+            Self::Pointee { pointee_bytes, .. } => pointee_bytes,
+            Self::Slice { slice_bytes, .. } => slice_bytes,
+        }
+    }
+}
+
+struct StaticPathCx<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    namer: &'a Namer<'tcx>,
+    interns: &'a mut Interns,
+    query: StaticQuery<'tcx>,
+}
+
+impl<'a, 'tcx> StaticPathCx<'a, 'tcx> {
+    fn resolve(
+        &mut self,
+        cur_ty: Ty<'tcx>,
+        rem_offset: Size,
+        depth: u32,
+    ) -> Option<(Vec<StaticStep>, u32)> {
+        let tcx = self.tcx;
+        match self.query {
+            StaticQuery::Pointee { pointee, .. } => {
+                if rem_offset == Size::ZERO && static_types_match(tcx, cur_ty, pointee) {
+                    return Some((Vec::new(), 0));
+                }
+            }
+            StaticQuery::Slice {
+                element_ty, length, ..
+            } => {
+                // A direct root `static` (e.g. `static FANCY: i32 = 4`) is emitted boxed as a
+                // 1-element JS array (`let FANCY = [4]`), so a length-0 or length-1 slice pointing
+                // at offset 0 of it (`slice::from_raw_parts(&FANCY, 1)`) aliases the static
+                // binding directly at start 0.
+                if depth == 0
+                    && length <= 1
+                    && rem_offset == Size::ZERO
+                    && !crate::value::is_indirect(tcx, cur_ty)
+                    && static_types_match(tcx, cur_ty, element_ty)
+                {
+                    return Some((Vec::new(), 0));
+                }
+            }
+        }
+        // Never descend into a non-indirect value (primitives, fieldless enums, transparent
+        // unions, or boxed direct statics) or a zero-sized container (which has no JS object/array
+        // storage to index into safely).
+        if depth >= MAX_STATIC_PATH_DEPTH || !crate::value::is_indirect(tcx, cur_ty) {
+            return None;
+        }
+        let cur_layout = tcx.layout_of(typing_env().as_query_input(cur_ty)).ok()?;
+        if cur_layout.is_zst() {
+            return None;
+        }
+
+        // Peel patterns and non-union transparent wrappers (e.g. `UnsafeCell`, `Cell`,
+        // `ManuallyDrop`, `#[repr(transparent)]` structs) whose JS representation IS the inner
+        // aggregate.
+        let (ty, rem) = crate::value::peel_non_union_transparent_at(tcx, cur_ty, rem_offset)?;
+
+        let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok()?;
+        if layout.is_zst() {
+            return None;
+        }
+
+        let target_bytes = self.query.target_bytes();
+        match ty.kind() {
+            ty::Adt(def, args) if def.is_struct() => {
+                let variant = def.non_enum_variant();
+                let mut matched: Option<(FieldIdx, Vec<StaticStep>, u32)> = None;
+                for (idx, field) in variant.fields.iter_enumerated() {
+                    let Some(sub_offset) =
+                        checked_sub_size(rem, layout.fields.offset(idx.as_usize()))
+                    else {
+                        continue;
+                    };
+                    let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+                    let Ok(field_layout) = tcx.layout_of(typing_env().as_query_input(field_ty))
+                    else {
+                        continue;
+                    };
+                    if !fits_in_field(sub_offset, target_bytes, field_layout.size) {
+                        continue;
+                    }
+                    if let Some((tail, start)) = self.resolve(field_ty, sub_offset, depth + 1) {
+                        if matched.is_some() {
+                            // Ambiguous match (e.g. two ZST fields of the same type at the same
+                            // offset).
+                            return None;
+                        }
+                        matched = Some((idx, tail, start));
+                    }
+                }
+                let (idx, tail, start) = matched?;
+                let name = self.namer.adt_field_name(def.did(), false, variant, idx);
+                let step = StaticStep::Field(self.interns.intern_str(&name));
+                Some(prepend_step(step, (tail, start)))
+            }
+            ty::Tuple(elems) => {
+                let mut matched: Option<(u32, Vec<StaticStep>, u32)> = None;
+                for (idx, elem_ty) in elems.iter().enumerate() {
+                    let Some(sub_offset) = checked_sub_size(rem, layout.fields.offset(idx)) else {
+                        continue;
+                    };
+                    let Ok(elem_layout) = tcx.layout_of(typing_env().as_query_input(elem_ty))
+                    else {
+                        continue;
+                    };
+                    if !fits_in_field(sub_offset, target_bytes, elem_layout.size) {
+                        continue;
+                    }
+                    if let Some((tail, start)) = self.resolve(elem_ty, sub_offset, depth + 1) {
+                        if matched.is_some() {
+                            return None;
+                        }
+                        let idx_u32 = u32::try_from(idx).ok()?;
+                        matched = Some((idx_u32, tail, start));
+                    }
+                }
+                let (idx_u32, tail, start) = matched?;
+                Some(prepend_step(StaticStep::Index(idx_u32), (tail, start)))
+            }
+            ty::Array(elem, len) => {
+                let count = len.try_to_target_usize(tcx)?;
+                if let StaticQuery::Slice {
+                    element_ty,
+                    stride,
+                    length,
+                    ..
+                } = self.query
+                {
+                    if static_types_match(tcx, *elem, element_ty) {
+                        if !rem.bytes().is_multiple_of(stride) {
+                            return None;
+                        }
+                        let start = rem.bytes() / stride;
+                        if start.checked_add(length).is_none_or(|end| end > count) {
+                            return None;
+                        }
+                        let start_u32 = u32::try_from(start).ok()?;
+                        return Some((Vec::new(), start_u32));
+                    }
+                }
+                let elem_ty = *elem;
+                let elem_layout = tcx.layout_of(typing_env().as_query_input(elem_ty)).ok()?;
+                let stride = elem_layout.size.bytes();
+                if stride == 0 {
+                    return None;
+                }
+                let idx = rem.bytes() / stride;
+                if idx >= count {
+                    return None;
+                }
+                let idx_u32 = u32::try_from(idx).ok()?;
+                let sub_offset = Size::from_bytes(rem.bytes() % stride);
+                if !fits_in_field(sub_offset, target_bytes, elem_layout.size) {
+                    return None;
+                }
+                let res = self.resolve(elem_ty, sub_offset, depth + 1)?;
+                Some(prepend_step(StaticStep::Index(idx_u32), res))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Resolves a constant pointer at byte `offset` into `static` `def_id` with target type `pointee`
@@ -389,199 +570,28 @@ fn static_types_match<'tcx>(tcx: TyCtxt<'tcx>, cur_ty: Ty<'tcx>, pointee: Ty<'tc
 ///   type-punned pointers, ambiguous ZST fields, or out-of-bounds/misaligned offsets.
 pub(crate) fn resolve_static_path<'tcx>(
     tcx: TyCtxt<'tcx>,
+    namer: &Namer<'tcx>,
+    interns: &mut Interns,
     def_id: rustc_hir::def_id::DefId,
     offset: Size,
     pointee: Ty<'tcx>,
-) -> Option<Vec<StaticPathStep>> {
+) -> Option<Vec<StaticStep>> {
     let static_ty =
         tcx.normalize_erasing_regions(typing_env(), tcx.type_of(def_id).instantiate_identity());
     if !static_ty.is_sized(tcx, typing_env()) || !pointee.is_sized(tcx, typing_env()) {
         return None;
     }
     let pointee_layout = tcx.layout_of(typing_env().as_query_input(pointee)).ok()?;
-    resolve_static_path_inner(tcx, static_ty, offset, pointee, pointee_layout.size, 0)
-}
-
-fn checked_sub_size(lhs: Size, rhs: Size) -> Option<Size> {
-    lhs.bytes().checked_sub(rhs.bytes()).map(Size::from_bytes)
-}
-
-/// Peels patterns and non-union transparent wrappers while subtracting each peeled wrapper's
-/// field offset from `rem_offset`. Returns `None` if a union boundary or negative offset is hit.
-fn peel_non_union_transparent_at<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    cur_ty: Ty<'tcx>,
-    rem_offset: Size,
-) -> Option<(Ty<'tcx>, Size)> {
-    let mut ty = crate::value::peel_pattern(cur_ty);
-    let mut rem = rem_offset;
-    for _ in 0..16 {
-        if matches!(ty.kind(), ty::Adt(def, _) if def.is_union()) {
-            return None;
-        }
-        let Some((idx, field_ty)) = crate::value::transparent_field_indexed(tcx, ty) else {
-            break;
-        };
-        let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok()?;
-        rem = checked_sub_size(rem, layout.fields.offset(idx.as_usize()))?;
-        ty = crate::value::peel_pattern(field_ty);
-    }
-    Some((ty, rem))
-}
-
-fn resolve_static_path_inner<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    cur_ty: Ty<'tcx>,
-    rem_offset: Size,
-    pointee: Ty<'tcx>,
-    pointee_size: Size,
-    depth: u32,
-) -> Option<Vec<StaticPathStep>> {
-    if rem_offset == Size::ZERO && static_types_match(tcx, cur_ty, pointee) {
-        return Some(Vec::new());
-    }
-    if depth >= MAX_STATIC_PATH_DEPTH {
-        return None;
-    }
-    // Never descend into a non-indirect value (primitives, fieldless enums, transparent unions, or
-    // boxed direct statics) or a zero-sized container (which has no JS object/array storage to
-    // index into safely).
-    if !crate::value::is_indirect(tcx, cur_ty) {
-        return None;
-    }
-    let cur_layout = tcx.layout_of(typing_env().as_query_input(cur_ty)).ok()?;
-    if cur_layout.is_zst() {
-        return None;
-    }
-
-    // Peel patterns and non-union transparent wrappers (e.g. `UnsafeCell`, `Cell`, `ManuallyDrop`,
-    // `#[repr(transparent)]` structs) whose JS representation IS the inner aggregate.
-    let (ty, rem) = peel_non_union_transparent_at(tcx, cur_ty, rem_offset)?;
-
-    let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok()?;
-    if layout.is_zst() {
-        return None;
-    }
-
-    match ty.kind() {
-        ty::Adt(def, args) if def.is_struct() => {
-            let variant = def.non_enum_variant();
-            let mut matched: Option<Vec<StaticPathStep>> = None;
-            for (idx, field) in variant.fields.iter_enumerated() {
-                let field_offset = layout.fields.offset(idx.as_usize());
-                let Some(sub_offset) = checked_sub_size(rem, field_offset) else {
-                    continue;
-                };
-                let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
-                let Ok(field_layout) = tcx.layout_of(typing_env().as_query_input(field_ty)) else {
-                    continue;
-                };
-                if sub_offset
-                    .bytes()
-                    .checked_add(pointee_size.bytes())
-                    .is_none_or(|end| end > field_layout.size.bytes())
-                {
-                    continue;
-                }
-                if let Some(mut tail) = resolve_static_path_inner(
-                    tcx,
-                    field_ty,
-                    sub_offset,
-                    pointee,
-                    pointee_size,
-                    depth + 1,
-                ) {
-                    if matched.is_some() {
-                        // Ambiguous match (e.g. two ZST fields of the same type at the same offset).
-                        return None;
-                    }
-                    let mut path = Vec::with_capacity(1 + tail.len());
-                    path.push(StaticPathStep::Field(crate::naming::Namer::adt_field_name(
-                        tcx,
-                        def.did(),
-                        false,
-                        variant,
-                        idx,
-                    )));
-                    path.append(&mut tail);
-                    matched = Some(path);
-                }
-            }
-            matched
-        }
-        ty::Tuple(elems) => {
-            let mut matched: Option<Vec<StaticPathStep>> = None;
-            for (idx, elem_ty) in elems.iter().enumerate() {
-                let field_offset = layout.fields.offset(idx);
-                let Some(sub_offset) = checked_sub_size(rem, field_offset) else {
-                    continue;
-                };
-                let Ok(elem_layout) = tcx.layout_of(typing_env().as_query_input(elem_ty)) else {
-                    continue;
-                };
-                if sub_offset
-                    .bytes()
-                    .checked_add(pointee_size.bytes())
-                    .is_none_or(|end| end > elem_layout.size.bytes())
-                {
-                    continue;
-                }
-                if let Some(mut tail) = resolve_static_path_inner(
-                    tcx,
-                    elem_ty,
-                    sub_offset,
-                    pointee,
-                    pointee_size,
-                    depth + 1,
-                ) {
-                    if matched.is_some() {
-                        return None;
-                    }
-                    let idx_u32 = u32::try_from(idx).ok()?;
-                    let mut path = Vec::with_capacity(1 + tail.len());
-                    path.push(StaticPathStep::Index(idx_u32));
-                    path.append(&mut tail);
-                    matched = Some(path);
-                }
-            }
-            matched
-        }
-        ty::Array(elem, len) => {
-            let count = len.try_to_target_usize(tcx)?;
-            let elem_ty = *elem;
-            let elem_layout = tcx.layout_of(typing_env().as_query_input(elem_ty)).ok()?;
-            let stride = elem_layout.size.bytes();
-            if stride == 0 {
-                return None;
-            }
-            let idx = rem.bytes() / stride;
-            if idx >= count {
-                return None;
-            }
-            let idx_u32 = u32::try_from(idx).ok()?;
-            let sub_offset = Size::from_bytes(rem.bytes() % stride);
-            if sub_offset
-                .bytes()
-                .checked_add(pointee_size.bytes())
-                .is_none_or(|end| end > stride)
-            {
-                return None;
-            }
-            let mut tail = resolve_static_path_inner(
-                tcx,
-                elem_ty,
-                sub_offset,
-                pointee,
-                pointee_size,
-                depth + 1,
-            )?;
-            let mut path = Vec::with_capacity(1 + tail.len());
-            path.push(StaticPathStep::Index(idx_u32));
-            path.append(&mut tail);
-            Some(path)
-        }
-        _ => None,
-    }
+    let mut cx = StaticPathCx {
+        tcx,
+        namer,
+        interns,
+        query: StaticQuery::Pointee {
+            pointee,
+            pointee_bytes: pointee_layout.size.bytes(),
+        },
+    };
+    cx.resolve(static_ty, offset, 0).map(|(path, _)| path)
 }
 
 /// Resolves a wide slice constant (`&[E]` / `*const [E]`) of `length` elements at byte `offset`
@@ -593,11 +603,13 @@ fn resolve_static_path_inner<'tcx>(
 /// out-of-bounds lengths.
 pub(crate) fn resolve_static_slice<'tcx>(
     tcx: TyCtxt<'tcx>,
+    namer: &Namer<'tcx>,
+    interns: &mut Interns,
     def_id: rustc_hir::def_id::DefId,
     offset: Size,
     element_ty: Ty<'tcx>,
     length: u64,
-) -> Option<(Vec<StaticPathStep>, u32)> {
+) -> Option<(Vec<StaticStep>, u32)> {
     let static_ty =
         tcx.normalize_erasing_regions(typing_env(), tcx.type_of(def_id).instantiate_identity());
     if !static_ty.is_sized(tcx, typing_env()) || !element_ty.is_sized(tcx, typing_env()) {
@@ -611,169 +623,18 @@ pub(crate) fn resolve_static_slice<'tcx>(
         return None;
     }
     let slice_bytes = length.checked_mul(stride)?;
-    let query = SliceQuery {
+    let mut cx = StaticPathCx {
         tcx,
-        element_ty,
-        stride,
-        length,
-        slice_bytes,
+        namer,
+        interns,
+        query: StaticQuery::Slice {
+            element_ty,
+            stride,
+            length,
+            slice_bytes,
+        },
     };
-    query.resolve(static_ty, offset, 0)
-}
-
-#[derive(Clone, Copy)]
-struct SliceQuery<'tcx> {
-    tcx: TyCtxt<'tcx>,
-    element_ty: Ty<'tcx>,
-    stride: u64,
-    length: u64,
-    slice_bytes: u64,
-}
-
-impl<'tcx> SliceQuery<'tcx> {
-    fn resolve(
-        &self,
-        cur_ty: Ty<'tcx>,
-        rem_offset: Size,
-        depth: u32,
-    ) -> Option<(Vec<StaticPathStep>, u32)> {
-        let tcx = self.tcx;
-        // A direct root `static` (e.g. `static FANCY: i32 = 4`) is emitted boxed as a 1-element
-        // JS array (`let FANCY = [4]`), so a length-0 or length-1 slice pointing at offset 0 of it
-        // (`slice::from_raw_parts(&FANCY, 1)`) aliases the static binding directly at start 0.
-        if depth == 0
-            && self.length <= 1
-            && rem_offset == Size::ZERO
-            && !crate::value::is_indirect(tcx, cur_ty)
-            && static_types_match(tcx, cur_ty, self.element_ty)
-        {
-            return Some((Vec::new(), 0));
-        }
-        if depth >= MAX_STATIC_PATH_DEPTH || !crate::value::is_indirect(tcx, cur_ty) {
-            return None;
-        }
-        let cur_layout = tcx.layout_of(typing_env().as_query_input(cur_ty)).ok()?;
-        if cur_layout.is_zst() {
-            return None;
-        }
-
-        let (ty, rem) = peel_non_union_transparent_at(tcx, cur_ty, rem_offset)?;
-
-        let layout = tcx.layout_of(typing_env().as_query_input(ty)).ok()?;
-        if layout.is_zst() {
-            return None;
-        }
-
-        match ty.kind() {
-            ty::Array(arr_elem, count) => {
-                let count = count.try_to_target_usize(tcx)?;
-                if static_types_match(tcx, *arr_elem, self.element_ty) {
-                    if !rem.bytes().is_multiple_of(self.stride) {
-                        return None;
-                    }
-                    let start = rem.bytes() / self.stride;
-                    if start.checked_add(self.length).is_none_or(|end| end > count) {
-                        return None;
-                    }
-                    let start_u32 = u32::try_from(start).ok()?;
-                    return Some((Vec::new(), start_u32));
-                }
-                let outer_layout = tcx.layout_of(typing_env().as_query_input(*arr_elem)).ok()?;
-                let outer_stride = outer_layout.size.bytes();
-                if outer_stride == 0 {
-                    return None;
-                }
-                let idx = rem.bytes() / outer_stride;
-                if idx >= count {
-                    return None;
-                }
-                let idx_u32 = u32::try_from(idx).ok()?;
-                let sub_offset = Size::from_bytes(rem.bytes() % outer_stride);
-                if sub_offset
-                    .bytes()
-                    .checked_add(self.slice_bytes)
-                    .is_none_or(|end| end > outer_stride)
-                {
-                    return None;
-                }
-                let (mut tail, start) = self.resolve(*arr_elem, sub_offset, depth + 1)?;
-                let mut path = Vec::with_capacity(1 + tail.len());
-                path.push(StaticPathStep::Index(idx_u32));
-                path.append(&mut tail);
-                Some((path, start))
-            }
-            ty::Adt(def, args) if def.is_struct() => {
-                let variant = def.non_enum_variant();
-                let mut matched: Option<(Vec<StaticPathStep>, u32)> = None;
-                for (idx, field) in variant.fields.iter_enumerated() {
-                    let field_offset = layout.fields.offset(idx.as_usize());
-                    let Some(sub_offset) = checked_sub_size(rem, field_offset) else {
-                        continue;
-                    };
-                    let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
-                    let Ok(field_layout) = tcx.layout_of(typing_env().as_query_input(field_ty))
-                    else {
-                        continue;
-                    };
-                    if sub_offset
-                        .bytes()
-                        .checked_add(self.slice_bytes)
-                        .is_none_or(|end| end > field_layout.size.bytes())
-                    {
-                        continue;
-                    }
-                    if let Some((mut tail, start)) = self.resolve(field_ty, sub_offset, depth + 1) {
-                        if matched.is_some() {
-                            return None;
-                        }
-                        let mut path = Vec::with_capacity(1 + tail.len());
-                        path.push(StaticPathStep::Field(crate::naming::Namer::adt_field_name(
-                            tcx,
-                            def.did(),
-                            false,
-                            variant,
-                            idx,
-                        )));
-                        path.append(&mut tail);
-                        matched = Some((path, start));
-                    }
-                }
-                matched
-            }
-            ty::Tuple(elems) => {
-                let mut matched: Option<(Vec<StaticPathStep>, u32)> = None;
-                for (idx, elem_ty) in elems.iter().enumerate() {
-                    let field_offset = layout.fields.offset(idx);
-                    let Some(sub_offset) = checked_sub_size(rem, field_offset) else {
-                        continue;
-                    };
-                    let Ok(elem_layout) = tcx.layout_of(typing_env().as_query_input(elem_ty))
-                    else {
-                        continue;
-                    };
-                    if sub_offset
-                        .bytes()
-                        .checked_add(self.slice_bytes)
-                        .is_none_or(|end| end > elem_layout.size.bytes())
-                    {
-                        continue;
-                    }
-                    if let Some((mut tail, start)) = self.resolve(elem_ty, sub_offset, depth + 1) {
-                        if matched.is_some() {
-                            return None;
-                        }
-                        let idx_u32 = u32::try_from(idx).ok()?;
-                        let mut path = Vec::with_capacity(1 + tail.len());
-                        path.push(StaticPathStep::Index(idx_u32));
-                        path.append(&mut tail);
-                        matched = Some((path, start));
-                    }
-                }
-                matched
-            }
-            _ => None,
-        }
-    }
+    cx.resolve(static_ty, offset, 0)
 }
 
 /// Why the bytes of a `&str` could not be turned into one.

@@ -31,7 +31,11 @@
 //! [`NameStyle::Mangled`] (`-Cllvm-args=js-names=mangled`) restores the spike's raw v0 symbols,
 //! which is useful for telling a naming bug apart from a lowering bug.
 
+use std::cell::RefCell;
+
+use rcgjs_object::host::{extern_import_name, readable_ident};
 use rustc_abi::{FieldIdx, Size};
+use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hashes::Hash64;
 use rustc_hir::def::DefKind;
@@ -46,26 +50,21 @@ use crate::item::{JsName, Linkage};
 use crate::jsast;
 use crate::opts::NameStyle;
 
-/// The separator a `::` becomes in a readable name.
-///
-/// `$` cannot appear in a Rust identifier, so `a$b` is unambiguous, and reading `foo$bar$baz` as
-/// `foo::bar::baz` takes no effort.
-const PATH_SEP: char = '$';
-
-/// The marker introducing the hash suffix of a readable name.
-const HASH_SEP: &str = "$h";
-
-/// The number of hex digits [`readable`] appends after [`HASH_SEP`].
-const HASH_DIGITS: usize = 16;
-
 pub(crate) struct Namer<'tcx> {
     tcx: TyCtxt<'tcx>,
     style: NameStyle,
+    /// Per-ADT cache of evaluated `__MIRES_EXPORT_FIELDS` rename tables so `tcx.const_eval_poly`
+    /// runs at most once per ADT across the codegen unit instead of once per field.
+    export_fields: RefCell<FxHashMap<DefId, Option<String>>>,
 }
 
 impl<'tcx> Namer<'tcx> {
     pub(crate) fn new(tcx: TyCtxt<'tcx>, style: NameStyle) -> Namer<'tcx> {
-        Namer { tcx, style }
+        Namer {
+            tcx,
+            style,
+            export_fields: RefCell::new(FxHashMap::default()),
+        }
     }
 
     /// The name of a monomorphized function.
@@ -84,7 +83,7 @@ impl<'tcx> Namer<'tcx> {
                 JsName::new(symbol.to_owned())
             }
             NameStyle::Readable => {
-                JsName::new(readable(&self.stem(def_id), &self.hash_key(instance)))
+                JsName::new(readable_ident(&self.stem(def_id), &self.hash_key(instance)))
             }
         }
     }
@@ -155,7 +154,7 @@ impl<'tcx> Namer<'tcx> {
         };
         match self.style {
             // Even in mangled mode a vtable has no symbol to fall back on.
-            NameStyle::Readable | NameStyle::Mangled => JsName::new(readable(&path, &key)),
+            NameStyle::Readable | NameStyle::Mangled => JsName::new(readable_ident(&path, &key)),
         }
     }
 
@@ -268,7 +267,7 @@ impl<'tcx> Namer<'tcx> {
 
     /// The name of a synthetic item that has no `DefId` and no type to describe it.
     pub(crate) fn synthetic_name(&self, prefix: &str, key: &str) -> JsName {
-        JsName::new(readable(prefix, key))
+        JsName::new(readable_ident(prefix, key))
     }
 
     /// The property name of one field of a struct or enum variant.
@@ -293,17 +292,38 @@ impl<'tcx> Namer<'tcx> {
         }
     }
 
+    /// Looks up an explicit JS property rename for `field` of `def_id` from
+    /// `__MIRES_EXPORT_FIELDS`, memoizing the underlying `tcx.const_eval_poly` call per `DefId`.
+    pub(crate) fn export_field_rename(
+        &self,
+        def_id: DefId,
+        is_enum: bool,
+        variant: &ty::VariantDef,
+        field: FieldIdx,
+    ) -> Option<String> {
+        let mut cache = self.export_fields.borrow_mut();
+        let encoded = cache.entry(def_id).or_insert_with(|| {
+            eval_str_const(
+                self.tcx,
+                def_id,
+                mires_marker_abi::export::EXPORT_FIELDS_CONST_NAME,
+            )
+        });
+        let encoded = encoded.as_deref()?;
+        lookup_export_field_rename(encoded, is_enum, variant, field)
+    }
+
     /// Property name of one field of an ADT (`struct` or `enum`), honoring any
     /// `#[js_export(rename_all = "..")]` / `#[js_export(rename = "..")]` table emitted on
     /// `def_id` via `__MIRES_EXPORT_FIELDS`, and falling back to [`Self::field_name`].
     pub(crate) fn adt_field_name(
-        tcx: TyCtxt<'_>,
+        &self,
         def_id: DefId,
         is_enum: bool,
         variant: &ty::VariantDef,
         field: FieldIdx,
     ) -> String {
-        if let Some(renamed) = export_field_rename(tcx, def_id, is_enum, variant, field) {
+        if let Some(renamed) = self.export_field_rename(def_id, is_enum, variant, field) {
             return renamed;
         }
         Self::field_name(variant, field)
@@ -409,9 +429,35 @@ impl<'tcx> Namer<'tcx> {
                 );
                 JsName::new(symbol.to_owned())
             }
-            NameStyle::Readable => JsName::new(readable(&self.stem(def_id), symbol)),
+            NameStyle::Readable => JsName::new(readable_ident(&self.stem(def_id), symbol)),
         }
     }
+}
+
+/// Finds an inherent associated `const` named `const_name` on `def_id`, without evaluating it.
+pub(crate) fn find_inherent_const(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    const_name: &str,
+) -> Option<DefId> {
+    for &impl_id in tcx.inherent_impls(def_id) {
+        for item in tcx.associated_items(impl_id).in_definition_order() {
+            if matches!(item.kind, ty::AssocKind::Const { .. })
+                && item
+                    .opt_name()
+                    .is_some_and(|name| name.as_str() == const_name)
+            {
+                return Some(item.def_id);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates an already-located associated `&'static str` constant item `item_def_id`.
+pub(crate) fn eval_str_const_item(tcx: TyCtxt<'_>, item_def_id: DefId) -> Option<String> {
+    let value = tcx.const_eval_poly(item_def_id).ok()?;
+    const_value_str(tcx, value)
 }
 
 /// Evaluates a hidden inherent associated `&'static str` constant named `const_name` on `def_id`.
@@ -420,24 +466,8 @@ impl<'tcx> Namer<'tcx> {
 /// struct/enum field rename tables (`__MIRES_EXPORT_FIELDS`) without requiring custom rustc
 /// attributes.
 pub(crate) fn eval_str_const(tcx: TyCtxt<'_>, def_id: DefId, const_name: &str) -> Option<String> {
-    for &impl_id in tcx.inherent_impls(def_id) {
-        for item in tcx.associated_items(impl_id).in_definition_order() {
-            if !matches!(item.kind, ty::AssocKind::Const { .. }) {
-                continue;
-            }
-            if item
-                .opt_name()
-                .is_none_or(|name| name.as_str() != const_name)
-            {
-                continue;
-            }
-            let Ok(value) = tcx.const_eval_poly(item.def_id) else {
-                return None;
-            };
-            return const_value_str(tcx, value);
-        }
-    }
-    None
+    let item_def_id = find_inherent_const(tcx, def_id, const_name)?;
+    eval_str_const_item(tcx, item_def_id)
 }
 
 /// Looks up an explicit JS property rename for `field` of `def_id` from `__MIRES_EXPORT_FIELDS`.
@@ -453,9 +483,18 @@ pub(crate) fn export_field_rename(
         def_id,
         mires_marker_abi::export::EXPORT_FIELDS_CONST_NAME,
     )?;
+    lookup_export_field_rename(&encoded, is_enum, variant, field)
+}
+
+fn lookup_export_field_rename(
+    encoded: &str,
+    is_enum: bool,
+    variant: &ty::VariantDef,
+    field: FieldIdx,
+) -> Option<String> {
     let variant_name = is_enum.then(|| variant.name.as_str());
     let rust_field = variant.fields[field].name.as_str();
-    mires_marker_abi::export::lookup_export_field(&encoded, variant_name, rust_field)
+    mires_marker_abi::export::lookup_export_field(encoded, variant_name, rust_field)
         .map(str::to_owned)
 }
 
@@ -500,100 +539,17 @@ impl<'tcx> Namer<'tcx> {
     }
 }
 
-/// Sanitizes a Rust path into an identifier and appends a hash of `key`.
-///
-/// `::` becomes `$`; everything outside `[A-Za-z0-9_]` becomes `_`, with runs collapsed. The
-/// result is guaranteed to satisfy the invariants documented at the top of this module — the
-/// assertions at the end are not decoration, `link.rs` is unsound without them.
-fn readable(path: &str, key: &str) -> String {
-    let mut out = String::with_capacity(path.len() + HASH_SEP.len() + 16);
-    let mut chars = path.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == ':' && chars.peek() == Some(&':') {
-            chars.next();
-            push_sep(&mut out, PATH_SEP);
-        } else if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else {
-            push_sep(&mut out, '_');
-        }
-    }
-    while out.ends_with('_') || out.ends_with(PATH_SEP) {
-        out.pop();
-    }
-
-    // Guards, in order: an empty stem, a leading `$` (reserved for temporaries), a leading digit,
-    // and the `_0` shape of a MIR local. `x` is a boring, always-legal prefix.
-    if out.is_empty() {
-        out.push_str("item");
-    }
-    let head: Vec<char> = out.chars().take(2).collect();
-    let needs_prefix = head[0] == PATH_SEP
-        || head[0].is_ascii_digit()
-        || (head[0] == '_' && head.get(1).is_some_and(|c| c.is_ascii_digit()));
-    if needs_prefix {
-        out.insert(0, 'x');
-    }
-
-    out.push_str(HASH_SEP);
-    out.push_str(&format!("{:0width$x}", hash64(key), width = HASH_DIGITS));
-
-    debug_assert!(
-        jsast::is_plain_ident(&out),
-        "`{out}` is not a JavaScript identifier"
-    );
-    debug_assert!(
-        !out.starts_with(PATH_SEP),
-        "`{out}` invades the temporary namespace"
-    );
-    debug_assert!(
-        out != "bb",
-        "`{out}` collides with the trampoline block variable"
-    );
-    debug_assert!(
-        !(out.starts_with('_') && out[1..].starts_with(|c: char| c.is_ascii_digit())),
-        "`{out}` looks like a MIR local"
-    );
-    out
-}
-
 /// The local a `#[js_extern]` import binds, stable across crates and unique per (module, name).
 ///
-/// The module specifier is part of the hashed key, so two modules exporting the same name bind two
-/// different locals, while two crates importing the same name from the same module produce the
-/// same local and the same import text, which `link.rs` collapses like any other duplicate.
+/// Shared with `jsc-link` through [`rcgjs_object::host::extern_import_name`].
 pub(crate) fn extern_import(module: &str, name: &str) -> String {
-    // A NUL cannot appear in either half, so the key is unambiguous however they are spelled.
-    readable(&format!("ext::{name}"), &format!("{module}\u{0}{name}"))
-}
-
-/// Appends a separator, collapsing a run of them into one and never leading with one.
-fn push_sep(out: &mut String, sep: char) {
-    if out.is_empty() || out.ends_with('_') || out.ends_with(PATH_SEP) {
-        return;
-    }
-    out.push(sep);
-}
-
-/// FNV-1a, 64 bit.
-///
-/// Hand rolled rather than borrowed from `std`, because the value has to stay the same across
-/// compiler versions: it ends up in every emitted identifier, and two crates linked together must
-/// agree on the name of a shared item.
-fn hash64(bytes: &str) -> u64 {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET;
-    for byte in bytes.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    hash
+    extern_import_name(module, name)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgjs_object::host::fnv1a64;
 
     #[test]
     fn readable_names_satisfy_the_link_invariants() {
@@ -608,7 +564,7 @@ mod tests {
             "a::::b",
             "let",
         ] {
-            let name = readable(path, path);
+            let name = readable_ident(path, path);
             assert!(jsast::is_plain_ident(&name), "{path} -> {name}");
             assert!(!name.starts_with('$'), "{path} -> {name}");
             assert_ne!(name, "bb");
@@ -620,8 +576,14 @@ mod tests {
 
     #[test]
     fn readable_names_are_deterministic_and_distinct() {
-        assert_eq!(readable("a::b", "sym"), readable("a::b", "sym"));
-        assert_ne!(readable("a::b", "sym1"), readable("a::b", "sym2"));
-        assert_eq!(readable("a::b", "k"), format!("a$b$h{:016x}", hash64("k")));
+        assert_eq!(readable_ident("a::b", "sym"), readable_ident("a::b", "sym"));
+        assert_ne!(
+            readable_ident("a::b", "sym1"),
+            readable_ident("a::b", "sym2")
+        );
+        assert_eq!(
+            readable_ident("a::b", "k"),
+            format!("a$b$h{:016x}", fnv1a64("k"))
+        );
     }
 }

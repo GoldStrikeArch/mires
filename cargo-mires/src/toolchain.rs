@@ -14,6 +14,7 @@ use crate::cli::{
     PanicMode, Profile, SetupCliOptions, ToolchainCleanOptions, ToolchainCliCommand,
     ToolchainPackageOptions, ToolchainPathOptions,
 };
+use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot::{read_pinned_channel, scrub_cargo_env, sha256_file};
 use crate::sysroot_build::{self, SysrootBuildRequest};
 
@@ -152,7 +153,7 @@ const fn compile_time_host_triple() -> Option<&'static str> {
 }
 
 /// Determine the OS-appropriate Mires cache/home directory (`MIRES_HOME` override supported).
-pub fn mires_home_dir() -> Result<PathBuf, String> {
+pub fn mires_home_dir() -> Result<PathBuf> {
     resolve_mires_home_from(
         env::var_os("MIRES_HOME").map(PathBuf::from),
         env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
@@ -170,7 +171,7 @@ fn resolve_mires_home_from(
     local_app_data: Option<PathBuf>,
     user_profile: Option<PathBuf>,
     os: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf> {
     if let Some(explicit) = mires_home.filter(|p| !p.as_os_str().is_empty()) {
         return Ok(explicit);
     }
@@ -202,7 +203,9 @@ fn resolve_mires_home_from(
         }
     }
 
-    Err("could not determine Mires cache directory; set `MIRES_HOME`".to_owned())
+    Err(MiresError::Toolchain(
+        "could not determine Mires cache directory; set `MIRES_HOME`".to_owned(),
+    ))
 }
 
 /// Normalize a version string by stripping an optional leading `v`.
@@ -235,19 +238,23 @@ pub fn is_source_checkout(dir: &Path) -> bool {
 }
 
 /// Load and validate `manifest.json` inside an installed toolchain bundle directory.
-pub fn load_bundle_manifest(bundle_dir: &Path) -> Result<ToolchainManifest, String> {
+pub fn load_bundle_manifest(bundle_dir: &Path) -> Result<ToolchainManifest> {
     let manifest_path = bundle_dir.join("manifest.json");
     let text = fs::read_to_string(&manifest_path)
-        .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-    let manifest: ToolchainManifest = serde_json::from_str(&text)
-        .map_err(|err| format!("failed to parse `{}`: {err}", manifest_path.display()))?;
+        .map_err(|err| io_err(format!("failed to read `{}`", manifest_path.display()), err))?;
+    let manifest: ToolchainManifest = serde_json::from_str(&text).map_err(|err| {
+        MiresError::Toolchain(format!(
+            "failed to parse `{}`: {err}",
+            manifest_path.display()
+        ))
+    })?;
     if manifest.schema != MANIFEST_SCHEMA_VERSION {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "unsupported toolchain manifest schema {} in `{}` (expected {})",
             manifest.schema,
             manifest_path.display(),
             MANIFEST_SCHEMA_VERSION
-        ));
+        )));
     }
     Ok(manifest)
 }
@@ -259,7 +266,7 @@ pub fn load_bundle_manifest(bundle_dir: &Path) -> Result<ToolchainManifest, Stri
 /// 4. Managed cached bundle `<MIRES_HOME>/toolchains/v<version>/`
 /// 5. Compile-time `CARGO_MANIFEST_DIR/..` checkout fallback (unless `MIRES_NO_DEV_FALLBACK=1`)
 /// 6. Optional auto-install when `MIRES_AUTO_INSTALL=1`
-pub fn resolve_toolchain_source(cli_override: Option<&Path>) -> Result<ToolchainSource, String> {
+pub fn resolve_toolchain_source(cli_override: Option<&Path>) -> Result<ToolchainSource> {
     let env_root = env::var_os("MIRES_ROOT")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -305,7 +312,7 @@ struct ResolutionEnv<'a> {
     allow_dev_fallback: bool,
 }
 
-fn resolve_toolchain_source_with(env_ctx: &ResolutionEnv<'_>) -> Result<ToolchainSource, String> {
+fn resolve_toolchain_source_with(env_ctx: &ResolutionEnv<'_>) -> Result<ToolchainSource> {
     // 1. Explicit `--mires-root` or `MIRES_ROOT`.
     if let Some(path) = env_ctx.cli_override {
         return validate_explicit_root(path, "--mires-root");
@@ -383,14 +390,14 @@ fn resolve_toolchain_source_with(env_ctx: &ResolutionEnv<'_>) -> Result<Toolchai
                 .to_string()
         },
     );
-    Err(format!(
+    Err(MiresError::Toolchain(format!(
         "no Mires toolchain found (checked `{hint_dir}`); \
          run `cargo mires setup` to install v{}, or pass `--mires-root <path>` / set `MIRES_ROOT`",
         normalize_version(env_ctx.version)
-    ))
+    )))
 }
 
-fn validate_explicit_root(path: &Path, source: &str) -> Result<ToolchainSource, String> {
+fn validate_explicit_root(path: &Path, source: &str) -> Result<ToolchainSource> {
     if path.join("manifest.json").is_file() {
         let manifest = load_bundle_manifest(path)?;
         return Ok(ToolchainSource::InstalledBundle {
@@ -401,28 +408,24 @@ fn validate_explicit_root(path: &Path, source: &str) -> Result<ToolchainSource, 
     if is_source_checkout(path) {
         return Ok(ToolchainSource::SourceCheckout(canonical_or_owned(path)));
     }
-    Err(format!(
+    Err(MiresError::Toolchain(format!(
         "`{}` (from {source}) is neither a valid Mires source checkout \
          (`rust-toolchain.toml`, `patches/`, `mires-std/`) nor an installed toolchain bundle \
          (`manifest.json`)",
         path.display()
-    ))
+    )))
 }
 
 /// Ensure `rustup` has the pinned nightly `channel` installed (and `rust-src` when `needs_rust_src`).
-pub fn ensure_rustup_channel(
-    channel: &str,
-    needs_rust_src: bool,
-    verbose: bool,
-) -> Result<(), String> {
+pub fn ensure_rustup_channel(channel: &str, needs_rust_src: bool, verbose: bool) -> Result<()> {
     let no_rustup = env::var("MIRES_NO_RUSTUP").as_deref() == Ok("1");
 
     if !rustc_channel_is_installed(channel) {
         if no_rustup {
-            return Err(format!(
+            return Err(MiresError::Toolchain(format!(
                 "Rust toolchain `{channel}` is not installed (and `MIRES_NO_RUSTUP=1` is set); \
                  run `rustup toolchain install {channel} --profile minimal`"
-            ));
+            )));
         }
         eprintln!("cargo-mires: installing Rust toolchain `{channel}` via rustup...");
         let mut cmd = Command::new("rustup");
@@ -443,24 +446,28 @@ pub fn ensure_rustup_channel(
         scrub_cargo_env(&mut cmd);
 
         let status = cmd.status().map_err(|err| {
-            format!(
-                "failed to run `rustup` to install `{channel}`: {err} \
-                 (install rustup from https://rustup.rs/)"
+            io_err(
+                format!(
+                    "failed to run `rustup` to install `{channel}` \
+                     (install rustup from https://rustup.rs/)"
+                ),
+                err,
             )
         })?;
         if !status.success() {
-            return Err(format!(
-                "`rustup toolchain install {channel}` failed with {status}"
+            return Err(command_failed(
+                "rustup",
+                format!("toolchain install {channel} exited with {status}"),
             ));
         }
     }
 
     if needs_rust_src && !rust_src_is_installed(channel) {
         if no_rustup {
-            return Err(format!(
+            return Err(MiresError::Toolchain(format!(
                 "`rust-src` component for `{channel}` is not installed (`MIRES_NO_RUSTUP=1`); \
                  run `rustup component add rust-src --toolchain {channel}`"
-            ));
+            )));
         }
         eprintln!("cargo-mires: installing `rust-src` component for `{channel}`...");
         let mut cmd = Command::new("rustup");
@@ -475,10 +482,11 @@ pub fn ensure_rustup_channel(
 
         let status = cmd
             .status()
-            .map_err(|err| format!("failed to run `rustup component add rust-src`: {err}"))?;
+            .map_err(|err| io_err("failed to run `rustup component add rust-src`", err))?;
         if !status.success() {
-            return Err(format!(
-                "`rustup component add rust-src --toolchain {channel}` failed with {status}"
+            return Err(command_failed(
+                "rustup",
+                format!("component add rust-src --toolchain {channel} exited with {status}"),
             ));
         }
     }
@@ -555,7 +563,7 @@ fn is_valid_sha256_hex(value: &str) -> bool {
 }
 
 /// Execute `cargo mires setup`.
-pub fn run_setup_cmd(opts: &SetupCliOptions) -> Result<(), String> {
+pub fn run_setup_cmd(opts: &SetupCliOptions) -> Result<()> {
     let installed_dir = setup_toolchain(opts)?;
     let manifest = load_bundle_manifest(&installed_dir)?;
     println!("Installed Mires toolchain v{}", manifest.version);
@@ -574,13 +582,13 @@ pub fn run_setup_cmd(opts: &SetupCliOptions) -> Result<(), String> {
 }
 
 /// Install a Mires toolchain bundle into `<MIRES_HOME>/toolchains/v<version>/`.
-pub fn setup_toolchain(opts: &SetupCliOptions) -> Result<PathBuf, String> {
+pub fn setup_toolchain(opts: &SetupCliOptions) -> Result<PathBuf> {
     let home = mires_home_dir()?;
     setup_toolchain_into(opts, &home)
 }
 
 /// Install a Mires toolchain bundle into an explicit `mires_home` cache root.
-pub fn setup_toolchain_into(opts: &SetupCliOptions, mires_home: &Path) -> Result<PathBuf, String> {
+pub fn setup_toolchain_into(opts: &SetupCliOptions, mires_home: &Path) -> Result<PathBuf> {
     let requested_version = opts
         .version
         .as_deref()
@@ -615,8 +623,12 @@ pub fn setup_toolchain_into(opts: &SetupCliOptions, mires_home: &Path) -> Result
         None => download_verified_archive(opts, &requested_version, &tmp_dir)?,
     };
 
-    fs::create_dir_all(&toolchains_dir)
-        .map_err(|err| format!("failed to create `{}`: {err}", toolchains_dir.display()))?;
+    fs::create_dir_all(&toolchains_dir).map_err(|err| {
+        io_err(
+            format!("failed to create `{}`", toolchains_dir.display()),
+            err,
+        )
+    })?;
     let staging_dir = unique_work_dir(&toolchains_dir, &format!(".staging-v{requested_version}"))?;
     let _staging_cleanup = DirGuard(staging_dir.clone());
 
@@ -639,30 +651,28 @@ pub fn setup_toolchain_into(opts: &SetupCliOptions, mires_home: &Path) -> Result
     Ok(final_dir)
 }
 
-fn prepare_local_archive(
-    archive_path: &Path,
-    explicit_sha256: Option<&str>,
-) -> Result<PathBuf, String> {
+fn prepare_local_archive(archive_path: &Path, explicit_sha256: Option<&str>) -> Result<PathBuf> {
     if !archive_path.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "archive `{}` does not exist",
             archive_path.display()
-        ));
+        )));
     }
 
     let expected = if let Some(sha) = explicit_sha256 {
         let trimmed = sha.trim();
         if !is_valid_sha256_hex(trimmed) {
-            return Err(format!(
+            return Err(MiresError::Cli(format!(
                 "invalid `--sha256` value `{trimmed}` (expected 64 hex characters)"
-            ));
+            )));
         }
         Some(trimmed.to_ascii_lowercase())
     } else {
         let sibling_sha = append_suffix(archive_path, ".sha256");
         if sibling_sha.is_file() {
-            let content = fs::read_to_string(&sibling_sha)
-                .map_err(|err| format!("failed to read `{}`: {err}", sibling_sha.display()))?;
+            let content = fs::read_to_string(&sibling_sha).map_err(|err| {
+                io_err(format!("failed to read `{}`", sibling_sha.display()), err)
+            })?;
             let archive_name = archive_path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -684,7 +694,7 @@ fn download_verified_archive(
     opts: &SetupCliOptions,
     version: &str,
     tmp_dir: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf> {
     let host = current_host_triple();
     let archive_name = format!("mires-toolchain-v{version}-{host}.tar.gz");
     let base_url = opts
@@ -704,9 +714,9 @@ fn download_verified_archive(
     let expected_sha = if let Some(explicit) = &opts.sha256 {
         let trimmed = explicit.trim();
         if !is_valid_sha256_hex(trimmed) {
-            return Err(format!(
+            return Err(MiresError::Cli(format!(
                 "invalid `--sha256` value `{trimmed}` (expected 64 hex characters)"
-            ));
+            )));
         }
         trimmed.to_ascii_lowercase()
     } else {
@@ -715,21 +725,23 @@ fn download_verified_archive(
         let sums_downloaded = run_curl_download(&sums_url, &sums_path, opts.verbose);
         let sums_text = match sums_downloaded {
             Ok(()) => fs::read_to_string(&sums_path)
-                .map_err(|err| format!("failed to read downloaded `SHA256SUMS`: {err}"))?,
+                .map_err(|err| io_err("failed to read downloaded `SHA256SUMS`", err))?,
             Err(primary_err) => {
                 let single_url = format!("{archive_url}.sha256");
                 run_curl_download(&single_url, &sums_path, opts.verbose).map_err(|_| {
-                    format!(
+                    MiresError::Toolchain(format!(
                         "failed to download checksums from `{sums_url}` ({primary_err}); \
                          pass `--sha256 <hex>` or `--from-archive <path>`"
-                    )
+                    ))
                 })?;
                 fs::read_to_string(&sums_path)
-                    .map_err(|err| format!("failed to read downloaded `.sha256`: {err}"))?
+                    .map_err(|err| io_err("failed to read downloaded `.sha256`", err))?
             }
         };
         parse_sha256sums(&sums_text, &archive_name).ok_or_else(|| {
-            format!("checksum for `{archive_name}` not found in downloaded `SHA256SUMS`")
+            MiresError::Toolchain(format!(
+                "checksum for `{archive_name}` not found in downloaded `SHA256SUMS`"
+            ))
         })?
     };
 
@@ -740,7 +752,7 @@ fn download_verified_archive(
     Ok(archive_path)
 }
 
-fn run_curl_download(url: &str, dest: &Path, verbose: bool) -> Result<(), String> {
+fn run_curl_download(url: &str, dest: &Path, verbose: bool) -> Result<()> {
     let mut cmd = Command::new("curl");
     cmd.args(["-f", "-s", "-S", "-L", "-o"])
         .arg(dest)
@@ -753,60 +765,63 @@ fn run_curl_download(url: &str, dest: &Path, verbose: bool) -> Result<(), String
         });
     let output = cmd
         .output()
-        .map_err(|err| format!("failed to invoke `curl` to download `{url}`: {err}"))?;
+        .map_err(|err| io_err(format!("failed to invoke `curl` to download `{url}`"), err))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("`curl` exited with {} downloading `{url}`", output.status)
-        } else {
-            format!("download of `{url}` failed: {stderr}")
-        });
-    }
-    Ok(())
-}
-
-fn verify_archive_sha256(archive_path: &Path, expected_hex: &str) -> Result<(), String> {
-    let actual = sha256_file(archive_path)?;
-    if !actual.eq_ignore_ascii_case(expected_hex) {
-        return Err(format!(
-            "SHA-256 mismatch for `{}`: expected `{expected_hex}`, got `{actual}`",
-            archive_path.display()
+        return Err(command_failed(
+            "curl",
+            if stderr.is_empty() {
+                format!("exited with {} downloading `{url}`", output.status)
+            } else {
+                format!("downloading `{url}`: {stderr}")
+            },
         ));
     }
     Ok(())
 }
 
-fn verify_staged_bundle(staging_dir: &Path) -> Result<ToolchainManifest, String> {
+fn verify_archive_sha256(archive_path: &Path, expected_hex: &str) -> Result<()> {
+    let actual = sha256_file(archive_path)?;
+    if !actual.eq_ignore_ascii_case(expected_hex) {
+        return Err(MiresError::Toolchain(format!(
+            "SHA-256 mismatch for `{}`: expected `{expected_hex}`, got `{actual}`",
+            archive_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_staged_bundle(staging_dir: &Path) -> Result<ToolchainManifest> {
     let manifest = load_bundle_manifest(staging_dir)?;
     let dylib_path = staging_dir.join(&manifest.dylib);
     if !dylib_path.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "toolchain bundle is missing backend dylib `{}`",
             manifest.dylib
-        ));
+        )));
     }
     let actual_dylib_sha = sha256_file(&dylib_path)?;
     if !actual_dylib_sha.eq_ignore_ascii_case(&manifest.dylib_sha256) {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "backend dylib SHA-256 mismatch in bundle: manifest says `{}`, actual `{actual_dylib_sha}`",
             manifest.dylib_sha256
-        ));
+        )));
     }
 
     let jsc_link_path = staging_dir.join(&manifest.jsc_link);
     if !jsc_link_path.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "toolchain bundle is missing linker `{}`",
             manifest.jsc_link
-        ));
+        )));
     }
 
     let target_spec_path = staging_dir.join(&manifest.target_spec);
     if !target_spec_path.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "toolchain bundle is missing target spec `{}`",
             manifest.target_spec
-        ));
+        )));
     }
 
     ensure_executable(&dylib_path)?;
@@ -815,29 +830,29 @@ fn verify_staged_bundle(staging_dir: &Path) -> Result<ToolchainManifest, String>
 }
 
 #[cfg(unix)]
-fn ensure_executable(path: &Path) -> Result<(), String> {
+fn ensure_executable(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let meta =
-        fs::metadata(path).map_err(|err| format!("failed to stat `{}`: {err}", path.display()))?;
+    let meta = fs::metadata(path)
+        .map_err(|err| io_err(format!("failed to stat `{}`", path.display()), err))?;
     let mode = meta.permissions().mode();
     if mode & 0o111 == 0 {
         fs::set_permissions(path, fs::Permissions::from_mode((mode & 0o777) | 0o755))
-            .map_err(|err| format!("failed to chmod `{}`: {err}", path.display()))?;
+            .map_err(|err| io_err(format!("failed to chmod `{}`", path.display()), err))?;
     }
     Ok(())
 }
 
 #[cfg(not(unix))]
-fn ensure_executable(_path: &Path) -> Result<(), String> {
+fn ensure_executable(_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn atomic_swap_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), String> {
+fn atomic_swap_dir(staging_dir: &Path, final_dir: &Path) -> Result<()> {
     let mut backup: Option<PathBuf> = None;
     if final_dir.exists() {
-        let parent = final_dir
-            .parent()
-            .ok_or_else(|| format!("invalid destination `{}`", final_dir.display()))?;
+        let parent = final_dir.parent().ok_or_else(|| {
+            MiresError::Toolchain(format!("invalid destination `{}`", final_dir.display()))
+        })?;
         let name = final_dir
             .file_name()
             .and_then(|n| n.to_str())
@@ -845,9 +860,12 @@ fn atomic_swap_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), String> {
         let old = parent.join(format!(".old-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&old);
         fs::rename(final_dir, &old).map_err(|err| {
-            format!(
-                "failed to replace existing toolchain `{}`: {err}",
-                final_dir.display()
+            io_err(
+                format!(
+                    "failed to replace existing toolchain `{}`",
+                    final_dir.display()
+                ),
+                err,
             )
         })?;
         backup = Some(old);
@@ -857,9 +875,12 @@ fn atomic_swap_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), String> {
         if let Some(old) = backup {
             let _ = fs::rename(old, final_dir);
         }
-        return Err(format!(
-            "failed to move staged toolchain into `{}`: {err}",
-            final_dir.display()
+        return Err(io_err(
+            format!(
+                "failed to move staged toolchain into `{}`",
+                final_dir.display()
+            ),
+            err,
         ));
     }
 
@@ -870,7 +891,7 @@ fn atomic_swap_dir(staging_dir: &Path, final_dir: &Path) -> Result<(), String> {
 }
 
 /// Dispatch `cargo mires toolchain <list|path|clean|package>`.
-pub fn run_toolchain_cmd(cmd: &ToolchainCliCommand) -> Result<(), String> {
+pub fn run_toolchain_cmd(cmd: &ToolchainCliCommand) -> Result<()> {
     match cmd {
         ToolchainCliCommand::List => {
             let home = mires_home_dir()?;
@@ -910,14 +931,14 @@ pub fn run_toolchain_cmd(cmd: &ToolchainCliCommand) -> Result<(), String> {
     }
 }
 
-fn run_toolchain_path(opts: &ToolchainPathOptions) -> Result<(), String> {
+fn run_toolchain_path(opts: &ToolchainPathOptions) -> Result<()> {
     let source = resolve_toolchain_source(opts.mires_root.as_deref())?;
     println!("{}", source.root().display());
     Ok(())
 }
 
 /// Format installed toolchains under `<mires_home>/toolchains/` for `toolchain list`.
-pub fn format_toolchain_list(mires_home: &Path, active_version: &str) -> Result<String, String> {
+pub fn format_toolchain_list(mires_home: &Path, active_version: &str) -> Result<String> {
     let toolchains_dir = mires_home.join("toolchains");
     if !toolchains_dir.is_dir() {
         return Ok(format!(
@@ -927,7 +948,12 @@ pub fn format_toolchain_list(mires_home: &Path, active_version: &str) -> Result<
     }
 
     let mut dirs: Vec<PathBuf> = fs::read_dir(&toolchains_dir)
-        .map_err(|err| format!("failed to read `{}`: {err}", toolchains_dir.display()))?
+        .map_err(|err| {
+            io_err(
+                format!("failed to read `{}`", toolchains_dir.display()),
+                err,
+            )
+        })?
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
@@ -989,21 +1015,21 @@ pub fn format_toolchain_list(mires_home: &Path, active_version: &str) -> Result<
 pub fn clean_toolchains_in(
     mires_home: &Path,
     opts: &ToolchainCleanOptions,
-) -> Result<Vec<PathBuf>, String> {
+) -> Result<Vec<PathBuf>> {
     let mut removed = Vec::new();
     let toolchains_dir = mires_home.join("toolchains");
 
     if let Some(version) = &opts.version {
         let target = toolchains_dir.join(version_dir_name(version));
         if !target.exists() {
-            return Err(format!(
+            return Err(MiresError::Toolchain(format!(
                 "toolchain `{}` is not installed under `{}`",
                 version_dir_name(version),
                 toolchains_dir.display()
-            ));
+            )));
         }
         fs::remove_dir_all(&target)
-            .map_err(|err| format!("failed to remove `{}`: {err}", target.display()))?;
+            .map_err(|err| io_err(format!("failed to remove `{}`", target.display()), err))?;
         removed.push(target);
         return Ok(removed);
     }
@@ -1011,7 +1037,12 @@ pub fn clean_toolchains_in(
     if opts.all {
         if toolchains_dir.is_dir() {
             for entry in fs::read_dir(&toolchains_dir)
-                .map_err(|err| format!("failed to read `{}`: {err}", toolchains_dir.display()))?
+                .map_err(|err| {
+                    io_err(
+                        format!("failed to read `{}`", toolchains_dir.display()),
+                        err,
+                    )
+                })?
                 .flatten()
             {
                 let path = entry.path();
@@ -1022,7 +1053,7 @@ pub fn clean_toolchains_in(
         let tmp_dir = mires_home.join("tmp");
         if tmp_dir.is_dir() {
             fs::remove_dir_all(&tmp_dir)
-                .map_err(|err| format!("failed to remove `{}`: {err}", tmp_dir.display()))?;
+                .map_err(|err| io_err(format!("failed to remove `{}`", tmp_dir.display()), err))?;
             removed.push(tmp_dir);
         }
         return Ok(removed);
@@ -1032,12 +1063,17 @@ pub fn clean_toolchains_in(
     let tmp_dir = mires_home.join("tmp");
     if tmp_dir.is_dir() {
         fs::remove_dir_all(&tmp_dir)
-            .map_err(|err| format!("failed to remove `{}`: {err}", tmp_dir.display()))?;
+            .map_err(|err| io_err(format!("failed to remove `{}`", tmp_dir.display()), err))?;
         removed.push(tmp_dir);
     }
     if toolchains_dir.is_dir() {
         for entry in fs::read_dir(&toolchains_dir)
-            .map_err(|err| format!("failed to read `{}`: {err}", toolchains_dir.display()))?
+            .map_err(|err| {
+                io_err(
+                    format!("failed to read `{}`", toolchains_dir.display()),
+                    err,
+                )
+            })?
             .flatten()
         {
             let name = entry.file_name();
@@ -1055,13 +1091,13 @@ pub fn clean_toolchains_in(
 }
 
 /// Package a Mires source checkout into a self-contained `.tar.gz` bundle + `.sha256` file.
-pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, String> {
+pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
     let source = resolve_toolchain_source(opts.mires_root.as_deref())?;
     let ToolchainSource::SourceCheckout(checkout_root) = source else {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "`{}` is already an installed bundle; `toolchain package` requires a Mires source checkout",
             source.root().display()
-        ));
+        )));
     };
 
     let version = opts
@@ -1082,10 +1118,10 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, Stri
     let jsc_link_name = jsc_link_filename_for_host(&host);
     let target_spec_src = checkout_root.join("targets/mires32-unwind.json");
     if !target_spec_src.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "missing target spec `{}`",
             target_spec_src.display()
-        ));
+        )));
     }
 
     let stage_parent = opts
@@ -1100,9 +1136,9 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, Stri
     let bin_dir = stage_dir.join("bin");
     let targets_dir = stage_dir.join("targets");
     fs::create_dir_all(&bin_dir)
-        .map_err(|err| format!("failed to create `{}`: {err}", bin_dir.display()))?;
+        .map_err(|err| io_err(format!("failed to create `{}`", bin_dir.display()), err))?;
     fs::create_dir_all(&targets_dir)
-        .map_err(|err| format!("failed to create `{}`: {err}", targets_dir.display()))?;
+        .map_err(|err| io_err(format!("failed to create `{}`", targets_dir.display()), err))?;
 
     let staged_dylib = bin_dir.join(dylib_name);
     let staged_jsc_link = bin_dir.join(jsc_link_name);
@@ -1120,14 +1156,21 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, Stri
             release_cli
         } else {
             env::current_exe().map_err(|err| {
-                format!("failed to locate `cargo-mires` binary for `--include-cli`: {err}")
+                io_err(
+                    "failed to locate `cargo-mires` binary for `--include-cli`",
+                    err,
+                )
             })?
         };
         copy_with_permissions(&cli_src, &bin_dir.join(cli_name))?;
     }
 
-    fs::copy(&target_spec_src, targets_dir.join("mires32-unwind.json"))
-        .map_err(|err| format!("failed to copy `{}`: {err}", target_spec_src.display()))?;
+    fs::copy(&target_spec_src, targets_dir.join("mires32-unwind.json")).map_err(|err| {
+        io_err(
+            format!("failed to copy `{}`", target_spec_src.display()),
+            err,
+        )
+    })?;
 
     copy_dir_filtered(&checkout_root.join("patches"), &stage_dir.join("patches"))?;
     copy_dir_filtered(
@@ -1144,8 +1187,12 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, Stri
     let mut prebuilt_sysroots = BTreeMap::new();
     if !opts.no_sysroots {
         let sysroots_out = stage_dir.join("sysroots");
-        fs::create_dir_all(&sysroots_out)
-            .map_err(|err| format!("failed to create `{}`: {err}", sysroots_out.display()))?;
+        fs::create_dir_all(&sysroots_out).map_err(|err| {
+            io_err(
+                format!("failed to create `{}`", sysroots_out.display()),
+                err,
+            )
+        })?;
         for profile in [Profile::Dev, Profile::ReleaseSpeed] {
             let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
                 sources_root: &checkout_root,
@@ -1164,7 +1211,12 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, Stri
             let key = sysroot_dir
                 .file_name()
                 .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("invalid sysroot dir `{}`", sysroot_dir.display()))?;
+                .ok_or_else(|| {
+                    MiresError::Toolchain(format!(
+                        "invalid sysroot dir `{}`",
+                        sysroot_dir.display()
+                    ))
+                })?;
             let dst_sysroot = sysroots_out.join(key);
             if !dst_sysroot.exists() {
                 copy_dir_filtered(&sysroot_dir, &dst_sysroot)?;
@@ -1190,11 +1242,12 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, Stri
         has_sysroot_sources: true,
     };
 
-    let mut manifest_json = serde_json::to_string_pretty(&manifest)
-        .map_err(|err| format!("failed to serialize `manifest.json`: {err}"))?;
+    let mut manifest_json = serde_json::to_string_pretty(&manifest).map_err(|err| {
+        MiresError::Toolchain(format!("failed to serialize `manifest.json`: {err}"))
+    })?;
     manifest_json.push('\n');
     fs::write(stage_dir.join("manifest.json"), manifest_json.as_bytes())
-        .map_err(|err| format!("failed to write staged `manifest.json`: {err}"))?;
+        .map_err(|err| io_err("failed to write staged `manifest.json`", err))?;
 
     archive::create_tar_gz(&stage_dir, &opts.out)?;
 
@@ -1209,7 +1262,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, Stri
         &sha_file,
         format!("{archive_sha}  {archive_name}\n").as_bytes(),
     )
-    .map_err(|err| format!("failed to write `{}`: {err}", sha_file.display()))?;
+    .map_err(|err| io_err(format!("failed to write `{}`", sha_file.display()), err))?;
 
     Ok(opts.out.clone())
 }
@@ -1219,7 +1272,7 @@ pub fn ensure_checkout_backend_built(
     checkout_root: &Path,
     channel: &str,
     verbose: bool,
-) -> Result<(PathBuf, PathBuf), String> {
+) -> Result<(PathBuf, PathBuf)> {
     let release_dir = checkout_root.join("target/release");
     let dylib_path = release_dir.join(current_dylib_filename());
     let default_linker = release_dir.join(current_jsc_link_filename());
@@ -1254,9 +1307,12 @@ pub fn ensure_checkout_backend_built(
 
     let status = cmd
         .status()
-        .map_err(|err| format!("failed to run `cargo build` for backend: {err}"))?;
+        .map_err(|err| io_err("failed to run `cargo build` for backend", err))?;
     if !status.success() {
-        return Err(format!("backend build failed with {status}"));
+        return Err(command_failed(
+            "cargo build",
+            format!("backend build exited with {status}"),
+        ));
     }
 
     let final_linker = if jsc_link_path.is_file() {
@@ -1265,28 +1321,31 @@ pub fn ensure_checkout_backend_built(
         release_dir.join(current_jsc_link_filename())
     };
     if !dylib_path.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "backend build succeeded but `{}` is missing",
             dylib_path.display()
-        ));
+        )));
     }
     if !final_linker.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "backend build succeeded but `{}` is missing",
             final_linker.display()
-        ));
+        )));
     }
     Ok((dylib_path, final_linker))
 }
 
-fn fixup_macos_dylib_id(staged_dylib: &Path) -> Result<(), String> {
+fn fixup_macos_dylib_id(staged_dylib: &Path) -> Result<()> {
     let status = Command::new("install_name_tool")
         .args(["-id", "@rpath/librustc_codegen_mires.dylib"])
         .arg(staged_dylib)
         .status()
-        .map_err(|err| format!("failed to run `install_name_tool`: {err}"))?;
+        .map_err(|err| io_err("failed to run `install_name_tool`", err))?;
     if !status.success() {
-        return Err(format!("`install_name_tool` failed with {status}"));
+        return Err(command_failed(
+            "install_name_tool",
+            format!("exited with {status}"),
+        ));
     }
     // Re-sign ad-hoc so Apple Silicon macOS accepts the modified Mach-O dylib on dlopen.
     let sign = Command::new("codesign")
@@ -1297,20 +1356,20 @@ fn fixup_macos_dylib_id(staged_dylib: &Path) -> Result<(), String> {
         .status();
     if let Ok(sign_status) = sign {
         if !sign_status.success() {
-            return Err(format!(
-                "`codesign --force --sign -` failed with {sign_status}"
+            return Err(command_failed(
+                "codesign",
+                format!("--force --sign - exited with {sign_status}"),
             ));
         }
     }
     Ok(())
 }
 
-fn copy_with_permissions(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_with_permissions(src: &Path, dst: &Path) -> Result<()> {
     fs::copy(src, dst).map_err(|err| {
-        format!(
-            "failed to copy `{}` to `{}`: {err}",
-            src.display(),
-            dst.display()
+        io_err(
+            format!("failed to copy `{}` to `{}`", src.display(), dst.display()),
+            err,
         )
     })?;
     if let Ok(meta) = fs::metadata(src) {
@@ -1319,13 +1378,14 @@ fn copy_with_permissions(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
-        .map_err(|err| format!("failed to create `{}`: {err}", dst.display()))?;
-    let entries =
-        fs::read_dir(src).map_err(|err| format!("failed to read `{}`: {err}", src.display()))?;
+        .map_err(|err| io_err(format!("failed to create `{}`", dst.display()), err))?;
+    let entries = fs::read_dir(src)
+        .map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
     for entry in entries {
-        let entry = entry.map_err(|err| format!("failed to read `{}`: {err}", src.display()))?;
+        let entry =
+            entry.map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
         let name = entry.file_name();
         if name == "target" || name == ".DS_Store" {
             continue;
@@ -1334,7 +1394,7 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
         let dst_path = dst.join(&name);
         let file_type = entry
             .file_type()
-            .map_err(|err| format!("failed to stat `{}`: {err}", src_path.display()))?;
+            .map_err(|err| io_err(format!("failed to stat `{}`", src_path.display()), err))?;
         if file_type.is_dir() {
             copy_dir_filtered(&src_path, &dst_path)?;
         } else if file_type.is_file() {
@@ -1344,16 +1404,16 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn unique_work_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+fn unique_work_dir(parent: &Path, prefix: &str) -> Result<PathBuf> {
     fs::create_dir_all(parent)
-        .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+        .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let dir = parent.join(format!("{prefix}-{}-{nanos}", std::process::id()));
     fs::create_dir_all(&dir)
-        .map_err(|err| format!("failed to create `{}`: {err}", dir.display()))?;
+        .map_err(|err| io_err(format!("failed to create `{}`", dir.display()), err))?;
     Ok(dir)
 }
 
@@ -1367,12 +1427,13 @@ fn canonical_or_owned(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn remove_path_recursive(path: &Path) -> Result<(), String> {
+fn remove_path_recursive(path: &Path) -> Result<()> {
     if path.is_dir() {
         fs::remove_dir_all(path)
-            .map_err(|err| format!("failed to remove `{}`: {err}", path.display()))
+            .map_err(|err| io_err(format!("failed to remove `{}`", path.display()), err))
     } else {
-        fs::remove_file(path).map_err(|err| format!("failed to remove `{}`: {err}", path.display()))
+        fs::remove_file(path)
+            .map_err(|err| io_err(format!("failed to remove `{}`", path.display()), err))
     }
 }
 

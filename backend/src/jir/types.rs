@@ -2,9 +2,8 @@
 //! evaluated once per type per codegen unit and stored in the unit's crate-scope
 //! [`TypeTable`](rcgjs_object::jir::types::TypeTable).
 //!
-//! The answers are the ones v1's `value.rs`/`ptr.rs`/`names.rs`/`vtable.rs`/`coroutine_layout`/
-//! `fn_sig` queries give — this module calls those very functions rather than reimplementing them,
-//! so a descriptor can never disagree with the baseline lowering about a type.
+//! The answers come from [`crate::value`], [`crate::naming`], `coroutine_layout`, and `fn_sig`,
+//! evaluated once per type so link-time lowering in `jsc-link` never needs a `TyCtxt`.
 //!
 //! A descriptor is inserted as an [`TypeKind::Opaque`] placeholder before its components are
 //! walked, so a recursive nominal type (`struct Node { next: Option<Box<Node>> }`) terminates, and
@@ -20,9 +19,9 @@ use rcgjs_object::jir::decline::EncodeDecline;
 use rcgjs_object::jir::interns::{Interns, SigId, StrId};
 use rcgjs_object::jir::semantic::{DefinitionId, DirectItemRef};
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, Niche,
-    NominalDiscriminant, NominalForm, PointerForm, SigAbi, SigDescriptor, TransparentField,
-    TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+    FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, Niche, NominalDiscriminant,
+    NominalForm, PointerForm, SigAbi, SigDescriptor, TransparentField, TypeDescriptor, TypeId,
+    TypeKind, TypeMeta, VariantDescriptor,
 };
 
 use crate::value::{self, typing_env};
@@ -49,8 +48,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     }
 
     /// Records the type's printed Rust path on its descriptor, which is what
-    /// `core::any::type_name` returns (v1 `intrinsics.rs`,
-    /// `with_no_trimmed_paths!(format!("{ty}"))`).
+    /// `core::any::type_name` returns (`with_no_trimmed_paths!(format!("{ty}"))`).
     ///
     /// Called only where a body asks for one — the `type_name` intrinsic — so the strings are
     /// paid for by the programs that read them.
@@ -72,7 +70,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     }
 
     /// The `FnOnce::call_once` shim a `ClosureFnPointer` coercion of this closure names
-    /// (v1 `rvalue.rs`: `Instance::resolve_closure(.., ClosureKind::FnOnce)`).
+    /// (`Instance::resolve_closure(.., ClosureKind::FnOnce)`).
     ///
     /// Only a non-capturing closure coerces, but the shim is cheap to resolve and the coercion is
     /// not visible from the type, so it is recorded for every closure.
@@ -92,8 +90,8 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         })
     }
 
-    /// The item a `FnDef` type resolves to, with its emitted JavaScript name
-    /// (v1 `rvalue.rs`'s `ReifyFnPointer` arm and `intrinsics.rs::const_eval_select`).
+    /// The item a `FnDef` type resolves to, with its emitted JavaScript name (used by
+    /// `ReifyFnPointer` coercions and `const_eval_select`).
     fn fn_def_instance(
         &mut self,
         definition: DefId,
@@ -138,7 +136,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
 
         let kind = self.kind(ty)?;
         let layout = self.layout_facts(ty);
-        let meta = type_meta(tcx, ty);
+        let meta = crate::jir::classify::type_meta(tcx, ty, &mut self.cgu.boundary_kinds_mut());
         let js = self.js_facts(ty, &kind)?;
         self.interns.types.replace(TypeDescriptor {
             id,
@@ -442,22 +440,26 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         })
     }
 
-    /// v1's `value::field_key`, as the schema spells it.
+    /// Field key of `field` on `base` (already downcast to `variant`), interned directly into
+    /// `self.interns`.
     fn field_key(
         &mut self,
         base: Ty<'tcx>,
         variant: Option<VariantIdx>,
         field: FieldIdx,
     ) -> FieldKey {
-        match value::field_key(self.tcx, base, variant, field) {
-            Some(value::FieldKey::Name(name)) => FieldKey::Name(self.str(&name)),
-            Some(value::FieldKey::Index(index)) => FieldKey::Index(index as u32),
-            Some(value::FieldKey::Transparent) => FieldKey::Transparent,
-            // `field_key` answers `None` for a type with no fields to name; a descriptor field
-            // never reaches this arm, and the answer that keeps the value model total is the
-            // one a zero-sized aggregate gets.
-            None => FieldKey::Transparent,
-        }
+        value::field_key(
+            self.tcx,
+            &self.cgu.namer,
+            self.interns,
+            base,
+            variant,
+            field,
+        )
+        // `field_key` answers `None` for a type with no fields to name; a descriptor field
+        // never reaches this arm, and the answer that keeps the value model total is the
+        // one a zero-sized aggregate gets.
+        .unwrap_or(FieldKey::Transparent)
     }
 
     fn layout_facts(&self, ty: Ty<'tcx>) -> LayoutFacts {
@@ -467,7 +469,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         LayoutFacts {
             size: layout.filter(|_| sized).map(|layout| layout.size.bytes()),
             // For an unsized type `layout.size` is where the tail begins — the sized prefix —
-            // which is what `size_of_val` adds the measured tail to (v1 `intrinsics.rs`).
+            // which is what `size_of_val` adds the measured tail to.
             unsized_prefix: layout.filter(|_| !sized).map(|layout| layout.size.bytes()),
             align: layout.map(|layout| layout.align.abi.bytes()),
             sized: ty.is_sized(tcx, typing_env()),
@@ -484,15 +486,12 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
 
     fn js_facts(&mut self, ty: Ty<'tcx>, kind: &TypeKind) -> Result<JsFacts, EncodeDecline> {
         let tcx = self.tcx;
-        let peeled_ty = value::peel_pattern(value::peel_transparent(tcx, ty));
+        let peeled_ty = value::peel_transparent(tcx, ty);
         let peeled = self.type_id(peeled_ty)?;
         let int = value::int_info(tcx, peeled_ty).map(|(signed, bits)| IntFacts {
             signed,
             bits,
-            repr: match value::int_repr(peeled_ty) {
-                value::IntRepr::Number => IntRepr::Number,
-                value::IntRepr::BigInt => IntRepr::BigInt,
-            },
+            repr: value::int_repr(peeled_ty),
         });
         let transparent = match value::transparent_field_indexed(tcx, ty) {
             Some((field, field_ty)) => Some(TransparentField {
@@ -508,17 +507,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             }),
             None => None,
         };
-        let enum_repr = value::enum_repr(tcx, ty).map(|repr| match repr {
-            value::EnumRepr::Number => {
-                let (bits, signed) = value::direct_tag(tcx, ty).unwrap_or((0, false));
-                EnumRepr::Number {
-                    bits: bits as u32,
-                    signed,
-                }
-            }
-            value::EnumRepr::Tag { fieldless } => EnumRepr::Tag { fieldless },
-            value::EnumRepr::State => EnumRepr::State,
-        });
+        let enum_repr = value::jir_enum_repr(tcx, ty);
         let pointer_form = match ty.kind() {
             ty::Ref(_, pointee, mutbl) => Some(self.pointer_form(*pointee, false, mutbl.is_mut())),
             ty::RawPtr(pointee, mutbl) => Some(self.pointer_form(*pointee, true, mutbl.is_mut())),
@@ -541,7 +530,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         })
     }
 
-    /// The JavaScript shape of a pointer to `pointee` (`ptr.rs`).
+    /// The JavaScript shape of a pointer to `pointee`.
     ///
     /// Shared references `&str` are JavaScript strings (`PointerForm::Str`), while `&mut str` and
     /// every raw `str` pointer (`*const str`, `*mut str`, and transparent wrappers over them such
@@ -550,7 +539,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
     fn pointer_form(&self, pointee: Ty<'tcx>, raw: bool, mutable: bool) -> PointerForm {
         let tcx = self.tcx;
         // A transparent wrapper over an unsized type (`CStr` over `[c_char]`) is that type.
-        let peeled = value::peel_pattern(value::peel_transparent(tcx, pointee));
+        let peeled = value::peel_transparent(tcx, pointee);
         match peeled.kind() {
             ty::Str => {
                 return if raw || mutable {
@@ -752,10 +741,6 @@ fn niche_facts<'tcx>(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> Option<Nic
         niche_start: *niche_start,
         valid_range: (range.start, range.end),
     })
-}
-
-pub(crate) fn type_meta<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> TypeMeta {
-    crate::jir::classify::type_meta(tcx, ty)
 }
 
 pub(crate) fn definition_id(tcx: TyCtxt<'_>, definition: DefId) -> DefinitionId {

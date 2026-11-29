@@ -1,0 +1,23 @@
+[package]
+name = "mires-config"
+version = "0.1.0"
+edition = "2021"
+description = "Shared zero-heavy-dependency configuration types and toolchain helpers for mires"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/GoldStrikeArch/mires"
+homepage = "https://github.com/GoldStrikeArch/mires"
+keywords = ["javascript", "config", "mires", "compiler"]
+categories = ["compilers", "development-tools"]
+publish = false
+
+[features]
+default = []
+serde = ["dep:serde"]
+sysroot = ["dep:sha2"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+[lints]
+workspace = true

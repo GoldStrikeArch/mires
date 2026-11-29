@@ -979,7 +979,9 @@ fn js_binding(descriptor: &Descriptor) -> Expr {
         .unwrap_or_default()
         .to_owned();
     match (descriptor.root(), descriptor.module()) {
-        (Root::Module, Some(module)) => jsast::id(extern_import(module, &head)),
+        (Root::Module, Some(module)) => {
+            jsast::id(rcgjs_object::host::extern_import_name(module, &head))
+        }
         _ => jsast::id(head),
     }
 }
@@ -1067,12 +1069,6 @@ fn fallible_error_is_host_value(cx: &JsCx<'_>, result_ty: TypeId) -> bool {
             rcgjs_object::jir::types::PinnedBoundary::Host
         )
     })
-}
-
-/// The local a `#[js_extern]` module import binds, spelled exactly as v1's
-/// `naming::extern_import` spells it.
-pub fn extern_import(module: &str, name: &str) -> String {
-    readable(&format!("ext::{name}"), &format!("{module}\u{0}{name}"))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1275,65 +1271,6 @@ fn map_key_class(cx: &JsCx<'_>, key_ty: TypeId) -> Res<()> {
              an equal key built later would never find this entry",
         )),
     }
-}
-
-// ---------------------------------------------------------------------------------------------
-// Naming
-// ---------------------------------------------------------------------------------------------
-
-/// v1 `naming.rs`'s `PATH_SEP`.
-const PATH_SEP: char = '$';
-/// v1 `naming.rs`'s `HASH_SEP`.
-const HASH_SEP: &str = "$h";
-
-/// v1 `naming.rs::push_sep`.
-fn push_sep(out: &mut String, sep: char) {
-    if out.is_empty() || out.ends_with('_') || out.ends_with(PATH_SEP) {
-        return;
-    }
-    out.push(sep);
-}
-
-/// v1 `naming.rs::readable`: the name a synthetic item is interned under.
-pub fn readable(path: &str, key: &str) -> String {
-    let mut out = String::with_capacity(path.len() + HASH_SEP.len() + 16);
-    let mut chars = path.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == ':' && chars.peek() == Some(&':') {
-            chars.next();
-            push_sep(&mut out, PATH_SEP);
-        } else if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch);
-        } else {
-            push_sep(&mut out, '_');
-        }
-    }
-    while out.ends_with('_') || out.ends_with(PATH_SEP) {
-        out.pop();
-    }
-    if out.is_empty() {
-        out.push_str("item");
-    }
-    let head: Vec<char> = out.chars().take(2).collect();
-    let needs_prefix = head[0] == PATH_SEP
-        || head[0].is_ascii_digit()
-        || (head[0] == '_' && head.get(1).is_some_and(|c| c.is_ascii_digit()));
-    if needs_prefix {
-        out.insert(0, 'x');
-    }
-    out.push_str(HASH_SEP);
-    let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{:016x}", fnv1a(key)));
-    out
-}
-
-/// FNV-1a, 64 bit (v1 `naming.rs::hash64`).
-fn fnv1a(key: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in key.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 /// One item of the program, as a lowering that has to spell a call to it needs it: its JavaScript

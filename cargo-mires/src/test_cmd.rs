@@ -12,9 +12,10 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::cli::{PanicMode, Profile, TestCliOptions};
+use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata;
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
-use crate::wrapper;
+use crate::wrapper::{self, WrapperConfig, WrapperMode};
 
 /// Node.js module runner invoked for each compiled test binary.
 const NODE_TEST_RUNNER_JS: &str = "\
@@ -95,7 +96,7 @@ pub struct ParsedTestRun {
 }
 
 /// Execute `cargo mires test`.
-pub fn run_test(opts: &TestCliOptions) -> Result<(), String> {
+pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     let started = Instant::now();
     let (profile, panic) = resolve_test_profile_and_panic(opts);
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
@@ -137,10 +138,10 @@ pub fn run_test(opts: &TestCliOptions) -> Result<(), String> {
     }
 
     if !mires_ok {
-        return Err(format!(
+        return Err(MiresError::Build(format!(
             "test failed ({} passed, {} failed, {} ignored)",
             mires_run.passed, mires_run.failed, mires_run.ignored
-        ));
+        )));
     }
 
     Ok(())
@@ -207,9 +208,9 @@ fn compile_mires_tests(
     toolchain: &ToolchainInfo,
     profile: Profile,
     panic: PanicMode,
-) -> Result<Vec<CompiledTestBinary>, String> {
+) -> Result<Vec<CompiledTestBinary>> {
     let wrapper_exe = env::current_exe()
-        .map_err(|err| format!("failed to locate current `cargo-mires` executable: {err}"))?;
+        .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
 
     let emit_args = vec![format!("js-profile={}", profile.as_str())];
     let link_args = [
@@ -237,6 +238,24 @@ fn compile_mires_tests(
         "--cfg mires --check-cfg=cfg(mires) --cfg mires_build_fp=\"{build_fp}\""
     ));
 
+    let wrapper_config_json = WrapperConfig {
+        mode: WrapperMode::Test,
+        target: toolchain.target_arg.clone(),
+        target_name: toolchain.target_name.clone(),
+        is_json_target: toolchain.is_json_target,
+        sysroot: toolchain.sysroot_dir.clone(),
+        backend: toolchain.dylib_path.clone(),
+        producer: toolchain.dylib_sha256.clone(),
+        panic,
+        emit_args,
+        link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
+        cfgs: Vec::new(),
+        jsc_link: toolchain.jsc_link_path.clone(),
+        record_file: None,
+        verbose: opts.verbose,
+    }
+    .to_env_json()?;
+
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{}", toolchain.channel)).arg("test");
     if toolchain.is_json_target {
@@ -253,32 +272,18 @@ fn compile_mires_tests(
         .env("RUSTC_WRAPPER", &wrapper_exe)
         .env(&rustflags_env, &target_rustflags)
         .env(wrapper::ENV_WRAPPER_ACTIVE, "1")
-        .env(wrapper::ENV_MODE, "test")
-        .env(wrapper::ENV_TARGET, &toolchain.target_arg)
-        .env(wrapper::ENV_TARGET_NAME, &toolchain.target_name)
-        .env(
-            wrapper::ENV_JSON_TARGET,
-            if toolchain.is_json_target { "1" } else { "0" },
-        )
-        .env(wrapper::ENV_SYSROOT, &toolchain.sysroot_dir)
-        .env(wrapper::ENV_BACKEND, &toolchain.dylib_path)
-        .env(wrapper::ENV_PRODUCER, &toolchain.dylib_sha256)
-        .env(wrapper::ENV_PANIC, panic.as_str())
-        .env(wrapper::ENV_EMIT_ARGS, emit_args.join("\n"))
-        .env(wrapper::ENV_LINK_ARGS, link_args.join("\n"))
-        .env(wrapper::ENV_JSC_LINK, &toolchain.jsc_link_path)
-        .env(wrapper::ENV_VERBOSE, if opts.verbose { "1" } else { "0" })
+        .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
     let output = cmd
         .output()
-        .map_err(|err| format!("failed to invoke `cargo test --no-run`: {err}"))?;
+        .map_err(|err| io_err("failed to invoke `cargo test --no-run`", err))?;
 
     if !output.status.success() {
-        return Err(format!(
-            "`cargo test --no-run` failed with {}",
-            output.status
+        return Err(command_failed(
+            "cargo test --no-run",
+            format!("exited with {}", output.status),
         ));
     }
 
@@ -369,7 +374,7 @@ fn extract_test_binaries(stdout: &str) -> Vec<CompiledTestBinary> {
 fn execute_mires_binaries(
     opts: &TestCliOptions,
     binaries: &[CompiledTestBinary],
-) -> Result<(ParsedTestRun, bool), String> {
+) -> Result<(ParsedTestRun, bool)> {
     let mut combined_args: Vec<String> = Vec::new();
     combined_args.extend(opts.filters.iter().cloned());
     combined_args.extend(opts.harness_args.iter().cloned());
@@ -393,9 +398,12 @@ fn execute_mires_binaries(
             .stderr(Stdio::piped())
             .output()
             .map_err(|err| {
-                format!(
-                    "failed to execute Node.js for `{}` (ensure `node` is installed in PATH): {err}",
-                    mjs_path.display()
+                io_err(
+                    format!(
+                        "failed to execute Node.js for `{}` (ensure `node` is installed in PATH)",
+                        mjs_path.display()
+                    ),
+                    err,
                 )
             })?;
 
@@ -419,15 +427,18 @@ fn execute_mires_binaries(
     Ok((aggregate, all_ok))
 }
 
-fn stage_mjs_module(executable: &Path) -> Result<PathBuf, String> {
+fn stage_mjs_module(executable: &Path) -> Result<PathBuf> {
     let mut os = executable.as_os_str().to_os_string();
     os.push(".mjs");
     let mjs_path = PathBuf::from(os);
     fs::copy(executable, &mjs_path).map_err(|err| {
-        format!(
-            "failed to stage test module `{}` -> `{}`: {err}",
-            executable.display(),
-            mjs_path.display()
+        io_err(
+            format!(
+                "failed to stage test module `{}` -> `{}`",
+                executable.display(),
+                mjs_path.display()
+            ),
+            err,
         )
     })?;
     Ok(mjs_path)
@@ -455,7 +466,7 @@ fn execute_native_tests(
     opts: &TestCliOptions,
     channel: &str,
     profile: Profile,
-) -> Result<(ParsedTestRun, bool), String> {
+) -> Result<(ParsedTestRun, bool)> {
     println!("==> Running native `cargo test` for differential comparison");
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{channel}"))
@@ -494,13 +505,14 @@ fn execute_native_tests(
     cmd.env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("RUSTC_WRAPPER")
         .env_remove(wrapper::ENV_WRAPPER_ACTIVE)
+        .env_remove(wrapper::ENV_WRAPPER_CONFIG)
         .env_remove(wrapper::ENV_LINK_WRAPPER)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
     let output = cmd
         .output()
-        .map_err(|err| format!("failed to run native `cargo test`: {err}"))?;
+        .map_err(|err| io_err("failed to run native `cargo test`", err))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -517,7 +529,7 @@ fn verify_differential_parity(
     native_ok: bool,
     mires: &ParsedTestRun,
     mires_ok: bool,
-) -> Result<(), String> {
+) -> Result<()> {
     let mut mismatches: Vec<String> = Vec::new();
 
     for (key, native_outcome) in &native.outcomes {
@@ -561,11 +573,11 @@ fn verify_differential_parity(
     }
 
     if !mismatches.is_empty() {
-        return Err(format!(
+        return Err(MiresError::Build(format!(
             "differential check FAILED ({} mismatch(es)):\n{}",
             mismatches.len(),
             mismatches.join("\n")
-        ));
+        )));
     }
 
     println!(

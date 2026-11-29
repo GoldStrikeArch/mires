@@ -11,6 +11,7 @@ use crate::cli::{
     BuildCliOptions, DiscoverChunks, MessageFormat, OutputFormat, PanicMode, Profile, RuntimeMode,
     TargetSelection,
 };
+use crate::error::{command_failed, io_err, MiresError, Result};
 
 /// Selected Cargo target to build or check.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -137,7 +138,7 @@ struct CargoTarget {
 }
 
 /// Run `cargo metadata --format-version=1 --no-deps` and resolve package + settings.
-pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext, String> {
+pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext> {
     let mut cmd = Command::new("cargo");
     cmd.args(["metadata", "--format-version=1", "--no-deps"]);
     if let Some(manifest_path) = &opts.manifest_path {
@@ -145,14 +146,17 @@ pub fn load_package_context(opts: &BuildCliOptions) -> Result<PackageContext, St
     }
     let output = cmd
         .output()
-        .map_err(|err| format!("failed to run `cargo metadata`: {err}"))?;
+        .map_err(|err| io_err("failed to run `cargo metadata`", err))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(if stderr.is_empty() {
-            format!("`cargo metadata` exited with {}", output.status)
-        } else {
-            format!("`cargo metadata` failed:\n{stderr}")
-        });
+        return Err(command_failed(
+            "cargo metadata",
+            if stderr.is_empty() {
+                format!("exited with {}", output.status)
+            } else {
+                stderr
+            },
+        ));
     }
 
     let cwd = std::env::current_dir().ok();
@@ -183,9 +187,10 @@ fn parse_metadata_json(
     bytes: &[u8],
     opts: &BuildCliOptions,
     cwd: Option<&Path>,
-) -> Result<PackageContext, String> {
-    let meta: CargoMetadata = serde_json::from_slice(bytes)
-        .map_err(|err| format!("failed to parse `cargo metadata` JSON: {err}"))?;
+) -> Result<PackageContext> {
+    let meta: CargoMetadata = serde_json::from_slice(bytes).map_err(|err| {
+        MiresError::Config(format!("failed to parse `cargo metadata` JSON: {err}"))
+    })?;
 
     let pkg = select_package(
         &meta,
@@ -235,7 +240,7 @@ fn select_package<'a>(
     package_name: Option<&str>,
     manifest_path: Option<&Path>,
     cwd: Option<&Path>,
-) -> Result<&'a CargoPackage, String> {
+) -> Result<&'a CargoPackage> {
     if let Some(name) = package_name {
         return meta
             .packages
@@ -243,10 +248,10 @@ fn select_package<'a>(
             .find(|pkg| pkg.name == name)
             .ok_or_else(|| {
                 let names: Vec<&str> = meta.packages.iter().map(|p| p.name.as_str()).collect();
-                format!(
+                MiresError::Config(format!(
                     "package `{name}` not found in workspace (available: {})",
                     names.join(", ")
-                )
+                ))
             });
     }
 
@@ -293,23 +298,21 @@ fn select_package<'a>(
     }
 
     let names: Vec<&str> = meta.packages.iter().map(|p| p.name.as_str()).collect();
-    Err(format!(
+    Err(MiresError::Config(format!(
         "workspace contains multiple packages; pass `-p <name>` (available: {})",
         names.join(", ")
-    ))
+    )))
 }
 
-fn select_target(
-    pkg: &CargoPackage,
-    selection: &TargetSelection,
-) -> Result<SelectedTarget, String> {
+fn select_target(pkg: &CargoPackage, selection: &TargetSelection) -> Result<SelectedTarget> {
     let lib_target = pkg.targets.iter().find(|t| is_lib_target(t));
     let bin_targets: Vec<&CargoTarget> = pkg.targets.iter().filter(|t| is_bin_target(t)).collect();
 
     match selection {
         TargetSelection::Lib => {
-            let target = lib_target
-                .ok_or_else(|| format!("package `{}` has no library target", pkg.name))?;
+            let target = lib_target.ok_or_else(|| {
+                MiresError::Config(format!("package `{}` has no library target", pkg.name))
+            })?;
             Ok(SelectedTarget::Lib {
                 name: target.name.clone(),
             })
@@ -319,7 +322,10 @@ fn select_target(
                 .iter()
                 .find(|t| t.name == *bin_name)
                 .ok_or_else(|| {
-                    format!("package `{}` has no binary target `{bin_name}`", pkg.name)
+                    MiresError::Config(format!(
+                        "package `{}` has no binary target `{bin_name}`",
+                        pkg.name
+                    ))
                 })?;
             Ok(SelectedTarget::Bin {
                 name: target.name.clone(),
@@ -347,16 +353,16 @@ fn select_target(
             }
             if bin_targets.len() > 1 {
                 let names: Vec<&str> = bin_targets.iter().map(|b| b.name.as_str()).collect();
-                return Err(format!(
+                return Err(MiresError::Config(format!(
                     "package `{}` has multiple binary targets ({}); pass `--bin <name>` or `--lib`",
                     pkg.name,
                     names.join(", ")
-                ));
+                )));
             }
-            Err(format!(
+            Err(MiresError::Config(format!(
                 "package `{}` has no library or binary target",
                 pkg.name
-            ))
+            )))
         }
     }
 }
@@ -373,7 +379,7 @@ fn is_bin_target(target: &CargoTarget) -> bool {
 }
 
 /// Extract `[package.metadata.mires]` from the package's `metadata` JSON value.
-pub fn parse_mires_metadata(metadata: &serde_json::Value) -> Result<MiresMetadata, String> {
+pub fn parse_mires_metadata(metadata: &serde_json::Value) -> Result<MiresMetadata> {
     let Some(mires_val) = metadata.get("mires") else {
         return Ok(MiresMetadata::default());
     };
@@ -381,7 +387,7 @@ pub fn parse_mires_metadata(metadata: &serde_json::Value) -> Result<MiresMetadat
         return Ok(MiresMetadata::default());
     }
     serde_json::from_value(mires_val.clone())
-        .map_err(|err| format!("invalid `[package.metadata.mires]`: {err}"))
+        .map_err(|err| MiresError::Config(format!("invalid `[package.metadata.mires]`: {err}")))
 }
 
 /// Merge CLI options, `[package.metadata.mires]`, and defaults with strict precedence:
@@ -391,7 +397,7 @@ pub fn merge_config(
     meta: &MiresMetadata,
     manifest_dir: &Path,
     target_dir: &Path,
-) -> Result<ResolvedConfig, String> {
+) -> Result<ResolvedConfig> {
     let meta_format = parse_opt_field(
         "format",
         meta.format.as_deref(),
@@ -501,20 +507,17 @@ pub fn merge_config(
     })
 }
 
-fn collect_chunks(
-    cli: &BuildCliOptions,
-    meta: &MiresMetadata,
-) -> Result<Vec<ChunkRequest>, String> {
+fn collect_chunks(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<ChunkRequest>> {
     let mut chunks = Vec::new();
     if let Some(spec) = &meta.chunks {
         match spec {
             ChunksMetadata::Map(map) => {
                 for (name, entry) in map {
                     if name.is_empty() || entry.is_empty() {
-                        return Err(
+                        return Err(MiresError::Config(
                             "invalid `[package.metadata.mires].chunks` entry: empty name or entry"
                                 .to_owned(),
-                        );
+                        ));
                     }
                     upsert_chunk(
                         &mut chunks,
@@ -529,15 +532,15 @@ fn collect_chunks(
             ChunksMetadata::List(list) => {
                 for item in list {
                     let (name, entry) = item.split_once(':').ok_or_else(|| {
-                        format!(
+                        MiresError::Config(format!(
                             "invalid `[package.metadata.mires].chunks` entry `{item}` \
                              (expected `<name>:<entry>`)"
-                        )
+                        ))
                     })?;
                     if name.is_empty() || entry.is_empty() {
-                        return Err(format!(
+                        return Err(MiresError::Config(format!(
                             "invalid `[package.metadata.mires].chunks` entry `{item}`"
-                        ));
+                        )));
                     }
                     upsert_chunk(
                         &mut chunks,
@@ -558,9 +561,9 @@ fn collect_chunks(
                 None => (item.as_str(), item.as_str()),
             };
             if name.is_empty() || entry.is_empty() {
-                return Err(format!(
+                return Err(MiresError::Config(format!(
                     "invalid `[package.metadata.mires].islands` entry `{item}`"
-                ));
+                )));
             }
             upsert_chunk(
                 &mut chunks,
@@ -574,10 +577,12 @@ fn collect_chunks(
     }
     for item in &cli.chunks {
         let (name, entry) = item.split_once(':').ok_or_else(|| {
-            format!("invalid `--chunk` entry `{item}` (expected `<name>:<entry>`)")
+            MiresError::Cli(format!(
+                "invalid `--chunk` entry `{item}` (expected `<name>:<entry>`)"
+            ))
         })?;
         if name.is_empty() || entry.is_empty() {
-            return Err(format!("invalid `--chunk` entry `{item}`"));
+            return Err(MiresError::Cli(format!("invalid `--chunk` entry `{item}`")));
         }
         upsert_chunk(
             &mut chunks,
@@ -594,7 +599,9 @@ fn collect_chunks(
             None => (item.clone(), format!("__island_{item}")),
         };
         if name.is_empty() || entry.is_empty() {
-            return Err(format!("invalid `--island` entry `{item}`"));
+            return Err(MiresError::Cli(format!(
+                "invalid `--island` entry `{item}`"
+            )));
         }
         upsert_chunk(
             &mut chunks,
@@ -690,9 +697,12 @@ pub fn collect_dep_files(ctx: &PackageContext, opts: &BuildCliOptions) -> Vec<Pa
 pub fn collect_dep_files_from_metadata_json(
     bytes: &[u8],
     root_pkg_id: &str,
-) -> Result<Vec<PathBuf>, String> {
-    let meta: CargoDepMetadata = serde_json::from_slice(bytes)
-        .map_err(|err| format!("failed to parse `cargo metadata` dependency graph: {err}"))?;
+) -> Result<Vec<PathBuf>> {
+    let meta: CargoDepMetadata = serde_json::from_slice(bytes).map_err(|err| {
+        MiresError::Config(format!(
+            "failed to parse `cargo metadata` dependency graph: {err}"
+        ))
+    })?;
 
     let pkg_by_id: BTreeMap<&str, &CargoDepPackage> = meta
         .packages
@@ -799,14 +809,14 @@ fn parse_opt_field<T>(
     raw: Option<&str>,
     parser: fn(&str) -> Option<T>,
     expected: &str,
-) -> Result<Option<T>, String> {
+) -> Result<Option<T>> {
     let Some(value) = raw else {
         return Ok(None);
     };
     parser(value).map(Some).ok_or_else(|| {
-        format!(
+        MiresError::Config(format!(
             "invalid `[package.metadata.mires].{field}` value `{value}` (expected `{expected}`)"
-        )
+        ))
     })
 }
 

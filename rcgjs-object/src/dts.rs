@@ -1,55 +1,54 @@
-//! `.d.ts` synthesis: what an emitted module looks like to TypeScript.
+//! `.d.ts` synthesis: wire representation and link-time `.d.ts` writer.
 //!
-//! A compiled island is an ES module with exported entry points and imports of its own, and nothing
-//! about it says what those entries take or answer. This writes that down, beside the `.js`, from
-//! the Rust types the entries were compiled from.
-//!
-//! # Why the representation makes this worth having
-//!
-//! The types are readable because the value model is nameable. A fieldless enum is its variant's
-//! NAME, so it is a union of string literals and TypeScript narrows it; an enum with a payload is
-//! an object under `TAG`, so it is a discriminated union and TypeScript narrows that too. Before
-//! the string-tag migration both were integers, and every one of them would have been `number`.
-//!
-//! # Where it is computed, and where it is written
-//!
-//! The signature is computed during codegen, where `TyCtxt` is, and travels in the object file
-//! beside the item. The link step assembles the file: it is the only place that knows which items
-//! survived and which module they ended up in, which is exactly what a `.d.ts` describes.
+//! Each exported entry point's signature is computed during codegen (where `TyCtxt` is, in
+//! `backend/src/dts.rs`) and serialized as a [`Dts`] inside the object file's S4 baseline
+//! section. The link step calls [`module_dts`] to assemble the finished `.d.ts` file: it is the
+//! only place that knows which items survived DCE and which output module they landed in.
 //!
 //! `js-dts=on` turns it on. It is NOT emit affecting: nothing about the JavaScript changes, so it
 //! does not have to agree with the sysroot's flags.
-//!
-//! # What is opaque, and why that is the honest answer
-//!
-//! A `Sig`, a `Node`, a `JsValue` and an `Owner` are one-word handles whose contents are the
-//! runtime's: a `Sig<T>` is really the `[read, write]` pair `createSignal` answered. Spelling that
-//! as `number`, which is what the handle's field says, would be a lie a caller could act on. They
-//! are declared as distinct opaque types instead, so TypeScript refuses to swap one for another
-//! and refuses to do arithmetic on either.
-//!
-//! `TAG`: crate::value::TAG
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+/// One parameter of an exported entry point's TypeScript signature.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DtsParam {
+    /// Raw parameter name (sanitized to a valid JavaScript/TypeScript identifier on render).
+    pub name: String,
+    /// TypeScript type expression for the parameter.
+    pub ty: String,
+    /// Whether this trailing `Option<T>` parameter renders with `?` (`name?: ty`).
+    pub optional: bool,
+}
+
+/// One named TypeScript type alias referenced by a signature.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DtsTypeDecl {
+    /// Whether this alias is emitted as `export type` rather than a module-private `type`.
+    pub exported: bool,
+    /// Right-hand side of `type Name = <body>;`.
+    pub body: String,
+}
+
 /// One exported entry point's TypeScript signature.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Dts {
-    /// `(parameter name, TypeScript type)`, in the order the function takes them.
-    pub params: Vec<(String, String)>,
+    /// Parameters, in the order the function takes them.
+    pub params: Vec<DtsParam>,
     /// The TypeScript type the function answers.
     pub ret: String,
-    /// Named types this signature refers to, as `(name, body)`. Named rather than inlined so a
-    /// type used by two entries is written once and reads as one type.
-    pub types: Vec<(String, String)>,
+    /// Named types this signature refers to, keyed by bare TypeScript alias name. Named rather
+    /// than inlined so a type used by two entries is written once and reads as one type.
+    pub types: BTreeMap<String, DtsTypeDecl>,
     /// The Rust signature, for the doc comment. What the TypeScript came from, so a surprising
     /// type can be traced back without recompiling.
     pub rust: String,
-    /// Extracted Rust `///` doc comments, when present on the exported item.
-    #[serde(default)]
-    pub doc: Option<String>,
+    /// TypeScript error type thrown when an exported `Result` rejects, rendered as `@throws`.
+    pub throws: Option<String>,
+    /// Extracted raw Rust `///` doc comment lines, when present on the exported item.
+    pub docs: Vec<String>,
 }
 // -------------------------------------------------------------------------------------------
 
@@ -65,15 +64,16 @@ struct ClassDts<'a> {
     has_drop: bool,
 }
 
-fn format_params(params: &[(String, String)], renames: &BTreeMap<String, String>) -> String {
+fn format_params(params: &[DtsParam], renames: &BTreeMap<String, String>) -> String {
     params
         .iter()
-        .map(|(param, ty)| {
-            let ty = rename_ts_type_idents(ty, renames);
-            if let Some(base) = param.strip_suffix('?') {
-                format!("{}?: {ty}", crate::jsast::sanitize_ident(base))
+        .map(|param| {
+            let ty = rename_ts_type_idents(&param.ty, renames);
+            let name = crate::jsast::sanitize_ident(&param.name);
+            if param.optional {
+                format!("{name}?: {ty}")
             } else {
-                format!("{}: {ty}", crate::jsast::sanitize_ident(param))
+                format!("{name}: {ty}")
             }
         })
         .collect::<Vec<String>>()
@@ -87,56 +87,48 @@ fn push_jsdoc(
     renames: &BTreeMap<String, String>,
     always_emit_sig: bool,
 ) {
-    let (sig, extra) = match dts.rust.split_once('\n') {
-        Some((sig, rest)) => (sig, Some(rest)),
-        None => (dts.rust.as_str(), None),
-    };
-    let format_extra = |line: &str| -> String {
-        if let Some(inner) = line
-            .strip_prefix("@throws {")
-            .and_then(|s| s.strip_suffix('}'))
-        {
-            format!("@throws {{{}}}", rename_ts_type_idents(inner, renames))
-        } else {
-            line.to_owned()
-        }
-    };
-    match &dts.doc {
-        Some(doc) if !doc.trim().is_empty() => {
-            out.push_str(&format!("{indent}/**\n"));
-            for line in doc.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    out.push_str(&format!("{indent} *\n"));
-                } else {
-                    let safe = trimmed.replace("*/", "*\\/");
-                    out.push_str(&format!("{indent} * {safe}\n"));
-                }
-            }
-            if !sig.is_empty() || extra.is_some() {
+    let sig = dts.rust.as_str();
+    let throws = dts
+        .throws
+        .as_deref()
+        .map(|ty| rename_ts_type_idents(ty, renames));
+    let has_docs = dts.docs.iter().any(|line| !line.trim().is_empty());
+    if has_docs {
+        out.push_str(&format!("{indent}/**\n"));
+        for raw_line in &dts.docs {
+            if raw_line.is_empty() {
                 out.push_str(&format!("{indent} *\n"));
-            }
-            if !sig.is_empty() {
-                out.push_str(&format!("{indent} * `{sig}`\n"));
-            }
-            if let Some(rest) = extra {
-                for line in rest.lines() {
-                    out.push_str(&format!("{indent} * {}\n", format_extra(line)));
+            } else {
+                for line in raw_line.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        out.push_str(&format!("{indent} *\n"));
+                    } else {
+                        let safe = trimmed.replace("*/", "*\\/");
+                        out.push_str(&format!("{indent} * {safe}\n"));
+                    }
                 }
             }
-            out.push_str(&format!("{indent} */\n"));
         }
-        _ => {
-            if let Some(rest) = extra {
-                out.push_str(&format!("{indent}/**\n{indent} * `{sig}`\n"));
-                for line in rest.lines() {
-                    out.push_str(&format!("{indent} * {}\n", format_extra(line)));
-                }
-                out.push_str(&format!("{indent} */\n"));
-            } else if always_emit_sig {
-                out.push_str(&format!("{indent}/** `{sig}` */\n"));
-            }
+        if !sig.is_empty() || throws.is_some() {
+            out.push_str(&format!("{indent} *\n"));
         }
+        if !sig.is_empty() {
+            out.push_str(&format!("{indent} * `{sig}`\n"));
+        }
+        if let Some(err_ty) = throws {
+            out.push_str(&format!("{indent} * @throws {{{err_ty}}}\n"));
+        }
+        out.push_str(&format!("{indent} */\n"));
+    } else if let Some(err_ty) = throws {
+        out.push_str(&format!("{indent}/**\n"));
+        if !sig.is_empty() {
+            out.push_str(&format!("{indent} * `{sig}`\n"));
+        }
+        out.push_str(&format!("{indent} * @throws {{{err_ty}}}\n"));
+        out.push_str(&format!("{indent} */\n"));
+    } else if always_emit_sig {
+        out.push_str(&format!("{indent}/** `{sig}` */\n"));
     }
 }
 
@@ -229,14 +221,14 @@ fn alloc_disambiguated(reserved: &mut BTreeSet<String>, base: &str) -> String {
 }
 
 struct CollectedTypes {
-    types: BTreeMap<String, (bool, String)>,
+    types: BTreeMap<String, DtsTypeDecl>,
     per_item_renames: Vec<BTreeMap<String, String>>,
 }
 
 /// Collects and deduplicates named types across all exported items in one module, disambiguating
 /// any short-name collisions whose definitions differ (`Item`, `Item_2`, ...).
 fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
-    let mut types: BTreeMap<String, (bool, String)> = BTreeMap::new();
+    let mut types: BTreeMap<String, DtsTypeDecl> = BTreeMap::new();
     let mut by_bare: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     let mut reserved: BTreeSet<String> = BTreeSet::new();
 
@@ -245,9 +237,8 @@ fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
             continue;
         }
         let Some(dts) = &item.dts else { continue };
-        for (name, _) in &dts.types {
-            let bare = name.strip_prefix("export ").unwrap_or(name.as_str());
-            reserved.insert(bare.to_owned());
+        for name in dts.types.keys() {
+            reserved.insert(name.clone());
         }
     }
 
@@ -261,28 +252,20 @@ fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
             per_item_renames.push(BTreeMap::new());
             continue;
         };
-        let entries: Vec<(bool, &str, &str)> = dts
-            .types
-            .iter()
-            .map(|(name, body)| match name.strip_prefix("export ") {
-                Some(rest) => (true, rest, body.as_str()),
-                None => (false, name.as_str(), body.as_str()),
-            })
-            .collect();
 
         let mut item_renames: BTreeMap<String, String> = BTreeMap::new();
         let mut allocated: BTreeSet<String> = BTreeSet::new();
 
-        for _ in 0..=entries.len() {
+        for _ in 0..=dts.types.len() {
             let mut changed = false;
-            for &(_, bare, body) in &entries {
-                if allocated.contains(bare) {
+            for (bare, decl) in &dts.types {
+                if allocated.contains(bare.as_str()) {
                     continue;
                 }
-                let Some(existing_list) = by_bare.get(bare) else {
+                let Some(existing_list) = by_bare.get(bare.as_str()) else {
                     continue;
                 };
-                let rewritten = rename_ts_type_idents(body, &item_renames);
+                let rewritten = rename_ts_type_idents(&decl.body, &item_renames);
                 let matched = existing_list
                     .iter()
                     .find_map(|(existing_name, existing_body)| {
@@ -291,8 +274,8 @@ fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
                         }
                         if existing_name != bare {
                             let mut probe = item_renames.clone();
-                            probe.insert(bare.to_owned(), existing_name.clone());
-                            if rename_ts_type_idents(body, &probe) == *existing_body {
+                            probe.insert(bare.clone(), existing_name.clone());
+                            if rename_ts_type_idents(&decl.body, &probe) == *existing_body {
                                 return Some(existing_name.clone());
                             }
                         }
@@ -300,19 +283,19 @@ fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
                     });
                 match matched {
                     Some(existing_name) => {
-                        if existing_name == bare {
-                            if item_renames.remove(bare).is_some() {
+                        if existing_name == *bare {
+                            if item_renames.remove(bare.as_str()).is_some() {
                                 changed = true;
                             }
-                        } else if item_renames.get(bare) != Some(&existing_name) {
-                            item_renames.insert(bare.to_owned(), existing_name);
+                        } else if item_renames.get(bare.as_str()) != Some(&existing_name) {
+                            item_renames.insert(bare.clone(), existing_name);
                             changed = true;
                         }
                     }
                     None => {
                         let fresh = alloc_disambiguated(&mut reserved, bare);
-                        allocated.insert(bare.to_owned());
-                        item_renames.insert(bare.to_owned(), fresh);
+                        allocated.insert(bare.clone());
+                        item_renames.insert(bare.clone(), fresh);
                         changed = true;
                     }
                 }
@@ -322,21 +305,24 @@ fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
             }
         }
 
-        for &(exported, bare, body) in &entries {
+        for (bare, decl) in &dts.types {
             let final_name = item_renames
-                .get(bare)
+                .get(bare.as_str())
                 .cloned()
-                .unwrap_or_else(|| bare.to_owned());
-            let final_body = rename_ts_type_idents(body, &item_renames);
+                .unwrap_or_else(|| bare.clone());
+            let final_body = rename_ts_type_idents(&decl.body, &item_renames);
             types
                 .entry(final_name.clone())
-                .and_modify(|(was_exported, _)| {
-                    if exported {
-                        *was_exported = true;
+                .and_modify(|existing| {
+                    if decl.exported {
+                        existing.exported = true;
                     }
                 })
-                .or_insert_with(|| (exported, final_body.clone()));
-            let list = by_bare.entry(bare.to_owned()).or_default();
+                .or_insert_with(|| DtsTypeDecl {
+                    exported: decl.exported,
+                    body: final_body.clone(),
+                });
+            let list = by_bare.entry(bare.clone()).or_default();
             if !list.iter().any(|(name, _)| *name == final_name) {
                 list.push((final_name, final_body));
             }
@@ -371,11 +357,11 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
     } = collect_module_types(items);
     if !types.is_empty() {
         out.push('\n');
-        for (name, (exported, body)) in &types {
-            if *exported {
-                out.push_str(&format!("export type {name} = {body};\n"));
+        for (name, decl) in &types {
+            if decl.exported {
+                out.push_str(&format!("export type {name} = {};\n", decl.body));
             } else {
-                out.push_str(&format!("type {name} = {body};\n"));
+                out.push_str(&format!("type {name} = {};\n", decl.body));
             }
         }
     }
@@ -457,9 +443,8 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
         }
     }
 
-    let has_exports = !free_fns.is_empty()
-        || !classes.is_empty()
-        || types.values().any(|(exported, _)| *exported);
+    let has_exports =
+        !free_fns.is_empty() || !classes.is_empty() || types.values().any(|decl| decl.exported);
     if !free_fns.is_empty() || classes.is_empty() {
         out.push('\n');
     }
@@ -548,6 +533,32 @@ fn imported_names(js: &str) -> Vec<String> {
 mod tests {
     use super::*;
 
+    fn param(name: &str, ty: &str) -> DtsParam {
+        DtsParam {
+            name: name.to_owned(),
+            ty: ty.to_owned(),
+            optional: false,
+        }
+    }
+
+    fn opt_param(name: &str, ty: &str) -> DtsParam {
+        DtsParam {
+            name: name.to_owned(),
+            ty: ty.to_owned(),
+            optional: true,
+        }
+    }
+
+    fn type_entry(name: &str, exported: bool, body: &str) -> (String, DtsTypeDecl) {
+        (
+            name.to_owned(),
+            DtsTypeDecl {
+                exported,
+                body: body.to_owned(),
+            },
+        )
+    }
+
     #[test]
     fn the_local_binding_is_what_an_import_reports() {
         assert_eq!(
@@ -592,31 +603,37 @@ mod tests {
         let plain = make_item(
             "greet",
             Dts {
-                params: vec![("name".to_owned(), "string".to_owned())],
+                params: vec![param("name", "string")],
                 ret: "string".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn(&str) -> String".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             },
         );
         let throwing = make_item(
             "parse",
             Dts {
-                params: vec![("input".to_owned(), "string".to_owned())],
+                params: vec![param("input", "string")],
                 ret: "string".to_owned(),
-                types: vec![("ParseOptions".to_owned(), "{ gfm?: boolean }".to_owned())],
-                rust: "fn(&str) -> Result<String, String>\n@throws {string}".to_owned(),
-                doc: None,
+                types: BTreeMap::from([type_entry("ParseOptions", false, "{ gfm?: boolean }")]),
+                rust: "fn(&str) -> Result<String, String>".to_owned(),
+                throws: Some("string".to_owned()),
+                docs: Vec::new(),
             },
         );
         let documented = make_item(
             "render",
             Dts {
-                params: vec![("src".to_owned(), "string".to_owned())],
+                params: vec![param("src", "string")],
                 ret: "string".to_owned(),
-                types: Vec::new(),
-                rust: "fn(&str) -> Result<String, String>\n@throws {string}".to_owned(),
-                doc: Some("Renders markdown to HTML.\nSupports /* block */ notes.".to_owned()),
+                types: BTreeMap::new(),
+                rust: "fn(&str) -> Result<String, String>".to_owned(),
+                throws: Some("string".to_owned()),
+                docs: vec![
+                    "Renders markdown to HTML.".to_owned(),
+                    "Supports /* block */ notes.".to_owned(),
+                ],
             },
         );
         let text = module_dts("demo", &[&plain, &throwing, &documented]);
@@ -657,33 +674,29 @@ mod tests {
         let raw_item = make_item(
             "raw_fn",
             Dts {
-                params: vec![("o".to_owned(), "SharedOpts".to_owned())],
+                params: vec![param("o", "SharedOpts")],
                 ret: "InternalOnly".to_owned(),
-                types: vec![
-                    ("SharedOpts".to_owned(), "{ flag?: boolean }".to_owned()),
-                    ("InternalOnly".to_owned(), "{ x: number }".to_owned()),
-                ],
+                types: BTreeMap::from([
+                    type_entry("SharedOpts", false, "{ flag?: boolean }"),
+                    type_entry("InternalOnly", false, "{ x: number }"),
+                ]),
                 rust: "fn(SharedOpts) -> InternalOnly".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             },
         );
         let export_item = make_item(
             "render",
             Dts {
-                params: vec![("o".to_owned(), "SharedOpts".to_owned())],
+                params: vec![param("o", "SharedOpts")],
                 ret: "RenderResult".to_owned(),
-                types: vec![
-                    (
-                        "export SharedOpts".to_owned(),
-                        "{ flag?: boolean }".to_owned(),
-                    ),
-                    (
-                        "export RenderResult".to_owned(),
-                        "{ html: string }".to_owned(),
-                    ),
-                ],
+                types: BTreeMap::from([
+                    type_entry("SharedOpts", true, "{ flag?: boolean }"),
+                    type_entry("RenderResult", true, "{ html: string }"),
+                ]),
                 rust: "fn(SharedOpts) -> RenderResult".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             },
         );
 
@@ -732,32 +745,27 @@ mod tests {
             Dts {
                 params: Vec::new(),
                 ret: "Outer".to_owned(),
-                types: vec![
-                    ("export Item".to_owned(), "{ a: number }".to_owned()),
-                    (
-                        "export Outer".to_owned(),
-                        "{ TAG: \"Item\"; Item?: Item }".to_owned(),
-                    ),
-                ],
+                types: BTreeMap::from([
+                    type_entry("Item", true, "{ a: number }"),
+                    type_entry("Outer", true, "{ TAG: \"Item\"; Item?: Item }"),
+                ]),
                 rust: "fn() -> mod_a::Outer".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             },
         );
         let fn_b = make_item(
             "get_b",
             Dts {
-                params: vec![("item".to_owned(), "Item".to_owned())],
+                params: vec![param("item", "Item")],
                 ret: "Outer".to_owned(),
-                types: vec![
-                    ("export Item".to_owned(), "{ b: string }".to_owned()),
-                    (
-                        "export Outer".to_owned(),
-                        "{ TAG: \"Item\"; Item?: Item }".to_owned(),
-                    ),
-                ],
-                rust: "fn(mod_b::Item) -> Result<mod_b::Outer, mod_b::Item>\n@throws {Item}"
-                    .to_owned(),
-                doc: None,
+                types: BTreeMap::from([
+                    type_entry("Item", true, "{ b: string }"),
+                    type_entry("Outer", true, "{ TAG: \"Item\"; Item?: Item }"),
+                ]),
+                rust: "fn(mod_b::Item) -> Result<mod_b::Outer, mod_b::Item>".to_owned(),
+                throws: Some("Item".to_owned()),
+                docs: Vec::new(),
             },
         );
         let fn_b2 = make_item(
@@ -765,9 +773,10 @@ mod tests {
             Dts {
                 params: Vec::new(),
                 ret: "Item".to_owned(),
-                types: vec![("export Item".to_owned(), "{ b: string }".to_owned())],
+                types: BTreeMap::from([type_entry("Item", true, "{ b: string }")]),
                 rust: "fn() -> mod_b::Item".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             },
         );
 
@@ -830,37 +839,34 @@ mod tests {
         let ctor_fn = make_item(
             "__mires_cls$Counter$new",
             Some(Dts {
-                params: vec![("initial".to_owned(), "number".to_owned())],
+                params: vec![param("initial", "number")],
                 ret: "unknown".to_owned(),
-                types: vec![(
-                    "export CounterOpts".to_owned(),
-                    "{ step?: number }".to_owned(),
-                )],
-                rust: "fn(i32) -> Result<*mut Counter, String>\n@throws {string}".to_owned(),
-                doc: None,
+                types: BTreeMap::from([type_entry("CounterOpts", true, "{ step?: number }")]),
+                rust: "fn(i32) -> Result<*mut Counter, String>".to_owned(),
+                throws: Some("string".to_owned()),
+                docs: Vec::new(),
             }),
         );
         let inc_fn = make_item(
             "__mires_cls$Counter$increment",
             Some(Dts {
-                params: vec![
-                    ("__mires_self".to_owned(), "unknown".to_owned()),
-                    ("by?".to_owned(), "number".to_owned()),
-                ],
+                params: vec![param("__mires_self", "unknown"), opt_param("by", "number")],
                 ret: "number".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn(*mut Counter, Option<i32>) -> i32".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
         let take_fn = make_item(
             "__mires_cls$Counter$__take$intoValue",
             Some(Dts {
-                params: vec![("__mires_self".to_owned(), "unknown".to_owned())],
+                params: vec![param("__mires_self", "unknown")],
                 ret: "number".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn(*mut Counter) -> i32".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
         let static_ctor = make_item(
@@ -868,9 +874,10 @@ mod tests {
             Some(Dts {
                 params: Vec::new(),
                 ret: "unknown".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn() -> *mut Counter".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
         let static_fn = make_item(
@@ -878,9 +885,10 @@ mod tests {
             Some(Dts {
                 params: Vec::new(),
                 ret: "string".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn() -> String".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
         let free_fn = make_item(
@@ -888,9 +896,10 @@ mod tests {
             Some(Dts {
                 params: Vec::new(),
                 ret: "Promise<void>".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn() -> TypedPromise<()>".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
 
@@ -1032,31 +1041,34 @@ export declare class Counter extends __MiresDisposableBase {
         let foo_ctor = make_item(
             encode_class_export("Foo$Bar", ClassExportOp::Ctor),
             Some(Dts {
-                params: vec![("seed".to_owned(), "number".to_owned())],
+                params: vec![param("seed", "number")],
                 ret: "number".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn(i32) -> u32".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
         let foo_get = make_item(
             encode_class_export("Foo$Bar", ClassExportOp::Method("$get")),
             Some(Dts {
-                params: vec![("__mires_self".to_owned(), "number".to_owned())],
+                params: vec![param("__mires_self", "number")],
                 ret: "number".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn(u32) -> i32".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
         let foo_take = make_item(
             encode_class_export("Foo$Bar", ClassExportOp::ConsumingMethod("$take")),
             Some(Dts {
-                params: vec![("__mires_self".to_owned(), "number".to_owned())],
+                params: vec![param("__mires_self", "number")],
                 ret: "string".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn(u32) -> String".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
         let widget_drop = make_item(encode_class_export("$Widget", ClassExportOp::Drop), None);
@@ -1065,9 +1077,10 @@ export declare class Counter extends __MiresDisposableBase {
             Some(Dts {
                 params: Vec::new(),
                 ret: "number".to_owned(),
-                types: Vec::new(),
+                types: BTreeMap::new(),
                 rust: "fn() -> u32".to_owned(),
-                doc: None,
+                throws: None,
+                docs: Vec::new(),
             }),
         );
 
@@ -1103,6 +1116,28 @@ export declare class Counter extends __MiresDisposableBase {
                  free(): void;\n}\n"
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn structured_dts_round_trips_through_postcard_and_sanitizes_reserved_optional_params() {
+        let original = Dts {
+            params: vec![param("id", "number"), opt_param("class", "string")],
+            ret: "Widget".to_owned(),
+            types: BTreeMap::from([
+                type_entry("Widget", true, "{ name: string }"),
+                type_entry("Internal", false, "{ raw: number }"),
+            ]),
+            rust: "fn(u32, Option<&str>) -> Result<Widget, String>".to_owned(),
+            throws: Some("string".to_owned()),
+            docs: vec!["Creates a widget /* note */.".to_owned()],
+        };
+        let encoded = postcard::to_allocvec(&original).expect("serialize Dts");
+        let decoded: Dts = postcard::from_bytes(&encoded).expect("deserialize Dts");
+        assert_eq!(decoded, original);
+        assert_eq!(
+            format_params(&decoded.params, &BTreeMap::new()),
+            "id: number, _class?: string"
         );
     }
 }

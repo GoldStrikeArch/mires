@@ -1,11 +1,116 @@
 //! The dynamic host operations identified by `rcgjs.host.*` markers.
 //! Both compiler lanes use this contract after decoding the marker identity.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use crate::evaluation::{captured, OperandEvaluation};
 use crate::jsast::{self, BinOp, Expr, UnOp};
 use crate::ptr;
+
+/// The separator a `::` becomes in a readable identifier.
+///
+/// `$` cannot appear in a Rust identifier, so `a$b` is unambiguous, and reading `foo$bar$baz` as
+/// `foo::bar::baz` takes no effort.
+const PATH_SEP: char = '$';
+
+/// The marker introducing the hash suffix of a readable identifier.
+const HASH_SEP: &str = "$h";
+
+/// The number of hex digits [`readable_ident`] appends after [`HASH_SEP`].
+const HASH_DIGITS: usize = 16;
+
+/// Appends a separator, collapsing a run of them into one and never leading with one.
+fn push_sep(out: &mut String, sep: char) {
+    if out.is_empty() || out.ends_with('_') || out.ends_with(PATH_SEP) {
+        return;
+    }
+    out.push(sep);
+}
+
+/// FNV-1a, 64 bit.
+///
+/// Hand rolled rather than borrowed from `std`, because the value has to stay the same across
+/// compiler versions: it ends up in emitted identifiers, and the backend producer and `jsc-link`
+/// consumer must agree on the exact spelling of shared items.
+pub fn fnv1a64(bytes: &str) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for byte in bytes.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+/// Sanitizes a Rust path into a link-safe JavaScript identifier and appends a 64-bit FNV-1a hash
+/// of `key`.
+///
+/// `::` becomes `$`; everything outside `[A-Za-z0-9_]` becomes `_`, with runs collapsed.
+/// Guarantees that the returned identifier is a valid JavaScript identifier that never starts with
+/// `$` (compiler temporaries), never matches `^_[0-9]` (MIR locals), and is never `bb`.
+pub fn readable_ident(path: &str, key: &str) -> String {
+    let mut out = String::with_capacity(path.len() + HASH_SEP.len() + HASH_DIGITS);
+    let mut chars = path.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == ':' && chars.peek() == Some(&':') {
+            chars.next();
+            push_sep(&mut out, PATH_SEP);
+        } else if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else {
+            push_sep(&mut out, '_');
+        }
+    }
+    while out.ends_with('_') || out.ends_with(PATH_SEP) {
+        out.pop();
+    }
+
+    // Guards, in order: an empty stem, a leading `$` (reserved for temporaries), a leading digit,
+    // and the `_0` shape of a MIR local. `x` is a boring, always-legal prefix.
+    if out.is_empty() {
+        out.push_str("item");
+    }
+    let head: Vec<char> = out.chars().take(2).collect();
+    let needs_prefix = head[0] == PATH_SEP
+        || head[0].is_ascii_digit()
+        || (head[0] == '_' && head.get(1).is_some_and(|c| c.is_ascii_digit()));
+    if needs_prefix {
+        out.insert(0, 'x');
+    }
+
+    out.push_str(HASH_SEP);
+    let _ = write!(out, "{:0width$x}", fnv1a64(key), width = HASH_DIGITS);
+
+    debug_assert!(
+        jsast::is_plain_ident(&out),
+        "`{out}` is not a JavaScript identifier"
+    );
+    debug_assert!(
+        !out.starts_with(PATH_SEP),
+        "`{out}` invades the temporary namespace"
+    );
+    debug_assert!(
+        out != "bb",
+        "`{out}` collides with the trampoline block variable"
+    );
+    debug_assert!(
+        !(out.starts_with('_') && out[1..].starts_with(|c: char| c.is_ascii_digit())),
+        "`{out}` looks like a MIR local"
+    );
+    out
+}
+
+/// The local a `#[js_extern]` module import binds, stable across crates and unique per
+/// `(module, name)`.
+///
+/// The module specifier is part of the hashed key, so two modules exporting the same name bind two
+/// different locals, while the producer (`backend`) and consumer (`jsc-link`) arrive at the exact
+/// same identifier.
+pub fn extern_import_name(module: &str, name: &str) -> String {
+    // A NUL cannot appear in either half, so the key is unambiguous however they are spelled.
+    readable_ident(&format!("ext::{name}"), &format!("{module}\u{0}{name}"))
+}
 
 /// Primitive `typeof` tag tested by [`HostOperation::TypeIs`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -496,6 +601,46 @@ assert.deepEqual(trace, [0, 1, 'construct']);
         assert_eq!(
             HostOperation::Add.lower_array(vec![jsast::null(), jsast::null()]),
             Err(HostLowerError::ArrayUnsupported(HostOperation::Add))
+        );
+    }
+
+    #[test]
+    fn readable_ident_and_extern_import_name_invariants() {
+        for path in [
+            "mini_core::print_i32",
+            "<i32 as mini_core::Add>::add",
+            "0weird",
+            "_0",
+            "bb",
+            "",
+            "::",
+            "a::::b",
+            "let",
+        ] {
+            let name = readable_ident(path, path);
+            assert!(jsast::is_plain_ident(&name), "{path} -> {name}");
+            assert!(!name.starts_with('$'), "{path} -> {name}");
+            assert_ne!(name, "bb");
+            assert!(
+                !(name.starts_with('_') && name[1..].starts_with(|c: char| c.is_ascii_digit()))
+            );
+        }
+        assert_eq!(readable_ident("a::b", "sym"), readable_ident("a::b", "sym"));
+        assert_ne!(
+            readable_ident("a::b", "sym1"),
+            readable_ident("a::b", "sym2")
+        );
+        assert_eq!(
+            readable_ident("a::b", "k"),
+            format!("a$b$h{:016x}", fnv1a64("k"))
+        );
+        assert_eq!(
+            extern_import_name("./mod.js", "foo"),
+            readable_ident("ext::foo", "./mod.js\u{0}foo")
+        );
+        assert_ne!(
+            extern_import_name("./a.js", "foo"),
+            extern_import_name("./b.js", "foo")
         );
     }
 }

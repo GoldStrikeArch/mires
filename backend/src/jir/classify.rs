@@ -1,6 +1,7 @@
 //! Classification of rustc standard library operations and type metadata directly into JIR-S
 //! schema enums (`StandardOperation` and `TypeMeta`).
 
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::DefId;
 use rustc_hir::Mutability;
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -991,14 +992,28 @@ pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
         return kind;
     }
 
-    // 5. User/framework `#[js_opaque]` / `#[js_opaque(ts = "...")]` handles.
-    if crate::naming::eval_str_const(tcx, did, mires_marker_abi::export::OPAQUE_TS_CONST_NAME)
-        .is_some()
+    // 5. User/framework `#[js_opaque]` / `#[js_opaque(ts = "...")]` handles: check inherent impls
+    // once and only invoke `const_eval_poly` when an associated const named `__MIRES_TS_TYPE`
+    // actually exists on `did`.
+    if crate::naming::find_inherent_const(tcx, did, mires_marker_abi::export::OPAQUE_TS_CONST_NAME)
+        .is_some_and(|item_id| crate::naming::eval_str_const_item(tcx, item_id).is_some())
     {
         return BoundaryKind::Opaque;
     }
 
     BoundaryKind::None
+}
+
+/// Cached variant of [`classify_boundary`] that runs inherent-impl / `__MIRES_TS_TYPE` evaluation
+/// at most once per `DefId`.
+pub(crate) fn classify_boundary_cached(
+    tcx: TyCtxt<'_>,
+    did: DefId,
+    cache: &mut FxHashMap<DefId, BoundaryKind>,
+) -> BoundaryKind {
+    *cache
+        .entry(did)
+        .or_insert_with(|| classify_boundary(tcx, did))
 }
 
 fn classify_mires_js_path(path: &str) -> Option<BoundaryKind> {
@@ -1051,7 +1066,11 @@ fn classify_mires_js_path(path: &str) -> Option<BoundaryKind> {
     None
 }
 
-pub(crate) fn type_meta<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> TypeMeta {
+pub(crate) fn type_meta<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+) -> TypeMeta {
     let (candidate, abi, boundary, allocator, boundary_kind) = match ty.kind() {
         ty::Adt(definition, arguments) => {
             let did = definition.did();
@@ -1086,7 +1105,7 @@ pub(crate) fn type_meta<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> TypeMeta {
                 candidate,
                 allocator_matches_global(tcx, arguments, alloc_arg),
             );
-            let boundary_kind = classify_boundary(tcx, did);
+            let boundary_kind = classify_boundary_cached(tcx, did, boundary_cache);
             (candidate, abi, boundary, allocator, boundary_kind)
         }
         _ => (
@@ -1111,7 +1130,7 @@ pub(crate) fn type_meta<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> TypeMeta {
 /// `#[repr(transparent)]` struct from any crate whose single non-ZST field recursively resolves
 /// (through transparent single-field structs) to a host-boundary type.
 fn is_host_boundary_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
-    let mut visited = rustc_data_structures::fx::FxHashSet::default();
+    let mut visited = FxHashSet::default();
     for _ in 0..32 {
         let peeled = crate::value::peel_pattern(ty);
         if !visited.insert(peeled) {
@@ -1126,34 +1145,13 @@ fn is_host_boundary_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
         if !definition.is_struct() || !definition.repr().transparent() {
             return false;
         }
-        let Some(inner) = single_non_zst_field_ty(tcx, *definition, arguments) else {
+        let Some((_, inner)) = crate::value::single_non_zst_field(tcx, *definition, arguments)
+        else {
             return false;
         };
         ty = inner;
     }
     false
-}
-
-/// The sole non-ZST field type of struct `definition`, or `None` if it has zero or multiple
-/// non-ZST fields.
-fn single_non_zst_field_ty<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    definition: ty::AdtDef<'tcx>,
-    arguments: ty::GenericArgsRef<'tcx>,
-) -> Option<Ty<'tcx>> {
-    let mut live = definition
-        .non_enum_variant()
-        .fields
-        .iter()
-        .filter_map(|field| {
-            let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, arguments));
-            (!crate::value::is_zst(tcx, field_ty)).then_some(field_ty)
-        });
-    let field = live.next()?;
-    if live.next().is_some() {
-        return None;
-    }
-    Some(field)
 }
 
 fn allocator_matches_global<'tcx>(

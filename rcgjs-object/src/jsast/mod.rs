@@ -15,8 +15,7 @@
 //!   switch therefore share a block scope: declare function locals once at the top of the function
 //!   body (with [`let_uninit`]) and only assign inside the cases, otherwise two `let` declarations
 //!   of the same name in different cases are a JavaScript syntax error.
-//! * Arrows with an expression body print on one line. Prefer them for the accessor objects
-//!   described by the contract; [`accessor`] builds one.
+//! * Arrows with an expression body print on one line.
 //! * [`Expr::Raw`] and [`Stmt::Raw`] are escape hatches. A raw expression is parenthesized whenever
 //!   it appears inside another expression, since its precedence is unknown.
 

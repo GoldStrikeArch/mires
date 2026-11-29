@@ -407,11 +407,16 @@ fn a_lowering_without_a_signature_keeps_the_baseline_one() {
     let dcx = Sink::new();
     let mut one = item("one$h1", &["two$h2"]);
     one.dts = Some(crate::dts::Dts {
-        params: vec![("a".to_owned(), "number".to_owned())],
+        params: vec![crate::dts::DtsParam {
+            name: "a".to_owned(),
+            ty: "number".to_owned(),
+            optional: false,
+        }],
         ret: "number".to_owned(),
-        types: Vec::new(),
+        types: BTreeMap::new(),
         rust: "fn one(a: u32) -> u32".to_owned(),
-        doc: None,
+        throws: None,
+        docs: Vec::new(),
     });
     apply(
         &dcx,

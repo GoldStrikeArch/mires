@@ -15,9 +15,9 @@ proc-macro = true
 
 [dependencies]
 mires-marker-abi = { path = "../mires-marker-abi" }
-proc-macro2 = "1.0.106"
-quote = "1.0.45"
-syn = { version = "2.0.117", default-features = false, features = ["parsing", "printing", "proc-macro"] }
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, default-features = false, features = ["parsing", "printing", "proc-macro"] }
 
 [lints]
 workspace = true

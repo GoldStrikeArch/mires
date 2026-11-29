@@ -33,7 +33,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
-use mires_marker_abi::block;
+use mires_marker_abi::{block, export};
 
 /// What lexing a block found.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -111,56 +111,6 @@ impl std::error::Error for LexError {}
 /// depends on greppable, which is what keeps the rule "a free identifier is a Rust binding" total.
 pub const HOST_NAMES: [&str; 4] = ["globalThis", "undefined", "NaN", "Infinity"];
 
-/// The unconditionally reserved words, which are never captured as identifiers.
-///
-/// Contextual keywords (`async`, `get`, `of`, `set`) are intentionally excluded here and handled
-/// positionally so Rust locals with those names can still be captured in ordinary expressions.
-const RESERVED: [&str; 38] = [
-    "await",
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "enum",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "implements",
-    "import",
-    "in",
-    "instanceof",
-    "interface",
-    "let",
-    "new",
-    "null",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "return",
-    "static",
-    "super",
-    "switch",
-    "this",
-    "throw",
-];
-
-/// The rest of the reserved words. Split only to keep each array a readable width.
-const RESERVED_REST: [&str; 8] = [
-    "true", "try", "typeof", "var", "void", "while", "with", "yield",
-];
-
 /// Reserved words that END a value, which is what decides a `/` written after one.
 const VALUE_WORDS: [&str; 6] = ["this", "super", "true", "false", "null", "yield"];
 
@@ -172,9 +122,12 @@ const STATEMENT_WORDS: [&str; 13] = [
 ];
 
 /// Whether `word` is an unconditionally reserved name a block never captures.
+///
+/// Contextual keywords (`async`, `get`, `of`, `set`) are intentionally excluded here and handled
+/// positionally so Rust locals with those names can still be captured in ordinary expressions.
 #[must_use]
 pub fn is_reserved(word: &str) -> bool {
-    RESERVED.contains(&word) || RESERVED_REST.contains(&word) || HOST_NAMES.contains(&word)
+    export::is_js_reserved_word(word) || HOST_NAMES.contains(&word)
 }
 
 /// Whether `character` can start an identifier.

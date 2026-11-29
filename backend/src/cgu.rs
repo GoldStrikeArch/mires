@@ -1,19 +1,19 @@
-//! Per codegen unit state shared by every function lowered into it.
+//! Per codegen unit state shared by every item encoded into it.
 //!
-//! A `CguCx` is the context above [`crate::base::FnCx`]: it owns the [`Namer`], and it is the sink
-//! for items that are *discovered* during lowering rather than listed by the codegen unit — a
-//! vtable interned the first time some `ty as dyn Trait` coercion needs it, say. Those items are
-//! collected here and appended to the unit's item list once every mono item has been walked.
-//!
-//! Everything on it is `&self`: `FnCx` is `&self` throughout (some sixty call sites), so a `&mut`
-//! path from a lowering method up to the unit would mean rewriting all of them. Interior
-//! mutability is confined to the two sinks below.
+//! A `CguCx` owns the [`Namer`], the crate-scope JIR-S [`Interns`], the per-ADT boundary
+//! classification cache, and the sink for items that are *discovered* during encoding rather than
+//! listed by the codegen unit — a vtable interned the first time some `ty as dyn Trait` coercion
+//! needs it, or a `#[js_extern]` module import. Those items are collected here and appended to the
+//! unit's item list once every mono item has been walked.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Ref, RefCell, RefMut};
 use std::collections::BTreeSet;
 
+use rcgjs_object::jir::types::BoundaryKind;
 use rcgjs_object::jir::Interns;
 
+use rustc_data_structures::fx::FxHashMap;
+use rustc_hir::def_id::DefId;
 use rustc_middle::ty::TyCtxt;
 
 use crate::item::{JsItem, JsName};
@@ -23,13 +23,16 @@ use crate::opts::Opts;
 pub(crate) struct CguCx<'tcx> {
     pub(crate) tcx: TyCtxt<'tcx>,
     pub(crate) namer: Namer<'tcx>,
-    /// Items discovered while lowering, appended to the unit after the mono item walk.
+    /// Items discovered while encoding, appended to the unit after the mono item walk.
     extra: RefCell<Vec<JsItem>>,
     /// The names already emitted into this unit, so an interned item is built exactly once.
     emitted: RefCell<BTreeSet<JsName>>,
     /// The crate-scope JIR-S tables (strings, bytes, signatures, source facts, the type table)
     /// every body of this unit refers into. See [`CguCx::interns`].
     interns: RefCell<Interns>,
+    /// Per-ADT cache of [`BoundaryKind`] classifications, avoiding repeated inherent-impl walks
+    /// and `__MIRES_TS_TYPE` `const_eval_poly` queries across monomorphizations in one unit.
+    boundary_kinds: RefCell<FxHashMap<DefId, BoundaryKind>>,
 }
 
 impl<'tcx> CguCx<'tcx> {
@@ -40,6 +43,7 @@ impl<'tcx> CguCx<'tcx> {
             extra: RefCell::new(Vec::new()),
             emitted: RefCell::new(BTreeSet::new()),
             interns: RefCell::new(Interns::new()),
+            boundary_kinds: RefCell::new(FxHashMap::default()),
         }
     }
 
@@ -55,8 +59,13 @@ impl<'tcx> CguCx<'tcx> {
     }
 
     /// Mutable access for the encoder. Never held across a call back into lowering.
-    pub(crate) fn interns_mut(&self) -> std::cell::RefMut<'_, Interns> {
+    pub(crate) fn interns_mut(&self) -> RefMut<'_, Interns> {
         self.interns.borrow_mut()
+    }
+
+    /// Mutable access to the per-ADT [`BoundaryKind`] cache.
+    pub(crate) fn boundary_kinds_mut(&self) -> RefMut<'_, FxHashMap<DefId, BoundaryKind>> {
+        self.boundary_kinds.borrow_mut()
     }
 
     /// Takes the unit's interns, leaving empty tables behind.

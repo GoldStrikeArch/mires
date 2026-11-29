@@ -14,10 +14,11 @@ use crate::cli::{
     check_cfg_expr, BuildCliOptions, DiscoverChunks, MessageFormat, OutputFormat, PanicMode,
     RuntimeMode,
 };
+use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata::{self, PackageContext, ResolvedConfig, SelectedTarget};
 use crate::npm::{self, NpmChunkExport, NpmPackageInput};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
-use crate::wrapper;
+use crate::wrapper::{self, WrapperConfig, WrapperMode};
 
 #[derive(Debug, Deserialize)]
 struct CargoMessage {
@@ -92,7 +93,7 @@ struct BuildJsonOutput {
 }
 
 /// Run `cargo mires build`: ensure sysroot, invoke `cargo rustc`, publish artifacts.
-pub fn run_build(opts: &BuildCliOptions) -> Result<(), String> {
+pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
     let started = Instant::now();
     let ctx = metadata::load_package_context(opts)?;
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
@@ -141,16 +142,17 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<(), String> {
                 dep_files,
                 elapsed_secs,
             };
-            let json = serde_json::to_string(&output)
-                .map_err(|err| format!("failed to serialize build JSON output: {err}"))?;
+            let json = serde_json::to_string(&output).map_err(|err| {
+                MiresError::Build(format!("failed to serialize build JSON output: {err}"))
+            })?;
             println!("{json}");
         }
     }
     Ok(())
 }
 
-/// Run `cargo mires check`: ensure sysroot, invoke `cargo check` with `MIRES_WRAPPER_MODE=check`.
-pub fn run_check(opts: &BuildCliOptions) -> Result<(), String> {
+/// Run `cargo mires check`: ensure sysroot, invoke `cargo check` with `WrapperMode::Check`.
+pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
     let ctx = metadata::load_package_context(opts)?;
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
@@ -161,12 +163,30 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<(), String> {
     })?;
 
     let wrapper_exe = env::current_exe()
-        .map_err(|err| format!("failed to locate current `cargo-mires` executable: {err}"))?;
+        .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
 
     let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
     let existing_rustflags = env::var(&rustflags_env).ok();
     let target_rustflags =
         build_target_rustflags(existing_rustflags.as_deref(), None, &ctx.config.cfgs);
+
+    let wrapper_config_json = WrapperConfig {
+        mode: WrapperMode::Check,
+        target: toolchain.target_arg.clone(),
+        target_name: toolchain.target_name.clone(),
+        is_json_target: toolchain.is_json_target,
+        sysroot: toolchain.sysroot_dir.clone(),
+        backend: PathBuf::new(),
+        producer: String::new(),
+        panic: ctx.config.panic,
+        emit_args: Vec::new(),
+        link_args: Vec::new(),
+        cfgs: ctx.config.cfgs.clone(),
+        jsc_link: PathBuf::new(),
+        record_file: None,
+        verbose: opts.verbose,
+    }
+    .to_env_json()?;
 
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{}", toolchain.channel)).arg("check");
@@ -194,25 +214,18 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<(), String> {
         .env("RUSTC_WRAPPER", &wrapper_exe)
         .env(&rustflags_env, &target_rustflags)
         .env(wrapper::ENV_WRAPPER_ACTIVE, "1")
-        .env(wrapper::ENV_MODE, "check")
-        .env(wrapper::ENV_TARGET, &toolchain.target_arg)
-        .env(wrapper::ENV_TARGET_NAME, &toolchain.target_name)
-        .env(
-            wrapper::ENV_JSON_TARGET,
-            if toolchain.is_json_target { "1" } else { "0" },
-        )
-        .env(wrapper::ENV_SYSROOT, &toolchain.sysroot_dir)
-        .env(wrapper::ENV_PANIC, ctx.config.panic.as_str())
-        .env(wrapper::ENV_CFGS, ctx.config.cfgs.join("\n"))
-        .env(wrapper::ENV_VERBOSE, if opts.verbose { "1" } else { "0" })
+        .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
     let status = cmd
         .status()
-        .map_err(|err| format!("failed to invoke `cargo check`: {err}"))?;
+        .map_err(|err| io_err("failed to invoke `cargo check`", err))?;
     if !status.success() {
-        return Err(format!("`cargo check` failed with {status}"));
+        return Err(command_failed(
+            "cargo check",
+            format!("exited with {status}"),
+        ));
     }
     Ok(())
 }
@@ -354,11 +367,10 @@ fn run_cargo_rustc(
     emit_args: &[String],
     link_args: &[String],
     record_file: &Path,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf> {
     let wrapper_exe = env::current_exe()
-        .map_err(|err| format!("failed to locate current `cargo-mires` executable: {err}"))?;
+        .map_err(|err| io_err("failed to locate current `cargo-mires` executable", err))?;
 
-    let cfgs_joined = ctx.config.cfgs.join("\n");
     let link_env_overrides = collect_link_env_overrides();
     let build_fp = compute_build_fp(toolchain, ctx.config.panic, emit_args, &ctx.config.cfgs);
     let link_fp = compute_link_fp(toolchain, link_args, &link_env_overrides);
@@ -370,6 +382,24 @@ fn run_cargo_rustc(
         Some(&build_fp),
         &ctx.config.cfgs,
     );
+
+    let wrapper_config_json = WrapperConfig {
+        mode: WrapperMode::Build,
+        target: toolchain.target_arg.clone(),
+        target_name: toolchain.target_name.clone(),
+        is_json_target: toolchain.is_json_target,
+        sysroot: toolchain.sysroot_dir.clone(),
+        backend: toolchain.dylib_path.clone(),
+        producer: toolchain.dylib_sha256.clone(),
+        panic: ctx.config.panic,
+        emit_args: emit_args.to_vec(),
+        link_args: link_args.to_vec(),
+        cfgs: ctx.config.cfgs.clone(),
+        jsc_link: toolchain.jsc_link_path.clone(),
+        record_file: Some(record_file.to_path_buf()),
+        verbose: opts.verbose,
+    }
+    .to_env_json()?;
 
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{}", toolchain.channel)).arg("rustc");
@@ -402,42 +432,29 @@ fn run_cargo_rustc(
         .env("RUSTC_WRAPPER", &wrapper_exe)
         .env(&rustflags_env, &target_rustflags)
         .env(wrapper::ENV_WRAPPER_ACTIVE, "1")
-        .env(wrapper::ENV_MODE, "build")
-        .env(wrapper::ENV_TARGET, &toolchain.target_arg)
-        .env(wrapper::ENV_TARGET_NAME, &toolchain.target_name)
-        .env(
-            wrapper::ENV_JSON_TARGET,
-            if toolchain.is_json_target { "1" } else { "0" },
-        )
-        .env(wrapper::ENV_SYSROOT, &toolchain.sysroot_dir)
-        .env(wrapper::ENV_BACKEND, &toolchain.dylib_path)
-        .env(wrapper::ENV_PRODUCER, &toolchain.dylib_sha256)
-        .env(wrapper::ENV_PANIC, ctx.config.panic.as_str())
-        .env(wrapper::ENV_EMIT_ARGS, emit_args.join("\n"))
-        .env(wrapper::ENV_LINK_ARGS, link_args.join("\n"))
-        .env(wrapper::ENV_CFGS, &cfgs_joined)
-        .env(wrapper::ENV_JSC_LINK, &toolchain.jsc_link_path)
-        .env(wrapper::ENV_RECORD_FILE, record_file)
-        .env(wrapper::ENV_VERBOSE, if opts.verbose { "1" } else { "0" })
+        .env(wrapper::ENV_WRAPPER_CONFIG, &wrapper_config_json)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
 
     let output = cmd
         .output()
-        .map_err(|err| format!("failed to invoke `cargo rustc`: {err}"))?;
+        .map_err(|err| io_err("failed to invoke `cargo rustc`", err))?;
 
     if !output.status.success() {
         let _ = fs::remove_file(record_file);
-        return Err(format!("`cargo rustc` failed with {}", output.status));
+        return Err(command_failed(
+            "cargo rustc",
+            format!("exited with {}", output.status),
+        ));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     extract_artifact_from_cargo_messages(&stdout, &ctx.package.id, &ctx.target).ok_or_else(|| {
-        format!(
+        MiresError::Build(format!(
             "`cargo rustc` succeeded but no program artifact was reported for `{}` ({})",
             ctx.package.name,
             ctx.target.name()
-        )
+        ))
     })
 }
 
@@ -525,12 +542,12 @@ fn publish_artifacts(
     toolchain: &ToolchainInfo,
     artifact_path: &Path,
     recorded_raw: Option<&Path>,
-) -> Result<PublishedArtifacts, String> {
+) -> Result<PublishedArtifacts> {
     let out_dir = &ctx.config.out_dir;
     fs::create_dir_all(out_dir).map_err(|err| {
-        format!(
-            "failed to create output directory `{}`: {err}",
-            out_dir.display()
+        io_err(
+            format!("failed to create output directory `{}`", out_dir.display()),
+            err,
         )
     })?;
 
@@ -538,10 +555,10 @@ fn publish_artifacts(
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or_else(|| {
-            format!(
+            MiresError::Build(format!(
                 "artifact path `{}` has no valid UTF-8 file stem",
                 artifact_path.display()
-            )
+            ))
         })?;
     let out_js_name = format!("{stem}.{}", ctx.config.format.extension());
     let out_map_name = format!("{out_js_name}.map");
@@ -551,16 +568,16 @@ fn publish_artifacts(
     };
 
     let js_bytes = fs::read(artifact_path)
-        .map_err(|err| format!("failed to read `{}`: {err}", artifact_path.display()))?;
+        .map_err(|err| io_err(format!("failed to read `{}`", artifact_path.display()), err))?;
     let raw_artifact = locate_raw_artifact(artifact_path, recorded_raw, &js_bytes);
 
     let out_js_path = out_dir.join(&out_js_name);
     let final_js_bytes = if ctx.config.source_map {
         let js_text = String::from_utf8(js_bytes).map_err(|err| {
-            format!(
+            MiresError::Build(format!(
                 "emitted JavaScript `{}` is not valid UTF-8: {err}",
                 artifact_path.display()
-            )
+            ))
         })?;
         rewrite_source_mapping_url(&js_text, &out_map_name).into_bytes()
     } else {
@@ -568,7 +585,7 @@ fn publish_artifacts(
     };
 
     fs::write(&out_js_path, &final_js_bytes)
-        .map_err(|err| format!("failed to write `{}`: {err}", out_js_path.display()))?;
+        .map_err(|err| io_err(format!("failed to write `{}`", out_js_path.display()), err))?;
 
     let mut emitted = vec![EmittedFile {
         path: out_js_path.clone(),
@@ -581,14 +598,17 @@ fn publish_artifacts(
         if let Some(src_map) = find_sidecar(&raw_artifact, artifact_path, |p| append_ext(p, ".map"))
         {
             let map_text = fs::read_to_string(&src_map).map_err(|err| {
-                format!("failed to read source map `{}`: {err}", src_map.display())
+                io_err(
+                    format!("failed to read source map `{}`", src_map.display()),
+                    err,
+                )
             })?;
             let rewritten = rewrite_source_map_file(&map_text, &out_js_name)?;
             let out_map_path = out_dir.join(&out_map_name);
             fs::write(&out_map_path, rewritten.as_bytes()).map_err(|err| {
-                format!(
-                    "failed to write source map `{}`: {err}",
-                    out_map_path.display()
+                io_err(
+                    format!("failed to write source map `{}`", out_map_path.display()),
+                    err,
                 )
             })?;
             emitted.push(EmittedFile {
@@ -607,10 +627,11 @@ fn publish_artifacts(
             find_sidecar(&raw_artifact, artifact_path, |p| p.with_extension("d.ts"))
         {
             let bytes = fs::read(&src_dts)
-                .map_err(|err| format!("failed to read `{}`: {err}", src_dts.display()))?;
+                .map_err(|err| io_err(format!("failed to read `{}`", src_dts.display()), err))?;
             let out_dts_path = out_dir.join(&out_dts_name);
-            fs::write(&out_dts_path, &bytes)
-                .map_err(|err| format!("failed to write `{}`: {err}", out_dts_path.display()))?;
+            fs::write(&out_dts_path, &bytes).map_err(|err| {
+                io_err(format!("failed to write `{}`", out_dts_path.display()), err)
+            })?;
             emitted.push(EmittedFile {
                 path: out_dts_path.clone(),
                 relative_name: out_dts_name.clone(),
@@ -628,10 +649,10 @@ fn publish_artifacts(
     if ctx.config.runtime == RuntimeMode::External {
         if let Some(shim_rel) = external_shim_relative_path(&ctx.config) {
             let manifest_path = manifest_src.as_ref().ok_or_else(|| {
-                format!(
+                MiresError::Build(format!(
                     "external runtime requested, but no artifact manifest was found beside `{}`",
                     raw_artifact.display()
-                )
+                ))
             })?;
             let minify_shim = ctx.config.profile.is_release();
             let out_shim_path = publish_external_runtime_shim(
@@ -743,7 +764,7 @@ fn publish_external_runtime_shim(
     manifest_path: &Path,
     out_dir: &Path,
     shim_rel: &str,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf> {
     let manifest_dir = manifest_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -754,14 +775,17 @@ fn publish_external_runtime_shim(
     let out_shim_path = out_dir.join(shim_rel);
     if let Some(parent) = out_shim_path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+            .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
     }
     if !same_existing_file(&staged_shim_path, &out_shim_path) {
         fs::copy(&staged_shim_path, &out_shim_path).map_err(|err| {
-            format!(
-                "failed to copy emitted runtime `{}` to `{}`: {err}",
-                staged_shim_path.display(),
-                out_shim_path.display()
+            io_err(
+                format!(
+                    "failed to copy emitted runtime `{}` to `{}`",
+                    staged_shim_path.display(),
+                    out_shim_path.display()
+                ),
+                err,
             )
         })?;
     }
@@ -772,13 +796,13 @@ fn same_existing_file(a: &Path, b: &Path) -> bool {
     b.exists() && fs::canonicalize(a).ok() == fs::canonicalize(b).ok()
 }
 
-fn emit_external_runtime(
+pub(crate) fn emit_external_runtime(
     jsc_link: &Path,
     format: OutputFormat,
     minify: bool,
     manifest_path: &Path,
     out_shim_path: &Path,
-) -> Result<(), String> {
+) -> Result<()> {
     let mut cmd = Command::new(jsc_link);
     cmd.arg("--emit-runtime");
     if format == OutputFormat::Esm {
@@ -794,21 +818,27 @@ fn emit_external_runtime(
         .stderr(Stdio::piped());
 
     let output = cmd.output().map_err(|err| {
-        format!(
-            "failed to invoke `{}` for `--emit-runtime`: {err}",
-            jsc_link.display()
+        io_err(
+            format!(
+                "failed to invoke `{}` for `--emit-runtime`",
+                jsc_link.display()
+            ),
+            err,
         )
     })?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        return Err(format!(
-            "`jsc-link --emit-runtime` failed ({}): {}",
-            output.status,
-            if stderr.is_empty() {
-                "no diagnostic output".to_owned()
-            } else {
-                stderr
-            }
+        return Err(command_failed(
+            "jsc-link --emit-runtime",
+            format!(
+                "({}) {}",
+                output.status,
+                if stderr.is_empty() {
+                    "no diagnostic output"
+                } else {
+                    &stderr
+                }
+            ),
         ));
     }
     Ok(())
@@ -820,7 +850,11 @@ fn emit_external_runtime(
 /// paths (empty, backslashes, `.`/`..`, or non-normal components) return `None` so local shim
 /// emission is cleanly skipped.
 fn external_shim_relative_path(config: &ResolvedConfig) -> Option<String> {
-    let rel = config.shim_module.strip_prefix("./")?;
+    external_shim_relative_path_str(&config.shim_module)
+}
+
+pub(crate) fn external_shim_relative_path_str(shim_module: &str) -> Option<String> {
+    let rel = shim_module.strip_prefix("./")?;
     if rel.is_empty()
         || rel.contains('\\')
         || rel
@@ -965,19 +999,23 @@ fn publish_manifest_and_chunks(
     out_dir: &Path,
     runtime_rel_name: Option<&str>,
     emitted: &mut Vec<EmittedFile>,
-) -> Result<PublishedManifest, String> {
+) -> Result<PublishedManifest> {
     let raw_bytes = fs::read(manifest_src)
-        .map_err(|err| format!("failed to read `{}`: {err}", manifest_src.display()))?;
-    let parsed: serde_json::Value = serde_json::from_slice(&raw_bytes)
-        .map_err(|err| format!("failed to parse `{}`: {err}", manifest_src.display()))?;
+        .map_err(|err| io_err(format!("failed to read `{}`", manifest_src.display()), err))?;
+    let parsed: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|err| {
+        MiresError::Build(format!(
+            "failed to parse `{}`: {err}",
+            manifest_src.display()
+        ))
+    })?;
 
     let out_manifest_name = format!("{stem}.artifacts.json");
     let out_manifest_path = out_dir.join(&out_manifest_name);
     if !same_existing_file(manifest_src, &out_manifest_path) {
         fs::write(&out_manifest_path, &raw_bytes).map_err(|err| {
-            format!(
-                "failed to write manifest `{}`: {err}",
-                out_manifest_path.display()
+            io_err(
+                format!("failed to write manifest `{}`", out_manifest_path.display()),
+                err,
             )
         })?;
     }
@@ -1039,7 +1077,7 @@ fn copy_extra_artifact(
     rel_name: &str,
     copied: &mut BTreeSet<String>,
     emitted: &mut Vec<EmittedFile>,
-) -> Result<(), String> {
+) -> Result<()> {
     if !copied.insert(rel_name.to_owned()) {
         return Ok(());
     }
@@ -1050,13 +1088,13 @@ fn copy_extra_artifact(
     let dst = out_dir.join(rel_name);
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+            .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
     }
     let bytes =
-        fs::read(&src).map_err(|err| format!("failed to read `{}`: {err}", src.display()))?;
+        fs::read(&src).map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
     if !same_existing_file(&src, &dst) {
         fs::write(&dst, &bytes)
-            .map_err(|err| format!("failed to write `{}`: {err}", dst.display()))?;
+            .map_err(|err| io_err(format!("failed to write `{}`", dst.display()), err))?;
     }
     emitted.push(EmittedFile {
         path: dst,
@@ -1172,17 +1210,20 @@ pub fn rewrite_source_mapping_url(js: &str, new_map_name: &str) -> String {
 }
 
 /// Rewrite the top-level `"file"` field in a source map JSON document to `new_js_file`.
-pub fn rewrite_source_map_file(map_json: &str, new_js_file: &str) -> Result<String, String> {
+pub fn rewrite_source_map_file(map_json: &str, new_js_file: &str) -> Result<String> {
     let mut value: serde_json::Value = serde_json::from_str(map_json)
-        .map_err(|err| format!("failed to parse source map JSON: {err}"))?;
+        .map_err(|err| MiresError::Build(format!("failed to parse source map JSON: {err}")))?;
     if let Some(obj) = value.as_object_mut() {
         obj.insert(
             "file".to_owned(),
             serde_json::Value::String(new_js_file.to_owned()),
         );
     }
-    serde_json::to_string(&value)
-        .map_err(|err| format!("failed to serialize updated source map JSON: {err}"))
+    serde_json::to_string(&value).map_err(|err| {
+        MiresError::Build(format!(
+            "failed to serialize updated source map JSON: {err}"
+        ))
+    })
 }
 
 fn target_rustflags_env_name(target_name: &str) -> String {

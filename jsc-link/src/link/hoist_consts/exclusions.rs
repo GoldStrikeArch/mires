@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{JsName, LinkItem};
 use crate::jsast::{self, Expr, Stmt, Visit};
+use crate::jslex::{self, TokenKind};
 
 use super::tag_encode::collect_boundary_exclusions;
 use super::LoweredRow;
@@ -178,87 +179,28 @@ pub(super) fn decode_js_quoted_string(text: &str, i: &mut usize) -> Option<(Stri
     Some((decoded, false))
 }
 
-fn collect_js_text_span(
-    text: &str,
-    i: &mut usize,
-    stop_on_close_brace: bool,
-    tokens: &mut BTreeSet<String>,
-    strings: &mut BTreeSet<String>,
-) {
-    let bytes = text.as_bytes();
-    let mut brace_depth = 0usize;
-    while *i < bytes.len() {
-        let b = bytes[*i];
-        if b == b'/' && bytes.get(*i + 1) == Some(&b'/') {
-            *i += 2;
-            while *i < bytes.len() && bytes[*i] != b'\n' && bytes[*i] != b'\r' {
-                *i += 1;
-            }
-        } else if b == b'/' && bytes.get(*i + 1) == Some(&b'*') {
-            *i += 2;
-            while *i + 1 < bytes.len() && !(bytes[*i] == b'*' && bytes[*i + 1] == b'/') {
-                *i += 1;
-            }
-            *i = (*i + 2).min(bytes.len());
-        } else if stop_on_close_brace && b == b'{' {
-            brace_depth += 1;
-            *i += 1;
-        } else if stop_on_close_brace && b == b'}' {
-            if brace_depth == 0 {
-                *i += 1;
-                return;
-            }
-            brace_depth -= 1;
-            *i += 1;
-        } else if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
-            let start = *i;
-            *i += 1;
-            while *i < bytes.len()
-                && (bytes[*i].is_ascii_alphanumeric() || bytes[*i] == b'_' || bytes[*i] == b'$')
-            {
-                *i += 1;
-            }
-            tokens.insert(text[start..*i].to_owned());
-        } else if b == b'"' || b == b'\'' {
-            if let Some((decoded, _)) = decode_js_quoted_string(text, i) {
-                strings.insert(decoded);
-            }
-        } else if b == b'`' {
-            *i += 1;
-            let mut decoded = String::new();
-            let mut has_interp = false;
-            while *i < bytes.len() && bytes[*i] != b'`' {
-                if bytes[*i] == b'\\' {
-                    *i += 1;
-                    decode_js_escape(text, i, &mut decoded);
-                } else if bytes[*i] == b'$' && bytes.get(*i + 1) == Some(&b'{') {
-                    has_interp = true;
-                    *i += 2;
-                    collect_js_text_span(text, i, true, tokens, strings);
-                } else if bytes[*i] < 0x80 {
-                    decoded.push(bytes[*i] as char);
-                    *i += 1;
-                } else if let Some(ch) = text[*i..].chars().next() {
-                    decoded.push(ch);
-                    *i += ch.len_utf8();
-                } else {
-                    *i += 1;
-                }
-            }
-            if !has_interp {
-                strings.insert(decoded);
-            }
-            if *i < bytes.len() {
-                *i += 1;
-            }
+fn decode_js_template_no_sub(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut i = usize::from(bytes.first() == Some(&b'`'));
+    let mut decoded = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'`' {
+            break;
+        } else if b == b'\\' {
+            i += 1;
+            decode_js_escape(raw, &mut i, &mut decoded);
         } else if b < 0x80 {
-            *i += 1;
-        } else if let Some(ch) = text[*i..].chars().next() {
-            *i += ch.len_utf8();
+            decoded.push(b as char);
+            i += 1;
+        } else if let Some(ch) = raw[i..].chars().next() {
+            decoded.push(ch);
+            i += ch.len_utf8();
         } else {
-            *i += 1;
+            i += 1;
         }
     }
+    decoded
 }
 
 pub(super) fn collect_js_text_tokens_and_strings(
@@ -266,8 +208,21 @@ pub(super) fn collect_js_text_tokens_and_strings(
     tokens: &mut BTreeSet<String>,
     strings: &mut BTreeSet<String>,
 ) {
-    let mut i = 0;
-    collect_js_text_span(text, &mut i, false, tokens, strings);
+    jslex::for_each_non_trivia_token(text, |tok, slice| match tok.kind {
+        TokenKind::Ident => {
+            tokens.insert(slice.to_owned());
+        }
+        TokenKind::String => {
+            let mut cursor = tok.start;
+            if let Some((decoded, _)) = decode_js_quoted_string(text, &mut cursor) {
+                strings.insert(decoded);
+            }
+        }
+        TokenKind::TemplateNoSub => {
+            strings.insert(decode_js_template_no_sub(slice));
+        }
+        _ => {}
+    });
 }
 
 fn collect_raw_from_stmt(

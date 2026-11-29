@@ -9,6 +9,7 @@ use std::process::Command;
 use sha2::{Digest, Sha256};
 
 use crate::cli::{PanicMode, Profile, SysrootCliOptions};
+use crate::error::{io_err, MiresError, Result};
 use crate::metadata;
 use crate::sysroot_build::{self, SysrootBuildRequest};
 use crate::toolchain::{
@@ -41,7 +42,7 @@ pub struct SysrootRequest<'a> {
 }
 
 /// Execute `cargo mires sysroot [--clean]`.
-pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<(), String> {
+pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
     let meta = if opts.profile.is_none() || opts.panic.is_none() {
         metadata::try_load_sysroot_metadata(opts.manifest_path.as_deref(), opts.package.as_deref())
     } else {
@@ -82,7 +83,7 @@ pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<(), String> {
 }
 
 /// Ensure the backend dylib, `jsc-link`, pinned nightly toolchain, and matching sysroot exist.
-pub fn ensure_sysroot(req: &SysrootRequest<'_>) -> Result<ToolchainInfo, String> {
+pub fn ensure_sysroot(req: &SysrootRequest<'_>) -> Result<ToolchainInfo> {
     match resolve_toolchain_source(req.mires_root_override)? {
         ToolchainSource::SourceCheckout(checkout_root) => {
             ensure_from_source_checkout(&checkout_root, req)
@@ -96,7 +97,7 @@ pub fn ensure_sysroot(req: &SysrootRequest<'_>) -> Result<ToolchainInfo, String>
 fn ensure_from_source_checkout(
     checkout_root: &Path,
     req: &SysrootRequest<'_>,
-) -> Result<ToolchainInfo, String> {
+) -> Result<ToolchainInfo> {
     let channel = read_pinned_channel(checkout_root);
     ensure_rustup_channel(&channel, false, req.verbose)?;
 
@@ -124,10 +125,10 @@ fn ensure_from_source_checkout(
     })?;
 
     if !sysroot_build::sysroot_has_core_libs(&sysroot_dir, &target_name) {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "sysroot build completed but expected libraries are missing under `{}`",
             sysroot_dir.display()
-        ));
+        )));
     }
 
     Ok(ToolchainInfo {
@@ -147,27 +148,27 @@ fn ensure_from_installed_bundle(
     bundle_root: &Path,
     manifest: &ToolchainManifest,
     req: &SysrootRequest<'_>,
-) -> Result<ToolchainInfo, String> {
+) -> Result<ToolchainInfo> {
     ensure_rustup_channel(&manifest.channel, false, req.verbose)?;
 
     let dylib_path = bundle_root.join(&manifest.dylib);
     if !dylib_path.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "installed toolchain at `{}` is missing backend `{}`",
             bundle_root.display(),
             manifest.dylib
-        ));
+        )));
     }
     let jsc_link_path = env::var_os("JSC_LINK_BIN")
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .unwrap_or_else(|| bundle_root.join(&manifest.jsc_link));
     if !jsc_link_path.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "installed toolchain at `{}` is missing linker `{}`",
             bundle_root.display(),
             manifest.jsc_link
-        ));
+        )));
     }
 
     let dylib_sha256 = sha256_file(&dylib_path)?;
@@ -212,12 +213,12 @@ fn ensure_from_installed_bundle(
             .keys()
             .map(String::as_str)
             .collect();
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "installed toolchain at `{}` has no prebuilt sysroot for `{profile_key}` \
              (bundled: [{}]) and does not include sysroot sources for on-demand rebuilds",
             bundle_root.display(),
             available.join(", ")
-        ));
+        )));
     }
 
     let emit_args = format!("js-profile={}", req.profile.as_str());
@@ -257,18 +258,18 @@ fn ensure_from_installed_bundle(
         reason = "kept as public discovery helper for tests and callers"
     )
 )]
-pub fn locate_mires_root(cli_override: Option<&Path>) -> Result<PathBuf, String> {
+pub fn locate_mires_root(cli_override: Option<&Path>) -> Result<PathBuf> {
     toolchain::resolve_toolchain_source(cli_override).map(|source| source.root().to_path_buf())
 }
 
-fn resolve_target(spec_path: &Path, panic: PanicMode) -> Result<(String, String, bool), String> {
+fn resolve_target(spec_path: &Path, panic: PanicMode) -> Result<(String, String, bool)> {
     match panic {
         PanicMode::Unwind => {
             if !spec_path.is_file() {
-                return Err(format!(
+                return Err(MiresError::Toolchain(format!(
                     "unwind target spec not found at `{}`",
                     spec_path.display()
-                ));
+                )));
             }
             let canonical = fs::canonicalize(spec_path).unwrap_or_else(|_| spec_path.to_path_buf());
             Ok((
@@ -309,12 +310,20 @@ pub fn parse_pinned_channel(toml_text: &str) -> String {
 }
 
 /// Compute lowercase hex SHA-256 of a file on disk.
-pub fn sha256_file(path: &Path) -> Result<String, String> {
-    let mut file = File::open(path)
-        .map_err(|err| format!("failed to open `{}` for hashing: {err}", path.display()))?;
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path).map_err(|err| {
+        io_err(
+            format!("failed to open `{}` for hashing", path.display()),
+            err,
+        )
+    })?;
     let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher)
-        .map_err(|err| format!("failed to read `{}` for hashing: {err}", path.display()))?;
+    io::copy(&mut file, &mut hasher).map_err(|err| {
+        io_err(
+            format!("failed to read `{}` for hashing", path.display()),
+            err,
+        )
+    })?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -325,6 +334,7 @@ pub fn scrub_cargo_env(cmd: &mut Command) {
         if name.starts_with("CARGO")
             || name.starts_with("MIRES_WRAPPER_")
             || name == "MIRES_RUSTC_WRAPPER"
+            || name == "MIRES_LINK_WRAPPER"
             || name == "RUSTC"
             || name == "RUSTC_WRAPPER"
             || name == "RUSTC_WORKSPACE_WRAPPER"

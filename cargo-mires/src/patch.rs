@@ -6,6 +6,8 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::error::{io_err, MiresError, Result};
+
 /// A single parsed file-level patch inside a unified diff.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FilePatch {
@@ -49,7 +51,7 @@ enum LastLineKind {
 /// Skips leading prose comments, `diff ...` headers, `index ...` lines, and
 /// stray un-paired `---` lines (such as a duplicated `--- a/...` before
 /// `--- a/...` + `+++ b/...`).
-pub fn parse_unified_diff_p1(patch_text: &str) -> Result<Vec<FilePatch>, String> {
+pub fn parse_unified_diff_p1(patch_text: &str) -> Result<Vec<FilePatch>> {
     let raw_lines: Vec<&str> = patch_text
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
@@ -67,10 +69,10 @@ pub fn parse_unified_diff_p1(patch_text: &str) -> Result<Vec<FilePatch>, String>
                 let old_path = parse_header_path_p1(old_raw)?;
                 let new_path = parse_header_path_p1(new_raw)?;
                 if old_path.is_none() && new_path.is_none() {
-                    return Err(format!(
+                    return Err(MiresError::Patch(format!(
                         "invalid patch header at line {}: both paths are /dev/null",
                         index + 1
-                    ));
+                    )));
                 }
                 index += 2;
 
@@ -91,10 +93,10 @@ pub fn parse_unified_diff_p1(patch_text: &str) -> Result<Vec<FilePatch>, String>
                 }
 
                 if hunks.is_empty() {
-                    return Err(format!(
+                    return Err(MiresError::Patch(format!(
                         "patch header for `{}` has no hunks",
                         display_target(old_path.as_deref(), new_path.as_deref())
-                    ));
+                    )));
                 }
 
                 files.push(FilePatch {
@@ -109,14 +111,16 @@ pub fn parse_unified_diff_p1(patch_text: &str) -> Result<Vec<FilePatch>, String>
     }
 
     if files.is_empty() {
-        return Err("no unified diff headers (`---` / `+++`) found in patch".to_owned());
+        return Err(MiresError::Patch(
+            "no unified diff headers (`---` / `+++`) found in patch".to_owned(),
+        ));
     }
 
     Ok(files)
 }
 
 /// Parse and apply a unified diff with `-p1` rooted at `root`.
-pub fn apply_patch_p1(root: &Path, patch_text: &str) -> Result<(), String> {
+pub fn apply_patch_p1(root: &Path, patch_text: &str) -> Result<()> {
     let file_patches = parse_unified_diff_p1(patch_text)?;
     for file_patch in &file_patches {
         apply_file_patch(root, file_patch)?;
@@ -139,7 +143,7 @@ fn is_file_boundary(lines: &[&str], index: usize) -> bool {
     false
 }
 
-fn parse_header_path_p1(raw: &str) -> Result<Option<PathBuf>, String> {
+fn parse_header_path_p1(raw: &str) -> Result<Option<PathBuf>> {
     // Strip optional tab-separated timestamp (`a/foo.rs\t2026-07-29 06:36:18`).
     let path_part = raw.split('\t').next().unwrap_or(raw).trim();
     if path_part == "/dev/null" {
@@ -156,16 +160,16 @@ fn parse_header_path_p1(raw: &str) -> Result<Option<PathBuf>, String> {
     let stripped = match unquoted.find('/') {
         Some(pos) => unquoted[pos + 1..].trim_start_matches('/'),
         None => {
-            return Err(format!(
+            return Err(MiresError::Patch(format!(
                 "patch path `{unquoted}` has fewer than 2 path components for `-p1`"
-            ));
+            )));
         }
     };
 
     if stripped.is_empty() {
-        return Err(format!(
+        return Err(MiresError::Patch(format!(
             "patch path `{unquoted}` is empty after `-p1` stripping"
-        ));
+        )));
     }
 
     let rel = PathBuf::from(stripped);
@@ -173,28 +177,28 @@ fn parse_header_path_p1(raw: &str) -> Result<Option<PathBuf>, String> {
     Ok(Some(rel))
 }
 
-fn validate_relative_path(path: &Path) -> Result<(), String> {
+fn validate_relative_path(path: &Path) -> Result<()> {
     if path.is_absolute() {
-        return Err(format!(
+        return Err(MiresError::Patch(format!(
             "patch target `{}` must be a relative path",
             path.display()
-        ));
+        )));
     }
     for component in path.components() {
         match component {
             Component::Normal(_) | Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!(
+                return Err(MiresError::Patch(format!(
                     "unsafe path traversal component in patch target `{}`",
                     path.display()
-                ));
+                )));
             }
         }
     }
     Ok(())
 }
 
-fn parse_hunk(lines: &[&str], start_index: usize) -> Result<(Hunk, usize), String> {
+fn parse_hunk(lines: &[&str], start_index: usize) -> Result<(Hunk, usize)> {
     let header = lines[start_index];
     let (old_start, old_count, new_start, new_count) = parse_hunk_header(header, start_index + 1)?;
 
@@ -208,9 +212,9 @@ fn parse_hunk(lines: &[&str], start_index: usize) -> Result<(Hunk, usize), Strin
 
     while old_seen < old_count || new_seen < new_count {
         let Some(&line) = lines.get(index) else {
-            return Err(format!(
+            return Err(MiresError::Patch(format!(
                 "unexpected EOF inside hunk `{header}` (expected -{old_count}/+{new_count}, got -{old_seen}/+{new_seen})"
-            ));
+            )));
         };
 
         if line.starts_with("\\ ") {
@@ -239,18 +243,18 @@ fn parse_hunk(lines: &[&str], start_index: usize) -> Result<(Hunk, usize), Strin
             new_seen += 1;
             last_kind = LastLineKind::Context;
         } else {
-            return Err(format!(
+            return Err(MiresError::Patch(format!(
                 "unexpected line inside hunk `{header}` at line {}: `{line}`",
                 index + 1
-            ));
+            )));
         }
         index += 1;
     }
 
     if old_seen != old_count || new_seen != new_count {
-        return Err(format!(
+        return Err(MiresError::Patch(format!(
             "hunk line count mismatch in `{header}`: expected -{old_count}/+{new_count}, got -{old_seen}/+{new_seen}"
-        ));
+        )));
     }
 
     // Consume trailing `\ No newline at end of file` marker immediately after hunk body.
@@ -285,29 +289,33 @@ fn mark_no_newline(kind: LastLineKind, old_no_newline: &mut bool, new_no_newline
     }
 }
 
-fn parse_hunk_header(
-    header: &str,
-    line_num: usize,
-) -> Result<(usize, usize, usize, usize), String> {
-    let rest = header
-        .strip_prefix("@@ ")
-        .ok_or_else(|| format!("invalid hunk header at line {line_num}: `{header}`"))?;
-    let ranges = rest
-        .split(" @@")
-        .next()
-        .ok_or_else(|| format!("missing closing `@@` in hunk header at line {line_num}"))?;
+fn parse_hunk_header(header: &str, line_num: usize) -> Result<(usize, usize, usize, usize)> {
+    let rest = header.strip_prefix("@@ ").ok_or_else(|| {
+        MiresError::Patch(format!(
+            "invalid hunk header at line {line_num}: `{header}`"
+        ))
+    })?;
+    let ranges = rest.split(" @@").next().ok_or_else(|| {
+        MiresError::Patch(format!(
+            "missing closing `@@` in hunk header at line {line_num}"
+        ))
+    })?;
     let mut parts = ranges.split_whitespace();
     let old_part = parts
         .next()
         .and_then(|s| s.strip_prefix('-'))
         .ok_or_else(|| {
-            format!("missing old range in hunk header at line {line_num}: `{header}`")
+            MiresError::Patch(format!(
+                "missing old range in hunk header at line {line_num}: `{header}`"
+            ))
         })?;
     let new_part = parts
         .next()
         .and_then(|s| s.strip_prefix('+'))
         .ok_or_else(|| {
-            format!("missing new range in hunk header at line {line_num}: `{header}`")
+            MiresError::Patch(format!(
+                "missing new range in hunk header at line {line_num}: `{header}`"
+            ))
         })?;
 
     let (old_start, old_count) = parse_range(old_part, line_num)?;
@@ -315,41 +323,47 @@ fn parse_hunk_header(
     Ok((old_start, old_count, new_start, new_count))
 }
 
-fn parse_range(spec: &str, line_num: usize) -> Result<(usize, usize), String> {
+fn parse_range(spec: &str, line_num: usize) -> Result<(usize, usize)> {
     match spec.split_once(',') {
         Some((start_s, count_s)) => {
             let start = start_s.parse::<usize>().map_err(|err| {
-                format!("invalid hunk start `{start_s}` at line {line_num}: {err}")
+                MiresError::Patch(format!(
+                    "invalid hunk start `{start_s}` at line {line_num}: {err}"
+                ))
             })?;
             let count = count_s.parse::<usize>().map_err(|err| {
-                format!("invalid hunk count `{count_s}` at line {line_num}: {err}")
+                MiresError::Patch(format!(
+                    "invalid hunk count `{count_s}` at line {line_num}: {err}"
+                ))
             })?;
             Ok((start, count))
         }
         None => {
-            let start = spec
-                .parse::<usize>()
-                .map_err(|err| format!("invalid hunk line `{spec}` at line {line_num}: {err}"))?;
+            let start = spec.parse::<usize>().map_err(|err| {
+                MiresError::Patch(format!(
+                    "invalid hunk line `{spec}` at line {line_num}: {err}"
+                ))
+            })?;
             Ok((start, 1))
         }
     }
 }
 
-fn apply_file_patch(root: &Path, patch: &FilePatch) -> Result<(), String> {
+fn apply_file_patch(root: &Path, patch: &FilePatch) -> Result<()> {
     let rel_target = patch
         .new_path
         .as_deref()
         .or(patch.old_path.as_deref())
-        .ok_or_else(|| "file patch has no target path".to_owned())?;
+        .ok_or_else(|| MiresError::Patch("file patch has no target path".to_owned()))?;
     let full_path = root.join(rel_target);
 
     let (mut lines, mut trailing_newline) = if patch.old_path.is_none() {
         (Vec::new(), false)
     } else {
         let original = fs::read_to_string(&full_path).map_err(|err| {
-            format!(
-                "failed to read `{}` for patching: {err}",
-                full_path.display()
+            io_err(
+                format!("failed to read `{}` for patching", full_path.display()),
+                err,
             )
         })?;
         split_content_lines(&original)
@@ -369,20 +383,25 @@ fn apply_file_patch(root: &Path, patch: &FilePatch) -> Result<(), String> {
 
     if patch.new_path.is_none() {
         if full_path.exists() {
-            fs::remove_file(&full_path)
-                .map_err(|err| format!("failed to remove `{}`: {err}", full_path.display()))?;
+            fs::remove_file(&full_path).map_err(|err| {
+                io_err(format!("failed to remove `{}`", full_path.display()), err)
+            })?;
         }
         return Ok(());
     }
 
     if let Some(parent) = full_path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create `{}`: {err}", parent.display()))?;
+            .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
     }
 
     let output = join_content_lines(&lines, trailing_newline);
-    fs::write(&full_path, output.as_bytes())
-        .map_err(|err| format!("failed to write patched `{}`: {err}", full_path.display()))?;
+    fs::write(&full_path, output.as_bytes()).map_err(|err| {
+        io_err(
+            format!("failed to write patched `{}`", full_path.display()),
+            err,
+        )
+    })?;
     Ok(())
 }
 
@@ -417,7 +436,7 @@ fn apply_hunk(
     hunk: &Hunk,
     target_path: &Path,
     hunk_number: usize,
-) -> Result<(), String> {
+) -> Result<()> {
     let old_lines: Vec<&str> = hunk
         .lines
         .iter()
@@ -487,14 +506,14 @@ fn apply_hunk(
         }
     }
 
-    Err(format!(
+    Err(MiresError::Patch(format!(
         "hunk #{hunk_number} (@@ -{},{} +{},{} @@) failed to apply to `{}`",
         hunk.old_start,
         hunk.old_count,
         hunk.new_start,
         hunk.new_count,
         target_path.display()
-    ))
+    )))
 }
 
 fn update_trailing_newline(

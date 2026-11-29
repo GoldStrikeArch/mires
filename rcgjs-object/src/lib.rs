@@ -53,6 +53,7 @@ pub mod index_vec;
 pub mod item;
 pub mod jir;
 pub mod jsast;
+pub mod jslex;
 pub mod lane_report;
 pub mod manifest;
 pub mod minify;

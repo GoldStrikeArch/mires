@@ -41,12 +41,10 @@
 //! * an identifier directly after a `.` is a property, and properties are a different namespace —
 //!   the same structural argument `jsast::visit_idents` already relies on.
 //!
-//! The scanner needs no more than that because the text is nearly all this backend's own printer
-//! output, which has no regular expression literals, no template literals, no single quoted strings
-//! and no block comments. The exception is a `js!{}` block, which is verbatim JavaScript and may
-//! hold all four. A name inside one is substituted only if it spells an item exactly, and an item
-//! name carries a `$h` hash infix or is `$a` from the pass itself, so a block would have to spell
-//! one to be touched.
+//! The scanner is [`crate::jslex::Lexer`], which handles the full ES2018+ lexical grammar —
+//! single- and double-quoted strings, template literals (descending into `${...}` expressions),
+//! line and block comments, regular expression literals, and numeric/BigInt literals — so verbatim
+//! JavaScript in `js!{}` blocks is lexed with the same accuracy as printer output.
 //!
 //! # The allocator
 //!
@@ -79,6 +77,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{ItemMap, JsItem, LinkItem};
 use crate::jsast::{self, Expr, Stmt};
+use crate::jslex;
 
 /// Globals the emitted JavaScript reads. A generated name is never one of these.
 ///
@@ -718,11 +717,8 @@ fn renamed_column(line: u32, original: u32, replacements: &[Replacement]) -> u32
 
 /// Calls `f` with the byte offset and text of every identifier in *code* position.
 ///
-/// Not a JavaScript lexer: a scanner for the subset this backend's printer emits, which has no
-/// regular expression literals, no template literals, no single quoted strings and no block
-/// comments. It skips double quoted strings and `//` comments, consumes numeric literals whole (so
-/// that the `x` of `0x1f` and the `n` of `1n` are not read as names), and passes over an identifier
-/// that directly follows a `.`, which is a property and so a different namespace.
+/// Built on [`jslex::Lexer`], skipping string literals, static template text, comments, regex
+/// literals, numeric/BigInt literals, property accesses (`.prop` / `?.prop`), and object keys.
 pub fn for_each_ident<'a>(text: &'a str, mut f: impl FnMut(usize, &'a str)) {
     for_each_ident_kind(text, |at, ident, kind| {
         if kind == IdentKind::Code {
@@ -749,72 +745,31 @@ enum IdentKind {
 /// only ever costs a name its rename, never its meaning, so the ambiguity is resolved towards
 /// calling it a property.
 fn for_each_ident_kind<'a>(text: &'a str, mut f: impl FnMut(usize, &'a str, IdentKind)) {
-    let bytes = text.as_bytes();
-    let start = |c: u8| c.is_ascii_alphabetic() || c == b'_' || c == b'$';
-    let part = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
-    // The last character that was not whitespace, which is what says whether a name before a `:`
-    // opens an object entry.
-    let mut previous = 0u8;
-
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'"' => {
-                previous = b'"';
-                i += 1;
-                while i < bytes.len() {
-                    match bytes[i] {
-                        b'\\' => i += 2,
-                        b'"' => {
-                            i += 1;
-                            break;
-                        }
-                        _ => i += 1,
-                    }
-                }
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            c if start(c) => {
-                let mut end = i;
-                while end < bytes.len() && part(bytes[end]) {
-                    end += 1;
-                }
-                // The next character that is not a space, which tells a key from a plain name.
-                let mut after = end;
-                while after < bytes.len() && (bytes[after] == b' ' || bytes[after] == b'\n') {
-                    after += 1;
-                }
-                let is_read = i > 0 && bytes[i - 1] == b'.';
-                let is_key = bytes.get(after) == Some(&b':')
-                    && bytes.get(after + 1) != Some(&b':')
-                    && matches!(previous, b'{' | b',');
-                let kind = if is_read || is_key {
-                    IdentKind::Property
-                } else {
-                    IdentKind::Code
-                };
-                f(i, &text[i..end], kind);
-                previous = bytes[end - 1];
-                i = end;
-            }
-            // A numeric literal, taken whole: its tail can hold letters (`0x1f`, `1n`, `1e3`).
-            c if c.is_ascii_digit() => {
-                i += 1;
-                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
-                    i += 1;
-                }
-                previous = bytes[i - 1];
-            }
-            b' ' | b'\n' | b'\t' | b'\r' => i += 1,
-            other => {
-                previous = other;
-                i += 1;
-            }
+    let mut prev: Option<jslex::Token> = None;
+    let mut tokens = jslex::Lexer::new(text)
+        .filter(|tok| !tok.is_trivia())
+        .peekable();
+    while let Some(tok) = tokens.next() {
+        if tok.kind == jslex::TokenKind::Ident {
+            let prev_is_punct = prev.is_some_and(|p| p.kind == jslex::TokenKind::Punct);
+            let prev_text = prev.map(|p| p.text(text));
+            let next = tokens.peek().copied();
+            let is_read = prev_is_punct && matches!(prev_text, Some("." | "?."));
+            let is_key = prev_is_punct
+                && matches!(prev_text, Some("{" | ","))
+                && next.is_some_and(|n| {
+                    n.kind == jslex::TokenKind::Punct
+                        && n.text(text) == ":"
+                        && text.as_bytes().get(n.end) != Some(&b':')
+                });
+            let kind = if is_read || is_key {
+                IdentKind::Property
+            } else {
+                IdentKind::Code
+            };
+            f(tok.start, tok.text(text), kind);
         }
+        prev = Some(tok);
     }
 }
 

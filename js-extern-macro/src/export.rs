@@ -3,9 +3,12 @@
 
 use std::collections::BTreeSet;
 
+#[cfg(test)]
+pub(crate) use mires_marker_abi::export::JS_RESERVED_WORDS;
 use mires_marker_abi::export::{
-    encode_class_export, encode_export_fields, encode_export_section, is_valid_chunk_name,
-    ChunkRole, ClassExportOp, EXPORT_FIELDS_CONST_NAME, EXPORT_MARSHAL_SECTION, EXPORT_OUT_SECTION,
+    encode_class_export, encode_export_fields, encode_export_section, is_js_reserved_word,
+    is_valid_chunk_name, ChunkRole, ClassExportOp, EXPORT_FIELDS_CONST_NAME,
+    EXPORT_MARSHAL_SECTION, EXPORT_OUT_SECTION,
 };
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
@@ -19,56 +22,6 @@ use syn::{
 };
 
 use crate::is_js_ident;
-
-/// ECMAScript strict-mode reserved words (sorted for binary search).
-pub(crate) const JS_RESERVED_WORDS: &[&str] = &[
-    "await",
-    "break",
-    "case",
-    "catch",
-    "class",
-    "const",
-    "continue",
-    "debugger",
-    "default",
-    "delete",
-    "do",
-    "else",
-    "enum",
-    "export",
-    "extends",
-    "false",
-    "finally",
-    "for",
-    "function",
-    "if",
-    "implements",
-    "import",
-    "in",
-    "instanceof",
-    "interface",
-    "let",
-    "new",
-    "null",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "return",
-    "static",
-    "super",
-    "switch",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typeof",
-    "var",
-    "void",
-    "while",
-    "with",
-    "yield",
-];
 
 /// Case-conversion rule accepted by `#[js_export(rename_all = "..")]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -603,11 +556,6 @@ fn validate_js_method_ident(name: &str, span: Span) -> syn::Result<()> {
     Ok(())
 }
 
-/// Whether `name` is an ECMAScript strict-mode reserved word.
-fn is_js_reserved_word(name: &str) -> bool {
-    JS_RESERVED_WORDS.binary_search(&name).is_ok()
-}
-
 /// Entry point for `#[js_export]` supporting `fn`, `async fn`, `struct`, `enum`, and inherent `impl`.
 pub(crate) fn expand_export(attr: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     let args: ExportAttr = syn::parse2(attr)?;
@@ -625,7 +573,7 @@ pub(crate) fn expand_export(attr: TokenStream, item: TokenStream) -> syn::Result
 }
 
 /// Resolves the hidden `__export` runtime support module path.
-fn rt_support_path(crate_path: Option<&Path>) -> TokenStream {
+pub(crate) fn rt_support_path(crate_path: Option<&Path>) -> TokenStream {
     match crate_path {
         Some(path) => quote! { #path::__export },
         None => quote! { ::mires::__export },
@@ -668,7 +616,7 @@ enum ParamMode {
 }
 
 /// Unwraps any invisible proc-macro `Type::Group` delimiters around `ty`.
-fn unwrap_type_group(mut ty: &Type) -> &Type {
+pub(crate) fn unwrap_type_group(mut ty: &Type) -> &Type {
     while let Type::Group(group) = ty {
         ty = &group.elem;
     }

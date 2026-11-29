@@ -14,6 +14,8 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
+use crate::error::{io_err, MiresError, Result};
+
 const BLOCK_SIZE: usize = 512;
 const COPY_BUF_SIZE: usize = 64 * 1024;
 
@@ -22,17 +24,20 @@ const COPY_BUF_SIZE: usize = 64 * 1024;
 /// Entries are written in deterministic sorted POSIX path order with relative
 /// paths rooted inside `src_dir`. Paths > 100 bytes or non-ASCII use POSIX PAX
 /// `'x'` extended headers.
-pub fn create_tar_gz(src_dir: &Path, archive_path: &Path) -> Result<(), String> {
+pub fn create_tar_gz(src_dir: &Path, archive_path: &Path) -> Result<()> {
     if !src_dir.is_dir() {
-        return Err(format!(
+        return Err(MiresError::Archive(format!(
             "cannot archive `{}`: directory does not exist",
             src_dir.display()
-        ));
+        )));
     }
     if let Some(parent) = archive_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|err| {
-                format!("failed to create directory `{}`: {err}", parent.display())
+                io_err(
+                    format!("failed to create directory `{}`", parent.display()),
+                    err,
+                )
             })?;
         }
     }
@@ -41,8 +46,12 @@ pub fn create_tar_gz(src_dir: &Path, archive_path: &Path) -> Result<(), String> 
     collect_entries(src_dir, Path::new(""), &mut entries)?;
     entries.sort_by(|a, b| a.rel_posix.cmp(&b.rel_posix));
 
-    let file = File::create(archive_path)
-        .map_err(|err| format!("failed to create `{}`: {err}", archive_path.display()))?;
+    let file = File::create(archive_path).map_err(|err| {
+        io_err(
+            format!("failed to create `{}`", archive_path.display()),
+            err,
+        )
+    })?;
     let gz = GzEncoder::new(BufWriter::new(file), Compression::default());
     let mut writer = TarWriter { inner: gz };
 
@@ -56,9 +65,9 @@ pub fn create_tar_gz(src_dir: &Path, archive_path: &Path) -> Result<(), String> 
     }
 
     writer.finish().map_err(|err| {
-        format!(
-            "failed to finalize archive `{}`: {err}",
-            archive_path.display()
+        io_err(
+            format!("failed to finalize archive `{}`", archive_path.display()),
+            err,
         )
     })
 }
@@ -67,12 +76,16 @@ pub fn create_tar_gz(src_dir: &Path, archive_path: &Path) -> Result<(), String> 
 ///
 /// Rejects corrupted checksums, absolute paths, `..` traversal components, and
 /// symlinks or hardlinks pointing outside `dest_dir`.
-pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
-    let file = File::open(archive_path)
-        .map_err(|err| format!("failed to open archive `{}`: {err}", archive_path.display()))?;
+pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    let file = File::open(archive_path).map_err(|err| {
+        io_err(
+            format!("failed to open archive `{}`", archive_path.display()),
+            err,
+        )
+    })?;
     let mut reader = BufReader::new(GzDecoder::new(BufReader::new(file)));
     fs::create_dir_all(dest_dir)
-        .map_err(|err| format!("failed to create `{}`: {err}", dest_dir.display()))?;
+        .map_err(|err| io_err(format!("failed to create `{}`", dest_dir.display()), err))?;
 
     let mut global_pax: BTreeMap<String, String> = BTreeMap::new();
     let mut next_pax: BTreeMap<String, String> = BTreeMap::new();
@@ -130,7 +143,7 @@ pub fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> Result<(), String
             .or_else(|| global_pax.get("size").cloned())
             .map(|s| {
                 s.parse::<u64>()
-                    .map_err(|err| format!("invalid PAX size `{s}`: {err}"))
+                    .map_err(|err| MiresError::Archive(format!("invalid PAX size `{s}`: {err}")))
             })
             .transpose()?
             .unwrap_or(header.size);
@@ -158,18 +171,18 @@ struct WalkEntry {
     size: u64,
 }
 
-fn collect_entries(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<(), String> {
+fn collect_entries(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<()> {
     let dir = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
         root.join(rel)
     };
     let entries = fs::read_dir(&dir)
-        .map_err(|err| format!("failed to read directory `{}`: {err}", dir.display()))?;
+        .map_err(|err| io_err(format!("failed to read directory `{}`", dir.display()), err))?;
 
     let mut children: Vec<PathBuf> = entries
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("failed to iterate `{}`: {err}", dir.display()))?
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|err| io_err(format!("failed to iterate `{}`", dir.display()), err))?
         .into_iter()
         .map(|entry| entry.path())
         .collect();
@@ -181,7 +194,7 @@ fn collect_entries(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<
         };
         let child_rel = rel.join(name);
         let meta = fs::symlink_metadata(&full_path)
-            .map_err(|err| format!("failed to stat `{}`: {err}", full_path.display()))?;
+            .map_err(|err| io_err(format!("failed to stat `{}`", full_path.display()), err))?;
         let rel_posix = path_to_posix(&child_rel)?;
 
         if meta.file_type().is_dir() {
@@ -204,9 +217,12 @@ fn collect_entries(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<
         } else if meta.file_type().is_symlink() {
             // Follow symlink to regular file/dir if it stays within `root`, else skip.
             let target_meta = fs::metadata(&full_path).map_err(|err| {
-                format!(
-                    "failed to follow symlink `{}` while archiving: {err}",
-                    full_path.display()
+                io_err(
+                    format!(
+                        "failed to follow symlink `{}` while archiving",
+                        full_path.display()
+                    ),
+                    err,
                 )
             })?;
             if target_meta.is_file() {
@@ -232,22 +248,22 @@ fn collect_entries(root: &Path, rel: &Path, out: &mut Vec<WalkEntry>) -> Result<
     Ok(())
 }
 
-fn path_to_posix(path: &Path) -> Result<String, String> {
+fn path_to_posix(path: &Path) -> Result<String> {
     let mut parts = Vec::new();
     for component in path.components() {
         match component {
             Component::Normal(os) => {
-                let s = os
-                    .to_str()
-                    .ok_or_else(|| format!("non-UTF-8 path component in `{}`", path.display()))?;
+                let s = os.to_str().ok_or_else(|| {
+                    MiresError::Archive(format!("non-UTF-8 path component in `{}`", path.display()))
+                })?;
                 parts.push(s);
             }
             Component::CurDir => {}
             _ => {
-                return Err(format!(
+                return Err(MiresError::Archive(format!(
                     "unexpected non-relative path `{}` while archiving",
                     path.display()
-                ));
+                )));
             }
         }
     }
@@ -279,13 +295,7 @@ struct TarWriter<W: Write> {
 }
 
 impl<W: Write> TarWriter<W> {
-    fn write_header(
-        &mut self,
-        path: &str,
-        mode: u32,
-        size: u64,
-        typeflag: u8,
-    ) -> Result<(), String> {
+    fn write_header(&mut self, path: &str, mode: u32, size: u64, typeflag: u8) -> Result<()> {
         let needs_pax = path.len() > 100 || !path.is_ascii() || size >= (1u64 << 33);
         if needs_pax {
             let mut pax = Vec::new();
@@ -318,13 +328,13 @@ impl<W: Write> TarWriter<W> {
         full_path: &Path,
         mode: u32,
         size: u64,
-    ) -> Result<(), String> {
+    ) -> Result<()> {
         self.write_header(rel_posix, mode, size, b'0')?;
 
         let mut src = File::open(full_path).map_err(|err| {
-            format!(
-                "failed to open `{}` for archiving: {err}",
-                full_path.display()
+            io_err(
+                format!("failed to open `{}` for archiving", full_path.display()),
+                err,
             )
         })?;
         let mut buf = [0u8; COPY_BUF_SIZE];
@@ -333,12 +343,12 @@ impl<W: Write> TarWriter<W> {
             let to_read = (remaining as usize).min(buf.len());
             let n = src
                 .read(&mut buf[..to_read])
-                .map_err(|err| format!("failed to read `{}`: {err}", full_path.display()))?;
+                .map_err(|err| io_err(format!("failed to read `{}`", full_path.display()), err))?;
             if n == 0 {
-                return Err(format!(
+                return Err(MiresError::Archive(format!(
                     "file `{}` shrank while archiving",
                     full_path.display()
-                ));
+                )));
             }
             self.write_all_bytes(&buf[..n])?;
             remaining -= n as u64;
@@ -346,7 +356,7 @@ impl<W: Write> TarWriter<W> {
         self.write_padding(size)
     }
 
-    fn write_padding(&mut self, size: u64) -> Result<(), String> {
+    fn write_padding(&mut self, size: u64) -> Result<()> {
         let rem = (size % BLOCK_SIZE as u64) as usize;
         if rem != 0 {
             let pad = [0u8; BLOCK_SIZE];
@@ -355,10 +365,10 @@ impl<W: Write> TarWriter<W> {
         Ok(())
     }
 
-    fn write_all_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+    fn write_all_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.inner
             .write_all(bytes)
-            .map_err(|err| format!("failed to write tar data: {err}"))
+            .map_err(|err| io_err("failed to write tar data", err))
     }
 
     fn finish(mut self) -> io::Result<()> {
@@ -454,24 +464,24 @@ struct ParsedHeader {
     linkname: String,
 }
 
-fn read_header_block<R: Read>(reader: &mut R, buf: &mut [u8; BLOCK_SIZE]) -> Result<bool, String> {
+fn read_header_block<R: Read>(reader: &mut R, buf: &mut [u8; BLOCK_SIZE]) -> Result<bool> {
     let mut filled = 0;
     while filled < BLOCK_SIZE {
         let n = reader
             .read(&mut buf[filled..])
-            .map_err(|err| format!("failed to read tar header: {err}"))?;
+            .map_err(|err| io_err("failed to read tar header", err))?;
         if n == 0 {
             if filled == 0 {
                 return Ok(false);
             }
-            return Err("truncated tar header block".to_owned());
+            return Err(MiresError::Archive("truncated tar header block".to_owned()));
         }
         filled += n;
     }
     Ok(true)
 }
 
-fn verify_checksum(block: &[u8; BLOCK_SIZE]) -> Result<(), String> {
+fn verify_checksum(block: &[u8; BLOCK_SIZE]) -> Result<()> {
     let stored = parse_octal(&block[148..156])?;
     let mut unsigned_sum: u64 = 0;
     let mut signed_sum: i64 = 0;
@@ -485,14 +495,14 @@ fn verify_checksum(block: &[u8; BLOCK_SIZE]) -> Result<(), String> {
         signed_sum += i64::from(effective as i8);
     }
     if stored != unsigned_sum && (signed_sum < 0 || stored != signed_sum as u64) {
-        return Err(format!(
+        return Err(MiresError::Archive(format!(
             "tar header checksum mismatch (stored {stored}, computed {unsigned_sum})"
-        ));
+        )));
     }
     Ok(())
 }
 
-fn parse_header(block: &[u8; BLOCK_SIZE]) -> Result<ParsedHeader, String> {
+fn parse_header(block: &[u8; BLOCK_SIZE]) -> Result<ParsedHeader> {
     let name_part = trim_nul_utf8(&block[0..100])?;
     let prefix_part = if &block[257..262] == b"ustar" {
         trim_nul_utf8(&block[345..500])?
@@ -521,33 +531,34 @@ fn parse_header(block: &[u8; BLOCK_SIZE]) -> Result<ParsedHeader, String> {
     })
 }
 
-fn trim_nul_utf8(bytes: &[u8]) -> Result<String, String> {
+fn trim_nul_utf8(bytes: &[u8]) -> Result<String> {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     let text = std::str::from_utf8(&bytes[..end])
-        .map_err(|err| format!("tar header contains invalid UTF-8: {err}"))?;
+        .map_err(|err| MiresError::Archive(format!("tar header contains invalid UTF-8: {err}")))?;
     Ok(text.to_owned())
 }
 
-fn parse_octal(field: &[u8]) -> Result<u64, String> {
+fn parse_octal(field: &[u8]) -> Result<u64> {
     let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
     let text = std::str::from_utf8(&field[..end])
-        .map_err(|err| format!("non-UTF-8 octal field in tar header: {err}"))?
+        .map_err(|err| MiresError::Archive(format!("non-UTF-8 octal field in tar header: {err}")))?
         .trim();
     if text.is_empty() {
         return Ok(0);
     }
-    u64::from_str_radix(text, 8)
-        .map_err(|err| format!("invalid octal value `{text}` in tar header: {err}"))
+    u64::from_str_radix(text, 8).map_err(|err| {
+        MiresError::Archive(format!("invalid octal value `{text}` in tar header: {err}"))
+    })
 }
 
-fn parse_tar_size(field: &[u8]) -> Result<u64, String> {
+fn parse_tar_size(field: &[u8]) -> Result<u64> {
     // Support GNU base-256 extension (high bit set on first byte) as well as standard octal.
     if field[0] & 0x80 != 0 {
         let mut value: u64 = u64::from(field[0] & 0x7f);
         for &byte in &field[1..] {
             value = value
                 .checked_shl(8)
-                .ok_or_else(|| "tar entry size overflows u64".to_owned())?
+                .ok_or_else(|| MiresError::Archive("tar entry size overflows u64".to_owned()))?
                 | u64::from(byte);
         }
         return Ok(value);
@@ -555,48 +566,52 @@ fn parse_tar_size(field: &[u8]) -> Result<u64, String> {
     parse_octal(field)
 }
 
-fn read_exact_entry_bytes<R: Read>(reader: &mut R, size: u64) -> Result<Vec<u8>, String> {
-    let len =
-        usize::try_from(size).map_err(|_| format!("tar metadata entry too large: {size} bytes"))?;
+fn read_exact_entry_bytes<R: Read>(reader: &mut R, size: u64) -> Result<Vec<u8>> {
+    let len = usize::try_from(size)
+        .map_err(|_| MiresError::Archive(format!("tar metadata entry too large: {size} bytes")))?;
     let mut data = vec![0u8; len];
     reader
         .read_exact(&mut data)
-        .map_err(|err| format!("truncated tar metadata entry: {err}"))?;
+        .map_err(|err| io_err("truncated tar metadata entry", err))?;
     skip_padding(reader, size)?;
     Ok(data)
 }
 
-fn skip_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), String> {
+fn skip_padding<R: Read>(reader: &mut R, size: u64) -> Result<()> {
     let rem = (size % BLOCK_SIZE as u64) as usize;
     if rem != 0 {
         let mut discard = [0u8; BLOCK_SIZE];
         reader
             .read_exact(&mut discard[..BLOCK_SIZE - rem])
-            .map_err(|err| format!("truncated tar block padding: {err}"))?;
+            .map_err(|err| io_err("truncated tar block padding", err))?;
     }
     Ok(())
 }
 
-fn parse_pax_records(data: &[u8], out: &mut BTreeMap<String, String>) -> Result<(), String> {
+fn parse_pax_records(data: &[u8], out: &mut BTreeMap<String, String>) -> Result<()> {
     let mut cursor = 0;
     while cursor < data.len() {
         let Some(space_rel) = data[cursor..].iter().position(|&b| b == b' ') else {
-            return Err("malformed PAX record: missing length delimiter".to_owned());
+            return Err(MiresError::Archive(
+                "malformed PAX record: missing length delimiter".to_owned(),
+            ));
         };
         let len_str = std::str::from_utf8(&data[cursor..cursor + space_rel])
-            .map_err(|err| format!("invalid PAX record length: {err}"))?;
-        let record_len: usize = len_str
-            .parse()
-            .map_err(|err| format!("invalid PAX record length `{len_str}`: {err}"))?;
+            .map_err(|err| MiresError::Archive(format!("invalid PAX record length: {err}")))?;
+        let record_len: usize = len_str.parse().map_err(|err| {
+            MiresError::Archive(format!("invalid PAX record length `{len_str}`: {err}"))
+        })?;
         if record_len == 0 || cursor + record_len > data.len() {
-            return Err(format!("invalid PAX record length {record_len}"));
+            return Err(MiresError::Archive(format!(
+                "invalid PAX record length {record_len}"
+            )));
         }
 
         let body_start = cursor + space_rel + 1;
         let body_end = (cursor + record_len).saturating_sub(1); // strip trailing '\n'
         if body_start <= body_end {
             let body = std::str::from_utf8(&data[body_start..body_end])
-                .map_err(|err| format!("non-UTF-8 PAX record: {err}"))?;
+                .map_err(|err| MiresError::Archive(format!("non-UTF-8 PAX record: {err}")))?;
             if let Some((key, value)) = body.split_once('=') {
                 out.insert(key.to_owned(), value.to_owned());
             }
@@ -614,7 +629,7 @@ fn extract_single_entry<R: Read>(
     typeflag: u8,
     mode: u32,
     size: u64,
-) -> Result<(), String> {
+) -> Result<()> {
     let rel_path = sanitize_archive_path(entry_path_raw)?;
 
     // Root directory entry (e.g. `./` or `.`): nothing to create.
@@ -628,19 +643,24 @@ fn extract_single_entry<R: Read>(
     let out_path = dest_dir.join(&rel_path);
     match typeflag {
         b'5' => {
-            fs::create_dir_all(&out_path)
-                .map_err(|err| format!("failed to create dir `{}`: {err}", out_path.display()))?;
+            fs::create_dir_all(&out_path).map_err(|err| {
+                io_err(
+                    format!("failed to create dir `{}`", out_path.display()),
+                    err,
+                )
+            })?;
             if size > 0 {
                 drain_entry(reader, size)?;
             }
         }
         b'0' => {
             if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|err| format!("failed to create dir `{}`: {err}", parent.display()))?;
+                fs::create_dir_all(parent).map_err(|err| {
+                    io_err(format!("failed to create dir `{}`", parent.display()), err)
+                })?;
             }
             let mut out_file = File::create(&out_path)
-                .map_err(|err| format!("failed to create `{}`: {err}", out_path.display()))?;
+                .map_err(|err| io_err(format!("failed to create `{}`", out_path.display()), err))?;
             copy_entry_bytes(reader, &mut out_file, size, &out_path)?;
             drop(out_file);
             apply_unix_mode(&out_path, mode)?;
@@ -655,31 +675,35 @@ fn extract_single_entry<R: Read>(
         b'1' => {
             let link_rel = sanitize_archive_path(link_target_raw)?;
             if link_rel.as_os_str().is_empty() {
-                return Err(format!(
+                return Err(MiresError::Archive(format!(
                     "unsafe empty hardlink target for `{entry_path_raw}`"
-                ));
+                )));
             }
             if size > 0 {
                 drain_entry(reader, size)?;
             }
             let target_full = dest_dir.join(&link_rel);
             if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|err| format!("failed to create dir `{}`: {err}", parent.display()))?;
+                fs::create_dir_all(parent).map_err(|err| {
+                    io_err(format!("failed to create dir `{}`", parent.display()), err)
+                })?;
             }
             fs::hard_link(&target_full, &out_path).map_err(|err| {
-                format!(
-                    "failed to create hardlink `{}` -> `{}`: {err}",
-                    out_path.display(),
-                    target_full.display()
+                io_err(
+                    format!(
+                        "failed to create hardlink `{}` -> `{}`",
+                        out_path.display(),
+                        target_full.display()
+                    ),
+                    err,
                 )
             })?;
         }
         other => {
-            return Err(format!(
+            return Err(MiresError::Archive(format!(
                 "unsupported tar entry type '{}' for `{entry_path_raw}`",
                 other as char
-            ));
+            )));
         }
     }
     Ok(())
@@ -687,22 +711,26 @@ fn extract_single_entry<R: Read>(
 
 /// Strictly validate an archive member path, rejecting absolute paths, drive prefixes,
 /// backslashes, NUL bytes, and any `..` traversal components.
-fn sanitize_archive_path(raw: &str) -> Result<PathBuf, String> {
+fn sanitize_archive_path(raw: &str) -> Result<PathBuf> {
     if raw.is_empty() {
-        return Err("archive contains an entry with an empty path".to_owned());
+        return Err(MiresError::Archive(
+            "archive contains an entry with an empty path".to_owned(),
+        ));
     }
     if raw.contains('\0') {
-        return Err("archive path contains a NUL byte".to_owned());
+        return Err(MiresError::Archive(
+            "archive path contains a NUL byte".to_owned(),
+        ));
     }
     if raw.starts_with('/') || raw.starts_with('\\') {
-        return Err(format!(
+        return Err(MiresError::Archive(format!(
             "archive path `{raw}` rejected: absolute paths are forbidden"
-        ));
+        )));
     }
     if raw.contains('\\') {
-        return Err(format!(
+        return Err(MiresError::Archive(format!(
             "archive path `{raw}` rejected: backslashes are forbidden"
-        ));
+        )));
     }
 
     let mut clean = PathBuf::new();
@@ -711,40 +739,40 @@ fn sanitize_archive_path(raw: &str) -> Result<PathBuf, String> {
             continue;
         }
         if segment == ".." {
-            return Err(format!(
+            return Err(MiresError::Archive(format!(
                 "archive path `{raw}` rejected: path traversal (`..`) is forbidden"
-            ));
+            )));
         }
         if segment.contains(':') {
-            return Err(format!(
+            return Err(MiresError::Archive(format!(
                 "archive path `{raw}` rejected: drive/prefix specifier is forbidden"
-            ));
+            )));
         }
         clean.push(segment);
     }
 
     for component in clean.components() {
         if !matches!(component, Component::Normal(_)) {
-            return Err(format!(
+            return Err(MiresError::Archive(format!(
                 "archive path `{raw}` rejected: unsafe path component"
-            ));
+            )));
         }
     }
     Ok(clean)
 }
 
 /// Verify that a symlink at `entry_rel` pointing to `target` stays strictly inside `dest_dir`.
-fn validate_symlink_target(entry_rel: &Path, target: &str) -> Result<(), String> {
+fn validate_symlink_target(entry_rel: &Path, target: &str) -> Result<()> {
     if target.is_empty()
         || target.contains('\0')
         || target.starts_with('/')
         || target.starts_with('\\')
         || target.contains('\\')
     {
-        return Err(format!(
+        return Err(MiresError::Archive(format!(
             "archive symlink `{}` -> `{target}` rejected: unsafe target",
             entry_rel.display()
-        ));
+        )));
     }
 
     let mut depth: Vec<String> = entry_rel
@@ -764,17 +792,17 @@ fn validate_symlink_target(entry_rel: &Path, target: &str) -> Result<(), String>
             continue;
         }
         if segment.contains(':') {
-            return Err(format!(
+            return Err(MiresError::Archive(format!(
                 "archive symlink `{}` -> `{target}` rejected: drive prefix",
                 entry_rel.display()
-            ));
+            )));
         }
         if segment == ".." {
             if depth.pop().is_none() {
-                return Err(format!(
+                return Err(MiresError::Archive(format!(
                     "archive symlink `{}` -> `{target}` rejected: escapes destination directory",
                     entry_rel.display()
-                ));
+                )));
             }
         } else {
             depth.push(segment.to_owned());
@@ -784,28 +812,31 @@ fn validate_symlink_target(entry_rel: &Path, target: &str) -> Result<(), String>
 }
 
 #[cfg(unix)]
-fn create_safe_symlink(out_path: &Path, target: &str) -> Result<(), String> {
+fn create_safe_symlink(out_path: &Path, target: &str) -> Result<()> {
     if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent)
-            .map_err(|err| format!("failed to create dir `{}`: {err}", parent.display()))?;
+            .map_err(|err| io_err(format!("failed to create dir `{}`", parent.display()), err))?;
     }
     if out_path.symlink_metadata().is_ok() {
         let _ = fs::remove_file(out_path);
     }
     std::os::unix::fs::symlink(target, out_path).map_err(|err| {
-        format!(
-            "failed to create symlink `{}` -> `{target}`: {err}",
-            out_path.display()
+        io_err(
+            format!(
+                "failed to create symlink `{}` -> `{target}`",
+                out_path.display()
+            ),
+            err,
         )
     })
 }
 
 #[cfg(not(unix))]
-fn create_safe_symlink(out_path: &Path, target: &str) -> Result<(), String> {
-    Err(format!(
+fn create_safe_symlink(out_path: &Path, target: &str) -> Result<()> {
+    Err(MiresError::Archive(format!(
         "archive symlink `{}` -> `{target}` is not supported on this platform",
         out_path.display()
-    ))
+    )))
 }
 
 fn copy_entry_bytes<R: Read>(
@@ -813,38 +844,43 @@ fn copy_entry_bytes<R: Read>(
     out_file: &mut File,
     size: u64,
     out_path: &Path,
-) -> Result<(), String> {
+) -> Result<()> {
     let mut buf = [0u8; COPY_BUF_SIZE];
     let mut remaining = size;
     while remaining > 0 {
         let chunk = (remaining as usize).min(buf.len());
-        let n = reader
-            .read(&mut buf[..chunk])
-            .map_err(|err| format!("failed to read tar entry `{}`: {err}", out_path.display()))?;
+        let n = reader.read(&mut buf[..chunk]).map_err(|err| {
+            io_err(
+                format!("failed to read tar entry `{}`", out_path.display()),
+                err,
+            )
+        })?;
         if n == 0 {
-            return Err(format!(
+            return Err(MiresError::Archive(format!(
                 "truncated tar entry `{}` ({remaining} bytes remaining)",
                 out_path.display()
-            ));
+            )));
         }
         out_file
             .write_all(&buf[..n])
-            .map_err(|err| format!("failed to write `{}`: {err}", out_path.display()))?;
+            .map_err(|err| io_err(format!("failed to write `{}`", out_path.display()), err))?;
         remaining -= n as u64;
     }
     skip_padding(reader, size)
 }
 
-fn drain_entry<R: Read>(reader: &mut R, size: u64) -> Result<(), String> {
+fn drain_entry<R: Read>(reader: &mut R, size: u64) -> Result<()> {
     let mut buf = [0u8; COPY_BUF_SIZE];
     let mut remaining = size;
     while remaining > 0 {
         let chunk = (remaining as usize).min(buf.len());
         let n = reader
             .read(&mut buf[..chunk])
-            .map_err(|err| format!("failed to skip tar entry data: {err}"))?;
+            .map_err(|err| io_err("failed to skip tar entry data", err))?;
         if n == 0 {
-            return Err("truncated tar entry while skipping payload".to_owned());
+            return Err(MiresError::Archive(
+                "truncated tar entry while skipping payload".to_owned(),
+            ));
         }
         remaining -= n as u64;
     }
@@ -852,19 +888,23 @@ fn drain_entry<R: Read>(reader: &mut R, size: u64) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn apply_unix_mode(path: &Path, mode: u32) -> Result<(), String> {
+fn apply_unix_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let effective = if mode & 0o777 == 0 {
         0o644
     } else {
         (mode & 0o777) | 0o600
     };
-    fs::set_permissions(path, fs::Permissions::from_mode(effective))
-        .map_err(|err| format!("failed to set permissions on `{}`: {err}", path.display()))
+    fs::set_permissions(path, fs::Permissions::from_mode(effective)).map_err(|err| {
+        io_err(
+            format!("failed to set permissions on `{}`", path.display()),
+            err,
+        )
+    })
 }
 
 #[cfg(not(unix))]
-fn apply_unix_mode(_path: &Path, _mode: u32) -> Result<(), String> {
+fn apply_unix_mode(_path: &Path, _mode: u32) -> Result<()> {
     Ok(())
 }
 

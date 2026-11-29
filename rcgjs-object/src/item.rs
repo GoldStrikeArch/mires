@@ -16,28 +16,23 @@
 //!
 //! # Object file format
 //!
-//! A codegen unit's "object file" is format 20 of [`crate::object`]: the concatenated
-//! printed JavaScript of its items — the **text section**, byte for byte what v1 wrote — followed
-//! by a binary member holding the crate-scope interns (S1), the eagerly read summary index (S2),
-//! the content-addressed JIR bodies (S3), this module's baseline records (S4: source map, zombies,
-//! debug path, TypeScript signature), the origin tables (S5), and the compatibility and report
-//! facts the linker still consumes (S6: optimization info, late-IR summary, baseline shadow).
-//! Every item's summary
-//! stores the byte range of its JavaScript **into the text section** rather than a second copy of
-//! the text, which keeps the member small and makes splicing at link time a slice. Spans do not
-//! survive serialization (they are meaningless in another compilation session), so every zombie
-//! carries a location string rendered when it was recorded.
-//!
-//! The reader still accepts the format 19 text footer (`//# rcgjs: <base64 postcard>`) during
-//! Phase 1, so an rlib built before the member existed links — without JIR bodies, and with a note
-//! saying so when the two formats meet in one program. Phase 2 deletes that path.
+//! A codegen unit's "object file" uses [`crate::object`] (format [`FORMAT_VERSION`]): the
+//! concatenated printed JavaScript of its items — the **text section** — followed by a binary
+//! member holding the crate-scope interns (S1), the eagerly read summary index (S2), the
+//! content-addressed JIR bodies (S3), this module's baseline records (S4: zombies, debug path,
+//! source map, TypeScript signature, optimization info, allocator provider), the origin tables
+//! (S5), and the captured source texts (S7). Every item's summary stores the byte range of its
+//! JavaScript **into the text section** rather than a second copy of the text, which keeps the
+//! member small and makes splicing at link time a slice. Spans do not survive serialization (they
+//! are meaningless in another compilation session), so every zombie carries a location string
+//! rendered when it was recorded.
 //!
 //! The format is versioned because postcard is not self describing: a table written in an older
 //! shape does not fail to parse, it parses into something else, and the program that comes out is
 //! wrong rather than rejected. The version turns that into a diagnostic naming the rebuild that
 //! fixes it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -166,8 +161,7 @@ pub struct Zombie {
     pub loc: String,
     pub message: String,
     /// The span, kept while the item stays in this compilation session. Dropped on serialization,
-    /// so it only ever distinguishes two zombies of one codegen run — which is what the baseline
-    /// replay check compares (`baseline_shadow::same_zombies`).
+    /// so it only ever distinguishes two zombies of one codegen run.
     pub span: Option<SpanKey>,
     pub kind: ZombieKind,
 }
@@ -491,11 +485,17 @@ impl JsItem {
 /// time and has to intern its mappings by exactly the rule the object writer used, or an item's
 /// map would mean one thing on one lane and another on the other.
 pub fn item_map(mappings: Vec<Mapping>) -> ItemMap {
-    let mut map = ItemMap::default();
+    let mut map = ItemMap {
+        sources: Vec::new(),
+        names: Vec::new(),
+        segments: Vec::with_capacity(mappings.len()),
+    };
+    let mut source_index: HashMap<String, u32> = HashMap::new();
+    let mut name_index: HashMap<String, u32> = HashMap::new();
     for mapping in mappings {
-        let source = intern(&mut map.sources, &mapping.loc.file);
-        let name = match &mapping.name {
-            Some(name) => intern(&mut map.names, name) as i32,
+        let source = intern(&mut map.sources, &mut source_index, mapping.loc.file);
+        let name = match mapping.name {
+            Some(name) => intern(&mut map.names, &mut name_index, name) as i32,
             None => -1,
         };
         map.segments.push((
@@ -511,14 +511,14 @@ pub fn item_map(mappings: Vec<Mapping>) -> ItemMap {
 }
 
 /// The index of `value` in `list`, appending it if it is not there yet.
-fn intern(list: &mut Vec<String>, value: &str) -> u32 {
-    match list.iter().position(|entry| entry == value) {
-        Some(index) => index as u32,
-        None => {
-            list.push(value.to_owned());
-            (list.len() - 1) as u32
-        }
+fn intern(list: &mut Vec<String>, index: &mut HashMap<String, u32>, value: String) -> u32 {
+    if let Some(&id) = index.get(&value) {
+        return id;
     }
+    let id = list.len() as u32;
+    list.push(value.clone());
+    index.insert(value, id);
+    id
 }
 
 // -------------------------------------------------------------------------------------------
@@ -629,8 +629,7 @@ pub struct LinkItem {
 /// says which.
 #[derive(Clone, Debug, Default)]
 pub struct LinkJir {
-    /// The item's summary index entry. `None` for an item from a format 19 object or one
-    /// synthesized by the link step.
+    /// The item's summary index entry. `None` for an item synthesized by the link step.
     pub summary: Option<ItemSummary>,
     /// The object the item was read from, shared by every item of that object.
     object: Option<Arc<Object>>,
@@ -918,11 +917,10 @@ impl ReadObject {
 
 /// Reads an object file's items back, slicing each declaration out of the text section.
 ///
-/// Returns `Ok(None)` for bytes with neither a format 20 trailer nor a format 19 footer — an
-/// object some other backend wrote, rustc metadata, or one of ours that was already pruned down to
-/// a finished program. An object this backend cannot read is an error rather than a `None`:
-/// dropping every item of a stale rlib on the floor would report itself as a program missing half
-/// of `core`.
+/// Returns `Ok(None)` for bytes without an object trailer — an object some other backend wrote,
+/// rustc metadata, or one of ours that was already pruned down to a finished program. An object
+/// this backend cannot read is an error rather than a `None`: dropping every item of a stale rlib
+/// on the floor would report itself as a program missing half of `core`.
 ///
 /// Bodies are **not** decoded here; see [`LinkJir`].
 pub fn read_object(bytes: &[u8]) -> Result<Option<ReadObject>, String> {
@@ -932,10 +930,10 @@ pub fn read_object(bytes: &[u8]) -> Result<Option<ReadObject>, String> {
     let object = crate::object::read(bytes)
         .map_err(|err| err.to_string())?
         .expect("a trailer was found");
-    read_object_20(object).map(Some)
+    decode_object(object).map(Some)
 }
 
-fn read_object_20(mut object: Object) -> Result<ReadObject, String> {
+fn decode_object(mut object: Object) -> Result<ReadObject, String> {
     let baseline: Vec<SerBaseline> = postcard::from_bytes(&std::mem::take(&mut object.baseline))
         .map_err(|err| format!("corrupt rcgjs baseline section (postcard: {err})"))?;
     if baseline.len() != object.summaries.len() {
@@ -1308,6 +1306,63 @@ mod tests {
         );
         let (without_comment, _) = item.to_js_mapped(false);
         assert_eq!(without_comment, "function f() {\n  return 1;\n}\n");
+    }
+
+    #[test]
+    fn item_map_interns_sources_and_names_in_first_seen_order() {
+        let map = item_map(vec![
+            Mapping {
+                gen_line: 0,
+                gen_col: 0,
+                loc: Loc {
+                    file: "b.rs".to_owned(),
+                    line: 1,
+                    col: 2,
+                },
+                name: Some("beta".to_owned()),
+            },
+            Mapping {
+                gen_line: 1,
+                gen_col: 4,
+                loc: Loc {
+                    file: "a.rs".to_owned(),
+                    line: 3,
+                    col: 0,
+                },
+                name: None,
+            },
+            Mapping {
+                gen_line: 2,
+                gen_col: 2,
+                loc: Loc {
+                    file: "b.rs".to_owned(),
+                    line: 5,
+                    col: 1,
+                },
+                name: Some("alpha".to_owned()),
+            },
+            Mapping {
+                gen_line: 3,
+                gen_col: 0,
+                loc: Loc {
+                    file: "a.rs".to_owned(),
+                    line: 6,
+                    col: 2,
+                },
+                name: Some("beta".to_owned()),
+            },
+        ]);
+        assert_eq!(map.sources, vec!["b.rs", "a.rs"]);
+        assert_eq!(map.names, vec!["beta", "alpha"]);
+        assert_eq!(
+            map.segments,
+            vec![
+                (0, 0, 0, 1, 2, 0),
+                (1, 4, 1, 3, 0, -1),
+                (2, 2, 0, 5, 1, 1),
+                (3, 0, 1, 6, 2, 0),
+            ]
+        );
     }
 
     /// A hand-built JIR body for the object tests: `fn f(x: i32) -> i32 { x + 1 }`.

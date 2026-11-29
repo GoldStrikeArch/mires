@@ -219,6 +219,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "mires-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha2",
+]
+
+[[package]]
 name = "mires-js"
 version = "0.1.0"
 dependencies = [

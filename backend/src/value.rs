@@ -22,14 +22,17 @@
 //!   objects have reference semantics.
 //! * A reference to a place whose type is *direct* (a number, a boolean, a pointer — everything
 //!   whose JS value carries no identity) is a `{ buf, off }` **slot** naming the place, and `Deref`
-//!   of it is the assignable expression `p.buf[p.off]`. `ptr.rs` owns that model, and
-//!   `CONTRACT.md`'s "Pointers" section is its specification.
+//!   of it is the assignable expression `p.buf[p.off]`. `CONTRACT.md`'s "Pointers" section is its
+//!   specification.
 //!
 //! A local whose address is taken and whose type is direct has no place for a slot to name, so it
-//! is **boxed**: declared `let x = []` and used as `x[0]` (`uses.rs`, `base.rs`). That replaces
+//! is **boxed**: declared `let x = []` and used as `x[0]` by link-time lowering. That replaces
 //! the accessor objects (`{ get, set }`) earlier stages emitted, and with them the last of the
 //! contract's cells.
 
+use rcgjs_object::jir::interns::Interns;
+pub(crate) use rcgjs_object::jir::types::IntRepr;
+use rcgjs_object::jir::types::{EnumRepr as JirEnumRepr, FieldKey};
 use rustc_abi::{FieldIdx, Size, TagEncoding, VariantIdx, Variants, FIRST_VARIANT};
 use rustc_middle::ty::{self, AdtDef, Ty, TyCtxt};
 
@@ -61,6 +64,28 @@ pub(crate) fn is_zst<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         Ok(layout) => layout.is_zst(),
         Err(_) => false,
     }
+}
+
+/// The sole non-zero-sized field of a struct or union, together with its index, or `None` if it
+/// has zero or multiple non-ZST fields.
+pub(crate) fn single_non_zst_field<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Option<(FieldIdx, Ty<'tcx>)> {
+    let mut live = def
+        .non_enum_variant()
+        .fields
+        .iter_enumerated()
+        .filter_map(|(index, field)| {
+            let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+            (!is_zst(tcx, field_ty)).then_some((index, field_ty))
+        });
+    let field = live.next()?;
+    if live.next().is_some() {
+        return None;
+    }
+    Some(field)
 }
 
 /// The field a **transparent** aggregate is represented as, together with its index.
@@ -100,18 +125,7 @@ pub(crate) fn transparent_field_indexed<'tcx>(
     if !def.is_union() && !def.is_struct() {
         return None;
     }
-    let mut live = def
-        .non_enum_variant()
-        .fields
-        .iter_enumerated()
-        .filter_map(|(index, field)| {
-            let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
-            (!is_zst(tcx, field_ty)).then_some((index, field_ty))
-        });
-    let field = live.next()?;
-    if live.next().is_some() {
-        return None;
-    }
+    let field = single_non_zst_field(tcx, *def, args)?;
     let qualifies = def.is_union()
         || def.repr().transparent()
         || def.is_box()
@@ -169,8 +183,8 @@ pub(crate) fn transparent_field<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option
 /// A struct whose last field is unsized is unsized itself, and it is neither a slice nor a trait
 /// object: it is a record with a run of elements at the end of it. A pointer to one is therefore a
 /// fat pointer of its own -- `{ ptr, meta }`, the record and the tail's metadata, the shape
-/// `&dyn Trait` already has (CONTRACT.md, "Pointers"). `place.rs` walks through it, `unsize.rs`
-/// builds it and `intrinsics.rs` measures it.
+/// `&dyn Trait` already has (CONTRACT.md, "Pointers"). Link-time lowering walks through it,
+/// unsizes it, and measures it.
 ///
 /// `core`'s `array::IntoIter` is why this exists: it holds a
 /// `PolymorphicIter<[MaybeUninit<T>; N]>` and unsizes a reference to it to
@@ -185,7 +199,7 @@ pub(crate) fn unsized_tail_indexed<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
 ) -> Option<(FieldIdx, Ty<'tcx>)> {
-    let ty = peel_pattern(peel_transparent(tcx, ty));
+    let ty = peel_transparent(tcx, ty);
     let ty::Adt(def, args) = ty.kind() else {
         return None;
     };
@@ -262,7 +276,7 @@ pub(crate) enum EnumRepr {
 /// The type is asked in the shape its JavaScript value has, so a transparent wrapper around such an
 /// enum answers the way the enum does. `core::mem::Alignment` is exactly that wrapper.
 pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(u64, bool)> {
-    let ty = peel_pattern(peel_transparent(tcx, ty));
+    let ty = peel_transparent(tcx, ty);
     let ty::Adt(def, _) = ty.kind() else {
         return None;
     };
@@ -293,15 +307,15 @@ pub(crate) fn direct_tag<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(u64, 
     }
 }
 
-/// How `ty`'s variants are told apart, or `None` when `ty` is not an enum.
+/// How `ty`'s variants are told apart in JIR-S, or `None` when `ty` is not an enum.
 ///
 /// The type is asked in the shape its JavaScript value has, so a transparent wrapper around an enum
 /// answers the way the enum does.
-pub(crate) fn enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<EnumRepr> {
-    let peeled = peel_pattern(peel_transparent(tcx, ty));
-    // A coroutine is an enum over its states; see [`EnumRepr::State`].
+pub(crate) fn jir_enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<JirEnumRepr> {
+    let peeled = peel_transparent(tcx, ty);
+    // A coroutine is an enum over its states; see [`JirEnumRepr::State`].
     if let ty::Coroutine(..) = peeled.kind() {
-        return Some(EnumRepr::State);
+        return Some(JirEnumRepr::State);
     }
     let ty::Adt(def, _) = peeled.kind() else {
         return None;
@@ -309,14 +323,27 @@ pub(crate) fn enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<EnumRep
     if !def.is_enum() {
         return None;
     }
-    if direct_tag(tcx, peeled).is_some() {
-        return Some(EnumRepr::Number);
+    if let Some((bits, signed)) = direct_tag(tcx, peeled) {
+        return Some(JirEnumRepr::Number {
+            bits: bits as u32,
+            signed,
+        });
     }
     let fieldless = def
         .variants()
         .iter()
         .all(|variant| variant.fields.is_empty());
-    Some(EnumRepr::Tag { fieldless })
+    Some(JirEnumRepr::Tag { fieldless })
+}
+
+/// How `ty`'s variants are told apart, projected onto [`EnumRepr`] for `.d.ts` synthesis.
+pub(crate) fn enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<EnumRepr> {
+    Some(match jir_enum_repr(tcx, ty)? {
+        JirEnumRepr::Number { .. } => EnumRepr::Number,
+        JirEnumRepr::Tag { fieldless } => EnumRepr::Tag { fieldless },
+        JirEnumRepr::State => EnumRepr::State,
+        _ => return None,
+    })
 }
 
 /// Whether values of `ty` are an enum whose JavaScript value is a **primitive**: a number or a
@@ -326,9 +353,80 @@ pub(crate) fn enum_repr<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<EnumRep
 /// already treats as an aggregate with nothing in it.
 pub(crate) fn is_primitive_enum<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     matches!(
-        enum_repr(tcx, ty),
-        Some(EnumRepr::Number | EnumRepr::Tag { fieldless: true })
+        jir_enum_repr(tcx, ty),
+        Some(JirEnumRepr::Number { .. } | JirEnumRepr::Tag { fieldless: true })
     ) && !is_zst(tcx, ty)
+}
+
+/// Maximum transparent-wrapper nesting depth peeled by [`peel_transparent`] and its relatives.
+///
+/// The bound is belt and braces — a type cannot contain itself by value — and keeps a malformed
+/// type from spinning here.
+const MAX_TRANSPARENT_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeelUnions {
+    Allow,
+    StopAtUnion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OffsetTracking {
+    Ignore,
+    Accumulate,
+}
+
+struct PeelOutcome<'tcx> {
+    ty: Ty<'tcx>,
+    offset: Size,
+    hit_union: bool,
+    layout_failed: bool,
+}
+
+fn peel_transparent_core<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    unions: PeelUnions,
+    offsets: OffsetTracking,
+) -> PeelOutcome<'tcx> {
+    let mut ty = peel_pattern(ty);
+    let mut offset = Size::ZERO;
+    let mut hit_union = false;
+    let mut layout_failed = false;
+    for _ in 0..MAX_TRANSPARENT_DEPTH {
+        if matches!(ty.kind(), ty::Adt(def, _) if def.is_union()) {
+            hit_union = true;
+            if unions == PeelUnions::StopAtUnion {
+                break;
+            }
+        }
+        let Some((index, field_ty)) = transparent_field_indexed(tcx, ty) else {
+            break;
+        };
+        if offsets == OffsetTracking::Accumulate {
+            let Ok(layout) = tcx.layout_of(typing_env().as_query_input(ty)) else {
+                layout_failed = true;
+                break;
+            };
+            match offset
+                .bytes()
+                .checked_add(layout.fields.offset(index.as_usize()).bytes())
+            {
+                Some(sum) => offset = Size::from_bytes(sum),
+                None => {
+                    layout_failed = true;
+                    break;
+                }
+            }
+        }
+        ty = peel_pattern(field_ty);
+    }
+    PeelOutcome {
+        ty,
+        offset,
+        hit_union,
+        layout_failed,
+    }
 }
 
 /// Whether a **union** is among the transparent wrappers `ty` peels down through.
@@ -337,32 +435,46 @@ pub(crate) fn is_primitive_enum<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
 /// union's value may be *nothing at all*. `MaybeUninit::uninit()` is `undefined`, so anything that
 /// has to cope with an uninitialized value — the directness rule below, and the clone — asks this
 /// rather than whether a wrapper was peeled.
-pub(crate) fn crosses_transparent_union<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
-    for _ in 0..16 {
-        if matches!(peel_pattern(ty).kind(), ty::Adt(def, _) if def.is_union()) {
-            return true;
-        }
-        match transparent_field(tcx, ty) {
-            Some(field) => ty = field,
-            None => return false,
-        }
-    }
-    false
+pub(crate) fn crosses_transparent_union<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    peel_transparent_core(tcx, ty, PeelUnions::StopAtUnion, OffsetTracking::Ignore).hit_union
 }
 
-/// `ty` with every [transparent wrapper](transparent_field_indexed) peeled off: the type whose
-/// JavaScript representation a value of `ty` actually has.
-///
-/// The bound is belt and braces — a type cannot contain itself by value — and keeps a malformed
-/// type from spinning here.
-pub(crate) fn peel_transparent<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Ty<'tcx> {
-    for _ in 0..16 {
-        match transparent_field(tcx, ty) {
-            Some(field) => ty = field,
-            None => break,
-        }
+/// `ty` with every [transparent wrapper](transparent_field_indexed) and outer `ty::Pat` peeled off:
+/// the type whose JavaScript representation a value of `ty` actually has.
+pub(crate) fn peel_transparent<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
+    peel_transparent_core(tcx, ty, PeelUnions::Allow, OffsetTracking::Ignore).ty
+}
+
+/// `ty` with every transparent wrapper (and outer `ty::Pat`) peeled off, together with the byte
+/// offset of the remaining value inside a value of `ty`.
+pub(crate) fn peel_transparent_at<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> (Ty<'tcx>, Size) {
+    let peeled = peel_transparent_core(tcx, ty, PeelUnions::Allow, OffsetTracking::Accumulate);
+    (peeled.ty, peeled.offset)
+}
+
+/// Peels patterns and ONLY non-union transparent wrappers (`#[repr(transparent)]` structs,
+/// `UnsafeCell`, `Cell`, `ManuallyDrop`, `NonNull`, `Box`, packed single-field newtypes), stopping
+/// at any `union` (`MaybeUninit<T>`, user 1-live-field unions) so callers never silently cross a
+/// union boundary.
+pub(crate) fn peel_non_union_transparent<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
+    peel_transparent_core(tcx, ty, PeelUnions::StopAtUnion, OffsetTracking::Ignore).ty
+}
+
+/// Peels patterns and non-union transparent wrappers while subtracting each peeled wrapper's
+/// field offset from `rem_offset`. Returns `None` if a union boundary, layout failure, or
+/// underflowing offset is hit.
+pub(crate) fn peel_non_union_transparent_at<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    rem_offset: Size,
+) -> Option<(Ty<'tcx>, Size)> {
+    let peeled =
+        peel_transparent_core(tcx, ty, PeelUnions::StopAtUnion, OffsetTracking::Accumulate);
+    if peeled.hit_union || peeled.layout_failed {
+        return None;
     }
-    ty
+    let rem = rem_offset.bytes().checked_sub(peeled.offset.bytes())?;
+    Some((peeled.ty, Size::from_bytes(rem)))
 }
 
 /// Whether a reference to a place of this type is the place's own JS value (and `Deref` a no-op).
@@ -370,7 +482,7 @@ pub(crate) fn peel_transparent<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Ty<
 /// See the module documentation: everything except the JS primitives is indirect.
 ///
 /// A pointer — a reference or a raw one — is **direct**, and deliberately so. A `{ buf, off }`
-/// slot record is an object, but it is an *immutable* one: [`crate::ptr::add`] builds a new record
+/// slot record is an object, but it is an *immutable* one: pointer arithmetic builds a new record
 /// rather than moving `off`, so the record has no identity worth preserving. Treating it as
 /// indirect is what used to make `*p = q` on a `&mut &mut T` overwrite the *pointee* of `*p` with
 /// the pointee of `q` instead of re-pointing `*p`, which is a silent miscompile; a pointer to a
@@ -391,7 +503,7 @@ pub(crate) fn peel_transparent<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Ty<
 ///
 /// An enum whose every variant is fieldless is a number or a string ([`EnumRepr`]) and so is
 /// **direct** for the same reason a `bool` is. A reference to a local of one therefore needs the
-/// local boxed, which `uses.rs` arranges. An enum with a payload keeps an object, and with it the
+/// local boxed during link-time lowering. An enum with a payload keeps an object, and with it the
 /// identity a write through a reference to it depends on.
 pub(crate) fn is_indirect<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if crosses_transparent_union(tcx, ty) {
@@ -401,7 +513,7 @@ pub(crate) fn is_indirect<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         return false;
     }
     !matches!(
-        peel_pattern(peel_transparent(tcx, ty)).kind(),
+        peel_transparent(tcx, ty).kind(),
         ty::Int(_)
             | ty::Uint(_)
             | ty::Float(_)
@@ -439,20 +551,6 @@ pub(crate) fn needs_clone<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     }
 }
 
-/// How a field of an aggregate is reached in JavaScript.
-#[derive(Clone, Debug)]
-pub(crate) enum FieldKey {
-    /// An object property, `base.name`.
-    Name(String),
-    /// An array element, `base[i]`.
-    Index(usize),
-    /// The field *is* the aggregate: the one field of a [transparent
-    /// wrapper](transparent_field_indexed), reached by doing nothing at all. Reading `mu.value` is
-    /// reading `mu`, and writing it is writing `mu` — including a union's zero sized arm, whose
-    /// value is `undefined`, which is exactly what `MaybeUninit::uninit()` owes.
-    Transparent,
-}
-
 /// The variant a field projection reads from: the downcast one for an enum, the only one
 /// otherwise.
 pub(crate) fn variant_def<'tcx>(
@@ -466,9 +564,12 @@ pub(crate) fn variant_def<'tcx>(
     }
 }
 
-/// Where to find field `field` of a place of type `base_ty` (already downcast to `variant`).
+/// Where to find field `field` of a place of type `base_ty` (already downcast to `variant`),
+/// interned directly as a JIR-S [`FieldKey`].
 pub(crate) fn field_key<'tcx>(
     tcx: TyCtxt<'tcx>,
+    namer: &Namer<'tcx>,
+    interns: &mut Interns,
     base_ty: Ty<'tcx>,
     variant: Option<VariantIdx>,
     field: FieldIdx,
@@ -487,15 +588,15 @@ pub(crate) fn field_key<'tcx>(
         return Some(FieldKey::Transparent);
     }
     match base_ty.kind() {
-        ty::Adt(def, _) => Some(FieldKey::Name(Namer::adt_field_name(
-            tcx,
-            def.did(),
-            def.is_enum(),
-            variant_def(*def, variant),
-            field,
-        ))),
-        ty::Tuple(_) | ty::Closure(..) => Some(FieldKey::Index(field.as_usize())),
-        ty::Coroutine(def_id, args) => coroutine_field_key(tcx, *def_id, args, variant, field),
+        ty::Adt(def, _) => {
+            let name =
+                namer.adt_field_name(def.did(), def.is_enum(), variant_def(*def, variant), field);
+            Some(FieldKey::Name(interns.intern_str(&name)))
+        }
+        ty::Tuple(_) | ty::Closure(..) => Some(FieldKey::Index(field.as_u32())),
+        ty::Coroutine(def_id, args) => {
+            coroutine_field_key(tcx, interns, *def_id, args, variant, field)
+        }
         _ => None,
     }
 }
@@ -514,37 +615,20 @@ pub(crate) fn field_key<'tcx>(
 ///   locals get a key space of their own.
 fn coroutine_field_key<'tcx>(
     tcx: TyCtxt<'tcx>,
+    interns: &mut Interns,
     def_id: rustc_hir::def_id::DefId,
     args: ty::GenericArgsRef<'tcx>,
     variant: Option<VariantIdx>,
     field: FieldIdx,
 ) -> Option<FieldKey> {
     let Some(variant) = variant else {
-        return Some(FieldKey::Index(field.as_usize()));
+        return Some(FieldKey::Index(field.as_u32()));
     };
     let layout = tcx.coroutine_layout(def_id, args).ok()?;
     let saved = layout.variant_fields.get(variant)?.get(field)?;
-    Some(FieldKey::Name(format!("$s{}", saved.as_usize())))
-}
-
-/// Which JavaScript numeric type holds a Rust integer.
-///
-/// A JS number is a `f64`, so it represents every integer up to 2^53 exactly and none above it.
-/// That covers everything up to 32 bits with room to spare, which is why `i32`/`u32` arithmetic
-/// can be done in doubles and truncated afterwards with `| 0` / `>>> 0`. It does not cover 64 or
-/// 128 bit integers, which are therefore `BigInt`s end to end: literals print with a trailing `n`,
-/// truncation is `BigInt.asIntN`/`asUintN`, and every value crossing the boundary in either
-/// direction goes through an explicit `BigInt()`/`Number()` conversion (see `rvalue.rs`).
-///
-/// `isize`/`usize` are *not* wide: the backend compiles for `wasm32-unknown-unknown`, so they are
-/// exactly 32 bits. That is the whole reason for the target choice — it makes the pointer width a
-/// fact of the compilation rather than an assumption the JS side has to uphold.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum IntRepr {
-    /// A JS number, truncated with the bitwise operators.
-    Number,
-    /// A JS `BigInt`, truncated with `BigInt.asIntN`/`BigInt.asUintN`.
-    BigInt,
+    Some(FieldKey::Name(
+        interns.intern_str(&format!("$s{}", saved.as_usize())),
+    ))
 }
 
 /// How values of `ty` are represented, for any integer type. Non-integers report
@@ -589,7 +673,7 @@ pub(crate) fn resign(signed: bool, bits: u32, raw: u128) -> i128 {
 /// peeling transparent/pattern wrappers), so a buffer of `ty` is a byte buffer.
 pub(crate) fn is_byte_element<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     if matches!(
-        peel_pattern(peel_transparent(tcx, ty)).kind(),
+        peel_transparent(tcx, ty).kind(),
         ty::Uint(ty::UintTy::U8) | ty::Int(ty::IntTy::I8)
     ) {
         return true;
@@ -611,7 +695,7 @@ pub(crate) fn is_slot_pointee<'tcx>(tcx: TyCtxt<'tcx>, pointee: Ty<'tcx>) -> boo
 
 /// Whether a value of pointer type `pointer_ty` is a `{ buf, off }` slot record.
 pub(crate) fn is_slot<'tcx>(tcx: TyCtxt<'tcx>, pointer_ty: Ty<'tcx>) -> bool {
-    match peel_pattern(peel_transparent(tcx, pointer_ty)).kind() {
+    match peel_transparent(tcx, pointer_ty).kind() {
         ty::Ref(_, pointee, _) => !is_indirect(tcx, *pointee) && is_slot_pointee(tcx, *pointee),
         ty::RawPtr(pointee, _) => is_slot_pointee(tcx, *pointee),
         _ => false,

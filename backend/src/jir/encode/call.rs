@@ -135,10 +135,10 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         if let Callee::Intrinsic { name, .. } = &callee {
             if self.core.types.interns.str(*name) == Some("const_eval_select") {
                 if let Some(arg) = args.get(2) {
-                    let runtime_ty = crate::value::peel_pattern(crate::value::peel_transparent(
+                    let runtime_ty = crate::value::peel_transparent(
                         tcx,
                         self.monomorphize(arg.node.ty(&self.mir.local_decls, tcx)),
-                    ));
+                    );
                     if let ty::FnDef(def, fn_args) = *runtime_ty.kind() {
                         if let Some(Ok(Some(inst))) = fn_args
                             .no_bound_vars()
@@ -200,8 +200,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     }
 
     /// The JavaScript argument list of a call: the MIR arguments in order, with a
-    /// `"rust-call"` callee's trailing tuple already **splatted** into one argument per element
-    /// (v1 `abi.rs::splat_rust_call_args`).
+    /// `"rust-call"` callee's trailing tuple already **splatted** into one argument per element.
     ///
     /// The splat happens here rather than in the consumer because the call site's ABI is a fact
     /// only rustc has: `Callee::Direct` names an item, and a closure body, an `FnOnce::call_once`
@@ -210,8 +209,8 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     /// callee side is already encoded in — `AbiSignature::parameters` counts a spread argument
     /// as its arity — so a JIR-S call's arguments and its callee's parameters line up one to one.
     ///
-    /// Each element is read as `Operand::Copy` of the pack's field, which is exactly the element
-    /// read v1 emits (a place read, cloned when the element type needs cloning).
+    /// Each element is read as `Operand::Copy` of the pack's field (cloned when the element type
+    /// needs cloning).
     fn call_arguments(
         &mut self,
         function_ty: Ty<'tcx>,
@@ -308,7 +307,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     }
 
     /// The callee, whether it takes a caller location, and the resolved `Instance` (when
-    /// non-foreign and resolvable), exactly as `abi.rs::codegen_call` resolves it.
+    /// non-foreign and resolvable).
     fn callee(
         &mut self,
         function_ty: Ty<'tcx>,
@@ -327,7 +326,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             let symbol = tcx.symbol_name(Instance::mono(tcx, definition)).name;
             let abi = function_ty.fn_sig(tcx).abi();
             // A Rust-ABI foreign declaration is a Rust symbol some other crate defines (`core`'s
-            // `panic_impl`); everything else is the `__rt` print shim (`abi.rs`).
+            // `panic_impl`); everything else lowers to the `__rt` runtime shim.
             let callee =
                 if abi == rustc_abi::ExternAbi::Rust && crate::jsast::is_plain_ident(symbol) {
                     Callee::Foreign {
@@ -419,7 +418,8 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         Ok((callee, tracks_caller, Some(instance)))
     }
 
-    /// v1's `late_ir::Encoder::call_semantic`, unchanged in rule.
+    /// Classifies the call site's semantic category (`StandardOperation`, host, raw JS, global
+    /// allocator, raw parts, or ordinary).
     fn call_semantic(
         &self,
         function_ty: Ty<'tcx>,
@@ -522,7 +522,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     }
 
     /// The sibling instances a marker's lowering calls, resolved at the marker's own generic
-    /// argument (`host.rs::host_future_helper`).
+    /// argument.
     fn marker_helpers(
         &mut self,
         marker: DefId,
@@ -567,9 +567,9 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         Some(self.core.direct_item(instance))
     }
 
-    /// The caller `Location` a `#[track_caller]` callee receives from this call site, as the
-    /// source fact `intrinsics::caller_location_value` spells: the outermost macro expansion,
-    /// 1-based line, 0-based display column (the `Location` column is this plus one).
+    /// The caller `Location` a `#[track_caller]` callee receives from this call site, recorded as
+    /// a source fact: the outermost macro expansion, 1-based line, 0-based display column (the
+    /// `Location` column is this plus one).
     pub(super) fn caller_location_fact(
         &mut self,
         span: Span,
@@ -684,7 +684,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         .insert(self.core.cgu.namer.fn_name(glue));
                 }
             }
-            let peeled = crate::value::peel_pattern(crate::value::peel_transparent(tcx, arg_ty));
+            let peeled = crate::value::peel_transparent(tcx, arg_ty);
             match *peeled.kind() {
                 ty::Closure(def, cl_args) => {
                     let inst = Instance::new_raw(def, cl_args);

@@ -10,6 +10,8 @@ use syn::{
     Attribute, Fields, Ident, Item, LitStr, Path, PathArguments, Token, Type,
 };
 
+use crate::export::{rt_support_path, unwrap_type_group};
+
 /// Arguments parsed from `#[js_opaque(..)]`.
 struct OpaqueAttr {
     ts: Option<String>,
@@ -102,14 +104,6 @@ impl Parse for OpaqueAttr {
     }
 }
 
-/// Unwraps any invisible proc-macro `Type::Group` delimiters around `ty`.
-fn unwrap_type_group(mut ty: &Type) -> &Type {
-    while let Type::Group(group) = ty {
-        ty = &group.elem;
-    }
-    ty
-}
-
 /// Whether `ty` syntactically names `HostHandle` (possibly qualified, with no type arguments).
 fn is_host_handle_type(ty: &Type) -> bool {
     let Type::Path(type_path) = unwrap_type_group(ty) else {
@@ -160,14 +154,6 @@ fn check_existing_repr(attrs: &[Attribute]) -> syn::Result<bool> {
         })?;
     }
     Ok(has_transparent)
-}
-
-/// Resolves the hidden `__export` runtime support module path.
-fn rt_support_path(crate_path: Option<&Path>) -> TokenStream {
-    match crate_path {
-        Some(path) => quote! { #path::__export },
-        None => quote! { ::mires::__export },
-    }
 }
 
 /// Entry point for `#[js_opaque]`.

@@ -291,30 +291,27 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 place: self.place(*place)?,
             },
             mir::Rvalue::Cast(kind, value, result) => {
-                self.record_cast_refs(*kind, value, *result);
+                let from_ty = self.monomorphize(value.ty(&self.mir.local_decls, tcx));
+                let to_ty = self.monomorphize(*result);
+                self.record_cast_refs(*kind, from_ty, to_ty);
                 if matches!(kind, mir::CastKind::PtrToPtr | mir::CastKind::Transmute) {
-                    let from_ty = crate::value::peel_pattern(crate::value::peel_transparent(
-                        tcx,
-                        self.monomorphize(value.ty(&self.mir.local_decls, tcx)),
-                    ));
-                    let to_ty = crate::value::peel_pattern(crate::value::peel_transparent(
-                        tcx,
-                        self.monomorphize(*result),
-                    ));
-                    if let (Some(fp), Some(tp)) =
-                        (from_ty.builtin_deref(true), to_ty.builtin_deref(true))
-                    {
+                    let peeled_from = crate::value::peel_transparent(tcx, from_ty);
+                    let peeled_to = crate::value::peel_transparent(tcx, to_ty);
+                    if let (Some(fp), Some(tp)) = (
+                        peeled_from.builtin_deref(true),
+                        peeled_to.builtin_deref(true),
+                    ) {
                         if fp != tp {
                             self.core.types.record_type_name(fp)?;
                             self.core.types.record_type_name(tp)?;
                         }
                     }
                 }
-                let encoded_kind = self.encode_cast_kind(*kind, value, *result);
+                let encoded_kind = self.encode_cast_kind(*kind, from_ty, to_ty);
                 Rvalue::Cast {
                     kind: encoded_kind,
                     value: self.operand(value)?,
-                    result: self.type_id(*result)?,
+                    result: self.core.types.type_id(to_ty)?,
                 }
             }
             mir::Rvalue::BinaryOp(op, operands) => Rvalue::Binary {
@@ -606,18 +603,11 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
 
     /// Records auxiliary link-level references implied by pointer coercions (`Unsize` vtables,
     /// `ReifyFnPointer` target items, `ClosureFnPointer` `call_once` shims).
-    fn record_cast_refs(
-        &mut self,
-        kind: mir::CastKind,
-        value: &mir::Operand<'tcx>,
-        result: Ty<'tcx>,
-    ) {
+    fn record_cast_refs(&mut self, kind: mir::CastKind, from_ty: Ty<'tcx>, to_ty: Ty<'tcx>) {
         let mir::CastKind::PointerCoercion(coercion, _) = kind else {
             return;
         };
         let tcx = self.tcx();
-        let from_ty = self.monomorphize(value.ty(&self.mir.local_decls, tcx));
-        let to_ty = self.monomorphize(result);
         match coercion {
             PointerCoercion::Unsize => self.record_unsize_vtables(from_ty, to_ty),
             PointerCoercion::ReifyFnPointer(_) => {
@@ -649,13 +639,10 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     fn encode_cast_kind(
         &self,
         kind: mir::CastKind,
-        value: &mir::Operand<'tcx>,
-        result: Ty<'tcx>,
+        from_ty: Ty<'tcx>,
+        to_ty: Ty<'tcx>,
     ) -> CastKind {
         if let mir::CastKind::PointerCoercion(PointerCoercion::Unsize, _) = kind {
-            let tcx = self.tcx();
-            let from_ty = self.monomorphize(value.ty(&self.mir.local_decls, tcx));
-            let to_ty = self.monomorphize(result);
             if let Some(slot) = self.dyn_upcast_slot(from_ty, to_ty, 0) {
                 return CastKind::DynUpcast { slot };
             }

@@ -6,6 +6,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::cli::OutputFormat;
+use crate::error::{io_err, MiresError, Result};
 
 /// One code-split chunk subpath exported from `package.json` (`"./<name>"`).
 #[derive(Clone, Debug)]
@@ -76,7 +77,7 @@ fn conditions_for(format: OutputFormat, entry: String, dts: Option<String>) -> E
 }
 
 /// Render a deterministic, pretty-printed `package.json` string (with trailing newline).
-pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String, String> {
+pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String> {
     let entry_rel = dot_slash(input.entry_file);
     let dts_rel = input.dts_file.map(dot_slash);
 
@@ -129,7 +130,7 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String, String
     };
 
     let mut json = serde_json::to_string_pretty(&manifest)
-        .map_err(|err| format!("failed to serialize `package.json`: {err}"))?;
+        .map_err(|err| MiresError::Build(format!("failed to serialize `package.json`: {err}")))?;
     json.push('\n');
     Ok(json)
 }
@@ -138,11 +139,11 @@ pub fn render_package_json(input: &NpmPackageInput<'_>) -> Result<String, String
 pub fn write_package_json(
     out_dir: &Path,
     input: &NpmPackageInput<'_>,
-) -> Result<std::path::PathBuf, String> {
+) -> Result<std::path::PathBuf> {
     let json = render_package_json(input)?;
     let path = out_dir.join("package.json");
     std::fs::write(&path, json.as_bytes())
-        .map_err(|err| format!("failed to write `{}`: {err}", path.display()))?;
+        .map_err(|err| io_err(format!("failed to write `{}`", path.display()), err))?;
     Ok(path)
 }
 

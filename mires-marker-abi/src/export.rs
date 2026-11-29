@@ -25,6 +25,65 @@ pub const EXPORT_FIELDS_CONST_NAME: &str = "__MIRES_EXPORT_FIELDS";
 /// Prefix on exported symbol names synthesized by `#[js_export] impl ClassName`.
 pub const CLASS_EXPORT_PREFIX: &str = "__mires_cls$";
 
+/// ECMAScript strict-mode reserved words (sorted for binary search).
+///
+/// Shared across `js-extern-macro`, `js-macro`, and `rcgjs-object` so export validation,
+/// inline `js!{}` lexing, and JS AST identifier sanitization always agree on reserved keywords.
+pub const JS_RESERVED_WORDS: &[&str] = &[
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
+/// Returns `true` if `ident` is an ECMAScript strict-mode reserved word.
+#[must_use]
+pub fn is_js_reserved_word(ident: &str) -> bool {
+    JS_RESERVED_WORDS.binary_search(&ident).is_ok()
+}
+
 /// Kind of exported helper symbol belonging to a `#[js_export] impl ClassName` block.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClassExportOp<'a> {
@@ -594,5 +653,34 @@ mod tests {
     #[should_panic(expected = "export field rename entries")]
     fn encode_export_fields_panics_on_delimiter_injection() {
         let _ = encode_export_fields(&[("foo", "bar\nbaz=qux")]);
+    }
+
+    #[test]
+    fn js_reserved_words_are_sorted_and_lookup_matches() {
+        assert!(
+            JS_RESERVED_WORDS.windows(2).all(|pair| pair[0] < pair[1]),
+            "JS_RESERVED_WORDS must remain strictly sorted for binary_search"
+        );
+        for &word in JS_RESERVED_WORDS {
+            assert!(
+                is_js_reserved_word(word),
+                "expected `{word}` to be reserved"
+            );
+        }
+        for non_reserved in [
+            "",
+            "foo",
+            "async",
+            "of",
+            "get",
+            "set",
+            "globalThis",
+            "undefined",
+        ] {
+            assert!(
+                !is_js_reserved_word(non_reserved),
+                "expected `{non_reserved}` not to be reserved"
+            );
+        }
     }
 }

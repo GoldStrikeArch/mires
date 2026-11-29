@@ -23,55 +23,7 @@ pub fn is_plain_ident(name: &str) -> bool {
 
 /// Whether `name` is a JavaScript reserved word.
 pub fn is_reserved(name: &str) -> bool {
-    matches!(
-        name,
-        "await"
-            | "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "debugger"
-            | "default"
-            | "delete"
-            | "do"
-            | "else"
-            | "enum"
-            | "export"
-            | "extends"
-            | "false"
-            | "finally"
-            | "for"
-            | "function"
-            | "if"
-            | "implements"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "interface"
-            | "let"
-            | "new"
-            | "null"
-            | "package"
-            | "private"
-            | "protected"
-            | "public"
-            | "return"
-            | "static"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "true"
-            | "try"
-            | "typeof"
-            | "var"
-            | "void"
-            | "while"
-            | "with"
-            | "yield"
-    )
+    mires_marker_abi::export::is_js_reserved_word(name)
 }
 
 /// Turns an arbitrary name into a usable JavaScript identifier.
@@ -524,29 +476,6 @@ pub fn to_bigint(expr: Expr) -> Expr {
 /// gives the wrong low bits.
 pub fn to_number(expr: Expr) -> Expr {
     call(id("Number"), vec![expr])
-}
-
-/// `{ v: value }`, the cell that stands in for an address taken local.
-pub fn cell(value: Expr) -> Expr {
-    object_of(vec![("v", value)])
-}
-
-/// `place.v`, the read through a cell reference.
-pub fn cell_get(place: Expr) -> Expr {
-    member(place, "v")
-}
-
-/// `{ get: () => place, set: (v) => (place = v) }`, the reference to a place projection.
-///
-/// `param` names the setter parameter; pick something that cannot shadow a captured local.
-pub fn accessor(place: Expr, param: &str) -> Expr {
-    object_of(vec![
-        ("get", arrow(vec![], place.clone())),
-        (
-            "set",
-            arrow(vec![param.to_string()], assign(place, id(param))),
-        ),
-    ])
 }
 
 /// `__rt.name(args...)`, a call into the runtime shim.

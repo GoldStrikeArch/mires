@@ -418,9 +418,9 @@ fn arrays_and_cells() {
         p(array(vec![num(1), string("a"), undefined()])),
         "[1, \"a\", undefined]"
     );
-    assert_eq!(p(cell(num(0))), "{ v: 0 }");
-    assert_eq!(p(cell_get(id("c"))), "c.v");
-    assert_eq!(p(assign(cell_get(id("c")), num(1))), "c.v = 1");
+    assert_eq!(p(object_of(vec![("v", num(0))])), "{ v: 0 }");
+    assert_eq!(p(member(id("c"), "v")), "c.v");
+    assert_eq!(p(assign(member(id("c"), "v"), num(1))), "c.v = 1");
 }
 
 #[test]
@@ -440,11 +440,29 @@ fn arrows_and_accessors() {
         "() => ({ a: 1 })"
     );
     assert_eq!(
-        p(accessor(member(id("s"), "field"), "v")),
+        p(object_of(vec![
+            ("get", arrow(vec![], member(id("s"), "field"))),
+            (
+                "set",
+                arrow(
+                    vec!["v".to_owned()],
+                    assign(member(id("s"), "field"), id("v"))
+                )
+            ),
+        ])),
         "{ get: () => s.field, set: (v) => s.field = v }"
     );
     assert_eq!(
-        p(accessor(index(id("t"), num(0)), "v")),
+        p(object_of(vec![
+            ("get", arrow(vec![], index(id("t"), num(0)))),
+            (
+                "set",
+                arrow(
+                    vec!["v".to_owned()],
+                    assign(index(id("t"), num(0)), id("v"))
+                )
+            ),
+        ])),
         "{ get: () => t[0], set: (v) => t[0] = v }"
     );
     assert_eq!(p(method_call(id("r"), "get", vec![])), "r.get()");
@@ -751,8 +769,20 @@ fn sample_program() -> Vec<Stmt> {
         let_("bb", num(0)),
         let_uninit("sum"),
         let_uninit("i"),
-        let_("cell", cell(num(0))),
-        let_("acc", accessor(member(id("self"), "count"), "v")),
+        let_("cell", object_of(vec![("v", num(0))])),
+        let_(
+            "acc",
+            object_of(vec![
+                ("get", arrow(vec![], member(id("self"), "count"))),
+                (
+                    "set",
+                    arrow(
+                        vec!["v".to_owned()],
+                        assign(member(id("self"), "count"), id("v")),
+                    ),
+                ),
+            ]),
+        ),
         loop_forever(
             "L",
             vec![switch(
@@ -796,7 +826,7 @@ fn sample_program() -> Vec<Stmt> {
                             expr_stmt(rt_call("js_log_i32", vec![sum()])),
                             expr_stmt(rt_call("js_log_str", vec![string("done \"ok\"\n")])),
                             expr_stmt(method_call(id("acc"), "set", vec![sum()])),
-                            assign_stmt(cell_get(id("cell")), neg(num(-1))),
+                            assign_stmt(member(id("cell"), "v"), neg(num(-1))),
                             ret(sum()),
                         ],
                     ),
@@ -868,7 +898,16 @@ fn tricky_expressions_pass_node_check() {
         object_of(vec![("class", num(1)), ("a b", num(2)), ("$t", num(3))]),
         member(id("a"), "default"),
         arrow(vec![], object_of(vec![("a", num(1))])),
-        accessor(member(id("s"), "field"), "v"),
+        object_of(vec![
+            ("get", arrow(vec![], member(id("s"), "field"))),
+            (
+                "set",
+                arrow(
+                    vec!["v".to_owned()],
+                    assign(member(id("s"), "field"), id("v")),
+                ),
+            ),
+        ]),
         new(call(id("f"), vec![]), vec![]),
         seq(vec![num(1), num(2)]),
         string("quotes \" backslash \\ newline \n tab \t nul \u{0} unicode \u{2028}"),
@@ -1480,7 +1519,13 @@ fn compact_output_unwraps_a_single_arrow_parameter() {
     );
     assert_eq!(compact(&expr_stmt(arrow(vec![], num(1)))), "()=>1;");
     assert_eq!(
-        compact(&expr_stmt(accessor(member(id("s"), "f"), "v"))),
+        compact(&expr_stmt(object_of(vec![
+            ("get", arrow(vec![], member(id("s"), "f"))),
+            (
+                "set",
+                arrow(vec!["v".to_owned()], assign(member(id("s"), "f"), id("v")))
+            ),
+        ]))),
         "({get:()=>s.f,set:v=>s.f=v});"
     );
 }

@@ -14,6 +14,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use crate::cli::{PanicMode, Profile};
+use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::patch;
 use crate::sysroot::{scrub_cargo_env, sha256_file};
 use crate::toolchain;
@@ -98,12 +99,12 @@ fn expand_profile_emit_args(name: &str) -> Option<&'static [&'static str]> {
 }
 
 /// Compute the 64-character SHA-256 sysroot cache key matching `scripts/sysroot-cache.sh` byte-for-byte.
-pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<String, String> {
+pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<String> {
     if !input.dylib_path.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "backend dylib not found at `{}`",
             input.dylib_path.display()
-        ));
+        )));
     }
     let spec_path = match input.panic {
         PanicMode::Unwind => {
@@ -114,10 +115,10 @@ pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<String, String
                     .join("mires32-unwind.json")
             });
             if !spec.is_file() {
-                return Err(format!(
+                return Err(MiresError::Toolchain(format!(
                     "unwind panic mode requires target spec `{}`",
                     spec.display()
-                ));
+                )));
             }
             Some(spec)
         }
@@ -232,10 +233,12 @@ pub fn keyed_sysroot_is_ready(
 }
 
 /// Build (or reuse) a keyed Mires sysroot in 100% pure Rust.
-pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf, String> {
+pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
     if let Some(opt) = req.rust_opt_level {
         if !matches!(opt, "" | "0" | "1" | "2" | "3" | "s" | "z") {
-            return Err(format!("invalid rustc opt-level `{opt}`"));
+            return Err(MiresError::Config(format!(
+                "invalid rustc opt-level `{opt}`"
+            )));
         }
     }
 
@@ -349,7 +352,7 @@ fn compile_stdlib_crates(
     target_name: &str,
     normalized_args: &str,
     key: &str,
-) -> Result<(), String> {
+) -> Result<()> {
     let core_manifest = stdlib_dir.join("library/core/Cargo.toml");
     let builtins_manifest =
         stdlib_dir.join("library/compiler-builtins/compiler-builtins/Cargo.toml");
@@ -367,11 +370,14 @@ fn compile_stdlib_crates(
         scrub_cargo_env(&mut cmd);
         let status = cmd
             .status()
-            .map_err(|err| format!("failed to run `cargo fetch`: {err}"))?;
+            .map_err(|err| io_err("failed to run `cargo fetch`", err))?;
         if !status.success() {
-            return Err(format!(
-                "`cargo fetch --manifest-path {}` failed with {status}",
-                manifest.display()
+            return Err(command_failed(
+                "cargo fetch",
+                format!(
+                    "--manifest-path {} exited with {status}",
+                    manifest.display()
+                ),
             ));
         }
     }
@@ -431,8 +437,9 @@ fn compile_stdlib_crates(
 
         if has_whitespace_flag {
             // Use TOML-escaped target rustflags config when dylib path contains whitespace.
-            let encoded = serde_json::to_string(&rustflags_vec)
-                .map_err(|err| format!("failed to encode target rustflags: {err}"))?;
+            let encoded = serde_json::to_string(&rustflags_vec).map_err(|err| {
+                MiresError::Config(format!("failed to encode target rustflags: {err}"))
+            })?;
             cmd.arg("--config")
                 .arg(format!("target.{target_name}.rustflags={encoded}"));
         } else {
@@ -441,14 +448,17 @@ fn compile_stdlib_crates(
 
         let status = cmd
             .status()
-            .map_err(|err| format!("failed to invoke `cargo build` for `{label}`: {err}"))?;
+            .map_err(|err| io_err(format!("failed to invoke `cargo build` for `{label}`"), err))?;
         if !status.success() {
-            return Err(format!("sysroot build of `{label}` failed with {status}"));
+            return Err(command_failed(
+                "cargo build",
+                format!("sysroot crate `{label}` exited with {status}"),
+            ));
         }
     }
 
     fs::write(&stamp_path, key.as_bytes())
-        .map_err(|err| format!("failed to write `{}`: {err}", stamp_path.display()))?;
+        .map_err(|err| io_err(format!("failed to write `{}`", stamp_path.display()), err))?;
     Ok(())
 }
 
@@ -483,9 +493,13 @@ fn stage_and_install_sysroot(
     target_name: &str,
     normalized_args: &str,
     key: &str,
-) -> Result<PathBuf, String> {
-    fs::create_dir_all(req.sysroots_dir)
-        .map_err(|err| format!("failed to create `{}`: {err}", req.sysroots_dir.display()))?;
+) -> Result<PathBuf> {
+    fs::create_dir_all(req.sysroots_dir).map_err(|err| {
+        io_err(
+            format!("failed to create `{}`", req.sysroots_dir.display()),
+            err,
+        )
+    })?;
 
     let install_dir = req
         .sysroots_dir
@@ -499,7 +513,7 @@ fn stage_and_install_sysroot(
         .join(target_name)
         .join("lib");
     fs::create_dir_all(&install_lib)
-        .map_err(|err| format!("failed to create `{}`: {err}", install_lib.display()))?;
+        .map_err(|err| io_err(format!("failed to create `{}`", install_lib.display()), err))?;
 
     let deps_dir = stdlib_dir
         .join("library/target")
@@ -508,16 +522,20 @@ fn stage_and_install_sysroot(
 
     for prefix in ["libcore-", "libcompiler_builtins-", "liballoc-"] {
         let newest = find_newest_rlib(&deps_dir, prefix).ok_or_else(|| {
-            format!(
+            MiresError::Toolchain(format!(
                 "expected `{prefix}*.rlib` in `{}` after sysroot build",
                 deps_dir.display()
+            ))
+        })?;
+        let file_name = newest.file_name().ok_or_else(|| {
+            MiresError::Toolchain(format!("missing filename on `{}`", newest.display()))
+        })?;
+        fs::copy(&newest, install_lib.join(file_name)).map_err(|err| {
+            io_err(
+                format!("failed to copy `{}` into sysroot", newest.display()),
+                err,
             )
         })?;
-        let file_name = newest
-            .file_name()
-            .ok_or_else(|| format!("missing filename on `{}`", newest.display()))?;
-        fs::copy(&newest, install_lib.join(file_name))
-            .map_err(|err| format!("failed to copy `{}` into sysroot: {err}", newest.display()))?;
     }
 
     let mires_std_lib_rs = req.sources_root.join("mires-std/src/lib.rs");
@@ -552,20 +570,23 @@ fn stage_and_install_sysroot(
 
     let opt_str = req.rust_opt_level.unwrap_or("");
     fs::write(install_dir.join(".js-args"), normalized_args.as_bytes())
-        .map_err(|err| format!("failed to write `.js-args`: {err}"))?;
+        .map_err(|err| io_err("failed to write `.js-args`", err))?;
     fs::write(install_dir.join(".rust-opt-level"), opt_str.as_bytes())
-        .map_err(|err| format!("failed to write `.rust-opt-level`: {err}"))?;
+        .map_err(|err| io_err("failed to write `.rust-opt-level`", err))?;
     fs::write(install_dir.join(".cache-key"), key.as_bytes())
-        .map_err(|err| format!("failed to write `.cache-key`: {err}"))?;
+        .map_err(|err| io_err("failed to write `.cache-key`", err))?;
     fs::write(install_dir.join(".target"), target_name.as_bytes())
-        .map_err(|err| format!("failed to write `.target`: {err}"))?;
+        .map_err(|err| io_err("failed to write `.target`", err))?;
 
     remove_if_exists(sysroot_dir)?;
     fs::rename(&install_dir, sysroot_dir).map_err(|err| {
-        format!(
-            "failed to install sysroot `{}` -> `{}`: {err}",
-            install_dir.display(),
-            sysroot_dir.display()
+        io_err(
+            format!(
+                "failed to install sysroot `{}` -> `{}`",
+                install_dir.display(),
+                sysroot_dir.display()
+            ),
+            err,
         )
     })?;
 
@@ -586,7 +607,7 @@ fn compile_mires_sysroot_crate(
     target_arg: &str,
     normalized_args: &str,
     key: &str,
-) -> Result<(), String> {
+) -> Result<()> {
     if req.verbose {
         eprintln!("cargo-mires: building sysroot crate `{crate_name}` ({package_label})...");
     }
@@ -638,17 +659,20 @@ fn compile_mires_sysroot_crate(
 
     let status = cmd
         .status()
-        .map_err(|err| format!("failed to run `rustc` for `{package_label}`: {err}"))?;
+        .map_err(|err| io_err(format!("failed to run `rustc` for `{package_label}`"), err))?;
     if !status.success() {
-        return Err(format!("building `{package_label}` failed with {status}"));
+        return Err(command_failed(
+            "rustc",
+            format!("building `{package_label}` exited with {status}"),
+        ));
     }
 
     let expected_rlib = install_lib.join(format!("lib{crate_name}-{hash}.rlib"));
     if !expected_rlib.is_file() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "expected `{}` after building `{package_label}`",
             expected_rlib.display()
-        ));
+        )));
     }
     Ok(())
 }
@@ -682,7 +706,7 @@ fn resolve_target_arg(
     sources_root: &Path,
     target_spec: Option<&Path>,
     panic: PanicMode,
-) -> Result<String, String> {
+) -> Result<String> {
     match panic {
         PanicMode::Abort => Ok(panic.target_name().to_owned()),
         PanicMode::Unwind => {
@@ -690,10 +714,10 @@ fn resolve_target_arg(
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| sources_root.join("targets/mires32-unwind.json"));
             if !spec.is_file() {
-                return Err(format!(
+                return Err(MiresError::Toolchain(format!(
                     "unwind target spec not found at `{}`",
                     spec.display()
-                ));
+                )));
             }
             let canonical = fs::canonicalize(&spec).unwrap_or(spec);
             Ok(canonical.to_string_lossy().into_owned())
@@ -701,7 +725,7 @@ fn resolve_target_arg(
     }
 }
 
-fn locate_rust_src_library(channel: &str) -> Result<PathBuf, String> {
+fn locate_rust_src_library(channel: &str) -> Result<PathBuf> {
     let mut cmd = Command::new("rustc");
     cmd.arg(format!("+{channel}"))
         .args(["--print", "sysroot"])
@@ -709,42 +733,45 @@ fn locate_rust_src_library(channel: &str) -> Result<PathBuf, String> {
         .stderr(Stdio::piped());
     scrub_cargo_env(&mut cmd);
 
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to run `rustc +{channel} --print sysroot`: {err}"))?;
+    let output = cmd.output().map_err(|err| {
+        io_err(
+            format!("failed to run `rustc +{channel} --print sysroot`"),
+            err,
+        )
+    })?;
     if !output.status.success() {
-        return Err(format!(
-            "`rustc +{channel} --print sysroot` failed with {}",
-            output.status
+        return Err(command_failed(
+            "rustc",
+            format!("+{channel} --print sysroot exited with {}", output.status),
         ));
     }
     let sysroot = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     let library = sysroot.join("lib/rustlib/src/rust/library");
     if !library.join("core").is_dir() {
-        return Err(format!(
+        return Err(MiresError::Toolchain(format!(
             "missing `rust-src` component for `{channel}` at `{}`; \
              run `rustup component add rust-src --toolchain {channel}`",
             library.display()
-        ));
+        )));
     }
     Ok(library)
 }
 
 /// Pure-Rust recursive directory sync mirroring `rsync -a --delete --exclude target/`.
-fn sync_library_sources(src: &Path, dst: &Path) -> Result<(), String> {
+fn sync_library_sources(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst)
-        .map_err(|err| format!("failed to create `{}`: {err}", dst.display()))?;
+        .map_err(|err| io_err(format!("failed to create `{}`", dst.display()), err))?;
     sync_dir_recursive(src, dst, true)
 }
 
-fn sync_dir_recursive(src: &Path, dst: &Path, is_top_level: bool) -> Result<(), String> {
+fn sync_dir_recursive(src: &Path, dst: &Path, is_top_level: bool) -> Result<()> {
     let mut src_names: BTreeSet<std::ffi::OsString> = BTreeSet::new();
-    let src_entries =
-        fs::read_dir(src).map_err(|err| format!("failed to read `{}`: {err}", src.display()))?;
+    let src_entries = fs::read_dir(src)
+        .map_err(|err| io_err(format!("failed to read `{}`", src.display()), err))?;
 
     for entry in src_entries {
-        let entry =
-            entry.map_err(|err| format!("failed to read entry in `{}`: {err}", src.display()))?;
+        let entry = entry
+            .map_err(|err| io_err(format!("failed to read entry in `{}`", src.display()), err))?;
         let name = entry.file_name();
         if is_top_level && name == "target" {
             continue;
@@ -754,28 +781,31 @@ fn sync_dir_recursive(src: &Path, dst: &Path, is_top_level: bool) -> Result<(), 
         let dst_path = dst.join(&name);
         let file_type = entry
             .file_type()
-            .map_err(|err| format!("failed to stat `{}`: {err}", src_path.display()))?;
+            .map_err(|err| io_err(format!("failed to stat `{}`", src_path.display()), err))?;
 
         if file_type.is_dir() {
             if dst_path.is_file() || dst_path.is_symlink() {
-                fs::remove_file(&dst_path)
-                    .map_err(|err| format!("failed to remove `{}`: {err}", dst_path.display()))?;
+                fs::remove_file(&dst_path).map_err(|err| {
+                    io_err(format!("failed to remove `{}`", dst_path.display()), err)
+                })?;
             }
             fs::create_dir_all(&dst_path)
-                .map_err(|err| format!("failed to create `{}`: {err}", dst_path.display()))?;
+                .map_err(|err| io_err(format!("failed to create `{}`", dst_path.display()), err))?;
             sync_dir_recursive(&src_path, &dst_path, false)?;
         } else if file_type.is_file() || file_type.is_symlink() {
             if dst_path.is_dir() {
-                fs::remove_dir_all(&dst_path)
-                    .map_err(|err| format!("failed to remove `{}`: {err}", dst_path.display()))?;
+                fs::remove_dir_all(&dst_path).map_err(|err| {
+                    io_err(format!("failed to remove `{}`", dst_path.display()), err)
+                })?;
             }
             let src_bytes = fs::read(&src_path)
-                .map_err(|err| format!("failed to read `{}`: {err}", src_path.display()))?;
+                .map_err(|err| io_err(format!("failed to read `{}`", src_path.display()), err))?;
             let unchanged = dst_path.is_file()
                 && fs::read(&dst_path).is_ok_and(|existing| existing == src_bytes);
             if !unchanged {
-                fs::write(&dst_path, &src_bytes)
-                    .map_err(|err| format!("failed to write `{}`: {err}", dst_path.display()))?;
+                fs::write(&dst_path, &src_bytes).map_err(|err| {
+                    io_err(format!("failed to write `{}`", dst_path.display()), err)
+                })?;
             }
         }
     }
@@ -801,7 +831,7 @@ fn apply_all_patches(
     stdlib_dir: &Path,
     panic: PanicMode,
     verbose: bool,
-) -> Result<(), String> {
+) -> Result<()> {
     let mut patch_files = collect_sorted_patches(&sources_root.join("patches"))?;
     if panic == PanicMode::Unwind {
         patch_files.extend(collect_sorted_patches(
@@ -815,23 +845,31 @@ fn apply_all_patches(
                 eprintln!("cargo-mires: applying patch {name}");
             }
         }
-        let text = fs::read_to_string(&patch_path)
-            .map_err(|err| format!("failed to read patch `{}`: {err}", patch_path.display()))?;
-        patch::apply_patch_p1(stdlib_dir, &text)
-            .map_err(|err| format!("failed to apply patch `{}`: {err}", patch_path.display()))?;
+        let text = fs::read_to_string(&patch_path).map_err(|err| {
+            io_err(
+                format!("failed to read patch `{}`", patch_path.display()),
+                err,
+            )
+        })?;
+        patch::apply_patch_p1(stdlib_dir, &text).map_err(|err| {
+            MiresError::Patch(format!(
+                "failed to apply patch `{}`: {err}",
+                patch_path.display()
+            ))
+        })?;
     }
     Ok(())
 }
 
-fn collect_sorted_patches(dir: &Path) -> Result<Vec<PathBuf>, String> {
+fn collect_sorted_patches(dir: &Path) -> Result<Vec<PathBuf>> {
     if !dir.is_dir() {
         return Ok(Vec::new());
     }
     let mut patches: Vec<(String, PathBuf)> = Vec::new();
     let entries = fs::read_dir(dir).map_err(|err| {
-        format!(
-            "failed to read patches directory `{}`: {err}",
-            dir.display()
+        io_err(
+            format!("failed to read patches directory `{}`", dir.display()),
+            err,
         )
     })?;
     for entry in entries.flatten() {
@@ -848,24 +886,23 @@ fn collect_sorted_patches(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(patches.into_iter().map(|(_, p)| p).collect())
 }
 
-fn patches_digest(dir: &Path) -> Result<String, String> {
+fn patches_digest(dir: &Path) -> Result<String> {
     let patches = collect_sorted_patches(dir)?;
     if patches.is_empty() {
         return Ok(sha256_bytes(b"none\n"));
     }
     let mut material = String::new();
     for path in patches {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("non-UTF-8 patch filename `{}`", path.display()))?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+            MiresError::Toolchain(format!("non-UTF-8 patch filename `{}`", path.display()))
+        })?;
         let digest = sha256_file(&path)?;
         let _ = writeln!(material, "{name} {digest}");
     }
     Ok(sha256_bytes(material.as_bytes()))
 }
 
-fn mires_crate_digest(sources_root: &Path, dir_name: &str) -> Result<String, String> {
+fn mires_crate_digest(sources_root: &Path, dir_name: &str) -> Result<String> {
     let dir = sources_root.join(dir_name);
     let mut material = String::new();
     let mut found = false;
@@ -895,13 +932,9 @@ fn mires_crate_digest(sources_root: &Path, dir_name: &str) -> Result<String, Str
     Ok(sha256_bytes(material.as_bytes()))
 }
 
-fn collect_rs_files(
-    prefix: &str,
-    dir: &Path,
-    out: &mut Vec<(String, PathBuf)>,
-) -> Result<(), String> {
-    let entries =
-        fs::read_dir(dir).map_err(|err| format!("failed to read `{}`: {err}", dir.display()))?;
+fn collect_rs_files(prefix: &str, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    let entries = fs::read_dir(dir)
+        .map_err(|err| io_err(format!("failed to read `{}`", dir.display()), err))?;
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
@@ -918,7 +951,7 @@ fn collect_rs_files(
     Ok(())
 }
 
-fn query_rustc_identity(channel: &str) -> Result<String, String> {
+fn query_rustc_identity(channel: &str) -> Result<String> {
     let mut cmd = Command::new("rustc");
     cmd.arg(format!("+{channel}"))
         .arg("-vV")
@@ -928,10 +961,11 @@ fn query_rustc_identity(channel: &str) -> Result<String, String> {
 
     let output = cmd
         .output()
-        .map_err(|err| format!("failed to execute `rustc +{channel} -vV`: {err}"))?;
+        .map_err(|err| io_err(format!("failed to execute `rustc +{channel} -vV`"), err))?;
     if !output.status.success() {
-        return Err(format!(
-            "cannot identify pinned Rust toolchain `{channel}` (`rustc +{channel} -vV` failed)"
+        return Err(command_failed(
+            "rustc",
+            format!("cannot identify pinned Rust toolchain `{channel}` (`rustc +{channel} -vV` exited with {})", output.status),
         ));
     }
     let raw = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
@@ -952,19 +986,22 @@ fn stdio_for_verbose(verbose: bool) -> Stdio {
     }
 }
 
-fn remove_if_exists(path: &Path) -> Result<(), String> {
+fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_dir() {
                 fs::remove_dir_all(path)
-                    .map_err(|err| format!("failed to remove `{}`: {err}", path.display()))
+                    .map_err(|err| io_err(format!("failed to remove `{}`", path.display()), err))
             } else {
                 fs::remove_file(path)
-                    .map_err(|err| format!("failed to remove `{}`: {err}", path.display()))
+                    .map_err(|err| io_err(format!("failed to remove `{}`", path.display()), err))
             }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("failed to inspect `{}`: {err}", path.display())),
+        Err(err) => Err(io_err(
+            format!("failed to inspect `{}`", path.display()),
+            err,
+        )),
     }
 }
 
@@ -973,9 +1010,9 @@ struct KeyLock {
 }
 
 impl KeyLock {
-    fn acquire(lock_parent: &Path, key: &str) -> Result<Self, String> {
+    fn acquire(lock_parent: &Path, key: &str) -> Result<Self> {
         fs::create_dir_all(lock_parent)
-            .map_err(|err| format!("failed to create `{}`: {err}", lock_parent.display()))?;
+            .map_err(|err| io_err(format!("failed to create `{}`", lock_parent.display()), err))?;
         let lock_dir = lock_parent.join(key);
         if fs::create_dir(&lock_dir).is_err() {
             let owner = fs::read_to_string(lock_dir.join("pid")).unwrap_or_default();
@@ -983,8 +1020,9 @@ impl KeyLock {
             if !owner_trimmed.is_empty() && is_pid_stale(owner_trimmed) {
                 let _ = fs::remove_dir_all(&lock_dir);
                 fs::create_dir(&lock_dir).map_err(|err| {
-                    format!(
-                        "sysroot `{key}` is already being built (failed to reclaim lock): {err}"
+                    io_err(
+                        format!("sysroot `{key}` is already being built (failed to reclaim lock)"),
+                        err,
                     )
                 })?;
             } else {
@@ -993,7 +1031,9 @@ impl KeyLock {
                 } else {
                     format!(" by pid {owner_trimmed}")
                 };
-                return Err(format!("sysroot `{key}` is already being built{suffix}"));
+                return Err(MiresError::Toolchain(format!(
+                    "sysroot `{key}` is already being built{suffix}"
+                )));
             }
         }
         let _ = fs::write(lock_dir.join("pid"), std::process::id().to_string());

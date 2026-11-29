@@ -1380,6 +1380,528 @@ fn collect_rs_paths(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Artifacts emitted by [`SingleFile::build`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleFileArtifacts {
+    /// Compiled JavaScript program (`.mjs` for ESM, `.js` for script).
+    pub program: PathBuf,
+    /// Source map emitted beside `program`, when `source_map` is enabled.
+    pub source_map: Option<PathBuf>,
+    /// TypeScript declarations emitted beside `program`, when `dts` is enabled.
+    pub dts: Option<PathBuf>,
+    /// External runtime shim emitted beside `program`, when `runtime` is [`RuntimeMode::External`]
+    /// with a local `./` shim specifier.
+    pub runtime: Option<PathBuf>,
+    /// Directory containing all emitted artifacts.
+    pub out_dir: PathBuf,
+    /// Path to the linker `.artifacts.json` deployment manifest, if present.
+    pub manifest_path: Option<PathBuf>,
+    /// Raw JSON contents of the linker `.artifacts.json` deployment manifest, if present.
+    pub manifest_json: Option<String>,
+}
+
+/// Slim, zero-dependency builder for compiling a standalone `.rs` source file to JavaScript
+/// from a host `build.rs` via `cargo-mires compile --message-format=json`.
+///
+/// Works with default crate features and outside a local Mires repository checkout by
+/// delegating directly to `cargo-mires`. Emits `cargo:rerun-if-changed` for the input
+/// `.rs` file and toolchain inputs automatically.
+///
+/// Defaults:
+/// * `format`: [`ModuleFormat::Esm`]
+/// * `runtime`: [`RuntimeMode::Inline`]
+/// * `dts`: `true` for ESM, `false` for script
+/// * `source_map`: `true`
+/// * `profile`: [`profile_from_cargo()`] (`ReleaseSpeed` in release builds, `Dev` otherwise)
+/// * `edition`: `"2021"`
+/// * `out_dir`: `$OUT_DIR`
+/// * `output_name`: `<input_stem>.mjs` (for ESM) or `<input_stem>.js` (for script)
+///
+/// ```rust,no_run
+/// let artifacts = mires_build::SingleFile::new("client/hello.rs")
+///     .release()
+///     .build()
+///     .unwrap();
+/// println!("built {}", artifacts.program.display());
+/// ```
+#[derive(Debug, Clone)]
+pub struct SingleFile {
+    input: PathBuf,
+    out_dir: Option<PathBuf>,
+    output_name: Option<String>,
+    profile: Option<Profile>,
+    format: ModuleFormat,
+    runtime: RuntimeMode,
+    shim_module: Option<String>,
+    dts: Option<bool>,
+    source_map: bool,
+    debug_names: bool,
+    panic_mode: Option<PanicMode>,
+    edition: Option<String>,
+    cfgs: Vec<String>,
+    externs: Vec<(String, PathBuf)>,
+    search_dirs: Vec<PathBuf>,
+    toolchain_root: Option<PathBuf>,
+    auto_install: bool,
+}
+
+impl SingleFile {
+    /// Create a builder targeting a standalone `.rs` source file.
+    #[must_use]
+    pub fn new(input: impl Into<PathBuf>) -> Self {
+        Self {
+            input: input.into(),
+            out_dir: None,
+            output_name: None,
+            profile: None,
+            format: ModuleFormat::Esm,
+            runtime: RuntimeMode::Inline,
+            shim_module: None,
+            dts: None,
+            source_map: true,
+            debug_names: false,
+            panic_mode: None,
+            edition: None,
+            cfgs: Vec::new(),
+            externs: Vec::new(),
+            search_dirs: Vec::new(),
+            toolchain_root: None,
+            auto_install: false,
+        }
+    }
+
+    /// Override the artifact output directory. Defaults to `$OUT_DIR`.
+    #[must_use]
+    pub fn out_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.out_dir = Some(dir.into());
+        self
+    }
+
+    /// Override the emitted filename inside `out_dir` (e.g. `"app.mjs"` or `"widget.js"`).
+    ///
+    /// Defaults to `<input_stem>.mjs` for ESM or `<input_stem>.js` for script format.
+    #[must_use]
+    pub fn output_name(mut self, name: impl Into<String>) -> Self {
+        self.output_name = Some(name.into());
+        self
+    }
+
+    /// Build with the default release profile ([`Profile::ReleaseSpeed`]).
+    #[must_use]
+    pub fn release(mut self) -> Self {
+        self.profile = Some(Profile::ReleaseSpeed);
+        self
+    }
+
+    /// Override the compiler profile (`--profile`). Defaults to [`profile_from_cargo()`].
+    #[must_use]
+    pub fn profile(mut self, profile: Profile) -> Self {
+        self.profile = Some(profile);
+        self
+    }
+
+    /// Select the compiler profile automatically from Cargo's `PROFILE` environment variable.
+    #[must_use]
+    pub fn profile_from_cargo(mut self) -> Self {
+        self.profile = None;
+        self
+    }
+
+    /// Select the output JavaScript module format (`--format`). Defaults to [`ModuleFormat::Esm`].
+    #[must_use]
+    pub fn format(mut self, format: ModuleFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    /// Select how the runtime shim is delivered (`--runtime`). Defaults to [`RuntimeMode::Inline`].
+    #[must_use]
+    pub fn runtime(mut self, runtime: RuntimeMode) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    /// Override the external runtime module specifier (`--shim-module`), such as `"./runtime.mjs"`.
+    #[must_use]
+    pub fn shim_module(mut self, specifier: impl Into<String>) -> Self {
+        self.shim_module = Some(specifier.into());
+        self
+    }
+
+    /// Control TypeScript declaration emission (`--dts` / `--no-dts`).
+    ///
+    /// Defaults to `true` for [`ModuleFormat::Esm`] and `false` for [`ModuleFormat::Script`].
+    #[must_use]
+    pub fn dts(mut self, on: bool) -> Self {
+        self.dts = Some(on);
+        self
+    }
+
+    /// Control `.map` source map emission (`--source-map` / `--no-source-map`). Defaults to `true`.
+    #[must_use]
+    pub fn source_map(mut self, on: bool) -> Self {
+        self.source_map = on;
+        self
+    }
+
+    /// Preserve readable top-level item names in release builds (`--debug-names`).
+    #[must_use]
+    pub fn debug_names(mut self, on: bool) -> Self {
+        self.debug_names = on;
+        self
+    }
+
+    /// Select the target panic strategy (`--panic unwind|abort`).
+    #[must_use]
+    pub fn panic_mode(mut self, mode: PanicMode) -> Self {
+        self.panic_mode = Some(mode);
+        self
+    }
+
+    /// Select the Rust edition (`--edition`, e.g. `"2021"` or `"2024"`). Defaults to `"2021"`.
+    #[must_use]
+    pub fn edition(mut self, edition: impl Into<String>) -> Self {
+        self.edition = Some(edition.into());
+        self
+    }
+
+    /// Pass a target `--cfg <SPEC>` to `cargo-mires compile` and emit `cargo::rustc-check-cfg`.
+    #[must_use]
+    pub fn cfg(mut self, cfg: impl Into<String>) -> Self {
+        self.cfgs.push(cfg.into());
+        self
+    }
+
+    /// Link an external compiled `.rlib` crate (`--extern <name>=<path>`). Calls accumulate in order.
+    #[must_use]
+    pub fn extern_crate(mut self, name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        self.externs.push((name.into(), path.into()));
+        self
+    }
+
+    /// Add a dependency search directory (`--search <dir>`). Calls accumulate in order.
+    #[must_use]
+    pub fn search_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.search_dirs.push(dir.into());
+        self
+    }
+
+    /// Override the Mires toolchain checkout or unpacked bundle root (`--mires-root`).
+    #[must_use]
+    pub fn toolchain_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.toolchain_root = Some(root.into());
+        self
+    }
+
+    /// Allow `cargo-mires` to automatically download a prebuilt toolchain bundle
+    /// if missing (`MIRES_AUTO_INSTALL=1`). Defaults to `false`.
+    #[must_use]
+    pub fn auto_install(mut self, on: bool) -> Self {
+        self.auto_install = on;
+        self
+    }
+
+    /// Compile the standalone `.rs` file via `cargo-mires compile --message-format=json`,
+    /// emit Cargo rerun/check-cfg directives, and return the emitted artifacts.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err` if `OUT_DIR` is unset (and [`out_dir`](Self::out_dir) was not called),
+    /// if the input `.rs` file is missing, if `cargo-mires` cannot be located, if
+    /// `cargo-mires compile` fails, or if its JSON output cannot be parsed.
+    pub fn build(self) -> Result<SingleFileArtifacts> {
+        let out_dir = self
+            .out_dir
+            .clone()
+            .or_else(|| env::var_os("OUT_DIR").map(PathBuf::from))
+            .ok_or(BuildError::NoOutDir)?;
+
+        let toolchain_root = resolve_toolchain_root(self.toolchain_root.as_deref());
+
+        for directive in self.check_cfg_directives() {
+            println!("{directive}");
+        }
+        for directive in self.rerun_directives(toolchain_root.as_deref()) {
+            println!("{directive}");
+        }
+
+        match fs::metadata(&self.input) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => {
+                return Err(BuildError::Io {
+                    path: self.input,
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "expected a Rust source file",
+                    ),
+                });
+            }
+            Err(source) => {
+                return Err(BuildError::Io {
+                    path: self.input,
+                    source,
+                });
+            }
+        }
+
+        let cargo_mires = locate_cargo_mires(toolchain_root.as_deref())?;
+        let profile = self.profile.unwrap_or_else(profile_from_cargo);
+        let out_path = self.resolved_output_path(&out_dir);
+        let mut command =
+            self.build_command(&cargo_mires, &out_path, profile, toolchain_root.as_deref());
+
+        let output = command.output().map_err(|source| BuildError::Io {
+            path: cargo_mires,
+            source,
+        })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            eprint!("{stderr}");
+            println!(
+                "cargo::error=mires-build: cargo-mires compile failed for {}",
+                self.input.display()
+            );
+            return Err(BuildError::CargoMires {
+                status: output.status,
+                stderr,
+            });
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let parsed = parse_cargo_mires_compile_json(&stdout)?;
+        build_single_file_artifacts_from_json(parsed)
+    }
+
+    fn resolved_dts(&self) -> bool {
+        self.dts.unwrap_or(self.format == ModuleFormat::Esm)
+    }
+
+    fn resolved_output_path(&self, out_dir: &Path) -> PathBuf {
+        if let Some(name) = &self.output_name {
+            return out_dir.join(name);
+        }
+        let stem = self
+            .input
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("app");
+        let ext = match self.format {
+            ModuleFormat::Esm => "mjs",
+            ModuleFormat::Script => "js",
+        };
+        out_dir.join(format!("{stem}.{ext}"))
+    }
+
+    fn check_cfg_directives(&self) -> Vec<String> {
+        let mut directives = vec!["cargo::rustc-check-cfg=cfg(mires)".to_owned()];
+        for spec in &self.cfgs {
+            if let Some(expr) = check_cfg_expr(spec) {
+                let directive = format!("cargo::rustc-check-cfg={expr}");
+                if !directives.contains(&directive) {
+                    directives.push(directive);
+                }
+            }
+        }
+        directives
+    }
+
+    fn rerun_directives(&self, toolchain_root: Option<&Path>) -> Vec<String> {
+        let mut directives = vec![
+            format!("cargo:rerun-if-env-changed={TOOLCHAIN_ROOT_ENV}"),
+            "cargo:rerun-if-env-changed=PROFILE".to_owned(),
+            format!("cargo:rerun-if-changed={}", self.input.display()),
+        ];
+
+        for (_, path) in &self.externs {
+            directives.push(format!("cargo:rerun-if-changed={}", path.display()));
+        }
+
+        if let Some(root) = toolchain_root {
+            for bin in watched_toolchain_binaries(root) {
+                if bin.is_file() {
+                    directives.push(format!("cargo:rerun-if-changed={}", bin.display()));
+                }
+            }
+        }
+
+        directives
+    }
+
+    fn build_command(
+        &self,
+        cargo_mires: &Path,
+        out_path: &Path,
+        profile: Profile,
+        toolchain_root: Option<&Path>,
+    ) -> Command {
+        let args = self.build_args(out_path, profile, toolchain_root);
+        let mut command = Command::new(cargo_mires);
+        command
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        scrub(&mut command);
+        if self.auto_install {
+            command.env(AUTO_INSTALL_ENV, "1");
+        }
+        command
+    }
+
+    fn build_args(
+        &self,
+        out_path: &Path,
+        profile: Profile,
+        toolchain_root: Option<&Path>,
+    ) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
+            OsString::from("compile"),
+            self.input.as_os_str().to_os_string(),
+            OsString::from("--out"),
+            out_path.as_os_str().to_os_string(),
+            OsString::from("--profile"),
+            OsString::from(profile.as_str()),
+        ];
+
+        if self.debug_names {
+            args.push(OsString::from("--debug-names"));
+        }
+
+        args.push(OsString::from("--format"));
+        args.push(OsString::from(module_format_str(self.format)));
+
+        args.push(OsString::from("--runtime"));
+        args.push(OsString::from(self.runtime.as_str()));
+
+        if let Some(specifier) = &self.shim_module {
+            args.push(OsString::from("--shim-module"));
+            args.push(OsString::from(specifier));
+        }
+
+        args.push(OsString::from(if self.resolved_dts() {
+            "--dts"
+        } else {
+            "--no-dts"
+        }));
+        args.push(OsString::from(if self.source_map {
+            "--source-map"
+        } else {
+            "--no-source-map"
+        }));
+
+        if let Some(panic) = self.panic_mode {
+            args.push(OsString::from("--panic"));
+            args.push(OsString::from(panic.as_str()));
+        }
+
+        if let Some(edition) = &self.edition {
+            args.push(OsString::from("--edition"));
+            args.push(OsString::from(edition));
+        }
+
+        for cfg in &self.cfgs {
+            args.push(OsString::from("--cfg"));
+            args.push(OsString::from(cfg));
+        }
+
+        for (name, path) in &self.externs {
+            args.push(OsString::from("--extern"));
+            args.push(OsString::from(format!("{name}={}", path.display())));
+        }
+
+        for dir in &self.search_dirs {
+            args.push(OsString::from("--search"));
+            args.push(dir.as_os_str().to_os_string());
+        }
+
+        if let Some(root) = toolchain_root {
+            args.push(OsString::from("--mires-root"));
+            args.push(root.as_os_str().to_os_string());
+        }
+
+        args.push(OsString::from("--message-format"));
+        args.push(OsString::from("json"));
+
+        args
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CargoMiresCompileJson {
+    schema: u32,
+    out_dir: PathBuf,
+    program: PathBuf,
+    #[serde(default)]
+    source_map: Option<PathBuf>,
+    #[serde(default)]
+    dts: Option<PathBuf>,
+    #[serde(default)]
+    runtime_file: Option<PathBuf>,
+    #[serde(default)]
+    manifest_path: Option<PathBuf>,
+}
+
+fn parse_cargo_mires_compile_json(stdout: &str) -> Result<CargoMiresCompileJson> {
+    let trimmed = stdout.trim();
+    let parsed: CargoMiresCompileJson = match serde_json::from_str(trimmed) {
+        Ok(val) => val,
+        Err(primary_err) => trimmed
+            .lines()
+            .rev()
+            .map(str::trim)
+            .filter(|line| line.starts_with('{'))
+            .find_map(|line| serde_json::from_str::<CargoMiresCompileJson>(line).ok())
+            .ok_or_else(|| BuildError::InvalidCargoMiresJson {
+                detail: primary_err.to_string(),
+            })?,
+    };
+
+    if parsed.schema != CARGO_MIRES_JSON_SCHEMA {
+        return Err(BuildError::InvalidCargoMiresJson {
+            detail: format!(
+                "unsupported schema version {} (expected {CARGO_MIRES_JSON_SCHEMA})",
+                parsed.schema
+            ),
+        });
+    }
+
+    Ok(parsed)
+}
+
+fn build_single_file_artifacts_from_json(
+    parsed: CargoMiresCompileJson,
+) -> Result<SingleFileArtifacts> {
+    if !parsed.program.is_file() {
+        return Err(BuildError::MissingOutput {
+            path: parsed.program,
+        });
+    }
+
+    let manifest_json = if let Some(path) = &parsed.manifest_path {
+        if path.is_file() {
+            Some(fs::read_to_string(path).map_err(|source| BuildError::Io {
+                path: path.clone(),
+                source,
+            })?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(SingleFileArtifacts {
+        program: parsed.program,
+        source_map: parsed.source_map,
+        dts: parsed.dts,
+        runtime: parsed.runtime_file,
+        out_dir: parsed.out_dir,
+        manifest_path: parsed.manifest_path,
+        manifest_json,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2127,5 +2649,212 @@ mod tests {
         assert!(out_dir.join("order.d.mts").is_file());
         assert!(unrelated.is_file());
         assert!(outside.is_file());
+    }
+
+    #[test]
+    fn single_file_builder_resolves_defaults_flags_and_rerun_directives() {
+        let dir = TempDir::new("single-file-builder");
+        let input = dir.path().join("hello.rs");
+        fs::write(
+            &input,
+            "#[no_mangle] pub extern \"C\" fn hi() -> i32 { 1 }\n",
+        )
+        .unwrap();
+
+        let default_builder = SingleFile::new(&input);
+        let out_dir = Path::new("/tmp/out");
+        assert_eq!(
+            default_builder.resolved_output_path(out_dir),
+            PathBuf::from("/tmp/out/hello.mjs")
+        );
+        let default_args = strings(&default_builder.build_args(
+            &default_builder.resolved_output_path(out_dir),
+            Profile::Dev,
+            None,
+        ));
+        assert_eq!(
+            default_args,
+            [
+                "compile",
+                input.to_string_lossy().as_ref(),
+                "--out",
+                "/tmp/out/hello.mjs",
+                "--profile",
+                "dev",
+                "--format",
+                "esm",
+                "--runtime",
+                "inline",
+                "--dts",
+                "--source-map",
+                "--message-format",
+                "json",
+            ]
+        );
+
+        let full_builder = SingleFile::new(&input)
+            .out_dir("/custom/out")
+            .output_name("widget.js")
+            .release()
+            .profile(Profile::ReleaseSize)
+            .format(ModuleFormat::Script)
+            .runtime(RuntimeMode::External)
+            .shim_module("./rt.js")
+            .dts(false)
+            .source_map(false)
+            .debug_names(true)
+            .panic_mode(PanicMode::Abort)
+            .edition("2024")
+            .cfg("client")
+            .extern_crate("abi", "/deps/libabi.rlib")
+            .search_dir("/deps")
+            .toolchain_root("/opt/mires")
+            .auto_install(true);
+
+        let custom_out = full_builder.resolved_output_path(Path::new("/custom/out"));
+        assert_eq!(custom_out, PathBuf::from("/custom/out/widget.js"));
+        let full_args = strings(&full_builder.build_args(
+            &custom_out,
+            full_builder.profile.unwrap(),
+            full_builder.toolchain_root.as_deref(),
+        ));
+        assert_eq!(
+            full_args,
+            [
+                "compile",
+                input.to_string_lossy().as_ref(),
+                "--out",
+                "/custom/out/widget.js",
+                "--profile",
+                "release-size",
+                "--debug-names",
+                "--format",
+                "script",
+                "--runtime",
+                "external",
+                "--shim-module",
+                "./rt.js",
+                "--no-dts",
+                "--no-source-map",
+                "--panic",
+                "abort",
+                "--edition",
+                "2024",
+                "--cfg",
+                "client",
+                "--extern",
+                "abi=/deps/libabi.rlib",
+                "--search",
+                "/deps",
+                "--mires-root",
+                "/opt/mires",
+                "--message-format",
+                "json",
+            ]
+        );
+
+        let reruns = full_builder.rerun_directives(None);
+        assert!(reruns.contains(&"cargo:rerun-if-env-changed=MIRES_ROOT".to_owned()));
+        assert!(reruns.contains(&"cargo:rerun-if-env-changed=PROFILE".to_owned()));
+        assert!(reruns.contains(&format!("cargo:rerun-if-changed={}", input.display())));
+        assert!(reruns.contains(&"cargo:rerun-if-changed=/deps/libabi.rlib".to_owned()));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "windows"))]
+    fn single_file_build_delegates_to_cargo_mires_compile_and_parses_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("single-file-e2e-json");
+        let input = dir.path().join("app.rs");
+        fs::write(
+            &input,
+            "#[no_mangle] pub extern \"C\" fn answer() -> i32 { 42 }\n",
+        )
+        .unwrap();
+
+        let toolchain_dir = dir.path().join("mires");
+        let bundle_bin_dir = toolchain_dir.join("bin");
+        fs::create_dir_all(&bundle_bin_dir).unwrap();
+        let out_dir = dir.path().join("out");
+        let recorded_args = dir.path().join("recorded-compile-args.txt");
+        let fake_cargo_mires = bundle_bin_dir.join("cargo-mires");
+
+        let manifest_text = r#"{"schema":2,"entries":{},"artifacts":{}}"#;
+        let json_payload = serde_json::json!({
+            "schema": 1,
+            "input": input,
+            "crate_name": "app",
+            "profile": "release-speed",
+            "format": "esm",
+            "runtime": "external",
+            "edition": "2024",
+            "out_dir": out_dir,
+            "program": out_dir.join("custom.mjs"),
+            "source_map": out_dir.join("custom.mjs.map"),
+            "dts": out_dir.join("custom.d.mts"),
+            "runtime_file": out_dir.join("shim.mjs"),
+            "manifest_path": out_dir.join("custom.mjs.artifacts.json"),
+            "elapsed_secs": 0.05
+        });
+
+        let script = format!(
+            concat!(
+                "#!/usr/bin/env bash\n",
+                "set -euo pipefail\n",
+                "printf '%s\\n' \"$@\" >'{}'\n",
+                "out='{}'\n",
+                "mkdir -p \"$out\"\n",
+                "printf 'export function answer() {{ return 42; }}\\n' >\"$out/custom.mjs\"\n",
+                "printf '{{\"version\":3}}' >\"$out/custom.mjs.map\"\n",
+                "printf 'export function answer(): number;\\n' >\"$out/custom.d.mts\"\n",
+                "printf 'export const __rt = {{}};\\n' >\"$out/shim.mjs\"\n",
+                "printf '%s' '{}' >\"$out/custom.mjs.artifacts.json\"\n",
+                "printf '%s\\n' '{}'\n",
+            ),
+            recorded_args.display(),
+            out_dir.display(),
+            manifest_text,
+            json_payload,
+        );
+        fs::write(&fake_cargo_mires, script).unwrap();
+        fs::set_permissions(&fake_cargo_mires, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let artifacts = SingleFile::new(&input)
+            .out_dir(&out_dir)
+            .output_name("custom.mjs")
+            .release()
+            .format(ModuleFormat::Esm)
+            .runtime(RuntimeMode::External)
+            .dts(true)
+            .source_map(true)
+            .debug_names(true)
+            .edition("2024")
+            .toolchain_root(&toolchain_dir)
+            .build()
+            .unwrap();
+
+        assert_eq!(artifacts.program, out_dir.join("custom.mjs"));
+        assert_eq!(artifacts.source_map, Some(out_dir.join("custom.mjs.map")));
+        assert_eq!(artifacts.dts, Some(out_dir.join("custom.d.mts")));
+        assert_eq!(artifacts.runtime, Some(out_dir.join("shim.mjs")));
+        assert_eq!(artifacts.out_dir, out_dir);
+        assert_eq!(
+            artifacts.manifest_path,
+            Some(out_dir.join("custom.mjs.artifacts.json"))
+        );
+        assert_eq!(artifacts.manifest_json.as_deref(), Some(manifest_text));
+
+        let recorded: Vec<String> = fs::read_to_string(&recorded_args)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(recorded[0], "compile");
+        assert!(recorded.windows(2).any(|w| w == ["--edition", "2024"]));
+        assert!(recorded.contains(&"--debug-names".to_owned()));
+        assert!(recorded
+            .windows(2)
+            .any(|w| w == ["--message-format", "json"]));
     }
 }

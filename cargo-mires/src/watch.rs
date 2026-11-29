@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::build;
 use crate::cli::BuildCliOptions;
+use crate::error::Result;
 use crate::metadata;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(300);
@@ -25,7 +26,7 @@ pub struct FileStamp {
 pub type Snapshot = BTreeMap<PathBuf, FileStamp>;
 
 /// Run an initial build and then poll workspace/crate sources every 300ms for changes.
-pub fn run(opts: &BuildCliOptions) -> Result<(), String> {
+pub fn run(opts: &BuildCliOptions) -> Result<()> {
     let ctx = metadata::load_package_context(opts)?;
     let roots = watched_roots(&ctx.workspace_root, &ctx.package.manifest_dir);
     let ignore_dirs = vec![ctx.config.out_dir.clone(), ctx.target_directory.clone()];

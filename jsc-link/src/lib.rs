@@ -12,6 +12,7 @@
 
 pub mod diag;
 pub mod runtime_emit;
+pub(crate) mod runtime_shim;
 
 /// The `js!{}` block and `#[js_extern]` descriptor formats, shared via `mires-marker-abi`.
 pub(crate) use mires_marker_abi::{block, descriptor};
@@ -27,7 +28,7 @@ mod report;
 
 /// The shared crate's modules, under the names the moved code already spells them by.
 pub(crate) use rcgjs_object::{
-    dts, item, jir, jsast, lane_report, manifest, minify, opts, ptr, sourcemap,
+    dts, item, jir, jsast, jslex, lane_report, manifest, minify, opts, ptr, sourcemap,
 };
 
 pub use link::run;

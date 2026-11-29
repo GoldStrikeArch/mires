@@ -1,11 +1,10 @@
-//! The object file: format 29.
+//! The object file: format 30.
 //!
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib. It
 //! has two halves. The **text section** comes first: the codegen unit's prologue and every item's
-//! printed baseline JavaScript, concatenated, exactly as v1 wrote them — so an item's `js` is a
-//! byte-identical slice whether the object was written before or after this format. The **binary
-//! member** follows, and a fixed-size **trailer** closes the file so a reader finds the member
-//! without scanning the text:
+//! printed baseline JavaScript, concatenated, so an item's `js` is a byte-identical slice. The
+//! **binary member** follows, and a fixed-size **trailer** closes the file so a reader finds the
+//! member without scanning the text:
 //!
 //! ```text
 //! text section        UTF-8: prologue + item JavaScript, back to back
@@ -22,10 +21,9 @@
 //! | S1 | interns | `postcard(Packed { ulen, deflate(postcard(Interns)) })`: strings, bytes, signatures, source facts, the crate-scope `TypeTable`. |
 //! | S2 | summaries | `postcard(Vec<ItemSummary>)`, uncompressed, decoded eagerly. |
 //! | S3 | bodies | `u32 table len · postcard(Vec<BlobEntry>) · blobs`: content-addressed, independently deflated `postcard(Body)` blobs; two items with one body share one blob. |
-//! | S4 | baseline | Opaque to this crate: the producer's per-item baseline record (source map, zombies, debug path, TypeScript signature). |
+//! | S4 | baseline | Per-item baseline records (zombies, debug path, source map, TypeScript signature, optimization info, allocator provider). |
 //! | S5 | origins | Independently deflated `postcard(OriginTable)` blobs, one per item that has a body. |
 //! | S7 | sources | Independently deflated source text, retained for later source-map emission. |
-//! | S6 | legacy | Compatibility and report facts still consumed by the linker: analysis summaries, shadow checks, and optimization info. |
 //!
 //! [`ItemSummary::fallback`] addresses the text section (`offset` from the start of the file),
 //! [`ItemSummary::body`] a blob in S3 and [`ItemSummary::origin`] a blob in S5, both relative to
@@ -52,7 +50,7 @@ use crate::jir::summary::{self, Availability, ItemClass, ItemSummary, SemanticKe
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 29;
+pub const FORMAT_VERSION: u16 = 30;
 
 /// The marker that opens the member and the trailer.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";
@@ -67,7 +65,7 @@ const TRAILER_LEN: usize = 6 + 2 + 8;
 /// What an item is, which decides how it is ordered in the output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ItemKind {
-    /// Append-only: postcard serializes this enum by index, and the index is the format 19 tag.
+    /// Append-only: postcard serializes this enum by discriminant index.
     ///
     /// A function declaration. Hoisted by JavaScript, so order does not matter.
     Fn,
@@ -397,7 +395,7 @@ pub struct ItemInput<'a> {
 /// Builds one object: text section first, then the member, then the trailer.
 ///
 /// Items are pushed in output order; the index [`Writer::push_item`] returns is the item's position
-/// in S2, which is also the position the producer writes its S4 and S6 records at.
+/// in S2, which is also the position the producer writes its S4 record at.
 pub struct Writer {
     header: Header,
     text: String,
@@ -628,7 +626,7 @@ pub struct Object {
     sources: Vec<u8>,
 }
 
-/// Whether `bytes` end in a format 20 trailer. Cheap; does not validate anything else.
+/// Whether `bytes` end in an object trailer (`MAGIC`). Cheap; does not validate anything else.
 pub fn is_object(bytes: &[u8]) -> bool {
     bytes.len() >= TRAILER_LEN && bytes[bytes.len() - TRAILER_LEN..].starts_with(&MAGIC)
 }

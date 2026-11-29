@@ -1,7 +1,6 @@
-//! Compiles Rust client crates to JavaScript from a Cargo build script.
+//! Compiles Rust client crates and standalone `.rs` files to JavaScript from a Cargo build script.
 //!
-//! Two builders cover the two ways a host Cargo crate embeds Rust-compiled
-//! JavaScript:
+//! Three builders cover how a host Cargo crate embeds Rust-compiled JavaScript:
 //!
 //! * [`Crate`] (always available, zero heavy dependencies) compiles a full
 //!   Cargo package (with its own `Cargo.toml`, `std`, `alloc`, and crates.io
@@ -16,6 +15,19 @@
 //!   let client = mires_build::Crate::new("../client")
 //!       .release()
 //!       .emit_rust_module("client_assets.rs")
+//!       .build()
+//!       .unwrap();
+//!   ```
+//!
+//! * [`SingleFile`] (always available, zero heavy dependencies) compiles a
+//!   standalone `.rs` source file directly via `cargo-mires compile --message-format=json`,
+//!   working outside a local Mires checkout and emitting `cargo:rerun-if-changed`
+//!   for the input `.rs` file:
+//!
+//!   ```rust,no_run
+//!   let script = mires_build::SingleFile::new("client/app.rs")
+//!       .release()
+//!       .edition("2024")
 //!       .build()
 //!       .unwrap();
 //!   ```

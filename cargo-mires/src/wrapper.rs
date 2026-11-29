@@ -11,26 +11,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use serde::{Deserialize, Serialize};
+
 use crate::cli::PanicMode;
+use crate::error::{command_failed, io_err, MiresError, Result};
 
 pub const ENV_WRAPPER_ACTIVE: &str = "MIRES_RUSTC_WRAPPER";
+pub const ENV_WRAPPER_CONFIG: &str = "MIRES_WRAPPER_CONFIG";
 pub const ENV_LINK_WRAPPER: &str = "MIRES_LINK_WRAPPER";
 pub const ENV_REAL_JSC_LINK: &str = "MIRES_REAL_JSC_LINK";
 pub const ENV_TEST_CRATE_NAME: &str = "MIRES_TEST_CRATE_NAME";
-pub const ENV_MODE: &str = "MIRES_WRAPPER_MODE";
-pub const ENV_TARGET: &str = "MIRES_WRAPPER_TARGET";
-pub const ENV_TARGET_NAME: &str = "MIRES_WRAPPER_TARGET_NAME";
-pub const ENV_JSON_TARGET: &str = "MIRES_WRAPPER_JSON_TARGET";
-pub const ENV_SYSROOT: &str = "MIRES_WRAPPER_SYSROOT";
-pub const ENV_BACKEND: &str = "MIRES_WRAPPER_BACKEND";
-pub const ENV_PRODUCER: &str = "MIRES_WRAPPER_PRODUCER";
-pub const ENV_PANIC: &str = "MIRES_WRAPPER_PANIC";
-pub const ENV_EMIT_ARGS: &str = "MIRES_WRAPPER_EMIT_ARGS";
-pub const ENV_LINK_ARGS: &str = "MIRES_WRAPPER_LINK_ARGS";
-pub const ENV_CFGS: &str = "MIRES_WRAPPER_CFGS";
-pub const ENV_JSC_LINK: &str = "MIRES_WRAPPER_JSC_LINK";
-pub const ENV_RECORD_FILE: &str = "MIRES_WRAPPER_RECORD";
-pub const ENV_VERBOSE: &str = "MIRES_WRAPPER_VERBOSE";
 
 /// Placeholder `js-root` rewritten by `run_link_wrapper` to the test binary's `main` JS symbol.
 const TEST_MAIN_ROOT_SENTINEL: &str = "__MIRES_TEST_MAIN__";
@@ -46,29 +36,38 @@ const CONFLICTING_CODEGEN_KEYS: [&str; 6] = [
 ];
 
 /// Wrapper operating mode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WrapperMode {
     Build,
     Check,
     Test,
 }
 
-/// Configuration passed from `cargo-mires` parent process to the wrapper via environment variables.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Configuration passed from `cargo-mires` parent process to the wrapper via `MIRES_WRAPPER_CONFIG` JSON.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct WrapperConfig {
     pub mode: WrapperMode,
     pub target: String,
     pub target_name: String,
     pub is_json_target: bool,
     pub sysroot: PathBuf,
+    #[serde(default)]
     pub backend: PathBuf,
+    #[serde(default)]
     pub producer: String,
     pub panic: PanicMode,
+    #[serde(default)]
     pub emit_args: Vec<String>,
+    #[serde(default)]
     pub link_args: Vec<String>,
+    #[serde(default)]
     pub cfgs: Vec<String>,
+    #[serde(default)]
     pub jsc_link: PathBuf,
+    #[serde(default)]
     pub record_file: Option<PathBuf>,
+    #[serde(default)]
     pub verbose: bool,
 }
 
@@ -132,7 +131,8 @@ pub fn run() -> ExitCode {
 
     let mut cmd = Command::new(&rustc_exe);
     cmd.args(&rewritten.args);
-    cmd.env_remove(ENV_WRAPPER_ACTIVE);
+    cmd.env_remove(ENV_WRAPPER_ACTIVE)
+        .env_remove(ENV_WRAPPER_CONFIG);
     if rewritten.set_jsc_link {
         let use_test_link_wrapper = cfg.mode == WrapperMode::Test && has_test_flag(&args);
         if use_test_link_wrapper {
@@ -182,70 +182,46 @@ pub fn run() -> ExitCode {
 }
 
 impl WrapperConfig {
-    fn from_env() -> Result<Self, String> {
-        let mode = match env::var(ENV_MODE).as_deref() {
-            Ok("build") => WrapperMode::Build,
-            Ok("check") => WrapperMode::Check,
-            Ok("test") => WrapperMode::Test,
-            Ok(other) => return Err(format!("invalid `{ENV_MODE}`: `{other}`")),
-            Err(_) => return Err(format!("missing `{ENV_MODE}`")),
-        };
-        let target = required_env(ENV_TARGET)?;
-        let target_name = required_env(ENV_TARGET_NAME)?;
-        let is_json_target = env::var(ENV_JSON_TARGET).as_deref() == Ok("1");
-        let sysroot = PathBuf::from(required_env(ENV_SYSROOT)?);
-        let panic_raw = required_env(ENV_PANIC)?;
-        let panic = PanicMode::parse(&panic_raw)
-            .ok_or_else(|| format!("invalid `{ENV_PANIC}`: `{panic_raw}`"))?;
-
-        let (backend, producer, jsc_link) =
-            if matches!(mode, WrapperMode::Build | WrapperMode::Test) {
-                (
-                    PathBuf::from(required_env(ENV_BACKEND)?),
-                    required_env(ENV_PRODUCER)?,
-                    PathBuf::from(required_env(ENV_JSC_LINK)?),
-                )
-            } else {
-                (PathBuf::new(), String::new(), PathBuf::new())
-            };
-
-        let emit_args = parse_lines_env(ENV_EMIT_ARGS);
-        let link_args = parse_lines_env(ENV_LINK_ARGS);
-        let cfgs = parse_lines_env(ENV_CFGS);
-        let record_file = env::var_os(ENV_RECORD_FILE).map(PathBuf::from);
-        let verbose = env::var(ENV_VERBOSE).as_deref() == Ok("1");
-
-        Ok(Self {
-            mode,
-            target,
-            target_name,
-            is_json_target,
-            sysroot,
-            backend,
-            producer,
-            panic,
-            emit_args,
-            link_args,
-            cfgs,
-            jsc_link,
-            record_file,
-            verbose,
+    /// Serialize this wrapper configuration to a JSON string for `MIRES_WRAPPER_CONFIG`.
+    pub fn to_env_json(&self) -> Result<String> {
+        serde_json::to_string(self).map_err(|err| {
+            MiresError::Config(format!("failed to serialize `{ENV_WRAPPER_CONFIG}`: {err}"))
         })
     }
-}
 
-fn required_env(key: &str) -> Result<String, String> {
-    env::var(key).map_err(|_| format!("missing environment variable `{key}`"))
-}
+    /// Deserialize and validate a `WrapperConfig` from a `MIRES_WRAPPER_CONFIG` JSON string.
+    pub fn from_env_json(raw: &str) -> Result<Self> {
+        let cfg: Self = serde_json::from_str(raw).map_err(|err| {
+            MiresError::Config(format!("invalid `{ENV_WRAPPER_CONFIG}` JSON: {err}"))
+        })?;
+        if cfg.target.is_empty() || cfg.target_name.is_empty() || cfg.sysroot.as_os_str().is_empty()
+        {
+            return Err(MiresError::Config(format!(
+                "`{ENV_WRAPPER_CONFIG}` requires non-empty `target`, `target_name`, and `sysroot`"
+            )));
+        }
+        if matches!(cfg.mode, WrapperMode::Build | WrapperMode::Test)
+            && (cfg.backend.as_os_str().is_empty()
+                || cfg.producer.is_empty()
+                || cfg.jsc_link.as_os_str().is_empty())
+        {
+            return Err(MiresError::Config(format!(
+                "`{ENV_WRAPPER_CONFIG}` requires non-empty `backend`, `producer`, and `jsc_link` for `{:?}` mode",
+                cfg.mode
+            )));
+        }
+        Ok(cfg)
+    }
 
-fn parse_lines_env(key: &str) -> Vec<String> {
-    env::var(key)
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_owned)
-        .collect()
+    /// Load `WrapperConfig` from the `MIRES_WRAPPER_CONFIG` environment variable.
+    fn from_env() -> Result<Self> {
+        let raw = env::var(ENV_WRAPPER_CONFIG).map_err(|_| {
+            MiresError::Config(format!(
+                "missing environment variable `{ENV_WRAPPER_CONFIG}`"
+            ))
+        })?;
+        Self::from_env_json(&raw)
+    }
 }
 
 /// Classify a `rustc` invocation as a Cargo probe, host crate build, or target crate build.
@@ -516,7 +492,8 @@ pub fn run_link_wrapper() -> ExitCode {
     let mut cmd = Command::new(&real_jsc_link);
     cmd.args(&args)
         .env_remove(ENV_LINK_WRAPPER)
-        .env_remove(ENV_WRAPPER_ACTIVE);
+        .env_remove(ENV_WRAPPER_ACTIVE)
+        .env_remove(ENV_WRAPPER_CONFIG);
     let status = match cmd.status() {
         Ok(status) => status,
         Err(err) => {
@@ -557,18 +534,19 @@ fn prepare_test_manifest(
     real_jsc_link: &Path,
     manifest_path: &Path,
     crate_name: Option<&str>,
-) -> Result<Option<(PathBuf, String)>, String> {
+) -> Result<Option<(PathBuf, String)>> {
     let printed = Command::new(real_jsc_link)
         .arg("--print-manifest")
         .arg(manifest_path)
         .env_remove(ENV_LINK_WRAPPER)
         .env_remove(ENV_WRAPPER_ACTIVE)
+        .env_remove(ENV_WRAPPER_CONFIG)
         .output()
-        .map_err(|err| format!("failed to run `jsc-link --print-manifest`: {err}"))?;
+        .map_err(|err| io_err("failed to run `jsc-link --print-manifest`", err))?;
     if !printed.status.success() {
-        return Err(format!(
-            "`jsc-link --print-manifest` failed with {}",
-            printed.status
+        return Err(command_failed(
+            "jsc-link --print-manifest",
+            format!("exited with {}", printed.status),
         ));
     }
     let text = String::from_utf8_lossy(&printed.stdout);
@@ -576,22 +554,24 @@ fn prepare_test_manifest(
     let out_file = parse_manifest_output(&text);
 
     let main_sym = find_main_symbol_in_objects(&objects, crate_name).ok_or_else(|| {
-        format!(
+        MiresError::Build(format!(
             "failed to locate test `main` symbol in CGU objects ({})",
             objects
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
-        )
+        ))
     })?;
 
     let raw = fs::read(manifest_path)
-        .map_err(|err| format!("failed to read `{}`: {err}", manifest_path.display()))?;
-    let patched = replace_postcard_string(&raw, TEST_MAIN_ROOT_SENTINEL, &main_sym)
-        .ok_or_else(|| "test root sentinel not found in `jsc-link` manifest".to_owned())?;
+        .map_err(|err| io_err(format!("failed to read `{}`", manifest_path.display()), err))?;
+    let patched =
+        replace_postcard_string(&raw, TEST_MAIN_ROOT_SENTINEL, &main_sym).ok_or_else(|| {
+            MiresError::Build("test root sentinel not found in `jsc-link` manifest".to_owned())
+        })?;
     fs::write(manifest_path, patched)
-        .map_err(|err| format!("failed to write patched manifest: {err}"))?;
+        .map_err(|err| io_err("failed to write patched manifest", err))?;
 
     Ok(out_file.map(|path| (path, main_sym)))
 }
@@ -722,17 +702,17 @@ fn encode_postcard_str(s: &str) -> Vec<u8> {
     out
 }
 
-fn append_test_main_export(out_file: &Path, main_sym: &str) -> Result<(), String> {
+fn append_test_main_export(out_file: &Path, main_sym: &str) -> Result<()> {
     let text = fs::read_to_string(out_file)
-        .map_err(|err| format!("failed to read `{}`: {err}", out_file.display()))?;
+        .map_err(|err| io_err(format!("failed to read `{}`", out_file.display()), err))?;
     if text.contains("export function main(") {
         return Ok(());
     }
     let emitted_ident = resolve_emitted_main_ident(&text, main_sym).ok_or_else(|| {
-        format!(
+        MiresError::Build(format!(
             "failed to resolve emitted `main` identifier (expected `{main_sym}` or caller of `__mires_test_main_static`) in `{}`",
             out_file.display()
-        )
+        ))
     })?;
     let mut updated = text;
     if !updated.ends_with('\n') {
@@ -742,7 +722,7 @@ fn append_test_main_export(out_file: &Path, main_sym: &str) -> Result<(), String
         "export function main() {{ return {emitted_ident}(); }}\n"
     ));
     fs::write(out_file, updated.as_bytes())
-        .map_err(|err| format!("failed to write `{}`: {err}", out_file.display()))
+        .map_err(|err| io_err(format!("failed to write `{}`", out_file.display()), err))
 }
 
 /// Resolves the final emitted JS identifier for `main` (handling both unminified and
@@ -1380,5 +1360,52 @@ Manifest {\n\
             .args
             .windows(2)
             .any(|window| window == ["--cfg", "user_feature"]));
+    }
+
+    #[test]
+    fn wrapper_config_json_round_trips_special_chars_and_validates_modes() {
+        let mut cfg = sample_config(WrapperMode::Build);
+        cfg.sysroot = PathBuf::from("/tmp/path with spaces\nand newline/sysroot");
+        cfg.cfgs = vec!["client".to_owned(), "mode=\"csr\"".to_owned()];
+        cfg.link_args
+            .push("js-workspace-root=/tmp/ws\nline2".to_owned());
+        cfg.record_file = Some(PathBuf::from("/tmp/rec file.txt"));
+        cfg.verbose = true;
+
+        let json = cfg.to_env_json().unwrap();
+        let parsed = WrapperConfig::from_env_json(&json).unwrap();
+        assert_eq!(parsed, cfg);
+
+        // Check mode allows omitted backend/producer/jsc_link.
+        let check_cfg = WrapperConfig {
+            mode: WrapperMode::Check,
+            target: "wasm32-unknown-unknown".to_owned(),
+            target_name: "wasm32-unknown-unknown".to_owned(),
+            is_json_target: false,
+            sysroot: PathBuf::from("/mires/sysroot"),
+            backend: PathBuf::new(),
+            producer: String::new(),
+            panic: PanicMode::Abort,
+            emit_args: Vec::new(),
+            link_args: Vec::new(),
+            cfgs: vec!["foo".to_owned()],
+            jsc_link: PathBuf::new(),
+            record_file: None,
+            verbose: false,
+        };
+        let check_json = check_cfg.to_env_json().unwrap();
+        assert_eq!(
+            WrapperConfig::from_env_json(&check_json).unwrap(),
+            check_cfg
+        );
+
+        // Build mode rejects missing backend/producer/jsc_link.
+        let mut invalid_build = check_cfg;
+        invalid_build.mode = WrapperMode::Build;
+        let bad_json = invalid_build.to_env_json().unwrap();
+        assert!(WrapperConfig::from_env_json(&bad_json).is_err());
+
+        // Malformed JSON is rejected cleanly.
+        assert!(WrapperConfig::from_env_json("not-json").is_err());
     }
 }
