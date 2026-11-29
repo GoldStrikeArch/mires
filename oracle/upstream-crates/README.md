@@ -24,10 +24,11 @@ with `RCGJS_WITNESS_CHECK=1`.
 ## Usage
 
 ```bash
-# Fast tier (curated 7 diverse crates in dev profile, ~30–50s, suitable for PR CI)
+# Fast tier (curated 7 diverse crates in dev & release-speed profiles, suitable for PR CI)
 node oracle/run-upstream-crates.mjs --tier fast
+node oracle/run-upstream-crates.mjs --tier fast --profiles dev,release-speed
 
-# Full tier (all 59 crates across dev and release-balanced with witness checking)
+# Full tier (all 64 crates across dev and release-balanced with witness checking; 0 releaseSkippedTests)
 node oracle/run-upstream-crates.mjs --tier full
 
 # Custom crate / profile / witness selection

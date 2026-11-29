@@ -9,7 +9,7 @@ Self-contained differential test suite verifying the full Mires JS/TS boundary c
 
 ## Structure
 
-- `ffi-core/` — Comprehensive `#[js_export]` crate covering structs/enums/renaming, ES6 classes + `Drop`/`Symbol.dispose`, `#[js_opaque]` + `HostHandle`, `JsFn` callbacks + 3-frame LIFO exception unwinding & Rust `panic!` across FFI, numeric/BigInt/float/Unicode/collection marshaling, and `async`/`Promise` interop with concurrent tasks and drop guards across `.await`.
+- `ffi-core/` — Comprehensive `#[js_export]` crate covering structs/enums/renaming, ES6 classes + `Drop`/`Symbol.dispose`, `#[js_opaque]` + `HostHandle`, `JsFn` callbacks + 3-frame LIFO exception unwinding & Rust `panic!` across FFI, sized `Box<T>` & deep cyclic recursive ADTs (depth 27 via `MarshalPool`), numeric/BigInt/float/Unicode/collection marshaling (`HashMap`, `BTreeMap`, `HashSet`/`BTreeSet` ↔ JS `Set<T>`, `Uint8Array`), and `async`/`Promise` interop with concurrent tasks and drop guards across `.await`.
 - `ffi-chunks/` — Multi-chunk ESM crate (`alpha`, `beta`, `counter_widget`, `worker_rpc`) with shared live Rust state, chunked ES6 class, async procedure, per-chunk `.d.mts` isolation, and `--npm` `package.json` `"exports"` subpath resolution.
 - `native-oracle/` — Host binary emitting canonical JSON digests for differential parity assertions.
 - `harness/run-engine.mjs` — Engine-agnostic ESM test runner executed identically by Node, Bun, and Deno.

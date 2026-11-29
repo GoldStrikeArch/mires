@@ -131,6 +131,7 @@ FAST_FIXTURES=(
 	483_slice_as_chunks_pod
 	484_generic_array_scalar_and_tinystr_byte_view
 	485_nested_chunks_and_offset0_prefix_erasure
+	486_str_subslice_ptr_provenance
 	guard_as_chunks
 	guard_custom_allocator
 	guard_heap_retype
