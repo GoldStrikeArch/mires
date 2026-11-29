@@ -15,7 +15,7 @@ use rcgjs_object::jir::types::{
 };
 use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
 
-use crate::item::{item_map, ItemKind, JsItem, JsName, LinkItem, Linkage};
+use crate::item::{JsName, LinkItem};
 use crate::plan::abi_flat::{LaneComponent, ProductNode, RecursiveShape, TaggedShape};
 
 /// The key an enum object carries its variant name under (`value.rs:211`).
@@ -1112,52 +1112,6 @@ pub fn needed_enum_clone_lowerings(
         out.push((name, lowering));
     }
     out
-}
-
-/// Printed [`LinkItem`] variant of [`needed_enum_clone_lowerings`] for physical cost measurement.
-pub fn needed_enum_clone_items(
-    work_table: &BTreeMap<JsName, LinkItem>,
-    referenced: &BTreeSet<JsName>,
-    existing: &BTreeSet<JsName>,
-) -> Vec<LinkItem> {
-    needed_enum_clone_lowerings(work_table, referenced, existing)
-        .into_iter()
-        .map(|(name, lowering)| {
-            let printed = JsItem {
-                name: name.clone(),
-                kind: ItemKind::Fn,
-                decl: lowering.decl,
-                refs: lowering.refs.clone(),
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: "large enum clone helper".to_owned(),
-                order: None,
-                loc: None,
-                names: Vec::new(),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: Default::default(),
-            };
-            let (js, mappings) = printed.to_js_mapped(crate::opts::get().comments);
-            LinkItem {
-                name,
-                kind: ItemKind::Fn,
-                js,
-                refs: lowering.refs,
-                zombies: Vec::new(),
-                linkage: Linkage::internal(),
-                debug_path: "large enum clone helper".to_owned(),
-                crate_name: "generated".to_owned(),
-                order: None,
-                map: item_map(mappings),
-                dts: None,
-                optimization: Default::default(),
-                allocator_provider: Default::default(),
-                jir: Default::default(),
-            }
-        })
-        .collect()
 }
 
 /// A copy of an enum value: `TAG === "A" ? { TAG: "A", _0: ... } : ...` (`value.rs:700-758`),

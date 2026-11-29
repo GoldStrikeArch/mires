@@ -6,7 +6,7 @@ use std::{
 
 use rcgjs_object::{
     artifact::{self, ArtifactManifest, EntryRole},
-    opts::{Lane, Modules as ModuleFormat, OptimizerMode, OptimizerPass, Profile, RuntimeMode},
+    opts::{Modules as ModuleFormat, OptimizerMode, OptimizerPass, Profile, RuntimeMode},
 };
 
 use crate::{
@@ -44,14 +44,7 @@ pub enum ShimMode {
 fn optimizer_mode_arg(mode: OptimizerMode) -> Option<&'static str> {
     match mode {
         OptimizerMode::Off => None,
-        OptimizerMode::Report => Some("js-opt=report"),
         OptimizerMode::On => Some("js-opt=on"),
-    }
-}
-
-fn lane_arg(lane: Lane) -> &'static str {
-    match lane {
-        Lane::Jir => "js-lane=jir",
     }
 }
 
@@ -134,8 +127,6 @@ pub struct BuildConfig {
     rust_opt_level: Option<RustOptLevel>,
     workspace_root: Option<PathBuf>,
     profile: Option<Profile>,
-    lane: Option<Lane>,
-    jir: bool,
 }
 
 impl BuildConfig {
@@ -174,8 +165,6 @@ impl BuildConfig {
             rust_opt_level: None,
             workspace_root: env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from),
             profile: None,
-            lane: None,
-            jir: true,
         }
     }
 
@@ -288,22 +277,11 @@ impl BuildConfig {
     /// Select a named bundle of compiler settings. See [`Profile`].
     ///
     /// The profile is expanded before every other setting on this builder, so anything spelled
-    /// out as well — [`optimizer`](Self::optimizer), [`lane`](Self::lane), an
-    /// [`emit_arg`](Self::emit_arg) — overrides the profile's choice for that one option and
-    /// leaves the rest of it in place.
+    /// out as well — [`optimizer`](Self::optimizer) or an [`emit_arg`](Self::emit_arg) —
+    /// overrides the profile's choice for that one option and leaves the rest of it in place.
     #[must_use]
     pub fn profile(mut self, profile: Profile) -> Self {
         self.profile = Some(profile);
-        self
-    }
-
-    /// Select which lane the link step prints from. See [`Lane`].
-    ///
-    /// Link-only: the sysroot is keyed on what an object *contains*, and both lanes travel in
-    /// every object, so changing this never rebuilds one.
-    #[must_use]
-    pub fn lane(mut self, lane: Lane) -> Self {
-        self.lane = Some(lane);
         self
     }
 
@@ -311,18 +289,6 @@ impl BuildConfig {
     #[must_use]
     pub fn entry_role(mut self, role: EntryRole) -> Self {
         self.entry_role = Some(role);
-        self
-    }
-
-    /// Carry the JIR-S body of each item in the emitted objects. Defaults to `true`.
-    ///
-    /// Emit-affecting, and the one lane option that is: it decides what an object file holds, so
-    /// the sysroot's `core` and the crate linking it have to agree. Turning it off produces
-    /// v1-shaped objects, which is how a question about the encoder or about object size is
-    /// bisected.
-    #[must_use]
-    pub fn jir(mut self, on: bool) -> Self {
-        self.jir = on;
         self
     }
 
@@ -772,11 +738,7 @@ impl BuildConfig {
     }
 
     fn emit_arguments(&self) -> String {
-        let mut args = self.profile_emit_args();
-        if !self.jir {
-            args.push("js-jir=off".to_owned());
-        }
-        args.extend(self.emit_args.iter().cloned());
+        let mut args = self.emit_args.clone();
         if let Some(arg) = optimizer_mode_arg(self.optimizer) {
             args.push(arg.to_owned());
         }
@@ -784,16 +746,6 @@ impl BuildConfig {
             args.push(arg);
         }
         args.join(" ")
-    }
-
-    /// The profile's emit-affecting options, first, so that everything else overrides them.
-    fn profile_emit_args(&self) -> Vec<String> {
-        self.profile
-            .map(Profile::emit_args)
-            .unwrap_or_default()
-            .iter()
-            .map(|arg| (*arg).to_owned())
-            .collect()
     }
 
     fn optimizer_passes_arg(&self) -> Option<String> {
@@ -833,9 +785,7 @@ impl BuildConfig {
             .as_ref()
             .map(Chunking::args)
             .unwrap_or_default();
-        let profile_args = self.profile_emit_args();
         let profile = self.profile.map(Profile::backend_arg);
-        let jir = (!self.jir).then_some("js-jir=off");
         let format = self.format.map(module_format_arg);
         let runtime = self.runtime.map(runtime_mode_arg);
         let dts = self
@@ -844,12 +794,8 @@ impl BuildConfig {
         let entry_role = self
             .entry_role
             .map(|role| format!("js-entry-role={}", role.as_str()));
-        let lane = self.lane.map(lane_arg);
-        let args = profile_args
-            .iter()
-            .map(String::as_str)
-            .chain(profile)
-            .chain(jir)
+        let args = profile
+            .into_iter()
             .chain(self.emit_args.iter().map(String::as_str))
             .chain(optimizer_mode_arg(self.optimizer))
             .chain(optimizer_passes.as_deref())
@@ -858,7 +804,6 @@ impl BuildConfig {
             .chain(runtime)
             .chain(dts)
             .chain(entry_role.as_deref())
-            .chain(lane)
             .chain(chunks.iter().map(String::as_str))
             .chain(warnings)
             .chain(report.as_deref())
@@ -1135,7 +1080,7 @@ mod tests {
         let report = Path::new("/out/app.opt.json");
         let config = BuildConfig::new("client/app.rs")
             .source_map(false)
-            .optimizer(OptimizerMode::Report)
+            .optimizer(OptimizerMode::On)
             .optimizer_passes([
                 OptimizerPass::FuturePoller,
                 OptimizerPass::AstDce,
@@ -1148,11 +1093,11 @@ mod tests {
             .optimization_report(true)
             .workspace_root("/workspace");
 
-        assert_eq!(config.emit_arguments(), "js-opt=report js-opt-passes=all");
+        assert_eq!(config.emit_arguments(), "js-opt=on js-opt-passes=all");
         assert_eq!(
             config.extra_args_for(Some(report), Some(Path::new("/workspace"))),
             concat!(
-                "js-opt=report js-opt-passes=all ",
+                "js-opt=on js-opt-passes=all ",
                 "js-opt-warnings=off js-opt-report=/out/app.opt.json ",
                 "js-workspace-root=/workspace",
             )
@@ -1165,47 +1110,20 @@ mod tests {
         let size = BuildConfig::new("client/app.rs")
             .source_map(false)
             .profile(Profile::ReleaseSize);
-        assert_eq!(
-            size.emit_arguments(),
-            "js-cleanup=on js-ecma-target=2018 js-minify=on js-opt=on"
-        );
-        assert_eq!(
-            size.extra_args(),
-            "js-cleanup=on js-ecma-target=2018 js-minify=on js-opt=on js-profile=release-size"
-        );
+        assert_eq!(size.emit_arguments(), "");
+        assert_eq!(size.extra_args(), "js-profile=release-size");
 
         let speed = BuildConfig::new("client/app.rs")
             .source_map(false)
             .profile(Profile::ReleaseSpeed);
-        assert_eq!(
-            speed.emit_arguments(),
-            "js-cleanup=on js-ecma-target=2018 js-minify=locals js-opt=on"
-        );
-        assert_eq!(
-            speed.extra_args(),
-            "js-cleanup=on js-ecma-target=2018 js-minify=locals js-opt=on js-profile=release-speed"
-        );
-
-        let balanced = BuildConfig::new("client/app.rs")
-            .source_map(false)
-            .profile(Profile::ReleaseBalanced);
-        assert_eq!(balanced.emit_arguments(), size.emit_arguments());
-        assert_eq!(
-            balanced.extra_args(),
-            "js-cleanup=on js-ecma-target=2018 js-minify=on js-opt=on js-profile=release-balanced"
-        );
+        assert_eq!(speed.emit_arguments(), "");
+        assert_eq!(speed.extra_args(), "js-profile=release-speed");
 
         let dev = BuildConfig::new("client/app.rs")
             .source_map(false)
             .profile(Profile::Dev);
-        assert_eq!(dev.emit_arguments(), "js-opt=off");
-        assert_eq!(dev.extra_args(), "js-opt=off js-profile=dev");
-
-        let report = BuildConfig::new("client/app.rs")
-            .source_map(false)
-            .profile(Profile::Report);
-        assert_eq!(report.emit_arguments(), "js-opt=report");
-        assert_eq!(report.extra_args(), "js-opt=report js-profile=report");
+        assert_eq!(dev.emit_arguments(), "");
+        assert_eq!(dev.extra_args(), "js-profile=dev");
     }
 
     #[test]
@@ -1215,35 +1133,23 @@ mod tests {
         let config = BuildConfig::new("client/app.rs")
             .source_map(false)
             .profile(Profile::ReleaseSize)
-            .optimizer(OptimizerMode::Report)
+            .optimizer(OptimizerMode::On)
             .emit_arg("js-minify=off");
 
-        assert_eq!(
-            config.emit_arguments(),
-            "js-cleanup=on js-ecma-target=2018 js-minify=on js-opt=on js-minify=off js-opt=report"
-        );
+        assert_eq!(config.emit_arguments(), "js-minify=off js-opt=on");
         assert_eq!(
             config.extra_args(),
-            concat!(
-                "js-cleanup=on js-ecma-target=2018 js-minify=on js-opt=on js-profile=release-size ",
-                "js-minify=off js-opt=report",
-            )
+            "js-profile=release-size js-minify=off js-opt=on"
         );
     }
 
     #[test]
-    fn the_lane_is_a_link_step_choice_and_the_jir_body_is_an_emit_one() {
-        let jir = BuildConfig::new("client/app.rs")
+    fn default_config_emits_no_profile_or_emit_args() {
+        let names = BuildConfig::new("client/app.rs")
             .source_map(false)
-            .lane(Lane::Jir);
-        assert_eq!(jir.emit_arguments(), "");
-        assert_eq!(jir.extra_args(), "js-lane=jir");
-
-        let cleanup = BuildConfig::new("client/app.rs")
-            .source_map(false)
-            .emit_arg("js-cleanup=on");
-        assert_eq!(cleanup.emit_arguments(), "js-cleanup=on");
-        assert_eq!(cleanup.extra_args(), "js-cleanup=on");
+            .emit_arg("js-names=mangled");
+        assert_eq!(names.emit_arguments(), "js-names=mangled");
+        assert_eq!(names.extra_args(), "js-names=mangled");
 
         let default = BuildConfig::new("client/app.rs").source_map(false);
         assert_eq!(default.emit_arguments(), "");

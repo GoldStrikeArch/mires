@@ -1,4 +1,4 @@
-//! Whole-program zero-offset slice specialization (`off === 0`) under `Profile::ReleaseSpeed`.
+//! Whole-program zero-offset slice specialization (`off === 0`) under `OptimizerMode::On`.
 //!
 //! Runs a greatest fixpoint proving which flattened slice parameters (and direct slice leaves
 //! inside `RecursiveShape` parameters) are provably called exclusively with `off === 0`, narrowing

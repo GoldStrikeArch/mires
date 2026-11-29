@@ -285,13 +285,6 @@ fn emit_module(
 ) -> Result<CompiledModule, String> {
     let tmp_file = output_filenames.temp_path_for_cgu(OutputType::Object, &name);
 
-    // Only synthesized allocator shims carry non-empty JavaScript ASTs with local variables at
-    // codegen time; regular CGU items carry empty JIR placeholder stubs (lowered and minified at
-    // link time) or bindings without locals. A no-op unless `js-minify` is on.
-    if kind == ModuleKind::Allocator {
-        crate::minify::shorten_locals(&mut module.items);
-    }
-
     let interns = std::mem::take(&mut module.interns);
     let text = crate::item::write_object(
         &prologue(&format!("codegen unit `{}`", module.cgu_name)),

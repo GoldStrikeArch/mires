@@ -3,7 +3,7 @@
 //! Computes two conservative whole-program facts over items reachable from the link roots:
 //! 1. **Tier A typed-heap legality and raw-alloc reachability** (`typed_heap_enabled`,
 //!    `raw_alloc_reachable`, `non_rc_raw_alloc_reachable`):
-//!    - `typed_heap_enabled` holds under `Profile::ReleaseSpeed` when the program uses the
+//!    - `typed_heap_enabled` holds when `opts.is_optimized()` and the program uses the
 //!      default allocator (`AllocatorProvider::Default`) and has zero wide-to-byte aliasing
 //!      (`!byte_views.raw_byte_derefs && byte_views.elide_scale_scalar`).
 //!    - When `typed_heap_enabled` holds, calls to the 5 typed-heap `Global` hooks
@@ -39,7 +39,7 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::reach::{self, ReachPolicy};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
-use crate::opts::{Opts, Profile, StrRepr};
+use crate::opts::{Opts, StrRepr};
 use crate::plan::native_types::NativeBody;
 
 /// Shallow, lifetime-independent structural key for elements of non-ADT indirect aggregates
@@ -77,12 +77,12 @@ pub enum NonAdtBoxKey {
 /// Whole-program heap and `_boxes` tracking plan passed into JIR-to-JS lowering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapPlan {
-    /// Whether `ReleaseSpeed` Tier A typed native heap lowering is active.
+    /// Whether Tier A typed native heap lowering is active (`opts.is_optimized()`).
     pub typed_heap_enabled: bool,
-    /// Whether `ReleaseSpeed` + `js-str=bytes` universal native `{ s, cap }` `String` is active
-    /// (proven zero direct `.vec` / `Aggregate` / `Transmute` access to `String` internals).
+    /// Whether universal native `{ s, cap }` `String` is active (`opts.is_optimized()` + `js-str=bytes`,
+    /// proven zero direct `.vec` / `Aggregate` / `Transmute` access to `String` internals).
     pub native_string_enabled: bool,
-    /// Whether `ReleaseSpeed` universal flat `Vec<T, Global>` (`{ buf, len }` / `{ buf, len, cap }`)
+    /// Whether universal flat `Vec<T, Global>` (`{ buf, len }` / `{ buf, len, cap }`)
     /// is active (proven zero direct `.buf` / `Aggregate` / `Transmute` access to `Vec<T, Global>`
     /// internals and `!non_rc_raw_alloc_reachable`).
     pub native_vec_enabled: bool,
@@ -357,10 +357,8 @@ pub fn analyze_reachable_with_fat_str(
         .fold(AllocatorProvider::Unknown, |acc, item| {
             acc.merge(item.allocator_provider)
         });
-    let mut typed_heap_enabled = matches!(
-        opts.profile,
-        Some(Profile::ReleaseSpeed | Profile::ReleaseBalanced | Profile::ReleaseSize)
-    ) && allocator_provider == AllocatorProvider::Default
+    let mut typed_heap_enabled = opts.is_optimized()
+        && allocator_provider == AllocatorProvider::Default
         && !byte_views.raw_byte_derefs
         && byte_views.elide_scale_scalar;
     let mut skip_native_string = !fat_str
@@ -2416,6 +2414,7 @@ mod tests {
     use rcgjs_object::object::Linkage;
 
     use crate::item::LinkJir;
+    use crate::opts::{OptimizerMode, Profile};
 
     fn make_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
         let id = TypeId(id);
@@ -2714,6 +2713,7 @@ mod tests {
             elide_scale_scalar: true,
         };
         let speed_opts = Opts {
+            optimizer: OptimizerMode::On,
             profile: Some(Profile::ReleaseSpeed),
             ..Opts::default()
         };
@@ -2726,8 +2726,10 @@ mod tests {
         );
         assert!(!plan.any_boxed);
 
-        // ReleaseSize and ReleaseBalanced also use Gen-2 universal Tier A; Dev disables Tier A.
+        // ReleaseSize also uses Gen-2 universal Tier A when optimized; OptimizerMode::Off disables
+        // Tier A even if a release profile is set (`js-profile=release-speed js-opt=off`).
         let size_opts = Opts {
+            optimizer: OptimizerMode::On,
             profile: Some(Profile::ReleaseSize),
             ..Opts::default()
         };
@@ -2736,6 +2738,7 @@ mod tests {
         assert!(!size_plan.non_rc_raw_alloc_reachable);
 
         let dev_opts = Opts {
+            optimizer: OptimizerMode::Off,
             profile: Some(Profile::Dev),
             ..Opts::default()
         };
@@ -2743,7 +2746,17 @@ mod tests {
         assert!(!dev_plan.typed_heap_enabled);
         assert!(dev_plan.non_rc_raw_alloc_reachable);
 
-        // Raw byte derefs disable Tier A even under ReleaseSpeed.
+        let opt_off_speed_opts = Opts {
+            optimizer: OptimizerMode::Off,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let opt_off_plan =
+            analyze_reachable(&table, &funcs, &native, &opt_off_speed_opts, bv_clean);
+        assert!(!opt_off_plan.typed_heap_enabled);
+        assert!(opt_off_plan.non_rc_raw_alloc_reachable);
+
+        // Raw byte derefs disable Tier A even when optimized.
         let bv_dirty = ByteViewPlan {
             raw_byte_derefs: true,
             elide_scale_scalar: false,
@@ -3416,6 +3429,7 @@ mod tests {
             &funcs,
             &BTreeMap::new(),
             &Opts {
+                optimizer: OptimizerMode::On,
                 profile: Some(Profile::ReleaseSpeed),
                 ..Opts::default()
             },
@@ -3586,6 +3600,7 @@ mod tests {
             elide_scale_scalar: true,
         };
         let speed_opts = Opts {
+            optimizer: OptimizerMode::On,
             profile: Some(Profile::ReleaseSpeed),
             ..Opts::default()
         };

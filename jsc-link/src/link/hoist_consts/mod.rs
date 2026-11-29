@@ -1,10 +1,12 @@
 //! Post-lowering AST constant hoisting and unreachable-throw outlining.
 //!
-//! Runs after Phase C lowering when `opts.optimizer == OptimizerMode::On`:
-//! - Single-assignment read-only scalar array lookup tables (`len >= 8`, at any statement depth
-//!   including inside loops/branches) are hoisted to module-level `const` items.
-//! - Repeated or in-loop `Location` literals (`{ filename, line, col }`), ES2018 `BigInt("...")`
-//!   calls, and inline scalar array indexing literals (`[...][i]`) are hoisted to module `const`s.
+//! Runs after Phase C lowering when `opts.is_optimized()`:
+//! - Single-assignment read-only scalar array lookup tables (`len >= 2`, at any statement depth
+//!   including inside loops/branches) are hoisted to module-level `const` items and wrapped in
+//!   TypedArrays where numeric.
+//! - `Location` literals (`{ filename, line, col }`), inline scalar array indexing literals
+//!   (`[...][i]`), inline `new Uint8Array([...])[i]` LUTs, and capture-free `() => <const>`
+//!   factories are hoisted to module `const`s.
 //! - Repeated `throw __rt.abort_error(new Error("rustc_codegen_js: entered unreachable code"))`
 //!   statements (`>= 2` occurrences) are outlined into a shared zero-argument helper function.
 
@@ -24,7 +26,7 @@ use crate::jir::decline::Decline;
 use crate::jsast::{self, walk_expr, walk_stmt, ArrowBody, Expr, Stmt, UnOp, Visit};
 use crate::lower::LoweredItem;
 use crate::opt::OptStats;
-use crate::opts::{EcmaTarget, OptimizerMode, Opts};
+use crate::opts::{EcmaTarget, Opts};
 
 pub(super) use bstr_const::{rewrite_bstr_location_const_item, synthesize_bstr_const_item};
 
@@ -165,7 +167,6 @@ struct ConstUsage {
 struct HoistCollector {
     allow_bigint: bool,
     bstr_strings: bool,
-    speed_profile: bool,
     allow_u8_lut: bool,
     in_loop: bool,
     counts: BTreeMap<String, (Expr, ConstUsage)>,
@@ -194,8 +195,7 @@ impl HoistCollector {
                     self.scan_expr(idx, false);
                     return;
                 }
-                let min_inline_arr = if self.speed_profile { 2 } else { 4 };
-                if is_scalar_array_lit(obj, min_inline_arr, self.allow_bigint) {
+                if is_scalar_array_lit(obj, 2, self.allow_bigint) {
                     self.record(format!("arr:{obj}"), obj);
                     self.scan_expr(idx, false);
                     return;
@@ -260,7 +260,6 @@ impl Visit for HoistCollector {
 struct HoistRewriter<'a> {
     allow_bigint: bool,
     bstr_strings: bool,
-    speed_profile: bool,
     allow_u8_lut: bool,
     const_map: &'a BTreeMap<String, JsName>,
     unreachable_fn: Option<&'a JsName>,
@@ -292,8 +291,7 @@ impl HoistRewriter<'_> {
                         return;
                     }
                 }
-                let min_inline_arr = if self.speed_profile { 2 } else { 4 };
-                if is_scalar_array_lit(obj, min_inline_arr, self.allow_bigint) {
+                if is_scalar_array_lit(obj, 2, self.allow_bigint) {
                     let key = format!("arr:{obj}");
                     if let Some(hoisted) = self.const_map.get(&key) {
                         **obj = Expr::Ident(hoisted.as_str().to_owned());
@@ -449,22 +447,12 @@ fn decl_shadows_ident(stmt: &Stmt, target: &str) -> bool {
     v.found
 }
 
-/// Hoists read-only scalar lookup tables, `BigInt("...")` constants, repeated/loop `Location`
-/// objects, and outlines repeated `entered unreachable code` throws into a shared helper.
+/// Hoists read-only scalar lookup tables, `Location` objects, inline LUTs/arrays, and outlines
+/// repeated `entered unreachable code` throws into a shared helper.
 ///
-/// Only runs when `opts.optimizer == OptimizerMode::On`. Returns `true` if any synthesized module
-/// item was inserted into `table` (signaling downstream reachability recomputation).
+/// Only runs when `opts.is_optimized()`. Returns `true` if any synthesized module item was
+/// inserted into `table` (signaling downstream reachability recomputation).
 pub(crate) fn run(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    lowered: &mut [LoweredRow],
-    defined: &mut BTreeSet<JsName>,
-    live: &mut BTreeSet<JsName>,
-    fat_str: bool,
-) -> bool {
-    run_with_opts(table, lowered, defined, live, crate::opts::get(), fat_str)
-}
-
-fn run_with_opts(
     table: &mut BTreeMap<JsName, LinkItem>,
     lowered: &mut [LoweredRow],
     defined: &mut BTreeSet<JsName>,
@@ -472,7 +460,7 @@ fn run_with_opts(
     opts: &Opts,
     fat_str: bool,
 ) -> bool {
-    if opts.optimizer != OptimizerMode::On {
+    if !opts.is_optimized() {
         return false;
     }
 
@@ -481,12 +469,11 @@ fn run_with_opts(
     let mut synthesized: Vec<LinkItem> = Vec::new();
     let mut table_dedup: BTreeMap<String, JsName> = BTreeMap::new();
     let allow_bigint = opts.ecma_target != EcmaTarget::Es2018;
-    let speed_profile = opts.profile == Some(crate::opts::Profile::ReleaseSpeed);
 
-    // Pass 1: Hoist single-assignment read-only scalar lookup tables at any nesting depth.
-    // Under `ReleaseSpeed`, also hoist small constant numeric/scalar array literals (`len >= 2`,
-    // e.g. 4-word ASCII bitmasks inside loops) into module-scope TypedArrays.
-    let table_min_len = if speed_profile { 2 } else { 8 };
+    // Pass 1: Hoist single-assignment read-only scalar lookup tables (`len >= 2`, including
+    // small constant numeric/scalar array literals such as 4-word ASCII bitmasks inside loops)
+    // into module-scope TypedArrays where numeric.
+    const TABLE_MIN_LEN: usize = 2;
     for (item_name, res, _, _) in lowered.iter_mut() {
         let Ok(lowered_item) = res else { continue };
         let Stmt::FunctionDecl { params, body, .. } = &mut lowered_item.decl else {
@@ -503,7 +490,7 @@ fn run_with_opts(
                 local,
                 allow_bigint,
                 ReadOnlyKind::ScalarTable {
-                    min_len: table_min_len,
+                    min_len: TABLE_MIN_LEN,
                 },
             ) {
                 candidates.push((local.clone(), arr_expr, true));
@@ -522,8 +509,8 @@ fn run_with_opts(
             let mut hoisted_set: BTreeSet<String> = BTreeSet::new();
             let mut replacements: Vec<(String, JsName)> = Vec::new();
             for (local, arr_expr, is_read_only_table) in candidates {
-                let arr_expr = if speed_profile && is_read_only_table {
-                    wrap_typed_num_array(arr_expr, table_min_len)
+                let arr_expr = if is_read_only_table {
+                    wrap_typed_num_array(arr_expr, TABLE_MIN_LEN)
                 } else {
                     arr_expr
                 };
@@ -549,7 +536,7 @@ fn run_with_opts(
                 replacements.push((local, hc_name));
             }
 
-            strip_hoisted_table_stmts(body, &hoisted_set, table_min_len);
+            strip_hoisted_table_stmts(body, &hoisted_set, TABLE_MIN_LEN);
             for (local, hc_name) in replacements {
                 replace_ident_in_stmts(body, &local, hc_name.as_str());
             }
@@ -562,7 +549,7 @@ fn run_with_opts(
     // `BigInt("...")` bindings.
     let exclusions = collect_program_exclusions(table, lowered, live);
     split_bigint_props(lowered, &exclusions);
-    encode_internal_tags(lowered, &exclusions, speed_profile);
+    encode_internal_tags(lowered, &exclusions);
 
     // Pass 2: Expression constants (`Location` objects, inline `[...][i]`, inline `new Uint8Array([...])[i]`
     // LUTs, capture-free `() => <const>`) and shared unreachable-abort outlining. ES2018 BigInt
@@ -571,7 +558,6 @@ fn run_with_opts(
     let mut collector = HoistCollector {
         allow_bigint,
         bstr_strings,
-        speed_profile,
         allow_u8_lut: true,
         in_loop: false,
         counts: BTreeMap::new(),
@@ -586,10 +572,8 @@ fn run_with_opts(
 
     let mut const_map: BTreeMap<String, JsName> = BTreeMap::new();
     for (key, (expr, usage)) in &collector.counts {
-        let qualify = if key.starts_with("u8lut:") {
+        let qualify = if key.starts_with("u8lut:") || key.starts_with("loc:") {
             true
-        } else if key.starts_with("loc:") {
-            usage.in_loop || usage.count >= 2 || speed_profile
         } else if key.starts_with("str:") {
             usage.in_loop || usage.count >= 2
         } else if key.starts_with("arr:") {
@@ -597,19 +581,19 @@ fn run_with_opts(
                 Expr::Array(elems) => elems.len(),
                 _ => 0,
             };
-            usage.in_loop || usage.count >= 2 || len >= 8 || (speed_profile && len >= 4)
+            usage.in_loop || usage.count >= 2 || len >= 4
         } else {
             key.starts_with("fn:")
         };
         if !qualify {
             continue;
         }
-        let init_expr = if speed_profile && key.starts_with("arr:") {
+        let init_expr = if key.starts_with("arr:") {
             wrap_typed_num_array(expr.clone(), 2)
         } else {
             expr.clone()
         };
-        let dedup_key = if (speed_profile && key.starts_with("arr:")) || key.starts_with("u8lut:") {
+        let dedup_key = if key.starts_with("arr:") || key.starts_with("u8lut:") {
             format!("arr:{init_expr}")
         } else {
             key.clone()
@@ -679,7 +663,6 @@ fn run_with_opts(
             let mut rewriter = HoistRewriter {
                 allow_bigint,
                 bstr_strings,
-                speed_profile,
                 allow_u8_lut,
                 const_map: &const_map,
                 unreachable_fn: unreachable_fn.as_ref(),
@@ -693,10 +676,8 @@ fn run_with_opts(
     }
 
     // Pass 3: Upgrade internal read-only top-level integer static array items (`CRCT`, `DEO`, etc.)
-    // to `const NAME = new <TypedArray>([...])` under `ReleaseSpeed`.
-    if speed_profile {
-        upgrade_readonly_static_int_arrays(table, lowered, live, &exclusions);
-    }
+    // to `const NAME = new <TypedArray>([...])`.
+    upgrade_readonly_static_int_arrays(table, lowered, live, &exclusions);
 
     for item in synthesized {
         table.insert(item.name.clone(), item);

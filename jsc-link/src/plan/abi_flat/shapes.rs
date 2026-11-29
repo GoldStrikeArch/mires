@@ -6,7 +6,6 @@ use crate::jir::types::{
     EnumRepr, FieldKey, NominalAbi, NominalForm, PinnedBoundary, PointerForm, TypeKind, TypeTable,
 };
 use crate::opt::candidates;
-use crate::plan::physical_cost::HashFeed;
 
 /// Read-only `js-str=bytes` specialization mode for an immutable `&[u8]` parameter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -27,13 +26,6 @@ impl ByteStrParam {
             _ => Self::Sub,
         }
     }
-
-    pub(crate) fn hash_into(self, feed: &mut HashFeed) {
-        feed.u8(match self {
-            Self::Full => 1,
-            Self::Sub => 2,
-        });
-    }
 }
 
 /// How an aggregate flat parameter is passed across the Rust boundary.
@@ -45,19 +37,6 @@ pub enum ParamAccess {
     SharedRef,
     /// Passed by mutable reference (`&mut T`): copies fields back at every `Return` iff `written`.
     MutRef { written: bool },
-}
-
-impl ParamAccess {
-    pub(crate) fn hash_into(self, feed: &mut HashFeed) {
-        match self {
-            Self::ByValue => feed.u8(0),
-            Self::SharedRef => feed.u8(1),
-            Self::MutRef { written } => {
-                feed.u8(2);
-                feed.bool(written);
-            }
-        }
-    }
 }
 
 /// Exclusive physical representation of a flattened parameter.
@@ -104,60 +83,6 @@ pub enum FlatParamKind {
     /// A nested fixed product carried as recursively flattened scalar/pointer lanes. Remains one
     /// semantic JIR parameter until Phase C.
     Recursive(RecursiveShape),
-}
-
-impl FlatParamKind {
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        match self {
-            Self::Aggregate {
-                field_tys,
-                passed,
-                access,
-            } => {
-                feed.u8(1);
-                feed.slice(field_tys, |f, &ty| f.type_id(ty));
-                feed.slice(passed, |f, &idx| f.u32(idx));
-                access.hash_into(feed);
-            }
-            Self::ScalarRef { mutable, written } => {
-                feed.u8(2);
-                feed.bool(*mutable);
-                feed.bool(*written);
-            }
-            Self::MutEnum {
-                field_tys,
-                passed,
-                written,
-            } => {
-                feed.u8(3);
-                feed.slice(field_tys, |f, &ty| f.type_id(ty));
-                feed.slice(passed, |f, &idx| f.u32(idx));
-                feed.bool(*written);
-            }
-            Self::Slice {
-                field_tys,
-                zero_offset,
-            } => {
-                feed.u8(4);
-                feed.slice(field_tys, |f, &ty| f.type_id(ty));
-                feed.bool(*zero_offset);
-            }
-            Self::ByteStr { mode, usize_ty } => {
-                feed.u8(5);
-                mode.hash_into(feed);
-                feed.type_id(*usize_ty);
-            }
-            Self::I64Pair => feed.u8(6),
-            Self::Tagged(shape) => {
-                feed.u8(7);
-                shape.hash_into(feed);
-            }
-            Self::Recursive(shape) => {
-                feed.u8(8);
-                shape.hash_into(feed);
-            }
-        }
-    }
 }
 
 /// One parameter the plan flattens.
@@ -423,11 +348,6 @@ impl FlatParam {
             | FlatParamKind::Recursive(_) => 1,
         }
     }
-
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        feed.type_id(self.ty);
-        self.kind.hash_into(feed);
-    }
 }
 
 /// One physical component of a semantic leaf value.
@@ -441,17 +361,6 @@ pub enum LaneComponent {
     Offset,
     /// The element length of a fat slice pointer.
     Length,
-}
-
-impl LaneComponent {
-    pub(crate) fn hash_into(self, feed: &mut HashFeed) {
-        feed.u8(match self {
-            Self::Value => 0,
-            Self::Buffer => 1,
-            Self::Offset => 2,
-            Self::Length => 3,
-        });
-    }
 }
 
 /// A recursively physical fixed product.
@@ -493,25 +402,6 @@ impl ProductNode {
             ProductNode::Product { fields, .. } => fields.iter().any(Self::has_off_zero_slice_leaf),
         }
     }
-
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        match self {
-            ProductNode::Zst { ty } => {
-                feed.u8(0);
-                feed.type_id(*ty);
-            }
-            ProductNode::Leaf { ty, components } => {
-                feed.u8(1);
-                feed.type_id(*ty);
-                feed.slice(components, |f, c| c.hash_into(f));
-            }
-            ProductNode::Product { ty, fields } => {
-                feed.u8(2);
-                feed.type_id(*ty);
-                feed.slice(fields, |f, field| field.hash_into(f));
-            }
-        }
-    }
 }
 
 /// A fixed product whose nested fields cross a private direct edge as physical leaves.
@@ -527,12 +417,6 @@ impl RecursiveShape {
     pub fn fields(&self) -> u32 {
         self.root.fields()
     }
-
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        feed.type_id(self.ty);
-        self.root.hash_into(feed);
-        feed.slice(&self.fields, |f, &idx| f.u32(idx));
-    }
 }
 
 /// One payload property of a tagged physical product.
@@ -547,15 +431,6 @@ pub struct TaggedLane {
     /// Variants carrying the same canonical property with this exact product shape.
     pub present_variants: Vec<u32>,
     pub node: ProductNode,
-}
-
-impl TaggedLane {
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        feed.u32(self.variant);
-        feed.u32(self.field);
-        feed.slice(&self.present_variants, |f, &v| f.u32(v));
-        self.node.hash_into(feed);
-    }
 }
 
 /// The common product description for a small tagged value: `tag, payload...`.
@@ -576,15 +451,6 @@ impl TaggedShape {
             .iter()
             .map(|lane| lane.node.fields())
             .sum::<u32>()
-    }
-
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        feed.type_id(self.ty);
-        feed.slice(&self.lanes, |f, lane| lane.hash_into(f));
-        feed.slice(&self.fields, |f, &(v, idx)| {
-            f.u32(v);
-            f.u32(idx);
-        });
     }
 }
 
@@ -615,20 +481,6 @@ impl SentinelResultShape {
             1
         }
     }
-
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        feed.type_id(self.ty);
-        feed.u32(self.ok_variant);
-        feed.opt(self.ok_field, |f, (idx, ty)| {
-            f.u32(idx);
-            f.type_id(ty);
-        });
-        feed.u32(self.err_variant);
-        feed.opt(self.err_field, |f, (idx, ty)| {
-            f.u32(idx);
-            f.type_id(ty);
-        });
-    }
 }
 
 /// Exclusive physical representation of a flattened return value.
@@ -647,33 +499,8 @@ pub enum FlatResultKind {
     Tagged(TaggedShape),
     /// A nested fixed product that expands only at Phase C JS lowering.
     Recursive(RecursiveShape),
-    /// Sentinel flat-return form for two-variant `Result`-shaped enums under `ReleaseSpeed`.
+    /// Sentinel flat-return form for two-variant `Result`-shaped enums under `OptimizerMode::On`.
     Sentinel(SentinelResultShape),
-}
-
-impl FlatResultKind {
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        match self {
-            Self::Aggregate { field_tys, passed } => {
-                feed.u8(1);
-                feed.slice(field_tys, |f, &ty| f.type_id(ty));
-                feed.slice(passed, |f, &idx| f.u32(idx));
-            }
-            Self::I64Pair => feed.u8(2),
-            Self::Tagged(shape) => {
-                feed.u8(3);
-                shape.hash_into(feed);
-            }
-            Self::Recursive(shape) => {
-                feed.u8(4);
-                shape.hash_into(feed);
-            }
-            Self::Sentinel(shape) => {
-                feed.u8(5);
-                shape.hash_into(feed);
-            }
-        }
-    }
 }
 
 /// One aggregate/enum/scalar result the plan returns as independent physical lanes.
@@ -782,11 +609,6 @@ impl FlatResult {
             (FlatResultKind::Recursive(rr), FlatParamKind::Recursive(pr)) => rr == pr,
             _ => false,
         }
-    }
-
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        feed.type_id(self.ty);
-        self.kind.hash_into(feed);
     }
 }
 
@@ -960,15 +782,6 @@ impl FlatSig {
     pub(crate) fn result_spills(&self) -> u32 {
         self.result.as_ref().map_or(0, |result| result.fields() - 1)
     }
-
-    pub(crate) fn hash_into(&self, feed: &mut HashFeed) {
-        feed.slice(&self.params, |f, param| {
-            f.opt(param.as_ref(), |f, p| p.hash_into(f));
-        });
-        feed.opt(self.result.as_ref(), |f, r| r.hash_into(f));
-        feed.u32(self.spill);
-        feed.bool(self.returns_out_field);
-    }
 }
 
 /// Formats a compact human-readable signature shape descriptor for sidecar reports.
@@ -1133,7 +946,7 @@ pub(super) fn flat_result(table: &TypeTable, ty: TypeId) -> Option<FlatResult> {
 }
 
 /// The flat result shape of `ty`, optionally enabling [`SentinelResultShape`] under
-/// `Profile::ReleaseSpeed` when `opts.chunks.is_empty()`.
+/// `OptimizerMode::On` when `opts.chunks.is_empty()`.
 pub(super) fn flat_result_with(
     table: &TypeTable,
     ty: TypeId,

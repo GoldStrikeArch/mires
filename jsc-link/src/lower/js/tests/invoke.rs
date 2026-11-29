@@ -222,7 +222,7 @@ fn check_emission(
     let summary = summary(&[]);
     let name = JsName::new("entry".to_owned());
     for dispatch in [false, true] {
-        for mode in [OptimizerMode::Off, OptimizerMode::Report, OptimizerMode::On] {
+        for mode in [OptimizerMode::Off, OptimizerMode::On] {
             for rename in [false, true] {
                 for style in [jsast::Style::Readable, jsast::Style::Compact] {
                     let opts = Opts {
@@ -528,7 +528,7 @@ fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
         Err(Trap::Unsupported("exceptional call execution"))
     );
     assert!(outcome.trace.is_empty());
-    for optimizer in [OptimizerMode::Off, OptimizerMode::Report, OptimizerMode::On] {
+    for optimizer in [OptimizerMode::Off, OptimizerMode::On] {
         let opts = Opts {
             optimizer,
             ..Opts::default()

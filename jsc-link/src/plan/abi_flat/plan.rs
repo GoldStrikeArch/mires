@@ -15,10 +15,9 @@ use crate::jir::types::TypeTable;
 use crate::lane_report::push_string;
 use crate::lower::js::emit::spill_name;
 use crate::opt::candidates;
-use crate::opts::{Opts, Profile};
+use crate::opts::Opts;
 use crate::plan::bstr_abi::{self, BstrAugmentCx};
 use crate::plan::names::{synthesized_static_item, NamePool};
-use crate::plan::physical_cost::HashFeed;
 
 use super::rewrite::{rewrite_callee_with, rewrite_calls, unbox_scalar_ref_cells};
 use super::shapes::{
@@ -320,54 +319,6 @@ impl AbiPlan {
             declined: self.declined.clone(),
             decisions,
             ..AbiPlan::default()
-        }
-    }
-
-    /// Feeds the complete physical label vector and private ABI choices into a structured binary
-    /// hash for exact-cost caching (zero `Debug` formatting).
-    pub(crate) fn extend_cost_key(&self, feed: &mut HashFeed) {
-        feed.u8(0xA1);
-        feed.usize(self.flat.len());
-        for (&item, sig) in &self.flat {
-            feed.item_id(item);
-            sig.hash_into(feed);
-        }
-        feed.u8(0xA2);
-        feed.usize(self.clones.len());
-        for (clone, source) in &self.clones {
-            feed.str(clone.as_str());
-            feed.str(source.as_str());
-        }
-        feed.u8(0xA3);
-        feed.usize(self.synthetic_items.len());
-        for (clone, &item) in &self.synthetic_items {
-            feed.str(clone.as_str());
-            feed.item_id(item);
-        }
-        feed.u8(0xA4);
-        feed.usize(self.site_retargets.len());
-        for (caller, sites) in &self.site_retargets {
-            feed.str(caller.as_str());
-            feed.usize(sites.len());
-            for (&(blk, idx), &item) in sites {
-                feed.u32(blk.0);
-                feed.usize(idx);
-                feed.item_id(item);
-            }
-        }
-        feed.u8(0xA5);
-        feed.slice(&self.spill_names, |f, name| f.str(name.as_str()));
-        feed.u8(0xA6);
-        feed.opt(self.sentinel_err.as_ref(), |f, name| f.str(name.as_str()));
-        feed.u8(0xA7);
-        feed.usize(self.call_retargets.len());
-        for (caller, retargets) in &self.call_retargets {
-            feed.str(caller.as_str());
-            feed.usize(retargets.len());
-            for (&item, target) in retargets {
-                feed.item_id(item);
-                feed.str(target.as_str());
-            }
         }
     }
 
@@ -694,8 +645,14 @@ impl AbiPlan {
 
     #[cfg(test)]
     pub(crate) fn insert_test_target(&mut self, item: ItemId, name: JsName, sig: FlatSig) {
+        self.select(&name, &sig);
         self.flat.insert(item, sig);
         self.names.insert(item, name);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decision(&self, name: &JsName) -> Option<&AbiDecision> {
+        self.decisions.get(name)
     }
 
     #[cfg(test)]
@@ -1059,12 +1016,12 @@ pub fn plan_excluding_with_fat_str(
     fat_str: bool,
 ) -> AbiPlan {
     let mut plan = AbiPlan::default();
-    if !opts.flat_abi || !opts.analyzes(crate::opts::OptimizerPass::Sroa) {
+    if !opts.flat_abi || !opts.applies(crate::opts::OptimizerPass::Sroa) {
         return plan;
     }
-    let speed_profile = matches!(opts.profile, Some(Profile::ReleaseSpeed));
+    let optimized = opts.is_optimized();
     let chunked = crate::link::is_chunked(opts, table);
-    let allow_sentinel = speed_profile && !chunked;
+    let allow_sentinel = optimized && !chunked;
 
     record_physical_summaries(table, funcs, allow_sentinel, &mut plan);
     let call_scan = scan_program_refs_and_callers(table, funcs, excluded, &mut plan);
@@ -1084,7 +1041,7 @@ pub fn plan_excluding_with_fat_str(
         },
         &mut plan,
     );
-    prune_isolated_tagged(&mut candidates, speed_profile);
+    prune_isolated_tagged(&mut candidates, optimized);
 
     let flat = close_over_forwards(&candidates);
     let mut pool = NamePool::from_table(table);
@@ -1098,7 +1055,7 @@ pub fn plan_excluding_with_fat_str(
     );
 
     // Phase 5A: Interprocedural read-only ByteStr `&[u8]` physical specialization under
-    // `ReleaseSpeed` + `js-str=bytes`. Runs before `inherit_clone_retargets` so ByteStr clones
+    // `OptimizerMode::On` + `js-str=bytes`. Runs before `inherit_clone_retargets` so ByteStr clones
     // inherit any regular `abi_flat` direct-call retargets automatically.
     bstr_abi::augment_plan(
         BstrAugmentCx {
@@ -1114,8 +1071,8 @@ pub fn plan_excluding_with_fat_str(
         &mut plan,
     );
 
-    // Phase 3C: Whole-program zero-offset slice specialization (`off === 0`) under `ReleaseSpeed`.
-    if speed_profile {
+    // Phase 3C: Whole-program zero-offset slice specialization (`off === 0`) when optimized.
+    if optimized {
         specialize_zero_offset_slices(
             ZeroOffsetContext {
                 table,
@@ -1359,8 +1316,7 @@ fn evaluate_result_candidate(
     };
 
     let mut observed_field = false;
-    let plain_speed_result =
-        cx.opts.profile == Some(Profile::ReleaseSpeed) && candidate.is_aggregate();
+    let plain_speed_result = cx.opts.is_optimized() && candidate.is_aggregate();
     let mut accepted_callers = 0usize;
     let mut rejected_callers = 0usize;
 
@@ -1609,16 +1565,16 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
     candidates
 }
 
-fn prune_isolated_tagged(candidates: &mut BTreeMap<ItemId, Candidate>, speed_profile: bool) {
+fn prune_isolated_tagged(candidates: &mut BTreeMap<ItemId, Candidate>, optimized: bool) {
     let tagged = tagged_chain_members(candidates);
     for (item, candidate) in candidates.iter_mut() {
-        let keep_speed_isolated_result = speed_profile && candidate.result_forwards.is_empty();
+        let keep_isolated_result = optimized && candidate.result_forwards.is_empty();
         if candidate
             .result
             .as_ref()
             .is_some_and(|result| result.tagged().is_some())
             && !tagged.results.contains(item)
-            && !keep_speed_isolated_result
+            && !keep_isolated_result
         {
             candidate.result = None;
             candidate.result_forwards.clear();
@@ -1672,10 +1628,6 @@ fn materialize_flat_candidates(
         sig.spill = sig.result_spills() + outs - u32::from(sig.returns_out_field);
         plan.registers = plan.registers.max(sig.spill);
         let target = if candidate.canonical {
-            if let Err(decline) = crate::plan::versions::budget(1) {
-                plan.decline(candidate.name, decline);
-                continue;
-            }
             let clone = match pool.alloc_native_version(candidate.name.as_str()) {
                 Ok(clone) => clone,
                 Err(decline) => {

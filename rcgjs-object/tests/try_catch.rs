@@ -149,7 +149,7 @@ function observeLoop(value) { loopTrace.push(value); }
 assert.equal(loopRecovery(), 3); assert.deepEqual(loopTrace, [1, 2]);
 console.log(checks);
 "#;
-    for mode in [OptimizerMode::Off, OptimizerMode::Report, OptimizerMode::On] {
+    for mode in [OptimizerMode::Off, OptimizerMode::On] {
         for rename in [false, true] {
             for style in [Style::Readable, Style::Compact] {
                 for target in [EcmaTarget::Es2018, EcmaTarget::Latest] {

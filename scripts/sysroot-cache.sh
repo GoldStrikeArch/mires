@@ -54,20 +54,15 @@ jsc_normalize_opt_passes() {
 
 # The emit-affecting options a `js-profile=` alias names.
 #
-# The alias itself is never part of the cache key: it expands here, so a build driven by
-# `js-profile=release-size` and one spelling the same options out land on one sysroot instead of
-# two identical ones. This list must match the backend's `Profile::apply` (rcgjs-object/src/opts.rs)
-# and mires-build's `Profile::emit_args`. The link-only half of a profile — the lane it selects —
-# is deliberately not expanded here: it changes nothing an object file contains.
+# All valid profiles expand to empty because every profile flag is link-only: JIR-S object files
+# do not depend on optimization, minification, ECMA syntax target, or string representation. Keep
+# this in lockstep with `Profile::emit_args` (rcgjs-object/src/opts.rs).
 #
 # An unrecognized profile expands to itself, which keeps a typo out of the default sysroot's key.
 # The compilation refuses it anyway; this only stops it from silently sharing a cache entry.
 jsc_profile_emit_args() {
 	case "${1:-}" in
-	dev) printf 'js-opt=off' ;;
-	report) printf 'js-opt=report' ;;
-	release-size | release-balanced) printf 'js-cleanup=on js-ecma-target=2018 js-minify=on js-opt=on' ;;
-	release-speed) printf 'js-cleanup=on js-ecma-target=2018 js-minify=locals js-opt=on' ;;
+	dev | release | release-speed | release-size | release-balanced) printf '' ;;
 	*) printf 'js-profile=%s' "${1:-}" ;;
 	esac
 }
@@ -95,26 +90,24 @@ jsc_normalize_args() {
 # The emit-affecting subset of a backend option string, normalized into a cache key.
 #
 # An option is emit-affecting when it can change what an object file *contains*, which is the
-# whole of what the sysroot's `core` and the crate linking it have to agree on. `js-jir` is one:
-# it decides whether an object carries the JIR-S body of each item it defines. The lane options
-# are not — every object carries both lanes and choosing between them is a link step decision —
-# so `js-lane`, `js-lane-report` and `js-jir-dump-conflicts` are absent from this list on
-# purpose, and a build that only changes them reuses the sysroot it already has.
+# whole of what the sysroot's `core` and the crate linking it have to agree on. With JIR-S bodies
+# lowered at link time, only `js-names` affects emitted object contents (plus unrecognized
+# `js-profile` values so typos do not silently share the default sysroot).
 jsc_normalize_emit_args() {
 	local args=${1:-}
 	local emit=""
 	local profile=""
+	local expanded
 	local arg
 	for arg in $args; do
 		case "$arg" in
 		js-profile=*)
-			profile="$profile${profile:+ }$(jsc_profile_emit_args "${arg#*=}")"
+			expanded=$(jsc_profile_emit_args "${arg#*=}")
+			if [ -n "$expanded" ]; then
+				profile="$profile${profile:+ }$expanded"
+			fi
 			;;
-		js-names=* | js-structure=* | js-queue=* | js-switch=* | \
-			js-scoped-lets | js-scoped-lets=* | js-minify=* | \
-			js-ecma-target=* | \
-			js-hoist-consts=* | js-line-comments | js-line-comments=* | js-opt=* | \
-			js-opt-passes=* | js-jir=* | js-cleanup=*)
+		js-names=*)
 			emit="$emit${emit:+ }$arg"
 			;;
 		esac

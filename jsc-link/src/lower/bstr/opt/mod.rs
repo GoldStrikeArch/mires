@@ -71,7 +71,7 @@ impl VisitMut for Rewriter {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         if let Stmt::FunctionDecl { body, .. } = stmt {
             self.visit_stmts_mut(body);
-            if crate::opts::get().profile == Some(crate::opts::Profile::ReleaseSpeed) {
+            if crate::opts::get().is_optimized() {
                 elide_bytes::elide_readonly_bstr_bytes(body);
                 elide_ascii_in::elide_ascii_only_bstr_in(body);
                 let known_ascii = elide_ascii_out::elide_known_ascii_bstr_out(body);

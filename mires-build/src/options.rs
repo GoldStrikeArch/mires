@@ -25,27 +25,21 @@ pub use rcgjs_object::opts::{Modules as ModuleFormat, Profile, RuntimeMode};
 pub enum Profile {
     /// Fastest compile with optimizer disabled.
     Dev,
-    /// Run optimizer analyses and report results without rewriting JavaScript.
-    Report,
+    /// Speed-oriented release policy (default for Cargo release builds).
+    ReleaseSpeed,
     /// Compiler-side size policy.
     ReleaseSize,
-    /// Weighted bytes and allocation policy (default for Cargo release builds).
-    ReleaseBalanced,
-    /// Speed-oriented release policy keeping top-level item names readable.
-    ReleaseSpeed,
 }
 
 #[cfg(not(feature = "single-file"))]
 impl Profile {
-    /// The CLI spelling of this profile (`"dev"`, `"report"`, `"release-size"`, etc.).
+    /// The CLI spelling of this profile (`"dev"`, `"release-speed"`, or `"release-size"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dev => "dev",
-            Self::Report => "report",
-            Self::ReleaseSize => "release-size",
-            Self::ReleaseBalanced => "release-balanced",
             Self::ReleaseSpeed => "release-speed",
+            Self::ReleaseSize => "release-size",
         }
     }
 
@@ -54,10 +48,8 @@ impl Profile {
     pub const fn backend_arg(self) -> &'static str {
         match self {
             Self::Dev => "js-profile=dev",
-            Self::Report => "js-profile=report",
-            Self::ReleaseSize => "js-profile=release-size",
-            Self::ReleaseBalanced => "js-profile=release-balanced",
             Self::ReleaseSpeed => "js-profile=release-speed",
+            Self::ReleaseSize => "js-profile=release-size",
         }
     }
 
@@ -66,12 +58,16 @@ impl Profile {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "dev" => Some(Self::Dev),
-            "report" => Some(Self::Report),
+            "release" | "release-speed" | "release-balanced" => Some(Self::ReleaseSpeed),
             "release-size" => Some(Self::ReleaseSize),
-            "release-balanced" => Some(Self::ReleaseBalanced),
-            "release-speed" => Some(Self::ReleaseSpeed),
             _ => None,
         }
+    }
+
+    /// Whether this profile enables release optimizations and minification.
+    #[must_use]
+    pub const fn is_release(self) -> bool {
+        matches!(self, Self::ReleaseSpeed | Self::ReleaseSize)
     }
 }
 
@@ -171,8 +167,8 @@ impl fmt::Display for DiscoverChunks {
 pub enum PanicMode {
     /// `-Cpanic=abort` on `wasm32-unknown-unknown`: explicit opt-in override.
     Abort,
-    /// `-Cpanic=unwind` on `targets/mires32-unwind.json`, with `js-cleanup=off` appended by the
-    /// scripts: rustc's unwind edges carry host-exception cleanup (the default).
+    /// `-Cpanic=unwind` on `targets/mires32-unwind.json`: rustc's unwind edges carry
+    /// host-exception cleanup (the default).
     Unwind,
 }
 
@@ -281,21 +277,15 @@ mod tests {
     fn profile_strings_and_parsing_match_cli_contract() {
         let cases = [
             (Profile::Dev, "dev", "js-profile=dev"),
-            (Profile::Report, "report", "js-profile=report"),
-            (
-                Profile::ReleaseSize,
-                "release-size",
-                "js-profile=release-size",
-            ),
-            (
-                Profile::ReleaseBalanced,
-                "release-balanced",
-                "js-profile=release-balanced",
-            ),
             (
                 Profile::ReleaseSpeed,
                 "release-speed",
                 "js-profile=release-speed",
+            ),
+            (
+                Profile::ReleaseSize,
+                "release-size",
+                "js-profile=release-size",
             ),
         ];
         for (profile, name, arg) in cases {
@@ -303,6 +293,12 @@ mod tests {
             assert_eq!(profile.backend_arg(), arg);
             assert_eq!(Profile::parse(name), Some(profile));
         }
+        assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
+        assert_eq!(
+            Profile::parse("release-balanced"),
+            Some(Profile::ReleaseSpeed)
+        );
+        assert_eq!(Profile::parse("report"), None);
         assert_eq!(Profile::parse("unknown"), None);
     }
 

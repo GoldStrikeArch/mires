@@ -436,21 +436,13 @@ impl VisitMut for TagRewriter<'_> {
     }
 }
 
-pub(super) fn encode_internal_tags(
-    lowered: &mut [LoweredRow],
-    exclusions: &ProgramExclusions,
-    encode_option_tags: bool,
-) {
+pub(super) fn encode_internal_tags(lowered: &mut [LoweredRow], exclusions: &ProgramExclusions) {
     let mut scanner = TagScanner {
         candidates: BTreeSet::new(),
         bad: BTreeSet::new(),
     };
     for s in ["Ok", "Err", "Ready", "Pending", ""] {
         scanner.bad.insert(s.to_owned());
-    }
-    if !encode_option_tags {
-        scanner.bad.insert("Some".to_owned());
-        scanner.bad.insert("None".to_owned());
     }
     scanner.bad.extend(exclusions.raw_tokens.iter().cloned());
     scanner.bad.extend(exclusions.raw_strings.iter().cloned());

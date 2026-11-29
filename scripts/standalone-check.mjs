@@ -17,7 +17,7 @@ const receipt=JSON.parse(readFileSync(out+'.build.json'));
 // cleanup there), so the default-cleanup assertion is skipped, with its reason printed.
 if((process.env.JSC_PANIC||'unwind')==='unwind'){assert.equal(receipt.panic,'unwind');console.log("standalone module: SKIP receipt.cleanup === 'on' (JSC_PANIC=unwind records cleanup 'off')");}
 else assert.equal(receipt.cleanup,'on');
-assert.equal(receipt.profile,'release-balanced');
+assert.equal(receipt.profile,'release-speed');
 const map=JSON.parse(readFileSync(out+'.map'));
 assert.ok(map.sources.some(s=>s.endsWith('hello.rs')));
 assert.ok(map.sourcesContent.some(s=>s?.includes('sum_squares')));

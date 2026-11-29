@@ -226,10 +226,8 @@ impl JsCx<'_> {
         }
 
         // Phase 2C: Native ByteStr `core::slice::<impl [u8]>::{starts_with,ends_with}` and inline
-        // `core::slice::<impl [T]>::{reverse,revswap}` under `ReleaseSpeed`.
-        if self.opts.profile == Some(crate::opts::Profile::ReleaseSpeed)
-            && track_caller.is_none_or(SourceFactId::is_not_tracked)
-        {
+        // `core::slice::<impl [T]>::{reverse,revswap}` when optimized.
+        if self.opts.is_optimized() && track_caller.is_none_or(SourceFactId::is_not_tracked) {
             if self.bstr_enabled() {
                 if let Some(lowered) = self.lower_bstr_slice_search(op, callee, args)? {
                     return Ok(Some(lowered));
@@ -283,25 +281,14 @@ impl JsCx<'_> {
             }
         }
 
-        // Phase 5 fast `core::str` comparison/search hooks (`ReleaseSpeed`, plus exact JS string
-        // predicates `BstrEq`/`BstrStartsWith`/`BstrEndsWith`/`BstrContains` whenever `js-opt=on`,
-        // since UTF-8 and UTF-16 equality/prefix/suffix/substring predicates agree identically).
-        let release_speed = self.opts.profile == Some(crate::opts::Profile::ReleaseSpeed);
-        let exact_str_pred = self.opts.applies(crate::opts::OptimizerPass::AstDce)
-            && matches!(
-                operation,
-                StandardOperation::BstrEq
-                    | StandardOperation::BstrStartsWith
-                    | StandardOperation::BstrEndsWith
-                    | StandardOperation::BstrContains
-            );
-        if !self.fat_str && operation.is_fast_str_op() && (release_speed || exact_str_pred) {
+        // Phase 5 fast `core::str` comparison/search hooks when optimized.
+        if !self.fat_str && operation.is_fast_str_op() && self.opts.is_optimized() {
             if let Some(lowered) = self.lower_fast_str_call(op, *operation, args)? {
                 return Ok(Some(lowered));
             }
         }
 
-        // Phase 5 universal native `{ s, cap }` `String` hooks (`ReleaseSpeed` + `js-str=bytes`).
+        // Phase 5 universal native `{ s, cap }` `String` hooks (`opts.is_optimized()` + `js-str=bytes`).
         if self.heap().native_string_enabled
             && (operation.is_native_string()
                 || matches!(
@@ -314,7 +301,7 @@ impl JsCx<'_> {
             }
         }
 
-        // Mires v4 Phase 3 universal flat `Vec<T, Global>` hooks (`ReleaseSpeed` + `Default`
+        // Mires v4 Phase 3 universal flat `Vec<T, Global>` hooks (`opts.is_optimized()` + `Default`
         // allocator + `!byte_views` + `!non_rc_raw_alloc_reachable`).
         if self.heap().native_vec_enabled {
             if operation.is_native_vec() {
@@ -334,7 +321,7 @@ impl JsCx<'_> {
             }
         }
 
-        // Tier A typed managed heap (`ReleaseSpeed && Default allocator && !byte_views`): lower
+        // Tier A typed managed heap (`opts.is_optimized() && Default allocator && !byte_views`): lower
         // `Global` `RawVec`/`Box`/`BTreeMap`/`Rc` allocation hooks directly to zero-WeakMap
         // TypedArrays / plain Arrays and no-op deallocations.
         if operation.is_typed_heap() && self.heap().typed_heap_enabled {

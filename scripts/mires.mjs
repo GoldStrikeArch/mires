@@ -8,10 +8,9 @@ import { createHash } from 'node:crypto';
 import { gzipSync, brotliCompressSync, constants } from 'node:zlib';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const help = `Usage: node scripts/mires.mjs build source.rs --out build/app.mjs
-  --profile dev|report|release-size|release-balanced|release-speed
-  --cleanup on|off       Default: off (in default unwind mode, where rustc's unwind
-                         edges keep cleanup and --cleanup on is refused). Under
-                         JSC_PANIC=abort, defaults to on (off omits cleanup).
+  --profile dev|release|release-speed|release-size
+                         Default: release-speed (release and release-balanced alias release-speed).
+  --cleanup on|off       Deprecated no-op retained for compatibility.
   --extern name=path     Repeat for dependencies compiled with matching settings.
   --search directory    Repeat for transitive dependencies.
   --skip-build          Reuse the existing backend/linker; still resolve the sysroot.
@@ -39,7 +38,8 @@ try {
   if(!['abort','unwind'].includes(panic))throw new Error('JSC_PANIC must be unset, abort or unwind');
   const mirInline=process.env.JSC_RUST_MIR_INLINE||'off';
   if(!['off','on'].includes(mirInline))throw new Error('JSC_RUST_MIR_INLINE must be unset, off or on');
-  let output,profile='release-balanced',cleanup=panic==='unwind'?'off':'on',skip=false;const extra=[];
+  const profileAliases={dev:'dev',release:'release-speed','release-speed':'release-speed','release-balanced':'release-speed','release-size':'release-size'};
+  let output,profile='release-speed',cleanup=panic==='unwind'?'off':'on',skip=false;const extra=[];
   while(args.length) {
     const k=args.shift();
     if(k==='--skip-build'){skip=true;continue;}
@@ -49,20 +49,20 @@ try {
     else if(k==='--extern') {const pos=v.indexOf('=');if(pos<1)throw new Error('--extern expects name=path');extra.push(k,v.slice(0,pos+1)+resolve(v.slice(pos+1)));}
     else extra.push(k,resolve(v));
   }
-  if(!['dev','report','release-size','release-balanced','release-speed'].includes(profile))throw new Error('invalid profile');
+  if(!Object.prototype.hasOwnProperty.call(profileAliases,profile))throw new Error('invalid profile');
+  profile=profileAliases[profile];
   if(!['on','off'].includes(cleanup))throw new Error('invalid cleanup setting');
-  if(panic==='unwind'&&cleanup==='on')throw new Error('JSC_PANIC=unwind keeps cleanup through rustc unwind edges; --cleanup on is the abort-mode lowering');
   const input=resolve(src),out=resolve(output||`build/${basename(src,extname(src))}.mjs`);
   if(!existsSync(input))throw new Error(`source missing: ${input}`);
   if(!out.endsWith('.mjs') || !/^[A-Za-z0-9._-]+$/.test(basename(out)))throw new Error('output must have a simple .mjs filename');
   mkdirSync(dirname(out),{recursive:true});
   const runtimeName=basename(out,'.mjs')+'.runtime.mjs';
-  const emit=`js-profile=${profile} js-cleanup=${cleanup}`;
+  const emit=`js-profile=${profile}`;
   const env={...process.env,JS_EXTRA_ARGS:emit,JSC_SYSROOT_ARGS:emit,JSC_REMAP_ROOT:dirname(input),SKIP_BUILD:'1',JSC_PANIC:panic,JSC_RUST_MIR_INLINE:mirInline};
   delete env.JSC_RUST_OPT_LEVEL;
   if(!skip)run('bash',['scripts/build.sh','--locked'],env);
   run('bash',['scripts/build_sysroot.sh'],env);
-  run('bash',['scripts/compile_core.sh',input,out,...extra],{...env,JS_EXTRA_ARGS:`${emit} js-lane=jir js-modules=esm js-shim-module=./${runtimeName} js-source-map=on js-opt-warnings=off`});
+  run('bash',['scripts/compile_core.sh',input,out,...extra],{...env,JS_EXTRA_ARGS:`${emit} js-modules=esm js-shim-module=./${runtimeName} js-source-map=on js-opt-warnings=off`});
   const manifest=out+'.artifacts.json';
   run(process.execPath,['scripts/minimal-shim.mjs','--module','--manifest',manifest,'runtime/shim.js',resolve(dirname(out),runtimeName)],env);
   run(resolve(root,'target/release/jsc-link'),['--verify-artifacts',manifest],env);

@@ -62,7 +62,7 @@ pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<(), String> {
     } else if opts.release {
         match meta_profile {
             Some(p) if p.is_release() => p,
-            _ => Profile::ReleaseBalanced,
+            _ => Profile::ReleaseSpeed,
         }
     } else {
         meta_profile.unwrap_or(Profile::Dev)

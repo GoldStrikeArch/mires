@@ -9981,6 +9981,7 @@ fn release_speed_inlines_f2i_strips_int32_only_wraps_and_uses_typed_array_repeat
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "x")]);
     let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         ..Opts::default()
     };
@@ -10192,6 +10193,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
         fat_str: false,
     };
     let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         ..Opts::default()
     };
@@ -10498,6 +10500,7 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
         fat_str: false,
     };
     let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         ..Opts::default()
     };

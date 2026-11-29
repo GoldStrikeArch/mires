@@ -679,8 +679,10 @@ fn write_reports_and_sidecars(
             Some(&analysis.lane_run),
         );
     }
-    if let Some(sidecar) = path {
-        lane::write_sidecar(dcx, sidecar, &analysis.lane_run, opts.lane);
+    if opts.needs_lane_telemetry() {
+        if let Some(sidecar) = path {
+            lane::write_sidecar(dcx, sidecar, &analysis.lane_run);
+        }
     }
     if let Some(dump_path) = &opts.jir_dump_conflicts {
         if let Err(err) = crate::jir::conflict::write(Path::new(dump_path), &analysis.conflicts) {
@@ -1495,6 +1497,99 @@ fn refuse_hybrid_strings(dcx: &Sink, table: &BTreeMap<JsName, LinkItem>, reachab
     }
 }
 
+fn is_simple_js_ident(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_' || first == b'$')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+/// Re-minifies a codegen-synthesized allocator shim (`ItemKind::Alloc`) at link time so
+/// `js-minify` stays 100% link-only even when objects were compiled unminified.
+fn minify_alloc_shim_js(item: &LinkItem, opts: &Opts) -> Option<String> {
+    let code = item.code().trim();
+    let rest = code.strip_prefix("function ")?;
+    let (fn_name, rest) = rest.split_once('(')?;
+    let fn_name = fn_name.trim();
+    if !is_simple_js_ident(fn_name) {
+        return None;
+    }
+    let (params_str, rest) = rest.split_once(')')?;
+    let mut params = Vec::new();
+    for raw in params_str.split(',') {
+        let param = raw.trim();
+        if param.is_empty() {
+            if !params_str.trim().is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if !is_simple_js_ident(param) {
+            return None;
+        }
+        params.push(param.to_owned());
+    }
+    let body_str = rest.trim().strip_prefix('{')?.strip_suffix('}')?.trim();
+    let body = if body_str.is_empty() {
+        Vec::new()
+    } else {
+        let stmt_str = body_str.strip_suffix(';').unwrap_or(body_str).trim();
+        let (is_ret, call_str) = match stmt_str.strip_prefix("return") {
+            Some(after) if after.starts_with(char::is_whitespace) => (true, after.trim_start()),
+            _ => (false, stmt_str),
+        };
+        let (callee_str, args_rest) = call_str.split_once('(')?;
+        let args_str = args_rest.trim().strip_suffix(')')?;
+        let callee_str = callee_str.trim();
+        let callee = if let Some((obj, prop)) = callee_str.split_once('.') {
+            let (obj, prop) = (obj.trim(), prop.trim());
+            if !is_simple_js_ident(obj) || !is_simple_js_ident(prop) {
+                return None;
+            }
+            jsast::member(jsast::id(obj), prop)
+        } else {
+            if !is_simple_js_ident(callee_str) {
+                return None;
+            }
+            jsast::id(callee_str)
+        };
+        let mut args = Vec::new();
+        for raw in args_str.split(',') {
+            let arg = raw.trim();
+            if arg.is_empty() {
+                if !args_str.trim().is_empty() {
+                    return None;
+                }
+                continue;
+            }
+            if !is_simple_js_ident(arg) {
+                return None;
+            }
+            args.push(jsast::id(arg));
+        }
+        let call = jsast::call(callee, args);
+        if is_ret {
+            vec![jsast::ret(call)]
+        } else {
+            vec![jsast::expr_stmt(call)]
+        }
+    };
+    let mut decl = jsast::function(fn_name, params, body);
+    crate::minify::shorten_locals_for_measurement(&mut decl);
+    let mut stmts = Vec::with_capacity(2);
+    if opts.comments && !item.debug_path.is_empty() {
+        stmts.push(jsast::comment(item.debug_path.clone()));
+    }
+    stmts.push(decl);
+    Some(jsast::program_to_string_styled_for_target(
+        &stmts,
+        jsast::Style::Compact,
+        opts.ecma_target,
+    ))
+}
+
 fn print_units_with_opts(
     dcx: &Sink,
     opts: &crate::opts::Opts,
@@ -1529,6 +1624,11 @@ fn print_units_with_opts(
             .iter()
             .map(|item| {
                 let mut item = (*item).clone();
+                if item.kind == ItemKind::Alloc && opts.minify.is_enabled() {
+                    if let Some(compact) = minify_alloc_shim_js(&item, opts) {
+                        item.js = compact;
+                    }
+                }
                 let (js, map) = crate::minify::apply_renames_mapped(&item.js, &item.map, &renames);
                 item.js = js;
                 item.map = map;
@@ -3034,6 +3134,7 @@ fn report_zombies(
 /// a program that declares the same cloners in another order is observably different from the
 /// reference one. Nothing else is disturbed, because such a binding's initializer reads only
 /// imports.
+#[cfg(test)]
 pub(crate) fn order<'a>(
     table: &'a BTreeMap<JsName, LinkItem>,
     reachable: &'a [JsName],
@@ -4660,5 +4761,90 @@ assert.strictEqual(get_drops(), 2);
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minifies_unminified_allocator_shims_at_link_time() {
+        let make_alloc = |name: &str, js: &str, debug_path: &str| {
+            let mut item = duplicate(name, js, None, None);
+            item.kind = ItemKind::Alloc;
+            item.linkage = Linkage::fixed(name.to_owned());
+            item.debug_path = debug_path.to_owned();
+            item
+        };
+        let alloc_fn = make_alloc(
+            "__rg_alloc",
+            "// `alloc` allocator shim\nfunction __rg_alloc(layout$size, layout$align) {\n  return __rt.alloc(layout$size, layout$align);\n}\n",
+            "`alloc` allocator shim",
+        );
+        let dealloc_fn = make_alloc(
+            "__rg_dealloc",
+            "// `dealloc` allocator shim\nfunction __rg_dealloc(ptr, layout$size, layout$align) {\n  __rt.dealloc(ptr, layout$size, layout$align);\n}\n",
+            "`dealloc` allocator shim",
+        );
+        let marker_fn = make_alloc(
+            "__rust_no_alloc_shim_is_unstable_v2",
+            "// `__rust_no_alloc_shim_is_unstable_v2` allocator shim\nfunction __rust_no_alloc_shim_is_unstable_v2() {\n}\n",
+            "`__rust_no_alloc_shim_is_unstable_v2` allocator shim",
+        );
+
+        let unit = |items| Unit {
+            label: "program".to_owned(),
+            path: None,
+            items,
+            exports: BTreeSet::new(),
+            entry: None,
+        };
+        let items = vec![&alloc_fn, &dealloc_fn, &marker_fn];
+
+        // Off: allocator shims keep their readable object text verbatim.
+        let dcx = Sink::new();
+        let off_opts = Opts {
+            runtime: RuntimeMode::None,
+            minify: crate::opts::MinifyMode::Off,
+            ..Opts::default()
+        };
+        let off = print_units_with_opts(
+            &dcx,
+            &off_opts,
+            &BTreeMap::new(),
+            &[unit(items.clone())],
+            false,
+        );
+        assert_eq!(dcx.errors(), 0);
+        assert!(off[0]
+            .text
+            .contains("function __rg_alloc(layout$size, layout$align) {"));
+
+        // Locals / All: allocator shims are compacted and have their parameters shortened.
+        for minify in [
+            crate::opts::MinifyMode::Locals,
+            crate::opts::MinifyMode::All,
+        ] {
+            let dcx = Sink::new();
+            let opts = Opts {
+                runtime: RuntimeMode::None,
+                minify,
+                comments: false,
+                ..Opts::default()
+            };
+            let printed =
+                print_units_with_opts(&dcx, &opts, &BTreeMap::new(), &[unit(items.clone())], false);
+            assert_eq!(dcx.errors(), 0);
+            let text = &printed[0].text;
+            assert!(
+                text.contains("function __rg_alloc(a,b){return __rt.alloc(a,b)}\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("function __rg_dealloc(a,b,c){__rt.dealloc(a,b,c)}\n"),
+                "{text}"
+            );
+            assert!(
+                text.contains("function __rust_no_alloc_shim_is_unstable_v2(){}\n"),
+                "{text}"
+            );
+            assert!(!text.contains("// `alloc` allocator shim"), "{text}");
+        }
     }
 }

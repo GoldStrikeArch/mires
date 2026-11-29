@@ -41,28 +41,16 @@ counters! {
     LowerItem => "lower_item.total",
     LowerPhysical => "lower_item.physical",
     LowerInline => "lower_item.inline",
-    // Whole-program trials that reused an item's neutral lowering instead (`plan::lowering_reuse`),
-    // and the fresh lowerings `RCGJS_COST_REUSE_VERIFY=1` compared those reuses against.
-    LowerPhysicalReused => "lower_item.physical_reused",
-    LowerReuseVerified => "lower_item.reuse_verified",
     // Phase C's own lowerings (`lane::lower_all`), which do not go through `cost::lower_item`.
     LowerFinal => "lower.final",
-    // Whole-program trials: physical `physical_program_metrics`.
+    // Physical ABI local-delta group screening trials.
     TrialPhysical => "trial.physical",
-    // `physical_cost::program_metrics`: calls, and the bytes fed to EACH of gzip and brotli.
-    ProgramMetrics => "program_metrics.calls",
-    CompressInputBytes => "program_metrics.input_bytes",
     // `lower::fuse::plan`'s catch-binding reservation of every interned string.
     CatchReserveCalls => "catch_reserve.calls",
     CatchReserveStrings => "catch_reserve.strings",
     // Re-parses of the bundled `runtime/shim.js`.
     ShimMembers => "shim.members_parses",
     ShimClosure => "shim.closure_calls",
-    // The physical economics cache.
-    CacheKeyCalls => "physical_cache.key_calls",
-    CacheKeyBytes => "physical_cache.key_bytes",
-    CacheHits => "physical_cache.hits",
-    CacheMisses => "physical_cache.misses",
 }
 
 thread_local! {

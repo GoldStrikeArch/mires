@@ -18,8 +18,7 @@
 //! path, a direct alias of a dominating SSA definition can read that stable compiler slot directly.
 //!
 //! The pass runs on the item's finished declaration, like [`crate::optimizer`], and only when
-//! [`OptimizerPass::Sroa`] is selected; report mode walks the same rewrite and returns the
-//! original, which is what keeps `js-opt=off` and `js-opt=report` byte identical.
+//! [`OptimizerPass::Sroa`] is selected.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -77,11 +76,7 @@ pub fn analyze_jir(decl: Stmt, mode: OptimizerMode) -> Analysis {
     rewritten = best;
     let changed = rewritten != original;
     Analysis {
-        decl: if mode == OptimizerMode::On {
-            rewritten
-        } else {
-            original
-        },
+        decl: rewritten,
         changed,
     }
 }

@@ -31,7 +31,7 @@
 //!   use mires_build::{BuildConfig, ModuleFormat, Profile, RuntimeMode};
 //!
 //!   BuildConfig::new("client/app.rs")
-//!       .profile(Profile::ReleaseBalanced)
+//!       .profile(Profile::ReleaseSpeed)
 //!       .format(ModuleFormat::Esm)
 //!       .runtime(RuntimeMode::Inline)
 //!       .dts(true)
@@ -150,10 +150,10 @@ pub use preconditions::*;
 #[cfg(feature = "single-file")]
 pub use rcgjs_object::artifact::EntryRole;
 #[cfg(feature = "single-file")]
+pub use rcgjs_object::opts::OptimizerMode;
+#[cfg(feature = "single-file")]
 #[doc(hidden)]
 pub use rcgjs_object::opts::OptimizerPass;
-#[cfg(feature = "single-file")]
-pub use rcgjs_object::opts::{Lane, OptimizerMode};
 #[cfg(feature = "single-file")]
 pub use rerun::*;
 #[cfg(feature = "single-file")]

@@ -1146,7 +1146,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf, Stri
         let sysroots_out = stage_dir.join("sysroots");
         fs::create_dir_all(&sysroots_out)
             .map_err(|err| format!("failed to create `{}`: {err}", sysroots_out.display()))?;
-        for profile in [Profile::Dev, Profile::ReleaseBalanced] {
+        for profile in [Profile::Dev, Profile::ReleaseSpeed] {
             let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
                 sources_root: &checkout_root,
                 cache_root: &checkout_root.join("build"),

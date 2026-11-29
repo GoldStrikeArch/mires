@@ -50,7 +50,7 @@ fn is_target_build_from(cargo_cfg_mires: Option<&OsStr>) -> bool {
 
 /// Select a Mires [`Profile`] from Cargo's `PROFILE` build-script environment variable.
 ///
-/// Maps `"release"` to [`Profile::ReleaseBalanced`] and any other value (including unset)
+/// Maps `"release"` to [`Profile::ReleaseSpeed`] and any other value (including unset)
 /// to [`Profile::Dev`].
 #[must_use]
 pub fn profile_from_cargo() -> Profile {
@@ -59,7 +59,7 @@ pub fn profile_from_cargo() -> Profile {
 
 fn profile_from_env(profile: Option<&str>) -> Profile {
     match profile {
-        Some("release") => Profile::ReleaseBalanced,
+        Some("release") => Profile::ReleaseSpeed,
         _ => Profile::Dev,
     }
 }
@@ -118,7 +118,7 @@ pub struct CrateArtifacts {
 ///   `shim_module` are configured without an explicit `.runtime(...)`)
 /// * `dts`: `true`
 /// * `source_map`: `true`
-/// * `profile`: [`profile_from_cargo()`] (`ReleaseBalanced` in release builds, `Dev` otherwise)
+/// * `profile`: [`profile_from_cargo()`] (`ReleaseSpeed` in release builds, `Dev` otherwise)
 /// * `out_dir`: `$OUT_DIR`
 /// * `target_dir`: `<out_dir>/mires-target` (isolated from the outer Cargo workspace lock)
 /// * `auto_install`: `false`
@@ -137,6 +137,7 @@ pub struct Crate {
     crate_dir: PathBuf,
     package: Option<String>,
     profile: Option<Profile>,
+    debug_names: bool,
     format: ModuleFormat,
     runtime: Option<RuntimeMode>,
     dts: bool,
@@ -173,6 +174,7 @@ impl Crate {
             crate_dir,
             package: None,
             profile: None,
+            debug_names: false,
             format: ModuleFormat::Esm,
             runtime: None,
             dts: true,
@@ -223,10 +225,17 @@ impl Crate {
         self
     }
 
-    /// Build with the default release profile ([`Profile::ReleaseBalanced`]).
+    /// Build with the default release profile ([`Profile::ReleaseSpeed`]).
     #[must_use]
     pub fn release(mut self) -> Self {
-        self.profile = Some(Profile::ReleaseBalanced);
+        self.profile = Some(Profile::ReleaseSpeed);
+        self
+    }
+
+    /// Preserve readable top-level item names in release builds (`--debug-names`).
+    #[must_use]
+    pub fn debug_names(mut self, on: bool) -> Self {
+        self.debug_names = on;
         self
     }
 
@@ -573,6 +582,10 @@ impl Crate {
 
         args.push(OsString::from("--profile"));
         args.push(OsString::from(profile.as_str()));
+
+        if self.debug_names {
+            args.push(OsString::from("--debug-names"));
+        }
 
         args.push(OsString::from("--format"));
         args.push(OsString::from(module_format_str(self.format)));
@@ -1412,14 +1425,14 @@ mod tests {
         );
 
         let released = Crate::new("../client").release();
-        assert_eq!(released.profile, Some(Profile::ReleaseBalanced));
+        assert_eq!(released.profile, Some(Profile::ReleaseSpeed));
         let auto_profile = released.profile_from_cargo();
         assert_eq!(auto_profile.profile, None);
     }
 
     #[test]
     fn profile_from_env_maps_release_and_dev() {
-        assert_eq!(profile_from_env(Some("release")), Profile::ReleaseBalanced);
+        assert_eq!(profile_from_env(Some("release")), Profile::ReleaseSpeed);
         assert_eq!(profile_from_env(Some("debug")), Profile::Dev);
         assert_eq!(profile_from_env(Some("")), Profile::Dev);
         assert_eq!(profile_from_env(None), Profile::Dev);
@@ -1493,6 +1506,7 @@ mod tests {
         let builder = Crate::new("workspace/client/Cargo.toml")
             .package("client-pkg")
             .profile(Profile::ReleaseSize)
+            .debug_names(true)
             .format(ModuleFormat::Script)
             .runtime(RuntimeMode::External)
             .shim_module("topcoat-dom")
@@ -1536,6 +1550,7 @@ mod tests {
                 "client-pkg",
                 "--profile",
                 "release-size",
+                "--debug-names",
                 "--format",
                 "script",
                 "--runtime",

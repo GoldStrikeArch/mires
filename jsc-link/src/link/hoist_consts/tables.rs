@@ -1,5 +1,5 @@
 //! Read-only scalar lookup table, nested scalar array, and constant slice hoisting,
-//! plus TypedArray wrapping for read-only numeric tables under `ReleaseSpeed`.
+//! plus TypedArray wrapping for read-only numeric tables when `opts.is_optimized()`.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -885,7 +885,7 @@ pub(super) fn wrap_typed_num_array(expr: Expr, min_len: usize) -> Expr {
 
 /// Upgrades internal read-only top-level integer static array items (`let T = [int, ...]` with
 /// `len >= 4` whose only uses across all live items are read-only `T[idx]` / `T.length`) to
-/// `const T = new <TypedArray>([...])` under `ReleaseSpeed`.
+/// `const T = new <TypedArray>([...])` when `opts.is_optimized()`.
 pub(super) fn upgrade_readonly_static_int_arrays(
     table: &BTreeMap<JsName, LinkItem>,
     lowered: &mut [LoweredRow],

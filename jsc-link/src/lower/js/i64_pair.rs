@@ -211,7 +211,7 @@ pub fn emit_assign_pair(
 }
 
 fn bool_to_i32(cx: &JsCx<'_>, cond: Expr) -> Expr {
-    if cx.opts.profile == Some(crate::opts::Profile::ReleaseSpeed) {
+    if cx.opts.is_optimized() {
         jsast::binary(JsBinOp::BitOr, cond, jsast::num(0.0))
     } else {
         jsast::cond(cond, jsast::num(1.0), jsast::num(0.0))

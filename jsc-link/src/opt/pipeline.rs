@@ -144,14 +144,8 @@ struct PipelineCx<'a> {
 
 /// Runs the lane's optimizer over one function, in place.
 ///
-/// Each pass runs only when `opts.analyzes` its name, and is verified only when it changed
+/// Each pass runs only when `opts.applies` its name, and is verified only when it changed
 /// something: an unchanged function was verified by the SSA builder already.
-///
-/// Under `js-opt=report` no pass *applies*, and the program the link step prints has to be the
-/// one `js-opt=off` prints, byte for byte. So the passes run over a clone, their stats are kept
-/// and the rewritten clone is dropped — including when it fails to verify, which is reported as
-/// "would not have applied" rather than declining the item, since a decline would be a
-/// difference `off` does not have.
 #[cfg_attr(
     not(test),
     allow(
@@ -186,7 +180,7 @@ pub fn optimize_with_facts(
         facts,
         inject_fault: true,
     };
-    optimize_with_fault(func, &cx, stats)
+    run(func, &cx, stats)
 }
 
 /// Runs the lane's optimizer without injecting `RCGJS_WITNESS_FAULT`, for planning and sizing
@@ -205,27 +199,7 @@ pub fn optimize_for_probe(
         facts: None,
         inject_fault: false,
     };
-    optimize_with_fault(func, &cx, stats)
-}
-
-fn optimize_with_fault(
-    func: &mut Func,
-    cx: &PipelineCx<'_>,
-    stats: &mut OptStats,
-) -> Result<(), Decline> {
-    if reports(cx.opts, OptimizerPass::Sroa) || reports(cx.opts, OptimizerPass::AstDce) {
-        let mut probe = func.clone();
-        if run(&mut probe, cx, stats).is_err() {
-            *stats = OptStats::default();
-        }
-        return Ok(());
-    }
-    run(func, cx, stats)
-}
-
-/// Whether `pass` is one this mode measures without keeping: `js-opt=report`'s whole job.
-fn reports(opts: &Opts, pass: OptimizerPass) -> bool {
-    opts.analyzes(pass) && !opts.applies(pass)
+    run(func, &cx, stats)
 }
 
 /// The passes themselves, over whichever function the caller is willing to have rewritten.
@@ -240,7 +214,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
         no_deletions: !passes.dce,
         pure_call: None,
     };
-    let runs_dce = opts.analyzes(OptimizerPass::AstDce);
+    let runs_dce = opts.applies(OptimizerPass::AstDce);
     if runs_dce && passes.dce && passes.host_args {
         stats.host_args = super::host_args::run(func, table, interns);
         if stats.host_args.would_lower > 0 {
@@ -265,7 +239,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
                 | crate::jir::repr::Carrier::NativeMap
         )
     });
-    let runs_pea = opts.analyzes(OptimizerPass::Sroa) && passes.pea && pea_carriers;
+    let runs_pea = opts.applies(OptimizerPass::Sroa) && passes.pea && pea_carriers;
 
     // `dce` then the escape analysis, to a short fixpoint: the first `dce` threads the
     // variant-per-path merges the escape analysis then scalarizes, and a scalarized outer object
@@ -336,7 +310,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
         }
     }
 
-    if opts.analyzes(OptimizerPass::AstDce) && passes.range {
+    if runs_dce && passes.range {
         let range = crate::profile::time("opt.range", || {
             range::run_with_interns_and_facts(func, table, interns, cx.facts, &mut witnesses)
         });

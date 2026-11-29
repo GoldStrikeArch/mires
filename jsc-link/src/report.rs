@@ -8,14 +8,13 @@ use crate::diag::Sink;
 
 use crate::item::{ItemKind, JsName, LinkItem, OptimizationMiss, OptimizationSelection};
 use crate::lane_report::push_string as json_string;
-use crate::opts::OptimizerMode;
 
 mod operations;
 
 /// Warns once for every reachable rejected workspace candidate.
 pub(crate) fn warn_misses(dcx: &Sink, table: &BTreeMap<JsName, LinkItem>, reachable: &[JsName]) {
     let opts = crate::opts::get();
-    if opts.optimizer == OptimizerMode::Off || !opts.optimization_warnings {
+    if !opts.is_optimized() || !opts.optimization_warnings {
         return;
     }
 
@@ -136,7 +135,7 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     operations::write_registry(&mut out);
     out.push_str(",\n  \"jir_lane\": ");
     match lane {
-        Some(lane) => out.push_str(&lane.render(opts.lane)),
+        Some(lane) => out.push_str(&lane.render()),
         None => out.push_str("null"),
     }
     out.push_str(",\n  \"unit\": ");

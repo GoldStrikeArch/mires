@@ -590,10 +590,7 @@ pub(super) fn o_group_with_cache(
     }
     let mut graph = {
         let interns_map = collect_interns_map(table);
-        if allow_std_post_repr
-            && ocx.run_devirt
-            && matches!(ctx.opts.profile, Some(crate::opts::Profile::ReleaseSpeed))
-        {
+        if allow_std_post_repr && ocx.run_devirt && ctx.opts.is_optimized() {
             let pre_devirt = crate::profile::time("o.pre_devirt", || {
                 crate::opt::devirtualize::run(funcs, &interns_map, table, ctx.vtables)
             });
@@ -612,8 +609,7 @@ pub(super) fn o_group_with_cache(
         graph
     };
 
-    let speed_post_repr =
-        allow_std_post_repr && matches!(ctx.opts.profile, Some(crate::opts::Profile::ReleaseSpeed));
+    let speed_post_repr = allow_std_post_repr && ctx.opts.is_optimized();
     let mut active_cache = match cache.take() {
         Some(mut existing) => {
             existing.sync_analyses(ctx.byte_views, ctx.heap);

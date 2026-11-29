@@ -109,7 +109,7 @@ pub(crate) fn merge_duplicates(
 ) -> DedupSummary {
     let opts = crate::opts::get();
     let mut summary = DedupSummary::default();
-    if !opts.analyzes(OptimizerPass::LinkDedup) {
+    if !opts.applies(OptimizerPass::LinkDedup) {
         return summary;
     }
 
@@ -145,9 +145,6 @@ pub(crate) fn merge_duplicates(
         }
         return summary;
     }
-    if !opts.applies(OptimizerPass::LinkDedup) {
-        return summary;
-    }
 
     for _ in 0..MAX_ROUNDS {
         commit(table, &groups, &mut live, &mut summary, conflicts);
@@ -157,37 +154,6 @@ pub(crate) fn merge_duplicates(
         }
     }
     summary
-}
-
-/// Runs the emitted-body merge on a measurement table, independent of optimizer report mode.
-///
-/// D9 measures the program that optimizer mode `on` would emit even while `js-opt=report` is
-/// producing baseline bytes. Source maps still disable the merge because that is an emitted-code
-/// constraint, not an optimizer-mode choice. Returns whether references changed.
-pub(crate) fn merge_duplicates_for_measurement(
-    table: &mut BTreeMap<JsName, LinkItem>,
-    reachable: &[JsName],
-    source_map: bool,
-) -> bool {
-    if source_map {
-        return false;
-    }
-    let pinned = BTreeSet::new();
-    let mut live: BTreeSet<JsName> = reachable.iter().cloned().collect();
-    let mut groups = duplicate_groups(table, &live, &pinned);
-    if groups.is_empty() {
-        return false;
-    }
-    let mut summary = DedupSummary::default();
-    let mut conflicts = Vec::new();
-    for _ in 0..MAX_ROUNDS {
-        commit(table, &groups, &mut live, &mut summary, &mut conflicts);
-        groups = duplicate_groups(table, &live, &pinned);
-        if groups.is_empty() {
-            break;
-        }
-    }
-    summary.references_changed()
 }
 
 /// Folds each group's duplicates into its survivor and points every remaining item at it.

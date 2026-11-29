@@ -109,6 +109,7 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
     };
     let js_name = JsName::new("test_fn".to_owned());
     let opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
         profile: Some(Profile::ReleaseSpeed),
         ..Opts::default()
     };
@@ -486,6 +487,14 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                     vec![],
                     sym,
                 ),
+                Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::StoreThrough {
+                        ptr: ValueId(0),
+                        v: ValueId(4),
+                    },
+                },
                 std_call(
                     Some(ValueId(5)),
                     StandardOperation::NativeVecWithCapacity,
@@ -516,12 +525,23 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                     vec![ValueId(0)],
                     sym,
                 ),
+                Op {
+                    result: None,
+                    origin: OriginId(0),
+                    kind: OpKind::StoreThrough {
+                        ptr: ValueId(0),
+                        v: ValueId(5),
+                    },
+                },
             ],
             term: RTerm::Return(Some(ValueId(6))),
         }],
     };
     let js_packed = lower_func(&interns, &f_obj, &heap);
-    assert!(js_packed.contains("buf: []"), "{js_packed}");
+    assert!(
+        js_packed.contains("buf: []") || js_packed.contains("= [];"),
+        "{js_packed}"
+    );
     assert!(js_packed.contains(".push("), "{js_packed}");
     assert!(js_packed.contains(".pop()"), "{js_packed}");
     assert!(!js_packed.contains("new Array("), "{js_packed}");
@@ -630,6 +650,7 @@ fn lower_func_bstr(
     };
     let js_name = JsName::new("test_fn".to_owned());
     let opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
         profile: Some(Profile::ReleaseSpeed),
         str_repr: crate::opts::StrRepr::Bytes,
         ..Opts::default()
@@ -1413,6 +1434,7 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         }],
     };
     let opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
         profile: Some(Profile::ReleaseSpeed),
         str_repr: crate::opts::StrRepr::Bytes,
         ..Opts::default()

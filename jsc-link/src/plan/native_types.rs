@@ -64,19 +64,6 @@ pub(crate) struct ReprOutcome {
 }
 
 impl ReprOutcome {
-    /// Keeps the proposed and validated accounting while applying no rewrite (`js-opt=report`).
-    pub fn unapplied(&self) -> ReprOutcome {
-        let mut block = self.block.clone();
-        block.applied = 0;
-        block.emits = false;
-        ReprOutcome {
-            block,
-            touched: BTreeSet::new(),
-            bodies: BTreeMap::new(),
-            has_native_map: false,
-        }
-    }
-
     /// What a lane retry falls back to: accounting kept, commit disowned.
     pub fn emptied(&self) -> ReprOutcome {
         let mut block = self.block.clone();
@@ -118,34 +105,6 @@ pub(crate) fn clone_link_item(mut source: LinkItem, name: &JsName) -> LinkItem {
     source
 }
 
-/// Final reachability for a hypothetical program, without diagnostics for missing extra roots.
-pub(crate) fn measurement_reach(
-    table: &BTreeMap<JsName, LinkItem>,
-    extra_roots: &[String],
-) -> Vec<JsName> {
-    let mut queue: VecDeque<JsName> = table
-        .iter()
-        .filter(|(name, item)| {
-            item.linkage.root || extra_roots.iter().any(|root| root == name.as_str())
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    let mut seen = Vec::new();
-    let mut in_set: BTreeSet<JsName> = queue.iter().cloned().collect();
-    while let Some(name) = queue.pop_front() {
-        seen.push(name.clone());
-        let Some(item) = table.get(&name) else {
-            continue;
-        };
-        for referenced in &item.refs {
-            if table.contains_key(referenced) && in_set.insert(referenced.clone()) {
-                queue.push_back(referenced.clone());
-            }
-        }
-    }
-    seen
-}
-
 /// Whole-type planner entry point for `Box<T, Global>` drop elision and order-unobserved
 /// `BTreeMap<K, V, Global>` -> JS `Map`.
 pub(crate) fn plan_and_commit(
@@ -162,7 +121,7 @@ pub(crate) fn plan_and_commit(
     let default_allocator = allocator_provider == AllocatorProvider::Default;
 
     let mut outcome = ReprOutcome::default();
-    outcome.block.emits = cx.opts.optimizer == crate::opts::OptimizerMode::On;
+    outcome.block.emits = cx.opts.is_optimized();
     outcome.block.families = 2;
 
     // 1. Index every reachable supported `BTreeMap*` / `DropGlue(BTreeMap)` item.

@@ -1,5 +1,5 @@
 //! Whole-program link-time enum representation specialization (`EnumRepr::NullNiche` and
-//! `EnumRepr::IntTag`) for `Profile::ReleaseSpeed`.
+//! `EnumRepr::IntTag`) under `OptimizerMode::On`.
 //!
 //! Runs BEFORE Phase A (`ssa::lower` / `build_funcs`) so SSA cell boxing, `SetDiscriminant`,
 //! `needs_clone`, `fresh_container`, and `PointerForm::Thin -> Slot` all observe one consistent
@@ -43,7 +43,7 @@ use rcgjs_object::object::ItemKind;
 
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
-use crate::opts::{OptimizerMode, OptimizerPass, Opts, Profile};
+use crate::opts::{OptimizerPass, Opts};
 
 use super::names::{synthesized_static_item, NamePool};
 use super::smi_fields::SmiScanState;
@@ -346,7 +346,7 @@ pub fn collect_item_signature_types(
     }
 }
 
-/// Specializes internal enums across all live items' `TypeTable`s under `ReleaseSpeed`.
+/// Specializes internal enums across all live items' `TypeTable`s under `OptimizerMode::On`.
 pub fn specialize_table(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
@@ -354,7 +354,7 @@ pub fn specialize_table(
     extra_excluded: &BTreeSet<TypeId>,
     opts: &Opts,
 ) -> EnumReprPlan {
-    if opts.optimizer != OptimizerMode::On || opts.profile != Some(Profile::ReleaseSpeed) {
+    if !opts.is_optimized() {
         return EnumReprPlan::default();
     }
 
@@ -2034,6 +2034,7 @@ fn apply_decisions_to_table(
 mod tests {
     use super::*;
     use crate::item::{ItemMap, LinkJir, Linkage};
+    use crate::opts::{OptimizerMode, Profile};
     use rcgjs_object::jir::interns::StrId;
     use rcgjs_object::jir::semantic::{
         AbiSignature, BasicBlock, BlockId, Body, BodyKind, BodySemantic, DefinitionId, Place,
@@ -2279,20 +2280,34 @@ mod tests {
         );
         let reachable = vec![f_int.clone(), f_exp];
 
-        // Non-ReleaseSpeed makes zero decisions.
-        let bal_opts = Opts {
-            optimizer: OptimizerMode::On,
-            profile: Some(Profile::ReleaseBalanced),
+        // OptimizerMode::Off makes zero decisions.
+        let off_opts = Opts {
+            optimizer: OptimizerMode::Off,
             ..Opts::default()
         };
-        let bal_plan = specialize_table(
+        let off_plan = specialize_table(
             &mut table.clone(),
             &reachable,
             &reachable,
             &BTreeSet::new(),
-            &bal_opts,
+            &off_opts,
         );
-        assert!(bal_plan.is_empty());
+        assert!(off_plan.is_empty());
+
+        // ReleaseSize runs the same unified pipeline when optimizer == On.
+        let size_opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSize),
+            ..Opts::default()
+        };
+        let size_plan = specialize_table(
+            &mut table.clone(),
+            &reachable,
+            &reachable,
+            &BTreeSet::new(),
+            &size_opts,
+        );
+        assert!(!size_plan.is_empty());
 
         // ReleaseSpeed specializes bottom-up and protects exported boundary enum.
         let spd_opts = Opts {

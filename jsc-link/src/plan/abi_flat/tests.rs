@@ -2883,15 +2883,24 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
     assert!(empty_sub.sentinel_err_name().is_none());
     assert!(empty_sub.spill_items().is_empty());
 
-    // Non-ReleaseSpeed must not select SentinelResult.
-    let bal_opts = Opts {
+    // All optimized release profiles run the unified pipeline and select SentinelResult.
+    let size_opts = Opts {
         optimizer: crate::opts::OptimizerMode::On,
-        profile: Some(crate::opts::Profile::ReleaseBalanced),
+        profile: Some(crate::opts::Profile::ReleaseSize),
         flat_abi: true,
         ..Opts::default()
     };
-    let bal_plan = plan_excluding(&table, &funcs, &bal_opts, &BTreeSet::new());
-    assert!(!bal_plan.has_sentinel_result());
+    let size_plan = plan_excluding(&table, &funcs, &size_opts, &BTreeSet::new());
+    assert!(size_plan.has_sentinel_result());
+
+    // OptimizerMode::Off must not select SentinelResult.
+    let off_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::Off,
+        flat_abi: true,
+        ..Opts::default()
+    };
+    let off_plan = plan_excluding(&table, &funcs, &off_opts, &BTreeSet::new());
+    assert!(!off_plan.has_sentinel_result());
 
     // Chunked mode must not select SentinelResult.
     let mut chunked_opts = speed_opts.clone();
@@ -3804,50 +3813,31 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
         assert!(sig.recursive_jir_positions().is_empty());
     }
 
-    // ReleaseBalanced keeps canonical 3-arg slice shape (preserves balanced gate invariants).
-    let bal_opts = Opts {
+    // All optimized profiles run the unified pipeline and specialize zero-offset slices.
+    let size_opts = Opts {
         optimizer: crate::opts::OptimizerMode::On,
-        profile: Some(crate::opts::Profile::ReleaseBalanced),
+        profile: Some(crate::opts::Profile::ReleaseSize),
         flat_abi: true,
         ..Opts::default()
     };
-    let bal_plan = plan_excluding(&table, &funcs, &bal_opts, &BTreeSet::new());
-    assert!(!bal_plan.has_off_zero_slice());
+    let size_plan = plan_excluding(&table, &funcs, &size_opts, &BTreeSet::new());
+    assert!(size_plan.has_off_zero_slice());
     assert_eq!(
-        bal_plan.call_signature(leaf_id).expect("leaf").params[0]
+        size_plan.call_signature(leaf_id).expect("leaf").params[0]
             .as_ref()
             .expect("slice")
             .fields(),
-        3
+        2
     );
-}
 
-#[test]
-fn structured_cost_key_distinguishes_abi_variants_without_debug_formatting() {
-    use crate::plan::physical_cost::HashFeed;
-
-    let digest_of = |plan: &AbiPlan| {
-        let mut feed = HashFeed::new();
-        plan.extend_cost_key(&mut feed);
-        feed.finish()
+    // OptimizerMode::Off disables flat ABI and zero-offset specialization.
+    let off_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::Off,
+        flat_abi: true,
+        ..Opts::default()
     };
-
-    let mut plan_a = AbiPlan::default();
-    let mut sig_a = FlatSig {
-        params: vec![Some(FlatParam::slice(REF_PAIR, vec![REF_PAIR, U32, U32]))],
-        result: None,
-        spill: 0,
-        returns_out_field: false,
-    };
-    plan_a.flat.insert(item(1), sig_a.clone());
-    plan_a.names.insert(item(1), JsName::new("f".to_owned()));
-
-    let mut plan_b = plan_a.clone();
-    assert_eq!(digest_of(&plan_a), digest_of(&plan_b));
-
-    sig_a.params[0].as_mut().unwrap().set_off_zero_slice();
-    plan_b.flat.insert(item(1), sig_a);
-    assert_ne!(digest_of(&plan_a), digest_of(&plan_b));
+    let off_plan = plan_excluding(&table, &funcs, &off_opts, &BTreeSet::new());
+    assert!(!off_plan.has_off_zero_slice());
 }
 
 #[test]

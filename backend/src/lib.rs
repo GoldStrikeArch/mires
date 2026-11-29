@@ -57,7 +57,6 @@ mod item;
 mod jir;
 pub(crate) use rcgjs_object::jsast;
 mod link;
-pub(crate) use rcgjs_object::minify;
 mod naming;
 mod opts;
 mod unwind_check;

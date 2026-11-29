@@ -1,6 +1,6 @@
 //! Phase 5A: Interprocedural read-only `js-str=bytes` specialization for `&[u8]` parameters.
 //!
-//! Under `Profile::ReleaseSpeed` + `js-str=bytes`, any immutable `&[u8]` parameter whose callee
+//! Under `OptimizerMode::On` + `js-str=bytes`, any immutable `&[u8]` parameter whose callee
 //! body only reads length, indexes bytes, subslices, iterates, compares bytes, checks ASCII,
 //! copies bytes out, converts back via `from_utf8_unchecked`, or forwards to other read-only
 //! ByteStr callees can stay a JS byte string across calls — eliminating `$rt_bstr_bytes(s)`
@@ -38,7 +38,7 @@ use rcgjs_object::object::ItemKind;
 use crate::item::{JsName, LinkItem, Linkage};
 use crate::lower::js::byte_view_analysis::{analyze_with, is_immutable_byte_slice_pub};
 use crate::lower::js::{ByteView, ByteViewMode};
-use crate::opts::{OptimizerMode, Opts, Profile};
+use crate::opts::{OptimizerMode, Opts};
 use crate::plan::abi_flat::{AbiPlan, ByteStrParam, FlatParam, FlatSig};
 use crate::plan::names::NamePool;
 
@@ -91,9 +91,9 @@ struct ConsistencySolution {
 }
 
 /// Augments `plan` with interprocedural read-only `ByteStrParam` specializations under
-/// `Profile::ReleaseSpeed` + `js-str=bytes`.
+/// `OptimizerMode::On` + `js-str=bytes`.
 pub(crate) fn augment_plan(cx: BstrAugmentCx<'_>, pool: &mut NamePool, plan: &mut AbiPlan) {
-    if cx.opts.profile != Some(Profile::ReleaseSpeed)
+    if !cx.opts.is_optimized()
         || cx.fat_str
         || !crate::lower::bstr::enabled()
         || crate::link::is_chunked(cx.opts, cx.table)

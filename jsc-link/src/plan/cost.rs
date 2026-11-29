@@ -143,6 +143,7 @@ pub fn runtime_members(program: &str) -> BTreeSet<String> {
 }
 
 /// Deterministic source for the transitive runtime-helper closure of `direct`.
+#[cfg(test)]
 pub fn helper_program(direct: &BTreeSet<String>) -> String {
     let shim = shim();
     let mut program = String::new();

@@ -15,7 +15,7 @@ use crate::opt::OptStats;
 use crate::opts::{EcmaTarget, OptimizerMode, Opts};
 
 use super::exclusions::{collect_js_text_tokens_and_strings, collect_program_exclusions};
-use super::{run_with_opts, LoweredRow};
+use super::{run, LoweredRow};
 
 type TestRunOutput = (
     BTreeMap<JsName, LinkItem>,
@@ -52,7 +52,7 @@ fn test_run(opts: Opts, items: Vec<(&str, Stmt)>) -> TestRunOutput {
             None,
         ));
     }
-    let added = run_with_opts(
+    let added = run(
         &mut table,
         &mut lowered,
         &mut defined,
@@ -185,14 +185,14 @@ fn hoists_in_loop_location_bigint_es2018_and_shared_unreachable_helper() {
         "in-loop Location hoisted: {rendered}"
     );
 
-    // Report mode must NOT hoist anything (preserves off == report byte-identity).
-    let report_opts = Opts {
-        optimizer: OptimizerMode::Report,
+    // Optimizer off must NOT hoist anything.
+    let off_opts = Opts {
+        optimizer: OptimizerMode::Off,
         ..Opts::default()
     };
-    let (report_table, _, _, _, report_added) = test_run(report_opts, vec![("demo", fn_stmt)]);
-    assert!(!report_added);
-    assert!(report_table.is_empty());
+    let (off_table, _, _, _, off_added) = test_run(off_opts, vec![("demo", fn_stmt)]);
+    assert!(!off_added);
+    assert!(off_table.is_empty());
 }
 
 #[test]
@@ -235,13 +235,13 @@ fn hoists_capture_free_zero_factory_arrows_to_module_const() {
     assert!(rendered.contains(hc_name.as_str()));
     assert!(!rendered.contains("=>"));
 
-    let report_opts = Opts {
-        optimizer: OptimizerMode::Report,
+    let off_opts = Opts {
+        optimizer: OptimizerMode::Off,
         ..Opts::default()
     };
-    let (report_table, _, _, _, report_added) = test_run(report_opts, vec![("push", fn_stmt)]);
-    assert!(!report_added);
-    assert!(report_table.is_empty());
+    let (off_table, _, _, _, off_added) = test_run(off_opts, vec![("push", fn_stmt)]);
+    assert!(!off_added);
+    assert!(off_table.is_empty());
 }
 
 #[test]
@@ -394,7 +394,7 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
         ecma_target: EcmaTarget::Es2018,
         ..Opts::default()
     };
-    let _ = run_with_opts(
+    let _ = run(
         &mut table,
         &mut lowered,
         &mut defined,
@@ -514,7 +514,7 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
         optimizer: OptimizerMode::On,
         ..Opts::default()
     };
-    let _ = run_with_opts(
+    let _ = run(
         &mut table,
         &mut lowered,
         &mut defined,
@@ -526,29 +526,20 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
     assert!(rendered.contains("{ TAG: 0 }"), "{rendered}");
     assert!(rendered.contains("v.TAG = 1;"), "{rendered}");
     assert!(rendered.contains("case 0:"), "{rendered}");
-    assert!(rendered.contains("s.TAG === \"Some\""), "{rendered}");
+    assert!(rendered.contains("s.TAG === 2"), "{rendered}");
+    assert!(!rendered.contains("\"Some\""), "{rendered}");
     assert!(rendered.contains("case \"Leaked\":"), "{rendered}");
     assert!(rendered.contains("case \"FromRaw\":"), "{rendered}");
 
-    let report_opts = Opts {
-        optimizer: OptimizerMode::Report,
+    let off_opts = Opts {
+        optimizer: OptimizerMode::Off,
         ..Opts::default()
     };
-    let (_, report_lowered, _, _, _) = test_run(report_opts, vec![("use_internal", fn_a.clone())]);
-    let report_js = jsast::stmt_to_string(&report_lowered[0].1.as_ref().unwrap().decl);
-    assert!(report_js.contains("\"Alpha\""), "{report_js}");
-    assert!(report_js.contains("\"Beta\""), "{report_js}");
-
-    // Under ReleaseSpeed, internal `"Some"`/`"None"` tags are integer-encoded too unless excluded.
-    let speed_opts = Opts {
-        optimizer: OptimizerMode::On,
-        profile: Some(crate::opts::Profile::ReleaseSpeed),
-        ..Opts::default()
-    };
-    let (_, speed_lowered, _, _, _) = test_run(speed_opts, vec![("use_internal", fn_a)]);
-    let speed_js = jsast::stmt_to_string(&speed_lowered[0].1.as_ref().unwrap().decl);
-    assert!(!speed_js.contains("\"Some\""), "{speed_js}");
-    assert!(speed_js.contains("s.TAG ==="), "{speed_js}");
+    let (_, off_lowered, _, _, _) = test_run(off_opts, vec![("use_internal", fn_a)]);
+    let off_js = jsast::stmt_to_string(&off_lowered[0].1.as_ref().unwrap().decl);
+    assert!(off_js.contains("\"Alpha\""), "{off_js}");
+    assert!(off_js.contains("\"Beta\""), "{off_js}");
+    assert!(off_js.contains("\"Some\""), "{off_js}");
 }
 
 #[test]

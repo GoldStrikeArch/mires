@@ -24,14 +24,10 @@ postcard = { version = "1.1.3", default-features = false, features = ["use-std"]
 object = { version = "0.39.1", default-features = false, features = ["read", "std", "archive"] }
 # Turning the JIR-R control flow graph into loops and branches (`lower/structure.rs`).
 structurizer = { path = "../structurizer" }
-# Exact wire-size economics for physical ABI candidates. Both run in-process so link decisions
-# are deterministic and do not depend on whichever `gzip`/`brotli` binaries are installed.
-flate2 = { version = "1.1.8", default-features = false, features = ["rust_backend"] }
-brotli = "8.0.4"
-serde_json.workspace = true
 
 [dev-dependencies]
 rcgjs-object = { path = "../rcgjs-object", features = ["interp"] }
+serde_json.workspace = true
 sha2.workspace = true
 # The JavaScript the tests check runs in reused node workers (RCGJS_TEST_NODE=spawn: one node each).
 test-node = { path = "../test-node" }

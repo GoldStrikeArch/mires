@@ -8,39 +8,30 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Profile {
     Dev,
-    Report,
-    ReleaseSize,
-    ReleaseBalanced,
     ReleaseSpeed,
+    ReleaseSize,
 }
 
 impl Profile {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dev => "dev",
-            Self::Report => "report",
-            Self::ReleaseSize => "release-size",
-            Self::ReleaseBalanced => "release-balanced",
             Self::ReleaseSpeed => "release-speed",
+            Self::ReleaseSize => "release-size",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "dev" => Some(Self::Dev),
-            "report" => Some(Self::Report),
+            "release" | "release-speed" | "release-balanced" => Some(Self::ReleaseSpeed),
             "release-size" => Some(Self::ReleaseSize),
-            "release-balanced" => Some(Self::ReleaseBalanced),
-            "release-speed" => Some(Self::ReleaseSpeed),
             _ => None,
         }
     }
 
     pub const fn is_release(self) -> bool {
-        matches!(
-            self,
-            Self::ReleaseSize | Self::ReleaseBalanced | Self::ReleaseSpeed
-        )
+        matches!(self, Self::ReleaseSpeed | Self::ReleaseSize)
     }
 }
 
@@ -289,6 +280,7 @@ pub struct BuildCliOptions {
     pub manifest_path: Option<PathBuf>,
     pub release: bool,
     pub profile: Option<Profile>,
+    pub debug_names: bool,
     pub format: Option<OutputFormat>,
     pub runtime: Option<RuntimeMode>,
     pub out_dir: Option<PathBuf>,
@@ -513,10 +505,14 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                 let profile = Profile::parse(&raw).ok_or_else(|| {
                     format!(
                         "invalid value `{raw}` for `--profile` \
-                         (expected `dev`, `report`, `release-size`, `release-balanced`, or `release-speed`)"
+                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
                     )
                 })?;
                 opts.profile = Some(profile);
+            }
+            "--debug-names" => {
+                reject_value(flag, inline_value)?;
+                opts.debug_names = true;
             }
             "--format" => {
                 let raw = take_value(args, &mut index, flag, inline_value)?;
@@ -754,7 +750,7 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>, Strin
                 let profile = Profile::parse(&raw).ok_or_else(|| {
                     format!(
                         "invalid value `{raw}` for `--profile` \
-                         (expected `dev`, `report`, `release-size`, `release-balanced`, or `release-speed`)"
+                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
                     )
                 })?;
                 opts.profile = Some(profile);
@@ -868,7 +864,7 @@ fn parse_sysroot(args: &[String]) -> Result<ParsedSubcommand<SysrootCliOptions>,
                 let profile = Profile::parse(&raw).ok_or_else(|| {
                     format!(
                         "invalid value `{raw}` for `--profile` \
-                         (expected `dev`, `report`, `release-size`, `release-balanced`, or `release-speed`)"
+                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
                     )
                 })?;
                 opts.profile = Some(profile);
@@ -1209,8 +1205,8 @@ Usage: cargo mires sysroot [OPTIONS]
 
 Options:
       --clean               Delete and rebuild the matching sysroot cache entry
-      --release             Target the `release-balanced` profile
-      --profile <PROFILE>   Profile: dev|report|release-size|release-balanced|release-speed
+      --release             Target the `release-speed` profile
+      --profile <PROFILE>   Profile: dev|release|release-speed|release-size
       --panic <MODE>        Panic strategy: unwind|abort (default: unwind)
       --mires-root <PATH>   Path to the Mires toolchain checkout or installed bundle
       --manifest-path <P>   Path to Cargo.toml
@@ -1234,8 +1230,8 @@ Options:
       --test <NAME>           Test only the named integration test target (repeatable)
       --bins                  Test all binary targets
       --bin <NAME>            Test only the named binary target (repeatable)
-      --release               Compile tests with release optimizations (release-balanced)
-      --profile <PROFILE>     Profile: dev|report|release-size|release-balanced|release-speed
+      --release               Compile tests with release optimizations (release-speed)
+      --profile <PROFILE>     Profile: dev|release|release-speed|release-size
       --panic <MODE>          Panic strategy: unwind|abort (default: unwind)
       --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
   -F, --features <LIST>       Space or comma separated Cargo features
@@ -1257,8 +1253,9 @@ Usage: cargo mires <build|check|watch> [OPTIONS]
 Options:
   -p, --package <NAME>        Package to compile
       --manifest-path <PATH>  Path to Cargo.toml
-      --release               Build with release optimizations (default profile: release-balanced)
-      --profile <PROFILE>     Profile: dev|report|release-size|release-balanced|release-speed
+      --release               Build with release optimizations (default profile: release-speed)
+      --profile <PROFILE>     Profile: dev|release|release-speed|release-size
+      --debug-names           Keep readable top-level item names in release builds (js-minify=locals)
       --format <FORMAT>       Output module format: esm|script (default: esm)
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
       --shim-module <SPEC>    External runtime specifier (e.g. `./runtime.mjs` or `topcoat-dom`)
@@ -1344,6 +1341,7 @@ mod tests {
             "--release",
             "--profile",
             "release-size",
+            "--debug-names",
             "--format",
             "script",
             "--runtime=external",
@@ -1377,6 +1375,7 @@ mod tests {
         );
         assert!(opts.release);
         assert_eq!(opts.profile, Some(Profile::ReleaseSize));
+        assert!(opts.debug_names);
         assert_eq!(opts.format, Some(OutputFormat::Script));
         assert_eq!(opts.runtime, Some(RuntimeMode::External));
         assert_eq!(opts.out_dir, Some(PathBuf::from("dist/js")));
@@ -1588,7 +1587,7 @@ mod tests {
         assert_eq!(opts.targets.test_names, vec!["integ_a".to_owned()]);
         assert_eq!(opts.targets.bin_names, vec!["cli".to_owned()]);
         assert!(opts.release);
-        assert_eq!(opts.profile, Some(Profile::ReleaseBalanced));
+        assert_eq!(opts.profile, Some(Profile::ReleaseSpeed));
         assert_eq!(opts.features, vec!["extra".to_owned()]);
         assert!(opts.all_features);
         assert!(opts.no_default_features);
@@ -1613,6 +1612,8 @@ mod tests {
     fn rejects_invalid_and_conflicting_flags() {
         assert!(parse_args(["cargo-mires", "build", "--lib", "--bin", "foo"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--profile", "bogus"]).is_err());
+        assert!(parse_args(["cargo-mires", "build", "--profile", "report"]).is_err());
+        assert!(parse_args(["cargo-mires", "build", "--debug-names=true"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--format", "cjs"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--runtime", "weird"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--panic", "trap"]).is_err());
@@ -1687,5 +1688,25 @@ mod tests {
             check_cfg_expr("mode=\"hydrate\"").as_deref(),
             Some("cfg(mode,values(any()))")
         );
+    }
+
+    #[test]
+    fn parses_profiles_and_deprecated_release_aliases() {
+        assert_eq!(Profile::parse("dev"), Some(Profile::Dev));
+        assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
+        assert_eq!(Profile::parse("release-speed"), Some(Profile::ReleaseSpeed));
+        assert_eq!(
+            Profile::parse("release-balanced"),
+            Some(Profile::ReleaseSpeed)
+        );
+        assert_eq!(Profile::parse("release-size"), Some(Profile::ReleaseSize));
+        assert_eq!(Profile::parse("report"), None);
+
+        assert_eq!(Profile::Dev.as_str(), "dev");
+        assert_eq!(Profile::ReleaseSpeed.as_str(), "release-speed");
+        assert_eq!(Profile::ReleaseSize.as_str(), "release-size");
+        assert!(!Profile::Dev.is_release());
+        assert!(Profile::ReleaseSpeed.is_release());
+        assert!(Profile::ReleaseSize.is_release());
     }
 }

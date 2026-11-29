@@ -13,7 +13,6 @@ use crate::jir::summary::ItemClass;
 use crate::jir::ItemId;
 use crate::jsast;
 use crate::lower::LoweredItem;
-use crate::opts::Lane;
 
 use super::driver::{
     apply, build_funcs, item_index, propagated_alloc_term, run, run_with_opts, vtable_index, Ctx,
@@ -102,6 +101,7 @@ fn a_lowering_replaces_the_printed_text_and_the_map() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        crate::opts::get(),
         false,
     )
     .expect("applied");
@@ -112,6 +112,44 @@ fn a_lowering_replaces_the_printed_text_and_the_map() {
     // The header comment is the printer's, from the item's own debug path: the lane prints
     // through `JsItem::to_js_mapped`, exactly as the baseline was printed.
     assert!(one.js.starts_with("// test::one$h1\n"), "{}", one.js);
+}
+
+#[test]
+fn apply_computes_bytes_min_only_when_lane_telemetry_is_requested() {
+    let dcx = Sink::new();
+    let mut without_telemetry = item("one$h1", &["two$h2"]);
+    let off_opts = crate::opts::Opts::default();
+    let applied_off = apply(
+        &dcx,
+        &mut without_telemetry,
+        lowering("one$h1", "two$h2"),
+        &defined(&["one$h1", "two$h2"]),
+        &defined(&["one$h1", "two$h2"]),
+        &off_opts,
+        false,
+    )
+    .expect("applied");
+    if !off_opts.needs_lane_telemetry() {
+        assert_eq!(applied_off.bytes_min, 0);
+    }
+
+    let mut with_telemetry = item("one$h1", &["two$h2"]);
+    let on_opts = crate::opts::Opts {
+        lane_report: Some("lane.json".to_owned()),
+        ..crate::opts::Opts::default()
+    };
+    let applied_on = apply(
+        &dcx,
+        &mut with_telemetry,
+        lowering("one$h1", "two$h2"),
+        &defined(&["one$h1", "two$h2"]),
+        &defined(&["one$h1", "two$h2"]),
+        &on_opts,
+        false,
+    )
+    .expect("applied");
+    assert!(applied_on.bytes_min > 0);
+    assert_eq!(without_telemetry.js, with_telemetry.js);
 }
 
 /// The item table the driver holds the two lanes to: the names a program defines.
@@ -134,6 +172,7 @@ fn a_lowering_that_reaches_further_than_the_baseline_is_a_hard_error() {
         &defined(&["one$h1", "two$h2", "three$h3"]),
         // `three$h3` is defined but was never reached, so nothing will print it.
         &defined(&["one$h1", "two$h2"]),
+        crate::opts::get(),
         false,
     );
     assert!(result.is_err());
@@ -155,6 +194,7 @@ fn a_lowering_that_misdeclares_its_own_refs_is_a_hard_error() {
         lowered,
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        crate::opts::get(),
         false,
     )
     .is_err());
@@ -175,6 +215,7 @@ fn a_lowering_may_reach_fewer_items_than_the_baseline() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2", "three$h3"]),
         &defined(&["one$h1", "two$h2", "three$h3"]),
+        crate::opts::get(),
         false,
     )
     .expect("applied");
@@ -243,6 +284,7 @@ fn a_lowering_may_reach_an_item_the_walk_already_prepared() {
         lowering("one$h1", "__rt"),
         &defined(&["one$h1", "__rt"]),
         &defined(&["one$h1", "__rt"]),
+        crate::opts::get(),
         false,
     )
     .expect("applied");
@@ -263,6 +305,7 @@ fn a_lowering_that_invents_a_namer_shaped_name_is_a_hard_error() {
         lowering("one$h1", "never$h0000000000000009"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        crate::opts::get(),
         false,
     );
     assert!(result.is_err());
@@ -292,6 +335,7 @@ fn a_lowering_may_name_its_locals_its_own_way() {
         lowered,
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        crate::opts::get(),
         false,
     )
     .expect("applied");
@@ -324,6 +368,7 @@ fn a_physicalized_local_is_not_a_namer_shaped_reference() {
         lowered,
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        crate::opts::get(),
         false,
     )
     .expect("applied");
@@ -347,6 +392,7 @@ fn a_local_matching_an_unprepared_item_is_not_a_dependency() {
         lowered,
         &defined(&["one$h1", "two$h2", "log"]),
         &defined(&["one$h1", "two$h2"]),
+        crate::opts::get(),
         false,
     )
     .expect("local is not an unprepared dependency");
@@ -373,6 +419,7 @@ fn a_lowering_without_a_signature_keeps_the_baseline_one() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        crate::opts::get(),
         false,
     )
     .expect("applied");
@@ -449,7 +496,7 @@ fn the_sidecar_is_the_shape_the_shadow_script_reads() {
     };
     assert_eq!(run.fallback_count(), 1);
     assert_eq!(
-        run.render(Lane::Jir),
+        run.render(),
         "{\"schema\":17,\"lane\":\"jir\",\"fallback_count\":1,\
          \"passes\":{\"would_apply\":{\"sroa\":1,\"ast_dce\":2,\"inline\":1,\"devirt\":0},\
          \"applied\":{\"sroa\":1,\"ast_dce\":2,\"inline\":1,\"devirt\":0}},\
@@ -523,7 +570,7 @@ fn the_repr_block_is_the_shape_the_gate_reads() {
         }),
         ..LaneRun::default()
     };
-    let rendered = run.render(Lane::Jir);
+    let rendered = run.render();
     assert!(
         rendered.contains(
             "\"repr\":{\"families\":3,\"planned\":{\"candidates\":4,\"legal\":3,\
@@ -569,7 +616,7 @@ fn a_row_whose_item_stopped_being_printed_is_dropped() {
         ..LaneRun::default()
     };
     run.retain_reachable(&[JsName::new("other$h2".to_owned())]);
-    assert!(run.render(Lane::Jir).contains("\"items\":[]"));
+    assert!(run.render().contains("\"items\":[]"));
 }
 
 #[test]
@@ -608,7 +655,7 @@ fn rename_keeps_outcome_lookup_and_render_order_valid() {
         .expect("renamed outcome must remain findable");
     assert_eq!(moved.name, to);
     assert!(run.outcome(&JsName::new("m$h2".to_owned())).is_some());
-    let rendered = run.render(Lane::Jir);
+    let rendered = run.render();
     let m_pos = rendered.find("\"name\":\"m$h2\"").expect("m$h2 present");
     let z_pos = rendered.find("\"name\":\"z$h1\"").expect("z$h1 present");
     assert!(m_pos < z_pos, "rendered items must remain sorted by name");
@@ -634,7 +681,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
         TypeKind, TypeMeta,
     };
     use crate::jir::{Interns, OriginId};
-    use crate::opts::{Lane, OptimizerMode, Opts};
+    use crate::opts::{OptimizerMode, Opts};
     use rcgjs_object::item::{
         read_object, write_object, JirItem, JsItem, JsItemJir, ObjectIdentity,
     };
@@ -876,7 +923,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                 parameters: 1,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
+                inline_never: true,
                 inline_hint: false,
                 inline_always: false,
             },
@@ -1180,7 +1227,6 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
 
     let opts_on = Opts {
         optimizer: OptimizerMode::On,
-        lane: Lane::Jir,
         flat_abi: true,
         ..Opts::default()
     };
@@ -1195,7 +1241,6 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
 
     let opts_flat_off = Opts {
         optimizer: OptimizerMode::On,
-        lane: Lane::Jir,
         flat_abi: false,
         ..Opts::default()
     };
@@ -1244,7 +1289,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     };
     use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind, TypeMeta};
     use crate::jir::{Interns, OriginId};
-    use crate::opts::{Lane, OptimizerMode, Opts};
+    use crate::opts::{OptimizerMode, Opts};
     use rcgjs_object::item::{
         read_object, write_object, JirItem, JsItem, JsItemJir, ObjectIdentity,
     };
@@ -1579,7 +1624,6 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
 
     let opts = Opts {
         optimizer: OptimizerMode::On,
-        lane: Lane::Jir,
         ..Opts::default()
     };
     let (items, drop_glue) = item_index(&table);

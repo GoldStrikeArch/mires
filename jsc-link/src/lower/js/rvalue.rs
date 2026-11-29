@@ -2165,7 +2165,7 @@ impl<'a> JsCx<'a> {
             return Ok(match to_repr {
                 IntRepr::BigInt => jsast::cond(value, jsast::bigint(1), jsast::bigint(0)),
                 IntRepr::Number => {
-                    if self.opts.profile == Some(crate::opts::Profile::ReleaseSpeed) {
+                    if self.opts.is_optimized() {
                         jsast::binary(jsast::BinOp::BitOr, value, jsast::num(0))
                     } else {
                         jsast::cond(value, jsast::num(1), jsast::num(0))
@@ -2227,7 +2227,7 @@ impl<'a> JsCx<'a> {
                 } else {
                     (0.0, 2f64.powi(bits as i32) - 1.0)
                 };
-                if self.opts.profile == Some(crate::opts::Profile::ReleaseSpeed) {
+                if self.opts.is_optimized() {
                     let (setup, x) =
                         if matches!(value, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
                             (Vec::new(), value)
@@ -2498,7 +2498,7 @@ impl<'a> JsCx<'a> {
     /// clone; `is_constant` says whether it builds a fresh value at every evaluation.
     pub fn repeat(&self, element_ty: TypeId, element: Expr, count: u64, is_constant: bool) -> Expr {
         if !self.table.needs_clone(element_ty) {
-            if self.opts.profile == Some(crate::opts::Profile::ReleaseSpeed)
+            if self.opts.is_optimized()
                 && (8..=0x7fff_ffff).contains(&count)
                 && !self
                     .table

@@ -527,7 +527,7 @@ fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: 
             ast_dce: input.opts.applies(OptimizerPass::AstDce),
             needs_byte_slice_ref: cx.needs_byte_slice_ref(),
             bstr_enabled: cx.bstr_enabled(),
-            cse_slice_loads: input.opts.profile == Some(crate::opts::Profile::ReleaseSpeed)
+            cse_slice_loads: input.opts.is_optimized()
                 && !cx.byte_views.raw_byte_derefs
                 && cx.byte_views.elide_scale_scalar,
         },
@@ -841,15 +841,13 @@ fn finish(
         if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
             fn_opt::run_post_sroa_passes(params, body);
         }
-        if input.opts.profile == Some(crate::opts::Profile::ReleaseSpeed) {
-            super::post_opt::run_speed_post_opts_with_mode(
-                &mut decl,
-                input.final_lowering,
-                immutable_slices,
-            );
-            if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
-                fn_opt::run_post_speed_cleanup(params, body);
-            }
+        super::post_opt::run_speed_post_opts_with_mode(
+            &mut decl,
+            input.final_lowering,
+            immutable_slices,
+        );
+        if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
+            fn_opt::run_post_speed_cleanup(params, body);
         }
     }
     // On the ES2018 target a BigInt constant is a call that parses its digits whenever it runs, so
@@ -860,7 +858,7 @@ fn finish(
     // `lower::bigint::hoist` immediately afterwards so struct-field BigInt literals are split
     // before remaining BigInt constants are hoisted into load-safe `$BI_*` bindings.
     let mut hoisted = BTreeSet::new();
-    if input.opts.optimizer != crate::opts::OptimizerMode::On {
+    if !input.opts.is_optimized() {
         if let Some(names) = bigints {
             crate::lower::bigint::hoist(&mut decl, names, &mut hoisted);
         }

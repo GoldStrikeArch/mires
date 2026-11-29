@@ -7,10 +7,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-use rcgjs_object::{
-    artifact::sha256,
-    opts::{normalize_optimizer_passes, Profile},
-};
+use rcgjs_object::{artifact::sha256, opts::Profile};
 
 use crate::{
     checkout_root, dylib_filename, scrub, BuildError, Fix, PanicMode, Pinned, Result, RustOptLevel,
@@ -448,10 +445,7 @@ impl Toolchain {
                 ));
             }
         };
-        let wanted_args = match self.panic {
-            PanicMode::Unwind => format!("{} js-cleanup=off", key.emit_args),
-            PanicMode::Abort => key.emit_args.to_owned(),
-        };
+        let wanted_args = normalize_sysroot_emit_args(key.emit_args, self.panic);
         let found = fs::read_to_string(sysroot.join(".js-args")).unwrap_or_default();
         let found_opt = fs::read_to_string(sysroot.join(".rust-opt-level")).unwrap_or_default();
         let found_key = fs::read_to_string(sysroot.join(".cache-key")).unwrap_or_default();
@@ -909,70 +903,27 @@ fn collect_rs_files(prefix: &str, dir: &Path, out: &mut Vec<(String, PathBuf)>) 
 }
 
 /// Normalize emit-affecting backend arguments for a sysroot cache key, matching
-/// `jsc_mode_backend_args` + `jsc_normalize_emit_args` + `jsc_normalize_args`
-/// in `scripts/sysroot-cache.sh`.
-fn normalize_sysroot_emit_args(raw: &str, panic: PanicMode) -> String {
-    const EMIT_KEYS: [&str; 13] = [
-        "js-names",
-        "js-structure",
-        "js-queue",
-        "js-switch",
-        "js-scoped-lets",
-        "js-minify",
-        "js-ecma-target",
-        "js-hoist-consts",
-        "js-line-comments",
-        "js-opt",
-        "js-opt-passes",
-        "js-jir",
-        "js-cleanup",
-    ];
+/// `jsc_normalize_emit_args` in `scripts/sysroot-cache.sh`.
+fn normalize_sysroot_emit_args(raw: &str, _panic: PanicMode) -> String {
+    const EMIT_KEYS: &[&str] = &["js-names"];
 
-    let mut tokens: Vec<&str> = raw.split_whitespace().collect();
-    if panic == PanicMode::Unwind {
-        tokens.push("js-cleanup=off");
-    }
-
-    let mut profile_expanded: Vec<String> = Vec::new();
-    let mut emit_explicit: Vec<String> = Vec::new();
-    for token in tokens {
+    let mut by_key: BTreeMap<&str, &str> = BTreeMap::new();
+    for token in raw.split_whitespace() {
         if let Some(name) = token.strip_prefix("js-profile=") {
-            match Profile::parse(name) {
-                Some(profile) => {
-                    profile_expanded.extend(profile.emit_args().iter().map(|s| (*s).to_owned()));
-                }
-                None => profile_expanded.push(token.to_owned()),
+            if Profile::parse(name).is_none() {
+                by_key.insert("js-profile", token);
             }
             continue;
         }
-        let is_emit = matches!(token, "js-scoped-lets" | "js-line-comments")
-            || token
-                .split_once('=')
-                .is_some_and(|(key, _)| EMIT_KEYS.contains(&key));
-        if is_emit {
-            emit_explicit.push(token.to_owned());
+        if let Some((key, _)) = token.split_once('=') {
+            if EMIT_KEYS.contains(&key) {
+                by_key.insert(key, token);
+            }
         }
     }
 
-    let mut by_key: BTreeMap<String, String> = BTreeMap::new();
-    for token in profile_expanded.into_iter().chain(emit_explicit) {
-        let normalized = match token.strip_prefix("js-opt-passes=") {
-            Some(value) => format!("js-opt-passes={}", normalize_optimizer_passes(value)),
-            None => token,
-        };
-        let key = normalized
-            .split_once('=')
-            .map_or(normalized.as_str(), |(key, _)| key)
-            .to_owned();
-        if normalized == "js-opt-passes=all" {
-            by_key.remove(&key);
-        } else {
-            by_key.insert(key, normalized);
-        }
-    }
-
-    let mut sorted: Vec<String> = by_key.into_values().collect();
-    sorted.sort();
+    let mut sorted: Vec<&str> = by_key.into_values().collect();
+    sorted.sort_unstable();
     sorted.join(" ")
 }
 
@@ -996,22 +947,11 @@ fn dylib_name() -> Result<&'static str> {
 
 /// Whether two whitespace-delimited backend option sets are equivalent.
 fn args_match(found: &str, wanted: &str) -> bool {
-    fn normalized(args: &str) -> std::collections::BTreeMap<&str, String> {
-        let mut normalized = std::collections::BTreeMap::new();
+    fn normalized(args: &str) -> BTreeMap<&str, &str> {
+        let mut normalized = BTreeMap::new();
         for argument in args.split_whitespace() {
             let key = argument.split_once('=').map_or(argument, |(key, _)| key);
-            // rustc-codegen-js options use last-value-wins semantics. This must match
-            // scripts/sysroot-cache.sh or a cache can be built successfully but never satisfy
-            // this precondition check.
-            let argument = match argument.strip_prefix("js-opt-passes=") {
-                Some(value) => format!("js-opt-passes={}", normalize_optimizer_passes(value)),
-                None => argument.to_owned(),
-            };
-            if argument == "js-opt-passes=all" {
-                normalized.remove(key);
-            } else {
-                normalized.insert(key, argument);
-            }
+            normalized.insert(key, argument);
         }
         normalized
     }
@@ -1111,32 +1051,57 @@ mod tests {
     #[test]
     fn args_match_ignores_surrounding_whitespace() {
         assert!(args_match(" js-names=mangled\n", "js-names=mangled"));
-        assert!(!args_match("js-names=mangled", "js-minify=on"));
-        assert!(!args_match("", "js-minify=on"));
-        assert!(!args_match("js-minify=on", ""));
+        assert!(!args_match("js-names=mangled", "js-names=readable"));
+        assert!(!args_match("", "js-names=mangled"));
+        assert!(!args_match("js-names=mangled", ""));
         assert!(args_match(
-            "js-minify=on js-queue=off",
-            "js-queue=off js-minify=on"
+            "js-names=mangled js-profile=bogus",
+            "js-profile=bogus js-names=mangled"
         ));
-        assert!(args_match("js-minify=on js-minify=on", "js-minify=on"));
         assert!(args_match(
-            "js-opt=off js-minify=on js-opt=on",
-            "js-opt=on js-minify=on"
+            "js-names=mangled js-names=mangled",
+            "js-names=mangled"
         ));
-        assert!(!args_match("js-opt=on js-opt=off", "js-opt=on"));
         assert!(args_match(
-            "js-opt=on js-opt-passes=link-dedup,native-representations,future-poller,ast-dce,sroa",
-            "js-opt-passes=all js-opt=on"
-        ));
-        assert!(args_match("js-opt=on", "js-opt-passes=all js-opt=on"));
-        assert!(!args_match(
-            "js-opt=on js-opt-passes=native-representations,future-poller,ast-dce",
-            "js-opt-passes=all js-opt=on"
+            "js-names=readable js-names=mangled",
+            "js-names=mangled"
         ));
         assert!(!args_match(
-            "js-opt=on js-opt-passes=ast-dce",
-            "js-opt=on js-opt-passes=future-poller"
+            "js-names=mangled js-names=readable",
+            "js-names=mangled"
         ));
+    }
+
+    #[test]
+    fn normalize_sysroot_emit_args_only_tracks_js_names_and_unknown_profiles() {
+        for profile in [
+            "js-profile=dev",
+            "js-profile=release",
+            "js-profile=release-speed",
+            "js-profile=release-size",
+            "js-profile=release-balanced",
+        ] {
+            assert_eq!(normalize_sysroot_emit_args(profile, PanicMode::Unwind), "");
+            assert_eq!(normalize_sysroot_emit_args(profile, PanicMode::Abort), "");
+        }
+        assert_eq!(
+            normalize_sysroot_emit_args(
+                "js-opt=on js-minify=on js-cleanup=off js-modules=esm",
+                PanicMode::Unwind
+            ),
+            ""
+        );
+        assert_eq!(
+            normalize_sysroot_emit_args(
+                "js-profile=release-speed js-names=mangled js-opt=on",
+                PanicMode::Unwind
+            ),
+            "js-names=mangled"
+        );
+        assert_eq!(
+            normalize_sysroot_emit_args("js-profile=report", PanicMode::Unwind),
+            "js-profile=report"
+        );
     }
 
     #[test]
@@ -1171,7 +1136,7 @@ mod tests {
             format!(
                 concat!(
                     "case \"${{JSC_SYSROOT_ARGS:-}}:${{JSC_RUST_OPT_LEVEL:-}}\" in\n",
-                    "js-opt=report:1) key=report-o1 ;;\n",
+                    "js-names=mangled:1) key=mangled-o1 ;;\n",
                     "*) key=other ;;\n",
                     "esac\n",
                     "printf '%s/build/sysroots/%s\\n' '{}' \"$key\"\n",
@@ -1182,21 +1147,21 @@ mod tests {
         .unwrap();
         let toolchain = Toolchain::new(dir.path()).unwrap();
 
-        let report = toolchain
-            .sysroot_for("js-opt=report", Some(RustOptLevel::O1))
+        let mangled = toolchain
+            .sysroot_for("js-names=mangled", Some(RustOptLevel::O1))
             .unwrap();
         let other = toolchain.sysroot_for("js-opt=off", None).unwrap();
 
-        assert_eq!(report, dir.path().join("build/sysroots/report-o1"));
+        assert_eq!(mangled, dir.path().join("build/sysroots/mangled-o1"));
         assert_eq!(other, dir.path().join("build/sysroots/other"));
-        assert_ne!(report, other);
+        assert_ne!(mangled, other);
 
-        fs::create_dir_all(toolchain.sysroot_lib_for(&report)).unwrap();
-        fs::write(report.join(".js-args"), "js-cleanup=off js-opt=report").unwrap();
-        fs::write(report.join(".rust-opt-level"), "1").unwrap();
-        fs::write(report.join(".cache-key"), "report-o1").unwrap();
+        fs::create_dir_all(toolchain.sysroot_lib_for(&mangled)).unwrap();
+        fs::write(mangled.join(".js-args"), "js-names=mangled").unwrap();
+        fs::write(mangled.join(".rust-opt-level"), "1").unwrap();
+        fs::write(mangled.join(".cache-key"), "mangled-o1").unwrap();
         assert_eq!(
-            toolchain.unmet_sysroot(SysrootKey::new("js-opt=report", Some(RustOptLevel::O1))),
+            toolchain.unmet_sysroot(SysrootKey::new("js-names=mangled", Some(RustOptLevel::O1))),
             None,
         );
         assert!(toolchain
@@ -1204,13 +1169,14 @@ mod tests {
             .is_some());
 
         let abort_toolchain = toolchain.with_panic_mode(PanicMode::Abort);
-        let abort_report = abort_toolchain
-            .sysroot_for("js-opt=report", Some(RustOptLevel::O1))
+        let abort_mangled = abort_toolchain
+            .sysroot_for("js-names=mangled", Some(RustOptLevel::O1))
             .unwrap();
-        fs::create_dir_all(abort_toolchain.sysroot_lib_for(&abort_report)).unwrap();
-        fs::write(abort_report.join(".js-args"), "js-opt=report").unwrap();
+        fs::create_dir_all(abort_toolchain.sysroot_lib_for(&abort_mangled)).unwrap();
+        fs::write(abort_mangled.join(".js-args"), "js-names=mangled").unwrap();
         assert_eq!(
-            abort_toolchain.unmet_sysroot(SysrootKey::new("js-opt=report", Some(RustOptLevel::O1))),
+            abort_toolchain
+                .unmet_sysroot(SysrootKey::new("js-names=mangled", Some(RustOptLevel::O1))),
             None,
         );
     }
@@ -1236,8 +1202,8 @@ mod tests {
             .compile_with_settings(
                 Path::new("client.rs"),
                 Path::new("out.js"),
-                "js-opt=report js-comments=off",
-                "js-opt=report",
+                "js-opt=on js-comments=off",
+                "js-names=mangled",
                 &[],
                 Some(RustOptLevel::O1),
             )
@@ -1245,7 +1211,7 @@ mod tests {
 
         assert_eq!(
             fs::read_to_string(recorded).unwrap(),
-            "js-opt=report js-comments=off\njs-opt=report\n1",
+            "js-opt=on js-comments=off\njs-names=mangled\n1",
         );
     }
 
@@ -1340,12 +1306,12 @@ mod tests {
             .unwrap()
             .with_panic_mode(PanicMode::Unwind);
         let fix =
-            toolchain.fix_with_opt_level(Step::Sysroot, "js-opt=report", Some(RustOptLevel::O1));
+            toolchain.fix_with_opt_level(Step::Sysroot, "js-names=mangled", Some(RustOptLevel::O1));
 
         assert_eq!(
             fix.to_string(),
             concat!(
-                "cd /spike && JS_EXTRA_ARGS='js-opt=report' JSC_RUST_OPT_LEVEL='1' ",
+                "cd /spike && JS_EXTRA_ARGS='js-names=mangled' JSC_RUST_OPT_LEVEL='1' ",
                 "bash scripts/build_sysroot.sh",
             )
         );
@@ -1353,10 +1319,10 @@ mod tests {
         let abort = toolchain.with_panic_mode(PanicMode::Abort);
         assert_eq!(
             abort
-                .fix_with_opt_level(Step::Sysroot, "js-opt=report", Some(RustOptLevel::O1))
+                .fix_with_opt_level(Step::Sysroot, "js-names=mangled", Some(RustOptLevel::O1))
                 .to_string(),
             concat!(
-                "cd /spike && JS_EXTRA_ARGS='js-opt=report' JSC_RUST_OPT_LEVEL='1' ",
+                "cd /spike && JS_EXTRA_ARGS='js-names=mangled' JSC_RUST_OPT_LEVEL='1' ",
                 "JSC_PANIC='abort' bash scripts/build_sysroot.sh",
             )
         );
@@ -1465,16 +1431,15 @@ mod tests {
         let cases = [
             (PanicMode::Unwind, "", None),
             (PanicMode::Abort, "", None),
+            (PanicMode::Unwind, "js-profile=dev", None),
+            (PanicMode::Unwind, "js-profile=release-speed", None),
+            (PanicMode::Unwind, "js-profile=release-size", None),
             (
                 PanicMode::Unwind,
                 "js-profile=release-balanced",
                 Some(RustOptLevel::O2),
             ),
-            (
-                PanicMode::Abort,
-                "js-opt=on js-opt-passes=ast-dce,sroa",
-                None,
-            ),
+            (PanicMode::Abort, "js-names=mangled js-opt=on", None),
             (
                 PanicMode::Unwind,
                 "js-opt=on js-opt-passes=all",
@@ -1492,6 +1457,16 @@ mod tests {
                  panic={panic:?}, emit_args={emit_args:?}, opt_level={opt_level:?}"
             );
         }
+
+        // Dev and release profiles share one sysroot per panic mode.
+        let unwind = toolchain.with_panic_mode(PanicMode::Unwind);
+        let dev = unwind.sysroot_dir("js-profile=dev", None).unwrap();
+        let speed = unwind
+            .sysroot_dir("js-profile=release-speed", None)
+            .unwrap();
+        let size = unwind.sysroot_dir("js-profile=release-size", None).unwrap();
+        assert_eq!(dev, speed);
+        assert_eq!(dev, size);
     }
 
     #[test]

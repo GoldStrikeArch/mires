@@ -3936,7 +3936,7 @@ impl<'a> JsCx<'a> {
                     arguments.push(self.caller_location_value(fact)?);
                 }
                 let call = jsast::call(jsast::id((*name).clone()), arguments);
-                let stmt = if self.opts.profile == Some(crate::opts::Profile::ReleaseSpeed) {
+                let stmt = if self.opts.is_optimized() {
                     jsast::throw(call)
                 } else {
                     jsast::expr_stmt(call)
@@ -3945,7 +3945,7 @@ impl<'a> JsCx<'a> {
             }
             [] => {
                 let call = jsast::rt_call("js_abort", vec![jsast::string(assert_message(msg))]);
-                let stmt = if self.opts.profile == Some(crate::opts::Profile::ReleaseSpeed) {
+                let stmt = if self.opts.is_optimized() {
                     jsast::throw(call)
                 } else {
                     jsast::expr_stmt(call)

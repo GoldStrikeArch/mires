@@ -412,8 +412,8 @@ impl CostModel {
             );
         }
         // Only loop virtualization (or <=2B tiny accessors, or <=16B trivial pure leaves) may spend
-        // temporary net growth under size/balanced profiles. Speed-first mode permits bounded
-        // growth for every qualifying criterion.
+        // temporary net growth in pre-representation mode. Post-representation speed mode permits
+        // bounded growth for every qualifying criterion.
         let growth_allowed = self.speed
             || matches!(input.criterion, Criterion::LoopVirtualizable)
             || tiny_accessor_slack > 0
@@ -565,11 +565,12 @@ struct InlineCx<'a> {
 
 impl<'a> InlineCx<'a> {
     fn new(config: InlineConfig<'a>, share_interns: bool) -> Self {
-        // Run aggressive speed-first inlining only in the post-representation O pass so pre-repr
-        // carrier analysis (`NativeVec`/`NativeMap`/`HostString`) always sees clean, un-poisoned
-        // standard-library boundaries.
-        let speed = config.allow_std_post_repr
-            && matches!(config.profile, Some(crate::opts::Profile::ReleaseSpeed));
+        // Run aggressive speed-first inlining only in the post-representation O pass (which only
+        // runs when `opts.is_optimized()`), so pre-repr carrier analysis
+        // (`NativeVec`/`NativeMap`/`HostString`) always sees clean, un-poisoned standard-library
+        // boundaries.
+        let _ = config.profile;
+        let speed = config.allow_std_post_repr;
         let sizes = config.sizes.clone();
         let cost = CostModel::new(speed, config.program_bytes);
         Self {

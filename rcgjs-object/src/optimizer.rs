@@ -1,9 +1,7 @@
 //! Conservative item-local JavaScript simplification.
 //!
 //! This pass only uses facts visible in the backend's own AST. Raw JavaScript, calls, property
-//! reads, allocation, and mutation are opaque and effectful. The report mode runs the same walk
-//! on a clone, but [`analyze`] returns the original declaration so output and reachability stay
-//! unchanged.
+//! reads, allocation, and mutation are opaque and effectful.
 
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
@@ -55,11 +53,7 @@ pub fn analyze(decl: Stmt, mode: OptimizerMode) -> Analysis {
     };
     let changed = optimized != original;
     Analysis {
-        decl: if mode == OptimizerMode::On {
-            optimized
-        } else {
-            original
-        },
+        decl: optimized,
         changed,
         misses,
     }
@@ -626,15 +620,15 @@ mod tests {
     }
 
     #[test]
-    fn report_finds_the_rewrite_but_preserves_the_declaration() {
+    fn off_preserves_the_declaration_unchanged() {
         let decl = function(vec![jsast::if_(
             jsast::boolean(false),
             vec![jsast::expr_stmt(jsast::call(jsast::id("dead"), vec![]))],
         )]);
 
-        let analysis = analyze(decl.clone(), OptimizerMode::Report);
+        let analysis = analyze(decl.clone(), OptimizerMode::Off);
 
-        assert!(analysis.changed);
+        assert!(!analysis.changed);
         assert_eq!(analysis.decl, decl);
     }
 

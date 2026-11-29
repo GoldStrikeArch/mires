@@ -218,11 +218,7 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<(), String> {
 }
 
 fn build_emit_args(config: &ResolvedConfig) -> Vec<String> {
-    let mut args = vec![format!("js-profile={}", config.profile.as_str())];
-    if config.panic == PanicMode::Unwind {
-        args.push("js-cleanup=off".to_owned());
-    }
-    args
+    vec![format!("js-profile={}", config.profile.as_str())]
 }
 
 fn build_link_args(ctx: &PackageContext) -> Vec<String> {
@@ -239,6 +235,10 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
         format!("js-discover-chunks={}", config.discover_chunks.as_str()),
         format!("js-chunk-ext={}", config.format.extension()),
     ];
+
+    if config.debug_names && config.profile.is_release() {
+        args.push("js-minify=locals".to_owned());
+    }
 
     if config.format == OutputFormat::Esm && config.runtime == RuntimeMode::External {
         args.push(format!("js-shim-module={}", config.shim_module));
@@ -1375,6 +1375,7 @@ export function add(a, b) { return a + b; }
             config: ResolvedConfig {
                 profile: crate::cli::Profile::Dev,
                 cargo_release: false,
+                debug_names: false,
                 format: OutputFormat::Esm,
                 runtime: RuntimeMode::Inline,
                 dts: true,
@@ -1420,6 +1421,24 @@ export function add(a, b) { return a + b; }
         assert!(args.contains(&"js-chunk=counter:__island_counter".to_owned()));
         assert!(args.contains(&"js-chunk-role=counter:island".to_owned()));
         assert!(args.contains(&"js-chunk-shared=common".to_owned()));
+    }
+
+    #[test]
+    fn build_link_args_emits_debug_names_only_on_release_builds() {
+        let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+        ctx.config.debug_names = true;
+        ctx.config.profile = crate::cli::Profile::Dev;
+        assert!(!build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+        ctx.config.profile = crate::cli::Profile::ReleaseSpeed;
+        ctx.config.debug_names = false;
+        assert!(!build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+        ctx.config.debug_names = true;
+        assert!(build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+
+        ctx.config.profile = crate::cli::Profile::ReleaseSize;
+        assert!(build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
     }
 
     #[test]
@@ -1634,7 +1653,7 @@ export function add(a, b) { return a + b; }
     fn link_fp_invalidates_on_jsc_link_hash_without_changing_build_fp() {
         let tc1 = sample_toolchain("dylib-hash-1", "jsc-link-hash-1");
         let tc2 = sample_toolchain("dylib-hash-1", "jsc-link-hash-2");
-        let emit_args = vec!["js-profile=dev".to_owned(), "js-cleanup=off".to_owned()];
+        let emit_args = vec!["js-profile=dev".to_owned()];
         let link_args = vec![
             "js-modules=esm".to_owned(),
             "js-runtime=external".to_owned(),
@@ -1660,7 +1679,7 @@ export function add(a, b) { return a + b; }
     #[test]
     fn link_fp_invalidates_on_link_env_overrides_without_changing_build_fp() {
         let tc = sample_toolchain("dylib-hash-1", "jsc-link-hash-1");
-        let emit_args = vec!["js-profile=release-balanced".to_owned()];
+        let emit_args = vec!["js-profile=release-speed".to_owned()];
         let link_args = vec!["js-modules=esm".to_owned(), "js-runtime=inline".to_owned()];
 
         let base_build = compute_build_fp(&tc, PanicMode::Unwind, &emit_args, &[]);

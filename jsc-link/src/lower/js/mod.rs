@@ -297,7 +297,7 @@ pub struct JsCx<'a> {
     /// under Tier A without raw allocs; lowered without `__rt.box` (computed lazily on first use).
     direct_ref_copy_casts: std::cell::OnceCell<std::collections::BTreeSet<ValueId>>,
     /// Boxed scalar cells whose borrows only feed read-only `Deref` or `HostPayload::Map` key
-    /// reads (`has`/`get`/`getmut`/`set`/`del`) under `ReleaseSpeed`, allowing the `[k]` box array
+    /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing the `[k]` box array
     /// to be elided completely.
     unboxed_map_keys: std::cell::OnceCell<(
         std::collections::BTreeSet<CellId>,
@@ -511,9 +511,7 @@ impl<'a> JsCx<'a> {
             use rcgjs_object::jir::semantic::{Callee, DropGlue, HostPayload};
             let mut cells_out = std::collections::BTreeSet::new();
             let mut views_out = BTreeMap::new();
-            if self.opts.profile != Some(crate::opts::Profile::ReleaseSpeed)
-                || self.func.cells.is_empty()
-            {
+            if !self.opts.is_optimized() || self.func.cells.is_empty() {
                 return (cells_out, views_out);
             }
             let mut store_counts = vec![0usize; self.func.cells.len()];

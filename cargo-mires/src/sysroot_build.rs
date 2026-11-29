@@ -18,32 +18,8 @@ use crate::patch;
 use crate::sysroot::{scrub_cargo_env, sha256_file};
 use crate::toolchain;
 
-/// Optimizer passes in canonical execution order, matching `scripts/sysroot-cache.sh`
-/// and `rcgjs-object`'s `OptimizerPass::ORDERED`.
-const ORDERED_OPT_PASSES: [&str; 5] = [
-    "sroa",
-    "ast-dce",
-    "future-poller",
-    "native-representations",
-    "link-dedup",
-];
-
 /// Emit-affecting backend option keys that change what object files contain.
-const EMIT_KEYS: [&str; 13] = [
-    "js-names",
-    "js-structure",
-    "js-queue",
-    "js-switch",
-    "js-scoped-lets",
-    "js-minify",
-    "js-ecma-target",
-    "js-hoist-consts",
-    "js-line-comments",
-    "js-opt",
-    "js-opt-passes",
-    "js-jir",
-    "js-cleanup",
-];
+const EMIT_KEYS: &[&str] = &["js-names"];
 
 /// Inputs needed to compute a sysroot cache key (matching `scripts/sysroot-cache.sh`).
 #[derive(Clone, Debug)]
@@ -78,24 +54,23 @@ pub struct SysrootBuildRequest<'a> {
 }
 
 /// Normalize emit-affecting backend options identically to `scripts/sysroot-cache.sh`.
-pub fn normalize_sysroot_emit_args(raw: &str, panic: PanicMode) -> String {
-    let mut tokens: Vec<&str> = raw.split_whitespace().collect();
-    if panic == PanicMode::Unwind {
-        tokens.push("js-cleanup=off");
-    }
-
+pub fn normalize_sysroot_emit_args(raw: &str, _panic: PanicMode) -> String {
     let mut profile_expanded: Vec<String> = Vec::new();
     let mut emit_explicit: Vec<String> = Vec::new();
 
-    for token in tokens {
+    for token in raw.split_whitespace() {
         if let Some(name) = token.strip_prefix("js-profile=") {
-            expand_profile_emit_args(name, &mut profile_expanded);
+            match expand_profile_emit_args(name) {
+                Some(expanded) => {
+                    profile_expanded.extend(expanded.iter().map(|arg| (*arg).to_owned()));
+                }
+                None => profile_expanded.push(token.to_owned()),
+            }
             continue;
         }
-        let is_emit = matches!(token, "js-scoped-lets" | "js-line-comments")
-            || token
-                .split_once('=')
-                .is_some_and(|(key, _)| EMIT_KEYS.contains(&key));
+        let is_emit = token
+            .split_once('=')
+            .is_some_and(|(key, _)| EMIT_KEYS.contains(&key));
         if is_emit {
             emit_explicit.push(token.to_owned());
         }
@@ -103,19 +78,11 @@ pub fn normalize_sysroot_emit_args(raw: &str, panic: PanicMode) -> String {
 
     let mut by_key: BTreeMap<String, String> = BTreeMap::new();
     for token in profile_expanded.into_iter().chain(emit_explicit) {
-        let normalized = match token.strip_prefix("js-opt-passes=") {
-            Some(value) => format!("js-opt-passes={}", normalize_opt_passes(value)),
-            None => token,
-        };
-        let key = normalized
+        let key = token
             .split_once('=')
-            .map_or(normalized.as_str(), |(k, _)| k)
+            .map_or(token.as_str(), |(k, _)| k)
             .to_owned();
-        if normalized == "js-opt-passes=all" {
-            by_key.remove(&key);
-        } else {
-            by_key.insert(key, normalized);
-        }
+        by_key.insert(key, token);
     }
 
     let mut sorted: Vec<String> = by_key.into_values().collect();
@@ -123,52 +90,10 @@ pub fn normalize_sysroot_emit_args(raw: &str, panic: PanicMode) -> String {
     sorted.join(" ")
 }
 
-fn expand_profile_emit_args(name: &str, out: &mut Vec<String>) {
+fn expand_profile_emit_args(name: &str) -> Option<&'static [&'static str]> {
     match Profile::parse(name) {
-        Some(Profile::Dev) => out.push("js-opt=off".to_owned()),
-        Some(Profile::Report) => out.push("js-opt=report".to_owned()),
-        Some(Profile::ReleaseSize | Profile::ReleaseBalanced) => {
-            out.extend([
-                "js-cleanup=on".to_owned(),
-                "js-ecma-target=2018".to_owned(),
-                "js-minify=on".to_owned(),
-                "js-opt=on".to_owned(),
-            ]);
-        }
-        Some(Profile::ReleaseSpeed) => {
-            out.extend([
-                "js-cleanup=on".to_owned(),
-                "js-ecma-target=2018".to_owned(),
-                "js-minify=locals".to_owned(),
-                "js-opt=on".to_owned(),
-            ]);
-        }
-        None => out.push(format!("js-profile={name}")),
-    }
-}
-
-fn normalize_opt_passes(value: &str) -> String {
-    if matches!(value, "all" | "none") {
-        return value.to_owned();
-    }
-    let mut requested: BTreeSet<&str> = BTreeSet::new();
-    for pass in value.split(',') {
-        if !ORDERED_OPT_PASSES.contains(&pass) {
-            return value.to_owned();
-        }
-        requested.insert(pass);
-    }
-    let selected: Vec<&str> = ORDERED_OPT_PASSES
-        .iter()
-        .copied()
-        .filter(|pass| requested.contains(pass))
-        .collect();
-    if selected.is_empty() {
-        "none".to_owned()
-    } else if selected.len() == ORDERED_OPT_PASSES.len() {
-        "all".to_owned()
-    } else {
-        selected.join(",")
+        Some(Profile::Dev | Profile::ReleaseSpeed | Profile::ReleaseSize) => Some(&[]),
+        None => None,
     }
 }
 
@@ -1114,35 +1039,49 @@ mod tests {
 
     #[test]
     fn normalizes_profile_and_emit_args_matching_shell_script() {
-        assert_eq!(
-            normalize_sysroot_emit_args("js-profile=dev", PanicMode::Unwind),
-            "js-cleanup=off js-opt=off"
-        );
-        assert_eq!(
-            normalize_sysroot_emit_args("js-profile=dev", PanicMode::Abort),
-            "js-opt=off"
-        );
-        assert_eq!(
-            normalize_sysroot_emit_args("js-profile=release-balanced", PanicMode::Unwind),
-            "js-cleanup=off js-ecma-target=2018 js-minify=on js-opt=on"
-        );
-        assert_eq!(
-            normalize_sysroot_emit_args("js-profile=release-balanced", PanicMode::Abort),
-            "js-cleanup=on js-ecma-target=2018 js-minify=on js-opt=on"
-        );
-        assert_eq!(
-            normalize_sysroot_emit_args(
-                "js-opt=on js-opt-passes=link-dedup,sroa js-modules=esm",
-                PanicMode::Abort
-            ),
-            "js-opt-passes=sroa,link-dedup js-opt=on"
-        );
+        for profile in [
+            "js-profile=dev",
+            "js-profile=release",
+            "js-profile=release-speed",
+            "js-profile=release-size",
+            "js-profile=release-balanced",
+        ] {
+            assert_eq!(
+                normalize_sysroot_emit_args(profile, PanicMode::Unwind),
+                "",
+                "{profile} (unwind)"
+            );
+            assert_eq!(
+                normalize_sysroot_emit_args(profile, PanicMode::Abort),
+                "",
+                "{profile} (abort)"
+            );
+        }
         assert_eq!(
             normalize_sysroot_emit_args(
-                "js-opt-passes=link-dedup,native-representations,future-poller,ast-dce,sroa",
+                "js-opt=on js-minify=on js-cleanup=off js-opt-passes=link-dedup,sroa js-modules=esm",
                 PanicMode::Abort
             ),
             ""
+        );
+        assert_eq!(
+            normalize_sysroot_emit_args(
+                "js-profile=release-speed js-names=mangled js-opt=on",
+                PanicMode::Unwind
+            ),
+            "js-names=mangled"
+        );
+        assert_eq!(
+            normalize_sysroot_emit_args("js-names=readable js-names=mangled", PanicMode::Abort),
+            "js-names=mangled"
+        );
+        assert_eq!(
+            normalize_sysroot_emit_args("js-profile=unknown", PanicMode::Unwind),
+            "js-profile=unknown"
+        );
+        assert_eq!(
+            normalize_sysroot_emit_args("js-profile=report", PanicMode::Unwind),
+            "js-profile=report"
         );
     }
 
@@ -1163,10 +1102,13 @@ mod tests {
         let cases = [
             ("js-profile=dev", PanicMode::Unwind),
             ("js-profile=dev", PanicMode::Abort),
-            ("js-profile=release-balanced", PanicMode::Unwind),
+            ("js-profile=release-speed", PanicMode::Unwind),
+            ("js-profile=release-size", PanicMode::Unwind),
             ("js-profile=release-balanced", PanicMode::Abort),
+            ("js-names=mangled", PanicMode::Unwind),
         ];
 
+        let mut unwind_profile_keys = Vec::new();
         for (raw_args, panic) in cases {
             let rust_key = compute_sysroot_key(&SysrootKeyInput {
                 sources_root: repo_root,
@@ -1178,6 +1120,10 @@ mod tests {
                 rust_opt_level: None,
             })
             .unwrap();
+
+            if panic == PanicMode::Unwind && raw_args.starts_with("js-profile=") {
+                unwind_profile_keys.push(rust_key.clone());
+            }
 
             let mut cmd = Command::new("bash");
             cmd.arg(&script)
@@ -1206,5 +1152,9 @@ mod tests {
                 "key mismatch for args=`{raw_args}` panic={panic}"
             );
         }
+
+        // All valid profiles share a single sysroot per panic mode.
+        assert_eq!(unwind_profile_keys.len(), 3);
+        assert!(unwind_profile_keys.windows(2).all(|w| w[0] == w[1]));
     }
 }

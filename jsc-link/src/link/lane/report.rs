@@ -9,7 +9,6 @@ use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::summary::ItemClass;
 use crate::lane_report::{push_string, ItemLane};
-use crate::opts::Lane;
 
 /// The schema of `<out>.lane.json`. Bumped when a key changes meaning.
 ///
@@ -148,18 +147,14 @@ pub(crate) struct PassCounts {
 
 /// The sidecar's `passes` block: what the passes *would* do and what they did.
 ///
-/// The two are equal under `js-opt=on`. Under `js-opt=report` the passes run over a clone of each
-/// function and the rewrite is thrown away (`opt::optimize`), so `would_apply` is what `on` would
-/// have changed and `applied` is all zero — the program is the one `js-opt=off` prints. Under
-/// `js-opt=off` nothing runs and both are zero.
+/// The two are equal under `js-opt=on`. Under `js-opt=off` nothing runs and both are zero.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Passes {
     pub(super) would_apply: PassCounts,
     pub(super) applied: PassCounts,
 }
 
-/// The O group's whole-map accounting (Phase 5, D5): what the interprocedural passes did — or,
-/// under `js-opt=report`, would have done on the clone, for the sidecar's optimizer blocks.
+/// The O group's whole-map accounting (Phase 5, D5) for the sidecar's optimizer blocks.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OGroup {
     /// How many bodies got an effects summary, how many the post-group revalidation confirmed,
@@ -446,7 +441,7 @@ impl LaneRun {
     }
 
     /// `<out>.lane.json`: what each offered item did, sorted by name.
-    pub(crate) fn render(&self, lane: Lane) -> String {
+    pub(crate) fn render(&self) -> String {
         let mut out = String::with_capacity(128 * self.outcomes.len() + 128);
         let slice_iterator_would_lower: u64 = self
             .outcomes
@@ -458,8 +453,7 @@ impl LaneRun {
             .values()
             .map(|outcome| u64::from(outcome.slice_iterator_final_emitted))
             .sum();
-        let _ = write!(out, "{{\"schema\":{LANE_SIDECAR_SCHEMA},\"lane\":");
-        push_string(&mut out, lane.as_str());
+        let _ = write!(out, "{{\"schema\":{LANE_SIDECAR_SCHEMA},\"lane\":\"jir\"");
         let _ = write!(
             out,
             ",\"fallback_count\":{},\"passes\":{{\
@@ -548,9 +542,9 @@ impl LaneRun {
 }
 
 /// Writes the sidecar beside the program.
-pub(crate) fn write_sidecar(dcx: &Sink, path: &Path, run: &LaneRun, lane: Lane) {
+pub(crate) fn write_sidecar(dcx: &Sink, path: &Path, run: &LaneRun) {
     let path = sidecar_path(path);
-    let mut text = run.render(lane);
+    let mut text = run.render();
     // `RCGJS_COST_PROFILE=1` only: the compile-cost figures so far, as the object's last member.
     if crate::profile::enabled() {
         if let Some(body) = text.strip_suffix("}\n") {

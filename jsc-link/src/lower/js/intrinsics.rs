@@ -2683,6 +2683,7 @@ mod tests {
             };
             let js_name = JsName::new("copy_test".to_owned());
             let opts = Opts {
+                optimizer: crate::opts::OptimizerMode::On,
                 profile: Some(Profile::ReleaseSpeed),
                 ..Opts::default()
             };

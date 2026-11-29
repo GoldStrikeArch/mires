@@ -167,7 +167,7 @@ fn resolve_test_profile_and_panic(opts: &TestCliOptions) -> (Profile, PanicMode)
     } else if opts.release {
         match meta_profile {
             Some(p) if p.is_release() => p,
-            _ => Profile::ReleaseBalanced,
+            _ => Profile::ReleaseSpeed,
         }
     } else {
         Profile::Dev
@@ -211,10 +211,7 @@ fn compile_mires_tests(
     let wrapper_exe = env::current_exe()
         .map_err(|err| format!("failed to locate current `cargo-mires` executable: {err}"))?;
 
-    let mut emit_args = vec![format!("js-profile={}", profile.as_str())];
-    if panic == PanicMode::Unwind {
-        emit_args.push("js-cleanup=off".to_owned());
-    }
+    let emit_args = vec![format!("js-profile={}", profile.as_str())];
     let link_args = [
         "js-modules=esm",
         "js-runtime=inline",
@@ -834,7 +831,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             is_json_target: true,
         };
 
-        let emit_args = vec!["js-profile=dev".to_owned(), "js-cleanup=off".to_owned()];
+        let emit_args = vec!["js-profile=dev".to_owned()];
         let link_args = [
             "js-modules=esm",
             "js-runtime=inline",

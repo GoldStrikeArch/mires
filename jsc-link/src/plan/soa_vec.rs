@@ -1,6 +1,6 @@
 //! Whole-program Structure-of-Arrays (SoA) planner for non-escaping `Vec<FlatStruct, Global>`.
 //!
-//! When `Profile::ReleaseSpeed`, `OptimizerMode::On`, and universal native vectors
+//! When `OptimizerMode::On` and universal native vectors
 //! (`HeapPlan::native_vec_enabled`) are active, this pass identifies flat primitive-scalar struct
 //! and tuple element types `T` whose `Vec<T, Global>` allocations, derived `&[T]`/`&mut [T]`
 //! slices, and element references `&T`/`&mut T`/`*const T`/`*mut T` never escape into host/FFI
@@ -33,7 +33,7 @@ use crate::jir::types::{
     RepresentationCandidate, TypeDescriptor, TypeId, TypeKind, TypeTable,
 };
 use crate::lower::js::value;
-use crate::opts::{OptimizerMode, Opts, Profile};
+use crate::opts::Opts;
 use crate::plan::names::NamePool;
 
 /// Minimum number of non-ZST scalar fields for an element type to benefit from SoA.
@@ -297,10 +297,7 @@ pub fn plan<V>(
     heap: &HeapPlan,
 ) -> SoaPlan {
     let debug = soa_debug();
-    if opts.optimizer != OptimizerMode::On
-        || opts.profile != Some(Profile::ReleaseSpeed)
-        || !heap.native_vec_enabled
-    {
+    if !opts.is_optimized() || !heap.native_vec_enabled {
         if debug {
             eprintln!(
                 "[soa] disabled: opt={:?} profile={:?} native_vec={}",
@@ -2149,6 +2146,7 @@ mod tests {
         EnumRepr, FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalDiscriminant,
         PointerForm, TransparentField, TypeMeta, VariantDescriptor,
     };
+    use crate::opts::{OptimizerMode, Profile};
 
     fn base_facts(id: TypeId) -> JsFacts {
         JsFacts {
@@ -2973,17 +2971,13 @@ mod tests {
         let func = build_clean_func(&mut f);
         let heap = enabled_heap(Some(f.t_node));
 
-        let mut report_opts = speed_opts();
-        report_opts.optimizer = OptimizerMode::Report;
-        assert!(run_plan(func.clone(), f.interns.clone(), &report_opts, &heap, true).is_empty());
-
         let mut off_opts = speed_opts();
         off_opts.optimizer = OptimizerMode::Off;
         assert!(run_plan(func.clone(), f.interns.clone(), &off_opts, &heap, true).is_empty());
 
         let mut size_opts = speed_opts();
         size_opts.profile = Some(Profile::ReleaseSize);
-        assert!(run_plan(func.clone(), f.interns.clone(), &size_opts, &heap, true).is_empty());
+        assert!(!run_plan(func.clone(), f.interns.clone(), &size_opts, &heap, true).is_empty());
 
         let mut disabled_heap = heap;
         disabled_heap.native_vec_enabled = false;

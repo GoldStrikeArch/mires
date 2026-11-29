@@ -53,6 +53,7 @@ pub struct ChunkRequest {
 pub struct ResolvedConfig {
     pub profile: Profile,
     pub cargo_release: bool,
+    pub debug_names: bool,
     pub format: OutputFormat,
     pub runtime: RuntimeMode,
     pub dts: bool,
@@ -407,7 +408,7 @@ pub fn merge_config(
         "profile",
         meta.profile.as_deref(),
         Profile::parse,
-        "dev`, `report`, `release-size`, `release-balanced`, or `release-speed",
+        "dev`, `release`, `release-speed`, or `release-size",
     )?;
     let meta_panic = parse_opt_field(
         "panic",
@@ -445,7 +446,7 @@ pub fn merge_config(
     } else if cli.release {
         match meta_profile {
             Some(p) if p.is_release() => p,
-            _ => Profile::ReleaseBalanced,
+            _ => Profile::ReleaseSpeed,
         }
     } else {
         meta_profile.unwrap_or(Profile::Dev)
@@ -483,6 +484,7 @@ pub fn merge_config(
     Ok(ResolvedConfig {
         profile,
         cargo_release,
+        debug_names: cli.debug_names,
         format,
         runtime,
         dts,
@@ -830,6 +832,7 @@ mod tests {
 
         assert_eq!(cfg.profile, Profile::Dev);
         assert!(!cfg.cargo_release);
+        assert!(!cfg.debug_names);
         assert_eq!(cfg.format, OutputFormat::Esm);
         assert_eq!(cfg.runtime, RuntimeMode::Inline);
         assert!(cfg.dts);
@@ -886,6 +889,7 @@ mod tests {
             dts: Some(false),
             source_map: Some(true),
             profile: Some(Profile::Dev),
+            debug_names: true,
             out_dir: Some(PathBuf::from("override-out")),
             npm: Some(false),
             panic: Some(PanicMode::Unwind),
@@ -909,6 +913,7 @@ mod tests {
         assert!(cfg2.source_map);
         assert_eq!(cfg2.profile, Profile::Dev);
         assert!(!cfg2.cargo_release);
+        assert!(cfg2.debug_names);
         assert_eq!(cfg2.out_dir, PathBuf::from("override-out"));
         assert!(!cfg2.npm);
         assert_eq!(cfg2.panic, PanicMode::Unwind);
@@ -921,7 +926,7 @@ mod tests {
 
     #[test]
     fn release_flag_and_script_dts_and_chunking_defaults() {
-        // --release upgrades default dev to release-balanced
+        // --release upgrades default dev to release-speed
         let cli_release = BuildCliOptions {
             release: true,
             ..Default::default()
@@ -933,22 +938,22 @@ mod tests {
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert_eq!(cfg.profile, Profile::ReleaseBalanced);
+        assert_eq!(cfg.profile, Profile::ReleaseSpeed);
         assert!(cfg.cargo_release);
 
-        // --release respects release-speed from metadata
-        let meta_speed = MiresMetadata {
-            profile: Some("release-speed".to_owned()),
+        // --release respects release-size from metadata
+        let meta_size = MiresMetadata {
+            profile: Some("release-size".to_owned()),
             ..Default::default()
         };
-        let cfg_speed = merge_config(
+        let cfg_size = merge_config(
             &cli_release,
-            &meta_speed,
+            &meta_size,
             Path::new("/ws"),
             Path::new("/ws/target"),
         )
         .unwrap();
-        assert_eq!(cfg_speed.profile, Profile::ReleaseSpeed);
+        assert_eq!(cfg_size.profile, Profile::ReleaseSize);
 
         // --format script defaults dts to false
         let cli_script = BuildCliOptions {
@@ -1112,6 +1117,18 @@ mod tests {
         assert!(merge_config(
             &BuildCliOptions::default(),
             &bad_discover,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .is_err());
+
+        let bad_profile = MiresMetadata {
+            profile: Some("report".to_owned()),
+            ..Default::default()
+        };
+        assert!(merge_config(
+            &BuildCliOptions::default(),
+            &bad_profile,
             Path::new("/ws"),
             Path::new("/ws/target"),
         )

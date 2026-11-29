@@ -52,10 +52,9 @@ impl NamePool {
         Some(chosen)
     }
 
-    /// Allocates a collision-free `$n{MAX_NATIVE_VERSIONS}` native version name for `base` and
-    /// reserves it in the pool.
+    /// Allocates a collision-free `$n1` native version name for `base` and reserves it in the pool.
     pub(crate) fn alloc_native_version(&mut self, base: &str) -> Result<JsName, Decline> {
-        let preferred = format!("{base}$n{}", super::versions::MAX_NATIVE_VERSIONS);
+        let preferred = format!("{base}$n1");
         self.alloc_suffixed(&preferred)
             .ok_or(Decline::Version(VersionDecline::NativeCloneCollision))
     }

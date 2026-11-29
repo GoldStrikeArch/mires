@@ -29,46 +29,43 @@
 //! -Cllvm-args=js-chunk-registry=off on|off           register each chunk's entry for a loader
 //! -Cllvm-args=js-discover-chunks=auto auto|on|off    discover `#[js_export(chunk = ...)]` splits
 //! -Cllvm-args=js-chunk-ext=js      js|mjs            file extension for split chunks (.js/.d.ts or .mjs/.d.mts)
-//! -Cllvm-args=js-opt=off          off|report|on      whole-program optimizer mode
+//! -Cllvm-args=js-opt=off          off|on             whole-program optimizer mode
 //! -Cllvm-args=js-opt-passes=all   a comma list       developer-only optimizer pass mask
 //! -Cllvm-args=js-opt-warnings=on  on|off             warn for reachable workspace misses
 //! -Cllvm-args=js-opt-report=PATH  a file path        write the deterministic optimizer report
 //! -Cllvm-args=js-workspace-root=PATH a directory     source allowed to produce opt warnings
-//! -Cllvm-args=js-cleanup=off      on|off             retain host-exception cleanup
-//! -Cllvm-args=js-jir=on           on|off             carry JIR-S bodies in the object files
-//! -Cllvm-args=js-lane=baseline    baseline|shadow|jir which lane the link step prints from
+//! -Cllvm-args=js-cleanup=off      on|off             accepted compatibility no-op
+//! -Cllvm-args=js-jir=on           on                 accepted compatibility no-op
+//! -Cllvm-args=js-lane=jir         jir                accepted compatibility no-op
+//! -Cllvm-args=js-lane-sidecar=off on|off             write the `.lane.json` sidecar beside output
 //! -Cllvm-args=js-lane-report=PATH a file path        write the per item lane availability report
 //! -Cllvm-args=js-lane-classes=all a comma list       the ItemClass flags the JIR lane may own
 //! -Cllvm-args=js-lane-only=NAME   a comma list       lower only these items on the JIR lane
 //! -Cllvm-args=js-jir-flat-abi=on    on|off          plan the JIR lane's flat direct-call ABI
-//! -Cllvm-args=js-jir-typed-storage=off on|off       opt in to proven exact numeric Vec storage
-//! -Cllvm-args=js-jir-ready-futures=off on|off       opt in to proven nonsuspending Promise drivers
-//! -Cllvm-args=js-str=utf16        utf16|bytes        how a Rust `str` is held at run time (release profiles default to `bytes` on the JIR lane)
+//! -Cllvm-args=js-jir-typed-storage=off on|off       accepted compatibility no-op
+//! -Cllvm-args=js-jir-ready-futures=off on|off       accepted compatibility no-op
+//! -Cllvm-args=js-str=utf16        utf16|bytes        how a Rust `str` is held at run time (release profiles default to `bytes`)
 //! -Cllvm-args=js-opt-weight-alloc=24 an integer     the representation cost model's bytes per
 //!                                                   allocation site (Phase 4)
 //! -Cllvm-args=js-jir-dump-conflicts=PATH a file path where a dedup conflict autopsy is written
-//! -Cllvm-args=js-profile=dev      an alias bundle    dev|report|release-size|release-balanced|
-//!                                                    release-speed (see [`Profile`])
+//! -Cllvm-args=js-profile=dev      an alias bundle    dev|release|release-speed|release-size
+//!                                                    (see [`Profile`])
 //! ```
 //!
 //! The value shown above is the default. `js-switch` and `js-dom-module` are parsed, validated and
-//! stored but not yet consumed; every other option is live. `js-jir`, `js-lane`, `js-lane-report`,
-//! `js-lane-classes`, `js-lane-only` and `js-jir-dump-conflicts` are the v2 lane controls. The
-//! lane driver (`jsc-link/src/link/lane.rs`) reads them at link time; an item it cannot lower
-//! keeps its baseline text, so a lane is a per item choice and never a whole-program mode.
+//! stored but not yet consumed; every other live option is consumed by the backend or linker.
+//! `js-lane-sidecar`, `js-lane-report`, `js-lane-classes`, `js-lane-only` and
+//! `js-jir-dump-conflicts` are the JIR lane controls read by `jsc-link` at link time.
 //!
 //! `js-profile` is an **alias layer**, not a setting of its own: it is resolved before the
 //! individual options are read, so a profile names a starting point and any flag spelled out
 //! alongside it wins, wherever the two appear on the command line. See [`Profile`].
 //!
-//! An option is **emit-affecting** when it can change the text of an item two crates might both
-//! codegen, which is what makes it one that every object in a program has to agree on — the
-//! sysroot's `core` included. `js-minify`, `js-structure`, `js-queue`, `js-names`, and
-//! `js-ecma-target` are; the module options are not, because everything they change is synthesized
-//! by the link step or belongs to the leaf crate alone. See CONTRACT.md. The one spelled `=off` is
-//! on by default and turns *off* the milestone that introduced it, which is what makes a regression
-//! bisectable: `js-queue=off` and `js-structure=trampoline` each reproduce, byte for byte, the
-//! output the backend produced before that milestone landed.
+//! An option is **emit-affecting** when it can change what an object file contains, which is what
+//! makes it one that every object in a program has to agree on — the sysroot's `core` included.
+//! With JIR-S bodies lowered at link time, only `js-names` is emit-affecting; `js-minify`,
+//! `js-ecma-target`, `js-opt`, `js-str`, and the module options are all link-only. See
+//! CONTRACT.md.
 //!
 //! `js-emit-skip` is the odd one out: it is validated here but *acted on by
 //! `scripts/emit-test.sh`*, which filters the text the backend printed. It cannot be a backend
@@ -88,13 +85,11 @@ use std::path::{Component, Path, PathBuf};
 use crate::jir::summary::ItemClass;
 use std::sync::OnceLock;
 
-/// Whether optimizer analyses are disabled, reported, or applied.
+/// Whether whole-program optimizer analyses and rewrites are enabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum OptimizerMode {
     /// Preserve the current lowering and collect no optimization metadata.
     Off,
-    /// Run analyses and report their result without changing emitted JavaScript.
-    Report,
     /// Apply every optimization whose safety proof succeeds.
     On,
 }
@@ -103,7 +98,6 @@ impl OptimizerMode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Report => "report",
             Self::On => "on",
         }
     }
@@ -111,7 +105,6 @@ impl OptimizerMode {
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "off" => Some(Self::Off),
-            "report" => Some(Self::Report),
             "on" => Some(Self::On),
             _ => None,
         }
@@ -151,24 +144,6 @@ impl MinifyMode {
     }
 }
 
-/// Which lowering the link step prints an item from.
-///
-/// The compiler is JIR-only: every object carries JIR-S bodies lowered at link time.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum Lane {
-    /// Print from JIR-S.
-    #[default]
-    Jir,
-}
-
-impl Lane {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Jir => "jir",
-        }
-    }
-}
-
 /// How a Rust `str` is held at run time (`js-str`).
 ///
 /// `Utf16` is CONTRACT.md's hybrid: a `&str` is a JavaScript string holding the UTF-16 text, and
@@ -177,13 +152,11 @@ impl Lane {
 /// the Rust length and a byte offset is an index. Host text is UTF-8 encoded where it becomes a
 /// Rust `str` and decoded where Rust text reaches the host.
 ///
-/// The three `release-*` profiles select `Bytes` by default when running on the JIR lane; `dev`,
-/// `report`, unprofiled invocations, and non-JIR overrides default to `Utf16`.
+/// The release profiles select `Bytes` by default; `dev` and unprofiled invocations default to
+/// `Utf16`.
 ///
 /// Link-only: every `str` operation the lowering emits is chosen at link time on the JIR lane,
-/// and nothing an object file carries depends on it, so it never joins the sysroot key. The
-/// baseline text in the objects is UTF-16 text, which is why `bytes` refuses any item that
-/// falls back to it (`jsc-link/src/link/lane.rs`).
+/// and nothing an object file carries depends on it, so it never joins the sysroot key.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum StrRepr {
     #[default]
@@ -202,82 +175,63 @@ impl StrRepr {
 
 /// A named bundle of option settings, applied before the individual options are read.
 ///
-/// A profile exists so that the three or four flags a build actually wants together have one
-/// spelling that cannot drift: `js-profile=release-size` is the whole of what a size-tuned
-/// release build passes, and the day a phase changes what that means, it changes here rather
-/// than in every build script. Resolution order is what makes it an alias rather than an
-/// override — the profile is expanded first and any explicitly spelled option then wins, so
-/// `js-profile=release-size js-minify=off` is a release-size build without minification.
+/// A profile exists so that the flags a build actually wants together have one spelling that
+/// cannot drift: `js-profile=release-speed` is the whole of what a release build passes, and the
+/// day a phase changes what that means, it changes here rather than in every build script.
+/// Resolution order is what makes it an alias rather than an override — the profile is expanded
+/// first and any explicitly spelled option then wins, so `js-profile=release-speed js-minify=off`
+/// is a release build without minification.
 ///
 /// Release profiles run the promoted JIR optimizer. The profile is also the policy input for
-/// exact physical-ABI and representation-carrier economics; `dev` and `report` retain their
-/// non-emitting meanings.
+/// exact physical-ABI and representation-carrier economics; `dev` keeps optimization and
+/// minification disabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Profile {
-    /// `js-opt=off js-lane=baseline`: the fastest compile, and the output a golden was taken from.
+    /// `js-opt=off js-minify=off js-ecma-target=latest js-str=utf16`: the fastest compile.
     Dev,
-    /// `js-opt=report js-lane=baseline`: analyses run and are reported, nothing is rewritten.
-    Report,
-    /// `js-lane=jir js-minify=on js-opt=on js-str=bytes`: compiler-side size policy.
-    ReleaseSize,
-    /// `js-lane=jir js-minify=on js-opt=on js-str=bytes`: weighted bytes and allocation policy.
-    ReleaseBalanced,
-    /// `js-lane=jir js-minify=locals js-opt=on js-str=bytes`: item names kept, so a profile still reads.
+    /// `js-opt=on js-ecma-target=2018 js-minify=on js-str=bytes`: release profile.
     ReleaseSpeed,
+    /// `js-opt=on js-ecma-target=2018 js-minify=on js-str=bytes`: release-size profile.
+    ReleaseSize,
 }
 
 impl Profile {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dev => "dev",
-            Self::Report => "report",
-            Self::ReleaseSize => "release-size",
-            Self::ReleaseBalanced => "release-balanced",
             Self::ReleaseSpeed => "release-speed",
+            Self::ReleaseSize => "release-size",
         }
     }
 
     pub const fn backend_arg(self) -> &'static str {
         match self {
             Self::Dev => "js-profile=dev",
-            Self::Report => "js-profile=report",
-            Self::ReleaseSize => "js-profile=release-size",
-            Self::ReleaseBalanced => "js-profile=release-balanced",
             Self::ReleaseSpeed => "js-profile=release-speed",
+            Self::ReleaseSize => "js-profile=release-size",
         }
     }
 
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "dev" => Some(Self::Dev),
-            "report" => Some(Self::Report),
+            "release" | "release-speed" | "release-balanced" => Some(Self::ReleaseSpeed),
             "release-size" => Some(Self::ReleaseSize),
-            "release-balanced" => Some(Self::ReleaseBalanced),
-            "release-speed" => Some(Self::ReleaseSpeed),
             _ => None,
         }
     }
 
+    pub const fn is_release(self) -> bool {
+        matches!(self, Self::ReleaseSpeed | Self::ReleaseSize)
+    }
+
     /// The emit-affecting half of this alias, in application order.
     ///
-    /// Keep this in lockstep with `scripts/sysroot-cache.sh`'s
-    /// `jsc_profile_emit_args`.
+    /// Keep this in lockstep with `scripts/sysroot-cache.sh`'s `jsc_profile_emit_args`. None of
+    /// the profile flags affect JIR-S object contents.
     pub const fn emit_args(self) -> &'static [&'static str] {
         match self {
-            Self::Dev => &["js-opt=off"],
-            Self::Report => &["js-opt=report"],
-            Self::ReleaseSize | Self::ReleaseBalanced => &[
-                "js-cleanup=on",
-                "js-ecma-target=2018",
-                "js-minify=on",
-                "js-opt=on",
-            ],
-            Self::ReleaseSpeed => &[
-                "js-cleanup=on",
-                "js-ecma-target=2018",
-                "js-minify=locals",
-                "js-opt=on",
-            ],
+            Self::Dev | Self::ReleaseSpeed | Self::ReleaseSize => &[],
         }
     }
 
@@ -287,28 +241,14 @@ impl Profile {
         match self {
             Self::Dev => {
                 opts.optimizer = OptimizerMode::Off;
-                opts.lane = Lane::Jir;
+                opts.minify = MinifyMode::Off;
+                opts.ecma_target = EcmaTarget::Latest;
                 opts.str_repr = StrRepr::Utf16;
             }
-            Self::Report => {
-                opts.optimizer = OptimizerMode::Report;
-                opts.lane = Lane::Jir;
-                opts.str_repr = StrRepr::Utf16;
-            }
-            Self::ReleaseSize | Self::ReleaseBalanced => {
-                opts.cleanup = true;
+            Self::ReleaseSpeed | Self::ReleaseSize => {
+                opts.optimizer = OptimizerMode::On;
                 opts.ecma_target = EcmaTarget::Es2018;
-                opts.lane = Lane::Jir;
                 opts.minify = MinifyMode::All;
-                opts.optimizer = OptimizerMode::On;
-                opts.str_repr = StrRepr::Bytes;
-            }
-            Self::ReleaseSpeed => {
-                opts.cleanup = true;
-                opts.ecma_target = EcmaTarget::Es2018;
-                opts.lane = Lane::Jir;
-                opts.minify = MinifyMode::Locals;
-                opts.optimizer = OptimizerMode::On;
                 opts.str_repr = StrRepr::Bytes;
             }
         }
@@ -612,8 +552,8 @@ pub struct Opts {
     pub minify: MinifyMode,
     /// The syntax ceiling the item printer must satisfy.
     ///
-    /// **Emit-affecting**: BigInt constants and logical assignments have different spellings, so
-    /// every object in a program, including the sysroot, must agree on this value.
+    /// Link-only: objects carry JIR-S bodies lowered and printed at link time, so this never joins
+    /// [`crate::item::normalized_emit_args`] or the sysroot cache key.
     #[serde(default)]
     pub ecma_target: EcmaTarget,
     /// Whether the program is an ES module or a plain script. See [`Modules`].
@@ -659,21 +599,11 @@ pub struct Opts {
     pub optimization_report: Option<String>,
     /// The source tree whose rejected candidates may produce diagnostics.
     pub workspace_root: Option<PathBuf>,
-    /// Whether each emitted object carries the JIR-S body of the items it defines.
+    /// Whether the link step writes the `.lane.json` sidecar alongside the output.
     ///
-    /// **Emit-affecting**, and the only one of the lane options that is: it decides what an
-    /// object file *contains*, so the sysroot's `core` and the crate linking it have to agree
-    /// or the link step finds items with a JIR body on one side and none on the other. On by
-    /// default; `js-jir=off` produces v1-shaped objects, which is the bisecting step for a
-    /// regression in the encoder or a size question about the objects themselves.
-    pub jir: bool,
-    /// Carry host-exception cleanup bodies through codegen and dependency metadata.
-    pub cleanup: bool,
-    /// Which lane the link step prints from. See [`Lane`].
-    ///
-    /// NOT emit-affecting: both lanes travel in the object, and choosing between them is a link
-    /// step decision, exactly as `js-chunk` is.
-    pub lane: Lane,
+    /// Link-only; defaults to `false`.
+    #[serde(default)]
+    pub lane_sidecar: bool,
     /// Where the link step writes the per item lane availability report.
     ///
     /// A link-only path, like [`Opts::optimization_report`]: it describes what the linker chose,
@@ -682,33 +612,18 @@ pub struct Opts {
     /// The [`crate::jir::summary::ItemClass`] flags the JIR lane is allowed to own.
     ///
     /// An item is offered to the lowerer only when **every** flag of its class is in this set, so
-    /// `js-lane-classes=scalar-leaf` promotes the items that are nothing but scalar leaves and
-    /// leaves an item that is also an aggregate on the baseline. That is the promotion order of
-    /// `checkpoints/phase-2-briefs.md` spelled as an option: one class at a time, shadow-green
-    /// before the flip. The default is every flag, which is what the exit gate measures.
+    /// `js-lane-classes=scalar-leaf` promotes the items that are nothing but scalar leaves.
+    /// The default is every flag.
     ///
-    /// An item whose class is **empty** — the classifier found nothing in it that this option can
-    /// name — is a subset of every set and so is offered whenever a lane runs at all, `none`
-    /// included. `js-lane=baseline` is how a build promotes nothing.
-    ///
-    /// Link-only, like [`Opts::lane`] itself.
+    /// Link-only.
     pub lane_classes: ItemClass,
     /// Whether the JIR lane plans the flat direct-call ABI.
     ///
     /// On by default. `js-jir-flat-abi=off` leaves every call in the baseline shape — one
     /// JavaScript argument per Rust argument, an aggregate as an object — which is the bisecting
-    /// step for a miscompile the flat ABI could be behind. Link-only, like [`Opts::lane`]: the
-    /// plan is computed over the whole program's JIR at link time.
+    /// step for a miscompile the flat ABI could be behind. Link-only: the plan is computed over
+    /// the whole program's JIR at link time.
     pub flat_abi: bool,
-    /// Whether the linker may emit the narrow exact-size numeric `Vec` storage tranche.
-    ///
-    /// Off by default until the Phase 12D complete-workload, multi-engine promotion gate passes.
-    /// Link-only: the choice is made over whole-program JIR after representation planning.
-    #[serde(default)]
-    pub typed_storage: bool,
-    /// Link-only opt-in for proven nonsuspending Promise-boundary drivers.
-    #[serde(default)]
-    pub ready_futures: bool,
     /// What the representation planner's cost model charges per allocation site, in
     /// minified-byte equivalents: a site inside `depth` nested loops costs
     /// `weight_alloc · 4^min(depth, 3)` (Phase 4, D9).
@@ -763,21 +678,12 @@ impl Default for Opts {
             optimization_warnings: true,
             optimization_report: None,
             workspace_root: None,
-            // On by default: an object without a JIR body cannot be linked on the JIR lane at
-            // all, and the whole point of Phase 1 is that every object already carries one by
-            // the time a lane can consume it.
-            jir: true,
-            cleanup: false,
-            // The frozen v1 text is what every golden, budget and differential is baselined
-            // against, so it stays the default until a lane has been promoted past it.
-            lane: Lane::default(),
+            lane_sidecar: false,
             lane_report: None,
             // Every class: the lane driver offers every reachable item with a body to the
             // lowerer and counts what comes back. Narrowing this is how a promotion round is run.
             lane_classes: ItemClass::all(),
             flat_abi: true,
-            typed_storage: false,
-            ready_futures: false,
             weight_alloc: 24,
             lane_only: Vec::new(),
             jir_dump_conflicts: None,
@@ -788,14 +694,28 @@ impl Default for Opts {
 }
 
 impl Opts {
+    /// Whether whole-program optimization is enabled.
+    pub const fn is_optimized(&self) -> bool {
+        matches!(self.optimizer, OptimizerMode::On)
+    }
+
+    /// Whether per-item lane telemetry should be collected and written.
+    pub fn needs_lane_telemetry(&self) -> bool {
+        self.lane_sidecar
+            || self.lane_report.is_some()
+            || self.optimization_report.is_some()
+            || std::env::var_os("RCGJS_LANE_SIDECAR").is_some_and(|v| v == "1")
+            || std::env::var_os("RCGJS_COST_PROFILE").is_some_and(|v| v == "1")
+    }
+
     /// Whether `pass` runs its analysis in this compilation.
     pub fn analyzes(&self, pass: OptimizerPass) -> bool {
-        self.optimizer != OptimizerMode::Off && self.optimizer_passes.contains(pass)
+        self.is_optimized() && self.optimizer_passes.contains(pass)
     }
 
     /// Whether `pass` may change emitted JavaScript in this compilation.
     pub fn applies(&self, pass: OptimizerPass) -> bool {
-        self.optimizer == OptimizerMode::On && self.optimizer_passes.contains(pass)
+        self.is_optimized() && self.optimizer_passes.contains(pass)
     }
 
     pub fn requested_passes(&self) -> impl Iterator<Item = OptimizerPass> {
@@ -803,7 +723,7 @@ impl Opts {
     }
 
     pub fn analyzed_passes(&self) -> impl Iterator<Item = OptimizerPass> {
-        let enabled = self.optimizer != OptimizerMode::Off;
+        let enabled = self.is_optimized();
         self.optimizer_passes.ordered().filter(move |_| enabled)
     }
 
@@ -812,7 +732,7 @@ impl Opts {
     /// This is not the set that actually changed a reachable item. The final linker derives that
     /// set from emitted optimization evidence for the report.
     pub fn emission_enabled_passes(&self) -> impl Iterator<Item = OptimizerPass> {
-        let enabled = self.optimizer == OptimizerMode::On;
+        let enabled = self.is_optimized();
         self.optimizer_passes.ordered().filter(move |_| enabled)
     }
 }
@@ -921,7 +841,7 @@ fn apply_profiles(args: &[String], opts: &mut Opts, dcx: &dyn Diagnostics) {
                 dcx,
                 key,
                 value,
-                "dev`, `report`, `release-size`, `release-balanced`, `release-speed",
+                "dev`, `release`, `release-speed`, `release-size",
             ),
         }
     }
@@ -1042,7 +962,7 @@ fn parse_flag(arg: &str, opts: &mut Opts, dcx: &dyn Diagnostics) {
         },
         "js-opt" => match value.and_then(OptimizerMode::parse) {
             Some(mode) => opts.optimizer = mode,
-            None => bad_value(dcx, key, value, "off`, `report`, `on"),
+            None => bad_value(dcx, key, value, "off`, `on"),
         },
         "js-opt-passes" => match value.and_then(OptimizerPassMask::parse) {
             Some(passes) => opts.optimizer_passes = passes,
@@ -1060,15 +980,20 @@ fn parse_flag(arg: &str, opts: &mut Opts, dcx: &dyn Diagnostics) {
             Some(path) if !path.is_empty() => opts.workspace_root = Some(PathBuf::from(path)),
             other => bad_value(dcx, key, other, "a directory path"),
         },
-        "js-cleanup" => set_on_off(dcx, key, value, &mut opts.cleanup),
+        "js-cleanup" => {
+            if on_off(value).is_none() {
+                bad_value(dcx, key, value, "on`, `off");
+            }
+        }
         "js-jir" => match on_off(value) {
-            Some(true) => opts.jir = true,
+            Some(true) => {}
             _ => bad_value(dcx, key, value, "on"),
         },
         "js-lane" => match value {
-            Some("jir") => opts.lane = Lane::Jir,
+            Some("jir") => {}
             other => bad_value(dcx, key, other, "jir"),
         },
+        "js-lane-sidecar" => set_on_off(dcx, key, value, &mut opts.lane_sidecar),
         "js-lane-report" => set_file_path(dcx, key, value, &mut opts.lane_report),
         "js-lane-classes" => match value.and_then(ItemClass::parse) {
             Some(classes) => opts.lane_classes = classes,
@@ -1081,8 +1006,11 @@ fn parse_flag(arg: &str, opts: &mut Opts, dcx: &dyn Diagnostics) {
             ),
         },
         "js-jir-flat-abi" => set_on_off(dcx, key, value, &mut opts.flat_abi),
-        "js-jir-ready-futures" => set_on_off(dcx, key, value, &mut opts.ready_futures),
-        "js-jir-typed-storage" => set_on_off(dcx, key, value, &mut opts.typed_storage),
+        "js-jir-ready-futures" | "js-jir-typed-storage" => {
+            if on_off(value).is_none() {
+                bad_value(dcx, key, value, "on`, `off");
+            }
+        }
         "js-opt-weight-alloc" => match value.and_then(|value| value.parse().ok()) {
             Some(weight) => opts.weight_alloc = weight,
             None => bad_value(dcx, key, value, "a non-negative integer"),
@@ -1285,13 +1213,19 @@ mod tests {
     #[test]
     fn producer_identity_is_validated_without_selecting_an_emission_policy() {
         let digest = "0123456789abcdef".repeat(4);
-        let args = vec!["js-opt=on".to_owned(), format!("js-producer={digest}")];
+        let args = vec![
+            "js-names=mangled".to_owned(),
+            format!("js-producer={digest}"),
+        ];
         let diagnostics = Collected::default();
         let opts = parse_args(&args, &diagnostics);
         assert!(diagnostics.errors.borrow().is_empty());
         assert!(diagnostics.warnings.borrow().is_empty());
-        assert_eq!(format!("{opts:?}"), format!("{:?}", opts_of("js-opt=on")));
-        assert_eq!(crate::item::normalized_emit_args(&args), "js-opt=on");
+        assert_eq!(
+            format!("{opts:?}"),
+            format!("{:?}", opts_of("js-names=mangled"))
+        );
+        assert_eq!(crate::item::normalized_emit_args(&args), "js-names=mangled");
         for value in ["", "00", &"A".repeat(64), &"g".repeat(64)] {
             let (_, diagnostics) = parse_line(&format!("js-producer={value}"));
             assert_eq!(diagnostics.errors.borrow().len(), 1, "{value}");
@@ -1299,37 +1233,43 @@ mod tests {
     }
 
     #[test]
-    fn the_lane_options_default_to_carrying_jir() {
+    fn default_options_match_the_cleaned_contract() {
         let opts = opts_of("");
 
-        assert!(opts.jir);
-        assert!(!opts.cleanup);
         assert_eq!(opts.ecma_target, EcmaTarget::Latest);
-        assert_eq!(opts.lane, Lane::Jir);
+        assert_eq!(opts.optimizer, OptimizerMode::Off);
+        assert!(!opts.is_optimized());
+        assert!(!opts.lane_sidecar);
         assert_eq!(opts.lane_report, None);
         assert_eq!(opts.jir_dump_conflicts, None);
         assert_eq!(opts.profile, None);
     }
 
     #[test]
-    fn every_lane_option_is_parsed_and_validated() {
+    fn every_lane_option_and_compat_noop_is_parsed_and_validated() {
         let opts = opts_of(
-            "js-jir=on js-lane=jir js-lane-report=/out/lane.json \
+            "js-jir=on js-lane=jir js-cleanup=on js-cleanup=off \
+             js-jir-typed-storage=on js-jir-typed-storage=off \
+             js-jir-ready-futures=on js-jir-ready-futures=off \
+             js-lane-sidecar=on js-lane-report=/out/lane.json \
              js-jir-dump-conflicts=/out/conflicts.json",
         );
-        assert!(opts.jir);
-        assert_eq!(opts.lane, Lane::Jir);
+        assert!(opts.lane_sidecar);
+        assert!(opts.needs_lane_telemetry());
         assert_eq!(opts.lane_report.as_deref(), Some("/out/lane.json"));
         assert_eq!(
             opts.jir_dump_conflicts.as_deref(),
             Some("/out/conflicts.json")
         );
 
-        assert!(opts_of("js-jir=on").jir);
-        assert!(opts_of("js-cleanup=on").cleanup);
-        assert!(!opts_of("js-cleanup=off").cleanup);
-        assert!(!opts_of("js-cleanup=on js-cleanup=off").cleanup);
-        assert_eq!(opts_of("js-lane=jir").lane, Lane::Jir);
+        assert!(!opts_of("js-lane-sidecar=off").lane_sidecar);
+        assert!(opts_of("js-lane-report=/out/lane.json").needs_lane_telemetry());
+        assert!(opts_of("js-opt-report=/out/opt.json").needs_lane_telemetry());
+        if std::env::var_os("RCGJS_LANE_SIDECAR").as_deref() != Some(std::ffi::OsStr::new("1"))
+            && std::env::var_os("RCGJS_COST_PROFILE").as_deref() != Some(std::ffi::OsStr::new("1"))
+        {
+            assert!(!opts_of("").needs_lane_telemetry());
+        }
 
         // The promoted set defaults to every class and narrows to what a promotion round names.
         assert_eq!(Opts::default().lane_classes, ItemClass::all());
@@ -1362,6 +1302,22 @@ mod tests {
             ("js-jir=maybe", "`maybe` is not a valid `js-jir`"),
             ("js-cleanup=maybe", "`maybe` is not a valid `js-cleanup`"),
             (
+                "js-jir-typed-storage=maybe",
+                "`maybe` is not a valid `js-jir-typed-storage`",
+            ),
+            (
+                "js-jir-ready-futures=maybe",
+                "`maybe` is not a valid `js-jir-ready-futures`",
+            ),
+            (
+                "js-lane-sidecar=maybe",
+                "`maybe` is not a valid `js-lane-sidecar`",
+            ),
+            (
+                "js-lane-sidecar",
+                "`-Cllvm-args=js-lane-sidecar` needs a value",
+            ),
+            (
                 "js-lane-report",
                 "`-Cllvm-args=js-lane-report` needs a value",
             ),
@@ -1374,6 +1330,7 @@ mod tests {
                 "`scalars` is not a valid `js-lane-classes`",
             ),
             ("js-lane-only", "`-Cllvm-args=js-lane-only` needs a value"),
+            ("js-opt=report", "`report` is not a valid `js-opt`"),
         ] {
             let (_, collected) = parse_line(line);
             let errors = collected.errors.borrow();
@@ -1383,55 +1340,54 @@ mod tests {
     }
 
     #[test]
-    fn release_cleanup_is_default_and_an_explicit_opt_out_wins() {
-        for profile in ["release-size", "release-balanced", "release-speed"] {
-            assert!(opts_of(&format!("js-profile={profile}")).cleanup);
-            for line in [
-                format!("js-profile={profile} js-cleanup=off"),
-                format!("js-cleanup=off js-profile={profile}"),
-            ] {
-                assert!(!opts_of(&line).cleanup, "{line}");
-            }
-        }
-    }
-
-    #[test]
     fn a_profile_expands_to_the_options_it_names() {
+        assert!(!Profile::Dev.is_release());
+        assert!(Profile::ReleaseSpeed.is_release());
+        assert!(Profile::ReleaseSize.is_release());
+        for profile in [Profile::Dev, Profile::ReleaseSpeed, Profile::ReleaseSize] {
+            assert_eq!(profile.emit_args(), &[] as &[&str]);
+        }
+
         let dev = opts_of("js-profile=dev");
         assert_eq!(dev.profile, Some(Profile::Dev));
         assert_eq!(dev.optimizer, OptimizerMode::Off);
-        assert_eq!(dev.lane, Lane::Jir);
+        assert!(!dev.is_optimized());
+        assert_eq!(dev.ecma_target, EcmaTarget::Latest);
         assert_eq!(dev.str_repr, StrRepr::Utf16);
         assert_eq!(dev.minify, MinifyMode::Off);
 
-        let report = opts_of("js-profile=report");
-        assert_eq!(report.optimizer, OptimizerMode::Report);
-        assert_eq!(report.lane, Lane::Jir);
-        assert_eq!(report.str_repr, StrRepr::Utf16);
+        // `release` and legacy `release-balanced` both alias `ReleaseSpeed`.
+        assert_eq!(Profile::parse("release"), Some(Profile::ReleaseSpeed));
+        assert_eq!(Profile::parse("release-speed"), Some(Profile::ReleaseSpeed));
+        assert_eq!(
+            Profile::parse("release-balanced"),
+            Some(Profile::ReleaseSpeed)
+        );
+        assert_eq!(Profile::parse("release-size"), Some(Profile::ReleaseSize));
+        assert_eq!(Profile::parse("report"), None);
 
-        for name in ["release-size", "release-balanced"] {
+        for (name, expected_profile) in [
+            ("release", Profile::ReleaseSpeed),
+            ("release-speed", Profile::ReleaseSpeed),
+            ("release-balanced", Profile::ReleaseSpeed),
+            ("release-size", Profile::ReleaseSize),
+        ] {
             let opts = opts_of(&format!("js-profile={name}"));
+            assert_eq!(opts.profile, Some(expected_profile), "{name}");
             assert_eq!(opts.ecma_target, EcmaTarget::Es2018, "{name}");
-            assert_eq!(opts.lane, Lane::Jir, "{name}");
             assert_eq!(opts.str_repr, StrRepr::Bytes, "{name}");
             assert_eq!(opts.minify, MinifyMode::All, "{name}");
             assert!(opts.minify.is_enabled(), "{name}");
             assert!(opts.minify.renames_items(), "{name}");
             assert_eq!(opts.optimizer, OptimizerMode::On, "{name}");
+            assert!(opts.is_optimized(), "{name}");
             // Minification decides the header comments, and it does so after the profile.
             assert!(!opts.comments, "{name}");
         }
 
-        let speed = opts_of("js-profile=release-speed");
-        assert_eq!(speed.ecma_target, EcmaTarget::Es2018);
-        assert_eq!(speed.lane, Lane::Jir);
-        assert_eq!(speed.str_repr, StrRepr::Bytes);
-        assert_eq!(speed.minify, MinifyMode::Locals);
-        assert!(speed.minify.is_enabled());
-        assert!(!speed.minify.renames_items());
-        assert_eq!(speed.optimizer, OptimizerMode::On);
-
-        let (_, collected) = parse_line("js-profile=release");
+        let (_, collected) = parse_line("js-profile=report");
+        assert_eq!(collected.errors.borrow().len(), 1);
+        let (_, collected) = parse_line("js-profile=bogus");
         assert_eq!(collected.errors.borrow().len(), 1);
         let (_, collected) = parse_line("js-profile");
         assert_eq!(collected.errors.borrow().len(), 1);
@@ -1442,9 +1398,13 @@ mod tests {
         assert_eq!(opts_of("").str_repr, StrRepr::Utf16);
         assert_eq!(opts_of("js-lane=jir").str_repr, StrRepr::Utf16);
 
-        for profile in ["release-size", "release-balanced", "release-speed"] {
+        for profile in [
+            "release",
+            "release-speed",
+            "release-balanced",
+            "release-size",
+        ] {
             let default_opts = opts_of(&format!("js-profile={profile}"));
-            assert_eq!(default_opts.lane, Lane::Jir, "{profile}");
             assert_eq!(default_opts.str_repr, StrRepr::Bytes, "{profile}");
 
             for line in [
@@ -1452,7 +1412,6 @@ mod tests {
                 format!("js-str=utf16 js-profile={profile}"),
             ] {
                 let overridden = opts_of(&line);
-                assert_eq!(overridden.lane, Lane::Jir, "{line}");
                 assert_eq!(overridden.str_repr, StrRepr::Utf16, "{line}");
             }
         }
@@ -1466,6 +1425,7 @@ mod tests {
             "js-profile=release-size".to_owned(),
             "js-str=utf16".to_owned(),
         ];
+        assert_eq!(crate::item::normalized_emit_args(&with_bytes), "");
         assert_eq!(
             crate::item::normalized_emit_args(&with_bytes),
             crate::item::normalized_emit_args(&with_utf16)
@@ -1483,20 +1443,20 @@ mod tests {
     }
 
     #[test]
-    fn minify_on_overrides_release_speed_locals_mode() {
+    fn explicit_minify_overrides_release_profile_defaults() {
         for line in [
-            "js-profile=release-speed js-minify=on",
-            "js-minify=on js-profile=release-speed",
-            "js-profile=release-speed js-minify",
+            "js-profile=release-speed js-minify=locals",
+            "js-minify=locals js-profile=release-speed",
+            "js-profile=release-size js-minify=locals",
         ] {
             let opts = opts_of(line);
-            assert_eq!(opts.minify, MinifyMode::All, "{line}");
+            assert_eq!(opts.minify, MinifyMode::Locals, "{line}");
             assert!(opts.minify.is_enabled(), "{line}");
-            assert!(opts.minify.renames_items(), "{line}");
+            assert!(!opts.minify.renames_items(), "{line}");
         }
         assert_eq!(
-            opts_of("js-profile=release-size js-minify=locals").minify,
-            MinifyMode::Locals
+            opts_of("js-profile=release-speed js-minify=off").minify,
+            MinifyMode::Off
         );
         assert_eq!(
             opts_of("js-profile=release-size js-minify=off").minify,
@@ -1514,23 +1474,33 @@ mod tests {
             assert_eq!(opts.profile, Some(Profile::ReleaseSize), "{line}");
             assert_eq!(opts.minify, MinifyMode::Off, "{line}");
             assert_eq!(opts.ecma_target, EcmaTarget::Latest, "{line}");
-            assert_eq!(opts.lane, Lane::Jir, "{line}");
             // Nothing the profile decided and the command line did not is disturbed.
             assert_eq!(opts.optimizer, OptimizerMode::On, "{line}");
+            assert!(opts.is_optimized(), "{line}");
         }
 
-        let opts = opts_of("js-opt=report js-profile=dev");
-        assert_eq!(opts.optimizer, OptimizerMode::Report);
+        for line in [
+            "js-profile=release-speed js-opt=off",
+            "js-opt=off js-profile=release-speed",
+        ] {
+            let opts = opts_of(line);
+            assert_eq!(opts.profile, Some(Profile::ReleaseSpeed), "{line}");
+            assert_eq!(opts.optimizer, OptimizerMode::Off, "{line}");
+            assert!(!opts.is_optimized(), "{line}");
+        }
+
+        let opts = opts_of("js-opt=on js-profile=dev");
+        assert_eq!(opts.optimizer, OptimizerMode::On);
+        assert!(opts.is_optimized());
         assert_eq!(opts.profile, Some(Profile::Dev));
 
-        // Profiles are overlaid in order: a later one wins for every option it names, and leaves
-        // the options it does not name where the earlier one put them.
-        let opts = opts_of("js-profile=dev js-profile=report");
-        assert_eq!(opts.profile, Some(Profile::Report));
-        assert_eq!(opts.optimizer, OptimizerMode::Report);
-        let opts = opts_of("js-profile=release-size js-profile=report");
-        assert_eq!(opts.optimizer, OptimizerMode::Report);
-        assert_eq!(opts.minify, MinifyMode::All);
+        // Profiles are overlaid in order: a later `dev` resets the fields it sets.
+        let opts = opts_of("js-profile=release-speed js-profile=dev");
+        assert_eq!(opts.profile, Some(Profile::Dev));
+        assert_eq!(opts.optimizer, OptimizerMode::Off);
+        assert_eq!(opts.minify, MinifyMode::Off);
+        assert_eq!(opts.ecma_target, EcmaTarget::Latest);
+        assert_eq!(opts.str_repr, StrRepr::Utf16);
     }
 
     #[test]
@@ -1563,7 +1533,6 @@ mod tests {
         for line in [
             "js-lane=jir js-opt=on",
             "js-profile=release-size js-opt=on",
-            "js-lane=jir js-opt=report",
             "js-opt=on js-profile=release-size js-opt=off",
         ] {
             let (_, collected) = parse_line(line);
@@ -1584,31 +1553,6 @@ mod tests {
     }
 
     #[test]
-    fn exact_numeric_storage_is_an_explicit_link_only_opt_in() {
-        assert!(!opts_of("").typed_storage);
-        assert!(opts_of("js-jir-typed-storage=on").typed_storage);
-        assert!(!opts_of("js-jir-typed-storage=off").typed_storage);
-        let (_, collected) = parse_line("js-jir-typed-storage=maybe");
-        assert_eq!(collected.errors.borrow().len(), 1);
-        let args = ["js-jir-typed-storage=on".to_owned(), "js-opt=on".to_owned()];
-        assert_eq!(crate::item::normalized_emit_args(&args), "js-opt=on");
-    }
-
-    #[test]
-    fn ready_future_drivers_are_an_explicit_link_only_opt_in() {
-        assert!(!opts_of("").ready_futures);
-        assert!(opts_of("js-jir-ready-futures=on").ready_futures);
-        assert!(!opts_of("js-jir-ready-futures=off").ready_futures);
-        let (_, collected) = parse_line("js-jir-ready-futures=maybe");
-        assert_eq!(collected.errors.borrow().len(), 1);
-        for profile in ["dev", "release-size", "release-balanced", "release-speed"] {
-            assert!(!opts_of(&format!("js-profile={profile}")).ready_futures);
-        }
-        let args = ["js-jir-ready-futures=on".to_owned(), "js-opt=on".to_owned()];
-        assert_eq!(crate::item::normalized_emit_args(&args), "js-opt=on");
-    }
-
-    #[test]
     fn the_alloc_weight_defaults_to_24_and_parses_an_integer() {
         assert_eq!(opts_of("").weight_alloc, 24);
         assert_eq!(opts_of("js-opt-weight-alloc=40").weight_alloc, 40);
@@ -1617,8 +1561,11 @@ mod tests {
         assert_eq!(collected.errors.borrow().len(), 1);
         // Link-only: the cost model runs at link time, so the option must never join the
         // emit-args key two objects are held to agree on.
-        let args = ["js-opt-weight-alloc=40".to_owned(), "js-opt=on".to_owned()];
-        assert_eq!(crate::item::normalized_emit_args(&args), "js-opt=on");
+        let args = [
+            "js-opt-weight-alloc=40".to_owned(),
+            "js-names=mangled".to_owned(),
+        ];
+        assert_eq!(crate::item::normalized_emit_args(&args), "js-names=mangled");
     }
 
     #[test]
@@ -1711,22 +1658,20 @@ mod tests {
     }
 
     #[test]
-    fn optimizer_modes_control_analysis_and_application_separately() {
+    fn optimizer_modes_control_analysis_and_application() {
         let mut opts = Opts {
             optimizer_passes: OptimizerPassMask::parse("ast-dce").unwrap(),
             ..Opts::default()
         };
+        assert!(!opts.is_optimized());
         assert!(!opts.analyzes(OptimizerPass::AstDce));
         assert!(!opts.applies(OptimizerPass::AstDce));
 
-        opts.optimizer = OptimizerMode::Report;
-        assert!(opts.analyzes(OptimizerPass::AstDce));
-        assert!(!opts.applies(OptimizerPass::AstDce));
-        assert!(!opts.analyzes(OptimizerPass::FuturePoller));
-
         opts.optimizer = OptimizerMode::On;
+        assert!(opts.is_optimized());
         assert!(opts.analyzes(OptimizerPass::AstDce));
         assert!(opts.applies(OptimizerPass::AstDce));
+        assert!(!opts.analyzes(OptimizerPass::FuturePoller));
         assert!(!opts.applies(OptimizerPass::FuturePoller));
     }
 
@@ -1754,8 +1699,11 @@ mod tests {
         }
 
         // Link-only: `js-runtime` must never join normalized emit args or sysroot keys.
-        let args = ["js-runtime=inline".to_owned(), "js-opt=on".to_owned()];
-        assert_eq!(crate::item::normalized_emit_args(&args), "js-opt=on");
+        let args = [
+            "js-runtime=inline".to_owned(),
+            "js-names=mangled".to_owned(),
+        ];
+        assert_eq!(crate::item::normalized_emit_args(&args), "js-names=mangled");
     }
 
     #[test]
@@ -1798,7 +1746,10 @@ mod tests {
         }
 
         // Link-only: `js-discover-chunks` must never join normalized emit args or sysroot keys.
-        let args = ["js-discover-chunks=on".to_owned(), "js-opt=on".to_owned()];
-        assert_eq!(crate::item::normalized_emit_args(&args), "js-opt=on");
+        let args = [
+            "js-discover-chunks=on".to_owned(),
+            "js-names=mangled".to_owned(),
+        ];
+        assert_eq!(crate::item::normalized_emit_args(&args), "js-names=mangled");
     }
 }

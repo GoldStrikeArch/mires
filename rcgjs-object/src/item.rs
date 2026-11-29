@@ -546,21 +546,7 @@ pub struct ObjectIdentity {
 /// to agree, because this string is what the link step will hold every object in a program to and
 /// that script is what decides which sysroot a set of options builds against.
 pub fn normalized_emit_args(args: &[String]) -> String {
-    const EMIT_AFFECTING: [&str; 13] = [
-        "js-names",
-        "js-structure",
-        "js-queue",
-        "js-switch",
-        "js-scoped-lets",
-        "js-minify",
-        "js-ecma-target",
-        "js-hoist-consts",
-        "js-line-comments",
-        "js-opt",
-        "js-opt-passes",
-        "js-jir",
-        "js-cleanup",
-    ];
+    const EMIT_AFFECTING: [&str; 1] = ["js-names"];
     let mut by_key: BTreeMap<&str, &str> = BTreeMap::new();
 
     // Profiles are aliases, not independent emit options. Apply every profile first, exactly as
@@ -1205,9 +1191,11 @@ mod tests {
     #[test]
     fn emit_args_are_normalized_by_key_with_the_last_value_winning() {
         let args: Vec<String> = [
+            "js-names=mangled",
             "js-minify=on",
             "js-root=main",
-            "js-opt=report",
+            "js-opt=on",
+            "js-names=readable",
             "js-minify=locals",
             "js-scoped-lets",
             "js-chunk=a:b",
@@ -1217,24 +1205,34 @@ mod tests {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
-        assert_eq!(
-            normalized_emit_args(&args),
-            "js-cleanup=on js-minify=locals js-opt=report js-scoped-lets"
-        );
+        assert_eq!(normalized_emit_args(&args), "js-names=readable");
         assert_eq!(normalized_emit_args(&[]), "");
     }
 
     #[test]
     fn emit_args_expand_profiles_before_explicit_overrides() {
-        let args = [
-            "js-minify=off".to_owned(),
+        for profile in [
+            "dev",
+            "release",
+            "release-speed",
+            "release-size",
+            "release-balanced",
+        ] {
+            let args = [
+                "js-minify=off".to_owned(),
+                format!("js-profile={profile}"),
+                "js-opt=on".to_owned(),
+                "js-opt-passes=sroa".to_owned(),
+                "js-ecma-target=2018".to_owned(),
+            ];
+            assert_eq!(normalized_emit_args(&args), "", "{profile}");
+        }
+
+        let with_names = [
             "js-profile=release-speed".to_owned(),
-            "js-opt-passes=sroa".to_owned(),
+            "js-names=mangled".to_owned(),
         ];
-        assert_eq!(
-            normalized_emit_args(&args),
-            "js-cleanup=on js-ecma-target=2018 js-minify=off js-opt=on js-opt-passes=sroa"
-        );
+        assert_eq!(normalized_emit_args(&with_names), "js-names=mangled");
 
         let unknown = ["js-profile=future".to_owned()];
         assert_eq!(normalized_emit_args(&unknown), "js-profile=future");
