@@ -70,7 +70,7 @@ impl JsCx<'_> {
     /// references/raw pointers/transparent wrappers or through matching `CoerceUnsized` structs
     /// (such as `Rc<dyn Sub> -> Rc<dyn Super>` / `Arc<dyn Sub> -> Arc<dyn Super>`).
     pub fn dyn_upcast(
-        &self,
+        &mut self,
         from_ty: TypeId,
         to_ty: TypeId,
         value: Expr,
@@ -85,7 +85,7 @@ impl JsCx<'_> {
     }
 
     fn dyn_upcast_slot_at(
-        &self,
+        &mut self,
         from_ty: TypeId,
         to_ty: TypeId,
         value: Expr,
@@ -172,7 +172,7 @@ impl JsCx<'_> {
     }
 
     /// `transmute::<From, To>(value)` (`intrinsics.rs::codegen_transmute`).
-    pub fn transmute(&self, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Res<Expr> {
+    pub fn transmute(&mut self, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Res<Expr> {
         match self.try_transmute(from_ty, to_ty, value, 0)? {
             Some(expr) => Ok(expr),
             None => Ok(self.zombie(
@@ -184,7 +184,7 @@ impl JsCx<'_> {
     /// Recursive transmute helper returning `Ok(None)` instead of emitting a zombie when no
     /// lossless value/structural/POD lowering applies.
     fn try_transmute(
-        &self,
+        &mut self,
         from_ty: TypeId,
         to_ty: TypeId,
         value: Expr,
@@ -209,7 +209,7 @@ impl JsCx<'_> {
 
     /// Lowers `transmute` whose destination is a 64-bit integer `(lo, hi)` pair.
     pub(super) fn transmute_to_i64_pair(
-        &self,
+        &mut self,
         stmts: &mut Vec<Stmt>,
         from_ty: TypeId,
         to_ty: TypeId,
@@ -248,16 +248,17 @@ impl JsCx<'_> {
                     if let Some(op) = self.def_of(operand) {
                         if let OpKind::Aggregate { fields, .. } = &op.kind {
                             if fields.len() == 2 {
-                                let lo = self
-                                    .scalar_elem_to_i32(info.elem_kind, self.expr_of(fields[0])?);
-                                let hi = self
-                                    .scalar_elem_to_i32(info.elem_kind, self.expr_of(fields[1])?);
+                                let f0 = self.expr_of(fields[0])?;
+                                let lo = self.scalar_elem_to_i32(info.elem_kind, f0);
+                                let f1 = self.expr_of(fields[1])?;
+                                let hi = self.scalar_elem_to_i32(info.elem_kind, f1);
                                 return Ok((lo, hi));
                             }
                         }
                     }
                 }
-                let arr = super::i64_pair::materialize(self, stmts, self.expr_of(operand)?);
+                let arr_expr = self.expr_of(operand)?;
+                let arr = super::i64_pair::materialize(self, stmts, arr_expr);
                 let lo = self
                     .scalar_elem_to_i32(info.elem_kind, jsast::index(arr.clone(), jsast::num(0)));
                 let hi = self.scalar_elem_to_i32(info.elem_kind, jsast::index(arr, jsast::num(1)));
@@ -268,7 +269,8 @@ impl JsCx<'_> {
             let val = self.expr_of(operand)?;
             return Ok(super::i64_pair::f64_to_bits_pair(self, stmts, val));
         }
-        let expr = self.transmute(from_ty, to_ty, self.expr_of(operand)?)?;
+        let op_expr = self.expr_of(operand)?;
+        let expr = self.transmute(from_ty, to_ty, op_expr)?;
         let expr = super::i64_pair::materialize(self, stmts, expr);
         Ok(super::i64_pair::unpack_bigint_exprs(expr))
     }
@@ -276,7 +278,7 @@ impl JsCx<'_> {
     /// Lowers `transmute` whose source is a 64-bit integer `(lo, hi)` pair and whose destination is
     /// NOT a 64-bit integer.
     pub(super) fn transmute_from_i64_pair(
-        &self,
+        &mut self,
         stmts: &mut Vec<Stmt>,
         from_ty: TypeId,
         to_ty: TypeId,
@@ -302,12 +304,13 @@ impl JsCx<'_> {
             let pair = self.pair_of(operand)?;
             return Ok(super::i64_pair::bits_pair_to_f64(pair));
         }
-        self.transmute(from_ty, to_ty, self.expr_of(operand)?)
+        let op_expr = self.expr_of(operand)?;
+        self.transmute(from_ty, to_ty, op_expr)
     }
 
     /// The scalar half of a transmute, once both sides have had their wrappers removed.
     fn try_transmute_scalar(
-        &self,
+        &mut self,
         from: TypeId,
         to: TypeId,
         value: Expr,
@@ -553,7 +556,7 @@ impl JsCx<'_> {
 
     /// Fallback transmute strategies when no direct scalar/array/pointer rule matched.
     fn try_transmute_fallback(
-        &self,
+        &mut self,
         from: TypeId,
         to: TypeId,
         value: Expr,
@@ -578,7 +581,7 @@ impl JsCx<'_> {
     /// same-length arrays whose fields/elements transmute recursively at matching byte offsets
     /// (e.g. `Box<MaybeUninit<Node<T>>, &Global> -> Box<Node<T>, &Global>` in `LinkedList`).
     fn transmute_structural_aggregate(
-        &self,
+        &mut self,
         from: TypeId,
         to: TypeId,
         value: Expr,
@@ -816,7 +819,7 @@ impl JsCx<'_> {
     /// or unsized-tail pointer) and an equal-size 2-word struct/tuple/array `(data, meta)` (e.g.
     /// `DynRepr { data: *mut (), vtable: *mut () } <-> *mut dyn Fn()` in `alloctests::vec`).
     fn transmute_fat_ptr_aggregate(
-        &self,
+        &mut self,
         from: TypeId,
         to: TypeId,
         value: Expr,
@@ -844,7 +847,7 @@ impl JsCx<'_> {
     }
 
     fn fat_ptr_to_pair_agg(
-        &self,
+        &mut self,
         fat_ty: TypeId,
         agg_ty: TypeId,
         value: Expr,
@@ -935,7 +938,7 @@ impl JsCx<'_> {
     }
 
     fn pair_agg_to_fat_ptr(
-        &self,
+        &mut self,
         agg_ty: TypeId,
         fat_ty: TypeId,
         value: Expr,
@@ -1085,7 +1088,7 @@ impl JsCx<'_> {
     /// source integer, every inhabited niche variant carries no non-zero-sized data, and the
     /// untagged variant carries exactly one non-zero-sized field.
     fn niche_from_scalar(
-        &self,
+        &mut self,
         from: TypeId,
         to: TypeId,
         value: Expr,
@@ -1176,7 +1179,7 @@ impl JsCx<'_> {
     /// variant is its one payload field transmuted into the integer. Both directions round trip
     /// across all signed and unsigned integer widths and wrapping niche ranges.
     fn niche_to_scalar(
-        &self,
+        &mut self,
         from: TypeId,
         to: TypeId,
         value: Expr,

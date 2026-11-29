@@ -3747,7 +3747,7 @@ mod tests {
             estimated_bytes: 0,
             class: crate::jir::summary::ItemClass::default(),
         };
-        let cx = JsCx::new(
+        let mut cx = JsCx::new(
             &func,
             &plan_fn,
             &f.interns.types,
@@ -3758,7 +3758,7 @@ mod tests {
         )
         .with_heap(Some(&heap))
         .with_soa(Some(&soa));
-        let (body, _tmps) = crate::lower::js::emit::emit(&cx, structured.region).expect("emit");
+        let (body, _tmps) = crate::lower::js::emit::emit(&mut cx, structured.region).expect("emit");
         let mut prelude = Vec::new();
         for v in &plan_fn.declared_order {
             if let Some(n) = plan_fn.names.get(v) {

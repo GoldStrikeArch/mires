@@ -54,20 +54,20 @@ impl<'a> JsCx<'a> {
     /// text is ASCII, so a non-ASCII literal is spelled inline.
     /// A deduplicated module-level `{ $b, $o, $l }` fat-slice `&'static str` constant used when
     /// selective `&str` provenance analysis promotes `&str` to fat slices.
-    pub fn fat_str_literal(&self, text: &str) -> Expr {
+    pub fn fat_str_literal(&mut self, text: &str) -> Expr {
         let init = jsast::rt_call("str_bytes", vec![jsast::string(text)]);
         if self.items.is_empty() {
             return init;
         }
         let name = hoisted_name("$fs", text);
-        self.hoisted_consts
-            .borrow_mut()
+        self.state
+            .hoisted_consts
             .entry(rcgjs_object::item::JsName::new(name.clone()))
             .or_insert(init);
         jsast::id(name)
     }
 
-    pub fn string_literal(&self, text: &str) -> Expr {
+    pub fn string_literal(&mut self, text: &str) -> Expr {
         if self.fat_str {
             return self.fat_str_literal(text);
         }
@@ -88,7 +88,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// A [`ConstTree`] as the JavaScript value of type `ty` (v1 `constant.rs`).
-    pub fn const_expr(&self, tree: &ConstTree, ty: TypeId) -> Res<Expr> {
+    pub fn const_expr(&mut self, tree: &ConstTree, ty: TypeId) -> Res<Expr> {
         self.const_expr_at(tree, ty, 0)
     }
 
@@ -116,7 +116,7 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    fn const_expr_at(&self, tree: &ConstTree, ty: TypeId, depth: u32) -> Res<Expr> {
+    fn const_expr_at(&mut self, tree: &ConstTree, ty: TypeId, depth: u32) -> Res<Expr> {
         if depth > 64 {
             return Err(decline(
                 OpClass::Constant,
@@ -506,7 +506,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `Aggregate(fields)` at `ty`: a struct object, a tuple/array/closure array.
-    fn aggregate_expr(&self, fields: &[ConstTree], ty: TypeId, depth: u32) -> Res<Expr> {
+    fn aggregate_expr(&mut self, fields: &[ConstTree], ty: TypeId, depth: u32) -> Res<Expr> {
         let table = self.table;
         let Some(descriptor) = table.get(ty) else {
             return Err(decline(
@@ -621,7 +621,7 @@ impl<'a> JsCx<'a> {
 
     /// A pointer into anonymous memory (`constant.rs::pointer_expr`, `GlobalAlloc::Memory`).
     fn reference_expr(
-        &self,
+        &mut self,
         inner: &ConstTree,
         ty: TypeId,
         pointee: TypeId,
@@ -726,7 +726,7 @@ impl<'a> JsCx<'a> {
     /// shared module-level `const $cr$h<hash>` binding so repeated calls and cross-function uses
     /// observe identical JS object identity (`ptr::eq`, `Waker::will_wake`) without per-call
     /// allocation.
-    fn maybe_hoist_const_ref(&self, inner: &ConstTree, ty: TypeId, value: Expr) -> Expr {
+    fn maybe_hoist_const_ref(&mut self, inner: &ConstTree, ty: TypeId, value: Expr) -> Expr {
         if self.items.is_empty() {
             return value;
         }
@@ -746,8 +746,8 @@ impl<'a> JsCx<'a> {
         }
         let key = jsast::expr_to_string(&value);
         let name = hoisted_name("$cr", &key);
-        self.hoisted_consts
-            .borrow_mut()
+        self.state
+            .hoisted_consts
             .entry(rcgjs_object::item::JsName::new(name.clone()))
             .or_insert(value);
         jsast::id(name)
@@ -786,7 +786,7 @@ impl<'a> JsCx<'a> {
     /// raw), matching `unsize.rs::fatten`: vtable entries receive `&self`, and a virtual call has
     /// no concrete pointee type left to adapt a raw slot.
     fn dyn_const_expr(
-        &self,
+        &mut self,
         data: &ConstTree,
         concrete: TypeId,
         vtable: rcgjs_object::jir::StrId,
@@ -851,7 +851,7 @@ impl<'a> JsCx<'a> {
     /// (`GlobalAlloc::Memory`), preserving the full backing element array and element `offset`
     /// (e.g. `hashbrown`'s `EMPTY_CTRL` `[255; Group::WIDTH]` or interior `&ARRAY[i]` pointers).
     fn memory_slot_expr(
-        &self,
+        &mut self,
         elements: &[ConstTree],
         offset: u32,
         ty: TypeId,
@@ -882,7 +882,7 @@ impl<'a> JsCx<'a> {
     /// (`ptr::eq`) and avoid per-call allocation. Keyed by element size plus expression text so
     /// distinct-width primitive arrays never alias each other's backing buffer.
     fn maybe_hoist_memory_slot(
-        &self,
+        &mut self,
         elements: &[ConstTree],
         elem_ty: TypeId,
         value: Expr,
@@ -900,8 +900,8 @@ impl<'a> JsCx<'a> {
             .unwrap_or(0);
         let key = format!("{elem_size}:{}", jsast::expr_to_string(&value));
         let name = hoisted_name("$ms", &key);
-        self.hoisted_consts
-            .borrow_mut()
+        self.state
+            .hoisted_consts
             .entry(rcgjs_object::item::JsName::new(name.clone()))
             .or_insert(value);
         jsast::id(name)
@@ -909,7 +909,7 @@ impl<'a> JsCx<'a> {
 
     /// `{ buf: [..], off: 0, len }` over the decoded elements (`constant.rs::slice_expr`).
     fn slice_expr(
-        &self,
+        &mut self,
         elements: &[ConstTree],
         ty: TypeId,
         pointee: TypeId,
@@ -1150,7 +1150,7 @@ impl<'a> JsCx<'a> {
     /// The caller `Location` of `fact`, as v1 `intrinsics.rs::caller_location_value` spells it:
     /// the `panic_location` lang item's struct with its first three fields `file`, `line`,
     /// `col + 1`, hoisted under `loc$h..` when this item's baseline references that constant.
-    pub fn caller_location_value(&self, fact: &SourceFact) -> Res<Expr> {
+    pub fn caller_location_value(&mut self, fact: &SourceFact) -> Res<Expr> {
         let file = self.interns.str(fact.file).unwrap_or("").to_owned();
         let line = fact.line;
         let column = fact.col + 1;

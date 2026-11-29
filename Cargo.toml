@@ -4,6 +4,7 @@ exclude = ["experiments", "experiments-pro", "recovery", "legacy", "mires-std", 
 members = [
     "backend",
     "rcgjs-object",
+    "rcgjs-interp",
     "jsc-link",
     "mires-build",
     "mires-config",

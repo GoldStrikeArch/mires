@@ -141,15 +141,18 @@ struct WalkState {
 
 impl<'a> JsCx<'a> {
     /// The place a root names, before any projection: an SSA value's storage or a cell.
-    pub fn root_place(&self, root: &Root) -> Res<(JsPlace, TypeId)> {
+    pub fn root_place(&mut self, root: &Root) -> Res<(JsPlace, TypeId)> {
         match root {
-            Root::Value(v) => Ok((JsPlace::Var(self.expr_of(*v)?), self.ty_of(*v)?)),
+            Root::Value(v) => {
+                let expr = self.expr_of(*v)?;
+                Ok((JsPlace::Var(expr), self.ty_of(*v)?))
+            }
             Root::Cell(cell) => Ok((JsPlace::Var(self.cell_expr(*cell)?), self.cell_ty(*cell)?)),
         }
     }
 
     /// The place walk (`place.rs::walk_place`).
-    pub fn walk_place(&self, root: &Root, path: &[Proj]) -> Res<Walk> {
+    pub fn walk_place(&mut self, root: &Root, path: &[Proj]) -> Res<Walk> {
         // `js-str=bytes`: one byte of a byte view held as its string (or `{ buf, off, len }`
         // byte-string subslice) is that string's code unit.
         if let Some(walk) = self.try_walk_byte_view_place(root, path)? {
@@ -232,7 +235,7 @@ impl<'a> JsCx<'a> {
 
     /// Fast path for indexing a `js-str=bytes` byte view (`FullSlice`, `VarSlice`, or array
     /// `ThinPtr`) directly via `base.charCodeAt(total)`.
-    fn try_walk_byte_view_place(&self, root: &Root, path: &[Proj]) -> Res<Option<Walk>> {
+    fn try_walk_byte_view_place(&mut self, root: &Root, path: &[Proj]) -> Res<Option<Walk>> {
         let (
             Root::Value(view),
             [Proj::Deref, step @ (Proj::Index(_) | Proj::ConstantIndex { .. })],
@@ -334,7 +337,7 @@ impl<'a> JsCx<'a> {
         }))
     }
 
-    fn step_deref(&self, root: &Root, step: usize, state: &mut WalkState) -> Res<()> {
+    fn step_deref(&mut self, root: &Root, step: usize, state: &mut WalkState) -> Res<()> {
         let table = self.table;
         let Some(pointee) = value::pointee_of(table, state.ty) else {
             return Err(decline(
@@ -356,7 +359,7 @@ impl<'a> JsCx<'a> {
         if self.soa_layout(pointee).is_some() {
             let cached = (step == 0)
                 .then(|| match root {
-                    Root::Value(v) => self.soa_refs.borrow().get(v).cloned(),
+                    Root::Value(v) => self.state.soa_refs.get(v).cloned(),
                     Root::Cell(_) => None,
                 })
                 .flatten();
@@ -463,7 +466,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn step_field(
-        &self,
+        &mut self,
         field: u32,
         field_ty: TypeId,
         carried: DerefCarry,
@@ -654,7 +657,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn step_index(
-        &self,
+        &mut self,
         root: &Root,
         step: usize,
         index: rcgjs_object::jir::repr::ValueId,
@@ -704,7 +707,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn step_constant_index(
-        &self,
+        &mut self,
         root: &Root,
         step: usize,
         idx_offset: u64,
@@ -775,7 +778,13 @@ impl<'a> JsCx<'a> {
         Ok(())
     }
 
-    fn step_subslice(&self, from: u64, to: u64, from_end: bool, state: &mut WalkState) -> Res<()> {
+    fn step_subslice(
+        &mut self,
+        from: u64,
+        to: u64,
+        from_end: bool,
+        state: &mut WalkState,
+    ) -> Res<()> {
         // A run of a zero-sized array is a zero-sized array at the same address. A run of a slice
         // stays a fat slice whatever its element is, because its `len` is the element count.
         if matches!(state.current, JsPlace::Unit(_)) || self.table.is_zst(state.ty) {
@@ -831,7 +840,7 @@ impl<'a> JsCx<'a> {
     /// the tail's JS representation needs (such as `DerefCarry::Str(StrPlaceKind::FatMut)` for a
     /// live `str` byte-buffer tail).
     fn tail_place(
-        &self,
+        &mut self,
         record: Expr,
         key: FieldKey,
         tail_ty: TypeId,
@@ -982,7 +991,7 @@ impl<'a> JsCx<'a> {
     /// address: the one the base already had, the data pointer of a slice (its `buf`, which is
     /// what `as_ptr` answers), or the reference form of a zero-sized array. None of the three
     /// reads an element.
-    fn unit_element(&self, base: &JsPlace, base_ty: TypeId, element: TypeId) -> Option<Expr> {
+    fn unit_element(&mut self, base: &JsPlace, base_ty: TypeId, element: TypeId) -> Option<Expr> {
         if let JsPlace::Unit(address) = base {
             return Some(address.clone());
         }
@@ -997,14 +1006,14 @@ impl<'a> JsCx<'a> {
     }
 
     /// `pointer.buf[pointer.off]`, hoisting non-duplicable `pointer` expressions once via `reread`.
-    fn slot_element(&self, pointer: Expr) -> Expr {
+    fn slot_element(&mut self, pointer: Expr) -> Expr {
         super::ptr::slot_element_unwrapped(self, pointer)
     }
 
     /// One element of a slot-pointed `[E; N]` (plain slot or window slot), normalized once
     /// through `__rt.unwindow` into a hoisted temporary so `buf` and `off` come from the same
     /// record without double evaluation.
-    fn unwindow_element(&self, pointer: Expr, index: Expr) -> Expr {
+    fn unwindow_element(&mut self, pointer: Expr, index: Expr) -> Expr {
         let (setup, slot) = self.reread(jsast::rt_call("unwindow", vec![pointer]), &[BUF, OFF]);
         jsast::index(
             super::ptr::sequenced(setup, ptr::slot_buf(slot.clone())),
@@ -1094,7 +1103,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The expression that reads a place.
-    pub fn read_place(&self, place: &JsPlace) -> Expr {
+    pub fn read_place(&mut self, place: &JsPlace) -> Expr {
         match place {
             JsPlace::Var(expr) | JsPlace::Deref(expr) => expr.clone(),
             JsPlace::Slot {
@@ -1139,7 +1148,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The statements that write `value` to a place of type `ty` (`place.rs::write_place`).
-    pub fn write_place(&self, place: JsPlace, ty: TypeId, value: Expr) -> Res<Vec<Stmt>> {
+    pub fn write_place(&mut self, place: JsPlace, ty: TypeId, value: Expr) -> Res<Vec<Stmt>> {
         match place {
             JsPlace::Var(Expr::Member(obj, key)) if key == "__proto__" => {
                 Ok(vec![jsast::expr_stmt(value::define_proto_prop(
@@ -1258,10 +1267,10 @@ impl<'a> JsCx<'a> {
     }
 
     /// `&place` / `&mut place` (`place.rs::codegen_ref`).
-    pub fn borrow_view(&self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
+    pub fn borrow_view(&mut self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
         if !mutable {
             if let Root::Cell(cell) = root {
-                if path.is_empty() && self.map_key_unboxing().0.contains(cell) {
+                if path.is_empty() && self.is_unboxed_map_key_cell(*cell) {
                     return self.cell_expr(*cell);
                 }
             } else if let Root::Value(v) = root {
@@ -1371,7 +1380,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `&raw const place` / `&raw mut place` (`place.rs::codegen_raw_ptr`).
-    pub fn raw_view(&self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
+    pub fn raw_view(&mut self, root: &Root, path: &[Proj], mutable: bool) -> Res<Expr> {
         let walk = self.walk_place(root, path)?;
         if value::is_str(self.table, walk.ty) {
             let value = walk

@@ -6,8 +6,8 @@
 
 use std::fmt;
 
-use crate::jir::interns::StrId;
-use crate::jir::semantic::TypeId;
+use rcgjs_object::jir::interns::StrId;
+use rcgjs_object::jir::semantic::TypeId;
 
 /// A heap object: an index into the interpreter's [`super::heap::Heap`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]

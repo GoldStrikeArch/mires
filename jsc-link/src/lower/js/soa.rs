@@ -96,18 +96,18 @@ fn inline_alloc_cols_expr(layout: &SoaLayout, cap: Expr) -> Expr {
 
 impl<'a> JsCx<'a> {
     /// Returns the SoA layout if `ty` (after peeling) is an SoA element type.
-    pub fn soa_layout(&self, ty: TypeId) -> Option<&SoaLayout> {
+    pub fn soa_layout(&self, ty: TypeId) -> Option<&'a SoaLayout> {
         self.soa?.get(self.table, ty)
     }
 
     /// Returns the SoA layout if `vec_ty` is a `Vec<T, Global>` whose element `T` uses SoA.
-    pub fn soa_vec_layout(&self, vec_ty: TypeId) -> Option<&SoaLayout> {
+    pub fn soa_vec_layout(&self, vec_ty: TypeId) -> Option<&'a SoaLayout> {
         let elem_ty = crate::analysis::heap::global_vec_elem_ty(self.table, vec_ty)?;
         self.soa_layout(elem_ty)
     }
 
     /// Returns the SoA layout if `slice_ty` is `[T]` whose element `T` uses SoA.
-    pub fn soa_slice_layout(&self, slice_ty: TypeId) -> Option<&SoaLayout> {
+    pub fn soa_slice_layout(&self, slice_ty: TypeId) -> Option<&'a SoaLayout> {
         match value::kind(self.table, self.table.peeled(slice_ty)) {
             Some(TypeKind::Slice(elem)) => self.soa_layout(*elem),
             _ => None,
@@ -149,7 +149,7 @@ impl<'a> JsCx<'a> {
 
     /// Unpacks an SoA slot pointer expression (`{ buf, off }`) into `(buf, off)` without
     /// duplicating side effects, folding literal `{ buf, off }` objects directly.
-    pub(super) fn soa_unpack_slot_expr_for_place(&self, pointer: Expr) -> (Expr, Expr) {
+    pub(super) fn soa_unpack_slot_expr_for_place(&mut self, pointer: Expr) -> (Expr, Expr) {
         let pointer = unwrap_offset_cond(pointer);
         let (pre, tail) = peel_seq(pointer);
         if let Expr::Object(entries) = &tail {
@@ -175,7 +175,7 @@ impl<'a> JsCx<'a> {
 
     /// Unpacks an SoA slot pointer into `(buf, off)` suitable for multi-column reads/writes,
     /// binding any non-trivial subexpressions into hoisted temps appended to `stmts`.
-    fn soa_unpack_slot_stmts(&self, pointer: Expr, stmts: &mut Vec<Stmt>) -> (Expr, Expr) {
+    fn soa_unpack_slot_stmts(&mut self, pointer: Expr, stmts: &mut Vec<Stmt>) -> (Expr, Expr) {
         let pointer = unwrap_offset_cond(pointer);
         let (pre, tail) = peel_seq(pointer);
         for e in pre {
@@ -219,7 +219,7 @@ impl<'a> JsCx<'a> {
 
     /// Materializes a canonical by-value JS object or tuple from SoA columns `(buf, off)`,
     /// evaluating `buf` and `off` at most once.
-    pub fn soa_read_elem(&self, layout: &SoaLayout, buf: Expr, off: Expr) -> Expr {
+    pub fn soa_read_elem(&mut self, layout: &SoaLayout, buf: Expr, off: Expr) -> Expr {
         let mut seq = Vec::new();
         let b = if matches!(buf, Expr::Ident(_)) {
             buf
@@ -276,7 +276,7 @@ impl<'a> JsCx<'a> {
     /// Stores a by-value `T` expression into SoA columns `(buf, off)`, peeking through object or
     /// array literals to emit direct column stores with zero intermediate JS object allocation.
     pub fn soa_write_elem(
-        &self,
+        &mut self,
         layout: &SoaLayout,
         buf: Expr,
         off: Expr,
@@ -406,14 +406,14 @@ impl<'a> JsCx<'a> {
     }
 
     /// Reads an entire SoA element through a raw pointer `{ buf, off }`.
-    pub fn soa_deref_read(&self, layout: &SoaLayout, pointer: Expr) -> Expr {
+    pub fn soa_deref_read(&mut self, layout: &SoaLayout, pointer: Expr) -> Expr {
         let (buf, off) = self.soa_unpack_slot_expr_for_place(pointer);
         self.soa_read_elem(layout, buf, off)
     }
 
     /// Writes an entire SoA element through a raw pointer `{ buf, off }`.
     pub fn soa_deref_write(
-        &self,
+        &mut self,
         layout: &SoaLayout,
         pointer: Expr,
         value: Expr,
@@ -426,7 +426,7 @@ impl<'a> JsCx<'a> {
 
     /// Lowers `ptr::copy` / `ptr::copy_nonoverlapping` on an SoA element type `T`.
     pub fn soa_ptr_copy(
-        &self,
+        &mut self,
         layout: &SoaLayout,
         dst: Expr,
         src: Expr,
@@ -465,7 +465,7 @@ impl<'a> JsCx<'a> {
     /// Lowers SoA-specific intrinsics (`slice_get_unchecked`, `typed_swap_nonoverlapping`,
     /// `copy`, `copy_nonoverlapping`, and volatile copies) BEFORE read-only `intrinsics::lower`.
     pub(super) fn lower_soa_intrinsic(
-        &self,
+        &mut self,
         op: &Op,
         name_id: StrId,
         _types: &[TypeId],
@@ -511,8 +511,10 @@ impl<'a> JsCx<'a> {
                     return Ok(None);
                 };
                 let mut stmts = Vec::new();
-                let (ab, ao) = self.soa_unpack_slot_stmts(self.expr_of(*a_v)?, &mut stmts);
-                let (bb, bo) = self.soa_unpack_slot_stmts(self.expr_of(*b_v)?, &mut stmts);
+                let a_expr = self.expr_of(*a_v)?;
+                let (ab, ao) = self.soa_unpack_slot_stmts(a_expr, &mut stmts);
+                let b_expr = self.expr_of(*b_v)?;
+                let (bb, bo) = self.soa_unpack_slot_stmts(b_expr, &mut stmts);
                 let (_, tmp) = self.temp(jsast::undefined());
                 for f in &layout.fields {
                     let a_elem =
@@ -567,7 +569,7 @@ impl<'a> JsCx<'a> {
 
     /// Lowers `core::slice::reverse` / `revswap` on SoA slices via direct per-column swaps.
     pub(super) fn lower_soa_slice_reverse(
-        &self,
+        &mut self,
         is_reverse: bool,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -695,8 +697,10 @@ impl<'a> JsCx<'a> {
             return Ok(None);
         };
         let mut setup = Vec::new();
-        let (ab, ao) = self.soa_unpack_slot_stmts(self.expr_of(*a_v)?, &mut setup);
-        let (bb, bo) = self.soa_unpack_slot_stmts(self.expr_of(*b_v)?, &mut setup);
+        let a_expr = self.expr_of(*a_v)?;
+        let (ab, ao) = self.soa_unpack_slot_stmts(a_expr, &mut setup);
+        let b_expr = self.expr_of(*b_v)?;
+        let (bb, bo) = self.soa_unpack_slot_stmts(b_expr, &mut setup);
         let n_expr = self.expr_of(*n_v)?;
         let n = if matches!(n_expr, Expr::Ident(_) | Expr::Num(_)) {
             n_expr
@@ -740,7 +744,7 @@ impl<'a> JsCx<'a> {
 
     /// Lowers `Vec::resize(&mut self, new_len, value)` on an SoA `Vec<T, Global>` directly to
     /// reserve + per-column `TypedArray.prototype.fill`.
-    pub(super) fn lower_soa_vec_resize(&self, args: &[ValueId]) -> Res<Option<Lowered>> {
+    pub(super) fn lower_soa_vec_resize(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [v_v, new_len_v, val_v] = args else {
             return Ok(None);
         };
@@ -753,8 +757,10 @@ impl<'a> JsCx<'a> {
         };
 
         let mut setup = Vec::new();
-        let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
-        let nl = self.bind_atom(self.expr_of(*new_len_v)?, &mut setup);
+        let v_expr = self.expr_of(*v_v)?;
+        let v = self.bind_temp_if_needed(v_expr, &mut setup);
+        let new_len_expr = self.expr_of(*new_len_v)?;
+        let nl = self.bind_atom(new_len_expr, &mut setup);
         let val_expr = self.expr_of(*val_v)?;
 
         // Extract field fill values before mutating `v` (peeking through struct/tuple literals).
@@ -876,7 +882,7 @@ impl<'a> JsCx<'a> {
 
     /// Lowers universal flat `Vec<T, Global>` hooks for an SoA element type `T`.
     pub(super) fn lower_soa_vec_call(
-        &self,
+        &mut self,
         op: &Op,
         operation: StandardOperation,
         args: &[ValueId],
@@ -934,7 +940,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn lower_soa_vec_construct(
-        &self,
+        &mut self,
         layout: &SoaLayout,
         operation: StandardOperation,
         args: &[ValueId],
@@ -1000,7 +1006,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn lower_soa_vec_from_array(
-        &self,
+        &mut self,
         layout: &SoaLayout,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -1084,7 +1090,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn lower_soa_vec_index_slice(
-        &self,
+        &mut self,
         _layout: &SoaLayout,
         operation: StandardOperation,
         args: &[ValueId],
@@ -1111,7 +1117,8 @@ impl<'a> JsCx<'a> {
             | StandardOperation::NativeVecAsMutSlice
             | StandardOperation::VecAsSlice => {
                 let mut setup = Vec::new();
-                let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
+                let v_expr = self.expr_of(*v_v)?;
+                let v = self.bind_temp_if_needed(v_expr, &mut setup);
                 let slice = ptr::fat_slice(
                     jsast::member(v.clone(), "buf"),
                     jsast::num(0),
@@ -1124,7 +1131,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn lower_soa_vec_grow_reserve(
-        &self,
+        &mut self,
         layout: &SoaLayout,
         operation: StandardOperation,
         args: &[ValueId],
@@ -1136,9 +1143,12 @@ impl<'a> JsCx<'a> {
                 };
                 let exact = operation == StandardOperation::NativeVecReserveExact;
                 let mut setup = Vec::new();
-                let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
-                let used = self.bind_atom(self.expr_of(*used_v)?, &mut setup);
-                let add = self.bind_atom(self.expr_of(*add_v)?, &mut setup);
+                let v_expr = self.expr_of(*v_v)?;
+                let v = self.bind_temp_if_needed(v_expr, &mut setup);
+                let used_expr = self.expr_of(*used_v)?;
+                let used = self.bind_atom(used_expr, &mut setup);
+                let add_expr = self.expr_of(*add_v)?;
+                let add = self.bind_atom(add_expr, &mut setup);
                 setup.push(jsast::if_(
                     jsast::binary(
                         BinOp::Gt,
@@ -1201,7 +1211,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn lower_soa_vec_push_pop(
-        &self,
+        &mut self,
         op: &Op,
         layout: &SoaLayout,
         operation: StandardOperation,
@@ -1214,7 +1224,8 @@ impl<'a> JsCx<'a> {
                 };
                 let is_mut = operation == StandardOperation::NativeVecPushMut;
                 let mut setup = Vec::new();
-                let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
+                let v_expr = self.expr_of(*v_v)?;
+                let v = self.bind_temp_if_needed(v_expr, &mut setup);
                 let val_expr = self.expr_of(*val_v)?;
                 let (bl, l) = self.temp(jsast::member(v.clone(), "len"));
                 setup.push(bl);
@@ -1247,7 +1258,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn lower_soa_vec_pop(
-        &self,
+        &mut self,
         op: &Op,
         layout: &SoaLayout,
         args: &[ValueId],
@@ -1287,7 +1298,8 @@ impl<'a> JsCx<'a> {
         };
 
         let mut setup = Vec::new();
-        let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
+        let v_expr = self.expr_of(*v_v)?;
+        let v = self.bind_temp_if_needed(v_expr, &mut setup);
         let (_, res_id) = self.temp(jsast::undefined());
 
         let mut some_body = Vec::new();
@@ -1327,7 +1339,7 @@ impl<'a> JsCx<'a> {
     /// `let np = &nodes[p];` emit zero `{ buf, off }` slot allocations and keep `nodes$buf`
     /// loop-invariant for `loop_opt` column hoisting.
     pub(super) fn try_scalarize_soa_view(
-        &self,
+        &mut self,
         op: &Op,
         result: ValueId,
     ) -> Res<Option<Vec<Stmt>>> {
@@ -1355,7 +1367,7 @@ impl<'a> JsCx<'a> {
 
         // Check whether every use of `result` in the function is a direct deref / field walk
         // (and track whether all uses stay in the defining block).
-        let Some(&(def_block, _)) = self.defs.get(&result) else {
+        let Some((def_block, _)) = self.def_loc(result) else {
             return Ok(None);
         };
         let mut all_same_block = true;
@@ -1407,14 +1419,14 @@ impl<'a> JsCx<'a> {
                 let mut stmts = Vec::new();
                 let b = self.pin_soa_component(buf, all_same_block, &mut stmts);
                 let o = self.pin_soa_component(off, all_same_block, &mut stmts);
-                self.soa_refs.borrow_mut().insert(result, (b, o));
+                self.state.soa_refs.insert(result, (b, o));
                 Ok(Some(stmts))
             }
             JsPlace::SoaBool { buf, col, off } => {
                 let mut stmts = Vec::new();
                 let b = self.pin_soa_component(buf, all_same_block, &mut stmts);
                 let o = self.pin_soa_component(off, all_same_block, &mut stmts);
-                self.soa_bool_refs.borrow_mut().insert(result, (b, col, o));
+                self.state.soa_bool_refs.insert(result, (b, col, o));
                 Ok(Some(stmts))
             }
             _ => Ok(None),
@@ -1423,7 +1435,12 @@ impl<'a> JsCx<'a> {
 
     /// Pins one `(buf | off)` component of a scalarized SoA reference so it is safe to reread
     /// at every use site without allocating a slot object or breaking `loop_opt` hoisting.
-    fn pin_soa_component(&self, expr: Expr, all_same_block: bool, stmts: &mut Vec<Stmt>) -> Expr {
+    fn pin_soa_component(
+        &mut self,
+        expr: Expr,
+        all_same_block: bool,
+        stmts: &mut Vec<Stmt>,
+    ) -> Expr {
         match &expr {
             Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) => return expr,
             Expr::Ident(name) => {

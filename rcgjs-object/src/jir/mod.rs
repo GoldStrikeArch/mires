@@ -6,8 +6,6 @@ pub mod decline;
 mod dependencies;
 pub mod hash;
 pub mod interns;
-#[cfg(any(test, feature = "interp"))]
-pub mod interp;
 pub mod origin;
 pub mod repr;
 pub mod semantic;

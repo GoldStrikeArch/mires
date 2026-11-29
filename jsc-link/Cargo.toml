@@ -26,7 +26,7 @@ object = { workspace = true, features = ["read", "std", "archive"] }
 structurizer = { path = "../structurizer" }
 
 [dev-dependencies]
-rcgjs-object = { path = "../rcgjs-object", features = ["interp"] }
+rcgjs-interp = { path = "../rcgjs-interp" }
 serde_json.workspace = true
 sha2.workspace = true
 # The JavaScript the tests check runs in reused node workers (RCGJS_TEST_NODE=spawn: one node each).

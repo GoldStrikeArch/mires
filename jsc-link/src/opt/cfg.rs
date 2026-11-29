@@ -4,43 +4,32 @@ use std::collections::BTreeSet;
 
 use crate::jir::repr::{Dominators, Func, Op, OpKind, RBlockId, ValueId};
 
-/// Precomputed control-flow graph structure for a [`Func`]: dominators, deduplicated
-/// predecessors, and deduplicated successors.
+/// Precomputed control-flow graph structure for a [`Func`]: dominators together with the
+/// deduplicated predecessor and successor adjacency lists already computed by [`Dominators::of`].
 #[derive(Clone, Debug)]
 pub(crate) struct Cfg {
     pub doms: Dominators,
-    /// Deduplicated predecessor blocks for each block, in ascending block-id order.
-    pub preds: Vec<Vec<RBlockId>>,
-    /// Deduplicated in-range successor blocks for each block, in terminator order.
-    pub succs: Vec<Vec<RBlockId>>,
+}
+
+impl std::ops::Deref for Cfg {
+    type Target = Dominators;
+
+    fn deref(&self) -> &Self::Target {
+        &self.doms
+    }
 }
 
 impl Cfg {
-    /// Builds dominators and deduplicated predecessor/successor adjacency lists for `func`.
+    /// Builds dominators and reuses its deduplicated predecessor/successor adjacency lists.
     pub(crate) fn of(func: &Func) -> Self {
-        let doms = Dominators::of(func);
-        let n = func.blocks.len();
-        let mut succs: Vec<Vec<RBlockId>> = vec![Vec::new(); n];
-        let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); n];
-        for (bi, block) in func.blocks.iter().enumerate() {
-            let from = RBlockId(bi as u32);
-            for target in block.term.successors() {
-                let ti = target.0 as usize;
-                if ti >= n {
-                    continue;
-                }
-                if !succs[bi].contains(&target) {
-                    succs[bi].push(target);
-                    preds[ti].push(from);
-                }
-            }
+        Self {
+            doms: Dominators::of(func),
         }
-        Self { doms, preds, succs }
     }
 
     /// Reachable predecessors of `block`, in ascending block-id order.
     pub(crate) fn reachable_preds(&self, block: RBlockId) -> impl Iterator<Item = RBlockId> + '_ {
-        self.preds[block.0 as usize]
+        self.doms.preds[block.0 as usize]
             .iter()
             .copied()
             .filter(|&pred| self.doms.is_reachable(pred))
@@ -93,22 +82,7 @@ impl Cfg {
     /// The natural loop of `header`: `header` together with every block that can reach a backedge
     /// source (`pred -> header` with `header` dominating `pred`) without leaving through `header`.
     pub(crate) fn natural_loop(&self, header: RBlockId) -> BTreeSet<RBlockId> {
-        let mut loop_blocks = BTreeSet::new();
-        loop_blocks.insert(header);
-        let mut worklist = Vec::new();
-        for &pred in &self.preds[header.0 as usize] {
-            if self.doms.dominates(header, pred) && loop_blocks.insert(pred) {
-                worklist.push(pred);
-            }
-        }
-        while let Some(block) = worklist.pop() {
-            for &pred in &self.preds[block.0 as usize] {
-                if loop_blocks.insert(pred) {
-                    worklist.push(pred);
-                }
-            }
-        }
-        loop_blocks
+        crate::analysis::graph::natural_loop_of(&self.doms, header)
     }
 
     /// Returns a boolean mask indexed by `RBlockId` marking every block that sits on a directed
@@ -117,72 +91,9 @@ impl Cfg {
     /// Computed in O(V + E) via iterative Tarjan's SCC algorithm: a vertex can reach itself iff it
     /// has a self-loop or belongs to an SCC of size >= 2.
     pub(crate) fn looping_blocks(&self) -> Vec<bool> {
-        let n = self.succs.len();
-        let mut index_counter = 0u32;
-        let mut index = vec![u32::MAX; n];
-        let mut lowlink = vec![0u32; n];
-        let mut on_stack = vec![false; n];
-        let mut tarjan_stack: Vec<usize> = Vec::new();
-        let mut call_stack: Vec<(usize, usize)> = Vec::new();
-        let mut looping = vec![false; n];
-
-        for start in 0..n {
-            if index[start] != u32::MAX {
-                continue;
-            }
-            index[start] = index_counter;
-            lowlink[start] = index_counter;
-            index_counter += 1;
-            tarjan_stack.push(start);
-            on_stack[start] = true;
-            call_stack.push((start, 0));
-
-            while let Some((v, next_edge)) = call_stack.last_mut() {
-                let v = *v;
-                if *next_edge < self.succs[v].len() {
-                    let w = self.succs[v][*next_edge].0 as usize;
-                    *next_edge += 1;
-                    if w == v {
-                        looping[v] = true;
-                    }
-                    if index[w] == u32::MAX {
-                        index[w] = index_counter;
-                        lowlink[w] = index_counter;
-                        index_counter += 1;
-                        tarjan_stack.push(w);
-                        on_stack[w] = true;
-                        call_stack.push((w, 0));
-                    } else if on_stack[w] {
-                        lowlink[v] = lowlink[v].min(index[w]);
-                    }
-                } else {
-                    call_stack.pop();
-                    if let Some(&(parent, _)) = call_stack.last() {
-                        lowlink[parent] = lowlink[parent].min(lowlink[v]);
-                    }
-                    if lowlink[v] == index[v] {
-                        let mut scc_size = 0usize;
-                        let mut first = 0usize;
-                        while let Some(member) = tarjan_stack.pop() {
-                            on_stack[member] = false;
-                            if scc_size == 0 {
-                                first = member;
-                            } else {
-                                if scc_size == 1 {
-                                    looping[first] = true;
-                                }
-                                looping[member] = true;
-                            }
-                            scc_size += 1;
-                            if member == v {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        looping
+        crate::analysis::graph::cyclic_nodes(self.doms.succs.len(), |v| {
+            self.doms.succs[v].iter().map(|s| s.0 as usize)
+        })
     }
 
     /// Whether the CFG contains any directed cycle.

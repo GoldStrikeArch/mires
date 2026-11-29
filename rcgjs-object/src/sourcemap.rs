@@ -26,23 +26,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::item::LinkItem;
+use crate::item::{LinkItem, MapSegment};
 use crate::lane_report::push_string;
 
 /// The stand-in source for generated glue: mapped so that no line is unattributed, and named in
 /// `ignoreList` so that a debugger steps over it.
 const GENERATED: &str = "<rustc_codegen_js generated>";
-
-/// One resolved entry, in the order the map wants them.
-#[derive(Clone, Copy)]
-struct Segment {
-    line: u32,
-    col: u32,
-    source: u32,
-    src_line: u32,
-    src_col: u32,
-    name: i32,
-}
 
 /// Builds the JSON of the map for a finished program.
 ///
@@ -57,7 +46,7 @@ pub fn build(
 ) -> String {
     let mut sources: Vec<String> = vec![GENERATED.to_owned()];
     let mut names: Vec<String> = Vec::new();
-    let mut segments: Vec<Segment> = Vec::new();
+    let mut segments: Vec<MapSegment> = Vec::new();
 
     for (item, start) in items.iter().zip(starts) {
         let map = &item.map;
@@ -73,26 +62,26 @@ pub fn build(
             .map(|name| intern(&mut names, name))
             .collect();
 
-        for &(line, col, source, src_line, src_col, name) in &map.segments {
+        for &segment in &map.segments {
             // An entry pointing outside its own item's tables is a corrupt object; skipping it
             // costs a stepping stop, where trusting it would put the whole map out of step.
-            let Some(&source) = source_index.get(source as usize) else {
+            let Some(&source) = source_index.get(segment.source as usize) else {
                 continue;
             };
-            let name = match usize::try_from(name) {
-                Ok(index) => match name_index.get(index) {
-                    Some(&index) => index as i32,
+            let name = match segment.name {
+                Some(index) => match name_index.get(index as usize) {
+                    Some(&index) => Some(index),
                     None => continue,
                 },
-                Err(_) => -1,
+                None => None,
             };
-            segments.push(Segment {
-                line: line + start,
-                col,
+            segments.push(MapSegment {
+                line: segment.line + start,
+                col: segment.col,
                 source,
                 // A `Loc`'s line is 1 based, as a diagnostic prints it; a map's is 0 based.
-                src_line: src_line.saturating_sub(1),
-                src_col,
+                src_line: segment.src_line.saturating_sub(1),
+                src_col: segment.src_col,
                 name,
             });
         }
@@ -170,17 +159,17 @@ fn source_contents(by_name: &BTreeMap<String, String>, sources: &[String]) -> Ve
 }
 
 /// VLQ-encodes the segments, giving every generated line a mapping at column 0.
-fn encode(program: &str, segments: &[Segment], starts: &[u32]) -> String {
+fn encode(program: &str, segments: &[MapSegment], starts: &[u32]) -> String {
     let total = line_count(program);
     let boundaries: std::collections::HashSet<u32> = starts.iter().copied().collect();
 
-    let generated = Segment {
+    let generated = MapSegment {
         line: 0,
         col: 0,
         source: 0,
         src_line: 0,
         src_col: 0,
-        name: -1,
+        name: None,
     };
 
     let mut out = String::new();
@@ -212,7 +201,7 @@ fn encode(program: &str, segments: &[Segment], starts: &[u32]) -> String {
         // a mapping needs no filler: everything before its first column already resolves to the
         // mapping before it, and the indentation is not somewhere a debugger stops.
         if on_line.is_empty() {
-            let filler = Segment {
+            let filler = MapSegment {
                 line,
                 col: 0,
                 ..carry
@@ -250,7 +239,7 @@ impl VlqCursor {
         self.col = 0;
     }
 
-    fn write_segment(&mut self, out: &mut String, segment: &Segment) {
+    fn write_segment(&mut self, out: &mut String, segment: &MapSegment) {
         let col = i64::from(segment.col);
         let source = i64::from(segment.source);
         let src_line = i64::from(segment.src_line);
@@ -263,8 +252,8 @@ impl VlqCursor {
         self.source = source;
         self.src_line = src_line;
         self.src_col = src_col;
-        if segment.name >= 0 {
-            let name = i64::from(segment.name);
+        if let Some(name) = segment.name {
+            let name = i64::from(name);
             vlq(out, name - self.name);
             self.name = name;
         }
@@ -359,13 +348,13 @@ mod tests {
     #[test]
     fn every_generated_line_gets_a_mapping() {
         let program = "a\nb\nc\n";
-        let segments = vec![Segment {
+        let segments = vec![MapSegment {
             line: 1,
             col: 0,
             source: 1,
             src_line: 4,
             src_col: 2,
-            name: -1,
+            name: None,
         }];
         let mappings = encode(program, &segments, &[]);
         let lines: Vec<&str> = mappings.split(';').collect();
@@ -380,13 +369,13 @@ mod tests {
     #[test]
     fn an_item_boundary_resets_to_the_generated_source() {
         let program = "a\nb\nc\nd\n";
-        let segments = vec![Segment {
+        let segments = vec![MapSegment {
             line: 0,
             col: 0,
             source: 1,
             src_line: 9,
             src_col: 0,
-            name: -1,
+            name: None,
         }];
         // The item starting at line 2 does not inherit the line above it.
         let mappings = encode(program, &segments, &[0, 2]);

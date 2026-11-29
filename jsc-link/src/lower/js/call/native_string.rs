@@ -12,7 +12,7 @@ impl JsCx<'_> {
     /// Lowers Phase 5 `alloc::string::rcgjs_str_*` hooks and `str::to_{lower,upper}case` directly
     /// against the universal `{ s: byteString, cap: number }` `String` representation.
     pub(super) fn lower_native_string_call(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -50,7 +50,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_str_construct_and_query(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -82,7 +82,8 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let mut setup = Vec::new();
-                let s = self.bind_atom(self.expr_of(*s_v)?, &mut setup);
+                let s_expr = self.expr_of(*s_v)?;
+                let s = self.bind_atom(s_expr, &mut setup);
                 let obj =
                     jsast::object_of(vec![("s", s.clone()), ("cap", jsast::member(s, "length"))]);
                 Ok(Some(Lowered::Value(setup, obj)))
@@ -109,7 +110,8 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let mut setup = Vec::new();
-                let s = self.bind_atom(self.expr_of(*s_v)?, &mut setup);
+                let s_expr = self.expr_of(*s_v)?;
+                let s = self.bind_atom(s_expr, &mut setup);
                 let cap = jsast::member(s.clone(), "cap");
                 let len = jsast::member(jsast::member(s, "s"), "length");
                 let expr = jsast::cond(
@@ -124,7 +126,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_str_mutate(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -162,7 +164,8 @@ impl JsCx<'_> {
                 }
                 let mut setup = Vec::new();
                 let s = self.bind_atom(s, &mut setup);
-                let ch = self.bind_atom(self.expr_of(*ch_v)?, &mut setup);
+                let ch_expr = self.expr_of(*ch_v)?;
+                let ch = self.bind_atom(ch_expr, &mut setup);
                 let piece = jsast::cond(
                     jsast::binary(jsast::BinOp::Lt, ch.clone(), jsast::num(128)),
                     jsast::method_call(jsast::id("String"), "fromCharCode", vec![ch.clone()]),
@@ -190,8 +193,10 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let mut setup = Vec::new();
-                let s = self.bind_atom(self.expr_of(*s_v)?, &mut setup);
-                let new_len = self.bind_atom(self.expr_of(*len_v)?, &mut setup);
+                let s_expr = self.expr_of(*s_v)?;
+                let s = self.bind_atom(s_expr, &mut setup);
+                let new_len_expr = self.expr_of(*len_v)?;
+                let new_len = self.bind_atom(new_len_expr, &mut setup);
                 let field = jsast::member(s, "s");
                 setup.push(jsast::if_(
                     jsast::binary(
@@ -211,10 +216,14 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let mut setup = Vec::new();
-                let s = self.bind_atom(self.expr_of(*s_v)?, &mut setup);
-                let start = self.bind_atom(self.expr_of(*start_v)?, &mut setup);
-                let end = self.bind_atom(self.expr_of(*end_v)?, &mut setup);
-                let rep = self.bind_atom(self.expr_of(*rep_v)?, &mut setup);
+                let s_expr = self.expr_of(*s_v)?;
+                let s = self.bind_atom(s_expr, &mut setup);
+                let start_expr = self.expr_of(*start_v)?;
+                let start = self.bind_atom(start_expr, &mut setup);
+                let end_expr = self.expr_of(*end_v)?;
+                let end = self.bind_atom(end_expr, &mut setup);
+                let rep_expr = self.expr_of(*rep_v)?;
+                let rep = self.bind_atom(rep_expr, &mut setup);
                 let field = jsast::member(s, "s");
                 let head = jsast::method_call(field.clone(), "slice", vec![jsast::num(0), start]);
                 let tail = jsast::method_call(field.clone(), "slice", vec![end]);
@@ -231,9 +240,12 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let mut setup = Vec::new();
-                let s = self.bind_atom(self.expr_of(*s_v)?, &mut setup);
-                let start = self.bind_atom(self.expr_of(*start_v)?, &mut setup);
-                let end = self.bind_atom(self.expr_of(*end_v)?, &mut setup);
+                let s_expr = self.expr_of(*s_v)?;
+                let s = self.bind_atom(s_expr, &mut setup);
+                let start_expr = self.expr_of(*start_v)?;
+                let start = self.bind_atom(start_expr, &mut setup);
+                let end_expr = self.expr_of(*end_v)?;
+                let end = self.bind_atom(end_expr, &mut setup);
                 let field = jsast::member(s, "s");
                 let sub = jsast::method_call(field.clone(), "slice", vec![start, end]);
                 setup.push(jsast::expr_stmt(jsast::compound_assign(
@@ -248,8 +260,10 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let mut setup = Vec::new();
-                let dst = self.bind_atom(self.expr_of(*dst_v)?, &mut setup);
-                let src = self.bind_atom(self.expr_of(*src_v)?, &mut setup);
+                let dst_expr = self.expr_of(*dst_v)?;
+                let dst = self.bind_atom(dst_expr, &mut setup);
+                let src_expr = self.expr_of(*src_v)?;
+                let src = self.bind_atom(src_expr, &mut setup);
                 let src_s = jsast::member(src, "s");
                 setup.push(jsast::assign_stmt(
                     jsast::member(dst.clone(), "s"),
@@ -268,7 +282,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_str_capacity_and_convert(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -289,8 +303,10 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let mut setup = Vec::new();
-                let s = self.bind_atom(self.expr_of(*s_v)?, &mut setup);
-                let min_cap = self.bind_atom(self.expr_of(*min_v)?, &mut setup);
+                let s_expr = self.expr_of(*s_v)?;
+                let s = self.bind_atom(s_expr, &mut setup);
+                let min_cap_expr = self.expr_of(*min_v)?;
+                let min_cap = self.bind_atom(min_cap_expr, &mut setup);
                 let (b_len, len) =
                     self.temp(jsast::member(jsast::member(s.clone(), "s"), "length"));
                 setup.push(b_len);
@@ -312,7 +328,8 @@ impl JsCx<'_> {
                     return Ok(None);
                 };
                 let mut setup = Vec::new();
-                let v = self.bind_atom(self.expr_of(*vec_v)?, &mut setup);
+                let v_expr = self.expr_of(*vec_v)?;
+                let v = self.bind_atom(v_expr, &mut setup);
                 let len = jsast::member(v.clone(), "len");
                 if self.heap().native_vec_enabled {
                     let buf = jsast::member(v, "buf");
@@ -362,7 +379,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_str_transform(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {

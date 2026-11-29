@@ -111,7 +111,7 @@ impl NativeVecInfo {
 impl JsCx<'_> {
     /// Lowers `Vec::resize(&mut self, new_len, value)` on numeric `TypedArray`-backed
     /// `Vec<T, Global>` directly to reserve + native `TypedArray.prototype.fill` (C++ `memset`).
-    pub(super) fn lower_native_vec_resize(&self, args: &[ValueId]) -> Res<Option<Lowered>> {
+    pub(super) fn lower_native_vec_resize(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [v_v, new_len_v, val_v] = args else {
             return Ok(None);
         };
@@ -144,9 +144,12 @@ impl JsCx<'_> {
         let suffix = TA_SUFFIXES[k as usize];
 
         let mut setup = Vec::new();
-        let v = self.bind_atom(self.expr_of(*v_v)?, &mut setup);
-        let nl = self.bind_atom(self.expr_of(*new_len_v)?, &mut setup);
-        let val = self.bind_atom(self.expr_of(*val_v)?, &mut setup);
+        let v_expr = self.expr_of(*v_v)?;
+        let v = self.bind_atom(v_expr, &mut setup);
+        let nl_expr = self.expr_of(*new_len_v)?;
+        let nl = self.bind_atom(nl_expr, &mut setup);
+        let val_expr = self.expr_of(*val_v)?;
+        let val = self.bind_atom(val_expr, &mut setup);
 
         let (b_ol, ol) = self.temp(jsast::member(v.clone(), "len"));
         setup.push(b_ol);
@@ -187,7 +190,7 @@ impl JsCx<'_> {
     /// (`StandardOperation::is_native_vec`) directly at call sites when
     /// `self.heap().native_vec_enabled` holds.
     pub(super) fn lower_native_vec_call(
-        &self,
+        &mut self,
         op: &Op,
         operation: StandardOperation,
         args: &[ValueId],
@@ -234,7 +237,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_construct(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         operation: StandardOperation,
         args: &[ValueId],
@@ -263,7 +266,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_with_capacity(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -351,7 +354,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_from_elem_zeroed(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -447,7 +450,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_from_array(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -529,7 +532,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_from_raw_parts(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -566,7 +569,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_slice_access(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         operation: StandardOperation,
         args: &[ValueId],
@@ -607,7 +610,8 @@ impl JsCx<'_> {
             }
             StandardOperation::NativeVecAsSlice | StandardOperation::NativeVecAsMutSlice => {
                 let mut setup = Vec::new();
-                let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
+                let v_expr = self.expr_of(*v_v)?;
+                let v = self.bind_temp_if_needed(v_expr, &mut setup);
                 let buf = if info.is_zst {
                     jsast::num(info.align as f64)
                 } else {
@@ -621,7 +625,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_capacity(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         operation: StandardOperation,
         args: &[ValueId],
@@ -651,7 +655,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_reserve(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         exact: bool,
         args: &[ValueId],
@@ -726,7 +730,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_try_reserve(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         exact: bool,
         args: &[ValueId],
@@ -785,7 +789,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_shrink(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         is_try: bool,
         args: &[ValueId],
@@ -822,7 +826,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_grow_one(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -866,7 +870,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_push(
-        &self,
+        &mut self,
         op: &Op,
         info: &NativeVecInfo,
         operation: StandardOperation,
@@ -877,7 +881,8 @@ impl JsCx<'_> {
         };
         let is_mut = operation == StandardOperation::NativeVecPushMut;
         let mut setup = Vec::new();
-        let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
+        let v_expr = self.expr_of(*v_v)?;
+        let v = self.bind_temp_if_needed(v_expr, &mut setup);
         let val_expr = self.expr_of(*val_v)?;
         if info.is_zst {
             if !jsast::is_droppable(&val_expr) {
@@ -1034,7 +1039,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_pop(
-        &self,
+        &mut self,
         op: &Op,
         info: &NativeVecInfo,
         args: &[ValueId],
@@ -1074,7 +1079,8 @@ impl JsCx<'_> {
         };
 
         let mut setup = Vec::new();
-        let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
+        let v_expr = self.expr_of(*v_v)?;
+        let v = self.bind_temp_if_needed(v_expr, &mut setup);
         let (_, res_id) = self.temp(jsast::undefined());
 
         let mut some_body = Vec::new();
@@ -1140,7 +1146,7 @@ impl JsCx<'_> {
     }
 
     fn lower_native_vec_into_boxed_slice(
-        &self,
+        &mut self,
         info: &NativeVecInfo,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -1148,7 +1154,8 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let mut setup = Vec::new();
-        let v = self.bind_temp_if_needed(self.expr_of(*v_v)?, &mut setup);
+        let v_expr = self.expr_of(*v_v)?;
+        let v = self.bind_temp_if_needed(v_expr, &mut setup);
         if info.is_zst {
             return Ok(Some(Lowered::Value(
                 setup,

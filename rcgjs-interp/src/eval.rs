@@ -1,8 +1,10 @@
 //! Operator, cast, and constant evaluation shared by the two interpreters.
 
-use crate::jir::interns::Interns;
-use crate::jir::semantic::{BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp};
-use crate::jir::types::{EnumRepr, TypeKind, TypeTable};
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::semantic::{
+    BinaryOp, CastKind, ConstTree, GlobalReference, TypeId, UnaryOp,
+};
+use rcgjs_object::jir::types::{EnumRepr, TypeKind, TypeTable};
 
 use super::heap::{field_count, pointee_type, Heap};
 use super::value::{int_range, normalize_int, truncate_bits, Value};

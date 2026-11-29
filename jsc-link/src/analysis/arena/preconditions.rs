@@ -12,6 +12,7 @@ use rcgjs_object::jir::semantic::{
 };
 use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
 
+use crate::analysis::graph::{self, LoopInfo};
 use crate::analysis::heap::{is_direct_global_vec_ty, is_vec_len_field};
 use crate::lower::js::value;
 
@@ -116,7 +117,7 @@ pub(super) struct PreconditionChecker<'a> {
     ctor_summaries: &'a BTreeMap<ItemId, ElemCtorSummary>,
     active: Vec<DefinitionId>,
     is_ctor: bool,
-    in_loop: BTreeSet<RBlockId>,
+    in_loop: LoopInfo,
     vec_cell_stores: BTreeMap<(DefinitionId, CellId), usize>,
     disqualified: &'a mut BTreeSet<DefinitionId>,
 }
@@ -338,7 +339,7 @@ impl<'a> PreconditionChecker<'a> {
                     if ty_contains_vec_of_def(self.types, cty, def) {
                         let cnt = self.vec_cell_stores.entry((def, *cell)).or_insert(0);
                         *cnt += 1;
-                        if *cnt > 1 || self.in_loop.contains(&block_id) {
+                        if *cnt > 1 || self.in_loop.is_in_loop(block_id) {
                             self.disqualified.insert(def);
                         }
                     }
@@ -430,36 +431,8 @@ impl<'a> PreconditionChecker<'a> {
     }
 }
 
-fn blocks_in_loops(func: &Func, doms: &Dominators) -> BTreeSet<RBlockId> {
-    let mut in_loop = BTreeSet::new();
-    let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); func.blocks.len()];
-    for b in &func.blocks {
-        for s in b.term.successors() {
-            preds[s.0 as usize].push(b.id);
-        }
-    }
-    for b in &func.blocks {
-        for succ in b.term.successors() {
-            if doms.dominates(succ, b.id) {
-                // Backedge `b.id -> succ`: mark all blocks that can reach `b.id` without passing
-                // through `succ`.
-                let mut stack = vec![b.id];
-                in_loop.insert(succ);
-                in_loop.insert(b.id);
-                while let Some(cur) = stack.pop() {
-                    if cur == succ {
-                        continue;
-                    }
-                    for &p in &preds[cur.0 as usize] {
-                        if in_loop.insert(p) {
-                            stack.push(p);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    in_loop
+fn blocks_in_loops(func: &Func, doms: &Dominators) -> LoopInfo {
+    graph::natural_loops(func.blocks.len(), doms)
 }
 
 fn ty_has_array_of_def(table: &TypeTable, ty: TypeId, target: DefinitionId) -> bool {

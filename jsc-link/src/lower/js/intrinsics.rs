@@ -21,8 +21,6 @@
 //! the bit twiddling is the usual 32 bit folklore; at 64 and 128 bits it is a `BigInt` and the
 //! same operations are small loops.
 
-use std::cell::RefCell;
-
 use rcgjs_object::evaluation::OperandEvaluation;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
@@ -59,7 +57,7 @@ enum Outcome {
 
 /// Lowers one `OpKind::Intrinsic`.
 pub fn lower(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     op: &Op,
     name: StrId,
     types: &[TypeId],
@@ -75,16 +73,8 @@ pub fn lower(
     };
     let result_ty = op.result.map(|result| cx.ty_of(result)).transpose()?;
     let int32_only = op.result.is_some_and(|result| cx.is_int32_only(result));
-    let mut intrinsic = Intrinsic {
-        cx,
-        types,
-        args,
-        result_ty,
-        int32_only,
-        track_caller,
-        captured: None,
-        prelude: RefCell::new(Vec::new()),
-    };
+    let mut prelude = Vec::new();
+    let mut captured = None;
     let has_i64 = result_ty.is_some_and(|ty| cx.is_i64_ty(ty))
         || args.iter().any(|arg| cx.is_i64_value(*arg));
     if OperandEvaluation::intrinsic(name) == OperandEvaluation::Materialize && !has_i64 {
@@ -142,7 +132,7 @@ pub fn lower(
             {
                 let mut rebuilt = vec![ptr::slot(buf, off)];
                 rebuilt.extend(rest);
-                intrinsic.captured = Some(rebuilt);
+                captured = Some(rebuilt);
             } else {
                 let mut flat = Vec::with_capacity(2 + rest.len());
                 flat.push(buf);
@@ -150,12 +140,12 @@ pub fn lower(
                 flat.extend(rest);
                 let (setup, mut cap) =
                     OperandEvaluation::Materialize.capture(flat, |value| cx.temp(value));
-                intrinsic.prelude.borrow_mut().extend(setup);
+                prelude.extend(setup);
                 let cap_off = cap.remove(1);
                 let cap_buf = cap.remove(0);
                 let mut rebuilt = vec![ptr::slot(cap_buf, cap_off)];
                 rebuilt.extend(cap);
-                intrinsic.captured = Some(rebuilt);
+                captured = Some(rebuilt);
             }
         } else if let Some((s0, s1)) = unwrapped_copy_slots {
             let mut flat = Vec::with_capacity(5);
@@ -179,10 +169,10 @@ pub fn lower(
             let mut cap = if flat.iter().all(jsast::is_droppable) {
                 flat
             } else {
-                let (setup, captured) =
+                let (setup, cap_args) =
                     OperandEvaluation::Materialize.capture(flat, |value| cx.temp(value));
-                intrinsic.prelude.borrow_mut().extend(setup);
-                captured
+                prelude.extend(setup);
+                cap_args
             };
             let mut idx = 0;
             let a0 = if s0_unwrapped {
@@ -206,23 +196,38 @@ pub fn lower(
                 v
             };
             let a2 = cap.remove(idx);
-            intrinsic.captured = Some(vec![a0, a1, a2]);
+            captured = Some(vec![a0, a1, a2]);
         } else {
             let (setup, arguments) =
                 OperandEvaluation::Materialize.capture(arguments, |value| cx.temp(value));
-            intrinsic.prelude.borrow_mut().extend(setup);
-            intrinsic.captured = Some(arguments);
+            prelude.extend(setup);
+            captured = Some(arguments);
         }
     }
+    let mut intrinsic = Intrinsic {
+        cx,
+        types,
+        args,
+        result_ty,
+        int32_only,
+        track_caller,
+        captured,
+        prelude,
+    };
     let outcome = match intrinsic.lower(name)? {
         Some(outcome) => outcome,
         // No native lowering: the intrinsic's own MIR body, or v1's zombie.
         None => {
-            let prelude = intrinsic.prelude.into_inner();
+            let Intrinsic {
+                cx,
+                captured,
+                prelude,
+                ..
+            } = intrinsic;
             return match fallback {
                 Some(item) => {
                     let name = cx.interns.str(item.link_name).unwrap_or("").to_owned();
-                    let arguments = match intrinsic.captured {
+                    let arguments = match captured {
                         Some(arguments) => arguments,
                         None => args
                             .iter()
@@ -243,7 +248,7 @@ pub fn lower(
             };
         }
     };
-    let prelude = intrinsic.prelude.into_inner();
+    let prelude = intrinsic.prelude;
     Ok(match outcome {
         Outcome::Value(value) => Lowered::Value(prelude, value),
         Outcome::Pair(pair) => Lowered::Pair(prelude, pair),
@@ -257,19 +262,19 @@ pub fn lower(
 
 /// The state of one intrinsic call's lowering.
 struct Intrinsic<'a, 'b> {
-    cx: &'a JsCx<'b>,
+    cx: &'a mut JsCx<'b>,
     types: &'a [TypeId],
     args: &'a [ValueId],
     result_ty: Option<TypeId>,
     int32_only: bool,
     track_caller: Option<SourceFactId>,
     captured: Option<Vec<Expr>>,
-    prelude: RefCell<Vec<Stmt>>,
+    prelude: Vec<Stmt>,
 }
 
 impl Intrinsic<'_, '_> {
     /// The dispatch table (`intrinsics.rs::lower`). `None` means "no native lowering".
-    fn lower(&self, name: &str) -> Res<Option<Outcome>> {
+    fn lower(&mut self, name: &str) -> Res<Option<Outcome>> {
         if name.starts_with("simd_") {
             return Ok(Some(self.unsupported(format!(
                 "the SIMD intrinsic `{name}` is not supported by rustc_codegen_js"
@@ -302,7 +307,7 @@ impl Intrinsic<'_, '_> {
     // Types and layout
     // -----------------------------------------------------------------------------------------
 
-    fn layout(&self, name: &str) -> Res<Option<Outcome>> {
+    fn layout(&mut self, name: &str) -> Res<Option<Outcome>> {
         let table = self.cx.table;
         Ok(Some(match name {
             "size_of" | "align_of" => {
@@ -391,7 +396,8 @@ impl Intrinsic<'_, '_> {
                     Outcome::Value(jsast::num(0))
                 } else {
                     // The value is read through the pointer the intrinsic takes.
-                    let read = self.cx.deref_read(ty, self.arg(0)?);
+                    let arg0 = self.arg(0)?;
+                    let read = self.cx.deref_read(ty, arg0);
                     let repr = self
                         .result_ty
                         .map_or(IntRepr::Number, |result| table.int_repr(result));
@@ -406,7 +412,7 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `size_of_val` / `align_of_val`, whose answer depends on a fat pointer's metadata.
-    fn size_of_val(&self, size: bool) -> Res<Outcome> {
+    fn size_of_val(&mut self, size: bool) -> Res<Outcome> {
         let table = self.cx.table;
         let ty = self.type_at(0)?;
         let sized = table.get(ty).is_some_and(|d| d.layout.sized);
@@ -446,10 +452,12 @@ impl Intrinsic<'_, '_> {
             // a mutable `&mut str` / `*mut str` is a `{ buf, off, len }` byte slice whose size is
             // `.len`.
             Some(TypeKind::Str) => Ok(Outcome::Value(if size {
-                if self.cx.is_fat_str_ptr(self.arg_ty(0)?) {
-                    self.cx.slice_len(self.arg(0)?)
+                let is_fat = self.cx.is_fat_str_ptr(self.arg_ty(0)?);
+                let arg = self.arg(0)?;
+                if is_fat {
+                    self.cx.slice_len(arg)
                 } else {
-                    self.cx.str_len(self.arg(0)?)
+                    self.cx.str_len(arg)
                 }
             } else {
                 self.usize_literal(1)?
@@ -475,7 +483,7 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `size_of_val` / `align_of_val` of a struct with an unsized tail (`[T]`, `str`, or `dyn`).
-    fn size_of_tail(&self, ty: TypeId, tail: TypeId, size: bool) -> Res<Outcome> {
+    fn size_of_tail(&mut self, ty: TypeId, tail: TypeId, size: bool) -> Res<Outcome> {
         let table = self.cx.table;
         let Some(align) = value::align_of(table, ty) else {
             return Err(decline(
@@ -552,7 +560,8 @@ impl Intrinsic<'_, '_> {
                 Ok(Outcome::Value(total))
             }
             Some(TypeKind::Dynamic { .. }) => {
-                let meta = self.temp(super::ptr::meta(self.arg(0)?));
+                let arg0 = self.arg(0)?;
+                let meta = self.temp(super::ptr::meta(arg0));
                 let tail_align = jsast::index(meta.clone(), jsast::num(VTABLE_ALIGN_SLOT));
                 if !size {
                     let out = if align <= 1 {
@@ -575,10 +584,11 @@ impl Intrinsic<'_, '_> {
                 let total_align = if align <= 1 {
                     ta.clone()
                 } else {
+                    let align_lit = self.usize_literal(align)?;
                     self.temp(jsast::method_call(
                         jsast::id("Math"),
                         "max",
-                        vec![self.usize_literal(align)?, ta.clone()],
+                        vec![align_lit, ta.clone()],
                     ))
                 };
                 let raw_total = if prefix == 0 {
@@ -601,7 +611,7 @@ impl Intrinsic<'_, '_> {
     // Control and compiler hints
     // -----------------------------------------------------------------------------------------
 
-    fn control(&self, name: &str) -> Res<Option<Outcome>> {
+    fn control(&mut self, name: &str) -> Res<Option<Outcome>> {
         Ok(Some(match name {
             "abort" => Outcome::Done(vec![jsast::expr_stmt(jsast::rt_call(
                 "js_abort",
@@ -638,7 +648,8 @@ impl Intrinsic<'_, '_> {
                     let f_id = *self.args.get(2).ok_or_else(|| {
                         decline(OpClass::Intrinsic, "intrinsic expected false argument")
                     })?;
-                    let cond = self.temp(self.cx.expr_of(cond_id)?);
+                    let cond_expr = self.cx.expr_of(cond_id)?;
+                    let cond = self.temp(cond_expr);
                     let (tlo, thi) = self.cx.pair_of(t_id)?;
                     let (flo, fhi) = self.cx.pair_of(f_id)?;
                     Outcome::Pair((
@@ -682,7 +693,7 @@ impl Intrinsic<'_, '_> {
             // Under `-Cpanic=abort` nothing can unwind, so this is the call plus a zero code.
             "catch_unwind" => {
                 let call = jsast::call(self.arg(0)?, vec![self.arg(1)?]);
-                self.prelude.borrow_mut().push(jsast::expr_stmt(call));
+                self.prelude.push(jsast::expr_stmt(call));
                 Outcome::Value(jsast::num(0))
             }
             "return_address" => self.unsupported(
@@ -695,7 +706,7 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `const_eval_select(args, in_const, at_runtime)`, always the runtime arm.
-    fn const_eval_select(&self) -> Res<Outcome> {
+    fn const_eval_select(&mut self) -> Res<Outcome> {
         let table = self.cx.table;
         let runtime_ty = self.arg_ty(2)?;
         let Some(TypeKind::FnDef {
@@ -745,7 +756,7 @@ impl Intrinsic<'_, '_> {
     /// The caller's `Location`: a concrete MIR-resolved call site when `track_caller` is `Some`,
     /// this body's own `$loc` inside a `#[track_caller]` function otherwise, or the call's own
     /// origin source fact as fallback.
-    fn caller_location(&self) -> Res<Expr> {
+    fn caller_location(&mut self) -> Res<Expr> {
         if let Some(fact_id) = self.track_caller {
             let Some(fact) = self.cx.interns.source_fact(fact_id) else {
                 return Err(decline(
@@ -771,7 +782,7 @@ impl Intrinsic<'_, '_> {
     // Integers
     // -----------------------------------------------------------------------------------------
 
-    fn integer(&self, name: &str) -> Res<Option<Outcome>> {
+    fn integer(&mut self, name: &str) -> Res<Option<Outcome>> {
         let bit_op = matches!(
             name,
             "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "bswap" | "bitreverse"
@@ -834,7 +845,7 @@ impl Intrinsic<'_, '_> {
         }))
     }
 
-    fn pair_arg(&self, index: usize) -> Res<(Expr, Expr)> {
+    fn pair_arg(&mut self, index: usize) -> Res<(Expr, Expr)> {
         let arg = *self.args.get(index).ok_or_else(|| {
             decline(
                 OpClass::Intrinsic,
@@ -844,7 +855,7 @@ impl Intrinsic<'_, '_> {
         self.cx.pair_of(arg)
     }
 
-    fn shift_amount_i64_pair(&self, index: usize) -> Res<Expr> {
+    fn shift_amount_i64_pair(&mut self, index: usize) -> Res<Expr> {
         let arg = *self.args.get(index).ok_or_else(|| {
             decline(
                 OpClass::Intrinsic,
@@ -866,32 +877,29 @@ impl Intrinsic<'_, '_> {
         }
     }
 
-    fn integer_i64_pair(&self, name: &str, operand_ty: TypeId) -> Res<Outcome> {
+    fn integer_i64_pair(&mut self, name: &str, operand_ty: TypeId) -> Res<Outcome> {
         let signed = super::i64_pair::i64_signedness(self.cx.table, operand_ty).unwrap_or(false);
         let a = self.pair_arg(0)?;
-        let mut stmts = self.prelude.borrow_mut();
         Ok(match name {
             "ctpop" | "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" => Outcome::Value(
-                super::i64_pair::bit_count_intrinsic(self.cx, &mut stmts, name, a),
+                super::i64_pair::bit_count_intrinsic(self.cx, &mut self.prelude, name, a),
             ),
             "bswap" | "bitreverse" => Outcome::Pair(super::i64_pair::bit_permute_pair(
-                self.cx, &mut stmts, name, a,
+                self.cx,
+                &mut self.prelude,
+                name,
+                a,
             )),
             "three_way_compare" => {
                 let table = self.cx.table;
+                let interns = self.cx.interns;
                 let ordering_ty = self.ret_ty()?;
                 let variants = value::enum_variants(table, ordering_ty);
                 let variant = |wanted: &str| -> Option<Expr> {
-                    let index = variants.iter().position(|variant| {
-                        value::variant_name(self.cx.interns, variant) == wanted
-                    })?;
-                    value::enum_value(
-                        table,
-                        self.cx.interns,
-                        ordering_ty,
-                        index as u32,
-                        Vec::new(),
-                    )
+                    let index = variants
+                        .iter()
+                        .position(|variant| value::variant_name(interns, variant) == wanted)?;
+                    value::enum_value(table, interns, ordering_ty, index as u32, Vec::new())
                 };
                 let (Some(less), Some(equal), Some(greater)) =
                     (variant("Less"), variant("Equal"), variant("Greater"))
@@ -903,7 +911,7 @@ impl Intrinsic<'_, '_> {
                 let b = self.pair_arg(1)?;
                 Outcome::Value(super::i64_pair::three_way_ordering(
                     self.cx,
-                    &mut stmts,
+                    &mut self.prelude,
                     signed,
                     a,
                     b,
@@ -912,26 +920,36 @@ impl Intrinsic<'_, '_> {
             }
             "wrapping_add" | "unchecked_add" => {
                 let b = self.pair_arg(1)?;
-                Outcome::Pair(super::i64_pair::add_pair(self.cx, &mut stmts, a, b))
+                Outcome::Pair(super::i64_pair::add_pair(self.cx, &mut self.prelude, a, b))
             }
             "wrapping_sub" | "unchecked_sub" => {
                 let b = self.pair_arg(1)?;
-                Outcome::Pair(super::i64_pair::sub_pair(self.cx, &mut stmts, a, b))
+                Outcome::Pair(super::i64_pair::sub_pair(self.cx, &mut self.prelude, a, b))
             }
             "wrapping_mul" | "unchecked_mul" => {
                 let b = self.pair_arg(1)?;
-                Outcome::Pair(super::i64_pair::mul_pair(self.cx, &mut stmts, a, b))
+                Outcome::Pair(super::i64_pair::mul_pair(self.cx, &mut self.prelude, a, b))
             }
             "unchecked_div" | "exact_div" => {
                 let b = self.pair_arg(1)?;
                 Outcome::Pair(super::i64_pair::div_rem_pair(
-                    self.cx, &mut stmts, signed, false, a, b,
+                    self.cx,
+                    &mut self.prelude,
+                    signed,
+                    false,
+                    a,
+                    b,
                 ))
             }
             "unchecked_rem" => {
                 let b = self.pair_arg(1)?;
                 Outcome::Pair(super::i64_pair::div_rem_pair(
-                    self.cx, &mut stmts, signed, true, a, b,
+                    self.cx,
+                    &mut self.prelude,
+                    signed,
+                    true,
+                    a,
+                    b,
                 ))
             }
             "disjoint_bitor" => {
@@ -939,26 +957,29 @@ impl Intrinsic<'_, '_> {
                 Outcome::Pair(super::i64_pair::bitwise_pair(BinOp::BitOr, a, b))
             }
             "unchecked_shl" => {
-                drop(stmts);
                 let amt = self.shift_amount_i64_pair(1)?;
-                let mut stmts = self.prelude.borrow_mut();
-                Outcome::Pair(super::i64_pair::shl_pair(self.cx, &mut stmts, a, amt))
+                Outcome::Pair(super::i64_pair::shl_pair(
+                    self.cx,
+                    &mut self.prelude,
+                    a,
+                    amt,
+                ))
             }
             "unchecked_shr" => {
-                drop(stmts);
                 let amt = self.shift_amount_i64_pair(1)?;
-                let mut stmts = self.prelude.borrow_mut();
                 Outcome::Pair(super::i64_pair::shr_pair(
-                    self.cx, &mut stmts, signed, a, amt,
+                    self.cx,
+                    &mut self.prelude,
+                    signed,
+                    a,
+                    amt,
                 ))
             }
             "rotate_left" | "rotate_right" => {
-                drop(stmts);
                 let amt = self.shift_amount_i64_pair(1)?;
-                let mut stmts = self.prelude.borrow_mut();
                 Outcome::Pair(super::i64_pair::rotate_pair(
                     self.cx,
-                    &mut stmts,
+                    &mut self.prelude,
                     name == "rotate_left",
                     a,
                     amt,
@@ -968,7 +989,7 @@ impl Intrinsic<'_, '_> {
                 let b = self.pair_arg(1)?;
                 Outcome::Pair(super::i64_pair::saturating_pair(
                     self.cx,
-                    &mut stmts,
+                    &mut self.prelude,
                     name == "saturating_add",
                     signed,
                     a,
@@ -982,10 +1003,16 @@ impl Intrinsic<'_, '_> {
                     "sub_with_overflow" => BinaryOp::SubWithOverflow,
                     _ => BinaryOp::MulWithOverflow,
                 };
-                let (lo, hi, ovf) =
-                    super::i64_pair::with_overflow_pair(self.cx, &mut stmts, bin_op, signed, a, b);
-                let lo = super::i64_pair::materialize(self.cx, &mut stmts, lo);
-                let hi = super::i64_pair::materialize(self.cx, &mut stmts, hi);
+                let (lo, hi, ovf) = super::i64_pair::with_overflow_pair(
+                    self.cx,
+                    &mut self.prelude,
+                    bin_op,
+                    signed,
+                    a,
+                    b,
+                );
+                let lo = super::i64_pair::materialize(self.cx, &mut self.prelude, lo);
+                let hi = super::i64_pair::materialize(self.cx, &mut self.prelude, hi);
                 Outcome::Value(jsast::array(vec![
                     super::i64_pair::pack_bigint(signed, lo, hi),
                     ovf,
@@ -995,7 +1022,7 @@ impl Intrinsic<'_, '_> {
         })
     }
 
-    fn arithmetic(&self, name: &str, int: Int) -> Res<Outcome> {
+    fn arithmetic(&mut self, name: &str, int: Int) -> Res<Outcome> {
         let lhs = self.arg(0)?;
         let rhs = self.arg(1)?;
         let int32_only =
@@ -1057,9 +1084,10 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `saturating_add` / `saturating_sub`: the exact result, clamped to the type's range.
-    fn saturating(&self, add: bool, int: Int) -> Res<Outcome> {
+    fn saturating(&mut self, add: bool, int: Int) -> Res<Outcome> {
         let op = if add { BinOp::Add } else { BinOp::Sub };
-        let sum = self.temp(jsast::binary(op, self.arg(0)?, self.arg(1)?));
+        let (a0, a1) = (self.arg(0)?, self.arg(1)?);
+        let sum = self.temp(jsast::binary(op, a0, a1));
         let (min, max) = int.range();
         Ok(Outcome::Value(jsast::cond(
             jsast::binary(BinOp::Gt, sum.clone(), max.clone()),
@@ -1073,7 +1101,7 @@ impl Intrinsic<'_, '_> {
     /// A 32 bit product is not exact in a double, so its wrapped half is `Math.imul` over the
     /// (captured) operands; the flag still compares against the rounded product, which lands
     /// outside the type's range exactly when the true product does.
-    fn with_overflow(&self, name: &str, int: Int) -> Res<Outcome> {
+    fn with_overflow(&mut self, name: &str, int: Int) -> Res<Outcome> {
         let lhs = self.arg(0)?;
         let rhs = self.arg(1)?;
         let product = name == "mul_with_overflow";
@@ -1100,7 +1128,7 @@ impl Intrinsic<'_, '_> {
     /// A constant amount of a BigInt rotate is reduced here when the declaration hoists its BigInt
     /// constants: `amount & (bits - 1)` is then a number literal, which needs no temporary and
     /// widens to a BigInt constant (`JsCx::to_bigint`) rather than a `BigInt(..)` call per use.
-    fn rotate(&self, left: bool, int: Int) -> Res<Outcome> {
+    fn rotate(&mut self, left: bool, int: Int) -> Res<Outcome> {
         let int32_only =
             self.int32_only && int.repr == IntRepr::Number && !int.signed && int.bits == 32;
         if int.repr == IntRepr::Number && int.bits == 32 {
@@ -1123,11 +1151,8 @@ impl Intrinsic<'_, '_> {
                     )
                 }
             } else {
-                let amount = self.temp(jsast::binary(
-                    BinOp::BitAnd,
-                    value::strip_32bit_wrap(self.arg(1)?),
-                    jsast::num(31.0),
-                ));
+                let shift_arg = value::strip_32bit_wrap(self.arg(1)?);
+                let amount = self.temp(jsast::binary(BinOp::BitAnd, shift_arg, jsast::num(31.0)));
                 let (up, down) = if left {
                     (
                         amount.clone(),
@@ -1151,18 +1176,22 @@ impl Intrinsic<'_, '_> {
                 value::mask(int.repr, int.signed, int.bits, expr)
             }));
         }
-        let value = self.temp(int.zero_extend(self.arg(0)?));
+        let arg0 = self.arg(0)?;
+        let value = self.temp(int.zero_extend(arg0));
         let constant = match int.repr {
             IntRepr::BigInt if self.cx.hoists_bigints() => self.constant_u32(1),
             _ => None,
         };
         let amount = match constant {
             Some(shift) => jsast::num(shift & (int.bits - 1)),
-            None => self.temp(jsast::binary(
-                BinOp::BitAnd,
-                self.arg(1)?,
-                jsast::num((int.bits - 1) as f64),
-            )),
+            None => {
+                let arg1 = self.arg(1)?;
+                self.temp(jsast::binary(
+                    BinOp::BitAnd,
+                    arg1,
+                    jsast::num((int.bits - 1) as f64),
+                ))
+            }
         };
         let amount = match int.repr {
             IntRepr::BigInt => self.cx.to_bigint(amount),
@@ -1187,21 +1216,16 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `three_way_compare`, whose result is a `core::cmp::Ordering`.
-    fn three_way_compare(&self, operand_ty: TypeId) -> Res<Outcome> {
+    fn three_way_compare(&mut self, operand_ty: TypeId) -> Res<Outcome> {
         let table = self.cx.table;
+        let interns = self.cx.interns;
         let ordering_ty = self.ret_ty()?;
         let variants = value::enum_variants(table, ordering_ty);
         let variant = |wanted: &str| -> Option<Expr> {
             let index = variants
                 .iter()
-                .position(|variant| value::variant_name(self.cx.interns, variant) == wanted)?;
-            value::enum_value(
-                table,
-                self.cx.interns,
-                ordering_ty,
-                index as u32,
-                Vec::new(),
-            )
+                .position(|variant| value::variant_name(interns, variant) == wanted)?;
+            value::enum_value(table, interns, ordering_ty, index as u32, Vec::new())
         };
         let (Some(less), Some(equal), Some(greater)) =
             (variant("Less"), variant("Equal"), variant("Greater"))
@@ -1229,7 +1253,7 @@ impl Intrinsic<'_, '_> {
         )))
     }
 
-    fn bit_op(&self, name: &str, int: Int) -> Res<Outcome> {
+    fn bit_op(&mut self, name: &str, int: Int) -> Res<Outcome> {
         match int.repr {
             IntRepr::Number => self.bit_op_number(name, int),
             IntRepr::BigInt => self.bit_op_bigint(name, int),
@@ -1237,7 +1261,7 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `ctpop`, `ctlz`, `cttz`, `bswap` and `bitreverse` on a number, as the 32 bit folklore.
-    fn bit_op_number(&self, name: &str, int: Int) -> Res<Outcome> {
+    fn bit_op_number(&mut self, name: &str, int: Int) -> Res<Outcome> {
         let value = int.zero_extend(self.arg(0)?);
         let truncate = |value: Expr| value::mask(int.repr, int.signed, int.bits, value);
         let and = |lhs: Expr, rhs: u32| jsast::binary(BinOp::BitAnd, lhs, jsast::num(rhs as f64));
@@ -1268,7 +1292,7 @@ impl Intrinsic<'_, '_> {
             "ctpop" => {
                 let slot = self.temp(value);
                 let set = |expr: Expr| jsast::assign_stmt(slot.clone(), expr);
-                self.prelude.borrow_mut().extend([
+                self.prelude.extend([
                     set(jsast::binary(
                         BinOp::Sub,
                         slot.clone(),
@@ -1315,7 +1339,7 @@ impl Intrinsic<'_, '_> {
                         shl(and(slot.clone(), pattern), width),
                     )
                 };
-                self.prelude.borrow_mut().extend([
+                self.prelude.extend([
                     set(swap(1, 0x5555_5555)),
                     set(swap(2, 0x3333_3333)),
                     set(swap(4, 0x0f0f_0f0f)),
@@ -1333,10 +1357,11 @@ impl Intrinsic<'_, '_> {
     }
 
     /// The same operations on a `BigInt`, as small loops.
-    fn bit_op_bigint(&self, name: &str, int: Int) -> Res<Outcome> {
+    fn bit_op_bigint(&mut self, name: &str, int: Int) -> Res<Outcome> {
         let zero = jsast::bigint(0u32);
         let one = jsast::bigint(1u32);
-        let value = self.temp(int.zero_extend(self.arg(0)?));
+        let arg0 = self.arg(0)?;
+        let value = self.temp(int.zero_extend(arg0));
         let shift_down = |by: u32| {
             jsast::assign_stmt(
                 value.clone(),
@@ -1352,7 +1377,7 @@ impl Intrinsic<'_, '_> {
         Ok(match name {
             "ctpop" => {
                 let count = self.temp(jsast::num(0));
-                self.prelude.borrow_mut().push(jsast::while_(
+                self.prelude.push(jsast::while_(
                     jsast::binary(BinOp::StrictNe, value.clone(), zero),
                     vec![
                         jsast::assign_stmt(
@@ -1370,7 +1395,7 @@ impl Intrinsic<'_, '_> {
             }
             "ctlz" | "ctlz_nonzero" => {
                 let count = self.temp(jsast::num(int.bits as f64));
-                self.prelude.borrow_mut().push(jsast::while_(
+                self.prelude.push(jsast::while_(
                     jsast::binary(BinOp::StrictNe, value.clone(), zero),
                     vec![step(&count, -1.0), shift_down(1)],
                 ));
@@ -1378,7 +1403,7 @@ impl Intrinsic<'_, '_> {
             }
             "cttz" | "cttz_nonzero" => {
                 let count = self.temp(jsast::num(0));
-                self.prelude.borrow_mut().push(jsast::if_else(
+                self.prelude.push(jsast::if_else(
                     jsast::binary(BinOp::StrictEq, value.clone(), zero.clone()),
                     vec![jsast::assign_stmt(
                         count.clone(),
@@ -1403,7 +1428,7 @@ impl Intrinsic<'_, '_> {
                 };
                 let out = self.temp(zero);
                 let index = self.temp(jsast::num(0));
-                self.prelude.borrow_mut().push(jsast::while_(
+                self.prelude.push(jsast::while_(
                     jsast::binary(BinOp::Lt, index.clone(), jsast::num(chunks as f64)),
                     vec![
                         jsast::assign_stmt(
@@ -1440,7 +1465,7 @@ impl Intrinsic<'_, '_> {
     // Floats
     // -----------------------------------------------------------------------------------------
 
-    fn float(&self, name: &str) -> Res<Option<Outcome>> {
+    fn float(&mut self, name: &str) -> Res<Option<Outcome>> {
         if name == "float_to_int_unchecked" {
             return self.float_to_int().map(Some);
         }
@@ -1448,30 +1473,32 @@ impl Intrinsic<'_, '_> {
             .strip_suffix("f32")
             .or_else(|| name.strip_suffix("f64"))
             .unwrap_or(name);
-        let math = |method: &str, arity: usize| -> Res<Expr> {
-            let args = (0..arity).map(|i| self.arg(i)).collect::<Res<Vec<_>>>()?;
+        let math = |this: &mut Self, method: &str, arity: usize| -> Res<Expr> {
+            let args = (0..arity).map(|i| this.arg(i)).collect::<Res<Vec<_>>>()?;
             Ok(jsast::call(jsast::member(jsast::id("Math"), method), args))
         };
-        let binary = |op: BinOp| -> Res<Expr> { Ok(jsast::binary(op, self.arg(0)?, self.arg(1)?)) };
+        let binary = |this: &mut Self, op: BinOp| -> Res<Expr> {
+            Ok(jsast::binary(op, this.arg(0)?, this.arg(1)?))
+        };
         let value = match base {
-            "sqrt" => math("sqrt", 1)?,
-            "sin" => math("sin", 1)?,
-            "cos" => math("cos", 1)?,
-            "exp" => math("exp", 1)?,
-            "log" => math("log", 1)?,
-            "log2" => math("log2", 1)?,
-            "log10" => math("log10", 1)?,
-            "floor" => math("floor", 1)?,
-            "ceil" => math("ceil", 1)?,
-            "trunc" => math("trunc", 1)?,
-            "fabs" => math("abs", 1)?,
-            "pow" | "powi" => math("pow", 2)?,
+            "sqrt" => math(self, "sqrt", 1)?,
+            "sin" => math(self, "sin", 1)?,
+            "cos" => math(self, "cos", 1)?,
+            "exp" => math(self, "exp", 1)?,
+            "log" => math(self, "log", 1)?,
+            "log2" => math(self, "log2", 1)?,
+            "log10" => math(self, "log10", 1)?,
+            "floor" => math(self, "floor", 1)?,
+            "ceil" => math(self, "ceil", 1)?,
+            "trunc" => math(self, "trunc", 1)?,
+            "fabs" => math(self, "abs", 1)?,
+            "pow" | "powi" => math(self, "pow", 2)?,
             "exp2" => jsast::call(
                 jsast::member(jsast::id("Math"), "pow"),
                 vec![jsast::num(2), self.arg(0)?],
             ),
-            "minimum" => math("min", 2)?,
-            "maximum" => math("max", 2)?,
+            "minimum" => math(self, "min", 2)?,
+            "maximum" => math(self, "max", 2)?,
             "minimum_number_nsz_" | "maximum_number_nsz_" => {
                 let (x, y) = (self.arg(0)?, self.arg(1)?);
                 let take_y = if base.starts_with("minimum") {
@@ -1484,7 +1511,8 @@ impl Intrinsic<'_, '_> {
             }
             // Rust rounds a tie away from zero; `Math.round` rounds it toward positive infinity.
             "round" => {
-                let x = self.temp(self.arg(0)?);
+                let arg0 = self.arg(0)?;
+                let x = self.temp(arg0);
                 let round = |value: Expr| {
                     jsast::call(jsast::member(jsast::id("Math"), "round"), vec![value])
                 };
@@ -1513,11 +1541,11 @@ impl Intrinsic<'_, '_> {
                 jsast::binary(BinOp::Mul, self.arg(0)?, self.arg(1)?),
                 self.arg(2)?,
             ),
-            "fadd_fast" | "fadd_algebraic" => binary(BinOp::Add)?,
-            "fsub_fast" | "fsub_algebraic" => binary(BinOp::Sub)?,
-            "fmul_fast" | "fmul_algebraic" => binary(BinOp::Mul)?,
-            "fdiv_fast" | "fdiv_algebraic" => binary(BinOp::Div)?,
-            "frem_fast" | "frem_algebraic" => binary(BinOp::Rem)?,
+            "fadd_fast" | "fadd_algebraic" => binary(self, BinOp::Add)?,
+            "fsub_fast" | "fsub_algebraic" => binary(self, BinOp::Sub)?,
+            "fmul_fast" | "fmul_algebraic" => binary(self, BinOp::Mul)?,
+            "fdiv_fast" | "fdiv_algebraic" => binary(self, BinOp::Div)?,
+            "frem_fast" | "frem_algebraic" => binary(self, BinOp::Rem)?,
             _ => return Ok(None),
         };
         let exact = matches!(
@@ -1541,7 +1569,7 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `float_to_int_unchecked`: the truncation toward zero, at the destination's width.
-    fn float_to_int(&self) -> Res<Outcome> {
+    fn float_to_int(&mut self) -> Res<Outcome> {
         let table = self.cx.table;
         let to_ty = self.ret_ty()?;
         let Some((signed, bits)) = table.int_info(to_ty) else {
@@ -1555,9 +1583,11 @@ impl Intrinsic<'_, '_> {
             vec![self.arg(0)?],
         );
         if let Some(signed) = super::i64_pair::i64_signedness(table, to_ty) {
-            let mut stmts = self.prelude.borrow_mut();
             return Ok(Outcome::Pair(super::i64_pair::float_to_i64_pair(
-                self.cx, &mut stmts, signed, truncated,
+                self.cx,
+                &mut self.prelude,
+                signed,
+                truncated,
             )));
         }
         let repr = table.int_repr(to_ty);
@@ -1569,8 +1599,9 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `round_ties_even`, the rounding a hardware `rint` does in the default mode.
-    fn round_ties_even(&self) -> Res<Outcome> {
-        let x = self.temp(self.arg(0)?);
+    fn round_ties_even(&mut self) -> Res<Outcome> {
+        let arg0 = self.arg(0)?;
+        let x = self.temp(arg0);
         let floor = self.temp(jsast::call(
             jsast::member(jsast::id("Math"), "floor"),
             vec![x.clone()],
@@ -1609,10 +1640,13 @@ impl Intrinsic<'_, '_> {
     // Pointers and slices
     // -----------------------------------------------------------------------------------------
 
-    fn pointer(&self, name: &str) -> Res<Option<Outcome>> {
-        let cx = self.cx;
+    fn pointer(&mut self, name: &str) -> Res<Option<Outcome>> {
         Ok(Some(match name {
-            "ptr_metadata" => Outcome::Value(cx.ptr_metadata(self.arg_ty(0)?, self.arg(0)?)?),
+            "ptr_metadata" => {
+                let arg_ty = self.arg_ty(0)?;
+                let arg = self.arg(0)?;
+                Outcome::Value(self.cx.ptr_metadata(arg_ty, arg)?)
+            }
             "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
                 Outcome::Value(self.read_via_copy()?)
             }
@@ -1639,31 +1673,31 @@ impl Intrinsic<'_, '_> {
                         )
                 );
                 let store_ty = if !is_rt_box
-                    && cx.table.crosses_transparent_union(pointee)
-                    && cx.table.is_indirect(cx.table.peeled(pointee))
+                    && self.cx.table.crosses_transparent_union(pointee)
+                    && self.cx.table.is_indirect(self.cx.table.peeled(pointee))
                 {
-                    cx.table.peeled(pointee)
+                    self.cx.table.peeled(pointee)
                 } else {
                     pointee
                 };
-                Outcome::Done(cx.deref_write(store_ty, pointer, value)?)
+                Outcome::Done(self.cx.deref_write(store_ty, pointer, value)?)
             }
             "typed_swap_nonoverlapping" => self.typed_swap()?,
             "aggregate_raw_ptr" => self.aggregate_raw_ptr()?,
             "slice_get_unchecked" => self.slice_get_unchecked()?,
             "transmute" | "transmute_unchecked" => {
                 let (from_ty, ret_ty, arg) = (self.arg_ty(0)?, self.ret_ty()?, self.arg(0)?);
-                if cx.table.peeled(from_ty) == cx.table.peeled(ret_ty)
-                    && value::pointee_of(cx.table, from_ty).is_none()
-                    && value::pointee_of(cx.table, ret_ty).is_none()
+                if self.cx.table.peeled(from_ty) == self.cx.table.peeled(ret_ty)
+                    && value::pointee_of(self.cx.table, from_ty).is_none()
+                    && value::pointee_of(self.cx.table, ret_ty).is_none()
                 {
                     Outcome::Value(arg)
                 } else if let Some(converted) =
-                    cx.try_transmute_byte_struct_ptr(from_ty, ret_ty, &arg)
+                    self.cx.try_transmute_byte_struct_ptr(from_ty, ret_ty, &arg)
                 {
                     Outcome::Value(converted)
                 } else {
-                    Outcome::Value(cx.transmute(from_ty, ret_ty, arg)?)
+                    Outcome::Value(self.cx.transmute(from_ty, ret_ty, arg)?)
                 }
             }
             "offset" | "arith_offset" => match self.pointee_of(0)? {
@@ -1671,16 +1705,17 @@ impl Intrinsic<'_, '_> {
                 Some(pointee) => {
                     let (pointer, count) = (self.arg(0)?, self.arg(1)?);
                     Outcome::Value(if name == "arith_offset" {
-                        cx.ptr_wrapping_add(pointee, pointer, count)
+                        self.cx.ptr_wrapping_add(pointee, pointer, count)
                     } else {
-                        cx.ptr_add(pointee, pointer, count)
+                        self.cx.ptr_add(pointee, pointer, count)
                     })
                 }
             },
             "ptr_offset_from" | "ptr_offset_from_unsigned" => match self.pointee_of(0)? {
                 None => self.not_a_pointer(name),
                 Some(pointee) => {
-                    Outcome::Value(cx.ptr_offset_from(pointee, self.arg(0)?, self.arg(1)?))
+                    let (lhs, rhs) = (self.arg(0)?, self.arg(1)?);
+                    Outcome::Value(self.cx.ptr_offset_from(pointee, lhs, rhs))
                 }
             },
             "copy" | "copy_nonoverlapping" => self.copy(name, name == "copy", false)?,
@@ -1689,12 +1724,10 @@ impl Intrinsic<'_, '_> {
             }
             "write_bytes" | "volatile_set_memory" => match self.pointee_of(0)? {
                 None => self.not_a_pointer(name),
-                Some(pointee) => Outcome::Done(self.write_bytes(
-                    pointee,
-                    self.arg(0)?,
-                    self.arg(1)?,
-                    self.arg(2)?,
-                )),
+                Some(pointee) => {
+                    let (dst, byte, count) = (self.arg(0)?, self.arg(1)?, self.arg(2)?);
+                    Outcome::Done(self.write_bytes(pointee, dst, byte, count))
+                }
             },
             "compare_bytes" => Outcome::Value(jsast::rt_call(
                 "compare_bytes",
@@ -1712,37 +1745,42 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `read_via_copy(p)`: a **copy** of the pointee that shares nothing with it.
-    fn read_via_copy(&self) -> Res<Expr> {
-        let cx = self.cx;
+    fn read_via_copy(&mut self) -> Res<Expr> {
         let pointee = self.type_at(0)?;
-        let read = if self
+        let is_direct = self
             .args
             .first()
-            .is_some_and(|v| cx.is_direct_ref_copy_cast(*v))
-        {
-            self.arg(0)?
+            .is_some_and(|v| self.cx.is_direct_ref_copy_cast(*v));
+        let ptr = self.arg(0)?;
+        let read = if is_direct {
+            ptr
         } else {
-            cx.deref_read(pointee, self.arg(0)?)
+            self.cx.deref_read(pointee, ptr)
         };
-        Ok(if cx.table.needs_clone(pointee) {
-            value::clone_expr_with(cx.table, cx.interns, pointee, read, cx.nested_clone)
+        Ok(if self.cx.table.needs_clone(pointee) {
+            value::clone_expr_with(
+                self.cx.table,
+                self.cx.interns,
+                pointee,
+                read,
+                self.cx.nested_clone,
+            )
         } else {
             read
         })
     }
 
     /// `typed_swap_nonoverlapping(x, y)`: exchange the two pointees.
-    fn typed_swap(&self) -> Res<Outcome> {
-        let cx = self.cx;
+    fn typed_swap(&mut self) -> Res<Outcome> {
         let pointee = self.type_at(0)?;
         let x_direct = self
             .args
             .first()
-            .is_some_and(|v| cx.is_direct_ref_copy_cast(*v));
+            .is_some_and(|v| self.cx.is_direct_ref_copy_cast(*v));
         let y_direct = self
             .args
             .get(1)
-            .is_some_and(|v| cx.is_direct_ref_copy_cast(*v));
+            .is_some_and(|v| self.cx.is_direct_ref_copy_cast(*v));
         let (mut x, mut y) = (self.arg(0)?, self.arg(1)?);
         if x_direct && !matches!(x, Expr::Ident(_)) {
             x = self.temp(x);
@@ -1753,10 +1791,16 @@ impl Intrinsic<'_, '_> {
         let read = if x_direct {
             x.clone()
         } else {
-            cx.deref_read(pointee, x.clone())
+            self.cx.deref_read(pointee, x.clone())
         };
-        let copy = if cx.table.needs_clone(pointee) {
-            value::clone_expr_with(cx.table, cx.interns, pointee, read, cx.nested_clone)
+        let copy = if self.cx.table.needs_clone(pointee) {
+            value::clone_expr_with(
+                self.cx.table,
+                self.cx.interns,
+                pointee,
+                read,
+                self.cx.nested_clone,
+            )
         } else {
             read
         };
@@ -1764,23 +1808,23 @@ impl Intrinsic<'_, '_> {
         let y_val = if y_direct {
             y.clone()
         } else {
-            cx.deref_read(pointee, y.clone())
+            self.cx.deref_read(pointee, y.clone())
         };
         let mut statements = if x_direct {
-            cx.write_indirect(pointee, x, y_val)?
+            self.cx.write_indirect(pointee, x, y_val)?
         } else {
-            cx.deref_write(pointee, x, y_val)?
+            self.cx.deref_write(pointee, x, y_val)?
         };
         statements.extend(if y_direct {
-            cx.write_indirect(pointee, y, saved)?
+            self.cx.write_indirect(pointee, y, saved)?
         } else {
-            cx.deref_write(pointee, y, saved)?
+            self.cx.deref_write(pointee, y, saved)?
         });
         Ok(Outcome::Done(statements))
     }
 
     /// `copy` and `copy_nonoverlapping`, and their volatile spellings.
-    fn copy(&self, name: &str, overlapping: bool, volatile: bool) -> Res<Outcome> {
+    fn copy(&mut self, name: &str, overlapping: bool, volatile: bool) -> Res<Outcome> {
         let (source, target) = if volatile { (1, 0) } else { (0, 1) };
         let Some(pointee) = self.pointee_of(source)? else {
             return Ok(self.not_a_pointer(name));
@@ -1833,11 +1877,12 @@ impl Intrinsic<'_, '_> {
         {
             return self.inline_ta_copy_nonoverlapping(dst, src);
         }
+        let count = self.arg(2)?;
         Ok(Outcome::Done(self.cx.ptr_copy(
             pointee,
             dst,
             src,
-            self.arg(2)?,
+            count,
             overlapping,
             count_is_one,
         )))
@@ -1852,13 +1897,12 @@ impl Intrinsic<'_, '_> {
         target: usize,
         pointee: TypeId,
     ) -> bool {
-        let cx = self.cx;
-        let table = cx.table;
-        let heap = cx.heap();
+        let table = self.cx.table;
+        let heap = self.cx.heap();
         if !(heap.typed_heap_enabled
             && !heap.non_rc_raw_alloc_reachable
-            && !cx.byte_views.raw_byte_derefs
-            && cx.byte_views.elide_scale_scalar)
+            && !self.cx.byte_views.raw_byte_derefs
+            && self.cx.byte_views.elide_scale_scalar)
         {
             return false;
         }
@@ -1882,13 +1926,12 @@ impl Intrinsic<'_, '_> {
             && table.pointer_form(dst_ty) == Some(rcgjs_object::jir::types::PointerForm::Slot)
     }
 
-    fn inline_ta_copy_nonoverlapping(&self, dst: Expr, src: Expr) -> Res<Outcome> {
+    fn inline_ta_copy_nonoverlapping(&mut self, dst: Expr, src: Expr) -> Res<Outcome> {
         let const_count = self.constant_u32(2);
         if const_count == Some(0) {
             return Ok(Outcome::Done(Vec::new()));
         }
         let count = self.arg(2)?;
-        let cx = self.cx;
         let is_zero = |e: &Expr| {
             matches!(e, Expr::Num(n) if *n == 0.0) || matches!(e, Expr::RawNum(s) if s == "0")
         };
@@ -1899,49 +1942,50 @@ impl Intrinsic<'_, '_> {
             )
         };
         let mut body = Vec::new();
-        let extract_slot = |expr: Expr, body: &mut Vec<Stmt>| -> (Expr, Expr, Expr) {
-            if let Some((b_raw, o_raw)) = unwrap_safe_slot(&expr) {
-                let b = if matches!(b_raw, Expr::Ident(_)) {
-                    b_raw
+        let extract_slot =
+            |cx: &mut JsCx<'_>, expr: Expr, body: &mut Vec<Stmt>| -> (Expr, Expr, Expr) {
+                if let Some((b_raw, o_raw)) = unwrap_safe_slot(&expr) {
+                    let b = if matches!(b_raw, Expr::Ident(_)) {
+                        b_raw
+                    } else {
+                        let (bind, id) = cx.temp(b_raw);
+                        body.push(bind);
+                        id
+                    };
+                    let o = if is_atom(&o_raw) {
+                        o_raw
+                    } else {
+                        let (bind, id) = cx.temp(o_raw);
+                        body.push(bind);
+                        id
+                    };
+                    let fallback = ptr::slot(b.clone(), o.clone());
+                    (b, o, fallback)
                 } else {
-                    let (bind, id) = cx.temp(b_raw);
-                    body.push(bind);
-                    id
-                };
-                let o = if is_atom(&o_raw) {
-                    o_raw
-                } else {
-                    let (bind, id) = cx.temp(o_raw);
-                    body.push(bind);
-                    id
-                };
-                let fallback = ptr::slot(b.clone(), o.clone());
-                (b, o, fallback)
-            } else {
-                let slot = if matches!(expr, Expr::Ident(_)) {
-                    expr
-                } else {
-                    let (bind, id) = cx.temp(expr);
-                    body.push(bind);
-                    id
-                };
-                let (b_bind, b) = cx.temp(jsast::member(slot.clone(), ptr::BUF));
-                let (o_bind, o) = cx.temp(jsast::member(slot.clone(), ptr::OFF));
-                body.push(b_bind);
-                body.push(o_bind);
-                (b, o, slot)
-            }
-        };
+                    let slot = if matches!(expr, Expr::Ident(_)) {
+                        expr
+                    } else {
+                        let (bind, id) = cx.temp(expr);
+                        body.push(bind);
+                        id
+                    };
+                    let (b_bind, b) = cx.temp(jsast::member(slot.clone(), ptr::BUF));
+                    let (o_bind, o) = cx.temp(jsast::member(slot.clone(), ptr::OFF));
+                    body.push(b_bind);
+                    body.push(o_bind);
+                    (b, o, slot)
+                }
+            };
 
-        let (db, doff, dst_fallback) = extract_slot(dst, &mut body);
-        let (sb, soff, src_fallback) = extract_slot(src, &mut body);
+        let (db, doff, dst_fallback) = extract_slot(self.cx, dst, &mut body);
+        let (sb, soff, src_fallback) = extract_slot(self.cx, src, &mut body);
         let n = if is_atom(&count) {
             count
         } else {
             self.temp(count)
         };
 
-        let build_loop = || -> Vec<Stmt> {
+        let build_loop = |cx: &mut JsCx<'_>| -> Vec<Stmt> {
             let (bind_i, idx) = cx.temp(jsast::num(0));
             let d_idx = if is_zero(&doff) {
                 idx.clone()
@@ -2011,11 +2055,11 @@ impl Intrinsic<'_, '_> {
         );
 
         let fast_branch = match const_count {
-            Some(c) if c <= 32 => build_loop(),
+            Some(c) if c <= 32 => build_loop(self.cx),
             Some(_) => vec![build_bulk_set()],
             None => vec![jsast::if_else(
                 jsast::binary(BinOp::Le, n.clone(), jsast::num(32)),
-                build_loop(),
+                build_loop(self.cx),
                 vec![build_bulk_set()],
             )],
         };
@@ -2036,7 +2080,7 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `write_bytes` (`ptr.rs::write_bytes`).
-    fn write_bytes(&self, pointee: TypeId, dst: Expr, byte: Expr, count: Expr) -> Vec<Stmt> {
+    fn write_bytes(&mut self, pointee: TypeId, dst: Expr, byte: Expr, count: Expr) -> Vec<Stmt> {
         let table = self.cx.table;
         if table.is_zst(pointee) {
             return Vec::new();
@@ -2070,7 +2114,7 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `raw_eq(a, b)`: whether the two pointees have the same bytes.
-    fn raw_eq(&self) -> Res<Outcome> {
+    fn raw_eq(&mut self) -> Res<Outcome> {
         let table = self.cx.table;
         let pointee = self.type_at(0)?;
         if table.is_zst(pointee) {
@@ -2079,7 +2123,8 @@ impl Intrinsic<'_, '_> {
         // A reference to an array is the array itself, and `every` names each element once.
         if let Some(TypeKind::Array { element, .. }) = value::kind(table, table.peeled(pointee)) {
             if value::compares_by_value(table, *element) {
-                let rhs = self.temp(self.arg(1)?);
+                let arg1 = self.arg(1)?;
+                let rhs = self.temp(arg1);
                 let same = jsast::binary(
                     BinOp::StrictEq,
                     jsast::id(RAW_EQ_ELEMENT),
@@ -2096,7 +2141,9 @@ impl Intrinsic<'_, '_> {
             }
         }
         if value::compares_by_value(table, pointee) {
-            let (lhs, rhs) = (self.temp(self.arg(0)?), self.temp(self.arg(1)?));
+            let (a0, a1) = (self.arg(0)?, self.arg(1)?);
+            let lhs = self.temp(a0);
+            let rhs = self.temp(a1);
             return Ok(Outcome::Value(jsast::binary(
                 BinOp::StrictEq,
                 ptr::slot_element(lhs),
@@ -2113,10 +2160,15 @@ impl Intrinsic<'_, '_> {
             },
         ) {
             let (lhs_val, rhs_val) = if value::is_slot(table, self.arg_ty(0)?) {
-                let (lhs, rhs) = (self.temp(self.arg(0)?), self.temp(self.arg(1)?));
+                let (a0, a1) = (self.arg(0)?, self.arg(1)?);
+                let lhs = self.temp(a0);
+                let rhs = self.temp(a1);
                 (ptr::slot_element(lhs), ptr::slot_element(rhs))
             } else {
-                (self.temp(self.arg(0)?), self.temp(self.arg(1)?))
+                let (a0, a1) = (self.arg(0)?, self.arg(1)?);
+                let lhs = self.temp(a0);
+                let rhs = self.temp(a1);
+                (lhs, rhs)
             };
             return Ok(Outcome::Value(super::pod_codec::emit_pod_raw_eq(
                 self.cx, &node, lhs_val, rhs_val,
@@ -2130,7 +2182,7 @@ impl Intrinsic<'_, '_> {
     }
 
     /// `aggregate_raw_ptr(data, meta)`: a pointer built from its two halves.
-    fn aggregate_raw_ptr(&self) -> Res<Outcome> {
+    fn aggregate_raw_ptr(&mut self) -> Res<Outcome> {
         let pointer_ty = self.ret_ty()?;
         let Some(pointee) = value::pointee_of(self.cx.table, pointer_ty) else {
             return Ok(self.unsupported("`aggregate_raw_ptr` did not return a pointer".to_owned()));
@@ -2144,17 +2196,21 @@ impl Intrinsic<'_, '_> {
                 vec![self.arg(0)?, self.arg(1)?],
             )));
         }
+        let fat_str = self.cx.is_fat_str_ptr(pointer_ty);
+        let data_ty = self.arg_ty(0)?;
+        let data = self.arg(0)?;
+        let meta = self.arg(1)?;
         Ok(Outcome::Value(self.cx.build_fat(
             pointee,
-            self.cx.is_fat_str_ptr(pointer_ty),
-            Some(self.arg_ty(0)?),
-            self.arg(0)?,
-            self.arg(1)?,
+            fat_str,
+            Some(data_ty),
+            data,
+            meta,
         )?))
     }
 
     /// `slice_get_unchecked(slice, index)`: a pointer to one element of a slice.
-    fn slice_get_unchecked(&self) -> Res<Outcome> {
+    fn slice_get_unchecked(&mut self) -> Res<Outcome> {
         let table = self.cx.table;
         let slice_ty = self.arg_ty(0)?;
         let Some(pointee) = value::pointee_of(table, slice_ty) else {
@@ -2188,7 +2244,7 @@ impl Intrinsic<'_, '_> {
     // -----------------------------------------------------------------------------------------
 
     /// Atomics, lowered as the plain operations they are on a single threaded runtime.
-    fn atomic(&self, name: &str) -> Res<Option<Outcome>> {
+    fn atomic(&mut self, name: &str) -> Res<Option<Outcome>> {
         let Some(mut name) = name.strip_prefix("atomic_") else {
             return Ok(None);
         };
@@ -2209,39 +2265,45 @@ impl Intrinsic<'_, '_> {
         {
             return Ok(None);
         }
-        let cx = self.cx;
         let pointee = self.type_at(0)?;
-        let pointer = self.temp(self.arg(0)?);
+        let ptr_arg = self.arg(0)?;
+        let pointer = self.temp(ptr_arg);
 
         if read_modify_write {
-            let old = self.temp(cx.deref_read(pointee, pointer.clone()));
+            let read = self.cx.deref_read(pointee, pointer.clone());
+            let old = self.temp(read);
             let updated = match self.atomic_update(name, pointee, old.clone())? {
                 Ok(updated) => updated,
                 Err(outcome) => return Ok(Some(outcome)),
             };
-            self.prelude
-                .borrow_mut()
-                .extend(cx.deref_write(pointee, pointer, updated)?);
+            let write = self.cx.deref_write(pointee, pointer, updated)?;
+            self.prelude.extend(write);
             return Ok(Some(Outcome::Value(old)));
         }
 
         Ok(Some(match name {
-            "load" => Outcome::Value(cx.deref_read(pointee, pointer)),
-            "store" => Outcome::Done(cx.deref_write(pointee, pointer, self.arg(1)?)?),
+            "load" => Outcome::Value(self.cx.deref_read(pointee, pointer)),
+            "store" => {
+                let val = self.arg(1)?;
+                Outcome::Done(self.cx.deref_write(pointee, pointer, val)?)
+            }
             "xchg" => {
-                let old = self.temp(cx.deref_read(pointee, pointer.clone()));
-                self.prelude
-                    .borrow_mut()
-                    .extend(cx.deref_write(pointee, pointer, self.arg(1)?)?);
+                let read = self.cx.deref_read(pointee, pointer.clone());
+                let old = self.temp(read);
+                let val = self.arg(1)?;
+                let write = self.cx.deref_write(pointee, pointer, val)?;
+                self.prelude.extend(write);
                 Outcome::Value(old)
             }
             // Returns `(old, succeeded)`, which is a two element JS array.
             _ => {
-                let old = self.temp(cx.deref_read(pointee, pointer.clone()));
-                let matched = if value::is_raw(cx.table, pointee) {
-                    cx.ptr_eq(pointee, old.clone(), self.arg(1)?)
-                } else if value::compares_by_value(cx.table, pointee) {
-                    jsast::binary(BinOp::StrictEq, old.clone(), self.arg(1)?)
+                let read = self.cx.deref_read(pointee, pointer.clone());
+                let old = self.temp(read);
+                let expected = self.arg(1)?;
+                let matched = if value::is_raw(self.cx.table, pointee) {
+                    self.cx.ptr_eq(pointee, old.clone(), expected)
+                } else if value::compares_by_value(self.cx.table, pointee) {
+                    jsast::binary(BinOp::StrictEq, old.clone(), expected)
                 } else {
                     return Ok(Some(
                         self.unsupported(
@@ -2252,17 +2314,21 @@ impl Intrinsic<'_, '_> {
                     ));
                 };
                 let matched = self.temp(matched);
-                let write = cx.deref_write(pointee, pointer, self.arg(2)?)?;
-                self.prelude
-                    .borrow_mut()
-                    .push(jsast::if_(matched.clone(), write));
+                let new_val = self.arg(2)?;
+                let write = self.cx.deref_write(pointee, pointer, new_val)?;
+                self.prelude.push(jsast::if_(matched.clone(), write));
                 Outcome::Value(jsast::array(vec![old, matched]))
             }
         }))
     }
 
     /// The new value a read-modify-write atomic stores, given the old one.
-    fn atomic_update(&self, name: &str, pointee: TypeId, old: Expr) -> Res<Result<Expr, Outcome>> {
+    fn atomic_update(
+        &mut self,
+        name: &str,
+        pointee: TypeId,
+        old: Expr,
+    ) -> Res<Result<Expr, Outcome>> {
         let table = self.cx.table;
         let operand = self.arg(1)?;
         if matches!(name, "max" | "min" | "umax" | "umin") {
@@ -2300,7 +2366,7 @@ impl Intrinsic<'_, '_> {
     // -----------------------------------------------------------------------------------------
 
     /// One argument.
-    fn arg(&self, index: usize) -> Res<Expr> {
+    fn arg(&mut self, index: usize) -> Res<Expr> {
         if let Some(value) = self.captured.as_ref().and_then(|args| args.get(index)) {
             return Ok(value.clone());
         }
@@ -2368,16 +2434,16 @@ impl Intrinsic<'_, '_> {
         Ok(value::pointee_of(self.cx.table, self.arg_ty(index)?))
     }
 
-    fn not_a_pointer(&self, name: &str) -> Outcome {
+    fn not_a_pointer(&mut self, name: &str) -> Outcome {
         self.unsupported(format!(
             "`{name}` was called on a value that is not a pointer"
         ))
     }
 
     /// Evaluates `value` into a hoisted temporary, and returns the expression that reads it.
-    fn temp(&self, value: Expr) -> Expr {
+    fn temp(&mut self, value: Expr) -> Expr {
         let (statement, name) = self.cx.temp(value);
-        self.prelude.borrow_mut().push(statement);
+        self.prelude.push(statement);
         name
     }
 
@@ -2390,7 +2456,7 @@ impl Intrinsic<'_, '_> {
 
     /// Records an intrinsic this backend cannot lower, exactly as v1 does: the zombie stands in
     /// for the value, so the call site is still a complete lowering.
-    fn unsupported(&self, message: String) -> Outcome {
+    fn unsupported(&mut self, message: String) -> Outcome {
         Outcome::Value(self.cx.zombie(message))
     }
 }

@@ -1,12 +1,12 @@
 //! The JIR-S interpreter: evaluates a [`Body`] with every local a heap object.
 
-use crate::jir::interns::Interns;
-use crate::jir::semantic::{
+use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::semantic::{
     AggregateKind, AssertMessage, BlockId, Body, BodyKind, Call, Callee, Constant, DirectItemRef,
     LocalId, LocalRole, Operand, OperandKind, Place, Projection, Rvalue, StatementKind, Terminator,
     TypeId,
 };
-use crate::jir::types::TypeTable;
+use rcgjs_object::jir::types::TypeTable;
 
 use super::eval;
 use super::heap::{fresh_aggregate, Heap, Navigated, PathStep, PlaceRef};
@@ -199,7 +199,7 @@ impl<'a> SemanticInterpreter<'a> {
                 .map(|s| Value::Str(s.to_owned()))
                 .ok_or(Trap::Malformed("string constant names a missing string")),
             Constant::Pointer { target, .. } => match target {
-                crate::jir::semantic::GlobalReference::Function { link_name, .. } => {
+                rcgjs_object::jir::semantic::GlobalReference::Function { link_name, .. } => {
                     Ok(Value::Fn(*link_name))
                 }
                 _ => Err(Trap::Unsupported("pointer constant to a static or type")),
@@ -447,7 +447,7 @@ impl<'a> SemanticInterpreter<'a> {
                     ..
                 } => {
                     let value = self.read_place(place).unwrap_or(Value::Undef);
-                    if !matches!(glue, crate::jir::semantic::DropGlue::None) {
+                    if !matches!(glue, rcgjs_object::jir::semantic::DropGlue::None) {
                         self.trace.push(Event::Drop {
                             ty: place.ty,
                             value: value.clone(),

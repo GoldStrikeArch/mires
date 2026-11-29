@@ -6,14 +6,15 @@
 //! evaluates each query for every type a body mentions and stores the answers. The queries are
 //! kept as helpers on [`TypeTable`] so consumer code reads like v1's.
 //!
-//! The table is crate-scope (one per object, section S1) and sorted by [`TypeId`], which is the
-//! stable `type_id_hash` rustc assigns a monomorphic type. Every `TypeId` a body mentions must
-//! resolve in the table; [`TypeTable::verify`] checks the table's own references and
+//! The table is crate-scope (one per object, section S1) and serialized sorted by [`TypeId`],
+//! which is the stable `type_id_hash` rustc assigns a monomorphic type. Every `TypeId` a body
+//! mentions must resolve in the table; [`TypeTable::verify`] checks the table's own references and
 //! `Body::verify` the body's.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeSeq;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::interns::{SigId, StrId};
 use super::semantic::DefinitionId;
@@ -646,39 +647,63 @@ impl SigTable {
     }
 }
 
-/// The type table: every descriptor of one object, sorted by id.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(from = "Vec<TypeDescriptor>", into = "Vec<TypeDescriptor>")]
+/// The type table: every descriptor of one object, keyed by [`TypeId`].
+///
+/// Entries are stored append-only in memory with an O(1) hash lookup (`by_id`) and sorted by
+/// [`TypeId`] on serialization so object files remain canonical without paying O(N) shifts per
+/// insert/remove or cloning descriptors during serialization.
+#[derive(Clone, Debug, Default)]
 pub struct TypeTable {
-    /// Strictly sorted by `id`.
-    descriptors: Vec<TypeDescriptor>,
-    index: BTreeMap<TypeId, u32>,
+    entries: Vec<TypeDescriptor>,
+    by_id: HashMap<TypeId, usize>,
     /// Link-time private module-scope sentinel binding (`const $sn = {};`) used by
     /// [`EnumRepr::SentinelNiche`], never serialized in `.o` files.
     sentinel_none: Option<String>,
 }
 
-impl From<Vec<TypeDescriptor>> for TypeTable {
-    /// Sorts and dedups (first occurrence wins), so a table built in any order is canonical.
-    fn from(mut descriptors: Vec<TypeDescriptor>) -> Self {
-        descriptors.sort_by_key(|descriptor| descriptor.id);
-        descriptors.dedup_by_key(|descriptor| descriptor.id);
-        let index = descriptors
-            .iter()
-            .enumerate()
-            .map(|(position, descriptor)| (descriptor.id, position as u32))
-            .collect();
-        Self {
-            descriptors,
-            index,
-            sentinel_none: None,
+impl PartialEq for TypeTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len()
+            && self.by_id.len() == other.by_id.len()
+            && self.sentinel_none == other.sentinel_none
+            && self
+                .by_id
+                .iter()
+                .all(|(id, &idx)| other.get(*id) == Some(&self.entries[idx]))
+    }
+}
+
+impl Eq for TypeTable {}
+
+impl Serialize for TypeTable {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut refs: Vec<&TypeDescriptor> = self.entries.iter().collect();
+        refs.sort_by_key(|descriptor| descriptor.id);
+        let mut seq = serializer.serialize_seq(Some(refs.len()))?;
+        for descriptor in refs {
+            seq.serialize_element(descriptor)?;
         }
+        seq.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TypeTable {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Vec::<TypeDescriptor>::deserialize(deserializer).map(Self::from_vec)
+    }
+}
+
+impl From<Vec<TypeDescriptor>> for TypeTable {
+    /// Builds a table in O(N), deduplicating by id (first occurrence wins).
+    fn from(descriptors: Vec<TypeDescriptor>) -> Self {
+        Self::from_vec(descriptors)
     }
 }
 
 impl From<TypeTable> for Vec<TypeDescriptor> {
-    fn from(table: TypeTable) -> Self {
-        table.descriptors
+    fn from(mut table: TypeTable) -> Self {
+        table.entries.sort_by_key(|descriptor| descriptor.id);
+        table.entries
     }
 }
 
@@ -698,19 +723,40 @@ impl TypeTable {
         Self::default()
     }
 
+    /// Builds a table from `entries` in O(N), keeping the first occurrence of each [`TypeId`].
+    ///
+    /// Preserves the input order of unique entries, so deserializing a canonically sorted table
+    /// keeps its sorted order without re-sorting.
+    pub fn from_vec(mut entries: Vec<TypeDescriptor>) -> Self {
+        let mut by_id = HashMap::with_capacity(entries.len());
+        let mut write = 0usize;
+        for read in 0..entries.len() {
+            let id = entries[read].id;
+            if let std::collections::hash_map::Entry::Vacant(slot) = by_id.entry(id) {
+                slot.insert(write);
+                if write != read {
+                    entries.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        entries.truncate(write);
+        Self {
+            entries,
+            by_id,
+            sentinel_none: None,
+        }
+    }
+
     /// Inserts `descriptor` unless its id is present. Returns whether it was inserted.
     pub fn insert(&mut self, descriptor: TypeDescriptor) -> bool {
-        if self.index.contains_key(&descriptor.id) {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.by_id.entry(descriptor.id)
+        else {
             return false;
-        }
-        let position = self
-            .descriptors
-            .partition_point(|candidate| candidate.id < descriptor.id);
-        self.descriptors.insert(position, descriptor);
-        // Every descriptor after the insertion point moved by one.
-        for (position, descriptor) in self.descriptors.iter().enumerate().skip(position) {
-            self.index.insert(descriptor.id, position as u32);
-        }
+        };
+        let index = self.entries.len();
+        self.entries.push(descriptor);
+        slot.insert(index);
         true
     }
 
@@ -719,10 +765,12 @@ impl TypeTable {
     /// The encoder inserts an opaque placeholder before walking a recursive type and replaces it
     /// with the finished descriptor afterwards.
     pub fn replace(&mut self, descriptor: TypeDescriptor) {
-        match self.index.get(&descriptor.id) {
-            Some(position) => self.descriptors[*position as usize] = descriptor,
+        match self.by_id.get(&descriptor.id) {
+            Some(&index) => self.entries[index] = descriptor,
             None => {
-                self.insert(descriptor);
+                let index = self.entries.len();
+                self.by_id.insert(descriptor.id, index);
+                self.entries.push(descriptor);
             }
         }
     }
@@ -732,53 +780,50 @@ impl TypeTable {
     /// The encoder rolls back the descriptors one failed item inserted, so a placeholder it left
     /// behind never masquerades as a finished descriptor for the next item.
     pub fn remove(&mut self, id: TypeId) -> bool {
-        let Some(position) = self.index.remove(&id) else {
+        let Some(index) = self.by_id.remove(&id) else {
             return false;
         };
-        let position = position as usize;
-        self.descriptors.remove(position);
-        for (position, descriptor) in self.descriptors.iter().enumerate().skip(position) {
-            self.index.insert(descriptor.id, position as u32);
+        self.entries.swap_remove(index);
+        if let Some(moved) = self.entries.get(index) {
+            self.by_id.insert(moved.id, index);
         }
         true
     }
 
     pub fn len(&self) -> usize {
-        self.descriptors.len()
+        self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.descriptors.is_empty()
+        self.entries.is_empty()
     }
 
-    /// The descriptors, sorted by id.
+    /// The stored descriptors (sorted by id when read back from a serialized object).
     pub fn descriptors(&self) -> &[TypeDescriptor] {
-        &self.descriptors
+        &self.entries
     }
 
     /// Mutable access to descriptors for link-time representation specialization.
     pub fn descriptors_mut(&mut self) -> &mut [TypeDescriptor] {
-        &mut self.descriptors
+        &mut self.entries
     }
 
     pub fn ids(&self) -> impl Iterator<Item = TypeId> + '_ {
-        self.descriptors.iter().map(|descriptor| descriptor.id)
+        self.entries.iter().map(|descriptor| descriptor.id)
     }
 
     pub fn contains(&self, id: TypeId) -> bool {
-        self.index.contains_key(&id)
+        self.by_id.contains_key(&id)
     }
 
     pub fn get(&self, id: TypeId) -> Option<&TypeDescriptor> {
-        self.index
-            .get(&id)
-            .map(|position| &self.descriptors[*position as usize])
+        self.by_id.get(&id).map(|&index| &self.entries[index])
     }
 
     /// Mutable lookup by type id for link-time representation specialization.
     pub fn get_mut(&mut self, id: TypeId) -> Option<&mut TypeDescriptor> {
-        let position = *self.index.get(&id)?;
-        Some(&mut self.descriptors[position as usize])
+        let index = *self.by_id.get(&id)?;
+        Some(&mut self.entries[index])
     }
 
     /// The descriptor of `id`, or a verify error naming `context`.
@@ -1109,18 +1154,16 @@ impl TypeTable {
             .map(|position| position as u32)
     }
 
-    /// Checks the table's own invariants: strictly sorted unique ids, every referenced type
-    /// present, coroutine `states`/`variants` agreement, and enum tag consistency.
+    /// Checks the table's own invariants: unique ids consistent with the lookup index, every
+    /// referenced type present, coroutine `states`/`variants` agreement, and enum tag consistency.
     pub fn verify(&self) -> Result<(), VerifyError> {
-        let mut previous = None;
-        for (position, descriptor) in self.descriptors.iter().enumerate() {
-            if previous.is_some_and(|id| id >= descriptor.id) {
-                return Err(VerifyError::new(
-                    "late-IR type definitions are not strictly sorted",
-                ));
-            }
-            previous = Some(descriptor.id);
-            if self.index.get(&descriptor.id) != Some(&(position as u32)) {
+        if self.by_id.len() != self.entries.len() {
+            return Err(VerifyError::new(
+                "type table index length does not match descriptor count",
+            ));
+        }
+        for (position, descriptor) in self.entries.iter().enumerate() {
+            if self.by_id.get(&descriptor.id) != Some(&position) {
                 return Err(VerifyError::new(format!(
                     "type table index for {:032x} does not match its position",
                     descriptor.id.0
@@ -1501,5 +1544,66 @@ mod tests {
             with_args.push(id)
         });
         assert_eq!(with_args, vec![TypeId(6), TypeId(2), TypeId(1)]);
+    }
+
+    #[test]
+    fn type_table_insert_remove_replace_and_canonical_wire_bytes() {
+        let d1 = descriptor(1, TypeKind::Bool, 1);
+        let d2 = descriptor(2, TypeKind::Char, 2);
+        let d3 = descriptor(3, TypeKind::Never, 3);
+        let d4 = descriptor(4, TypeKind::Str, 4);
+
+        let mut forward = TypeTable::new();
+        for d in [&d1, &d2, &d3, &d4] {
+            assert!(forward.insert(d.clone()));
+        }
+        assert!(!forward.insert(d2.clone()));
+
+        let mut reversed = TypeTable::new();
+        for d in [&d4, &d3, &d2, &d1] {
+            assert!(reversed.insert(d.clone()));
+        }
+        assert_eq!(forward, reversed);
+        forward.verify().expect("forward verifies");
+        reversed.verify().expect("reversed verifies");
+
+        // Serialization produces identical sorted wire bytes regardless of insertion order.
+        let bytes_fwd = postcard::to_allocvec(&forward).expect("serialize forward");
+        let bytes_rev = postcard::to_allocvec(&reversed).expect("serialize reversed");
+        assert_eq!(bytes_fwd, bytes_rev);
+
+        let decoded: TypeTable = postcard::from_bytes(&bytes_rev).expect("deserialize");
+        assert_eq!(decoded, forward);
+        assert_eq!(
+            decoded.ids().collect::<Vec<_>>(),
+            vec![TypeId(1), TypeId(2), TypeId(3), TypeId(4)]
+        );
+
+        // Removing first, middle, last, and absent ids keeps index & entries consistent.
+        assert!(!reversed.remove(TypeId(99)));
+        assert!(reversed.remove(TypeId(4))); // index 0 -> swaps with last
+        assert!(reversed.remove(TypeId(2))); // middle
+        assert!(reversed.remove(TypeId(1))); // last
+        assert_eq!(reversed.len(), 1);
+        assert_eq!(reversed.get(TypeId(3)), Some(&d3));
+        assert_eq!(reversed.get(TypeId(4)), None);
+        reversed.verify().expect("after removes");
+
+        // Replace updates existing or inserts missing.
+        let mut d3_updated = d3.clone();
+        d3_updated.kind = TypeKind::Opaque;
+        reversed.replace(d3_updated.clone());
+        assert_eq!(reversed.get(TypeId(3)), Some(&d3_updated));
+        reversed.replace(d1.clone());
+        assert_eq!(reversed.len(), 2);
+        assert_eq!(reversed.get(TypeId(1)), Some(&d1));
+        reversed.verify().expect("after replace");
+
+        // `from_vec` deduplicates keeping first occurrence.
+        let deduped = TypeTable::from_vec(vec![d3.clone(), d1.clone(), d3_updated]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped.get(TypeId(3)), Some(&d3));
+        assert_eq!(deduped.get(TypeId(1)), Some(&d1));
+        deduped.verify().expect("deduped verifies");
     }
 }

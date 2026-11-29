@@ -120,13 +120,13 @@ pub fn is_trivial(expr: &Expr) -> bool {
 }
 
 /// Captures `expr` into a `$tN` temporary in `stmts` unless it is already trivial.
-pub fn materialize(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr {
+pub fn materialize(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr {
     cx.bind_atom(expr, stmts)
 }
 
 /// Materializes `(lo, hi)` only when either lane is non-trivial.
 pub fn materialize_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     (lo, hi): (Expr, Expr),
 ) -> (Expr, Expr) {
@@ -165,7 +165,7 @@ pub fn unpack_bigint_exprs(src: Expr) -> (Expr, Expr) {
     reason = "i64 pair unpacking helper retained for lowering tests and extensions"
 )]
 pub fn emit_unpack_bigint(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     src: Expr,
     dst_lo: &str,
@@ -180,7 +180,7 @@ pub fn emit_unpack_bigint(
 /// Assigns `(lo, hi)` into `(dst_lo, dst_hi)` without clobbering either lane if the other lane's
 /// expression reads it (for example in-place `x = x + y` or `x = x.rotate_left(k)`).
 pub fn emit_assign_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     dst_lo: &str,
     dst_hi: &str,
@@ -220,7 +220,7 @@ fn bool_to_i32(cx: &JsCx<'_>, cond: Expr) -> Expr {
 
 /// Computes `(lo, hi)` for `Add`, emitting statements into `stmts` and returning the two `Expr`s.
 pub fn add_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     (al, ah): (Expr, Expr),
     (bl, bh): (Expr, Expr),
@@ -265,7 +265,7 @@ pub fn add_pair(
 
 /// Computes `(lo, hi)` for `Sub`.
 pub fn sub_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     (al, ah): (Expr, Expr),
     (bl, bh): (Expr, Expr),
@@ -300,7 +300,7 @@ pub fn sub_pair(
 }
 
 /// Computes `(lo, hi)` for two's complement `Neg` (`-x`).
-pub fn neg_pair(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, (al, ah): (Expr, Expr)) -> (Expr, Expr) {
+pub fn neg_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, (al, ah): (Expr, Expr)) -> (Expr, Expr) {
     if let (Some(alo), Some(ahi)) = (const_i32(&al), const_i32(&ah)) {
         let av = u64::from(alo as u32) | (u64::from(ahi as u32) << 32);
         return literal_pair(u128::from(av.wrapping_neg()));
@@ -317,7 +317,7 @@ pub fn neg_pair(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, (al, ah): (Expr, Expr)) ->
 
 /// Computes `(lo, hi)` for 64-bit `Mul`, using `$__mires_i64_mul` + `$__mires_i64_hi`.
 pub fn mul_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     (al, ah): (Expr, Expr),
     (bl, bh): (Expr, Expr),
@@ -406,7 +406,7 @@ fn small_mul_const(lo: &Expr, hi: &Expr) -> Option<u32> {
 /// inline and otherwise dispatching to a monomorphic, V8-inlinable fast-path helper
 /// (`$__mires_i64_{sdiv,udiv,srem,urem}`).
 pub fn div_rem_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
     is_rem: bool,
@@ -647,7 +647,7 @@ fn fold_cond_i32(cond: Expr, then_expr: Expr, else_expr: Expr) -> Expr {
 
 /// Computes `(lo, hi)` for 64-bit left shift `(a << (amount & 63))`.
 pub fn shl_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     (al, ah): (Expr, Expr),
     shift_amount: Expr,
@@ -720,7 +720,7 @@ pub fn shl_pair(
 
 /// Computes `(lo, hi)` for 64-bit right shift (`>>` arithmetic if `signed`, `>>>` logical else).
 pub fn shr_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
     (al, ah): (Expr, Expr),
@@ -810,7 +810,7 @@ pub fn shr_pair(
 
 /// Computes `(lo, hi)` for `rotate_left` or `rotate_right`.
 pub fn rotate_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     left: bool,
     (al, ah): (Expr, Expr),
@@ -898,7 +898,7 @@ pub fn rotate_pair(
 
 /// Computes a boolean comparison between two 64-bit `(lo, hi)` pairs.
 pub fn cmp_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     op: BinaryOp,
     signed: bool,
@@ -961,7 +961,7 @@ pub fn cmp_pair(
 
 /// Converts two 64-bit `(lo, hi)` pairs into `Ordering` variants (`[less, equal, greater]`).
 pub fn three_way_ordering(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
     a: (Expr, Expr),
@@ -1003,7 +1003,7 @@ pub fn three_way_ordering(
     reason = "i64 three-way ordering helper retained for lowering tests and extensions"
 )]
 pub fn three_way_sign_expr(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
     (al, ah): (Expr, Expr),
@@ -1040,7 +1040,7 @@ pub fn three_way_sign_expr(
 
 /// Computes `(lo, hi, ovf)` for `AddWithOverflow`, `SubWithOverflow`, or `MulWithOverflow`.
 pub fn with_overflow_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     op: BinaryOp,
     signed: bool,
@@ -1164,7 +1164,7 @@ pub fn with_overflow_pair(
 
 /// Computes `(lo, hi)` for `saturating_add` / `saturating_sub`.
 pub fn saturating_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     add: bool,
     signed: bool,
@@ -1202,7 +1202,7 @@ pub fn saturating_pair(
 }
 
 /// 32-bit SWAR popcount of an arbitrary JS expression (consumed once into a temp).
-fn ctpop32(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
+fn ctpop32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
     let and = |l: Expr, mask: u32| jsast::binary(JsBinOp::BitAnd, l, jsast::num(f64::from(mask)));
     let ushr = |l: Expr, s: u32| jsast::binary(JsBinOp::UShr, l, jsast::num(f64::from(s)));
     let (bind, slot) = cx.temp(val);
@@ -1234,7 +1234,7 @@ fn ctpop32(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
 }
 
 /// 32-bit byte swap returning signed `Int32`.
-fn bswap32(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
+fn bswap32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
     let v = materialize(cx, stmts, val);
     let and = |l: Expr, mask: u32| jsast::binary(JsBinOp::BitAnd, l, jsast::num(f64::from(mask)));
     let ushr = |l: Expr, s: u32| jsast::binary(JsBinOp::UShr, l, jsast::num(f64::from(s)));
@@ -1247,7 +1247,7 @@ fn bswap32(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
 }
 
 /// 32-bit bit reversal returning signed `Int32`.
-fn bitreverse32(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
+fn bitreverse32(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
     let and = |l: Expr, mask: u32| jsast::binary(JsBinOp::BitAnd, l, jsast::num(f64::from(mask)));
     let ushr = |l: Expr, s: u32| jsast::binary(JsBinOp::UShr, l, jsast::num(f64::from(s)));
     let shl = |l: Expr, s: u32| jsast::binary(JsBinOp::Shl, l, jsast::num(f64::from(s)));
@@ -1269,7 +1269,7 @@ fn bitreverse32(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> Expr {
 
 /// Scalar `u32` result of `ctlz` / `ctlz_nonzero` / `cttz` / `cttz_nonzero` / `ctpop`.
 pub fn bit_count_intrinsic(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     name: &str,
     (al, ah): (Expr, Expr),
@@ -1306,7 +1306,7 @@ pub fn bit_count_intrinsic(
 
 /// 64-bit pair result of `bswap` or `bitreverse`.
 pub fn bit_permute_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     name: &str,
     (al, ah): (Expr, Expr),
@@ -1320,7 +1320,7 @@ pub fn bit_permute_pair(
 
 /// Widens a small integer / `bool` / `char` / `BigInt` (`i128`/`u128`) into `(lo, hi)`.
 pub fn cast_to_i64_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     from_signed: bool,
     from_bits: u32,
@@ -1364,7 +1364,7 @@ pub fn i64_pair_to_float(signed: bool, float_bits: u32, (lo, hi): (Expr, Expr)) 
 
 /// Converts an `f32`/`f64` expression into `(lo, hi)` using Rust saturating float-to-int rules.
 pub fn float_to_i64_pair(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     signed: bool,
     val: Expr,
@@ -1400,7 +1400,7 @@ pub fn pack_8_bytes(bytes: [Expr; 8]) -> (Expr, Expr) {
 }
 
 /// Converts a `[u8; 8]` array expression into `(lo, hi)` with ZERO `BigInt` or `.slice()`.
-pub fn bytes_expr_to_i64_pair(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> (Expr, Expr) {
+pub fn bytes_expr_to_i64_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -> (Expr, Expr) {
     let arr = materialize(cx, stmts, arr);
     let idx = |i: usize| jsast::index(arr.clone(), jsast::num(i as f64));
     pack_8_bytes([
@@ -1417,7 +1417,7 @@ pub fn bytes_expr_to_i64_pair(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, arr: Expr) -
 
 /// Converts a 64-bit `(lo, hi)` pair into a `[u8; 8]` array literal with ZERO `BigInt`.
 pub fn i64_pair_to_bytes_expr(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
     (lo, hi): (Expr, Expr),
 ) -> Expr {
@@ -1452,7 +1452,7 @@ pub fn i64_pair_to_bytes_expr(
 }
 
 /// Bit-casts an `f64` expression to `(lo, hi)` via reusable 8-byte buffer views.
-pub fn f64_to_bits_pair(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> (Expr, Expr) {
+pub fn f64_to_bits_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, val: Expr) -> (Expr, Expr) {
     let call = jsast::call(jsast::id(HELPER_F64_TO_BITS), vec![val]);
     let (bind, lo) = cx.temp(call);
     stmts.push(bind);
@@ -2219,7 +2219,7 @@ mod tests {
     use rcgjs_object::object::BlobRef;
     use rcgjs_object::opts::Opts;
 
-    fn with_cx(f: impl FnOnce(&JsCx<'_>, &mut Vec<Stmt>)) {
+    fn with_cx(f: impl FnOnce(&mut JsCx<'_>, &mut Vec<Stmt>)) {
         let mut b = FuncBuilder::new(
             ItemId {
                 definition: DefinitionId {
@@ -2271,7 +2271,7 @@ mod tests {
             estimated_bytes: 0,
             class: ItemClass::default(),
         };
-        let cx = JsCx::new(
+        let mut cx = JsCx::new(
             &func,
             &plan,
             &interns.types,
@@ -2281,7 +2281,7 @@ mod tests {
             None,
         );
         let mut stmts = Vec::new();
-        f(&cx, &mut stmts);
+        f(&mut cx, &mut stmts);
     }
 
     #[test]

@@ -19,7 +19,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rcgjs_object::index_vec::IndexVec;
+
 use crate::analysis::callgraph::{self, Callgraph};
+use crate::analysis::graph::Lattice;
+use crate::analysis::program_index::{FuncIdx, ProgramIndex};
 use crate::descriptor::{Descriptor, Fact};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
@@ -81,6 +85,18 @@ impl Summary {
     #[cfg(test)]
     pub fn le(&self, other: &Summary) -> bool {
         self.purity <= other.purity && (!self.may_unwind || other.may_unwind)
+    }
+}
+
+impl Lattice for Summary {
+    fn bottom() -> Self {
+        Summary::bottom()
+    }
+
+    fn join(&mut self, other: &Self) -> bool {
+        let previous = *self;
+        Summary::join(self, other);
+        *self != previous
     }
 }
 
@@ -151,7 +167,10 @@ pub fn compute_with_allocator(
     has_custom_allocator: bool,
 ) -> Summaries {
     let cx = Cx::new(funcs, interns, graph, has_custom_allocator);
-    let mut done: BTreeMap<JsName, Summary> = BTreeMap::new();
+    let mut summaries: IndexVec<FuncIdx, Summary> =
+        IndexVec::from_elem(Summary::bottom(), cx.program.len());
+    let mut ready: IndexVec<FuncIdx, bool> = IndexVec::from_elem(false, cx.program.len());
+
     for scc in &graph.sccs {
         let recursive = scc.len() > 1
             || scc.iter().any(|name| {
@@ -161,30 +180,31 @@ pub fn compute_with_allocator(
                     .is_some_and(|callees| callees.contains(name))
             });
         if !recursive {
-            let name = &scc[0];
-            if let Some(func) = cx.func_of(name) {
-                done.insert(name.clone(), summarize(&cx, name, func, &done));
-            }
+            let Some(idx) = scc
+                .first()
+                .and_then(|name| cx.program.idx_of(name.as_str()))
+            else {
+                continue;
+            };
+            summaries[idx] = summarize(&cx, idx, &summaries, &ready);
+            ready[idx] = true;
             continue;
         }
-        for name in scc {
-            if cx.func_of(name).is_some() {
-                done.insert(name.clone(), Summary::bottom());
-            }
+        let members: Vec<FuncIdx> = scc
+            .iter()
+            .filter_map(|name| cx.program.idx_of(name.as_str()))
+            .collect();
+        for &idx in &members {
+            summaries[idx] = Summary::bottom();
+            ready[idx] = true;
         }
         let mut converged = false;
         for _ in 0..SCC_ROUNDS {
             let mut changed = false;
-            for name in scc {
-                let Some(func) = cx.func_of(name) else {
-                    continue;
-                };
-                let previous = done.get(name).copied().unwrap_or_else(Summary::bottom);
-                let mut next = summarize(&cx, name, func, &done);
-                next.join(&previous);
-                if next != previous {
+            for &idx in &members {
+                let next = summarize(&cx, idx, &summaries, &ready);
+                if Lattice::join(&mut summaries[idx], &next) {
                     changed = true;
-                    done.insert(name.clone(), next);
                 }
             }
             if !changed {
@@ -193,14 +213,19 @@ pub fn compute_with_allocator(
             }
         }
         if !converged {
-            for name in scc {
-                if cx.func_of(name).is_some() {
-                    done.insert(name.clone(), Summary::top());
-                }
+            for &idx in &members {
+                summaries[idx] = Summary::top();
             }
         }
     }
-    Summaries { by_name: done }
+
+    let mut by_name = BTreeMap::new();
+    for (idx, name, _) in cx.program.iter() {
+        if ready[idx] {
+            by_name.insert(name.clone(), summaries[idx]);
+        }
+    }
+    Summaries { by_name }
 }
 
 /// Computes summaries and prints coverage under `RCGJS_SUMMARY_REPORT=1`.
@@ -244,8 +269,8 @@ pub fn print_report(
 // ---------------------------------------------------------------------------------------------
 
 struct Cx<'a> {
-    funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
-    interns: &'a BTreeMap<JsName, &'a Interns>,
+    program: ProgramIndex<'a>,
+    interns: IndexVec<FuncIdx, Option<&'a Interns>>,
     graph: &'a Callgraph,
     /// Whether indirect function-pointer targets may originate outside the lowered `ReifyFnPointer`
     /// set (unlowered bodies, `FnPtr` parameters, `ConstTree` globals/statics, or opaque calls).
@@ -262,10 +287,15 @@ impl<'a> Cx<'a> {
         graph: &'a Callgraph,
         has_custom_allocator: bool,
     ) -> Self {
-        let indirect_unclosed = Self::has_unclosed_fn_ptrs(funcs, interns, graph);
+        let program = ProgramIndex::from_results(funcs);
+        let interns_by_idx =
+            IndexVec::from_fn(program.len(), |idx| interns.get(program.name(idx)).copied());
+        let has_declined = funcs.len() != program.len();
+        let indirect_unclosed =
+            has_declined || Self::has_unclosed_fn_ptrs(&program, &interns_by_idx, graph);
         Self {
-            funcs,
-            interns,
+            program,
+            interns: interns_by_idx,
             graph,
             indirect_unclosed,
             has_custom_allocator,
@@ -273,16 +303,12 @@ impl<'a> Cx<'a> {
     }
 
     fn has_unclosed_fn_ptrs(
-        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
-        interns: &BTreeMap<JsName, &Interns>,
+        program: &ProgramIndex<'_>,
+        interns: &IndexVec<FuncIdx, Option<&Interns>>,
         graph: &Callgraph,
     ) -> bool {
-        if funcs.values().any(Result::is_err) {
-            return true;
-        }
-        for (name, res) in funcs {
-            let Ok(func) = res else { continue };
-            let types = interns.get(name).map(|i| &i.types);
+        for (idx, _, func) in program.iter() {
+            let types = interns[idx].map(|i| &i.types);
             if func
                 .sig
                 .arguments
@@ -372,14 +398,6 @@ impl<'a> Cx<'a> {
             }
         }
         false
-    }
-
-    fn func_of(&self, name: &JsName) -> Option<&'a Func> {
-        self.funcs.get(name)?.as_ref().ok()
-    }
-
-    fn interns_of(&self, name: &JsName) -> Option<&'a Interns> {
-        self.interns.get(name).copied()
     }
 }
 
@@ -480,10 +498,16 @@ struct EffectScanCx<'a> {
     types: Option<&'a TypeTable>,
     func: &'a Func,
     local_ptrs: &'a [bool],
-    current: &'a BTreeMap<JsName, Summary>,
+    summaries: &'a IndexVec<FuncIdx, Summary>,
+    ready: &'a IndexVec<FuncIdx, bool>,
 }
 
 impl<'a> EffectScanCx<'a> {
+    fn lookup(&self, name: &str) -> Option<Summary> {
+        let idx = self.cx.program.idx_of(name)?;
+        self.ready[idx].then_some(self.summaries[idx])
+    }
+
     fn classify(
         &self,
         result: Option<ValueId>,
@@ -590,15 +614,16 @@ fn compute_local_ptrs(func: &Func) -> Vec<bool> {
     locals.into_iter().map(|l| l == Some(true)).collect()
 }
 
-/// The summary of one function, given `current` (finished components plus this component's
-/// in-progress iterates).
+/// The summary of one function, given `summaries` (finished components plus this component's
+/// in-progress iterates) and `ready` (which entries have been populated).
 fn summarize(
     cx: &Cx<'_>,
-    name: &JsName,
-    func: &Func,
-    current: &BTreeMap<JsName, Summary>,
+    idx: FuncIdx,
+    summaries: &IndexVec<FuncIdx, Summary>,
+    ready: &IndexVec<FuncIdx, bool>,
 ) -> Summary {
-    let interns = cx.interns_of(name);
+    let func = cx.program.func(idx);
+    let interns = cx.interns[idx];
     let types = interns.map(|interns| &interns.types);
     let local_ptrs = compute_local_ptrs(func);
     let scan = EffectScanCx {
@@ -607,7 +632,8 @@ fn summarize(
         types,
         func,
         local_ptrs: &local_ptrs,
-        current,
+        summaries,
+        ready,
     };
     let mut facts = Facts {
         summary: Summary::bottom(),
@@ -671,15 +697,8 @@ impl Facts {
         match glue {
             DropGlue::None => {}
             DropGlue::Direct { link_name, .. } => {
-                match scan
-                    .interns
-                    .and_then(|interns| interns.str(*link_name))
-                    .and_then(|name| scan.current.get(name))
-                {
-                    Some(summary) => {
-                        self.purity(summary.purity);
-                        self.summary.may_unwind |= summary.may_unwind;
-                    }
+                match scan.interns.and_then(|interns| interns.str(*link_name)) {
+                    Some(name) => self.direct(name, scan),
                     None => self.opaque(),
                 }
             }
@@ -715,7 +734,7 @@ impl Facts {
                 }
             }
             CallKind::Direct(name) => match name {
-                Some(name) => self.direct(name, scan.current),
+                Some(name) => self.direct(name, scan),
                 None => self.opaque(),
             },
             CallKind::Indirect(targets) => match targets {
@@ -724,7 +743,7 @@ impl Facts {
                         match scan.cx.graph.by_item.get(target) {
                             Some(names) => {
                                 for name in names {
-                                    self.direct(name.as_str(), scan.current);
+                                    self.direct(name.as_str(), scan);
                                 }
                             }
                             None => self.opaque(),
@@ -737,8 +756,8 @@ impl Facts {
         }
     }
 
-    fn direct(&mut self, name: &str, current: &BTreeMap<JsName, Summary>) {
-        match current.get(name) {
+    fn direct(&mut self, name: &str, scan: &EffectScanCx<'_>) {
+        match scan.lookup(name) {
             Some(summary) => {
                 self.purity(summary.purity);
                 self.summary.may_unwind |= summary.may_unwind;
@@ -2037,11 +2056,11 @@ mod corpus {
     use crate::analysis::callgraph;
     use crate::item::JsName;
     use crate::jir::interns::{Interns, StrId};
-    use crate::jir::interp::{Heap, HeapId, Hooks, Location, ReprInterpreter, Trap, Value};
     use crate::jir::repr::Func;
     use crate::jir::semantic::{BodyKind, DirectItemRef};
     use crate::jir::types::{TypeKind, TypeTable};
     use crate::lower::ssa;
+    use rcgjs_interp::{Heap, HeapId, Hooks, Location, ReprInterpreter, Trap, Value};
 
     /// Argument vectors per function and interpreter steps per run: the run itself is cheap,
     /// but summaries are computed per object on top.

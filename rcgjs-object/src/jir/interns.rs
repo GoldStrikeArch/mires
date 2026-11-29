@@ -10,12 +10,104 @@
 //! ids are dense in insertion order. Ids from two different [`Interns`] are unrelated; a consumer
 //! merging objects re-interns.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
 use super::origin::SourceFact;
 use super::types::{SigDescriptor, SigTable, TypeDescriptor, TypeId, TypeTable};
+
+/// Deterministic 64-bit FNV-1a hasher with a SplitMix64 finalizer for lookup-index buckets.
+struct DeterministicHasher(u64);
+
+impl DeterministicHasher {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+    fn new() -> Self {
+        Self(Self::OFFSET)
+    }
+}
+
+impl Hasher for DeterministicHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u64::from(byte);
+            self.0 = self.0.wrapping_mul(Self::PRIME);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        let mut x = self.0;
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+}
+
+fn hash_key<T: Hash + ?Sized>(value: &T) -> u64 {
+    let mut hasher = DeterministicHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Indices stored in one hash bucket of a [`HashIndex`], avoiding heap allocation in the common
+/// no-collision case.
+#[derive(Clone, Debug)]
+enum Bucket {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl Bucket {
+    fn push(&mut self, index: u32) {
+        match self {
+            Self::One(first) => {
+                let first = *first;
+                *self = Self::Many(vec![first, index]);
+            }
+            Self::Many(list) => list.push(index),
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(many) => many.as_slice(),
+        }
+    }
+}
+
+/// Compact hash-bucket index mapping a deterministic 64-bit hash to table indices without owning a
+/// second copy of the indexed values.
+#[derive(Clone, Debug, Default)]
+struct HashIndex {
+    buckets: HashMap<u64, Bucket>,
+    /// Number of distinct table entries indexed (unaffected by hash collisions).
+    entries: usize,
+}
+
+impl HashIndex {
+    fn reset(&mut self, capacity: usize) {
+        self.buckets.clear();
+        self.buckets.reserve(capacity);
+        self.entries = 0;
+    }
+
+    fn find(&self, hash: u64, mut matches: impl FnMut(u32) -> bool) -> Option<u32> {
+        let bucket = self.buckets.get(&hash)?;
+        bucket.as_slice().iter().copied().find(|&idx| matches(idx))
+    }
+
+    fn insert(&mut self, hash: u64, index: u32) {
+        self.buckets
+            .entry(hash)
+            .and_modify(|bucket| bucket.push(index))
+            .or_insert(Bucket::One(index));
+        self.entries += 1;
+    }
+}
 
 /// An interned string: an index into [`Interns::strings`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -49,13 +141,13 @@ pub struct Interns {
     /// Keyed by [`TypeId`], sorted.
     pub types: TypeTable,
     #[serde(skip)]
-    string_index: BTreeMap<String, StrId>,
+    string_index: HashIndex,
     #[serde(skip)]
-    bytes_index: BTreeMap<Vec<u8>, BytesId>,
+    bytes_index: HashIndex,
     #[serde(skip)]
-    sig_index: BTreeMap<SigDescriptor, SigId>,
+    sig_index: HashIndex,
     #[serde(skip)]
-    source_fact_index: BTreeMap<SourceFact, super::origin::SourceFactId>,
+    source_fact_index: HashIndex,
 }
 
 impl PartialEq for Interns {
@@ -93,74 +185,106 @@ impl Interns {
     /// The tables themselves are authoritative; the indices are a cache. A table with duplicate
     /// entries (which the writer never produces) keeps the first occurrence as the canonical id.
     pub fn rebuild_indices(&mut self) {
-        self.string_index.clear();
+        self.string_index.reset(self.strings.len());
         for (index, string) in self.strings.iter().enumerate() {
-            self.string_index
-                .entry(string.clone())
-                .or_insert(StrId(index as u32));
+            let hash = hash_key(string.as_str());
+            if self
+                .string_index
+                .find(hash, |idx| self.strings[idx as usize] == *string)
+                .is_none()
+            {
+                self.string_index.insert(hash, index as u32);
+            }
         }
-        self.bytes_index.clear();
+        self.bytes_index.reset(self.bytes.len());
         for (index, bytes) in self.bytes.iter().enumerate() {
-            self.bytes_index
-                .entry(bytes.clone())
-                .or_insert(BytesId(index as u32));
+            let hash = hash_key(bytes.as_slice());
+            if self
+                .bytes_index
+                .find(hash, |idx| self.bytes[idx as usize] == *bytes)
+                .is_none()
+            {
+                self.bytes_index.insert(hash, index as u32);
+            }
         }
-        self.sig_index.clear();
+        self.sig_index.reset(self.sigs.descriptors.len());
         for (index, sig) in self.sigs.descriptors.iter().enumerate() {
-            self.sig_index
-                .entry(sig.clone())
-                .or_insert(SigId(index as u32));
+            let hash = hash_key(sig);
+            if self
+                .sig_index
+                .find(hash, |idx| self.sigs.descriptors[idx as usize] == *sig)
+                .is_none()
+            {
+                self.sig_index.insert(hash, index as u32);
+            }
         }
-        self.source_fact_index.clear();
+        self.source_fact_index.reset(self.source_facts.len());
         for (index, fact) in self.source_facts.iter().enumerate() {
-            self.source_fact_index
-                .entry(fact.clone())
-                .or_insert(super::origin::SourceFactId(index as u32));
+            let hash = hash_key(fact);
+            if self
+                .source_fact_index
+                .find(hash, |idx| self.source_facts[idx as usize] == *fact)
+                .is_none()
+            {
+                self.source_fact_index.insert(hash, index as u32);
+            }
         }
     }
 
     /// The id of `value`, interning it on first use.
     pub fn intern_str(&mut self, value: &str) -> StrId {
-        if let Some(id) = self.string_index.get(value) {
-            return *id;
+        let hash = hash_key(value);
+        if let Some(idx) = self.string_index.find(hash, |idx| {
+            self.strings.get(idx as usize).map(String::as_str) == Some(value)
+        }) {
+            return StrId(idx);
         }
-        let id = StrId(self.strings.len() as u32);
+        let idx = self.strings.len() as u32;
         self.strings.push(value.to_owned());
-        self.string_index.insert(value.to_owned(), id);
-        id
+        self.string_index.insert(hash, idx);
+        StrId(idx)
     }
 
     /// The id of `value`, interning it on first use.
     pub fn intern_bytes(&mut self, value: &[u8]) -> BytesId {
-        if let Some(id) = self.bytes_index.get(value) {
-            return *id;
+        let hash = hash_key(value);
+        if let Some(idx) = self.bytes_index.find(hash, |idx| {
+            self.bytes.get(idx as usize).map(Vec::as_slice) == Some(value)
+        }) {
+            return BytesId(idx);
         }
-        let id = BytesId(self.bytes.len() as u32);
+        let idx = self.bytes.len() as u32;
         self.bytes.push(value.to_vec());
-        self.bytes_index.insert(value.to_vec(), id);
-        id
+        self.bytes_index.insert(hash, idx);
+        BytesId(idx)
     }
 
     /// The id of `sig`, interning it on first use.
     pub fn intern_sig(&mut self, sig: SigDescriptor) -> SigId {
-        if let Some(id) = self.sig_index.get(&sig) {
-            return *id;
+        let hash = hash_key(&sig);
+        if let Some(idx) = self.sig_index.find(hash, |idx| {
+            self.sigs.descriptors.get(idx as usize) == Some(&sig)
+        }) {
+            return SigId(idx);
         }
-        let id = SigId(self.sigs.descriptors.len() as u32);
-        self.sigs.descriptors.push(sig.clone());
-        self.sig_index.insert(sig, id);
-        id
+        let idx = self.sigs.descriptors.len() as u32;
+        self.sigs.descriptors.push(sig);
+        self.sig_index.insert(hash, idx);
+        SigId(idx)
     }
 
     /// The id of `fact`, interning it on first use.
     pub fn intern_source_fact(&mut self, fact: SourceFact) -> super::origin::SourceFactId {
-        if let Some(id) = self.source_fact_index.get(&fact) {
-            return *id;
+        let hash = hash_key(&fact);
+        if let Some(idx) = self.source_fact_index.find(hash, |idx| {
+            self.source_facts.get(idx as usize) == Some(&fact)
+        }) {
+            return super::origin::SourceFactId(idx);
         }
-        let id = super::origin::SourceFactId(self.source_facts.len() as u32);
-        self.source_facts.push(fact.clone());
-        self.source_fact_index.insert(fact, id);
-        id
+        let idx = self.source_facts.len() as u32;
+        self.source_facts.push(fact);
+        self.source_fact_index.insert(hash, idx);
+        super::origin::SourceFactId(idx)
     }
 
     /// Records a type descriptor under its own id.
@@ -191,10 +315,11 @@ impl Interns {
     /// The length comparison is exact only while `strings` is append-only: editing an entry in
     /// place or truncating and re-pushing to the same length would leave a stale index.
     pub fn contains_str(&self, value: &str) -> bool {
-        if self.string_index.len() == self.strings.len() {
+        if self.string_index.entries == self.strings.len() {
+            let hash = hash_key(value);
             self.string_index
-                .get(value)
-                .is_some_and(|id| self.str(*id) == Some(value))
+                .find(hash, |idx| self.str(StrId(idx)) == Some(value))
+                .is_some()
         } else {
             self.strings.iter().any(|string| string == value)
         }
@@ -334,5 +459,57 @@ mod tests {
         decoded.rebuild_indices();
         assert_eq!(decoded, interns);
         assert_eq!(decoded.intern_str("src/lib.rs"), file);
+    }
+
+    #[test]
+    fn hash_index_handles_bucket_collisions_without_losing_entries() {
+        let mut index = super::HashIndex::default();
+        let values = ["alpha", "beta", "gamma"];
+        // Force all three entries into the same hash bucket to exercise Bucket::One -> Bucket::Many.
+        for (i, _) in values.iter().enumerate() {
+            index.insert(42, i as u32);
+        }
+        assert_eq!(index.entries, 3);
+        for (expected, needle) in values.iter().enumerate() {
+            assert_eq!(
+                index.find(42, |idx| values[idx as usize] == *needle),
+                Some(expected as u32)
+            );
+        }
+        assert_eq!(index.find(42, |idx| values[idx as usize] == "delta"), None);
+        assert_eq!(index.find(99, |_| true), None);
+    }
+
+    #[test]
+    fn rebuild_indices_dedups_bytes_sigs_and_source_facts_keeping_first() {
+        let mut interns = Interns::new();
+        let f0 = interns.intern_str("a.rs");
+        let sig = SigDescriptor {
+            inputs: vec![TypeId(1)],
+            output: TypeId(2),
+            abi: SigAbi::Rust,
+            spread_arity: None,
+            track_caller: false,
+            unwind: true,
+        };
+        let fact = SourceFact {
+            file: f0,
+            line: 7,
+            col: 1,
+        };
+        interns.bytes.push(vec![1, 2]);
+        interns.bytes.push(vec![1, 2]);
+        interns.sigs.descriptors.push(sig.clone());
+        interns.sigs.descriptors.push(sig.clone());
+        interns.source_facts.push(fact.clone());
+        interns.source_facts.push(fact.clone());
+
+        interns.rebuild_indices();
+        assert_eq!(interns.intern_bytes(&[1, 2]), super::BytesId(0));
+        assert_eq!(interns.intern_sig(sig), super::SigId(0));
+        assert_eq!(
+            interns.intern_source_fact(fact),
+            crate::jir::origin::SourceFactId(0)
+        );
     }
 }

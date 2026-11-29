@@ -50,8 +50,8 @@ pub use crate::jir::semantic::Body;
 pub use crate::jir::summary::{Availability, ItemSummary, SemanticKey};
 pub use crate::jir::Decline;
 pub use crate::object::{
-    ChunkTarget, Header, ItemInput, ItemKind, ItemMap, Linkage, Object, ObjectError, SourceOrder,
-    Writer, FORMAT_VERSION,
+    ChunkTarget, Header, ItemInput, ItemKind, ItemMap, Linkage, MapSegment, Object, ObjectError,
+    SourceOrder, Writer, FORMAT_VERSION,
 };
 
 /// The allocator implementation selected for a final linked artifact.
@@ -524,18 +524,17 @@ pub fn item_map(mappings: Vec<Mapping>) -> ItemMap {
     let mut name_index: HashMap<String, u32> = HashMap::new();
     for mapping in mappings {
         let source = intern(&mut map.sources, &mut source_index, mapping.loc.file);
-        let name = match mapping.name {
-            Some(name) => intern(&mut map.names, &mut name_index, name) as i32,
-            None => -1,
-        };
-        map.segments.push((
-            mapping.gen_line,
-            mapping.gen_col,
+        let name = mapping
+            .name
+            .map(|name| intern(&mut map.names, &mut name_index, name));
+        map.segments.push(MapSegment {
+            line: mapping.gen_line,
+            col: mapping.gen_col,
             source,
-            mapping.loc.line,
-            mapping.loc.col,
+            src_line: mapping.loc.line,
+            src_col: mapping.loc.col,
             name,
-        ));
+        });
     }
     map
 }
@@ -1361,10 +1360,38 @@ mod tests {
         assert_eq!(
             map.segments,
             vec![
-                (0, 0, 0, 1, 2, 0),
-                (1, 4, 1, 3, 0, -1),
-                (2, 2, 0, 5, 1, 1),
-                (3, 0, 1, 6, 2, 0),
+                MapSegment {
+                    line: 0,
+                    col: 0,
+                    source: 0,
+                    src_line: 1,
+                    src_col: 2,
+                    name: Some(0),
+                },
+                MapSegment {
+                    line: 1,
+                    col: 4,
+                    source: 1,
+                    src_line: 3,
+                    src_col: 0,
+                    name: None,
+                },
+                MapSegment {
+                    line: 2,
+                    col: 2,
+                    source: 0,
+                    src_line: 5,
+                    src_col: 1,
+                    name: Some(1),
+                },
+                MapSegment {
+                    line: 3,
+                    col: 0,
+                    source: 1,
+                    src_line: 6,
+                    src_col: 2,
+                    name: Some(0),
+                },
             ]
         );
     }

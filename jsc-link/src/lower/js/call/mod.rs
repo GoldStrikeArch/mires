@@ -94,7 +94,7 @@ impl Lowered {
 
 impl JsCx<'_> {
     /// The whole lowering of one call-shaped op: `Call`, `Intrinsic`, `Host` or `Drop`.
-    pub(super) fn lower_call_like(&self, op: &Op) -> Res<Lowered> {
+    pub(super) fn lower_call_like(&mut self, op: &Op) -> Res<Lowered> {
         match &op.kind {
             OpKind::Call { .. } => self.lower_call(op),
             OpKind::Intrinsic {
@@ -126,7 +126,7 @@ impl JsCx<'_> {
     }
 
     /// A `Call` op (`abi.rs::codegen_call`).
-    fn lower_call(&self, op: &Op) -> Res<Lowered> {
+    fn lower_call(&mut self, op: &Op) -> Res<Lowered> {
         let OpKind::Call {
             callee,
             function,
@@ -190,7 +190,7 @@ impl JsCx<'_> {
     /// Tries all call-site lowering interceptors (host markers, native Vec/String/SoA/typed-heap,
     /// `js-str=bytes` str ops, format kernel, `Callee::Nop`, and slice search/reverse).
     fn try_lower_special_call(
-        &self,
+        &mut self,
         op: &Op,
         callee: &Callee,
         args: &[ValueId],
@@ -242,7 +242,7 @@ impl JsCx<'_> {
     }
 
     fn try_lower_standard_semantic_call(
-        &self,
+        &mut self,
         op: &Op,
         callee: &Callee,
         args: &[ValueId],
@@ -344,7 +344,7 @@ impl JsCx<'_> {
     }
 
     fn lower_call_arguments(
-        &self,
+        &mut self,
         callee: &Callee,
         args: &[ValueId],
         track_caller: Option<SourceFactId>,
@@ -463,7 +463,7 @@ impl JsCx<'_> {
     }
 
     fn emit_direct_call(
-        &self,
+        &mut self,
         op: &Op,
         item: ItemId,
         link_name: StrId,
@@ -490,9 +490,10 @@ impl JsCx<'_> {
         if op.result.is_none() {
             return Ok(Lowered::Done(vec![jsast::expr_stmt(call)]));
         }
+        let spills = self.spills;
         if i64_pair {
             let (bind_lo, lo) = self.temp(call);
-            let (bind_hi, hi) = self.temp(jsast::id(emit::spill_name_of(self.spills, 1)));
+            let (bind_hi, hi) = self.temp(jsast::id(emit::spill_name_of(spills, 1)));
             return Ok(Lowered::Pair(vec![bind_lo, bind_hi], (lo, hi)));
         }
         // The call runs before any spill read, then every lane is copied into a local: another
@@ -508,7 +509,7 @@ impl JsCx<'_> {
         );
         let payloads: Vec<Expr> = (1..fields)
             .map(|index| {
-                let (bind, payload) = self.temp(jsast::id(emit::spill_name_of(self.spills, index)));
+                let (bind, payload) = self.temp(jsast::id(emit::spill_name_of(spills, index)));
                 prelude.push(bind);
                 payload
             })
@@ -535,7 +536,7 @@ impl JsCx<'_> {
     }
 
     fn emit_runtime_call(
-        &self,
+        &mut self,
         op: &Op,
         member: StrId,
         args: &[ValueId],
@@ -572,7 +573,7 @@ impl JsCx<'_> {
     /// `slot` is absolute: `first_method_vtable_slot` counts the three header entries, so it
     /// indexes the array `vtable.rs` builds directly.
     fn emit_virtual_call(
-        &self,
+        &mut self,
         slot: u32,
         arguments: Vec<Expr>,
         owned_virtual_receiver: bool,
@@ -603,7 +604,7 @@ impl JsCx<'_> {
     /// unsized `dyn Trait` place rustc passes, while the synthetic view is its `{ ptr, meta }` ABI
     /// value. Ordinary dereferences read the concrete value behind `ptr`; virtual dispatch needs
     /// the view itself so it can select `meta[slot]` and pass `ptr` to the selected method.
-    fn virtual_receiver(&self, receiver: ValueId) -> Res<(Expr, bool)> {
+    fn virtual_receiver(&mut self, receiver: ValueId) -> Res<(Expr, bool)> {
         let mut value = receiver;
         for _ in 0..8 {
             let Some(def) = self.def_of(value) else {
@@ -633,7 +634,7 @@ impl JsCx<'_> {
     /// `$loc` instead: the driver's item index answers which, and its parameter count is checked
     /// against the argument list so a disagreement declines rather than mis-shapes the call.
     fn caller_location_argument(
-        &self,
+        &mut self,
         callee: &Callee,
         args: usize,
         track_caller: Option<SourceFactId>,
@@ -726,7 +727,7 @@ impl JsCx<'_> {
     }
 
     /// A `Drop` op (`base.rs::codegen_drop`): the glue called with a reference to the place.
-    fn lower_drop(&self, root: &Root, path: &[Proj], glue: DropGlue) -> Res<Lowered> {
+    fn lower_drop(&mut self, root: &Root, path: &[Proj], glue: DropGlue) -> Res<Lowered> {
         let drop_noop_nstr = self.heap().native_string_enabled
             && crate::analysis::heap::drop_targets_native_string(self.func, self.table, root, path);
         let drop_noop_nvec = self.heap().native_vec_enabled

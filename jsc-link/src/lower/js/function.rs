@@ -97,10 +97,10 @@ pub fn lower_with_plans(
             return Ok(lowered);
         }
     }
-    let cx = build_js_cx(input, func, plan, physical, ascii, soa);
-    let mut lowered_params = setup_flat_abi_params(&cx, input, func, plan, physical)?;
+    let mut cx = build_js_cx(input, func, plan, physical, ascii, soa);
+    let mut lowered_params = setup_flat_abi_params(&mut cx, input, func, plan, physical)?;
     let mut lowered_body = lower_body_regions(
-        &cx,
+        &mut cx,
         plan,
         region,
         &lowered_params.formal_param_names,
@@ -108,7 +108,7 @@ pub fn lower_with_plans(
         std::mem::take(&mut lowered_params.unpacked_i64_params),
     )?;
     apply_local_post_passes(&cx, input, &mut lowered_body);
-    build_function_decl(&cx, input, func, plan, lowered_params, lowered_body)
+    build_function_decl(&mut cx, input, func, plan, lowered_params, lowered_body)
 }
 
 fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<LoweredItem> {
@@ -218,7 +218,7 @@ fn build_js_cx<'a>(
 /// Binds physical slice/slot locals and expands flat direct-call ABI parameters (`base.rs::params`),
 /// then verifies every `ByteStrParam` parameter survived `byte_view_analysis`.
 fn setup_flat_abi_params(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     input: &LowerInput<'_>,
     func: &Func,
     plan: &Plan,
@@ -401,7 +401,7 @@ fn setup_flat_abi_params(
 /// Emits the structured region tree, prepends lazy `i64` entry unpacks, and builds the prelude
 /// declaration list (`base.rs::codegen_body`).
 fn lower_body_regions(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     plan: &Plan,
     region: Region<BlockPayload, RScrut>,
     formal_param_names: &HashSet<String>,
@@ -542,7 +542,7 @@ fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: 
 }
 
 fn build_function_decl(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     input: &LowerInput<'_>,
     func: &Func,
     plan: &Plan,
@@ -719,7 +719,7 @@ pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, 
         return Err(decline(OpClass::Static, "not a static"));
     };
     let func = empty_func(input);
-    let cx = JsCx::with_plans(
+    let mut cx = JsCx::with_plans(
         &func,
         plan,
         input.table,

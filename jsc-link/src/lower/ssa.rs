@@ -2547,10 +2547,11 @@ pub(crate) mod check {
 
     use std::collections::BTreeMap;
 
-    use crate::jir::interns::Interns;
-    use crate::jir::interp::{
+    use rcgjs_interp::{
         Canon, Heap, Hooks, Location, Outcome, ReprInterpreter, SemanticInterpreter, Trap, Value,
     };
+
+    use crate::jir::interns::Interns;
     use crate::jir::repr::Func;
     use crate::jir::semantic::{Body, DirectItemRef, LocalRole, TypeId};
     use crate::jir::types::{TypeKind, TypeTable};
@@ -2999,7 +3000,7 @@ pub(crate) mod check {
             Canon::new().outcome(&Outcome {
                 ret,
                 trace,
-                pointees: crate::jir::interp::pointee_snapshots(&tracked, &heap),
+                pointees: rcgjs_interp::pointee_snapshots(&tracked, &heap),
             })
         };
         compare_outcomes(run(before), run(after))
@@ -3065,7 +3066,7 @@ pub(crate) mod check {
             Outcome {
                 ret,
                 trace,
-                pointees: crate::jir::interp::pointee_snapshots(&tracked, &heap_s),
+                pointees: rcgjs_interp::pointee_snapshots(&tracked, &heap_s),
             }
         };
 
@@ -3105,7 +3106,7 @@ pub(crate) mod check {
             Outcome {
                 ret,
                 trace,
-                pointees: crate::jir::interp::pointee_snapshots(&tracked, &heap_r),
+                pointees: rcgjs_interp::pointee_snapshots(&tracked, &heap_r),
             }
         };
         compare_outcomes(canonical(&semantic), canonical(&repr))
@@ -3116,9 +3117,10 @@ pub(crate) mod check {
 mod tests {
     use std::collections::BTreeMap;
 
+    use rcgjs_interp::Value;
+
     use super::check::{argument_sets, compare, Verdict};
     use super::*;
-    use crate::jir::interp::Value;
     use crate::jir::semantic::{
         AbiSignature, BasicBlock, BinaryOp, BodySemantic, DirectItemRef, DropGlue, Local,
         Signature, Statement, Unwind,

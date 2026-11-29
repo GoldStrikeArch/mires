@@ -12,7 +12,7 @@ Code that queries `TyCtxt` stays in `backend/`; code that links or optimizes who
 | `jir/repr.rs` | JIR-R SSA representation (`Func`, `ValueDef`, `CellDef`, `RBlock`, `Op`/`OpKind`, `RTerm`, `Root`, `Proj`, `Carrier`, `FuncBuilder`, `Dominators`, and `Func::verify`). |
 | `jir/types.rs` | Crate-scoped `TypeTable` sorted by `TypeId` (`TypeDescriptor`, `VariantDescriptor`, `FieldDescriptor`/`FieldKey`, `Niche`, `SigTable`) and `TyCtxt`-free query helpers (`is_indirect`, `needs_clone`, `peeled`, `enum_repr`, `field`, `int_info`, `unsized_tail`, `pointer_form`, `is_zst`). |
 | `jir/origin.rs` | `OriginTable`, `Origin`, and `SourceFact` (diagnostic metadata kept outside semantic equality). |
-| `jir/interns.rs` | `StrId`, `BytesId`, `SigId`, and deterministic `BTreeMap`-backed `Interns`. |
+| `jir/interns.rs` | `StrId`, `BytesId`, `SigId`, and deterministic hash-indexed `Interns`. |
 | `jir/summary.rs` | Eagerly read `ItemSummary` index entries (`SemanticKey`, `body_hash`, `semantic_hash`, `Availability`, `deps`, `abi`, `ItemClass`), `NormalizedBody`, and duplicate/alias merge rules. |
 | `jir/conflict.rs` | First-difference comparator, `Cause` classifier, and JSON/text conflict reporting shared by `jsc-link` and `examples/jir-conflicts.rs`. |
 | `jir/decline.rs` | Unified `Decline` enum with stable codes and formatted diagnostic strings. |
@@ -20,8 +20,7 @@ Code that queries `TyCtxt` stays in `backend/`; code that links or optimizes who
 | `jir/hash.rs` | `Hash128` (SipHash-1-3-128 with fixed keys) for content addressing, checksums, and body identity. |
 | `jir/codec.rs` | Raw deflate (`miniz_oxide`) + `postcard` serialization helpers for per-item blobs. |
 | `jir/dependencies.rs` | Scans decoded JIR bodies for potential item dependencies (including cleanup-only callees). |
-| `jir/interp.rs` | Reference interpreters (`run_body` for JIR-S, `run_func` for JIR-R) over a shared abstract heap; gated behind `#[cfg(any(test, feature = "interp"))]`. |
-| `object.rs` | Object format `29` (`Header`, section table, `Writer`, `read`, `Object`). See `object.rs` module docs for the binary section layout (S1–S7). |
+| `object.rs` | Object format `31` (`Header`, section table, `Writer`, `read`, `Object`, `MapSegment`). See `object.rs` module docs for the binary section layout (S1–S7). |
 
 ## Shared compiler modules
 

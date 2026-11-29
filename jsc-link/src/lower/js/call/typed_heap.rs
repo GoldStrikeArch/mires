@@ -19,7 +19,7 @@ impl JsCx<'_> {
     /// Lowers the five Phase 3 Tier A typed-heap `Global` hooks (`StandardOperation::is_typed_heap`)
     /// directly at call sites when `self.heap().typed_heap_enabled` holds.
     pub(super) fn lower_typed_heap_call(
-        &self,
+        &mut self,
         op: &Op,
         operation: StandardOperation,
         args: &[ValueId],
@@ -100,7 +100,7 @@ impl JsCx<'_> {
         }
     }
 
-    fn lower_typed_alloc(&self, elem: TypeId, args: &[ValueId]) -> Res<Option<Lowered>> {
+    fn lower_typed_alloc(&mut self, elem: TypeId, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [cap_v, zeroed_v] = args else {
             return Ok(None);
         };
@@ -161,7 +161,7 @@ impl JsCx<'_> {
         Ok(Some(Lowered::value(jsast::rt_call("t_alloc_z", call_args))))
     }
 
-    fn lower_typed_realloc(&self, elem: TypeId, args: &[ValueId]) -> Res<Option<Lowered>> {
+    fn lower_typed_realloc(&mut self, elem: TypeId, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [ptr_v, old_cap_v, new_cap_v] = args else {
             return Ok(None);
         };
@@ -204,7 +204,11 @@ impl JsCx<'_> {
         }
     }
 
-    fn lower_rc_alloc_slice(&self, rc_inner_ty: TypeId, args: &[ValueId]) -> Res<Option<Lowered>> {
+    fn lower_rc_alloc_slice(
+        &mut self,
+        rc_inner_ty: TypeId,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
         let [len_v] = args else {
             return Ok(None);
         };

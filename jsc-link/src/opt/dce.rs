@@ -6356,10 +6356,10 @@ mod corpus {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
+    use rcgjs_interp::Value;
     use rcgjs_object::object;
 
     use crate::jir::interns::StrId;
-    use crate::jir::interp::Value;
     use crate::jir::repr::Func;
     use crate::jir::semantic::{BodyKind, TypeId};
     use crate::jir::types::TypeTable;

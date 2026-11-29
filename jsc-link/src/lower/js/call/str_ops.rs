@@ -34,7 +34,7 @@ impl JsCx<'_> {
     }
 
     /// Holds an expression in a temp if it is not already an atomic literal/ident.
-    fn hold_str_atom(&self, expr: Expr, prelude: &mut Vec<Stmt>) -> Expr {
+    fn hold_str_atom(&mut self, expr: Expr, prelude: &mut Vec<Stmt>) -> Expr {
         if matches!(expr, Expr::Ident(_) | Expr::Str(_) | Expr::Num(_)) {
             expr
         } else {
@@ -44,9 +44,14 @@ impl JsCx<'_> {
         }
     }
 
-    fn str_needle_expr(&self, value: ValueId, prelude: &mut Vec<Stmt>) -> Res<Option<Expr>> {
+    fn hold_str_val(&mut self, value: ValueId, prelude: &mut Vec<Stmt>) -> Res<Expr> {
+        let expr = self.expr_of(value)?;
+        Ok(self.hold_str_atom(expr, prelude))
+    }
+
+    fn str_needle_expr(&mut self, value: ValueId, prelude: &mut Vec<Stmt>) -> Res<Option<Expr>> {
         if self.is_str_val(value)? {
-            return Ok(Some(self.hold_str_atom(self.expr_of(value)?, prelude)));
+            return Ok(Some(self.hold_str_val(value, prelude)?));
         }
         if self.is_char_val(value)? {
             return Ok(Some(match self.expr_of(value)? {
@@ -86,7 +91,7 @@ impl JsCx<'_> {
     /// `None` (an ordinary call) for anything the lowering does not see exactly: a callee the
     /// flat ABI reshaped, an unused result, or argument types other than the producer's.
     pub(super) fn lower_str_call(
-        &self,
+        &mut self,
         op: &Op,
         operation: StandardOperation,
         callee: &Callee,
@@ -148,31 +153,31 @@ impl JsCx<'_> {
     }
 
     fn lower_str_basic_call(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
         prelude: &mut Vec<Stmt>,
     ) -> Res<Option<Lowered>> {
         let value = match (operation, args) {
             (StandardOperation::StrLen, [s]) if self.is_str_val(*s)? => {
-                jsast::member(self.hold_str_atom(self.expr_of(*s)?, prelude), "length")
+                jsast::member(self.hold_str_val(*s, prelude)?, "length")
             }
             (StandardOperation::StrByteAt, [s, index]) if self.is_str_val(*s)? => {
-                let s = self.hold_str_atom(self.expr_of(*s)?, prelude);
-                let index = self.hold_str_atom(self.expr_of(*index)?, prelude);
+                let s = self.hold_str_val(*s, prelude)?;
+                let index = self.hold_str_val(*index, prelude)?;
                 jsast::method_call(s, "charCodeAt", vec![index])
             }
             (StandardOperation::StrSliceUnchecked, [s, start, end]) if self.is_str_val(*s)? => {
-                let s = self.hold_str_atom(self.expr_of(*s)?, prelude);
-                let start = self.hold_str_atom(self.expr_of(*start)?, prelude);
-                let end = self.hold_str_atom(self.expr_of(*end)?, prelude);
+                let s = self.hold_str_val(*s, prelude)?;
+                let start = self.hold_str_val(*start, prelude)?;
+                let end = self.hold_str_val(*end, prelude)?;
                 jsast::method_call(s, "slice", vec![start, end])
             }
             (StandardOperation::StrEq, [a, b])
                 if self.is_str_val(*a)? && self.is_str_val(*b)? =>
             {
-                let a = self.hold_str_atom(self.expr_of(*a)?, prelude);
-                let b = self.hold_str_atom(self.expr_of(*b)?, prelude);
+                let a = self.hold_str_val(*a, prelude)?;
+                let b = self.hold_str_val(*b, prelude)?;
                 jsast::binary(jsast::BinOp::StrictEq, a, b)
             }
             (
@@ -186,7 +191,7 @@ impl JsCx<'_> {
                     StandardOperation::StrTrimStart => "bstr_trim_start",
                     _ => "bstr_trim_end",
                 };
-                jsast::rt_call(helper, vec![self.hold_str_atom(self.expr_of(*s)?, prelude)])
+                jsast::rt_call(helper, vec![self.hold_str_val(*s, prelude)?])
             }
             _ => return Ok(None),
         };
@@ -194,7 +199,7 @@ impl JsCx<'_> {
     }
 
     fn lower_str_ascii_call(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
         prelude: &mut Vec<Stmt>,
@@ -257,8 +262,8 @@ impl JsCx<'_> {
                 }
             }
             (StandardOperation::StrIsCharBoundary, [s, index]) if self.is_str_val(*s)? => {
-                let s_expr = self.hold_str_atom(self.expr_of(*s)?, prelude);
-                let index_expr = self.hold_str_atom(self.expr_of(*index)?, prelude);
+                let s_expr = self.hold_str_val(*s, prelude)?;
+                let index_expr = self.hold_str_val(*index, prelude)?;
                 if self.is_known_ascii(*s) {
                     let is_u32 = matches!(
                         value::kind(table, table.peeled(self.ty_of(*index)?)),
@@ -291,7 +296,7 @@ impl JsCx<'_> {
     }
 
     fn lower_str_search_call(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
         result: ValueId,
@@ -315,7 +320,7 @@ impl JsCx<'_> {
         } else {
             None
         };
-        let s = self.hold_str_atom(self.expr_of(*s)?, prelude);
+        let s = self.hold_str_val(*s, prelude)?;
         let Some(pattern) = self.str_needle_expr(*pattern, prelude)? else {
             return Ok(None);
         };
@@ -398,7 +403,7 @@ impl JsCx<'_> {
     }
 
     fn lower_str_cmp_call(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
         result: ValueId,
@@ -413,8 +418,8 @@ impl JsCx<'_> {
         let value = match operation {
             StandardOperation::StrCmp => {
                 let ordering_ty = self.ty_of(result)?;
-                let a = self.hold_str_atom(self.expr_of(*a)?, prelude);
-                let b = self.hold_str_atom(self.expr_of(*b)?, prelude);
+                let a = self.hold_str_val(*a, prelude)?;
+                let b = self.hold_str_val(*b, prelude)?;
                 let Some(cmp) = self.str_cmp_expr(ordering_ty, a, b) else {
                     return Ok(None);
                 };
@@ -428,8 +433,8 @@ impl JsCx<'_> {
                 let Some(ordering_field) = self.table.field(result_ty, Some(some.0), 0) else {
                     return Ok(None);
                 };
-                let a = self.hold_str_atom(self.expr_of(*a)?, prelude);
-                let b = self.hold_str_atom(self.expr_of(*b)?, prelude);
+                let a = self.hold_str_val(*a, prelude)?;
+                let b = self.hold_str_val(*b, prelude)?;
                 let Some(cmp) = self.str_cmp_expr(ordering_field.ty, a, b) else {
                     return Ok(None);
                 };
@@ -450,7 +455,7 @@ impl JsCx<'_> {
     }
 
     fn lower_str_strip_call(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
         result: ValueId,
@@ -465,7 +470,7 @@ impl JsCx<'_> {
         let Some((none, some)) = self.option_variants(result)? else {
             return Ok(None);
         };
-        let s = self.hold_str_atom(self.expr_of(*s)?, prelude);
+        let s = self.hold_str_val(*s, prelude)?;
         let Some(pattern) = self.str_needle_expr(*pattern, prelude)? else {
             return Ok(None);
         };
@@ -503,7 +508,7 @@ impl JsCx<'_> {
     }
 
     fn lower_str_get_call(
-        &self,
+        &mut self,
         args: &[ValueId],
         result: ValueId,
         prelude: &mut Vec<Stmt>,
@@ -520,7 +525,7 @@ impl JsCx<'_> {
         let table = self.table;
         let ty = self.ty_of(result)?;
         let s_known_ascii = self.is_known_ascii(*s);
-        let s = self.hold_str_atom(self.expr_of(*s)?, prelude);
+        let s = self.hold_str_val(*s, prelude)?;
         let Some(shape) = self.decompose_str_range(*range, prelude)? else {
             return Ok(None);
         };
@@ -613,7 +618,7 @@ impl JsCx<'_> {
     }
 
     fn lower_str_index_call(
-        &self,
+        &mut self,
         callee: &Callee,
         item: ItemId,
         link_name: StrId,
@@ -627,7 +632,7 @@ impl JsCx<'_> {
         if !self.is_str_val(*s)? {
             return Ok(None);
         }
-        let s = self.hold_str_atom(self.expr_of(*s)?, prelude);
+        let s = self.hold_str_val(*s, prelude)?;
         let Some(shape) = self.decompose_str_range(*range, prelude)? else {
             return Ok(None);
         };
@@ -674,7 +679,7 @@ impl JsCx<'_> {
 
     /// Lowers Phase 5 `core::str` fast comparison/search hooks (`patches/0021-bstr-str-ops.patch`).
     pub(super) fn lower_fast_str_call(
-        &self,
+        &mut self,
         op: &Op,
         operation: StandardOperation,
         args: &[ValueId],
@@ -739,7 +744,7 @@ impl JsCx<'_> {
     }
 
     fn lower_fast_str_pred(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -802,7 +807,7 @@ impl JsCx<'_> {
     }
 
     fn lower_fast_str_find(
-        &self,
+        &mut self,
         operation: StandardOperation,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
@@ -905,7 +910,7 @@ impl JsCx<'_> {
     /// Extracts `(base, off, len)` for a `VarSlice` byte-view while evaluating non-atomic
     /// expressions at most once.
     fn extract_byte_view_var_slice(
-        &self,
+        &mut self,
         bv: ByteView,
         v: ValueId,
         prelude: &mut Vec<Stmt>,
@@ -936,9 +941,12 @@ impl JsCx<'_> {
             let l = self.bind_atom(jsast::member(held, rcgjs_object::ptr::LEN), prelude);
             return Ok((b, o, l));
         }
-        let base = self.bind_atom(self.byte_view_base_expr(bv, v)?, prelude);
-        let off = self.bind_atom(self.byte_view_off_expr(v)?, prelude);
-        let len = self.bind_atom(self.byte_view_len_expr(v)?, prelude);
+        let base_expr = self.byte_view_base_expr(bv, v)?;
+        let base = self.bind_atom(base_expr, prelude);
+        let off_expr = self.byte_view_off_expr(v)?;
+        let off = self.bind_atom(off_expr, prelude);
+        let len_expr = self.byte_view_len_expr(v)?;
+        let len = self.bind_atom(len_expr, prelude);
         Ok((base, off, len))
     }
 
@@ -997,7 +1005,7 @@ impl JsCx<'_> {
     /// Phase 2C: Lowers authenticated `core::slice::<impl [u8]>::{starts_with,ends_with}` over
     /// `ByteStr` (`js-str=bytes`) views directly to JS `charCodeAt` / `startsWith` / `endsWith`.
     pub(super) fn lower_bstr_slice_search(
-        &self,
+        &mut self,
         op: &Op,
         callee: &Callee,
         args: &[ValueId],
@@ -1033,7 +1041,7 @@ impl JsCx<'_> {
     }
 
     pub(super) fn lower_bstr_slice_search_views(
-        &self,
+        &mut self,
         is_starts: bool,
         h_v: ValueId,
         hbv: ByteView,
@@ -1061,7 +1069,7 @@ impl JsCx<'_> {
     }
 
     fn lower_bstr_slice_search_const(
-        &self,
+        &mut self,
         is_starts: bool,
         h_v: ValueId,
         hbv: ByteView,
@@ -1080,7 +1088,7 @@ impl JsCx<'_> {
         let pat = jsast::string(pat_str);
         Ok(match hbv.mode {
             ByteViewMode::FullSlice => {
-                let h = self.hold_str_atom(self.expr_of(h_v)?, prelude);
+                let h = self.hold_str_val(h_v, prelude)?;
                 if nlen == 1 {
                     let code = f64::from(bytes[0]);
                     let idx = if is_starts {
@@ -1145,7 +1153,7 @@ impl JsCx<'_> {
     }
 
     fn lower_bstr_slice_search_dynamic(
-        &self,
+        &mut self,
         is_starts: bool,
         h_v: ValueId,
         hbv: ByteView,
@@ -1155,13 +1163,13 @@ impl JsCx<'_> {
     ) -> Res<Expr> {
         Ok(match (hbv.mode, nbv.mode) {
             (ByteViewMode::FullSlice, ByteViewMode::FullSlice) => {
-                let h = self.hold_str_atom(self.expr_of(h_v)?, prelude);
-                let n = self.hold_str_atom(self.expr_of(n_v)?, prelude);
+                let h = self.hold_str_val(h_v, prelude)?;
+                let n = self.hold_str_val(n_v, prelude)?;
                 let method = if is_starts { "startsWith" } else { "endsWith" };
                 jsast::method_call(h, method, vec![n])
             }
             (ByteViewMode::FullSlice, ByteViewMode::VarSlice) => {
-                let h = self.hold_str_atom(self.expr_of(h_v)?, prelude);
+                let h = self.hold_str_val(h_v, prelude)?;
                 let (nb, no, nl) = self.extract_byte_view_var_slice(nbv, n_v, prelude)?;
                 let nsub = jsast::method_call(
                     nb,
@@ -1177,7 +1185,7 @@ impl JsCx<'_> {
             }
             (ByteViewMode::VarSlice, ByteViewMode::FullSlice) => {
                 let (hb, ho, hl) = self.extract_byte_view_var_slice(hbv, h_v, prelude)?;
-                let n = self.hold_str_atom(self.expr_of(n_v)?, prelude);
+                let n = self.hold_str_val(n_v, prelude)?;
                 let check = if is_starts {
                     jsast::method_call(hb, "startsWith", vec![n.clone(), ho])
                 } else {
@@ -1245,7 +1253,7 @@ impl JsCx<'_> {
     /// Decomposes a `Range`, `RangeFrom`, `RangeTo`, or `RangeFull` value into held endpoints plus
     /// a lazy fallback range expression.
     fn decompose_str_range(
-        &self,
+        &mut self,
         range: ValueId,
         prelude: &mut Vec<Stmt>,
     ) -> Res<Option<StrRange>> {

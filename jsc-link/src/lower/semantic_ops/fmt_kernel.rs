@@ -1052,7 +1052,7 @@ use rcgjs_object::jir::decline::OpClass;
 /// A mark is a committed non-`Baseline` carrier on a constructor call's result — a shape only
 /// [`crate::plan::representation`] produces, and only on identity-proven sites — so `off`,
 /// `report` and an uncommitted `on` run never reach past the identity check here.
-pub(crate) fn intercept(cx: &JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
+pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
     let OpKind::Call {
         callee,
         args,
@@ -1076,8 +1076,9 @@ pub(crate) fn intercept(cx: &JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
         },
         _ => return Ok(None),
     };
-    let marked = |v: ValueId| cx.func.values[v.0 as usize].carrier != Carrier::Baseline;
-    let view = View::new(cx.func, cx.table, cx.interns);
+    let func = cx.func;
+    let marked = |v: ValueId| func.values[v.0 as usize].carrier != Carrier::Baseline;
+    let view = View::new(func, cx.table, cx.interns);
     match operation {
         StandardOperation::FormatArgumentNewDisplay
         | StandardOperation::FormatArgumentNewLowerHex
@@ -1293,7 +1294,7 @@ fn find_placeholder_spec(
 /// UTF-8 (`decode_template`), the integer, `bool`, `f64`, and `f32` texts are ASCII, a `char` is
 /// one scalar, and a native `String` source's text is itself only ever built from such pieces.
 fn format_text(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     root: Root,
     path: &[Proj],
     kind: DisplayKind,

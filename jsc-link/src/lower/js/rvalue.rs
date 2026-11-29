@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::evaluation::OperandEvaluation;
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::repr::{Func, OpKind, ValueId};
 use rcgjs_object::jir::semantic::{BinaryOp, CastKind, UnaryOp};
@@ -518,7 +519,7 @@ struct StrictI32Ctx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
     interns: &'a rcgjs_object::jir::interns::Interns,
-    defs: &'a BTreeMap<ValueId, (u32, u32)>,
+    defs: &'a IndexVec<ValueId, Option<(u32, u32)>>,
     smi_u32_fields: &'a BTreeSet<(TypeId, u32)>,
     smi_ptr_values: BTreeSet<ValueId>,
 }
@@ -536,7 +537,7 @@ impl StrictI32Ctx<'_> {
         if !is_u32_num(self.table, self.func.values[v.0 as usize].ty) {
             return false;
         }
-        let Some(&(bi, oi)) = self.defs.get(&v) else {
+        let Some((bi, oi)) = self.defs.get(v).copied().flatten() else {
             return false;
         };
         matches!(
@@ -827,7 +828,7 @@ pub(super) fn strict_i32_u32_values(
     func: &Func,
     table: &TypeTable,
     interns: &rcgjs_object::jir::interns::Interns,
-    defs: &BTreeMap<ValueId, (u32, u32)>,
+    defs: &IndexVec<ValueId, Option<(u32, u32)>>,
     carried_pairs: &BTreeMap<ValueId, CarriedPair>,
     smi_u32_fields: &BTreeSet<(TypeId, u32)>,
 ) -> BTreeSet<ValueId> {
@@ -864,7 +865,7 @@ pub struct BinaryArgs {
 
 impl<'a> JsCx<'a> {
     /// `l op r` at operand type `ty` (`rvalue.rs::codegen_rvalue`, `BinaryOp` arm).
-    pub fn binary(&self, args: BinaryArgs) -> Res<Expr> {
+    pub fn binary(&mut self, args: BinaryArgs) -> Res<Expr> {
         let BinaryArgs {
             op,
             ty,
@@ -924,7 +925,7 @@ impl<'a> JsCx<'a> {
         ))
     }
 
-    fn i64_shift_amount(&self, rhs: ValueId) -> Res<Expr> {
+    fn i64_shift_amount(&mut self, rhs: ValueId) -> Res<Expr> {
         let rhs_ty = self.ty_of(rhs)?;
         if self.is_i64_ty(rhs_ty) {
             return Ok(self.pair_of(rhs)?.0);
@@ -939,7 +940,7 @@ impl<'a> JsCx<'a> {
 
     /// Lowers a 64-bit integer `Binary` op whose result is itself an `i64`/`u64` pair.
     pub(super) fn i64_binary_pair_stmts(
-        &self,
+        &mut self,
         stmts: &mut Vec<Stmt>,
         op: BinaryOp,
         ty: TypeId,
@@ -1003,7 +1004,7 @@ impl<'a> JsCx<'a> {
     /// Lowers a `Binary` op with 64-bit integer operands whose result is NOT a 64-bit pair
     /// (comparisons, three-way `Cmp`, or an escaped `*WithOverflow` tuple).
     pub(super) fn i64_binary_expr_stmts(
-        &self,
+        &mut self,
         stmts: &mut Vec<Stmt>,
         op: BinaryOp,
         ty: TypeId,
@@ -1056,7 +1057,7 @@ impl<'a> JsCx<'a> {
 
     /// Lowers a 64-bit integer `Unary` op (`Not` or `Neg`).
     pub(super) fn i64_unary_pair_stmts(
-        &self,
+        &mut self,
         stmts: &mut Vec<Stmt>,
         op: UnaryOp,
         operand: ValueId,
@@ -1082,7 +1083,7 @@ impl<'a> JsCx<'a> {
     /// `Math.imul` over the operands, and only the flag compares against the rounded product: a
     /// product outside the type's range rounds to a double outside it too, never to a value
     /// inside.
-    fn with_overflow(&self, op: BinaryOp, ty: TypeId, lhs: Expr, rhs: Expr) -> Res<Expr> {
+    fn with_overflow(&mut self, op: BinaryOp, ty: TypeId, lhs: Expr, rhs: Expr) -> Res<Expr> {
         let (Some((signed, bits)), Some(js_op)) = (self.table.int_info(ty), overflow_operator(op))
         else {
             return Err(decline(
@@ -1109,7 +1110,7 @@ impl<'a> JsCx<'a> {
 
     /// A 32 bit product over operands evaluated once each: `Math.imul(l, r)`, the product modulo
     /// 2^32 that the wrapped half masks, and the rounded `l * r` only the flag compares against.
-    fn product_32_halves(&self, lhs: Expr, rhs: Expr) -> (Expr, Expr) {
+    fn product_32_halves(&mut self, lhs: Expr, rhs: Expr) -> (Expr, Expr) {
         let (lhs, lhs_again) = self.read_twice(lhs);
         let (rhs, rhs_again) = self.read_twice(rhs);
         (
@@ -1122,7 +1123,7 @@ impl<'a> JsCx<'a> {
     /// ([`carried_overflow_pairs`]): the exact `l op r`, with no wrap and no pair around it, or
     /// the one half of a 32 bit product that is read.
     pub(super) fn carried_pair_value(
-        &self,
+        &mut self,
         carrier: PairCarrier,
         op: BinaryOp,
         ty: TypeId,
@@ -1155,7 +1156,7 @@ impl<'a> JsCx<'a> {
     /// result `x` — the wrapped `mask(x)` or the flag `mask(x) !== x` — or, for a 32 bit product,
     /// the half the value already is.
     pub(super) fn carried_pair_field(
-        &self,
+        &mut self,
         pair: CarriedPair,
         base: ValueId,
         field: u32,
@@ -1198,7 +1199,7 @@ impl<'a> JsCx<'a> {
 
     /// `value` read twice, evaluated once: itself when it is a name or a literal, otherwise an
     /// assignment to a hoisted temporary for the first read and the temporary for the second.
-    fn read_twice(&self, value: Expr) -> (Expr, Expr) {
+    fn read_twice(&mut self, value: Expr) -> (Expr, Expr) {
         if matches!(
             value,
             Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) | Expr::BigInt(_)
@@ -1210,13 +1211,13 @@ impl<'a> JsCx<'a> {
     }
 
     /// A fresh hoisted temporary, for an assignment spelled inside an expression.
-    fn temp_name(&self) -> Expr {
+    fn temp_name(&mut self) -> Expr {
         self.temp(jsast::undefined()).1
     }
 
     /// Every other binary operator (`rvalue.rs::codegen_binop`).
     fn binop(
-        &self,
+        &mut self,
         op: BinaryOp,
         ty: TypeId,
         rhs_ty: TypeId,
@@ -1465,7 +1466,7 @@ impl<'a> JsCx<'a> {
             }
             Expr::RawNum(s) => s.parse::<u32>().ok().map(|v| mask_bits(u128::from(v))),
             Expr::Ident(name) => {
-                if self.formal_param_names.borrow().contains(name) {
+                if self.is_formal_param_name(name) {
                     return None;
                 }
                 let mut found: Option<u32> = None;
@@ -1542,12 +1543,18 @@ impl<'a> JsCx<'a> {
     }
 
     /// `v as to` (`rvalue.rs::codegen_cast`).
-    pub fn cast(&self, kind: CastKind, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Res<Expr> {
+    pub fn cast(
+        &mut self,
+        kind: CastKind,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: Expr,
+    ) -> Res<Expr> {
         self.cast_with_int32_only(kind, from_ty, to_ty, value, false)
     }
 
     pub fn cast_with_int32_only(
-        &self,
+        &mut self,
         kind: CastKind,
         from_ty: TypeId,
         to_ty: TypeId,
@@ -1807,7 +1814,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The pointer coercions, told apart by their two types (`rvalue.rs:601-668`).
-    fn pointer_coercion(&self, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Res<Expr> {
+    fn pointer_coercion(&mut self, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Res<Expr> {
         let table = self.table;
         let from_kind = value::kind(table, from_ty);
         let to_kind = value::kind(table, to_ty);
@@ -1897,7 +1904,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `Unsize` (`unsize.rs::coerce_unsized`), without the rows that need a vtable name.
-    fn coerce_unsized(&self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
+    fn coerce_unsized(&mut self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
         let table = self.table;
         let from_kind = value::kind(table, from_ty);
         let to_kind = value::kind(table, to_ty);
@@ -1946,7 +1953,7 @@ impl<'a> JsCx<'a> {
 
     /// The struct row of `coerce_unsized`: `Adt<..>` to the same `Adt<..>` with one field
     /// coerced.
-    fn coerce_unsized_struct(&self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
+    fn coerce_unsized_struct(&mut self, value: Expr, from_ty: TypeId, to_ty: TypeId) -> Res<Expr> {
         let table = self.table;
         let (Some(from), Some(to)) = (
             table.get(table.peeled(from_ty)),
@@ -2067,7 +2074,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `unsize.rs::fatten_tail`.
-    fn fatten_tail(&self, value: Expr, source: TypeId, target: TypeId) -> Res<Expr> {
+    fn fatten_tail(&mut self, value: Expr, source: TypeId, target: TypeId) -> Res<Expr> {
         let table = self.table;
         let (source_tail, target_tail) = self.lockstep_tails(source, target)?;
         let meta = match (
@@ -2092,7 +2099,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `unsize.rs::fatten`, without the `dyn` rows that need a vtable name.
-    fn fatten(&self, value: Expr, source: TypeId, target: TypeId, raw: bool) -> Res<Expr> {
+    fn fatten(&mut self, value: Expr, source: TypeId, target: TypeId, raw: bool) -> Res<Expr> {
         let table = self.table;
         match (value::kind(table, source), value::kind(table, target)) {
             (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(_))) => {
@@ -2209,7 +2216,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// A float to integer cast (`rvalue.rs::codegen_float_to_int`).
-    fn float_to_int(&self, to_ty: TypeId, value: Expr) -> Res<Expr> {
+    fn float_to_int(&mut self, to_ty: TypeId, value: Expr) -> Res<Expr> {
         let Some((signed, bits)) = self.table.int_info(to_ty) else {
             return Err(decline(OpClass::Cast, "FloatToInt into a non-integer"));
         };
@@ -2273,7 +2280,7 @@ impl<'a> JsCx<'a> {
 
     /// Lowers a `Cast` whose destination is a 64-bit integer `(lo, hi)` pair.
     pub(super) fn i64_cast_pair_stmts(
-        &self,
+        &mut self,
         stmts: &mut Vec<Stmt>,
         kind: CastKind,
         from_ty: TypeId,
@@ -2308,7 +2315,8 @@ impl<'a> JsCx<'a> {
             }
             CastKind::Transmute => self.transmute_to_i64_pair(stmts, from_ty, to_ty, operand),
             CastKind::PointerExposeProvenance => {
-                let expr = self.cast(kind, from_ty, to_ty, self.expr_of(operand)?)?;
+                let operand_expr = self.expr_of(operand)?;
+                let expr = self.cast(kind, from_ty, to_ty, operand_expr)?;
                 let expr = super::i64_pair::materialize(self, stmts, expr);
                 Ok(super::i64_pair::unpack_bigint_exprs(expr))
             }
@@ -2323,7 +2331,7 @@ impl<'a> JsCx<'a> {
     /// Lowers a `Cast` whose source is a 64-bit integer `(lo, hi)` pair and whose destination is
     /// NOT a 64-bit integer.
     pub(super) fn i64_cast_expr_stmts(
-        &self,
+        &mut self,
         stmts: &mut Vec<Stmt>,
         kind: CastKind,
         from_ty: TypeId,
@@ -2362,7 +2370,8 @@ impl<'a> JsCx<'a> {
             }
             CastKind::Transmute => self.transmute_from_i64_pair(stmts, from_ty, to_ty, operand),
             CastKind::PointerWithExposedProvenance | CastKind::Subtype => {
-                self.cast(kind, from_ty, to_ty, self.expr_of(operand)?)
+                let operand_expr = self.expr_of(operand)?;
+                self.cast(kind, from_ty, to_ty, operand_expr)
             }
             _ => Err(decline(
                 OpClass::Cast,
@@ -2373,7 +2382,7 @@ impl<'a> JsCx<'a> {
 
     /// A fresh aggregate (`rvalue.rs::codegen_aggregate`), given the already lowered fields.
     pub fn aggregate(
-        &self,
+        &mut self,
         ty: TypeId,
         variant: u32,
         active_field: Option<u32>,
@@ -2496,7 +2505,13 @@ impl<'a> JsCx<'a> {
 
     /// `[v; N]` (`rvalue.rs`, `Repeat` arm). `element` is the element expression read without a
     /// clone; `is_constant` says whether it builds a fresh value at every evaluation.
-    pub fn repeat(&self, element_ty: TypeId, element: Expr, count: u64, is_constant: bool) -> Expr {
+    pub fn repeat(
+        &mut self,
+        element_ty: TypeId,
+        element: Expr,
+        count: u64,
+        is_constant: bool,
+    ) -> Expr {
         if !self.table.needs_clone(element_ty) {
             if self.opts.is_optimized()
                 && (8..=0x7fff_ffff).contains(&count)
@@ -2584,7 +2599,7 @@ impl<'a> JsCx<'a> {
     /// `Discriminant(base)` (`rvalue.rs::codegen_discriminant`): the tag when `as_tag`, the
     /// number otherwise, `discr_ty` being the result's integer type.
     pub fn discriminant(
-        &self,
+        &mut self,
         ty: TypeId,
         value: Expr,
         discr_ty: TypeId,
@@ -2671,7 +2686,7 @@ impl<'a> JsCx<'a> {
     /// `SetDiscriminant` (`base.rs::codegen_set_discriminant`): the statements that change the
     /// variant of `place` (of type `ty`, read as `target`).
     pub fn set_discriminant(
-        &self,
+        &mut self,
         place: super::place::JsPlace,
         ty: TypeId,
         variant: u32,

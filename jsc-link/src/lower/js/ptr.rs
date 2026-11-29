@@ -68,7 +68,7 @@ impl StrPtrRepr {
 )]
 impl<'a> JsCx<'a> {
     /// The value behind `pointer`, a **raw** pointer to `pointee` (`ptr.rs::deref_read`).
-    pub fn deref_read(&self, pointee: TypeId, pointer: Expr) -> Expr {
+    pub fn deref_read(&mut self, pointee: TypeId, pointer: Expr) -> Expr {
         let table = self.table;
         if table.is_zst(pointee) {
             return jsast::undefined();
@@ -101,7 +101,7 @@ impl<'a> JsCx<'a> {
 
     /// The statements that store `value` through `pointer`, a **raw** pointer to `pointee`
     /// (`ptr.rs::deref_write`).
-    pub fn deref_write(&self, pointee: TypeId, pointer: Expr, value: Expr) -> Res<Vec<Stmt>> {
+    pub fn deref_write(&mut self, pointee: TypeId, pointer: Expr, value: Expr) -> Res<Vec<Stmt>> {
         let table = self.table;
         if table.is_zst(pointee) {
             return Ok(vec![jsast::expr_stmt(value)]);
@@ -177,7 +177,7 @@ impl<'a> JsCx<'a> {
 
     /// Overwrites an indirect object value in place without rebinding any parent property/slot.
     pub(super) fn overwrite_indirect(
-        &self,
+        &mut self,
         pointee: TypeId,
         target: Expr,
         value: Expr,
@@ -209,7 +209,7 @@ impl<'a> JsCx<'a> {
 
     /// The statements that store `value` into `target`, the pointee's own JS value
     /// (`ptr.rs::write_indirect`).
-    pub fn write_indirect(&self, pointee: TypeId, target: Expr, value: Expr) -> Res<Vec<Stmt>> {
+    pub fn write_indirect(&mut self, pointee: TypeId, target: Expr, value: Expr) -> Res<Vec<Stmt>> {
         let table = self.table;
         if table.is_zst(pointee) {
             return Ok(vec![jsast::expr_stmt(value)]);
@@ -256,7 +256,7 @@ impl<'a> JsCx<'a> {
     /// assignments without calling `__rt.overwrite` (avoiding `for..in`, `delete`, V8 dictionary
     /// mode transitions, and temporary object literal allocations).
     fn try_inline_overwrite(
-        &self,
+        &mut self,
         pointee: TypeId,
         target: Expr,
         value: Expr,
@@ -470,7 +470,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `pointer.add(count)` (`ptr.rs::add`).
-    pub fn ptr_add(&self, pointee: TypeId, pointer: Expr, count: Expr) -> Expr {
+    pub fn ptr_add(&mut self, pointee: TypeId, pointer: Expr, count: Expr) -> Expr {
         if count == jsast::num(0) {
             return pointer;
         }
@@ -551,7 +551,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `pointer.wrapping_add(count)` (`ptr.rs::wrapping_add`).
-    pub fn ptr_wrapping_add(&self, pointee: TypeId, pointer: Expr, count: Expr) -> Expr {
+    pub fn ptr_wrapping_add(&mut self, pointee: TypeId, pointer: Expr, count: Expr) -> Expr {
         if count == jsast::num(0) {
             return pointer;
         }
@@ -698,7 +698,7 @@ impl<'a> JsCx<'a> {
     /// Lowers a single-element `copy`/`copy_nonoverlapping` whose `src` is a bare indirect
     /// reference (eliding `__rt.box`) directly into a clone + `deref_write` into `dst`.
     pub fn ptr_copy_one_from_ref(
-        &self,
+        &mut self,
         pointee: TypeId,
         dst: Expr,
         src_ref: Expr,
@@ -732,7 +732,7 @@ impl<'a> JsCx<'a> {
 
     /// `ptr::copy`/`copy_nonoverlapping` as a statement (`ptr.rs::copy`).
     pub fn ptr_copy(
-        &self,
+        &mut self,
         pointee: TypeId,
         dst: Expr,
         src: Expr,
@@ -809,7 +809,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `&*raw` (`ptr.rs::raw_to_ref`).
-    pub fn raw_to_ref(&self, pointee: TypeId, raw: Expr) -> Expr {
+    pub fn raw_to_ref(&mut self, pointee: TypeId, raw: Expr) -> Expr {
         if self.soa_layout(pointee).is_some() {
             return raw;
         }
@@ -934,7 +934,7 @@ impl<'a> JsCx<'a> {
     /// When `data_ty` is known, convert `data` from its actual pointee to the target data pointer's
     /// pointee through [`Self::cast_pointer`] before wrapping it in a slice, `str`, or thin result.
     pub fn build_fat(
-        &self,
+        &mut self,
         pointee: TypeId,
         mutable: bool,
         data_ty: Option<TypeId>,
@@ -1155,7 +1155,7 @@ impl<'a> JsCx<'a> {
     /// folded byte offset) uses `__rt.thin` rather than `__rt.unscale*` so a fresh heap block is
     /// not prematurely retyped or zero-filled before a subsequent `__rt.retype_rc` reshapes it,
     /// while scaled byte views (`p.sc !== undefined`) are still unscaled to element units.
-    fn cast_slice_data(&self, from_pointee: TypeId, element: TypeId, data: Expr) -> Res<Expr> {
+    fn cast_slice_data(&mut self, from_pointee: TypeId, element: TypeId, data: Expr) -> Res<Expr> {
         let table = self.table;
         let mut from = table.peeled(from_pointee);
         let mut depth = 0;
@@ -1195,7 +1195,7 @@ impl<'a> JsCx<'a> {
     /// Converts a raw pointer with pointee `from_pointee` into a byte-element pointer for `str`
     /// reconstruction (`build_fat` on `TypeKind::Str`), without needing a standalone `u8`
     /// [`TypeId`] in the type table.
-    fn cast_to_byte_ptr(&self, from_pointee: TypeId, value: Expr, depth: u32) -> Res<Expr> {
+    fn cast_to_byte_ptr(&mut self, from_pointee: TypeId, value: Expr, depth: u32) -> Res<Expr> {
         let table = self.table;
         if depth >= CAST_DEPTH {
             return Err(decline(
@@ -1275,7 +1275,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `s.as_ptr()` (`ptr.rs::str_to_byte_ptr`).
-    pub fn str_to_byte_ptr(&self, string: Expr) -> Expr {
+    pub fn str_to_byte_ptr(&mut self, string: Expr) -> Expr {
         let bytes = self.str_to_bytes(string);
         let (setup, sb) = self.reread(bytes, &[BUF, OFF]);
         sequenced(
@@ -1292,7 +1292,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// `str::from_utf8_unchecked(v)` (`ptr.rs::bytes_to_str`).
-    pub fn bytes_to_str(&self, bytes: Expr) -> Expr {
+    pub fn bytes_to_str(&mut self, bytes: Expr) -> Expr {
         let (setup, bytes) = self.reread(bytes, &[BUF, OFF, LEN]);
         let decoded = jsast::rt_call(
             "bytes_str",
@@ -1356,7 +1356,7 @@ impl<'a> JsCx<'a> {
     /// The `str` arms of the pointer cast matrix over two pointee types (`ptr.rs::cast_str`);
     /// `None` when neither side is a `str`.
     pub fn cast_str(
-        &self,
+        &mut self,
         from_pointee: TypeId,
         to_pointee: TypeId,
         value: Expr,
@@ -1385,7 +1385,7 @@ impl<'a> JsCx<'a> {
     /// memoized views from `__rt.str_bytes`/`__rt.bstr_bytes` detach so writes cannot corrupt the
     /// global memo for unrelated string uses.
     fn cast_str_as(
-        &self,
+        &mut self,
         from_pointee: TypeId,
         to_pointee: TypeId,
         value: Expr,
@@ -1406,12 +1406,12 @@ impl<'a> JsCx<'a> {
                 v
             }
         };
-        let unsupported = || {
-            Ok(self.zombie(format!(
+        let unsupported = |this: &mut Self| {
+            Ok(this.zombie(format!(
                 "rustc_codegen_js cannot cast a pointer to `{}` into a pointer to `{}`: a `str` \
                  is a JavaScript string, whose only byte view is the UTF-8 one `as_bytes` produces",
-                self.type_display(from_pointee),
-                self.type_display(to_pointee),
+                this.type_display(from_pointee),
+                this.type_display(to_pointee),
             )))
         };
         Some(match (from_str, to_str) {
@@ -1441,7 +1441,7 @@ impl<'a> JsCx<'a> {
                         ptr::slot(ptr::slot_buf(sb.clone()), ptr::slot_off(sb)),
                     ))
                 }
-                _ => unsupported(),
+                _ => unsupported(self),
             },
             (true, false) => match value::kind(table, to_pointee) {
                 Some(TypeKind::Slice(element)) if value::is_u8(table, *element) => {
@@ -1461,7 +1461,7 @@ impl<'a> JsCx<'a> {
                 } else {
                     self.str_to_byte_ptr(value)
                 }),
-                _ => unsupported(),
+                _ => unsupported(self),
             },
             (false, true) => match value::kind(table, from_pointee) {
                 Some(TypeKind::Slice(element)) if table.byte_element(*element) => {
@@ -1471,7 +1471,7 @@ impl<'a> JsCx<'a> {
                         self.bytes_to_str(value)
                     })
                 }
-                _ => unsupported(),
+                _ => unsupported(self),
             },
             (false, false) => Ok(value),
         })
@@ -1479,7 +1479,12 @@ impl<'a> JsCx<'a> {
 
     /// [`Self::cast_str`] over two **pointer** types (`ptr.rs::cast_str_ptr`), plus lazy
     /// live-address provenance recovery for integer -> sized raw pointer casts.
-    pub fn cast_str_ptr(&self, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Option<Res<Expr>> {
+    pub fn cast_str_ptr(
+        &mut self,
+        from_ty: TypeId,
+        to_ty: TypeId,
+        value: Expr,
+    ) -> Option<Res<Expr>> {
         if self
             .table
             .int_info(self.table.peeled(from_ty))
@@ -1505,7 +1510,12 @@ impl<'a> JsCx<'a> {
     }
 
     /// `value as *const to_pointee` (`ptr.rs::cast_pointer`).
-    pub fn cast_pointer(&self, from_pointee: TypeId, to_pointee: TypeId, value: Expr) -> Res<Expr> {
+    pub fn cast_pointer(
+        &mut self,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+        value: Expr,
+    ) -> Res<Expr> {
         if let Some(converted) = self.cast_str(from_pointee, to_pointee, value.clone()) {
             return converted;
         }
@@ -1530,22 +1540,19 @@ impl<'a> JsCx<'a> {
     }
 
     fn cast_pointer_at(
-        &self,
+        &mut self,
         from_pointee: TypeId,
         to_pointee: TypeId,
         value: Expr,
         depth: u32,
     ) -> Res<Expr> {
         let table = self.table;
-        let unsupported = || {
-            Ok(self.zombie(format!(
+        if depth >= CAST_DEPTH {
+            return Ok(self.zombie(format!(
                 "rustc_codegen_js cannot cast a pointer to `{}` into a pointer to `{}`",
                 self.type_display(from_pointee),
                 self.type_display(to_pointee),
-            )))
-        };
-        if depth >= CAST_DEPTH {
-            return unsupported();
+            )));
         }
         let from = table.peeled(from_pointee);
         let to = table.peeled(to_pointee);
@@ -1635,7 +1642,7 @@ impl<'a> JsCx<'a> {
         })
     }
 
-    fn cast_pointer_sized(&self, cast: PointerCast) -> Res<Expr> {
+    fn cast_pointer_sized(&mut self, cast: PointerCast) -> Res<Expr> {
         let PointerCast {
             from_pointee,
             to_pointee,
@@ -1645,11 +1652,11 @@ impl<'a> JsCx<'a> {
             depth,
         } = cast;
         let table = self.table;
-        let unsupported = || {
-            Ok(self.zombie(format!(
+        let unsupported = |this: &mut Self| {
+            Ok(this.zombie(format!(
                 "rustc_codegen_js cannot cast a pointer to `{}` into a pointer to `{}`",
-                self.type_display(from_pointee),
-                self.type_display(to_pointee),
+                this.type_display(from_pointee),
+                this.type_display(to_pointee),
             )))
         };
         if table.unsized_tail(to).is_some() {
@@ -1690,7 +1697,7 @@ impl<'a> JsCx<'a> {
                         _ => Ok(value),
                     }
                 } else {
-                    unsupported()
+                    unsupported(self)
                 };
             }
             (Some(TypeKind::Slice(element)), _) => {
@@ -1699,7 +1706,7 @@ impl<'a> JsCx<'a> {
             (Some(TypeKind::Dynamic { .. }), _) => {
                 return Ok(jsast::rt_call("unref", vec![jsast::member(value, PTR)]));
             }
-            (_, Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. })) => return unsupported(),
+            (_, Some(TypeKind::Slice(_) | TypeKind::Dynamic { .. })) => return unsupported(self),
             (Some(TypeKind::Foreign(_)), _) | (_, Some(TypeKind::Foreign(_))) => {
                 // `extern type` pointers are thin opaque pointers with no layout in Rust; casting
                 // to/from another thin pointer preserves the raw pointer representation as-is.
@@ -1708,7 +1715,7 @@ impl<'a> JsCx<'a> {
             _ => {}
         }
         let (Some(from_size), Some(to_size)) = (size_of(table, from), size_of(table, to)) else {
-            return unsupported();
+            return unsupported(self);
         };
         let is_vec_alloc_hook = matches!(
             self.items.get(&self.func.item).and_then(|e| e.standard),
@@ -1882,7 +1889,7 @@ impl<'a> JsCx<'a> {
                 ],
             ));
         }
-        unsupported()
+        unsupported(self)
     }
 
     /// Homogeneous-element aggregate <-> element pointer (`GenericArray<i32, U4> <-> *const i32`)
@@ -2217,9 +2224,7 @@ impl<'a> JsCx<'a> {
     /// Whether the current cast originates in `core/src/slice/mod.rs` (`align_to` /
     /// `align_to_mut`), which validates alignment and whole-element bounds before casting.
     fn is_slice_align_to_origin(&self) -> bool {
-        self.origin
-            .get()
-            .and_then(|origin| self.fact_of(origin))
+        self.current_fact()
             .and_then(|fact| self.interns.str(fact.file))
             .is_some_and(|file| file.ends_with("core/src/slice/mod.rs"))
     }
@@ -2231,7 +2236,7 @@ impl<'a> JsCx<'a> {
         reason = "mirrors PointerCast fields plus precomputed pointee size and hook flag"
     )]
     fn cast_pointer_to_array(
-        &self,
+        &mut self,
         from_pointee: TypeId,
         to_pointee: TypeId,
         from: TypeId,
@@ -2819,7 +2824,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The reshape of a heap block into a header plus an unsized tail (`ptr.rs::reshape_to_tail`).
-    fn reshape_to_tail(&self, from: TypeId, to: TypeId, value: Expr) -> Res<Expr> {
+    fn reshape_to_tail(&mut self, from: TypeId, to: TypeId, value: Expr) -> Res<Expr> {
         let table = self.table;
         let Some(tail) = table.unsized_tail(to) else {
             return Err(decline(OpClass::Cast, "reshape to a struct without a tail"));
@@ -3195,7 +3200,7 @@ impl<'a> JsCx<'a> {
 
     /// An expression the caller reads `reads` off once each, and the assignment that makes that
     /// safe (`ptr.rs::reread`).
-    pub fn reread(&self, value: Expr, reads: &[&str]) -> (Option<Expr>, Expr) {
+    pub fn reread(&mut self, value: Expr, reads: &[&str]) -> (Option<Expr>, Expr) {
         if duplicable(&value, reads) {
             return (None, value);
         }
@@ -3315,7 +3320,7 @@ fn unwrap_rt_box(expr: Expr) -> Result<(Vec<Expr>, Expr), Expr> {
 /// Lowers `pointer.buf[pointer.off]` for a read-only slot dereference or `raw_to_ref`, collapsing
 /// ephemeral `__rt.box(x)` calls directly to `x` (since `__rt.box(x)` guarantees
 /// `slot.buf[slot.off] === x`) before falling back to [`slot_element_unwrapped`].
-pub(super) fn slot_element_read(cx: &JsCx<'_>, pointer: Expr) -> Expr {
+pub(super) fn slot_element_read(cx: &mut JsCx<'_>, pointer: Expr) -> Expr {
     match unwrap_rt_box(unwrap_offset_cond(pointer)) {
         Ok((prefix, inner)) => sequenced_vec(prefix, inner),
         Err(pointer) => slot_element_unwrapped(cx, pointer),
@@ -3325,7 +3330,7 @@ pub(super) fn slot_element_read(cx: &JsCx<'_>, pointer: Expr) -> Expr {
 /// Lowers `pointer.buf[pointer.off]` for a dereferenced slot, collapsing any `ptr_add` zero-guard
 /// and folding `{ buf, off }` object literals (including after a `Seq` setup) directly to
 /// `buf[off]` without allocating a temporary slot object.
-pub(super) fn slot_element_unwrapped(cx: &JsCx<'_>, pointer: Expr) -> Expr {
+pub(super) fn slot_element_unwrapped(cx: &mut JsCx<'_>, pointer: Expr) -> Expr {
     let pointer = unwrap_offset_cond(pointer);
     let (mut prefix, tail) = peel_seq(pointer);
     if let Expr::Object(fields) = &tail {

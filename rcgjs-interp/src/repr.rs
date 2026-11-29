@@ -2,12 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{
+use rcgjs_object::jir::interns::{Interns, StrId};
+use rcgjs_object::jir::repr::{
     CellId, Func, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
 };
-use crate::jir::semantic::{Callee, DirectItemRef, DropGlue, TypeId};
-use crate::jir::types::TypeTable;
+use rcgjs_object::jir::semantic::{Callee, DirectItemRef, DropGlue, TypeId};
+use rcgjs_object::jir::types::TypeTable;
 
 use super::eval;
 use super::heap::{Heap, Navigated, PathStep, PlaceRef};

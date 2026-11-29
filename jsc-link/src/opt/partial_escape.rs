@@ -4368,7 +4368,7 @@ mod unit {
         let interns = crate::jir::interns::Interns::default();
         for input in [0, 7] {
             let set = vec![(
-                crate::jir::interp::Value::Int {
+                rcgjs_interp::Value::Int {
                     value: input,
                     bits: 32,
                     signed: true,
@@ -4547,10 +4547,10 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
+    use rcgjs_interp::Value;
     use rcgjs_object::object;
 
     use crate::jir::interns::StrId;
-    use crate::jir::interp::Value;
     use crate::jir::repr::Func;
     use crate::jir::semantic::{BodyKind, TypeId};
     use crate::jir::types::TypeTable;

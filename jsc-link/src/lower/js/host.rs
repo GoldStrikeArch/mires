@@ -82,7 +82,7 @@ enum Family<'a> {
 }
 
 /// The payload family of a call, or `None` for a call this module does not own.
-fn family<'a>(cx: &'a JsCx<'_>, op: &'a Op) -> Option<Family<'a>> {
+fn family<'a>(cx: &JsCx<'a>, op: &Op) -> Option<Family<'a>> {
     let OpKind::Call { callee, host, .. } = &op.kind else {
         return None;
     };
@@ -127,7 +127,7 @@ pub fn intercepts(cx: &JsCx<'_>, op: &Op) -> bool {
 /// Lowers a call the JavaScript lowering intercepts instead of calling the callee's body.
 ///
 /// `op.kind` is an `OpKind::Call`; its `host` is the payload when the encoder recorded one.
-pub fn lower_call(cx: &JsCx<'_>, op: &Op) -> Res<Expr> {
+pub fn lower_call(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
     let OpKind::Call { args, .. } = &op.kind else {
         return Err(decline(OpClass::Host, "not a call"));
     };
@@ -146,7 +146,7 @@ pub fn lower_call(cx: &JsCx<'_>, op: &Op) -> Res<Expr> {
 }
 
 /// Lowers a fixed argument-array call after its private-storage proof.
-pub fn lower_host(cx: &JsCx<'_>, op: &Op) -> Res<Expr> {
+pub fn lower_host(cx: &mut JsCx<'_>, op: &Op) -> Res<Expr> {
     let invalid = || decline(OpClass::Host, "unsupported payload-only host operation");
     let OpKind::Host {
         payload: HostPayload::Marker { section, .. },
@@ -188,7 +188,7 @@ pub fn lower_host(cx: &JsCx<'_>, op: &Op) -> Res<Expr> {
 // ---------------------------------------------------------------------------------------------
 
 /// Lowers one `mires-js` host marker (v1 `host.rs::codegen_host_marker`).
-fn host_marker(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
+fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
     // The async markers keep the ordinary safe Rust bodies they have unless the optimizer's
     // future-poller pass applies, exactly as v1's `abi.rs::codegen_call` decides; `intercepts`
     // is what gates that, so reaching here means the pass applies.
@@ -202,9 +202,12 @@ fn host_marker(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Ex
             format!("`{HOST_PREFIX}{marker}` {what}"),
         ))
     };
-    let values = |cx: &JsCx<'_>| -> Res<Vec<Expr>> {
+    let values = |cx: &mut JsCx<'_>| -> Res<Vec<Expr>> {
         args.iter()
-            .map(|arg| host_argument(cx, *arg, cx.expr_of(*arg)?))
+            .map(|arg| {
+                let expr = cx.expr_of(*arg)?;
+                host_argument(cx, *arg, expr)
+            })
             .collect()
     };
 
@@ -362,12 +365,15 @@ fn throw_expr(value: Expr) -> Expr {
 ///
 /// A bare identifier in a body with no cycle is neither, and is spelled as v1 spelled it. The
 /// call form runs in the marker's own effect or accessor and matches v1's direct spelling.
-pub(super) fn closure_thunk(cx: &JsCx<'_>, closure: ValueId) -> Res<(Option<Expr>, Expr, Expr)> {
+pub(super) fn closure_thunk(
+    cx: &mut JsCx<'_>,
+    closure: ValueId,
+) -> Res<(Option<Expr>, Expr, Expr)> {
     closure_thunk_with(cx, closure, true, true)
 }
 
 pub(super) fn closure_thunk_with(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     closure: ValueId,
     convert_params_in: bool,
     convert_result_out: bool,
@@ -622,7 +628,7 @@ fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
 
 /// The one-shot drop callback of a closure a host marker takes ownership of, or `None` when its
 /// drop glue is empty (v1 `host.rs::host_closure_drop`).
-fn closure_drop(cx: &JsCx<'_>, closure: ValueId) -> Res<Option<Expr>> {
+fn closure_drop(cx: &mut JsCx<'_>, closure: ValueId) -> Res<Option<Expr>> {
     let Some(glue) = glue_of(cx, cx.ty_of(closure)?)? else {
         return Ok(None);
     };
@@ -638,7 +644,7 @@ fn closure_drop(cx: &JsCx<'_>, closure: ValueId) -> Res<Option<Expr>> {
 /// The poller and the drop callback are the concrete future's own: `poll_once::<F>` /
 /// `poll_result::<F>` are the marker's sibling instances the encoder recorded on the payload
 /// (`HostPayload::helper`), and the glue comes from the program's drop glue index.
-fn future_driver(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
+fn future_driver(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
     let promise = matches!(marker, "futurepromise" | "futurenativepromise");
     let native = marker == "futurenativepromise";
     let [future] = args else {
@@ -787,7 +793,7 @@ pub(super) fn crossing(
 // ---------------------------------------------------------------------------------------------
 
 /// Lowers a call to a `js!{}` marker (v1 `js_block.rs::codegen_js_block`).
-fn js_block(cx: &JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
+fn js_block(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| decline(OpClass::Host, "a `js!{}` block section is not UTF-8"))?;
     let block = Block::decode(text).map_err(|why| decline(OpClass::Host, why.to_string()))?;
@@ -806,7 +812,10 @@ fn js_block(cx: &JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr>
         slots => {
             let captures: Res<Vec<Expr>> = args
                 .iter()
-                .map(|arg| host_argument(cx, *arg, cx.expr_of(*arg)?))
+                .map(|arg| {
+                    let expr = cx.expr_of(*arg)?;
+                    host_argument(cx, *arg, expr)
+                })
                 .collect();
             let params = (0..slots).map(block::slot_name).collect();
             jsast::call(jsast::arrow(params, jsast::raw_expr(block.text)), captures?)
@@ -834,7 +843,7 @@ fn walk(root: Expr, steps: &[&str]) -> Expr {
 }
 
 /// Lowers a call to a `#[js_extern]` declaration (v1 `js_extern.rs::codegen_js_extern`).
-fn js_extern(cx: &JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
+fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| decline(OpClass::Host, "a `#[js_extern]` descriptor is not UTF-8"))?;
     let descriptor =
@@ -852,7 +861,10 @@ fn js_extern(cx: &JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr
     }
     let lowered: Vec<Expr> = args
         .iter()
-        .map(|arg| host_argument(cx, *arg, cx.expr_of(*arg)?))
+        .map(|arg| {
+            let expr = cx.expr_of(*arg)?;
+            host_argument(cx, *arg, expr)
+        })
         .collect::<Res<Vec<Expr>>>()?;
     let (setup, arguments) = rcgjs_object::evaluation::OperandEvaluation::Materialize
         .capture(lowered, |value| cx.temp(value));
@@ -864,7 +876,7 @@ fn js_extern(cx: &JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr
 }
 
 fn js_extern_value(
-    cx: &JsCx<'_>,
+    cx: &mut JsCx<'_>,
     op: &Op,
     descriptor: &Descriptor,
     required: usize,
@@ -988,7 +1000,7 @@ fn js_binding(descriptor: &Descriptor) -> Expr {
 
 /// `#[js(nullable)]`: `null` and `undefined` become `None`, anything else `Some`
 /// (v1 `js_extern.rs::nullable`).
-fn nullable(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
+fn nullable(cx: &mut JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
     let peeled = cx.table.peeled(ty);
     let variants = cx.table.variants(peeled);
     let index = |name: &str| -> Option<u32> {
@@ -1095,7 +1107,7 @@ fn map_key_argument(marker: &str) -> Option<usize> {
 }
 
 /// Lowers a call to one of the `mires-js` collection markers (v1 `map.rs::codegen_map_marker`).
-fn map_marker(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
+fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
     let Some(arity) = map_arity(marker) else {
         return Err(decline(
             OpClass::Host,

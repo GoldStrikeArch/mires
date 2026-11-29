@@ -1,7 +1,7 @@
 //! The abstract heap and the place navigation both interpreters share.
 
-use crate::jir::semantic::TypeId;
-use crate::jir::types::{TypeKind, TypeTable};
+use rcgjs_object::jir::semantic::TypeId;
+use rcgjs_object::jir::types::{TypeKind, TypeTable};
 
 use super::value::{HeapId, Location, Step, Value};
 use super::Trap;

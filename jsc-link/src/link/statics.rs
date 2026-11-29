@@ -82,7 +82,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::diag::Sink;
-use crate::item::{ItemKind, ItemMap, JsName, LinkItem};
+use crate::item::{ItemKind, ItemMap, JsName, LinkItem, MapSegment};
 use crate::jslex::{self, TokenKind};
 
 /// One step of the print order: a binding or item on its own, or a cycle of bindings that has to
@@ -387,13 +387,16 @@ fn initialize(dcx: &Sink, members: &[&LinkItem]) -> Vec<LinkItem> {
                 let first = last.js.matches('\n').count() as u32;
                 let lines = stmt.matches('\n').count() as u32;
                 let source = intern(&mut last.map.sources, origin.source);
-                let name = origin
-                    .name
-                    .map_or(-1, |name| intern(&mut last.map.names, name) as i32);
+                let name = origin.name.map(|name| intern(&mut last.map.names, name));
                 for line in first..first + lines {
-                    last.map
-                        .segments
-                        .push((line, 0, source, origin.line, origin.column, name));
+                    last.map.segments.push(MapSegment {
+                        line,
+                        col: 0,
+                        source,
+                        src_line: origin.line,
+                        src_col: origin.column,
+                        name,
+                    });
                 }
             }
             last.js.push_str(stmt);
@@ -575,27 +578,26 @@ impl<'a> Declaration<'a> {
         let head = self.head.len() as u32;
         let lead_lines = self.lead_lines();
         let mut kept = map.clone();
-        kept.segments.retain(|&(line, column, ..)| {
-            line < lead_lines || (line == lead_lines && column < head)
-        });
+        kept.segments
+            .retain(|seg| seg.line < lead_lines || (seg.line == lead_lines && seg.col < head));
         kept
     }
 
     /// The original position of the first map entry on the declaration's line, if there is one.
     fn origin<'m>(&self, map: &'m ItemMap) -> Option<Origin<'m>> {
         let lead_lines = self.lead_lines();
-        let &(_, _, source, line, column, name) = map
+        let seg = map
             .segments
             .iter()
-            .filter(|segment| segment.0 == lead_lines)
-            .min_by_key(|segment| segment.1)?;
+            .filter(|segment| segment.line == lead_lines)
+            .min_by_key(|segment| segment.col)?;
         Some(Origin {
-            source: map.sources.get(source as usize)?,
-            line,
-            column,
-            name: usize::try_from(name)
-                .ok()
-                .and_then(|name| map.names.get(name))
+            source: map.sources.get(seg.source as usize)?,
+            line: seg.src_line,
+            column: seg.src_col,
+            name: seg
+                .name
+                .and_then(|name| map.names.get(name as usize))
                 .map(String::as_str),
         })
     }
@@ -1525,14 +1527,22 @@ mod tests {
         let mut a = binding("a", "// a\nlet a = { next: b };\n", &["b"]);
         a.map.sources = vec!["src/a.rs".to_owned()];
         a.map.names = vec!["A".to_owned()];
+        let seg = |line, col, source, src_line, src_col, name| MapSegment {
+            line,
+            col,
+            source,
+            src_line,
+            src_col,
+            name,
+        };
         a.map.segments = vec![
-            (0, 0, 0, 1, 0, -1),
-            (1, 0, 0, 3, 0, 0),
-            (1, 12, 0, 3, 4, -1),
+            seg(0, 0, 0, 1, 0, None),
+            seg(1, 0, 0, 3, 0, Some(0)),
+            seg(1, 12, 0, 3, 4, None),
         ];
         let mut b = binding("b", "// b\nlet b = { next: a };\n", &["a"]);
         b.map.sources = vec!["src/b.rs".to_owned()];
-        b.map.segments = vec![(0, 0, 0, 7, 0, -1), (1, 0, 0, 8, 0, -1)];
+        b.map.segments = vec![seg(0, 0, 0, 7, 0, None), seg(1, 0, 0, 8, 0, None)];
         let table = table(vec![a, b]);
         let members: HashSet<&JsName> = table.keys().collect();
         let names: Vec<&JsName> = table.keys().collect();
@@ -1540,7 +1550,7 @@ mod tests {
         let cycles = initialize_cycles(&Sink::new(), &steps);
         assert_eq!(
             cycles[0][0].map.segments,
-            [(0, 0, 0, 1, 0, -1), (1, 0, 0, 3, 0, 0)]
+            [seg(0, 0, 0, 1, 0, None), seg(1, 0, 0, 3, 0, Some(0))]
         );
         let last = &cycles[0][1];
         assert_eq!(
@@ -1552,10 +1562,10 @@ mod tests {
         assert_eq!(
             last.map.segments,
             [
-                (0, 0, 0, 7, 0, -1),
-                (1, 0, 0, 8, 0, -1),
-                (2, 0, 1, 3, 0, 0),
-                (3, 0, 0, 8, 0, -1)
+                seg(0, 0, 0, 7, 0, None),
+                seg(1, 0, 0, 8, 0, None),
+                seg(2, 0, 1, 3, 0, Some(0)),
+                seg(3, 0, 0, 8, 0, None),
             ]
         );
     }

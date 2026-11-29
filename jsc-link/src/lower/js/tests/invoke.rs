@@ -511,7 +511,7 @@ for (thrown of [undefined, Symbol('drop')]) for (failAt of [0, 1, 2, 3]) {
 
 #[test]
 fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
-    use rcgjs_object::jir::interp::{run_func, Hooks, Trap, Value};
+    use rcgjs_interp::{run_func, Hooks, Trap, Value};
     use rcgjs_object::opts::OptimizerMode;
     let mut interns = world();
     let func = fixture(&mut interns);

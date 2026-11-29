@@ -1467,7 +1467,7 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
         estimated_bytes: 0,
         class: ItemClass::default(),
     };
-    let cx = super::super::JsCx::with_plans(
+    let mut cx = super::super::JsCx::with_plans(
         &f_bstr_slice,
         &plan,
         &interns.types,

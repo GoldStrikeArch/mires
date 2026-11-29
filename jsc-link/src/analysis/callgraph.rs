@@ -199,62 +199,17 @@ fn tarjan<T: Clone + Ord>(order: &[T], edges: &BTreeMap<T, BTreeSet<T>>) -> Vec<
         })
         .collect();
 
-    let n = order.len();
-    const UNVISITED: usize = usize::MAX;
-    let mut index = vec![UNVISITED; n];
-    let mut low = vec![0usize; n];
-    let mut on_stack = vec![false; n];
-    let mut stack: Vec<usize> = Vec::new();
-    let mut next = 0usize;
-    let mut components = Vec::new();
-
-    for root in 0..n {
-        if index[root] != UNVISITED {
-            continue;
-        }
-        let mut frames: Vec<(usize, usize)> = vec![(root, 0)];
-        index[root] = next;
-        low[root] = next;
-        next += 1;
-        stack.push(root);
-        on_stack[root] = true;
-        while let Some(frame) = frames.last_mut() {
-            let v = frame.0;
-            if frame.1 < adjacency[v].len() {
-                let w = adjacency[v][frame.1];
-                frame.1 += 1;
-                if index[w] == UNVISITED {
-                    index[w] = next;
-                    low[w] = next;
-                    next += 1;
-                    stack.push(w);
-                    on_stack[w] = true;
-                    frames.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
-                }
-            } else {
-                frames.pop();
-                if let Some(parent) = frames.last() {
-                    low[parent.0] = low[parent.0].min(low[v]);
-                }
-                if low[v] == index[v] {
-                    let mut component = Vec::new();
-                    loop {
-                        let w = stack.pop().expect("Tarjan stack holds the component");
-                        on_stack[w] = false;
-                        component.push(order[w].clone());
-                        if w == v {
-                            break;
-                        }
-                    }
-                    component.sort();
-                    components.push(component);
-                }
-            }
-        }
-    }
-    components
+    crate::analysis::graph::tarjan_scc(order.len(), |v| adjacency[v].iter().copied())
+        .into_iter()
+        .map(|component| {
+            let mut members: Vec<T> = component
+                .into_iter()
+                .map(|idx| order[idx].clone())
+                .collect();
+            members.sort();
+            members
+        })
+        .collect()
 }
 
 #[cfg(test)]

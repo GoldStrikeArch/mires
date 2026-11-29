@@ -73,7 +73,10 @@ pub struct ScrutTy {
 }
 
 /// The body of one function, and the names of the temporaries its prelude has to declare.
-pub fn emit(cx: &JsCx<'_>, region: Region<BlockPayload, RScrut>) -> Res<(Vec<Stmt>, Vec<String>)> {
+pub fn emit(
+    cx: &mut JsCx<'_>,
+    region: Region<BlockPayload, RScrut>,
+) -> Res<(Vec<Stmt>, Vec<String>)> {
     let mut emitter = Emitter {
         cx,
         tmps: BTreeMap::new(),
@@ -85,7 +88,7 @@ pub fn emit(cx: &JsCx<'_>, region: Region<BlockPayload, RScrut>) -> Res<(Vec<Stm
         .iter()
         .flat_map(|(tmp, scrut)| {
             let base = tmp_name(TmpId(*tmp));
-            if scrut.is_some_and(|s| cx.is_i64_ty(s.ty) && s.tag_enum.is_none()) {
+            if scrut.is_some_and(|s| emitter.cx.is_i64_ty(s.ty) && s.tag_enum.is_none()) {
                 let (lo, hi) = super::i64_pair::pair_names(&base);
                 vec![lo, hi]
             } else {
@@ -97,7 +100,7 @@ pub fn emit(cx: &JsCx<'_>, region: Region<BlockPayload, RScrut>) -> Res<(Vec<Stm
 }
 
 struct Emitter<'a, 'b> {
-    cx: &'a JsCx<'b>,
+    cx: &'a mut JsCx<'b>,
     /// Every temporary the tree names, with the scrutinee type of the ones a test reads back.
     tmps: BTreeMap<u32, Option<ScrutTy>>,
     next_switch_label: u32,
@@ -208,7 +211,10 @@ impl Emitter<'_, '_> {
         })
     }
 
-    fn scrutinee_i64_pair(&self, scrut: &Scrut<RScrut>) -> Res<Option<((Expr, Expr), ScrutTy)>> {
+    fn scrutinee_i64_pair(
+        &mut self,
+        scrut: &Scrut<RScrut>,
+    ) -> Res<Option<((Expr, Expr), ScrutTy)>> {
         let scrut_ty = match scrut {
             Scrut::Payload(scrutinee) => self.cx.scrut_ty(scrutinee),
             Scrut::Tmp(tmp) => self.tmp_ty(*tmp),
@@ -228,16 +234,18 @@ impl Emitter<'_, '_> {
     }
 
     fn test_i64_pair(
-        &self,
+        &mut self,
         setup: &mut Vec<Stmt>,
         pair: (Expr, Expr),
         scrut: ScrutTy,
         test: Test,
         negated: bool,
     ) -> Expr {
-        let signed = super::i64_pair::i64_signedness(self.cx.table, scrut.ty).unwrap_or(false);
+        let table = self.cx.table;
+        let signed = super::i64_pair::i64_signedness(table, scrut.ty).unwrap_or(false);
         let (al, ah) = super::i64_pair::materialize_pair(self.cx, setup, pair);
-        let lit = |encoded: u128| super::i64_pair::literal_pair(self.cx.decode(scrut.ty, encoded));
+        let lit =
+            |encoded: u128| super::i64_pair::literal_pair(plan::decode(table, scrut.ty, encoded));
         match test {
             Test::IsTrue => {
                 let nz = jsast::binary(
@@ -924,7 +932,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The scrutinee type of an `RScrut`.
-    pub fn scrut_ty(&self, scrutinee: &RScrut) -> ScrutTy {
+    pub fn scrut_ty(&mut self, scrutinee: &RScrut) -> ScrutTy {
         match *scrutinee {
             RScrut::Value {
                 value,
@@ -933,12 +941,12 @@ impl<'a> JsCx<'a> {
             } => {
                 let sentinel_result = if tag_enum.is_some() && self.plan.tag_values.contains(&value)
                 {
-                    self.def_of(value).and_then(|op| match &op.kind {
-                        OpKind::Discriminant(base) => {
-                            self.virtual_sentinel(*base).map(|vs| vs.shape)
-                        }
-                        _ => None,
-                    })
+                    if let Some(OpKind::Discriminant(base)) = self.def_of(value).map(|op| &op.kind)
+                    {
+                        self.virtual_sentinel_shape(*base)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -959,7 +967,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The expression a scrutinee tests and its type.
-    pub fn scrutinee(&self, scrutinee: &RScrut) -> Res<(Expr, ScrutTy)> {
+    pub fn scrutinee(&mut self, scrutinee: &RScrut) -> Res<(Expr, ScrutTy)> {
         let expr = match *scrutinee {
             RScrut::Value { value, .. } => self.expr_of(value)?,
             RScrut::Invoke(block) => jsast::id(
@@ -980,7 +988,7 @@ impl<'a> JsCx<'a> {
 impl<'a> JsCx<'a> {
     /// The statements of one block payload: its ops in order, each behind its source marker,
     /// then the edge copies of the edge it carries.
-    pub fn payload(&self, payload: &BlockPayload) -> Res<Vec<Stmt>> {
+    pub fn payload(&mut self, payload: &BlockPayload) -> Res<Vec<Stmt>> {
         let mut out = Vec::new();
         let mut last: Option<Loc> = None;
         for op_ref in &payload.ops {
@@ -1123,10 +1131,10 @@ impl<'a> JsCx<'a> {
                     }
                     match (copy.dst, copy.src) {
                         (CopyOperand::Value(dst_v), CopyOperand::Value(src_v))
-                            if self.virtual_sentinel(dst_v).is_some() =>
+                            if self.virtual_sentinel_shape(dst_v).is_some() =>
                         {
                             let super::VirtualSentinelRep::Slot { val_var, err_var } =
-                                &self.virtual_sentinel(dst_v).expect("checked").rep
+                                self.virtual_sentinel(dst_v).expect("checked").rep
                             else {
                                 return Err(decline(
                                     OpClass::Terminator,
@@ -1134,14 +1142,14 @@ impl<'a> JsCx<'a> {
                                 ));
                             };
                             out.extend(self.emit_assign_virtual_sentinel(
-                                val_var,
+                                &val_var,
                                 err_var.as_deref(),
                                 src_v,
                             )?);
                             continue;
                         }
                         (CopyOperand::Temp(tmp_idx), CopyOperand::Value(src_v))
-                            if self.virtual_sentinel(src_v).is_some() =>
+                            if self.virtual_sentinel_shape(src_v).is_some() =>
                         {
                             let vs = self.virtual_sentinel(src_v).expect("checked");
                             let dst_val = self.copy_operand_name(copy.dst)?;
@@ -1155,10 +1163,10 @@ impl<'a> JsCx<'a> {
                             continue;
                         }
                         (CopyOperand::Value(dst_v), CopyOperand::Temp(tmp_idx))
-                            if self.virtual_sentinel(dst_v).is_some() =>
+                            if self.virtual_sentinel_shape(dst_v).is_some() =>
                         {
                             let super::VirtualSentinelRep::Slot { val_var, err_var } =
-                                &self.virtual_sentinel(dst_v).expect("checked").rep
+                                self.virtual_sentinel(dst_v).expect("checked").rep
                             else {
                                 return Err(decline(
                                     OpClass::Terminator,
@@ -1166,10 +1174,10 @@ impl<'a> JsCx<'a> {
                                 ));
                             };
                             let src_val = jsast::id(self.copy_operand_name(copy.src)?);
-                            out.push(jsast::assign_stmt(jsast::id(val_var.clone()), src_val));
+                            out.push(jsast::assign_stmt(jsast::id(val_var), src_val));
                             if let Some(de) = err_var {
                                 let src_err = jsast::id(self.copy_temp_err_var(tmp_idx));
-                                out.push(jsast::assign_stmt(jsast::id(de.clone()), src_err));
+                                out.push(jsast::assign_stmt(jsast::id(de), src_err));
                             }
                             continue;
                         }
@@ -1273,7 +1281,7 @@ impl<'a> JsCx<'a> {
 
     /// What a terminator runs before it transfers control: a `Throw` throws its value; a
     /// `Return` parks its value for the `Region::Return` that follows (the region carries none).
-    fn term_stmts(&self, block: RBlockId) -> Res<Vec<Stmt>> {
+    fn term_stmts(&mut self, block: RBlockId) -> Res<Vec<Stmt>> {
         let Some(term) = self.func.blocks.get(block.0 as usize).map(|b| &b.term) else {
             return Err(decline(
                 OpClass::Terminator,
@@ -1288,8 +1296,7 @@ impl<'a> JsCx<'a> {
                     .and_then(|result| result.sentinel())
                 {
                     let pending = self.prepare_sentinel_return(*v, shape)?;
-                    self.pending_return
-                        .replace(Some(super::PendingReturn::Sentinel(pending)));
+                    self.state.pending_return = Some(super::PendingReturn::Sentinel(pending));
                     return Ok(Vec::new());
                 }
                 if self
@@ -1298,8 +1305,7 @@ impl<'a> JsCx<'a> {
                     .is_some_and(|result| result.is_i64_pair())
                 {
                     let (lo, hi) = self.pair_of(*v)?;
-                    self.pending_return
-                        .replace(Some(super::PendingReturn::I64Pair(lo, hi)));
+                    self.state.pending_return = Some(super::PendingReturn::I64Pair(lo, hi));
                     return Ok(Vec::new());
                 }
                 // A `()` (or other zero-sized) result is a bare `return`, as v1's unit function.
@@ -1308,11 +1314,11 @@ impl<'a> JsCx<'a> {
                 } else {
                     Some(super::PendingReturn::Value(self.expr_of(*v)?))
                 };
-                self.pending_return.replace(pending);
+                self.state.pending_return = pending;
                 Ok(Vec::new())
             }
             RTerm::Return(None) => {
-                self.pending_return.replace(None);
+                self.state.pending_return = None;
                 Ok(Vec::new())
             }
             RTerm::Throw(Some(v)) => Ok(vec![jsast::throw(self.expr_of(*v)?)]),
@@ -1329,8 +1335,8 @@ impl<'a> JsCx<'a> {
 
     /// `Region::Return`: `return <value>` with the value the returning block parked, or a bare
     /// `return` for a `()` function.
-    fn return_stmt(&self) -> Res<Stmt> {
-        match self.pending_return.borrow_mut().take() {
+    fn return_stmt(&mut self) -> Res<Stmt> {
+        match self.state.pending_return.take() {
             Some(super::PendingReturn::Sentinel(pending)) => self.emit_sentinel_return(pending),
             Some(super::PendingReturn::I64Pair(lo, hi)) => {
                 let spill = jsast::id(spill_name_of(self.spills, 1));
@@ -1402,7 +1408,7 @@ impl<'a> JsCx<'a> {
 
     /// The statements one op becomes: nothing for an inlined value (its expression is cached), an
     /// assignment for a named one, the effect's statements otherwise.
-    pub fn op_stmts(&self, op: &Op) -> Res<Vec<Stmt>> {
+    pub fn op_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
         if let Some(stmts) = self.try_sentinel_or_virtual_op_stmts(op)? {
             return Ok(stmts);
         }
@@ -1430,14 +1436,14 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    fn try_sentinel_or_virtual_op_stmts(&self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+    fn try_sentinel_or_virtual_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
         if let OpKind::Drop {
             root: Root::Value(v),
             path,
             glue: rcgjs_object::jir::semantic::DropGlue::None,
         } = &op.kind
         {
-            if path.is_empty() && self.virtual_sentinel(*v).is_some() {
+            if path.is_empty() && self.virtual_sentinel_shape(*v).is_some() {
                 return Ok(Some(Vec::new()));
             }
         }
@@ -1446,13 +1452,13 @@ impl<'a> JsCx<'a> {
         }
         if let Some(result) = op.result {
             if let Some(vs) = self.virtual_sentinel(result) {
-                match &vs.rep {
+                match vs.rep {
                     super::VirtualSentinelRep::InlineAlias(_)
                     | super::VirtualSentinelRep::InlineConstruct => return Ok(Some(Vec::new())),
                     super::VirtualSentinelRep::Slot { val_var, err_var } => match &op.kind {
                         OpKind::Move(src) | OpKind::Copy(src) => {
                             return self
-                                .emit_assign_virtual_sentinel(val_var, err_var.as_deref(), *src)
+                                .emit_assign_virtual_sentinel(&val_var, err_var.as_deref(), *src)
                                 .map(Some);
                         }
                         OpKind::Aggregate { .. }
@@ -1461,7 +1467,7 @@ impl<'a> JsCx<'a> {
                         }) => {
                             return self
                                 .emit_construct_virtual_sentinel(
-                                    val_var,
+                                    &val_var,
                                     err_var.as_deref(),
                                     vs.shape,
                                     op,
@@ -1483,11 +1489,9 @@ impl<'a> JsCx<'a> {
                 self.bind_tagged_expr(result, value);
                 return Ok(Some(Vec::new()));
             }
-            let carried = self.carried_i64_overflow.borrow().get(source).cloned();
+            let carried = self.state.carried_i64_overflow.get(source).cloned();
             if let Some(carried) = carried {
-                self.carried_i64_overflow
-                    .borrow_mut()
-                    .insert(result, carried);
+                self.state.carried_i64_overflow.insert(result, carried);
                 return Ok(Some(Vec::new()));
             }
         }
@@ -1500,7 +1504,7 @@ impl<'a> JsCx<'a> {
             },
         ) = (op.result, &op.kind)
         {
-            if let Some((lo, hi, ovf)) = self.carried_i64_overflow.borrow().get(base).cloned() {
+            if let Some((lo, hi, ovf)) = self.state.carried_i64_overflow.get(base).cloned() {
                 return match field {
                     0 => self
                         .bind_i64_pair_result(result, Vec::new(), (lo, hi))
@@ -1518,7 +1522,7 @@ impl<'a> JsCx<'a> {
         Ok(None)
     }
 
-    fn try_i64_op_stmts(&self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+    fn try_i64_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
         if let (Some(result), OpKind::Binary { op: bin, l, r, ty }) = (op.result, &op.kind) {
             if self.is_i64_ty(*ty) {
                 let mut stmts = Vec::new();
@@ -1531,8 +1535,8 @@ impl<'a> JsCx<'a> {
                     let lo = snapshot_scratch(self, &mut stmts, lo);
                     let hi = snapshot_scratch(self, &mut stmts, hi);
                     let ovf = snapshot_scratch(self, &mut stmts, ovf);
-                    self.carried_i64_overflow
-                        .borrow_mut()
+                    self.state
+                        .carried_i64_overflow
                         .insert(result, (lo, hi, ovf));
                     return Ok(Some(stmts));
                 }
@@ -1565,7 +1569,7 @@ impl<'a> JsCx<'a> {
         Ok(None)
     }
 
-    fn try_physical_lane_op_stmts(&self, op: &Op) -> Res<Option<Vec<Stmt>>> {
+    fn try_physical_lane_op_stmts(&mut self, op: &Op) -> Res<Option<Vec<Stmt>>> {
         if let Some(result) = op
             .result
             .filter(|result| self.plan.physical_slices.contains(result))
@@ -1604,7 +1608,7 @@ impl<'a> JsCx<'a> {
         Ok(None)
     }
 
-    fn emit_call_like_op_stmts(&self, op: &Op) -> Res<Vec<Stmt>> {
+    fn emit_call_like_op_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
         if let Some(result) = op.result.filter(|result| self.is_inline(*result)) {
             // Spelled at its one use site (`JsCx::expr_of`) — but the statements its lowering
             // needs have no position there, so they are emitted here, at the definition, and
@@ -1652,7 +1656,7 @@ impl<'a> JsCx<'a> {
         self.call_stmts(op)
     }
 
-    fn emit_value_op_stmts(&self, op: &Op, result: ValueId) -> Res<Vec<Stmt>> {
+    fn emit_value_op_stmts(&mut self, op: &Op, result: ValueId) -> Res<Vec<Stmt>> {
         let result_ty = self.ty_of(result)?;
         if self.is_i64_ty(result_ty) {
             return self.emit_i64_value_op_stmts(op, result, result_ty);
@@ -1690,7 +1694,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn emit_i64_value_op_stmts(
-        &self,
+        &mut self,
         op: &Op,
         result: ValueId,
         result_ty: TypeId,
@@ -1700,8 +1704,8 @@ impl<'a> JsCx<'a> {
             OpKind::Const(tree) => match self.const_i64_pair(tree, result_ty) {
                 Some(pair) => pair,
                 None => {
-                    let expr =
-                        super::i64_pair::materialize(self, &mut stmts, self.op_expr(op, result)?);
+                    let op_expr = self.op_expr(op, result)?;
+                    let expr = super::i64_pair::materialize(self, &mut stmts, op_expr);
                     super::i64_pair::unpack_bigint_exprs(expr)
                 }
             },
@@ -1733,8 +1737,8 @@ impl<'a> JsCx<'a> {
                 }
             }
             _ => {
-                let expr =
-                    super::i64_pair::materialize(self, &mut stmts, self.op_expr(op, result)?);
+                let op_expr = self.op_expr(op, result)?;
+                let expr = super::i64_pair::materialize(self, &mut stmts, op_expr);
                 super::i64_pair::unpack_bigint_exprs(expr)
             }
         };
@@ -1742,7 +1746,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn bind_i64_pair_result(
-        &self,
+        &mut self,
         result: ValueId,
         mut stmts: Vec<Stmt>,
         (lo, hi): (Expr, Expr),
@@ -1768,7 +1772,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn bind_scalar_result(
-        &self,
+        &mut self,
         result: ValueId,
         mut stmts: Vec<Stmt>,
         expr: Expr,
@@ -1787,7 +1791,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// Assigns the `buf`/`off`/`len` locals that physically carry one logical fat slice.
-    fn assign_physical_slice(&self, result: ValueId, value: Expr) -> Res<Vec<Stmt>> {
+    fn assign_physical_slice(&mut self, result: ValueId, value: Expr) -> Res<Vec<Stmt>> {
         let Some(name) = self.name_of(result) else {
             return Err(decline(
                 OpClass::Rvalue,
@@ -1813,7 +1817,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// Assigns the `buf`/`off` locals that physically carry one logical thin pointer.
-    fn assign_physical_slot(&self, result: ValueId, value: Expr) -> Res<Vec<Stmt>> {
+    fn assign_physical_slot(&mut self, result: ValueId, value: Expr) -> Res<Vec<Stmt>> {
         let Some(name) = self.name_of(result) else {
             return Err(decline(
                 OpClass::Rvalue,
@@ -1924,7 +1928,7 @@ impl<'a> JsCx<'a> {
         jsast::binary(BinOp::UShr, jsast::binary(BinOp::Add, a, b), jsast::num(0))
     }
 
-    fn unsigned_add_val(&self, a: Expr, b_val: ValueId) -> Res<Expr> {
+    fn unsigned_add_val(&mut self, a: Expr, b_val: ValueId) -> Res<Expr> {
         let b = self.expr_of(b_val)?;
         if matches!(a, Expr::Num(n) if n == 0.0)
             && (self.is_unsigned_u32_val(b_val) || Self::is_already_u32_expr(&b))
@@ -1938,7 +1942,7 @@ impl<'a> JsCx<'a> {
         jsast::binary(BinOp::UShr, jsast::binary(BinOp::Sub, a, b), jsast::num(0))
     }
 
-    pub(super) fn byte_view_base_expr(&self, bv: super::ByteView, v: ValueId) -> Res<Expr> {
+    pub(super) fn byte_view_base_expr(&mut self, bv: super::ByteView, v: ValueId) -> Res<Expr> {
         if let Some(base_id) = bv.base_str {
             let base = self.expr_of(base_id)?;
             if bv.base_is_string_obj {
@@ -1973,7 +1977,7 @@ impl<'a> JsCx<'a> {
         ))
     }
 
-    pub(super) fn byte_view_off_expr(&self, v: ValueId) -> Res<Expr> {
+    pub(super) fn byte_view_off_expr(&mut self, v: ValueId) -> Res<Expr> {
         let Some(bv) = self.byte_view(v) else {
             return Ok(jsast::num(0));
         };
@@ -1996,7 +2000,7 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    pub(super) fn byte_view_len_expr(&self, v: ValueId) -> Res<Expr> {
+    pub(super) fn byte_view_len_expr(&mut self, v: ValueId) -> Res<Expr> {
         let Some(bv) = self.byte_view(v) else {
             return Ok(jsast::member(self.expr_of(v)?, "length"));
         };
@@ -2019,7 +2023,7 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    pub(super) fn byte_view_to_str_expr(&self, src: ValueId) -> Res<Expr> {
+    pub(super) fn byte_view_to_str_expr(&mut self, src: ValueId) -> Res<Expr> {
         let Some(bv) = self.byte_view(src) else {
             return self.expr_of(src);
         };
@@ -2043,7 +2047,7 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    fn byte_view_deref_expr(&self, bv: super::ByteView, ptr: ValueId) -> Res<Expr> {
+    fn byte_view_deref_expr(&mut self, bv: super::ByteView, ptr: ValueId) -> Res<Expr> {
         let base = if let Some(slice_id) = bv.borrow_slice {
             if self
                 .byte_view(slice_id)
@@ -2060,7 +2064,7 @@ impl<'a> JsCx<'a> {
         Ok(jsast::method_call(base, "charCodeAt", vec![off]))
     }
 
-    fn byte_view_op_expr(&self, op: &Op, result: ValueId) -> Res<Option<Expr>> {
+    fn byte_view_op_expr(&mut self, op: &Op, result: ValueId) -> Res<Option<Expr>> {
         if !self.bstr_enabled() {
             return Ok(None);
         }
@@ -2073,7 +2077,7 @@ impl<'a> JsCx<'a> {
         self.byte_view_producer_expr(op, res_bv, result)
     }
 
-    fn byte_view_consumer_expr(&self, op: &Op, result: ValueId) -> Res<Option<Expr>> {
+    fn byte_view_consumer_expr(&mut self, op: &Op, result: ValueId) -> Res<Option<Expr>> {
         use rcgjs_object::jir::repr::Proj;
         use rcgjs_object::jir::semantic::{BinaryOp, UnaryOp};
         match &op.kind {
@@ -2154,7 +2158,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn byte_view_intrinsic_consumer_expr(
-        &self,
+        &mut self,
         result: ValueId,
         name: rcgjs_object::jir::interns::StrId,
         types: &[TypeId],
@@ -2300,7 +2304,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn byte_view_producer_expr(
-        &self,
+        &mut self,
         op: &Op,
         res_bv: super::ByteView,
         result: ValueId,
@@ -2360,14 +2364,18 @@ impl<'a> JsCx<'a> {
                 l,
                 r,
                 ..
-            } => self.unsigned_add_val(self.byte_view_off_expr(*l)?, *r)?,
+            } => {
+                let off = self.byte_view_off_expr(*l)?;
+                self.unsigned_add_val(off, *r)?
+            }
             OpKind::Intrinsic { name, args, .. }
                 if matches!(
                     self.interns.str(*name).unwrap_or(""),
                     "offset" | "arith_offset" | "slice_get_unchecked"
                 ) && args.len() >= 2 =>
             {
-                self.unsigned_add_val(self.byte_view_off_expr(args[0])?, args[1])?
+                let off = self.byte_view_off_expr(args[0])?;
+                self.unsigned_add_val(off, args[1])?
             }
             _ => return self.byte_view_adt_or_field_expr(op, res_bv, result),
         };
@@ -2375,7 +2383,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn byte_view_index_or_subslice_expr(
-        &self,
+        &mut self,
         v: ValueId,
         path: &[rcgjs_object::jir::repr::Proj],
         res_bv: super::ByteView,
@@ -2442,7 +2450,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn byte_view_slice_view_expr(
-        &self,
+        &mut self,
         ptr: ValueId,
         len: ValueId,
         res_bv: super::ByteView,
@@ -2463,7 +2471,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn byte_view_adt_or_field_expr(
-        &self,
+        &mut self,
         op: &Op,
         res_bv: super::ByteView,
         result: ValueId,
@@ -2556,7 +2564,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn byte_view_cast_or_alias(
-        &self,
+        &mut self,
         src: ValueId,
         res_bv: super::ByteView,
         result: ValueId,
@@ -2590,7 +2598,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The expression of a value-producing op (v1 `codegen_rvalue`/`codegen_operand`).
-    pub(super) fn op_expr(&self, op: &Op, result: ValueId) -> Res<Expr> {
+    pub(super) fn op_expr(&mut self, op: &Op, result: ValueId) -> Res<Expr> {
         let table = self.table;
         let result_ty = self.ty_of(result)?;
         // Every zero-sized value is `undefined` (`rvalue.rs:35-37`), whatever op produced it —
@@ -2634,7 +2642,8 @@ impl<'a> JsCx<'a> {
                     && self
                         .def_of(*v)
                         .is_some_and(|def| matches!(def.kind, OpKind::Const(_)));
-                Ok(self.repeat(element_ty, self.expr_of(*v)?, *count, is_constant))
+                let elem_expr = self.expr_of(*v)?;
+                Ok(self.repeat(element_ty, elem_expr, *count, is_constant))
             }
             OpKind::Field {
                 base,
@@ -2671,19 +2680,17 @@ impl<'a> JsCx<'a> {
             }
             // `js-str=bytes`: closed byte-string views are handled by `byte_view_op_expr` above.
             OpKind::Unary { op: un, v, ty } => {
-                self.unary(*un, *ty, self.expr_of(*v)?, self.is_int32_only(result))
+                let operand = self.expr_of(*v)?;
+                let int32_only = self.is_int32_only(result);
+                self.unary(*un, *ty, operand, int32_only)
             }
             OpKind::Cast { kind, v, from, to } => {
                 if self.is_direct_ref_copy_cast(result) {
                     self.expr_of(*v)
                 } else {
-                    self.cast_with_int32_only(
-                        *kind,
-                        *from,
-                        *to,
-                        self.expr_of(*v)?,
-                        self.is_int32_only(result),
-                    )
+                    let operand = self.expr_of(*v)?;
+                    let int32_only = self.is_int32_only(result);
+                    self.cast_with_int32_only(*kind, *from, *to, operand, int32_only)
                 }
             }
             OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. } => {
@@ -2720,7 +2727,7 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    fn emit_copy_op(&self, v: ValueId, result: ValueId) -> Res<Expr> {
+    fn emit_copy_op(&mut self, v: ValueId, result: ValueId) -> Res<Expr> {
         let value = self.expr_of(v)?;
         // A carried overflow pair is a scalar (`rvalue::carried_overflow_pairs`), and nothing
         // mutates one: its copy is the same value.
@@ -2742,7 +2749,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn emit_aggregate_op(
-        &self,
+        &mut self,
         ty: TypeId,
         variant: u32,
         active_field: Option<u32>,
@@ -2769,7 +2776,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn emit_field_op(
-        &self,
+        &mut self,
         base: ValueId,
         variant: Option<u32>,
         field: u32,
@@ -2786,7 +2793,7 @@ impl<'a> JsCx<'a> {
             }
             let resolved = self.resolve_virtual_sentinel(base);
             let super::VirtualSentinelRep::Slot { val_var, err_var } =
-                &self.virtual_sentinel(resolved).expect("checked").rep
+                self.virtual_sentinel(resolved).expect("checked").rep
             else {
                 return Err(decline(
                     OpClass::Place,
@@ -2795,7 +2802,7 @@ impl<'a> JsCx<'a> {
             };
             let vi = variant.unwrap_or(0);
             if vi == vs.shape.ok_variant && vs.shape.ok_field.is_some_and(|(f, _)| f == field) {
-                return Ok(jsast::id(val_var.clone()));
+                return Ok(jsast::id(val_var));
             }
             if vi == vs.shape.err_variant && vs.shape.err_field.is_some_and(|(f, _)| f == field) {
                 let Some(ev) = err_var else {
@@ -2804,7 +2811,7 @@ impl<'a> JsCx<'a> {
                         "virtual sentinel err payload slot missing",
                     ));
                 };
-                return Ok(jsast::id(ev.clone()));
+                return Ok(jsast::id(ev));
             }
             return Err(decline(
                 OpClass::Place,
@@ -2830,7 +2837,8 @@ impl<'a> JsCx<'a> {
                 format!("field {field} of a type with no such field"),
             ));
         };
-        let expr = value::field_expr(self.interns, self.expr_of(base)?, descriptor.key);
+        let base_expr = self.expr_of(base)?;
+        let expr = value::field_expr(self.interns, base_expr, descriptor.key);
         if variant.is_none()
             && self.is_smi_u32_field(base_ty, field)
             && !self.is_strict_i32_u32(result)
@@ -2841,12 +2849,17 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    fn emit_discriminant_op(&self, base: ValueId, result: ValueId, result_ty: TypeId) -> Res<Expr> {
+    fn emit_discriminant_op(
+        &mut self,
+        base: ValueId,
+        result: ValueId,
+        result_ty: TypeId,
+    ) -> Res<Expr> {
         let table = self.table;
         if let Some(vs) = self.virtual_sentinel(base) {
             let resolved = self.resolve_virtual_sentinel(base);
             let super::VirtualSentinelRep::Slot { val_var, .. } =
-                &self.virtual_sentinel(resolved).expect("checked").rep
+                self.virtual_sentinel(resolved).expect("checked").rep
             else {
                 return Err(decline(
                     OpClass::Rvalue,
@@ -2854,7 +2867,7 @@ impl<'a> JsCx<'a> {
                 ));
             };
             if self.plan.tag_values.contains(&result) {
-                return Ok(jsast::id(val_var.clone()));
+                return Ok(jsast::id(val_var));
             }
             let Some(se) = self.sentinel_err_expr() else {
                 return Err(decline(
@@ -2864,17 +2877,23 @@ impl<'a> JsCx<'a> {
             };
             let discr_repr = table.int_repr(result_ty);
             return Ok(jsast::cond(
-                jsast::binary(BinOp::StrictEq, jsast::id(val_var.clone()), se),
+                jsast::binary(BinOp::StrictEq, jsast::id(val_var), se),
                 value::discriminant_literal(table, vs.shape.ty, vs.shape.err_variant, discr_repr),
                 value::discriminant_literal(table, vs.shape.ty, vs.shape.ok_variant, discr_repr),
             ));
         }
         let base_ty = self.ty_of(base)?;
         let as_tag = self.plan.tag_values.contains(&result);
-        self.discriminant(base_ty, self.expr_of(base)?, result_ty, as_tag)
+        let base_expr = self.expr_of(base)?;
+        self.discriminant(base_ty, base_expr, result_ty, as_tag)
     }
 
-    fn emit_slice_view_op(&self, pointer: ValueId, len: ValueId, result_ty: TypeId) -> Res<Expr> {
+    fn emit_slice_view_op(
+        &mut self,
+        pointer: ValueId,
+        len: ValueId,
+        result_ty: TypeId,
+    ) -> Res<Expr> {
         let table = self.table;
         let pointer_ty = self.ty_of(pointer)?;
         let data = self.expr_of(pointer)?;
@@ -2918,7 +2937,7 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    fn emit_deref_op(&self, pointer: ValueId, result: ValueId) -> Res<Expr> {
+    fn emit_deref_op(&mut self, pointer: ValueId, result: ValueId) -> Res<Expr> {
         if self.unboxed_map_key_cell(pointer).is_some() {
             return self.expr_of(pointer);
         }
@@ -2932,7 +2951,7 @@ impl<'a> JsCx<'a> {
     }
 
     fn emit_binary_op(
-        &self,
+        &mut self,
         bin: BinaryOp,
         l: ValueId,
         r: ValueId,
@@ -2940,7 +2959,7 @@ impl<'a> JsCx<'a> {
         result: ValueId,
         result_ty: TypeId,
     ) -> Res<Expr> {
-        if let Some(pair) = self.carried_pairs.get(&result) {
+        if let Some(&pair) = self.carried_pairs.get(&result) {
             let (lhs, rhs) = (self.expr_of(l)?, self.expr_of(r)?);
             return self.carried_pair_value(pair.carrier, bin, ty, lhs, rhs);
         }
@@ -2995,7 +3014,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// The statements of an op with no result.
-    fn effect_stmts(&self, op: &Op) -> Res<Vec<Stmt>> {
+    fn effect_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
         let table = self.table;
         match &op.kind {
             OpKind::SetField {
@@ -3145,7 +3164,7 @@ impl<'a> JsCx<'a> {
     ///
     /// An inlined value has no statement position, so a lowering that needs one is folded into a
     /// comma expression where every statement is an assignment, and declined otherwise.
-    fn call_expr(&self, op: &Op) -> Res<Expr> {
+    fn call_expr(&mut self, op: &Op) -> Res<Expr> {
         let lowered = self.lower_call_like(op)?;
         lowered.into_expr().ok_or_else(|| {
             decline(
@@ -3157,7 +3176,7 @@ impl<'a> JsCx<'a> {
 
     /// The statements of a call-shaped op: what its lowering has to run, then the binding of its
     /// result (`base.rs`'s `write_place` after a call).
-    fn call_stmts(&self, op: &Op) -> Res<Vec<Stmt>> {
+    fn call_stmts(&mut self, op: &Op) -> Res<Vec<Stmt>> {
         let (mut out, value) = match self.lower_call_like(op)? {
             Lowered::Done(stmts) => return Ok(stmts),
             Lowered::Value(prelude, value) => (prelude, value),
@@ -3212,7 +3231,7 @@ impl<'a> JsCx<'a> {
     /// pair on the fast unboxed path, materializes canonical `{ TAG, ... }` at escaping call
     /// sites, or clears `$r1` when the result is discarded.
     fn sentinel_call_stmts(
-        &self,
+        &mut self,
         op: &Op,
         shape: crate::plan::abi_flat::SentinelResultShape,
     ) -> Res<Vec<Stmt>> {
@@ -3352,7 +3371,7 @@ impl<'a> JsCx<'a> {
 
     /// Extracts `(is_ok, payload_expr)` from a virtual `Aggregate` or `Const(Variant)` op.
     fn extract_sentinel_construct(
-        &self,
+        &mut self,
         shape: crate::plan::abi_flat::SentinelResultShape,
         op: &Op,
     ) -> Res<(bool, Option<Expr>)> {
@@ -3408,7 +3427,7 @@ impl<'a> JsCx<'a> {
 
     /// Writes a constructed `Ok(v)` / `Err(e)` directly into virtual sentinel slot `(dst_val, dst_err)`.
     fn emit_construct_virtual_sentinel(
-        &self,
+        &mut self,
         dst_val: &str,
         dst_err: Option<&str>,
         shape: crate::plan::abi_flat::SentinelResultShape,
@@ -3437,7 +3456,7 @@ impl<'a> JsCx<'a> {
 
     /// Copies a virtual sentinel value `src` into `(dst_val, dst_err)`.
     fn emit_assign_virtual_sentinel(
-        &self,
+        &mut self,
         dst_val: &str,
         dst_err: Option<&str>,
         src: ValueId,
@@ -3449,7 +3468,7 @@ impl<'a> JsCx<'a> {
                 "virtual sentinel assignment source is not virtual",
             ));
         };
-        match &vs.rep {
+        match vs.rep {
             super::VirtualSentinelRep::InlineConstruct => {
                 let Some(def) = self.def_of(resolved) else {
                     return Err(decline(
@@ -3462,10 +3481,7 @@ impl<'a> JsCx<'a> {
             super::VirtualSentinelRep::Slot { val_var, err_var } => {
                 let mut stmts = Vec::with_capacity(2);
                 if dst_val != val_var {
-                    stmts.push(jsast::assign_stmt(
-                        jsast::id(dst_val),
-                        jsast::id(val_var.clone()),
-                    ));
+                    stmts.push(jsast::assign_stmt(jsast::id(dst_val), jsast::id(val_var)));
                 }
                 if let (Some(de), Some(se)) = (dst_err, err_var.as_deref()) {
                     if de != se {
@@ -3480,7 +3496,7 @@ impl<'a> JsCx<'a> {
 
     /// Parks the pending return payload for a callee returning `SentinelResultShape`.
     fn prepare_sentinel_return(
-        &self,
+        &mut self,
         v: ValueId,
         shape: crate::plan::abi_flat::SentinelResultShape,
     ) -> Res<super::PendingSentinelReturn> {
@@ -3488,7 +3504,7 @@ impl<'a> JsCx<'a> {
             if vs.shape == shape {
                 let resolved = self.resolve_virtual_sentinel(v);
                 let vs = self.virtual_sentinel(resolved).expect("checked");
-                return match &vs.rep {
+                return match vs.rep {
                     super::VirtualSentinelRep::InlineConstruct => {
                         let Some(def) = self.def_of(resolved) else {
                             return Err(decline(
@@ -3507,8 +3523,8 @@ impl<'a> JsCx<'a> {
                     }
                     super::VirtualSentinelRep::Slot { val_var, err_var } => {
                         Ok(super::PendingSentinelReturn::Virtual {
-                            val: jsast::id(val_var.clone()),
-                            err: err_var.as_ref().map(|e| jsast::id(e.clone())),
+                            val: jsast::id(val_var),
+                            err: err_var.map(jsast::id),
                         })
                     }
                     super::VirtualSentinelRep::InlineAlias(_) => unreachable!("resolved above"),
@@ -3522,7 +3538,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// Emits `return` for a callee returning `SentinelResultShape`.
-    fn emit_sentinel_return(&self, pending: super::PendingSentinelReturn) -> Res<Stmt> {
+    fn emit_sentinel_return(&mut self, pending: super::PendingSentinelReturn) -> Res<Stmt> {
         let Some(se) = self.sentinel_err_expr() else {
             return Err(decline(
                 OpClass::Terminator,
@@ -3796,8 +3812,8 @@ impl<'a> JsCx<'a> {
     /// (`plan.rs`, "Synthetic views": a `BorrowView` consumed by exactly one `Deref`/`StoreThrough`
     /// is spelled as v1's read/write of the place, never as a pointer record), and the `Deref`
     /// of the pointer expression otherwise.
-    pub(crate) fn pointee_place(&self, pointer: ValueId) -> Res<super::place::Walk> {
-        if let Some((buf, col, off)) = self.soa_bool_refs.borrow().get(&pointer).cloned() {
+    pub(crate) fn pointee_place(&mut self, pointer: ValueId) -> Res<super::place::Walk> {
+        if let Some((buf, col, off)) = self.state.soa_bool_refs.get(&pointer).cloned() {
             let ty = value::pointee_of(self.table, self.ty_of(pointer)?)
                 .ok_or_else(|| decline(OpClass::Place, "SoA bool view without pointee"))?;
             return Ok(super::place::Walk {
@@ -3811,7 +3827,7 @@ impl<'a> JsCx<'a> {
                 field_parent_slot: None,
             });
         }
-        if let Some((buf, off)) = self.soa_refs.borrow().get(&pointer).cloned() {
+        if let Some((buf, off)) = self.state.soa_refs.get(&pointer).cloned() {
             let elem_ty = value::pointee_of(self.table, self.ty_of(pointer)?)
                 .ok_or_else(|| decline(OpClass::Place, "SoA element view without pointee"))?;
             return Ok(super::place::Walk {
@@ -3858,7 +3874,7 @@ impl<'a> JsCx<'a> {
 
     /// An `Assert` (`base.rs:707-723`, `857-901`): `if (!cond) { <panic> }`.
     fn assert_stmts(
-        &self,
+        &mut self,
         cond: ValueId,
         expected: bool,
         msg: &RAssertMessage,
@@ -3890,7 +3906,7 @@ impl<'a> JsCx<'a> {
 
     /// The body of the `if` an `Assert` guards (`base.rs::codegen_assert_failure`).
     fn assert_failure(
-        &self,
+        &mut self,
         msg: &RAssertMessage,
         track_caller: Option<SourceFactId>,
     ) -> Res<Vec<Stmt>> {
@@ -3936,8 +3952,7 @@ impl<'a> JsCx<'a> {
                 } else if self.func.sig.abi.caller_location {
                     arguments.push(jsast::id(CALLER_LOCATION_PARAM));
                 } else {
-                    let origin = self.origin.get();
-                    let Some(fact) = origin.and_then(|origin| self.fact_of(origin)) else {
+                    let Some(fact) = self.current_fact() else {
                         return Err(decline(
                             OpClass::Terminator,
                             "an assert whose panic takes a caller location has no source fact",
@@ -4064,7 +4079,7 @@ fn assert_message(msg: &RAssertMessage) -> &'static str {
     }
 }
 
-fn snapshot_scratch(cx: &JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr {
+fn snapshot_scratch(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, expr: Expr) -> Expr {
     let is_scratch = matches!(
         &expr,
         Expr::Ident(name)
@@ -4152,7 +4167,7 @@ mod sentinel_tests {
             class: ItemClass::default(),
         };
         let spills = vec![JsName::new("$r1".to_owned())];
-        let cx = JsCx::with_plans(
+        let mut cx = JsCx::with_plans(
             func,
             &plan,
             &interns.types,
@@ -4168,7 +4183,7 @@ mod sentinel_tests {
         );
         let structured = crate::lower::structure::structure(func, &plan, &interns.types, false)
             .expect("structure");
-        let (body, _tmps) = super::emit(&cx, structured.region).expect("emit");
+        let (body, _tmps) = super::emit(&mut cx, structured.region).expect("emit");
         let params = func
             .params
             .iter()

@@ -1,0 +1,20 @@
+[package]
+name = "rcgjs-interp"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Dev-only dual JIR-S / JIR-R reference interpreters over a shared abstract heap"
+
+# A dev-dependency of the crates whose tests check JIR-S / JIR-R equivalence, and of nothing else,
+# so no build of the compiler (and no backend dylib) contains or depends on it.
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+rcgjs-object = { path = "../rcgjs-object" }
+
+[dev-dependencies]
+postcard.workspace = true
+
+[lints]
+workspace = true

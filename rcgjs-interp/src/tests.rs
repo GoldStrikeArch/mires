@@ -2,11 +2,11 @@
 //! against pinned values, the same programs as JIR-R functions evaluated by the representation
 //! interpreter with equal outcomes, and the JIR-R verifier's accept/reject cases.
 
-use crate::jir::interns::{Interns, StrId};
-use crate::jir::origin::OriginId;
-use crate::jir::repr::*;
-use crate::jir::semantic::*;
-use crate::jir::types::*;
+use rcgjs_object::jir::interns::{Interns, StrId};
+use rcgjs_object::jir::origin::OriginId;
+use rcgjs_object::jir::repr::*;
+use rcgjs_object::jir::semantic::*;
+use rcgjs_object::jir::types::*;
 
 use super::*;
 
@@ -1592,7 +1592,7 @@ fn repr_slice_view_and_moves() {
         },
     });
     let error = broken.verify(&interns.types).unwrap_err();
-    assert_eq!(error.kind, crate::jir::VerifyErrorKind::UseAfterMove);
+    assert_eq!(error.kind, rcgjs_object::jir::VerifyErrorKind::UseAfterMove);
     assert!(error.message.contains("after being moved"), "{error}");
 }
 
@@ -2287,6 +2287,6 @@ fn repr_rejects_move_of_loop_invariant_outer_value_across_backedge() {
     b.terminate(exit, RTerm::Return(Some(exit_val)));
     let func = b.finish();
     let error = func.verify(&interns.types).unwrap_err();
-    assert_eq!(error.kind, crate::jir::VerifyErrorKind::UseAfterMove);
+    assert_eq!(error.kind, rcgjs_object::jir::VerifyErrorKind::UseAfterMove);
     assert!(error.message.contains("after being moved"), "{error}");
 }

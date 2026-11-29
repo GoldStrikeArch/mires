@@ -10,6 +10,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rcgjs_object::index_vec::{Idx, IndexVec};
+
+use crate::analysis::graph::WorklistSolver;
+use crate::analysis::program_index::{FuncIdx, ProgramIndex};
 use crate::analysis::refs::{self, RefScan};
 use crate::item::{JsName, LinkItem};
 use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, Proj, RTerm, Root, ValueId};
@@ -123,21 +127,17 @@ enum Rule {
     /// local `String` cells / values that accumulate stores and pushed slices.
     All(Vec<ValueId>),
     BlockParam(Vec<ValueId>),
-    FuncParam(Vec<(usize, ValueId)>),
-    CallReturn(usize),
+    FuncParam(Vec<(FuncIdx, ValueId)>),
+    CallReturn(FuncIdx),
 }
 
 struct FuncState<'a> {
-    name: JsName,
+    name: &'a JsName,
     func: &'a Func,
-    val_types: Vec<AsciiType>,
-    rules: Vec<Rule>,
+    val_types: IndexVec<ValueId, AsciiType>,
+    rules: IndexVec<ValueId, Rule>,
     returns: Vec<ValueId>,
     is_open: bool,
-    ascii: Vec<bool>,
-    grounded: Vec<bool>,
-    ret_ascii: bool,
-    ret_grounded: bool,
 }
 
 /// Shared whole-program inputs for ASCII provenance computation.
@@ -179,12 +179,7 @@ fn compute_with_interns<'a, F>(input: &AsciiInput<'a>, get_interns: F) -> AsciiF
 where
     F: Fn(&JsName) -> Option<&'a Interns>,
 {
-    let mut name_to_idx: BTreeMap<JsName, usize> = BTreeMap::new();
-    let mut names: Vec<JsName> = Vec::with_capacity(input.funcs.len());
-    for name in input.funcs.keys() {
-        name_to_idx.insert(name.clone(), names.len());
-        names.push(name.clone());
-    }
+    let program = ProgramIndex::from_refs(input.funcs);
 
     // 1. Collect all non-direct references (`RefScan` + unlowered items + roots/exports).
     let (mut open_names, mut open_items) = collect_open_items(input, &get_interns);
@@ -199,24 +194,21 @@ where
     let core_slice_items = find_core_slice_items(input, &get_interns);
 
     // 2. Build per-function value metadata, intra-procedural rules, and direct call edges.
-    let mut incoming_calls: Vec<Vec<Vec<(usize, ValueId)>>> = input
-        .funcs
-        .values()
-        .map(|f| vec![Vec::new(); f.params.len()])
-        .collect();
-    let mut force_open_idx = vec![false; input.funcs.len()];
+    let mut incoming_calls: IndexVec<FuncIdx, Vec<Vec<(FuncIdx, ValueId)>>> =
+        IndexVec::from_fn(program.len(), |idx| {
+            vec![Vec::new(); program.func(idx).params.len()]
+        });
+    let mut force_open_idx: IndexVec<FuncIdx, bool> = IndexVec::from_elem(false, program.len());
 
     let mut calls = FuncCallCollector {
-        caller_idx: 0,
-        funcs: input.funcs,
+        caller_idx: FuncIdx(0),
         open_names: &open_names,
         open_items: &mut open_items,
         incoming_calls: &mut incoming_calls,
         force_open_idx: &mut force_open_idx,
     };
-    let mut states: Vec<FuncState<'_>> = Vec::with_capacity(input.funcs.len());
-    for (caller_idx, name) in names.iter().enumerate() {
-        let func = input.funcs[name];
+    let mut states: IndexVec<FuncIdx, FuncState<'_>> = IndexVec::with_capacity(program.len());
+    for (caller_idx, name, func) in program.iter() {
         let Some(interns) = get_interns(name) else {
             return AsciiFacts {
                 funcs: BTreeMap::new(),
@@ -228,7 +220,7 @@ where
             };
         };
         calls.caller_idx = caller_idx;
-        let state = build_func_state(name, func, interns, input, &name_to_idx, &mut calls);
+        let state = build_func_state(name, func, interns, input, &program, &mut calls);
         states.push(state);
     }
 
@@ -241,7 +233,7 @@ where
     );
 
     // 4. Solve Phase A (GFP) + Phase B (LFP) and publish proven ASCII values.
-    let out = solve_ascii_fixpoints(&mut states);
+    let out = solve_ascii_fixpoints(&states);
 
     AsciiFacts {
         funcs: out,
@@ -300,12 +292,11 @@ where
 }
 
 struct FuncCallCollector<'a> {
-    caller_idx: usize,
-    funcs: &'a BTreeMap<JsName, &'a Func>,
+    caller_idx: FuncIdx,
     open_names: &'a BTreeSet<JsName>,
     open_items: &'a mut BTreeSet<ItemId>,
-    incoming_calls: &'a mut [Vec<Vec<(usize, ValueId)>>],
-    force_open_idx: &'a mut [bool],
+    incoming_calls: &'a mut IndexVec<FuncIdx, Vec<Vec<(FuncIdx, ValueId)>>>,
+    force_open_idx: &'a mut IndexVec<FuncIdx, bool>,
 }
 
 fn build_func_state<'a>(
@@ -313,10 +304,10 @@ fn build_func_state<'a>(
     func: &'a Func,
     interns: &'a Interns,
     input: &AsciiInput<'a>,
-    name_to_idx: &'a BTreeMap<JsName, usize>,
+    program: &'a ProgramIndex<'a>,
     calls: &mut FuncCallCollector<'_>,
 ) -> FuncState<'a> {
-    AsciiFuncCx::new(caller_name, func, interns, input, name_to_idx).build_state(calls)
+    AsciiFuncCx::new(caller_name, func, interns, input, program).build_state(calls)
 }
 
 /// Per-function context for building intra-procedural ASCII provenance rules.
@@ -324,13 +315,13 @@ struct AsciiFuncCx<'a> {
     caller_name: &'a JsName,
     func: &'a Func,
     interns: &'a Interns,
-    defs: Vec<Option<&'a Op>>,
-    val_types: Vec<AsciiType>,
+    defs: IndexVec<ValueId, Option<&'a Op>>,
+    val_types: IndexVec<ValueId, AsciiType>,
     owned_strings: OwnedStringAnalysis,
     disqualified: BTreeSet<ValueId>,
     repr: &'a ReprOutcome,
     abi: &'a AbiPlan,
-    name_to_idx: &'a BTreeMap<JsName, usize>,
+    program: &'a ProgramIndex<'a>,
 }
 
 impl<'a> AsciiFuncCx<'a> {
@@ -339,23 +330,25 @@ impl<'a> AsciiFuncCx<'a> {
         func: &'a Func,
         interns: &'a Interns,
         input: &AsciiInput<'a>,
-        name_to_idx: &'a BTreeMap<JsName, usize>,
+        program: &'a ProgramIndex<'a>,
     ) -> Self {
         let type_table = &interns.types;
-        let val_types: Vec<AsciiType> = func
+        let val_types: IndexVec<ValueId, AsciiType> = func
             .values
             .iter()
             .map(|v| classify_value_type(type_table, interns, v.ty, v.carrier))
             .collect();
-        let mut defs: Vec<Option<&'a Op>> = vec![None; func.values.len()];
+        let mut defs: IndexVec<ValueId, Option<&'a Op>> =
+            IndexVec::from_elem(None, func.values.len());
         for block in &func.blocks {
             for op in &block.ops {
                 if let Some(res) = op.result {
-                    defs[res.0 as usize] = Some(op);
+                    defs[res] = Some(op);
                 }
             }
         }
-        let owned_strings = analyze_owned_strings(func, &defs, &val_types, type_table);
+        let owned_strings =
+            analyze_owned_strings(func, defs.as_slice(), val_types.as_slice(), type_table);
         let disqualified = collect_disqualified(func, &owned_strings.accounted_mut_values);
         Self {
             caller_name,
@@ -367,14 +360,15 @@ impl<'a> AsciiFuncCx<'a> {
             disqualified,
             repr: input.repr,
             abi: input.abi,
-            name_to_idx,
+            program,
         }
     }
 
     fn build_state(self, calls: &mut FuncCallCollector<'_>) -> FuncState<'a> {
         let func = self.func;
         let type_table = &self.interns.types;
-        let mut rules = vec![Rule::Never; func.values.len()];
+        let mut rules: IndexVec<ValueId, Rule> =
+            IndexVec::from_elem(Rule::Never, func.values.len());
 
         // Incoming edges for every non-entry block parameter.
         let mut block_incoming: Vec<Vec<Vec<ValueId>>> = func
@@ -406,21 +400,16 @@ impl<'a> AsciiFuncCx<'a> {
                 continue;
             }
             for (param_idx, &val) in block.params.iter().enumerate() {
-                if self.disqualified.contains(&val)
-                    || self.val_types[val.0 as usize] == AsciiType::Other
-                {
+                if self.disqualified.contains(&val) || self.val_types[val] == AsciiType::Other {
                     continue;
                 }
                 let incoming = std::mem::take(&mut block_incoming[block_idx][param_idx]);
                 if incoming.is_empty() {
                     continue;
                 }
-                let src_ty = self.val_types[val.0 as usize];
-                if incoming
-                    .iter()
-                    .all(|&src| self.val_types[src.0 as usize] == src_ty)
-                {
-                    rules[val.0 as usize] = Rule::BlockParam(incoming);
+                let src_ty = self.val_types[val];
+                if incoming.iter().all(|&src| self.val_types[src] == src_ty) {
+                    rules[val] = Rule::BlockParam(incoming);
                 }
             }
         }
@@ -446,8 +435,8 @@ impl<'a> AsciiFuncCx<'a> {
                         self.repr,
                         self.abi,
                     ) {
-                        if let Some(&callee_idx) = self.name_to_idx.get(&target_name) {
-                            let callee = calls.funcs[&target_name];
+                        if let Some(callee_idx) = self.program.idx_of(target_name) {
+                            let callee = self.program.func(callee_idx);
                             let expected = args.len() + usize::from(callee.sig.abi.caller_location);
                             if callee.params.len() == expected {
                                 for (i, &arg) in args.iter().enumerate() {
@@ -464,8 +453,7 @@ impl<'a> AsciiFuncCx<'a> {
                 }
 
                 let Some(result) = op.result else { continue };
-                let r_idx = result.0 as usize;
-                let r_ty = self.val_types[r_idx];
+                let r_ty = self.val_types[result];
                 if self.disqualified.contains(&result) || r_ty == AsciiType::Other {
                     continue;
                 }
@@ -478,7 +466,7 @@ impl<'a> AsciiFuncCx<'a> {
                         }
                     }
                     OpKind::Move(src) | OpKind::Copy(src) => {
-                        if self.val_types[src.0 as usize] == r_ty {
+                        if self.val_types[*src] == r_ty {
                             Rule::Single(*src)
                         } else {
                             Rule::Never
@@ -495,7 +483,7 @@ impl<'a> AsciiFuncCx<'a> {
                         path,
                         mutable: false,
                     } if r_ty == AsciiType::SharedStr
-                        && self.val_types[src.0 as usize] == AsciiType::SharedStr
+                        && self.val_types[*src] == AsciiType::SharedStr
                         && matches!(path.as_slice(), [Proj::Deref]) =>
                     {
                         Rule::Single(*src)
@@ -511,7 +499,7 @@ impl<'a> AsciiFuncCx<'a> {
                                 0 => v0,
                                 1 => v1,
                                 _ => {
-                                    rules[r_idx] = Rule::Never;
+                                    rules[result] = Rule::Never;
                                     continue;
                                 }
                             };
@@ -524,7 +512,7 @@ impl<'a> AsciiFuncCx<'a> {
                                         AsciiType::SharedStr
                                     };
                                     if let Some(&fv) = fields.get(fidx as usize) {
-                                        if self.val_types[fv.0 as usize] == expected_ty {
+                                        if self.val_types[fv] == expected_ty {
                                             Rule::Single(fv)
                                         } else {
                                             Rule::Never
@@ -544,7 +532,7 @@ impl<'a> AsciiFuncCx<'a> {
                     } if matches!(r_ty, AsciiType::SharedStr | AsciiType::OwnedString)
                         && !self.disqualified.contains(base) =>
                     {
-                        match self.val_types[base.0 as usize] {
+                        match self.val_types[*base] {
                             AsciiType::EnumStr { v0, v1 } => {
                                 let spec = match *variant {
                                     0 => v0,
@@ -599,7 +587,7 @@ impl<'a> AsciiFuncCx<'a> {
                         }
                     }
                 }
-                rules[r_idx] = rule;
+                rules[result] = rule;
             }
 
             if let RTerm::Return(Some(val)) = block.term {
@@ -609,19 +597,13 @@ impl<'a> AsciiFuncCx<'a> {
 
         let is_open =
             calls.open_names.contains(self.caller_name) || calls.open_items.contains(&func.item);
-        let num_vals = func.values.len();
-        let ret_ascii = !returns.is_empty();
         FuncState {
-            name: self.caller_name.clone(),
+            name: self.caller_name,
             func,
             val_types: self.val_types,
             rules,
             returns,
             is_open,
-            ascii: vec![false; num_vals],
-            grounded: vec![false; num_vals],
-            ret_ascii,
-            ret_grounded: false,
         }
     }
 
@@ -648,7 +630,12 @@ impl<'a> AsciiFuncCx<'a> {
                 }
                 StandardOperation::CharToString if is_owned_ret => {
                     if let Some(&ch) = args.first() {
-                        if is_proven_ascii_char(self.func, &self.defs, &self.interns.types, ch) {
+                        if is_proven_ascii_char(
+                            self.func,
+                            self.defs.as_slice(),
+                            &self.interns.types,
+                            ch,
+                        ) {
                             return Rule::Root;
                         }
                     }
@@ -663,7 +650,7 @@ impl<'a> AsciiFuncCx<'a> {
                     if is_owned_ret =>
                 {
                     if let Some(&recv) = args.first() {
-                        if self.val_types[recv.0 as usize] == AsciiType::SharedStr {
+                        if self.val_types[recv] == AsciiType::SharedStr {
                             return Rule::Single(recv);
                         }
                     }
@@ -677,7 +664,7 @@ impl<'a> AsciiFuncCx<'a> {
                     if r_ty == AsciiType::SharedStr =>
                 {
                     if let Some(&recv) = args.first() {
-                        if self.val_types[recv.0 as usize] == AsciiType::SharedStr {
+                        if self.val_types[recv] == AsciiType::SharedStr {
                             return Rule::Single(recv);
                         }
                     }
@@ -689,7 +676,7 @@ impl<'a> AsciiFuncCx<'a> {
                     if matches!(r_ty, AsciiType::EnumStr { .. }) =>
                 {
                     if let Some(&recv) = args.first() {
-                        if self.val_types[recv.0 as usize] == AsciiType::SharedStr {
+                        if self.val_types[recv] == AsciiType::SharedStr {
                             return Rule::Single(recv);
                         }
                     }
@@ -702,8 +689,8 @@ impl<'a> AsciiFuncCx<'a> {
                 {
                     if let Some(&recv) = args.first() {
                         match peel_shared_string_borrow(
-                            &self.defs,
-                            &self.val_types,
+                            self.defs.as_slice(),
+                            self.val_types.as_slice(),
                             &self.disqualified,
                             &self.owned_strings.cell_deps,
                             recv,
@@ -739,7 +726,7 @@ impl<'a> AsciiFuncCx<'a> {
         ) else {
             return Rule::Never;
         };
-        let Some(&callee_idx) = self.name_to_idx.get(&target) else {
+        let Some(callee_idx) = self.program.idx_of(target) else {
             return Rule::Never;
         };
         Rule::CallReturn(callee_idx)
@@ -747,156 +734,187 @@ impl<'a> AsciiFuncCx<'a> {
 }
 
 fn wire_entry_params(
-    states: &mut [FuncState<'_>],
-    incoming_calls: &mut [Vec<Vec<(usize, ValueId)>>],
-    force_open_idx: &[bool],
+    states: &mut IndexVec<FuncIdx, FuncState<'_>>,
+    incoming_calls: &mut IndexVec<FuncIdx, Vec<Vec<(FuncIdx, ValueId)>>>,
+    force_open_idx: &IndexVec<FuncIdx, bool>,
     open_items: &BTreeSet<ItemId>,
 ) {
-    for idx in 0..states.len() {
+    for raw in 0..states.len() {
+        let idx = FuncIdx::new(raw);
         if force_open_idx[idx] || open_items.contains(&states[idx].func.item) {
             states[idx].is_open = true;
         }
-        if !states[idx].is_open {
-            let param_count = states[idx].func.params.len();
-            for (param_idx, incoming_slot) in
-                incoming_calls[idx].iter_mut().enumerate().take(param_count)
-            {
-                let val = states[idx].func.params[param_idx];
-                let v_idx = val.0 as usize;
-                let val_ty = states[idx].val_types[v_idx];
-                if val_ty == AsciiType::Other {
-                    continue;
-                }
-                let callers = std::mem::take(incoming_slot);
-                if callers.is_empty() {
-                    continue;
-                }
-                if callers.iter().all(|&(c_idx, arg)| {
-                    let actual = states[c_idx].val_types[arg.0 as usize];
-                    actual != AsciiType::Other && actual == val_ty
-                }) {
-                    states[idx].rules[v_idx] = Rule::FuncParam(callers);
-                }
-            }
+        if states[idx].is_open {
+            continue;
         }
-        let state = &mut states[idx];
-        for (v_idx, rule) in state.rules.iter().enumerate() {
-            state.ascii[v_idx] = !matches!(rule, Rule::Never);
+        let param_count = states[idx].func.params.len();
+        for (param_idx, incoming_slot) in
+            incoming_calls[idx].iter_mut().enumerate().take(param_count)
+        {
+            let val = states[idx].func.params[param_idx];
+            let val_ty = states[idx].val_types[val];
+            if val_ty == AsciiType::Other {
+                continue;
+            }
+            let callers = std::mem::take(incoming_slot);
+            if callers.is_empty() {
+                continue;
+            }
+            if callers.iter().all(|&(c_idx, arg)| {
+                let actual = states[c_idx].val_types[arg];
+                actual != AsciiType::Other && actual == val_ty
+            }) {
+                states[idx].rules[val] = Rule::FuncParam(callers);
+            }
         }
     }
 }
 
-fn solve_ascii_fixpoints(states: &mut [FuncState<'_>]) -> BTreeMap<JsName, BTreeSet<ValueId>> {
-    // Phase A: Greatest Fixpoint (shrink optimistic `ascii` until stable).
-    loop {
-        let mut changed = false;
-        for idx in 0..states.len() {
-            let num_vals = states[idx].ascii.len();
-            for v_idx in 0..num_vals {
-                if !states[idx].ascii[v_idx] {
-                    continue;
+#[derive(Clone, Copy)]
+enum AsciiNode {
+    Value(FuncIdx, ValueId),
+    Return(FuncIdx),
+}
+
+fn solve_ascii_fixpoints(
+    states: &IndexVec<FuncIdx, FuncState<'_>>,
+) -> BTreeMap<JsName, BTreeSet<ValueId>> {
+    // Assign each SSA value and each function return summary a dense flat node ID.
+    let mut func_offsets: IndexVec<FuncIdx, usize> = IndexVec::with_capacity(states.len());
+    let mut total_nodes = 0usize;
+    for state in states {
+        func_offsets.push(total_nodes);
+        total_nodes += state.rules.len() + 1;
+    }
+    let val_node = |f: FuncIdx, v: ValueId| func_offsets[f] + v.index();
+    let ret_node = |f: FuncIdx| func_offsets[f] + states[f].rules.len();
+
+    let mut node_kind: Vec<AsciiNode> = Vec::with_capacity(total_nodes);
+    let mut rev_deps: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+    let mut gfp_solver: WorklistSolver<bool> =
+        WorklistSolver::with_states(vec![false; total_nodes]);
+
+    for (f_idx, state) in states.iter_enumerated() {
+        for (val, rule) in state.rules.iter_enumerated() {
+            let u = val_node(f_idx, val);
+            node_kind.push(AsciiNode::Value(f_idx, val));
+            match rule {
+                Rule::Never => {
+                    gfp_solver.enqueue(u);
                 }
-                let ok = match &states[idx].rules[v_idx] {
-                    Rule::Never => false,
-                    Rule::Root => true,
-                    Rule::Single(src) => states[idx].ascii[src.0 as usize],
-                    Rule::All(deps) => {
-                        !deps.is_empty()
-                            && deps.iter().all(|&src| states[idx].ascii[src.0 as usize])
-                    }
-                    Rule::BlockParam(incoming) => {
-                        !incoming.is_empty()
-                            && incoming
-                                .iter()
-                                .all(|&src| states[idx].ascii[src.0 as usize])
-                    }
-                    Rule::FuncParam(callers) => {
-                        !states[idx].is_open
-                            && !callers.is_empty()
-                            && callers
-                                .iter()
-                                .all(|&(c_idx, arg)| states[c_idx].ascii[arg.0 as usize])
-                    }
-                    Rule::CallReturn(callee_idx) => states[*callee_idx].ret_ascii,
-                };
-                if !ok {
-                    states[idx].ascii[v_idx] = false;
-                    changed = true;
+                Rule::Root => {}
+                Rule::Single(src) => {
+                    rev_deps[val_node(f_idx, *src)].push(u);
                 }
-            }
-            if states[idx].ret_ascii {
-                let ret_ok = !states[idx].returns.is_empty()
-                    && states[idx]
-                        .returns
-                        .iter()
-                        .all(|&v| states[idx].ascii[v.0 as usize]);
-                if !ret_ok {
-                    states[idx].ret_ascii = false;
-                    changed = true;
+                Rule::All(deps) | Rule::BlockParam(deps) => {
+                    if deps.is_empty() {
+                        gfp_solver.enqueue(u);
+                    } else {
+                        for &src in deps {
+                            rev_deps[val_node(f_idx, src)].push(u);
+                        }
+                    }
+                }
+                Rule::FuncParam(callers) => {
+                    if state.is_open || callers.is_empty() {
+                        gfp_solver.enqueue(u);
+                    } else {
+                        for &(c_idx, arg) in callers {
+                            rev_deps[val_node(c_idx, arg)].push(u);
+                        }
+                    }
+                }
+                Rule::CallReturn(callee_idx) => {
+                    rev_deps[ret_node(*callee_idx)].push(u);
                 }
             }
         }
-        if !changed {
-            break;
+
+        let r = ret_node(f_idx);
+        node_kind.push(AsciiNode::Return(f_idx));
+        if state.returns.is_empty() {
+            gfp_solver.enqueue(r);
+        } else {
+            for &v in &state.returns {
+                rev_deps[val_node(f_idx, v)].push(r);
+            }
         }
     }
 
-    // Phase B: Least Fixpoint for groundedness from constructive Roots over values proven in Phase A.
-    loop {
-        let mut changed = false;
-        for idx in 0..states.len() {
-            let num_vals = states[idx].ascii.len();
-            for v_idx in 0..num_vals {
-                if !states[idx].ascii[v_idx] || states[idx].grounded[v_idx] {
-                    continue;
-                }
-                let is_grounded = match &states[idx].rules[v_idx] {
-                    Rule::Never => false,
-                    Rule::Root => true,
-                    Rule::Single(src) => states[idx].grounded[src.0 as usize],
-                    Rule::All(deps) => {
-                        !deps.is_empty()
-                            && deps.iter().all(|&src| states[idx].grounded[src.0 as usize])
-                    }
-                    Rule::BlockParam(incoming) => incoming
-                        .iter()
-                        .any(|&src| states[idx].grounded[src.0 as usize]),
-                    Rule::FuncParam(callers) => callers
-                        .iter()
-                        .any(|&(c_idx, arg)| states[c_idx].grounded[arg.0 as usize]),
-                    Rule::CallReturn(callee_idx) => states[*callee_idx].ret_grounded,
-                };
-                if is_grounded {
-                    states[idx].grounded[v_idx] = true;
-                    changed = true;
+    // Phase A: Greatest Fixpoint (propagate disproof `non_ascii = true` along conjunctive
+    // reverse dependencies in O(V + E)).
+    gfp_solver.solve(
+        |_node, _states| true,
+        |node, enqueue| {
+            for &dep in &rev_deps[node] {
+                enqueue(dep);
+            }
+        },
+    );
+    let non_ascii = gfp_solver.into_states();
+
+    // Phase B: Least Fixpoint for groundedness from constructive Roots over values proven in
+    // Phase A.
+    let mut lfp_solver: WorklistSolver<bool> =
+        WorklistSolver::with_states(vec![false; total_nodes]);
+    for (f_idx, state) in states.iter_enumerated() {
+        for (val, rule) in state.rules.iter_enumerated() {
+            if matches!(rule, Rule::Root) {
+                let u = val_node(f_idx, val);
+                if !non_ascii[u] {
+                    lfp_solver.enqueue(u);
                 }
             }
-            if states[idx].ret_ascii
-                && !states[idx].ret_grounded
-                && states[idx]
-                    .returns
-                    .iter()
-                    .any(|&v| states[idx].grounded[v.0 as usize])
-            {
-                states[idx].ret_grounded = true;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
         }
     }
+    lfp_solver.solve(
+        |node, grounded| {
+            if non_ascii[node] {
+                return false;
+            }
+            match node_kind[node] {
+                AsciiNode::Value(f_idx, val) => match &states[f_idx].rules[val] {
+                    Rule::Never => false,
+                    Rule::Root => true,
+                    Rule::Single(src) => grounded[val_node(f_idx, *src)],
+                    Rule::All(deps) => {
+                        !deps.is_empty() && deps.iter().all(|&src| grounded[val_node(f_idx, src)])
+                    }
+                    Rule::BlockParam(incoming) => {
+                        incoming.iter().any(|&src| grounded[val_node(f_idx, src)])
+                    }
+                    Rule::FuncParam(callers) => callers
+                        .iter()
+                        .any(|&(c_idx, arg)| grounded[val_node(c_idx, arg)]),
+                    Rule::CallReturn(callee_idx) => grounded[ret_node(*callee_idx)],
+                },
+                AsciiNode::Return(f_idx) => states[f_idx]
+                    .returns
+                    .iter()
+                    .any(|&v| grounded[val_node(f_idx, v)]),
+            }
+        },
+        |node, enqueue| {
+            for &dep in &rev_deps[node] {
+                if !non_ascii[dep] {
+                    enqueue(dep);
+                }
+            }
+        },
+    );
+    let grounded = lfp_solver.into_states();
 
     // Publish only scalar `&str` and `Carrier::HostString` values proven in both phases.
     let mut out = BTreeMap::new();
-    for state in states.iter() {
+    for (f_idx, state) in states.iter_enumerated() {
         let mut known = BTreeSet::new();
-        for (v_idx, &ty) in state.val_types.iter().enumerate() {
+        for (val, &ty) in state.val_types.iter_enumerated() {
+            let u = val_node(f_idx, val);
             if matches!(ty, AsciiType::SharedStr | AsciiType::HostString)
-                && state.ascii[v_idx]
-                && state.grounded[v_idx]
+                && !non_ascii[u]
+                && grounded[u]
             {
-                known.insert(ValueId(v_idx as u32));
+                known.insert(val);
             }
         }
         if !known.is_empty() {
@@ -1411,18 +1429,18 @@ fn unsigned_upper_bound(
     }
 }
 
-fn resolve_callee(
+fn resolve_callee<'a>(
     caller_name: &JsName,
     item: ItemId,
     link_name: StrId,
-    interns: &Interns,
+    interns: &'a Interns,
     _repr: &ReprOutcome,
-    abi: &AbiPlan,
-) -> Option<JsName> {
+    abi: &'a AbiPlan,
+) -> Option<&'a str> {
     if let Some(target) = abi.call_retargets(caller_name).get(&item) {
-        return Some(target.clone());
+        return Some(target.as_str());
     }
-    interns.str(link_name).map(|s| JsName::new(s.to_owned()))
+    interns.str(link_name)
 }
 
 fn collect_disqualified(

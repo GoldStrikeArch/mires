@@ -1,4 +1,4 @@
-//! The object file: format 30.
+//! The object file: format 31.
 //!
 //! An object is what one codegen unit becomes and what the link step reads back out of an rlib. It
 //! has two halves. The **text section** comes first: the codegen unit's prologue and every item's
@@ -50,7 +50,7 @@ use crate::jir::summary::{self, Availability, ItemClass, ItemSummary, SemanticKe
 use crate::jir::JIR_SCHEMA;
 
 /// The object format. Every object in a program has to carry this one.
-pub const FORMAT_VERSION: u16 = 30;
+pub const FORMAT_VERSION: u16 = 31;
 
 /// The marker that opens the member and the trailer.
 pub const MAGIC: [u8; 6] = *b"RCGJS\0";
@@ -202,6 +202,17 @@ impl Linkage {
     }
 }
 
+/// One generated-to-source mapping entry inside an [`ItemMap`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct MapSegment {
+    pub line: u32,
+    pub col: u32,
+    pub source: u32,
+    pub src_line: u32,
+    pub src_col: u32,
+    pub name: Option<u32>,
+}
+
 /// The source map entries for one item, with generated lines relative to its own first line.
 ///
 /// Relative, because an item's place in the finished program is not known until the link step has
@@ -212,9 +223,8 @@ impl Linkage {
 pub struct ItemMap {
     pub sources: Vec<String>,
     pub names: Vec<String>,
-    /// `(gen_line, gen_col, source, src_line, src_col, name)`. `name` is `-1` for "no name", and
-    /// `source`/`name` index the two lists above.
-    pub segments: Vec<(u32, u32, u32, u32, u32, i32)>,
+    /// Mapping entries whose `source` and `name` fields index the two lists above.
+    pub segments: Vec<MapSegment>,
 }
 
 // -------------------------------------------------------------------------------------------

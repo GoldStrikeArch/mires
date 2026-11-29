@@ -49,10 +49,10 @@
 //! itself) is lifted to depth ≥ 1. Nesting inside an irreducible cycle is not counted: depth there
 //! is 1, which is the honest floor rather than a guess.
 
-use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use crate::jir::repr::{Dominators, Func, Op, OpKind};
+use crate::analysis::graph;
+use crate::jir::repr::{Dominators, Func, Op, OpKind, RBlockId};
 use crate::jir::semantic::{BinaryOp, CallSemantic};
 use crate::jir::types::{PointerForm, TypeKind};
 use crate::jir::{Interns, TypeId, TypeTable};
@@ -315,130 +315,26 @@ pub(crate) fn type_name(interns: &Interns, ty: TypeId) -> String {
 pub(crate) fn loop_depths(func: &Func) -> Vec<u32> {
     let count = func.blocks.len();
     let doms = Dominators::of(func);
-    let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); count];
-    for block in &func.blocks {
-        if !doms.is_reachable(block.id) {
-            continue;
-        }
-        for successor in block.term.successors() {
-            if (successor.0 as usize) < count {
-                predecessors[successor.0 as usize].push(block.id.0 as usize);
-            }
-        }
-    }
-
-    let mut loops: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for block in &func.blocks {
-        if !doms.is_reachable(block.id) {
-            continue;
-        }
-        for successor in block.term.successors() {
-            if (successor.0 as usize) >= count || !doms.dominates(successor, block.id) {
-                continue;
-            }
-            let body = loops.entry(successor.0 as usize).or_default();
-            // The header goes in first, which is also what stops the walk below at it.
-            body.insert(successor.0 as usize);
-            let mut stack = vec![block.id.0 as usize];
-            while let Some(node) = stack.pop() {
-                if !body.insert(node) {
-                    continue;
-                }
-                stack.extend(predecessors[node].iter().copied());
-            }
-        }
-    }
-
-    let mut depths = vec![0; count];
-    for body in loops.values() {
-        for &block in body {
-            depths[block] += 1;
-        }
-    }
-    for (block, on_cycle) in cyclic_blocks(func, &doms).into_iter().enumerate() {
+    let mut depths = graph::natural_loops(count, &doms).depths;
+    let doms_ref = &doms;
+    let cyclic = graph::cyclic_nodes(count, |v| {
+        let succs = if doms_ref.is_reachable(RBlockId(v as u32)) {
+            doms_ref.succs.get(v).map_or(&[][..], Vec::as_slice)
+        } else {
+            &[]
+        };
+        succs
+            .iter()
+            .copied()
+            .filter(move |&s| doms_ref.is_reachable(s))
+            .map(|s| s.0 as usize)
+    });
+    for (block, on_cycle) in cyclic.into_iter().enumerate() {
         if on_cycle && depths[block] == 0 {
             depths[block] = 1;
         }
     }
     depths
-}
-
-/// Which reachable blocks lie on a cycle: Tarjan's strongly connected components, with a component
-/// counted when it has more than one block or when its one block has an edge to itself.
-///
-/// Iterative rather than recursive: a `Func` from a real crate can have thousands of blocks, and
-/// this runs inside the compiler.
-fn cyclic_blocks(func: &Func, doms: &Dominators) -> Vec<bool> {
-    let count = func.blocks.len();
-    let mut successors: Vec<Vec<usize>> = vec![Vec::new(); count];
-    let mut reachable = vec![false; count];
-    for block in &func.blocks {
-        let from = block.id.0 as usize;
-        if from >= count || !doms.is_reachable(block.id) {
-            continue;
-        }
-        reachable[from] = true;
-        for successor in block.term.successors() {
-            if (successor.0 as usize) < count && doms.is_reachable(successor) {
-                successors[from].push(successor.0 as usize);
-            }
-        }
-    }
-
-    const UNVISITED: usize = usize::MAX;
-    let mut index = vec![UNVISITED; count];
-    let mut low = vec![0usize; count];
-    let mut on_stack = vec![false; count];
-    let mut component: Vec<usize> = Vec::new();
-    let mut cyclic = vec![false; count];
-    let mut next = 0usize;
-    // The depth-first stack, as (block, the successor to visit next).
-    let mut work: Vec<(usize, usize)> = Vec::new();
-
-    for root in 0..count {
-        if index[root] != UNVISITED || !reachable[root] {
-            continue;
-        }
-        work.push((root, 0));
-        while let Some((block, edge)) = work.pop() {
-            if edge == 0 {
-                index[block] = next;
-                low[block] = next;
-                next += 1;
-                component.push(block);
-                on_stack[block] = true;
-            }
-            if let Some(&successor) = successors[block].get(edge) {
-                work.push((block, edge + 1));
-                if index[successor] == UNVISITED {
-                    work.push((successor, 0));
-                } else if on_stack[successor] {
-                    low[block] = low[block].min(index[successor]);
-                }
-                continue;
-            }
-            if low[block] == index[block] {
-                let mut members: Vec<usize> = Vec::new();
-                while let Some(top) = component.pop() {
-                    on_stack[top] = false;
-                    members.push(top);
-                    if top == block {
-                        break;
-                    }
-                }
-                if members.len() > 1 || successors[block].contains(&block) {
-                    for member in members {
-                        cyclic[member] = true;
-                    }
-                }
-            }
-            if let Some((parent, _)) = work.last() {
-                let parent = *parent;
-                low[parent] = low[parent].min(low[block]);
-            }
-        }
-    }
-    cyclic
 }
 
 #[cfg(test)]

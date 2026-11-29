@@ -25,7 +25,7 @@
 //! a block parameter does not duplicate it.
 //!
 //! The lowerer is what maps this onto JavaScript object identity (`Carrier::Baseline`), and the
-//! two interpreters in `jir::interp` (behind the `interp` feature) are what check that a lowering from JIR-S preserved the
+//! two interpreters in the `rcgjs-interp` dev crate are what check that a lowering from JIR-S preserved the
 //! meaning: they evaluate a JIR-S `Body` and a JIR-R `Func` on one abstract heap and compare
 //! results and traces.
 //!
@@ -879,9 +879,29 @@ impl RTerm {
         }
     }
 
+    /// Invokes `f` with every successor block target in terminator order without allocating.
+    pub fn for_each_succ(&self, mut f: impl FnMut(RBlockId)) {
+        match self {
+            Self::Goto(block, _) => f(*block),
+            Self::Switch { cases, default, .. } => {
+                for (_, block, _) in cases {
+                    f(*block);
+                }
+                f(default.0);
+            }
+            Self::Invoke { normal, unwind } => {
+                f(normal.0);
+                f(unwind.0);
+            }
+            Self::Return(_) | Self::Unreachable | Self::Throw(_) => {}
+        }
+    }
+
     /// The successor blocks, in order, without their arguments.
     pub fn successors(&self) -> Vec<RBlockId> {
-        self.edges().into_iter().map(|(block, _)| block).collect()
+        let mut succs = Vec::new();
+        self.for_each_succ(|block| succs.push(block));
+        succs
     }
 
     /// Mutably visits every outgoing `(target, edge_args)` pair in order.
@@ -1094,9 +1114,10 @@ impl FuncBuilder {
     }
 }
 
-/// Reverse postorder and immediate dominators of a [`Func`]'s CFG from block 0.
+/// Reverse postorder, adjacency lists, and immediate dominators of a [`Func`]'s CFG from block 0.
 ///
-/// Blocks the entry does not reach are absent from `rpo` and have no dominator.
+/// Blocks the entry does not reach are absent from `rpo` and have no dominator; `preds` and
+/// `succs` are populated for every block `0..func.blocks.len()`.
 #[derive(Clone, Debug)]
 pub struct Dominators {
     /// Reachable blocks in reverse postorder.
@@ -1105,30 +1126,53 @@ pub struct Dominators {
     pub idom: Vec<Option<RBlockId>>,
     /// Position of each block in `rpo`; `None` for unreachable blocks.
     pub order: Vec<Option<u32>>,
+    /// Deduplicated predecessor blocks for each block, in ascending block-id order.
+    pub preds: Vec<Vec<RBlockId>>,
+    /// Deduplicated in-range successor blocks for each block, in terminator order.
+    pub succs: Vec<Vec<RBlockId>>,
 }
 
 impl Dominators {
+    /// Bound on the number of dominator-tree passes. A run needs one pass per nesting level of
+    /// irreducible loops, so this is never hit on valid CFGs; it keeps a corrupt graph from
+    /// spinning forever.
+    const MAX_PASSES: usize = 1000;
+
     /// Cooper, Harvey and Kennedy's iterative algorithm over reverse postorder.
     pub fn of(func: &Func) -> Self {
         let n = func.blocks.len();
+        let mut succs: Vec<Vec<RBlockId>> = vec![Vec::new(); n];
+        let mut preds: Vec<Vec<RBlockId>> = vec![Vec::new(); n];
+        for (bi, block) in func.blocks.iter().enumerate() {
+            let from = RBlockId(bi as u32);
+            block.term.for_each_succ(|target| {
+                let ti = target.0 as usize;
+                if ti < n && !succs[bi].contains(&target) {
+                    succs[bi].push(target);
+                    preds[ti].push(from);
+                }
+            });
+        }
+
         let mut order = vec![None; n];
         let mut rpo = Vec::with_capacity(n);
         if n > 0 {
-            // Iterative postorder walk.
+            // Iterative postorder walk over the prebuilt successor lists (zero per-frame allocs).
             let mut visited = vec![false; n];
-            let mut stack: Vec<(usize, Vec<RBlockId>, usize)> = Vec::new();
+            let mut stack: Vec<(usize, usize)> = Vec::new();
             visited[0] = true;
-            stack.push((0, func.blocks[0].term.successors(), 0));
-            while let Some((block, successors, next)) = stack.last_mut() {
-                if *next < successors.len() {
-                    let successor = successors[*next].0 as usize;
+            stack.push((0, 0));
+            while let Some((block, next)) = stack.last_mut() {
+                let b = *block;
+                if *next < succs[b].len() {
+                    let successor = succs[b][*next].0 as usize;
                     *next += 1;
-                    if successor < n && !visited[successor] {
+                    if !visited[successor] {
                         visited[successor] = true;
-                        stack.push((successor, func.blocks[successor].term.successors(), 0));
+                        stack.push((successor, 0));
                     }
                 } else {
-                    rpo.push(RBlockId(*block as u32));
+                    rpo.push(RBlockId(b as u32));
                     stack.pop();
                 }
             }
@@ -1137,25 +1181,17 @@ impl Dominators {
                 order[block.0 as usize] = Some(position as u32);
             }
         }
-        let mut predecessors: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for block in &rpo {
-            for successor in func.blocks[block.0 as usize].term.successors() {
-                if (successor.0 as usize) < n {
-                    predecessors[successor.0 as usize].push(block.0 as usize);
-                }
-            }
-        }
         // idom in rpo-position space.
         let mut idom: Vec<Option<u32>> = vec![None; rpo.len()];
         if !rpo.is_empty() {
             idom[0] = Some(0);
-            let mut changed = true;
-            while changed {
-                changed = false;
+            let mut passes = 0usize;
+            loop {
+                let mut changed = false;
                 for (position, block) in rpo.iter().enumerate().skip(1) {
                     let mut new_idom: Option<u32> = None;
-                    for &predecessor in &predecessors[block.0 as usize] {
-                        let Some(p) = order[predecessor] else {
+                    for &predecessor in &preds[block.0 as usize] {
+                        let Some(p) = order[predecessor.0 as usize] else {
                             continue;
                         };
                         if idom[p as usize].is_none() {
@@ -1171,6 +1207,10 @@ impl Dominators {
                         changed = true;
                     }
                 }
+                passes += 1;
+                if !changed || passes >= Self::MAX_PASSES {
+                    break;
+                }
             }
         }
         let mut by_block = vec![None; n];
@@ -1184,15 +1224,22 @@ impl Dominators {
             rpo,
             idom: by_block,
             order,
+            preds,
+            succs,
         }
     }
 
     fn intersect(idom: &[Option<u32>], mut a: u32, mut b: u32) -> u32 {
+        let max_steps = 4 * idom.len() + 8;
+        let mut steps = 0usize;
         while a != b {
-            while a > b {
-                a = idom[a as usize].unwrap_or(0);
+            if steps >= max_steps {
+                return 0;
             }
-            while b > a {
+            steps += 1;
+            if a > b {
+                a = idom[a as usize].unwrap_or(0);
+            } else {
                 b = idom[b as usize].unwrap_or(0);
             }
         }
@@ -1202,21 +1249,29 @@ impl Dominators {
     /// Whether `a` dominates `b` (reflexively). Unreachable blocks dominate nothing and are
     /// dominated by nothing.
     pub fn dominates(&self, a: RBlockId, b: RBlockId) -> bool {
-        if self.order.get(a.0 as usize).copied().flatten().is_none()
-            || self.order.get(b.0 as usize).copied().flatten().is_none()
-        {
+        let (Some(oa), Some(mut ob)) = (
+            self.order.get(a.0 as usize).copied().flatten(),
+            self.order.get(b.0 as usize).copied().flatten(),
+        ) else {
             return false;
-        }
+        };
         let mut current = b;
-        loop {
-            if current == a {
-                return true;
-            }
-            match self.idom[current.0 as usize] {
-                Some(next) => current = next,
-                None => return false,
+        // Immediate dominators always strictly precede their children in RPO.
+        while ob > oa {
+            match self.idom.get(current.0 as usize).copied().flatten() {
+                Some(next) if next != current => {
+                    match self.order.get(next.0 as usize).copied().flatten() {
+                        Some(onext) if onext < ob => {
+                            current = next;
+                            ob = onext;
+                        }
+                        _ => return false,
+                    }
+                }
+                _ => return false,
             }
         }
+        current == a
     }
 
     pub fn is_reachable(&self, block: RBlockId) -> bool {
@@ -1225,6 +1280,93 @@ impl Dominators {
             .copied()
             .flatten()
             .is_some()
+    }
+}
+
+/// Compact bitset backed by `Vec<u64>` for verifier dataflow analyses.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BitSet {
+    words: Vec<u64>,
+}
+
+impl BitSet {
+    fn word_count(bits: usize) -> usize {
+        bits.div_ceil(64)
+    }
+
+    fn empty(bits: usize) -> Self {
+        Self {
+            words: vec![0; Self::word_count(bits)],
+        }
+    }
+
+    fn full(bits: usize) -> Self {
+        let mut words = vec![u64::MAX; Self::word_count(bits)];
+        let rem = bits % 64;
+        if rem != 0 {
+            if let Some(last) = words.last_mut() {
+                *last = (1u64 << rem) - 1;
+            }
+        }
+        Self { words }
+    }
+
+    #[inline]
+    fn contains(&self, bit: usize) -> bool {
+        let word = bit / 64;
+        self.words
+            .get(word)
+            .is_some_and(|&w| (w & (1u64 << (bit % 64))) != 0)
+    }
+
+    #[inline]
+    fn insert(&mut self, bit: usize) {
+        let word = bit / 64;
+        if let Some(slot) = self.words.get_mut(word) {
+            *slot |= 1u64 << (bit % 64);
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, bit: usize) {
+        let word = bit / 64;
+        if let Some(slot) = self.words.get_mut(word) {
+            *slot &= !(1u64 << (bit % 64));
+        }
+    }
+
+    #[inline]
+    fn copy_from(&mut self, other: &Self) {
+        self.words.clear();
+        self.words.extend_from_slice(&other.words);
+    }
+
+    /// Sets `self |= other`. Returns whether any bit changed from 0 to 1.
+    #[inline]
+    fn union_with(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            let next = *dst | src;
+            if next != *dst {
+                *dst = next;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Sets `self &= other`. Returns whether any bit changed from 1 to 0.
+    #[inline]
+    fn intersect_with(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (dst, &src) in self.words.iter_mut().zip(&other.words) {
+            let next = *dst & src;
+            if next != *dst {
+                *dst = next;
+                changed = true;
+            }
+        }
+        changed
     }
 }
 
@@ -1359,8 +1501,15 @@ impl<'a> Verifier<'a> {
                     || normal.0 == block.id
                     || normal.0 == unwind.0
                     || func.blocks.iter().any(|predecessor| {
-                        predecessor.id != block.id
-                            && predecessor.term.successors().contains(&normal.0)
+                        let mut targets_normal = false;
+                        if predecessor.id != block.id {
+                            predecessor.term.for_each_succ(|succ| {
+                                if succ == normal.0 {
+                                    targets_normal = true;
+                                }
+                            });
+                        }
+                        targets_normal
                     })
                 {
                     return Err(Self::err("invoke normal successor must be private"));
@@ -1669,9 +1818,19 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_op(&self, block: RBlockId, position: usize, op: &Op) -> Result<(), VerifyError> {
-        for v in op.kind.uses() {
-            self.value_def(v)?;
-            self.dominated(v, block, position)?;
+        let mut use_err = None;
+        op.kind.for_each_use(|v| {
+            if use_err.is_none() {
+                if let Err(err) = self
+                    .value_def(v)
+                    .and_then(|_| self.dominated(v, block, position))
+                {
+                    use_err = Some(err);
+                }
+            }
+        });
+        if let Some(err) = use_err {
+            return Err(err);
         }
         let result = op.result;
         match &op.kind {
@@ -1821,9 +1980,19 @@ impl<'a> Verifier<'a> {
 
     fn check_term(&self, block: &RBlock) -> Result<(), VerifyError> {
         let position = block.ops.len();
-        for v in block.term.uses() {
-            self.value_def(v)?;
-            self.dominated(v, block.id, position)?;
+        let mut use_err = None;
+        block.term.for_each_use(|v| {
+            if use_err.is_none() {
+                if let Err(err) = self
+                    .value_def(v)
+                    .and_then(|_| self.dominated(v, block.id, position))
+                {
+                    use_err = Some(err);
+                }
+            }
+        });
+        if let Some(err) = use_err {
+            return Err(err);
         }
         match &block.term {
             RTerm::Goto(target, args) => self.check_edge(block.id, *target, args)?,
@@ -1879,7 +2048,7 @@ impl<'a> Verifier<'a> {
             let mut changed = false;
             for id in &self.doms.rpo {
                 let block = &self.func.blocks[id.0 as usize];
-                for target in block.term.successors() {
+                block.term.for_each_succ(|target| {
                     let caught = matches!(&block.term, RTerm::Invoke { unwind, .. }
                         if unwind.0 == target);
                     let incoming = pending[id.0 as usize] || caught;
@@ -1888,7 +2057,7 @@ impl<'a> Verifier<'a> {
                         *state = false;
                         changed = true;
                     }
-                }
+                });
             }
             if !changed {
                 break;
@@ -1911,52 +2080,44 @@ impl<'a> Verifier<'a> {
     /// that point. Also a forward must-be-allocated dataflow for cells.
     fn check_moves_and_cells(&self) -> Result<(), VerifyError> {
         let n = self.func.blocks.len();
+        let values = self.func.values.len();
         let cells = self.func.cells.len();
         // Per block: the set of moved values on entry (union over predecessors) and the set of
         // allocated cells on entry (intersection over predecessors; the entry starts empty).
-        let mut moved_in: Vec<BTreeSet<ValueId>> = vec![BTreeSet::new(); n];
-        let mut alloc_in: Vec<Option<BTreeSet<CellId>>> = vec![None; n];
-        alloc_in[0] = Some(BTreeSet::new());
-        let all_cells: BTreeSet<CellId> = (0..cells as u32).map(CellId).collect();
+        let mut moved_in: Vec<BitSet> = (0..n).map(|_| BitSet::empty(values)).collect();
+        let mut alloc_in: Vec<BitSet> = (0..n).map(|_| BitSet::full(cells)).collect();
+        alloc_in[0] = BitSet::empty(cells);
+
+        let mut moved = BitSet::empty(values);
+        let mut allocated = BitSet::empty(cells);
         // Iterate to a fixed point over rpo.
         loop {
             let mut changed = false;
             for &block_id in &self.doms.rpo {
-                let block = &self.func.blocks[block_id.0 as usize];
-                let mut moved = moved_in[block_id.0 as usize].clone();
+                let block_idx = block_id.0 as usize;
+                let block = &self.func.blocks[block_idx];
+                moved.copy_from(&moved_in[block_idx]);
                 for param in &block.params {
-                    moved.remove(param);
+                    moved.remove(param.0 as usize);
                 }
-                let mut allocated = alloc_in[block_id.0 as usize]
-                    .clone()
-                    .unwrap_or_else(|| all_cells.clone());
+                allocated.copy_from(&alloc_in[block_idx]);
                 for op in &block.ops {
                     if let OpKind::CellAlloc(cell) = op.kind {
-                        allocated.insert(cell);
+                        allocated.insert(cell.0 as usize);
                     }
                     if let Some(def) = op.result {
-                        moved.remove(&def);
+                        moved.remove(def.0 as usize);
                     }
                     if let Some(v) = op.kind.moved() {
-                        moved.insert(v);
+                        moved.insert(v.0 as usize);
                     }
                 }
-                for successor in block.term.successors() {
+                for &successor in &self.doms.succs[block_idx] {
                     let index = successor.0 as usize;
-                    if index >= n {
-                        continue;
-                    }
-                    let before = moved_in[index].len();
-                    moved_in[index].extend(moved.iter().copied());
-                    if moved_in[index].len() != before {
+                    if moved_in[index].union_with(&moved) {
                         changed = true;
                     }
-                    let next = match &alloc_in[index] {
-                        None => allocated.clone(),
-                        Some(current) => current.intersection(&allocated).copied().collect(),
-                    };
-                    if alloc_in[index].as_ref() != Some(&next) {
-                        alloc_in[index] = Some(next);
+                    if alloc_in[index].intersect_with(&allocated) {
                         changed = true;
                     }
                 }
@@ -1966,23 +2127,28 @@ impl<'a> Verifier<'a> {
             }
         }
         for &block_id in &self.doms.rpo {
-            let block = &self.func.blocks[block_id.0 as usize];
-            let mut moved = moved_in[block_id.0 as usize].clone();
+            let block_idx = block_id.0 as usize;
+            let block = &self.func.blocks[block_idx];
+            moved.copy_from(&moved_in[block_idx]);
             for param in &block.params {
-                moved.remove(param);
+                moved.remove(param.0 as usize);
             }
-            let mut allocated = alloc_in[block_id.0 as usize].clone().unwrap_or_default();
+            allocated.copy_from(&alloc_in[block_idx]);
             for (position, op) in block.ops.iter().enumerate() {
-                for v in op.kind.uses() {
-                    if moved.contains(&v) {
-                        return Err(Self::err_kind(
-                            VerifyErrorKind::UseAfterMove,
-                            format!(
-                                "v{} is used at op {position} of b{} after being moved",
-                                v.0, block_id.0
-                            ),
-                        ));
+                let mut moved_use = None;
+                op.kind.for_each_use(|v| {
+                    if moved_use.is_none() && moved.contains(v.0 as usize) {
+                        moved_use = Some(v);
                     }
+                });
+                if let Some(v) = moved_use {
+                    return Err(Self::err_kind(
+                        VerifyErrorKind::UseAfterMove,
+                        format!(
+                            "v{} is used at op {position} of b{} after being moved",
+                            v.0, block_id.0
+                        ),
+                    ));
                 }
                 let cell = match &op.kind {
                     OpKind::CellLoad(cell) | OpKind::CellStore { cell, .. } => Some(*cell),
@@ -2001,7 +2167,7 @@ impl<'a> Verifier<'a> {
                     _ => None,
                 };
                 if let Some(cell) = cell {
-                    if !allocated.contains(&cell) {
+                    if !allocated.contains(cell.0 as usize) {
                         return Err(Self::err(format!(
                             "c{} is used at op {position} of b{} before being allocated on \
                              every path",
@@ -2010,25 +2176,29 @@ impl<'a> Verifier<'a> {
                     }
                 }
                 if let OpKind::CellAlloc(cell) = op.kind {
-                    allocated.insert(cell);
+                    allocated.insert(cell.0 as usize);
                 }
                 if let Some(def) = op.result {
-                    moved.remove(&def);
+                    moved.remove(def.0 as usize);
                 }
                 if let Some(v) = op.kind.moved() {
-                    moved.insert(v);
+                    moved.insert(v.0 as usize);
                 }
             }
-            for v in block.term.uses() {
-                if moved.contains(&v) {
-                    return Err(Self::err_kind(
-                        VerifyErrorKind::UseAfterMove,
-                        format!(
-                            "v{} is used by the terminator of b{} after being moved",
-                            v.0, block_id.0
-                        ),
-                    ));
+            let mut moved_term_use = None;
+            block.term.for_each_use(|v| {
+                if moved_term_use.is_none() && moved.contains(v.0 as usize) {
+                    moved_term_use = Some(v);
                 }
+            });
+            if let Some(v) = moved_term_use {
+                return Err(Self::err_kind(
+                    VerifyErrorKind::UseAfterMove,
+                    format!(
+                        "v{} is used by the terminator of b{} after being moved",
+                        v.0, block_id.0
+                    ),
+                ));
             }
         }
         Ok(())
@@ -2142,6 +2312,42 @@ impl Func {
         }
         verifier.check_exception_flow()?;
         verifier.check_moves_and_cells()
+    }
+
+    /// Returns the definition of SSA value `id`.
+    #[inline]
+    pub fn value(&self, id: ValueId) -> &ValueDef {
+        &self.values[id.index()]
+    }
+
+    /// Returns a mutable reference to the definition of SSA value `id`.
+    #[inline]
+    pub fn value_mut(&mut self, id: ValueId) -> &mut ValueDef {
+        &mut self.values[id.index()]
+    }
+
+    /// Returns the definition of storage cell `id`.
+    #[inline]
+    pub fn cell(&self, id: CellId) -> &CellDef {
+        &self.cells[id.index()]
+    }
+
+    /// Returns a mutable reference to the definition of storage cell `id`.
+    #[inline]
+    pub fn cell_mut(&mut self, id: CellId) -> &mut CellDef {
+        &mut self.cells[id.index()]
+    }
+
+    /// Returns basic block `id`.
+    #[inline]
+    pub fn block(&self, id: RBlockId) -> &RBlock {
+        &self.blocks[id.index()]
+    }
+
+    /// Returns a mutable reference to basic block `id`.
+    #[inline]
+    pub fn block_mut(&mut self, id: RBlockId) -> &mut RBlock {
+        &mut self.blocks[id.index()]
     }
 
     /// Allocates and appends a new SSA value definition, returning its [`ValueId`].
@@ -2675,5 +2881,188 @@ mod tests {
         opaque_deref
             .verify(&table)
             .expect("opaque pointer deref verifies");
+    }
+
+    #[test]
+    fn dominators_exposes_deduped_preds_succs_and_guards_corrupt_idom() {
+        let sig = Signature {
+            arguments: vec![TypeId(1)],
+            result: TypeId(1),
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 42,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(item, sig);
+        let p0 = b.param(TypeId(1), OriginId(0));
+        let left = b.block();
+        let right = b.block();
+        let merge = b.block();
+        let dead = b.block();
+
+        // Duplicate edges to `left` in Switch must be deduplicated in `succs` and `preds`.
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p0,
+                scrut_ty: TypeId(1),
+                cases: vec![(0, left, Vec::new()), (1, left, Vec::new())],
+                default: (right, Vec::new()),
+            },
+        );
+        b.terminate(left, RTerm::Goto(merge, Vec::new()));
+        b.terminate(right, RTerm::Goto(merge, Vec::new()));
+        b.terminate(merge, RTerm::Return(Some(p0)));
+        b.terminate(dead, RTerm::Goto(dead, Vec::new()));
+
+        let mut func = b.finish();
+        // Exercise typed Func accessors.
+        assert_eq!(func.value(p0).ty, TypeId(1));
+        func.value_mut(p0).origin = OriginId(1);
+        assert_eq!(func.value(p0).origin, OriginId(1));
+        assert_eq!(func.block(merge).id, merge);
+        func.block_mut(merge).ops.clear();
+        let cell_id = CellId(0);
+        func.cells.push(CellDef {
+            ty: TypeId(1),
+            boxed: false,
+            origin: OriginId(0),
+        });
+        assert!(!func.cell(cell_id).boxed);
+        func.cell_mut(cell_id).boxed = true;
+        assert!(func.cell(cell_id).boxed);
+
+        let mut term_succs = Vec::new();
+        func.block(FuncBuilder::ENTRY)
+            .term
+            .for_each_succ(|s| term_succs.push(s));
+        assert_eq!(term_succs, vec![left, left, right]);
+
+        let doms = Dominators::of(&func);
+        assert_eq!(doms.succs[FuncBuilder::ENTRY.index()], vec![left, right]);
+        assert_eq!(doms.preds[left.index()], vec![FuncBuilder::ENTRY]);
+        assert_eq!(doms.preds[merge.index()], vec![left, right]);
+        assert_eq!(doms.succs[dead.index()], vec![dead]);
+        assert_eq!(doms.preds[dead.index()], vec![dead]);
+        assert_eq!(doms.idom[merge.index()], Some(FuncBuilder::ENTRY));
+        assert!(!doms.is_reachable(dead));
+        assert!(doms.dominates(FuncBuilder::ENTRY, merge));
+        assert!(!doms.dominates(left, merge));
+
+        // Corrupt self-looping `idom` must terminate in `intersect` instead of spinning forever.
+        let corrupt = [Some(0), Some(1), Some(2)];
+        assert_eq!(Dominators::intersect(&corrupt, 1, 2), 0);
+    }
+
+    #[test]
+    fn bitset_and_verifier_handle_more_than_64_values_and_cells() {
+        let mut a = BitSet::empty(130);
+        let mut b = BitSet::full(130);
+        assert!(!a.contains(0));
+        assert!(!a.contains(129));
+        assert!(b.contains(0));
+        assert!(b.contains(63));
+        assert!(b.contains(64));
+        assert!(b.contains(129));
+        assert!(!b.contains(130));
+
+        a.insert(0);
+        a.insert(64);
+        a.insert(129);
+        assert!(a.contains(0) && a.contains(64) && a.contains(129));
+        assert!(b.intersect_with(&a));
+        assert_eq!(b, a);
+        assert!(!b.intersect_with(&a));
+        a.remove(64);
+        assert!(a.union_with(&b));
+        assert!(a.contains(64));
+        assert!(!a.union_with(&b));
+
+        // Build a diamond CFG with >64 values and >64 cells, moving value 65 on one branch and
+        // allocating cell 65 on only one branch.
+        let table = test_type_table();
+        const I32: TypeId = TypeId(1);
+        let sig = Signature {
+            arguments: vec![I32],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 77,
+            },
+            instantiation: 0,
+        };
+        let mut builder = FuncBuilder::new(item, sig);
+        let p0 = builder.param(I32, OriginId(0));
+        let mut last_v = p0;
+        let mut last_c = CellId(0);
+        for _ in 0..70 {
+            last_v = builder.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+                I32,
+                OriginId(0),
+            );
+            last_c = builder.cell(I32, false, OriginId(0));
+        }
+        let left = builder.block();
+        let right = builder.block();
+        let merge = builder.block();
+        builder.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: p0,
+                scrut_ty: I32,
+                cases: vec![(0, left, Vec::new())],
+                default: (right, Vec::new()),
+            },
+        );
+        // Move `last_v` only in `left`, and allocate `last_c` only in `left`.
+        let _moved = builder.op(left, OpKind::Move(last_v), I32, OriginId(0));
+        builder.effect(left, OpKind::CellAlloc(last_c), OriginId(0));
+        builder.terminate(left, RTerm::Goto(merge, Vec::new()));
+        builder.terminate(right, RTerm::Goto(merge, Vec::new()));
+        builder.terminate(merge, RTerm::Return(Some(last_v)));
+
+        let mut func = builder.finish();
+        let err = func
+            .verify(&table)
+            .expect_err("use of v70 after move on left branch must fail");
+        assert_eq!(err.kind, VerifyErrorKind::UseAfterMove);
+
+        // Fix the move use, then load `last_c` in `merge`: must fail because `right` never
+        // allocated `last_c`.
+        let loaded = func.push_value(I32, Carrier::Baseline, OriginId(0));
+        func.block_mut(merge).ops.push(Op {
+            result: Some(loaded),
+            origin: OriginId(0),
+            kind: OpKind::CellLoad(last_c),
+        });
+        func.block_mut(merge).term = RTerm::Return(Some(loaded));
+        let err = func
+            .verify(&table)
+            .expect_err("load of cell 69 allocated on only one branch must fail");
+        assert!(err.message.contains("before being allocated"), "{err}");
+
+        // Allocating `last_c` on `right` too makes it verify cleanly.
+        func.block_mut(right).ops.push(Op {
+            result: None,
+            origin: OriginId(0),
+            kind: OpKind::CellAlloc(last_c),
+        });
+        func.verify(&table)
+            .expect("cell allocated on both branches verifies");
     }
 }

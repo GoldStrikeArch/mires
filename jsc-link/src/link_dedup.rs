@@ -41,12 +41,13 @@
 //! dead-code-elimination root, a `view!` cloner whose declaration order is observable, or an item
 //! whose native representation late lowering already committed to.
 //!
-//! Source maps are the one mode that declines outright: an item's map entries are byte offsets into
-//! its own text, and redirecting a reference rewrites that text.
+//! Redirected references are rewritten through [`crate::minify::apply_renames_mapped`], which
+//! rebases each caller's source-map column offsets in lockstep with the text so deduplication
+//! stays active when source maps are enabled.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::item::{ItemKind, JsName, LinkItem, OptimizationMiss};
+use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::conflict::{self, ConflictRecord, ConflictRelation};
 use crate::jir::summary::{merge_aliases, MergeDecision, Side};
 use crate::opts::OptimizerPass;
@@ -130,20 +131,6 @@ pub(crate) fn merge_duplicates(
                 ),
             );
         }
-    }
-
-    // An item's source map entries are offsets into its own text, and a redirected reference
-    // rewrites that text. Record the candidate, then decline before anything is committed.
-    if opts.source_map {
-        for group in &groups {
-            if let Some(item) = table.get_mut(&group.winner) {
-                item.optimization.misses.push(OptimizationMiss::new(
-                    "link-dedup",
-                    "duplicate item merge does not yet rebase source-map entries",
-                ));
-            }
-        }
-        return summary;
     }
 
     for _ in 0..MAX_ROUNDS {
@@ -232,7 +219,9 @@ fn commit(
         {
             continue;
         }
-        item.js = crate::minify::apply_renames(&item.js, &redirect);
+        let (js, map) = crate::minify::apply_renames_mapped(&item.js, &item.map, &redirect);
+        item.js = js;
+        item.map = map;
         item.refs = std::mem::take(&mut item.refs)
             .into_iter()
             .map(|referenced| match survivor.get(&referenced) {
@@ -742,5 +731,107 @@ mod tests {
             table[&JsName::new("caller$h0".to_owned())].js,
             "function caller$h0(x) { return dup_a$h1(x) + \"dup_b$h2\".length + x.dup_b$h2; }\n"
         );
+    }
+
+    #[test]
+    fn merge_duplicates_runs_with_source_maps_and_rebases_columns() {
+        let mut caller = item(
+            "caller$h0",
+            "function caller$h0(x) {\n  const first = very_long_duplicate_name$h2(x) + z$h4(x) + 1;\n  return z$h4(first) + 2;\n}\n",
+        );
+        let line1 = caller.js.lines().nth(1).unwrap();
+        let line2 = caller.js.lines().nth(2).unwrap();
+        let col_const = line1.find("const").unwrap() as u32;
+        let col_long_call = line1.find("very_long_duplicate_name$h2").unwrap() as u32;
+        let col_mid_plus = line1.find("+ z$h4").unwrap() as u32;
+        let col_short_call = line1.find("z$h4").unwrap() as u32;
+        let col_tail_one = line1.find("+ 1;").unwrap() as u32;
+        let col_line2_call = line2.find("z$h4").unwrap() as u32;
+        let col_line2_two = line2.find("+ 2;").unwrap() as u32;
+        let seg = |line, col, src_line, src_col| crate::item::MapSegment {
+            line,
+            col,
+            source: 0,
+            src_line,
+            src_col,
+            name: Some(0),
+        };
+        caller.map = ItemMap {
+            sources: vec!["src/lib.rs".to_owned()],
+            names: vec!["caller".to_owned()],
+            segments: vec![
+                seg(1, col_const, 10, 0),
+                seg(1, col_long_call, 10, 8),
+                seg(1, col_mid_plus, 10, 16),
+                seg(1, col_short_call, 10, 20),
+                seg(1, col_tail_one, 10, 28),
+                seg(2, col_line2_call, 11, 4),
+                seg(2, col_line2_two, 11, 12),
+            ],
+        };
+
+        let mut table = table(vec![
+            item("a$h1", "function a$h1(x) { return x + 1; }\n"),
+            item(
+                "very_long_duplicate_name$h2",
+                "function very_long_duplicate_name$h2(x) { return x + 1; }\n",
+            ),
+            item(
+                "long_winner_name$h3",
+                "function long_winner_name$h3(x) { return x + 2; }\n",
+            ),
+            item("z$h4", "function z$h4(x) { return x + 2; }\n"),
+            caller,
+        ]);
+        let reachable: Vec<JsName> = table.keys().cloned().collect();
+        let opts = crate::opts::Opts {
+            optimizer: crate::opts::OptimizerMode::On,
+            source_map: true,
+            ..crate::opts::Opts::default()
+        };
+
+        let summary = merge_duplicates(
+            &mut table,
+            &reachable,
+            &BTreeSet::new(),
+            &opts,
+            &mut Vec::new(),
+        );
+        assert!(summary.references_changed());
+        assert_eq!(summary.records().count(), 2);
+        assert!(table[&JsName::new("a$h1".to_owned())]
+            .optimization
+            .misses
+            .is_empty());
+
+        let caller = &table[&JsName::new("caller$h0".to_owned())];
+        assert_eq!(
+            caller.js,
+            "function caller$h0(x) {\n  const first = a$h1(x) + long_winner_name$h3(x) + 1;\n  return long_winner_name$h3(first) + 2;\n}\n"
+        );
+        let rewritten_lines: Vec<&str> = caller.js.lines().collect();
+        let expected_tokens = [
+            (1usize, "const"),
+            (1, "a$h1"),
+            (1, "+ long_winner_name$h3"),
+            (1, "long_winner_name$h3"),
+            (1, "+ 1;"),
+            (2, "long_winner_name$h3"),
+            (2, "+ 2;"),
+        ];
+        assert_eq!(caller.map.segments.len(), expected_tokens.len());
+        for (segment, &(expected_line, expected_prefix)) in
+            caller.map.segments.iter().zip(&expected_tokens)
+        {
+            assert_eq!(segment.line as usize, expected_line);
+            let col = segment.col as usize;
+            assert!(
+                rewritten_lines[segment.line as usize][col..].starts_with(expected_prefix),
+                "line {} col {} points at `{}` instead of `{expected_prefix}`",
+                segment.line,
+                segment.col,
+                &rewritten_lines[segment.line as usize][col..]
+            );
+        }
     }
 }

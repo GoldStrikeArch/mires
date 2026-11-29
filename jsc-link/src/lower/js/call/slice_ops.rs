@@ -14,7 +14,7 @@ impl JsCx<'_> {
     /// `core::slice::reverse::revswap` to a tight inline two-pointer swap loop when element moves
     /// cannot observe `_boxes` tracking or raw byte views.
     pub(super) fn lower_slice_reverse(
-        &self,
+        &mut self,
         op: &Op,
         callee: &Callee,
         args: &[ValueId],
@@ -75,7 +75,7 @@ impl JsCx<'_> {
         Some(false)
     }
 
-    fn lower_slice_reverse_inline(&self, args: &[ValueId]) -> Res<Option<Lowered>> {
+    fn lower_slice_reverse_inline(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [slice_v] = args else {
             return Ok(None);
         };
@@ -188,7 +188,7 @@ impl JsCx<'_> {
     }
 
     /// `core::slice::reverse::revswap::<T>(a: *mut T, b: *mut T, n: usize)`
-    fn lower_slice_revswap_inline(&self, args: &[ValueId]) -> Res<Option<Lowered>> {
+    fn lower_slice_revswap_inline(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [a_v, b_v, n_v] = args else {
             return Ok(None);
         };
@@ -273,7 +273,7 @@ impl JsCx<'_> {
         Ok(Some(Lowered::Done(setup)))
     }
 
-    fn unpack_revswap_slot(&self, slot: Expr, setup: &mut Vec<Stmt>) -> (Expr, Expr) {
+    fn unpack_revswap_slot(&mut self, slot: Expr, setup: &mut Vec<Stmt>) -> (Expr, Expr) {
         let (buf_raw, off_raw) = match slot {
             Expr::Object(ref entries) if entries.len() == 2 => {
                 let find = |k: &str| {

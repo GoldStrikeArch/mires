@@ -45,9 +45,9 @@ pub use byte_view::{ByteView, ByteViewMode};
 #[cfg(test)]
 mod tests;
 
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{FlatZombie, JsName, ZombieKind};
 use rcgjs_object::jir::decline::{Decline, LowerDecline, OpClass};
 use rcgjs_object::jir::interns::Interns;
@@ -196,8 +196,12 @@ impl Default for ProgramPlans<'_> {
     }
 }
 
-/// The state of one function's lowering.
-pub struct JsCx<'a> {
+/// Immutable inputs and precomputed per-function analyses for JavaScript lowering.
+///
+/// [`JsCx`] implements [`std::ops::Deref<Target = LowerEnv<'a>>`], so read-only fields and
+/// queries work directly on `&JsCx` / `&mut JsCx` while mutating methods can borrow `&self.env`
+/// and `&mut self.state` disjointly with zero interior mutability.
+pub struct LowerEnv<'a> {
     pub func: &'a Func,
     pub plan: &'a Plan,
     pub table: &'a TypeTable,
@@ -227,7 +231,7 @@ pub struct JsCx<'a> {
     /// Private native-version targets selected for direct calls in this body.
     pub call_retargets: &'a crate::lower::CallRetargets,
     /// Whether this lowering hoists BigInt constants (`crate::lower::LowerInput::bigints`), and
-    /// so widens an integer literal at compile time ([`JsCx::to_bigint`]).
+    /// so widens an integer literal at compile time ([`LowerEnv::to_bigint`]).
     hoists_bigints: bool,
     /// Whether whole-program analysis determined that wide (`size > 1`) storage may be observed
     /// through 1-byte pointers/slices (`MIRES-008` lazy-proxy path).
@@ -236,10 +240,6 @@ pub struct JsCx<'a> {
     pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
     /// Whole-program Structure-of-Arrays (SoA) plan for non-escaping `Vec<FlatStruct, Global>`.
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
-    /// Scalarized local SoA element references (`&T` / `&mut T`): maps SSA value to `(buf, off)`.
-    pub(super) soa_refs: RefCell<BTreeMap<ValueId, (Expr, Expr)>>,
-    /// Scalarized local SoA `bool` field references (`&bool` / `&mut bool`): `(buf, col, off)`.
-    pub(super) soa_bool_refs: RefCell<BTreeMap<ValueId, (Expr, String, Expr)>>,
     /// Whether this function carries nested native Vec/String fields needing carrier-safe clone.
     pub nested_clone: crate::lower::NestedClone,
     /// Whole-program ASCII provenance facts for this function (`js-str=bytes`).
@@ -247,183 +247,341 @@ pub struct JsCx<'a> {
     /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
     /// slices (`analysis::str_provenance`).
     pub fat_str: bool,
-    /// The inline expression of every value the plan inlined, once its op has been lowered.
-    exprs: RefCell<BTreeMap<ValueId, Expr>>,
-    /// Normalized signed-`Int32` `(lo, hi)` pair expressions for 64-bit integer (`i64`/`u64`)
-    /// parameters, inlined values, and cached temporaries.
-    pair_exprs: RefCell<BTreeMap<ValueId, (Expr, Expr)>>,
-    /// Carried 64-bit `*WithOverflow` results `(lo, hi, overflow_flag)` keyed by the pair value.
-    pub(super) carried_i64_overflow: RefCell<BTreeMap<ValueId, (Expr, Expr, Expr)>>,
-    /// Exact JavaScript formal parameter names in the emitted `function` signature (excluding
-    /// expanded logical parameter names whose formal lanes are `<name>$lo`/`$buf`/etc.).
-    formal_param_names: RefCell<HashSet<String>>,
-    /// Tagged direct-call results kept as virtual `tag, payload...` products.
-    ///
-    /// Their expressions are canonical object *descriptions*, but are never assigned as objects:
-    /// field/discriminant reads and prepared-call projections fold their members back to the
-    /// captured scalar locals. Move/Copy aliases share the same description because tagged ABI
-    /// admission has already proved every use field-only or a whole-value direct-call forward.
-    tagged_exprs: RefCell<BTreeMap<ValueId, Expr>>,
-    /// `js-str=bytes`: the `as_bytes()` views this body holds as the string itself
-    /// ([`JsCx::byte_view`]). Computed on first use.
-    byte_string_views: std::cell::OnceCell<std::collections::BTreeMap<ValueId, ByteView>>,
-    /// Allocation-bearing expressions paired with the JIR value that produced them. The final
-    /// JavaScript allocation walker uses these only for provenance; they never affect emission.
-    allocation_origins: RefCell<Vec<(ValueId, Expr)>>,
-    /// The hoisted `$tN` temporaries this body has asked for, in allocation order.
-    temps: RefCell<Vec<String>>,
-    /// The zombies this body carries.
-    zombies: RefCell<Vec<FlatZombie>>,
-    /// Pure immutable promoted constant references hoisted to module-level `const` bindings.
-    pub(super) hoisted_consts: RefCell<BTreeMap<JsName, Expr>>,
-    /// The origin lowering is currently at, for zombies and source map markers.
-    origin: Cell<Option<OriginId>>,
-    /// The payload the last returning block parked for the `Region::Return` that follows it.
-    pending_return: RefCell<Option<PendingReturn>>,
-    /// Virtual `SentinelResult` values kept unboxed across calls, phis, and returns (lazy).
-    virtual_sentinels: std::cell::OnceCell<BTreeMap<ValueId, VirtualSentinel>>,
-    /// Error-payload companion temps for `CopyOperand::Temp` edge-copy cycles on virtual sentinels.
-    copy_temp_errs: RefCell<BTreeMap<u32, String>>,
-    /// The defining op of every value an op defines: `(block, index)`.
-    defs: BTreeMap<ValueId, (u32, u32)>,
+    /// The defining op of every value an op defines: `(block, index)`, indexed O(1) by
+    /// [`ValueId`].
+    pub(super) defs: IndexVec<ValueId, Option<(u32, u32)>>,
     /// Overflow pairs that are never built, and how each is spelled
     /// (`rvalue::carried_overflow_pairs`).
     carried_pairs: BTreeMap<ValueId, rvalue::CarriedPair>,
     /// Unsigned 32-bit (`u32`/`usize`) SSA values whose uses all depend only on their low 32 bits
     /// (bitwise, shifts, 32-bit wrapping arithmetic, narrow casts), so they may stay in signed
     /// `Int32` without a trailing `>>> 0`.
-    int32_only: std::collections::BTreeSet<ValueId>,
-    /// Single-use `Cast(&T -> *const T)` values feeding a constant-1 `copy`/`copy_nonoverlapping`
-    /// under Tier A without raw allocs; lowered without `__rt.box` (computed lazily on first use).
-    direct_ref_copy_casts: std::cell::OnceCell<std::collections::BTreeSet<ValueId>>,
-    /// Boxed scalar cells whose borrows only feed read-only `Deref` or `HostPayload::Map` key
-    /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing the `[k]` box array
-    /// to be elided completely.
-    unboxed_map_keys: std::cell::OnceCell<(
-        std::collections::BTreeSet<CellId>,
-        BTreeMap<ValueId, CellId>,
-    )>,
+    int32_only: BTreeSet<ValueId>,
     /// `u32` SSA values read from `heap.smi_u32_fields` whose consumers all accept strictly
     /// normalized signed `Int32` (`-2^31..=2^31-1`), computed at construction from `plans.heap`.
-    strict_i32_u32: std::collections::BTreeSet<ValueId>,
+    strict_i32_u32: BTreeSet<ValueId>,
+    /// `js-str=bytes`: the `as_bytes()` views this body holds as the string itself
+    /// ([`LowerEnv::byte_view`]), precomputed when `bstr_enabled()` holds.
+    byte_string_views: BTreeMap<ValueId, ByteView>,
+    /// Boxed scalar cells whose borrows only feed read-only `Deref` or `HostPayload::Map` key
+    /// reads (`has`/`get`/`getmut`/`set`/`del`) when optimized (`opts.is_optimized()`), allowing
+    /// the `[k]` box array to be elided completely.
+    unboxed_map_keys: (BTreeSet<CellId>, BTreeMap<ValueId, CellId>),
 }
 
-impl<'a> JsCx<'a> {
-    /// Constructs a lowering context with all whole-program driver and analysis plans upfront.
-    pub fn with_plans(
-        func: &'a Func,
-        plan: &'a Plan,
-        table: &'a TypeTable,
-        interns: &'a Interns,
-        opts: &'a Opts,
-        summary: &'a ItemSummary,
-        plans: ProgramPlans<'a>,
-    ) -> Self {
-        let mut defs = BTreeMap::new();
-        for (b, block) in func.blocks.iter().enumerate() {
-            for (i, op) in block.ops.iter().enumerate() {
-                if let Some(result) = op.result {
-                    defs.insert(result, (b as u32, i as u32));
+/// Mutable per-function emission state accumulated while lowering a body.
+#[derive(Default)]
+pub(super) struct EmitState {
+    /// Scalarized local SoA element references (`&T` / `&mut T`): maps SSA value to `(buf, off)`.
+    pub(super) soa_refs: BTreeMap<ValueId, (Expr, Expr)>,
+    /// Scalarized local SoA `bool` field references (`&bool` / `&mut bool`): `(buf, col, off)`.
+    pub(super) soa_bool_refs: BTreeMap<ValueId, (Expr, String, Expr)>,
+    /// The inline expression of every value the plan inlined, once its op has been lowered.
+    pub(super) exprs: BTreeMap<ValueId, Expr>,
+    /// Normalized signed-`Int32` `(lo, hi)` pair expressions for 64-bit integer (`i64`/`u64`)
+    /// parameters, inlined values, and cached temporaries.
+    pub(super) pair_exprs: BTreeMap<ValueId, (Expr, Expr)>,
+    /// Carried 64-bit `*WithOverflow` results `(lo, hi, overflow_flag)` keyed by the pair value.
+    pub(super) carried_i64_overflow: BTreeMap<ValueId, (Expr, Expr, Expr)>,
+    /// Exact JavaScript formal parameter names in the emitted `function` signature (excluding
+    /// expanded logical parameter names whose formal lanes are `<name>$lo`/`$buf`/etc.).
+    pub(super) formal_param_names: HashSet<String>,
+    /// Tagged direct-call results kept as virtual `tag, payload...` products.
+    ///
+    /// Their expressions are canonical object *descriptions*, but are never assigned as objects:
+    /// field/discriminant reads and prepared-call projections fold their members back to the
+    /// captured scalar locals. Move/Copy aliases share the same description because tagged ABI
+    /// admission has already proved every use field-only or a whole-value direct-call forward.
+    pub(super) tagged_exprs: BTreeMap<ValueId, Expr>,
+    /// Allocation-bearing expressions paired with the JIR value that produced them. The final
+    /// JavaScript allocation walker uses these only for provenance; they never affect emission.
+    pub(super) allocation_origins: Vec<(ValueId, Expr)>,
+    /// The hoisted `$tN` temporaries this body has asked for, in allocation order.
+    pub(super) temps: Vec<String>,
+    /// The zombies this body carries.
+    pub(super) zombies: Vec<FlatZombie>,
+    /// Pure immutable promoted constant references hoisted to module-level `const` bindings.
+    pub(super) hoisted_consts: BTreeMap<JsName, Expr>,
+    /// The origin lowering is currently at, for zombies and source map markers.
+    pub(super) origin: Option<OriginId>,
+    /// The payload the last returning block parked for the `Region::Return` that follows it.
+    pub(super) pending_return: Option<PendingReturn>,
+    /// Virtual `SentinelResult` values kept unboxed across calls, phis, and returns (populated
+    /// lazily on first query so temp allocation order matches emission order).
+    pub(super) virtual_sentinels: Option<BTreeMap<ValueId, VirtualSentinel>>,
+    /// Error-payload companion temps for `CopyOperand::Temp` edge-copy cycles on virtual sentinels.
+    pub(super) copy_temp_errs: BTreeMap<u32, String>,
+    /// Single-use `Cast(&T -> *const T)` values feeding a constant-1 `copy`/`copy_nonoverlapping`
+    /// under Tier A without raw allocs; lowered without `__rt.box` (populated lazily on first use).
+    pub(super) direct_ref_copy_casts: Option<BTreeSet<ValueId>>,
+}
+
+impl EmitState {
+    /// Allocates a hoisted `$tN` temporary name declared in the function prelude.
+    pub(super) fn alloc_temp(&mut self, globals: &BTreeSet<String>) -> String {
+        let base = format!("$t{}", self.temps.len());
+        let mut name = base.clone();
+        let mut suffix = 0;
+        while globals.contains(&name) {
+            suffix += 1;
+            name = format!("{base}${suffix}");
+        }
+        self.temps.push(name.clone());
+        name
+    }
+}
+
+/// The state of one function's lowering.
+pub struct JsCx<'a> {
+    /// Immutable lowering environment and precomputed read-only analyses.
+    pub env: LowerEnv<'a>,
+    /// Mutable per-function emission state (plain Rust fields, statically borrow-checked).
+    pub(super) state: EmitState,
+}
+
+impl<'a> std::ops::Deref for JsCx<'a> {
+    type Target = LowerEnv<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.env
+    }
+}
+
+fn compute_byte_string_views(
+    func: &Func,
+    plan: &Plan,
+    table: &TypeTable,
+    interns: &Interns,
+    target_abi: Option<&crate::plan::abi_flat::FlatSig>,
+    abi: Option<&crate::plan::abi_flat::AbiPlan>,
+) -> BTreeMap<ValueId, ByteView> {
+    let param_roots = target_abi.map_or_else(Vec::new, |sig| sig.byte_str_jir_positions());
+    byte_view_analysis::analyze_with(
+        func,
+        Some(plan),
+        table,
+        interns,
+        &param_roots,
+        false,
+        &|op, arg_idx| {
+            let OpKind::Call {
+                callee: rcgjs_object::jir::semantic::Callee::Direct { item, .. },
+                host: None,
+                ..
+            } = &op.kind
+            else {
+                return None;
+            };
+            let sig = abi?.call_signature(*item)?;
+            sig.byte_str_jir_positions()
+                .into_iter()
+                .find_map(|(pos, mode)| (pos == arg_idx).then_some(mode))
+        },
+    )
+}
+
+fn compute_unboxed_map_keys(
+    func: &Func,
+    plan: &Plan,
+    table: &TypeTable,
+    interns: &Interns,
+    opts: &Opts,
+) -> (BTreeSet<CellId>, BTreeMap<ValueId, CellId>) {
+    use rcgjs_object::jir::repr::{Carrier, Proj, Root};
+    use rcgjs_object::jir::semantic::{Callee, DropGlue, HostPayload};
+    let mut cells_out = BTreeSet::new();
+    let mut views_out = BTreeMap::new();
+    if !opts.is_optimized() || func.cells.is_empty() {
+        return (cells_out, views_out);
+    }
+    let mut store_counts = vec![0usize; func.cells.len()];
+    let mut bad_cells = BTreeSet::new();
+    let mut cell_views: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
+    let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
+    let mut value_uses: BTreeMap<ValueId, Vec<(usize, usize)>> = BTreeMap::new();
+
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for v in block.term.uses() {
+            term_uses.insert(v);
+        }
+        for (oi, op) in block.ops.iter().enumerate() {
+            for v in op.kind.uses() {
+                let list = value_uses.entry(v).or_default();
+                if list.last().copied() != Some((bi, oi)) {
+                    list.push((bi, oi));
                 }
             }
-        }
-        let carried_pairs = rvalue::carried_overflow_pairs(func, table);
-        let int32_only = rvalue::int32_only_values(func, table, interns, &carried_pairs);
-        let effective_heap = plans
-            .heap
-            .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN);
-        let mut nested_clone = plans.nested_clone;
-        if effective_heap.native_string_enabled {
-            nested_clone.native_string = true;
-        }
-        if effective_heap.native_vec_enabled {
-            nested_clone.native_vec = true;
-        }
-        let strict_i32_u32 = rvalue::strict_i32_u32_values(
-            func,
-            table,
-            interns,
-            &defs,
-            &carried_pairs,
-            &effective_heap.smi_u32_fields,
-        );
-        JsCx {
-            func,
-            plan,
-            table,
-            interns,
-            opts,
-            summary,
-            origins: plans.origins,
-            items: plans.items,
-            drop_glue: plans.drop_glue,
-            vtables: plans.vtables,
-            spills: plans.spills,
-            abi: plans.abi,
-            target_abi: plans.target_abi,
-            call_retargets: plans.call_retargets,
-            hoists_bigints: plans.hoists_bigints,
-            byte_views: plans.byte_views,
-            heap: plans.heap,
-            soa: plans.soa,
-            soa_refs: RefCell::new(BTreeMap::new()),
-            soa_bool_refs: RefCell::new(BTreeMap::new()),
-            nested_clone,
-            ascii: plans.ascii,
-            fat_str: plans.fat_str,
-            exprs: RefCell::new(BTreeMap::new()),
-            pair_exprs: RefCell::new(BTreeMap::new()),
-            carried_i64_overflow: RefCell::new(BTreeMap::new()),
-            formal_param_names: RefCell::new(HashSet::new()),
-            tagged_exprs: RefCell::new(BTreeMap::new()),
-            byte_string_views: std::cell::OnceCell::new(),
-            allocation_origins: RefCell::new(Vec::new()),
-            temps: RefCell::new(Vec::new()),
-            zombies: RefCell::new(Vec::new()),
-            hoisted_consts: RefCell::new(BTreeMap::new()),
-            origin: Cell::new(None),
-            pending_return: RefCell::new(None),
-            virtual_sentinels: std::cell::OnceCell::new(),
-            copy_temp_errs: RefCell::new(BTreeMap::new()),
-            defs,
-            carried_pairs,
-            int32_only,
-            direct_ref_copy_casts: std::cell::OnceCell::new(),
-            unboxed_map_keys: std::cell::OnceCell::new(),
-            strict_i32_u32,
+            match &op.kind {
+                OpKind::CellStore { cell, .. } => {
+                    if let Some(slot) = store_counts.get_mut(cell.0 as usize) {
+                        *slot += 1;
+                    }
+                }
+                OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } => {
+                    bad_cells.insert(*c);
+                }
+                OpKind::Drop {
+                    root: Root::Cell(c),
+                    glue,
+                    ..
+                } if !matches!(glue, DropGlue::None) => {
+                    bad_cells.insert(*c);
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    path,
+                    mutable,
+                } => {
+                    let Some(res) = op.result else {
+                        bad_cells.insert(*c);
+                        continue;
+                    };
+                    let res_def = func.values[res.0 as usize];
+                    if !path.is_empty()
+                        || *mutable
+                        || res_def.carrier != Carrier::Baseline
+                        || !value::is_slot(table, res_def.ty)
+                        || plan.physical_slots.contains(&res)
+                    {
+                        bad_cells.insert(*c);
+                    } else {
+                        cell_views.entry(*c).or_default().push(res);
+                    }
+                }
+                _ => {}
+            }
         }
     }
 
-    #[cfg(test)]
-    pub fn new(
-        func: &'a Func,
-        plan: &'a Plan,
-        table: &'a TypeTable,
-        interns: &'a Interns,
-        opts: &'a Opts,
-        summary: &'a ItemSummary,
-        origins: Option<&'a OriginTable>,
-    ) -> Self {
-        Self::with_plans(
-            func,
-            plan,
-            table,
-            interns,
-            opts,
-            summary,
-            ProgramPlans {
-                origins,
-                ..ProgramPlans::default()
+    let map_key_idx = |op: &Op| -> Option<usize> {
+        let OpKind::Call { callee, host, .. } = &op.kind else {
+            return None;
+        };
+        let marker = match host {
+            Some(HostPayload::Map { marker }) => interns.str(*marker),
+            None => match callee {
+                Callee::Direct { link_name, .. } => interns
+                    .str(*link_name)
+                    .and_then(|s| s.strip_prefix("rcgjs.map.")),
+                _ => None,
             },
-        )
-    }
+            _ => None,
+        }?;
+        match marker {
+            "has" | "set" | "get" | "getmut" | "try_get" | "try_getmut" | "del" => Some(1),
+            _ => None,
+        }
+    };
 
-    #[cfg(test)]
-    pub fn with_soa(mut self, soa: Option<&'a crate::plan::soa_vec::SoaPlan>) -> Self {
-        self.soa = soa;
-        self
+    for (ci, cell_def) in func.cells.iter().enumerate() {
+        let cell = CellId(ci as u32);
+        if !cell_def.boxed
+            || bad_cells.contains(&cell)
+            || table.is_indirect(cell_def.ty)
+            || table.needs_clone(cell_def.ty)
+        {
+            continue;
+        }
+        if plan.param_cells.contains_key(&cell) && store_counts[ci] > 1 {
+            continue;
+        }
+        let Some(roots) = cell_views.get(&cell) else {
+            continue;
+        };
+        let mut aliases = BTreeSet::new();
+        let mut queue = Vec::new();
+        for &r in roots {
+            if aliases.insert(r) {
+                queue.push(r);
+            }
+        }
+        let mut saw_map_key = false;
+        let mut ok = true;
+        while let Some(ptr) = queue.pop() {
+            if term_uses.contains(&ptr) || plan.physical_slots.contains(&ptr) {
+                ok = false;
+                break;
+            }
+            let Some(uses) = value_uses.get(&ptr) else {
+                continue;
+            };
+            for &(bi, oi) in uses {
+                let use_op = &func.blocks[bi].ops[oi];
+                match &use_op.kind {
+                    OpKind::Copy(src) | OpKind::Move(src) if *src == ptr => {
+                        if let Some(res) = use_op.result {
+                            let res_def = func.values[res.0 as usize];
+                            if res_def.carrier != Carrier::Baseline
+                                || !value::is_slot(table, res_def.ty)
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if aliases.insert(res) {
+                                queue.push(res);
+                            }
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(src),
+                        path,
+                        mutable: false,
+                    } if *src == ptr && path.as_slice() == [Proj::Deref] => {
+                        if let Some(res) = use_op.result {
+                            let res_def = func.values[res.0 as usize];
+                            if res_def.carrier != Carrier::Baseline
+                                || !value::is_slot(table, res_def.ty)
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if aliases.insert(res) {
+                                queue.push(res);
+                            }
+                        }
+                    }
+                    OpKind::Deref(p) if *p == ptr => {}
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Call { args, .. } => {
+                        let Some(ki) = map_key_idx(use_op) else {
+                            ok = false;
+                            break;
+                        };
+                        let only_at_key =
+                            args.iter().enumerate().all(|(i, a)| *a != ptr || i == ki);
+                        if !only_at_key {
+                            ok = false;
+                            break;
+                        }
+                        saw_map_key = true;
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && saw_map_key {
+            cells_out.insert(cell);
+            for v in aliases {
+                views_out.insert(v, cell);
+            }
+        }
     }
+    (cells_out, views_out)
+}
 
+impl<'a> LowerEnv<'a> {
     /// Whether this lowering holds a `str` as a byte string (`js-str=bytes`).
     /// Forced `false` when selective `&str` provenance promotes `&str` to `{ $b, $o, $l }`.
     pub(super) fn bstr_enabled(&self) -> bool {
@@ -491,245 +649,15 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    pub fn smi_i32_store(expr: Expr) -> Expr {
-        if let Expr::Num(n) = expr {
-            if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= f64::from(u32::MAX) {
-                return jsast::num(f64::from((n as u32) as i32));
-            }
-        }
-        value::simplify_i32_wrap(expr)
-    }
-
-    fn map_key_unboxing(
-        &self,
-    ) -> &(
-        std::collections::BTreeSet<CellId>,
-        BTreeMap<ValueId, CellId>,
-    ) {
-        self.unboxed_map_keys.get_or_init(|| {
-            use rcgjs_object::jir::repr::{Carrier, Proj, Root};
-            use rcgjs_object::jir::semantic::{Callee, DropGlue, HostPayload};
-            let mut cells_out = std::collections::BTreeSet::new();
-            let mut views_out = BTreeMap::new();
-            if !self.opts.is_optimized() || self.func.cells.is_empty() {
-                return (cells_out, views_out);
-            }
-            let mut store_counts = vec![0usize; self.func.cells.len()];
-            let mut bad_cells = std::collections::BTreeSet::new();
-            let mut cell_views: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
-            let mut term_uses: std::collections::BTreeSet<ValueId> =
-                std::collections::BTreeSet::new();
-            let mut value_uses: BTreeMap<ValueId, Vec<(usize, usize)>> = BTreeMap::new();
-
-            for (bi, block) in self.func.blocks.iter().enumerate() {
-                for v in block.term.uses() {
-                    term_uses.insert(v);
-                }
-                for (oi, op) in block.ops.iter().enumerate() {
-                    for v in op.kind.uses() {
-                        let list = value_uses.entry(v).or_default();
-                        if list.last().copied() != Some((bi, oi)) {
-                            list.push((bi, oi));
-                        }
-                    }
-                    match &op.kind {
-                        OpKind::CellStore { cell, .. } => {
-                            if let Some(slot) = store_counts.get_mut(cell.0 as usize) {
-                                *slot += 1;
-                            }
-                        }
-                        OpKind::RawView {
-                            root: Root::Cell(c),
-                            ..
-                        } => {
-                            bad_cells.insert(*c);
-                        }
-                        OpKind::Drop {
-                            root: Root::Cell(c),
-                            glue,
-                            ..
-                        } if !matches!(glue, DropGlue::None) => {
-                            bad_cells.insert(*c);
-                        }
-                        OpKind::BorrowView {
-                            root: Root::Cell(c),
-                            path,
-                            mutable,
-                        } => {
-                            let Some(res) = op.result else {
-                                bad_cells.insert(*c);
-                                continue;
-                            };
-                            let res_def = self.func.values[res.0 as usize];
-                            if !path.is_empty()
-                                || *mutable
-                                || res_def.carrier != Carrier::Baseline
-                                || !value::is_slot(self.table, res_def.ty)
-                                || self.plan.physical_slots.contains(&res)
-                            {
-                                bad_cells.insert(*c);
-                            } else {
-                                cell_views.entry(*c).or_default().push(res);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            let map_key_idx = |op: &Op| -> Option<usize> {
-                let OpKind::Call { callee, host, .. } = &op.kind else {
-                    return None;
-                };
-                let marker = match host {
-                    Some(HostPayload::Map { marker }) => self.interns.str(*marker),
-                    None => match callee {
-                        Callee::Direct { link_name, .. } => self
-                            .interns
-                            .str(*link_name)
-                            .and_then(|s| s.strip_prefix("rcgjs.map.")),
-                        _ => None,
-                    },
-                    _ => None,
-                }?;
-                match marker {
-                    "has" | "set" | "get" | "getmut" | "try_get" | "try_getmut" | "del" => Some(1),
-                    _ => None,
-                }
-            };
-
-            for (ci, cell_def) in self.func.cells.iter().enumerate() {
-                let cell = CellId(ci as u32);
-                if !cell_def.boxed
-                    || bad_cells.contains(&cell)
-                    || self.table.is_indirect(cell_def.ty)
-                    || self.table.needs_clone(cell_def.ty)
-                {
-                    continue;
-                }
-                if self.plan.param_cells.contains_key(&cell) && store_counts[ci] > 1 {
-                    continue;
-                }
-                let Some(roots) = cell_views.get(&cell) else {
-                    continue;
-                };
-                let mut aliases = std::collections::BTreeSet::new();
-                let mut queue = Vec::new();
-                for &r in roots {
-                    if aliases.insert(r) {
-                        queue.push(r);
-                    }
-                }
-                let mut saw_map_key = false;
-                let mut ok = true;
-                while let Some(ptr) = queue.pop() {
-                    if term_uses.contains(&ptr) || self.plan.physical_slots.contains(&ptr) {
-                        ok = false;
-                        break;
-                    }
-                    let Some(uses) = value_uses.get(&ptr) else {
-                        continue;
-                    };
-                    for &(bi, oi) in uses {
-                        let use_op = &self.func.blocks[bi].ops[oi];
-                        match &use_op.kind {
-                            OpKind::Copy(src) | OpKind::Move(src) if *src == ptr => {
-                                if let Some(res) = use_op.result {
-                                    let res_def = self.func.values[res.0 as usize];
-                                    if res_def.carrier != Carrier::Baseline
-                                        || !value::is_slot(self.table, res_def.ty)
-                                    {
-                                        ok = false;
-                                        break;
-                                    }
-                                    if aliases.insert(res) {
-                                        queue.push(res);
-                                    }
-                                }
-                            }
-                            OpKind::BorrowView {
-                                root: Root::Value(src),
-                                path,
-                                mutable: false,
-                            } if *src == ptr && path.as_slice() == [Proj::Deref] => {
-                                if let Some(res) = use_op.result {
-                                    let res_def = self.func.values[res.0 as usize];
-                                    if res_def.carrier != Carrier::Baseline
-                                        || !value::is_slot(self.table, res_def.ty)
-                                    {
-                                        ok = false;
-                                        break;
-                                    }
-                                    if aliases.insert(res) {
-                                        queue.push(res);
-                                    }
-                                }
-                            }
-                            OpKind::Deref(p) if *p == ptr => {}
-                            OpKind::Drop {
-                                glue: DropGlue::None,
-                                ..
-                            } => {}
-                            OpKind::Call { args, .. } => {
-                                let Some(ki) = map_key_idx(use_op) else {
-                                    ok = false;
-                                    break;
-                                };
-                                let only_at_key =
-                                    args.iter().enumerate().all(|(i, a)| *a != ptr || i == ki);
-                                if !only_at_key {
-                                    ok = false;
-                                    break;
-                                }
-                                saw_map_key = true;
-                            }
-                            _ => {
-                                ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !ok {
-                        break;
-                    }
-                }
-                if ok && saw_map_key {
-                    cells_out.insert(cell);
-                    for v in aliases {
-                        views_out.insert(v, cell);
-                    }
-                }
-            }
-            (cells_out, views_out)
-        })
-    }
-
     /// Returns the unboxed scalar cell backing `value` when `value` is a read-only `Map` key view.
     pub fn unboxed_map_key_cell(&self, value: ValueId) -> Option<CellId> {
-        self.map_key_unboxing().1.get(&value).copied()
+        self.unboxed_map_keys.1.get(&value).copied()
     }
 
-    /// Whether `value` is a single-use `Cast(&T -> *const T)` whose sole use is as `src` of a
-    /// constant-1 `copy`/`copy_nonoverlapping`, eligible to bypass `__rt.box` under Tier A without
-    /// non-RC raw allocations.
-    pub(super) fn is_direct_ref_copy_cast(&self, value: ValueId) -> bool {
-        let heap = self.heap();
-        if !heap.typed_heap_enabled
-            || heap.non_rc_raw_alloc_reachable
-            || self.byte_views.raw_byte_derefs
-            || !self.byte_views.elide_scale_scalar
-        {
-            return false;
-        }
-        self.direct_ref_copy_casts
-            .get_or_init(|| {
-                crate::analysis::heap::direct_ref_copy_one_casts(
-                    self.func,
-                    self.table,
-                    self.interns,
-                )
-            })
-            .contains(&value)
+    /// Whether `cell` had its `[v]` box array elided because its borrows only feed read-only
+    /// `Deref` or `HostPayload::Map` key reads.
+    pub(super) fn is_unboxed_map_key_cell(&self, cell: CellId) -> bool {
+        self.unboxed_map_keys.0.contains(&cell)
     }
 
     /// Whether `value` is a 32-bit unsigned SSA value whose consumers all accept signed `Int32`.
@@ -758,30 +686,9 @@ impl<'a> JsCx<'a> {
             .all(|v| v.carrier == rcgjs_object::jir::repr::Carrier::Baseline)
     }
 
-    /// The same context, carrying the whole-program Tier A typed-heap and `_boxes` plan.
-    #[cfg(test)]
-    pub fn with_heap(mut self, heap: Option<&'a crate::analysis::heap::HeapPlan>) -> Self {
-        self.heap = heap;
-        if self.heap().native_string_enabled {
-            self.nested_clone.native_string = true;
-        }
-        if self.heap().native_vec_enabled {
-            self.nested_clone.native_vec = true;
-        }
-        self.strict_i32_u32 = rvalue::strict_i32_u32_values(
-            self.func,
-            self.table,
-            self.interns,
-            &self.defs,
-            &self.carried_pairs,
-            &self.heap().smi_u32_fields,
-        );
-        self
-    }
-
     /// Returns the active whole-program [`crate::analysis::heap::HeapPlan`] (conservative default
     /// when `None`).
-    pub fn heap(&self) -> &crate::analysis::heap::HeapPlan {
+    pub fn heap(&self) -> &'a crate::analysis::heap::HeapPlan {
         self.heap
             .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN)
     }
@@ -813,33 +720,6 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// Gives a semantic value a physical JavaScript expression. Slice-lane parameters use this
-    /// to remain one JIR value while their declaration carries three scalar lanes.
-    pub(super) fn bind_expr(&self, value: ValueId, expression: Expr) {
-        self.exprs.borrow_mut().insert(value, expression);
-    }
-
-    /// Gives a proven field-only tagged value its virtual canonical description.
-    pub(super) fn bind_tagged_expr(&self, value: ValueId, expression: Expr) {
-        self.exprs.borrow_mut().insert(value, expression.clone());
-        self.tagged_exprs.borrow_mut().insert(value, expression);
-    }
-
-    /// Binds a 64-bit integer SSA value to its normalized signed-`Int32` `(lo, hi)` pair.
-    pub(super) fn bind_pair(&self, value: ValueId, lo: Expr, hi: Expr) {
-        self.pair_exprs.borrow_mut().insert(value, (lo, hi));
-    }
-
-    /// Records the exact JavaScript formal parameter names in the emitted signature.
-    pub(super) fn set_formal_param_names(&self, names: HashSet<String>) {
-        *self.formal_param_names.borrow_mut() = names;
-    }
-
-    /// Whether `name` is bound directly by a formal parameter in the emitted JS parameter list.
-    pub(super) fn is_formal_param_name(&self, name: &str) -> bool {
-        self.formal_param_names.borrow().contains(name)
-    }
-
     /// Whether `ty` is a 64-bit integer lowered to signed-`Int32` `(lo, hi)` lanes.
     pub(super) fn is_i64_ty(&self, ty: TypeId) -> bool {
         i64_pair::is_i64(self.table, ty)
@@ -866,84 +746,14 @@ impl<'a> JsCx<'a> {
         None
     }
 
-    /// Returns the normalized signed-`Int32` `(lo, hi)` expressions for a 64-bit SSA value.
-    pub fn pair_of(&self, v: ValueId) -> Res<(Expr, Expr)> {
-        if let Some(pair) = self.pair_exprs.borrow().get(&v) {
-            return Ok(pair.clone());
-        }
-        if self.plan.inline.contains(&v) {
-            let Some(def) = self.def_of(v) else {
-                return Err(decline(
-                    OpClass::Operand,
-                    format!("inline 64-bit value {} has no defining op", v.0),
-                ));
-            };
-            match &def.kind {
-                OpKind::Const(tree) => {
-                    if let Some(pair) = self.const_i64_pair(tree, self.ty_of(v)?) {
-                        self.pair_exprs.borrow_mut().insert(v, pair.clone());
-                        return Ok(pair);
-                    }
-                }
-                OpKind::Copy(src) | OpKind::Move(src) => {
-                    return self.pair_of(*src);
-                }
-                OpKind::Field {
-                    base,
-                    variant: None,
-                    field: 0,
-                } => {
-                    let mut root = *base;
-                    while let Some(def) = self.def_of(root) {
-                        match &def.kind {
-                            OpKind::Copy(src) | OpKind::Move(src) => root = *src,
-                            _ => break,
-                        }
-                    }
-                    if let Some((lo, hi, _)) = self.carried_i64_overflow.borrow().get(&root) {
-                        return Ok((lo.clone(), hi.clone()));
-                    }
-                }
-                _ => {}
-            }
-            let saved = self.origin.replace(Some(def.origin));
-            let expr = self.op_expr(def, v);
-            self.origin.set(saved);
-            let expr = expr?;
-            let pair = if i64_pair::is_trivial(&expr) {
-                i64_pair::unpack_bigint_exprs(expr)
-            } else {
-                return Err(decline(
-                    OpClass::Operand,
-                    format!(
-                        "inline 64-bit value {} requires statement lowering before pair_of",
-                        v.0
-                    ),
-                ));
-            };
-            self.pair_exprs.borrow_mut().insert(v, pair.clone());
-            return Ok(pair);
-        }
-        match self.plan.names.get(&v) {
-            Some(name) => {
-                let (lo, hi) = i64_pair::pair_names(name);
-                Ok((jsast::id(lo), jsast::id(hi)))
-            }
-            None => Err(decline(
-                OpClass::Operand,
-                format!("64-bit value {} has neither a name nor a cached pair", v.0),
-            )),
-        }
-    }
-
-    /// The virtual tagged description already established for `value`.
-    pub(super) fn tagged_expr(&self, value: ValueId) -> Option<Expr> {
-        self.tagged_exprs.borrow().get(&value).cloned()
+    /// The `(block, op_index)` coordinates of the op defining `v`, if an op defines it.
+    pub(super) fn def_loc(&self, v: ValueId) -> Option<(u32, u32)> {
+        self.defs.get(v).copied().flatten()
     }
 
     /// The op defining `v`, if an op (rather than a block parameter) does.
     pub fn def_of(&self, v: ValueId) -> Option<&'a Op> {
-        let (block, index) = *self.defs.get(&v)?;
+        let (block, index) = self.def_loc(v)?;
         self.func
             .blocks
             .get(block as usize)?
@@ -961,85 +771,6 @@ impl<'a> JsCx<'a> {
         })
     }
 
-    /// The JavaScript expression of an SSA value: the inline expression the plan chose, or the
-    /// name the value was declared under.
-    ///
-    /// An inline value is lowered **lazily**, at its one use site: the plan promises the use is
-    /// in the same block, after the definition, with only commuting ops in between, so evaluating
-    /// there is evaluating in order. Laziness is what lets a synthetic view be spelled as the
-    /// walked place by the `Deref`/`StoreThrough` that consumes it rather than as a pointer.
-    pub fn expr_of(&self, v: ValueId) -> Res<Expr> {
-        if let Some(expr) = self.exprs.borrow().get(&v) {
-            return Ok(expr.clone());
-        }
-        if let Some(signed) = self
-            .func
-            .ty(v)
-            .and_then(|ty| i64_pair::i64_signedness(self.table, ty))
-        {
-            let (lo, hi) = self.pair_of(v)?;
-            let packed = i64_pair::pack_bigint(signed, lo, hi);
-            if self.plan.inline.contains(&v) {
-                self.exprs.borrow_mut().insert(v, packed.clone());
-            }
-            return Ok(packed);
-        }
-        // Every zero-sized value is `undefined`, whatever defined it and whatever it is called:
-        // naming one would only spell `x = undefined; .. x ..` where v1 spells `undefined`.
-        if self.table.is_zst(self.ty_of(v)?) {
-            return Ok(jsast::undefined());
-        }
-        if self.plan.inline.contains(&v) {
-            let Some(def) = self.def_of(v) else {
-                return Err(decline(
-                    OpClass::Operand,
-                    format!("inline value {} has no defining op", v.0),
-                ));
-            };
-            let saved = self.origin.replace(Some(def.origin));
-            let expr = self.op_expr(def, v);
-            self.origin.set(saved);
-            let expr = expr?;
-            self.record_allocation_origin(v, &expr);
-            self.exprs.borrow_mut().insert(v, expr.clone());
-            return Ok(expr);
-        }
-        match self.plan.names.get(&v) {
-            Some(name) => Ok(jsast::id(name.clone())),
-            None => Err(decline(
-                OpClass::Operand,
-                format!("value {} has neither a name nor an inline expression", v.0),
-            )),
-        }
-    }
-
-    /// Caches the expression of an inlined value, for a lowering that had to run statements at
-    /// the definition site (a call whose prelude cannot be an expression, `emit.rs::op_stmts`).
-    /// The use site then reads the value back rather than lowering the op a second time.
-    pub(super) fn cache_expr(&self, v: ValueId, expr: Expr) {
-        self.exprs.borrow_mut().insert(v, expr);
-    }
-
-    /// Records an expression when its defining JIR op is itself an allocation site.
-    pub(super) fn record_allocation_origin(&self, value: ValueId, expression: &Expr) {
-        let Some(op) = self.def_of(value) else { return };
-        if crate::analysis::alloc_sites::classify(self.func, op, self.table).is_none() {
-            return;
-        }
-        let mut origins = self.allocation_origins.borrow_mut();
-        if !origins
-            .iter()
-            .any(|(seen, candidate)| *seen == value && candidate == expression)
-        {
-            origins.push((value, expression.clone()));
-        }
-    }
-
-    /// Takes the allocation-expression provenance captured while emitting this item.
-    pub(super) fn take_allocation_origins(&self) -> Vec<(ValueId, Expr)> {
-        std::mem::take(&mut *self.allocation_origins.borrow_mut())
-    }
-
     /// Whether the plan inlined `v` (its op becomes an expression consumed at its use site).
     pub fn is_inline(&self, v: ValueId) -> bool {
         self.plan.inline.contains(&v)
@@ -1047,42 +778,7 @@ impl<'a> JsCx<'a> {
 
     /// `js-str=bytes`: whether `v` is a closed byte-string view over `&str` / `&String`.
     pub fn byte_view(&self, v: ValueId) -> Option<ByteView> {
-        if !self.bstr_enabled() {
-            return None;
-        }
-        self.byte_string_views
-            .get_or_init(|| self.find_byte_string_views())
-            .get(&v)
-            .copied()
-    }
-
-    fn find_byte_string_views(&self) -> std::collections::BTreeMap<ValueId, ByteView> {
-        let param_roots = self
-            .target_abi
-            .map_or_else(Vec::new, |sig| sig.byte_str_jir_positions());
-        let abi = self.abi;
-        byte_view_analysis::analyze_with(
-            self.func,
-            Some(self.plan),
-            self.table,
-            self.interns,
-            &param_roots,
-            false,
-            &|op, arg_idx| {
-                let OpKind::Call {
-                    callee: rcgjs_object::jir::semantic::Callee::Direct { item, .. },
-                    host: None,
-                    ..
-                } = &op.kind
-                else {
-                    return None;
-                };
-                let sig = abi?.call_signature(*item)?;
-                sig.byte_str_jir_positions()
-                    .into_iter()
-                    .find_map(|(pos, mode)| (pos == arg_idx).then_some(mode))
-            },
-        )
+        self.byte_string_views.get(&v).copied()
     }
 
     /// The `let` name of a value the plan named.
@@ -1106,7 +802,7 @@ impl<'a> JsCx<'a> {
 
     /// Whether a cell is a `[v]` box.
     pub fn cell_boxed(&self, cell: CellId) -> bool {
-        if self.map_key_unboxing().0.contains(&cell) {
+        if self.unboxed_map_keys.0.contains(&cell) {
             return false;
         }
         self.func
@@ -1139,53 +835,6 @@ impl<'a> JsCx<'a> {
         })
     }
 
-    /// Allocates a hoisted `$tN` temporary name declared in the function prelude.
-    pub fn alloc_temp(&self) -> String {
-        let mut temps = self.temps.borrow_mut();
-        let base = format!("$t{}", temps.len());
-        let mut name = base.clone();
-        let mut suffix = 0;
-        while self.plan.globals.contains(&name) {
-            suffix += 1;
-            name = format!("{base}${suffix}");
-        }
-        temps.push(name.clone());
-        name
-    }
-
-    /// Allocates a hoisted temporary holding `value` (`base.rs::temp`): the statement that fills
-    /// it and the expression that reads it. Declared in the prelude.
-    pub fn temp(&self, value: Expr) -> (Stmt, Expr) {
-        let name = self.alloc_temp();
-        (
-            jsast::assign_stmt(jsast::id(name.clone()), value),
-            jsast::id(name),
-        )
-    }
-
-    /// Binds `expr` into a hoisted temporary in `stmts` unless it is already a bare identifier.
-    pub fn bind_temp_if_needed(&self, expr: Expr, stmts: &mut Vec<Stmt>) -> Expr {
-        if matches!(expr, Expr::Ident(_)) {
-            expr
-        } else {
-            let (bind, id) = self.temp(expr);
-            stmts.push(bind);
-            id
-        }
-    }
-
-    /// Binds `expr` into a hoisted temporary in `stmts` unless it is already a simple atomic
-    /// expression (identifier or primitive literal) that is free and side-effect-free to re-read.
-    pub fn bind_atom(&self, expr: Expr, stmts: &mut Vec<Stmt>) -> Expr {
-        if ast_util::is_simple_atom(&expr) {
-            expr
-        } else {
-            let (bind, id) = self.temp(expr);
-            stmts.push(bind);
-            id
-        }
-    }
-
     /// The private module-scope sentinel expression (`$sn`) for [`EnumRepr::SentinelNiche`].
     #[allow(
         dead_code,
@@ -1200,18 +849,6 @@ impl<'a> JsCx<'a> {
         self.abi
             .and_then(|abi| abi.sentinel_err_name())
             .map(|name| jsast::id(name.as_str()))
-    }
-
-    /// Companion error-payload temp for `CopyOperand::Temp(index)` during parallel edge-copy cycles.
-    pub(super) fn copy_temp_err_var(&self, temp_index: u32) -> String {
-        if let Some(existing) = self.copy_temp_errs.borrow().get(&temp_index) {
-            return existing.clone();
-        }
-        let name = self.alloc_temp();
-        self.copy_temp_errs
-            .borrow_mut()
-            .insert(temp_index, name.clone());
-        name
     }
 
     /// Returns the `SentinelResultShape` if `op` is a direct call to a `SentinelResult` callee.
@@ -1230,33 +867,33 @@ impl<'a> JsCx<'a> {
         self.abi?.call_signature(*item)?.result.as_ref()?.sentinel()
     }
 
-    /// Returns virtual `SentinelResult` metadata for `v`, if `v` is kept unboxed in this body.
-    pub(super) fn virtual_sentinel(&self, v: ValueId) -> Option<&VirtualSentinel> {
-        self.virtual_sentinels().get(&v)
+    /// The source fact of an origin, when it has one.
+    pub fn fact_of(&self, origin: OriginId) -> Option<&'a SourceFact> {
+        let origin = self.origins?.origin(origin)?;
+        self.interns.source_fact(origin.source?)
     }
 
-    /// Follows any `InlineAlias` chain to its backing `Slot` or `InlineConstruct` value.
-    pub(super) fn resolve_virtual_sentinel(&self, mut v: ValueId) -> ValueId {
-        let map = self.virtual_sentinels();
-        for _ in 0..32 {
-            match map.get(&v).map(|vs| &vs.rep) {
-                Some(VirtualSentinelRep::InlineAlias(src)) => v = *src,
-                _ => break,
-            }
+    /// The `Loc` of an origin, spelled as `names.rs::location_of` does; `None` without a fact or
+    /// with source maps off.
+    pub fn loc_of(&self, origin: OriginId) -> Option<Loc> {
+        let origin = self.origins?.origin(origin)?;
+        self.loc_of_fact(origin.source?)
+    }
+
+    /// The `Loc` of an explicit source fact carried by a semantic payload.
+    pub fn loc_of_fact(&self, source: SourceFactId) -> Option<Loc> {
+        if !self.opts.source_map {
+            return None;
         }
-        v
-    }
-
-    fn virtual_sentinels(&self) -> &BTreeMap<ValueId, VirtualSentinel> {
-        self.virtual_sentinels.get_or_init(|| {
-            if self.sentinel_err_expr().is_none() {
-                return BTreeMap::new();
-            }
-            let Some((target_sentinel, mut cands)) = self.collect_sentinel_candidates() else {
-                return BTreeMap::new();
-            };
-            self.propagate_sentinel_aliases(target_sentinel, &mut cands);
-            self.build_virtual_sentinels(cands)
+        let fact = self.interns.source_fact(source)?;
+        let file = self.interns.str(fact.file)?;
+        if file.is_empty() {
+            return None;
+        }
+        Some(Loc {
+            file: file.to_owned(),
+            line: fact.line,
+            col: fact.col,
         })
     }
 
@@ -1394,7 +1031,7 @@ impl<'a> JsCx<'a> {
         shape: crate::plan::abi_flat::SentinelResultShape,
         kind: SentinelCandKind,
         cands: &BTreeMap<ValueId, (crate::plan::abi_flat::SentinelResultShape, SentinelCandKind)>,
-        construct_used: &mut std::collections::BTreeSet<ValueId>,
+        construct_used: &mut BTreeSet<ValueId>,
     ) -> bool {
         use rcgjs_object::jir::semantic::DropGlue;
 
@@ -1447,7 +1084,6 @@ impl<'a> JsCx<'a> {
         >,
     ) {
         use rcgjs_object::jir::repr::{RBlockId, RTerm};
-        use std::collections::BTreeSet;
 
         let block_index: BTreeMap<RBlockId, usize> = self
             .func
@@ -1579,22 +1215,27 @@ impl<'a> JsCx<'a> {
     fn build_virtual_sentinels(
         &self,
         cands: BTreeMap<ValueId, (crate::plan::abi_flat::SentinelResultShape, SentinelCandKind)>,
+        state: &mut EmitState,
     ) -> BTreeMap<ValueId, VirtualSentinel> {
         let mut out = BTreeMap::new();
         for (v, (shape, kind)) in cands {
-            let slot_rep = || {
+            let mut slot_rep = || {
                 let val_var = self.name_of(v).expect("checked name").to_owned();
-                let err_var = shape.err_field.map(|_| self.alloc_temp());
+                let err_var = shape
+                    .err_field
+                    .map(|_| state.alloc_temp(&self.plan.globals));
                 VirtualSentinelRep::Slot { val_var, err_var }
             };
             let rep = match kind {
                 SentinelCandKind::Call => {
                     let val_var = if self.is_inline(v) {
-                        self.alloc_temp()
+                        state.alloc_temp(&self.plan.globals)
                     } else {
                         self.name_of(v).expect("checked name").to_owned()
                     };
-                    let err_var = shape.err_field.map(|_| self.alloc_temp());
+                    let err_var = shape
+                        .err_field
+                        .map(|_| state.alloc_temp(&self.plan.globals));
                     VirtualSentinelRep::Slot { val_var, err_var }
                 }
                 SentinelCandKind::Phi => slot_rep(),
@@ -1617,67 +1258,484 @@ impl<'a> JsCx<'a> {
         }
         out
     }
+}
+
+impl<'a> JsCx<'a> {
+    /// Constructs a lowering context with all whole-program driver and analysis plans upfront.
+    pub fn with_plans(
+        func: &'a Func,
+        plan: &'a Plan,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        opts: &'a Opts,
+        summary: &'a ItemSummary,
+        plans: ProgramPlans<'a>,
+    ) -> Self {
+        let mut defs = IndexVec::from_elem(None, func.values.len());
+        for (b, block) in func.blocks.iter().enumerate() {
+            for (i, op) in block.ops.iter().enumerate() {
+                if let Some(result) = op.result {
+                    if result.0 as usize >= defs.len() {
+                        defs.resize(result.0 as usize + 1, None);
+                    }
+                    defs[result] = Some((b as u32, i as u32));
+                }
+            }
+        }
+        let carried_pairs = rvalue::carried_overflow_pairs(func, table);
+        let int32_only = rvalue::int32_only_values(func, table, interns, &carried_pairs);
+        let effective_heap = plans
+            .heap
+            .unwrap_or(&crate::analysis::heap::DEFAULT_HEAP_PLAN);
+        let mut nested_clone = plans.nested_clone;
+        if effective_heap.native_string_enabled {
+            nested_clone.native_string = true;
+        }
+        if effective_heap.native_vec_enabled {
+            nested_clone.native_vec = true;
+        }
+        let strict_i32_u32 = rvalue::strict_i32_u32_values(
+            func,
+            table,
+            interns,
+            &defs,
+            &carried_pairs,
+            &effective_heap.smi_u32_fields,
+        );
+        let byte_string_views = if !plans.fat_str && crate::lower::bstr::enabled_for(opts) {
+            compute_byte_string_views(func, plan, table, interns, plans.target_abi, plans.abi)
+        } else {
+            BTreeMap::new()
+        };
+        let unboxed_map_keys = compute_unboxed_map_keys(func, plan, table, interns, opts);
+        JsCx {
+            env: LowerEnv {
+                func,
+                plan,
+                table,
+                interns,
+                opts,
+                summary,
+                origins: plans.origins,
+                items: plans.items,
+                drop_glue: plans.drop_glue,
+                vtables: plans.vtables,
+                spills: plans.spills,
+                abi: plans.abi,
+                target_abi: plans.target_abi,
+                call_retargets: plans.call_retargets,
+                hoists_bigints: plans.hoists_bigints,
+                byte_views: plans.byte_views,
+                heap: plans.heap,
+                soa: plans.soa,
+                nested_clone,
+                ascii: plans.ascii,
+                fat_str: plans.fat_str,
+                defs,
+                carried_pairs,
+                int32_only,
+                strict_i32_u32,
+                byte_string_views,
+                unboxed_map_keys,
+            },
+            state: EmitState::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new(
+        func: &'a Func,
+        plan: &'a Plan,
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        opts: &'a Opts,
+        summary: &'a ItemSummary,
+        origins: Option<&'a OriginTable>,
+    ) -> Self {
+        Self::with_plans(
+            func,
+            plan,
+            table,
+            interns,
+            opts,
+            summary,
+            ProgramPlans {
+                origins,
+                ..ProgramPlans::default()
+            },
+        )
+    }
+
+    #[cfg(test)]
+    pub fn with_soa(mut self, soa: Option<&'a crate::plan::soa_vec::SoaPlan>) -> Self {
+        self.env.soa = soa;
+        self
+    }
+
+    /// The same context, carrying the whole-program Tier A typed-heap and `_boxes` plan.
+    #[cfg(test)]
+    pub fn with_heap(mut self, heap: Option<&'a crate::analysis::heap::HeapPlan>) -> Self {
+        self.env.heap = heap;
+        if self.env.heap().native_string_enabled {
+            self.env.nested_clone.native_string = true;
+        }
+        if self.env.heap().native_vec_enabled {
+            self.env.nested_clone.native_vec = true;
+        }
+        self.env.strict_i32_u32 = rvalue::strict_i32_u32_values(
+            self.env.func,
+            self.env.table,
+            self.env.interns,
+            &self.env.defs,
+            &self.env.carried_pairs,
+            &self.env.heap().smi_u32_fields,
+        );
+        self.state.direct_ref_copy_casts = None;
+        self
+    }
+
+    pub fn smi_i32_store(expr: Expr) -> Expr {
+        if let Expr::Num(n) = expr {
+            if n.is_finite() && n.fract() == 0.0 && n >= 0.0 && n <= f64::from(u32::MAX) {
+                return jsast::num(f64::from((n as u32) as i32));
+            }
+        }
+        value::simplify_i32_wrap(expr)
+    }
+
+    /// Whether `value` is a single-use `Cast(&T -> *const T)` whose sole use is as `src` of a
+    /// constant-1 `copy`/`copy_nonoverlapping`, eligible to bypass `__rt.box` under Tier A without
+    /// non-RC raw allocations.
+    pub(super) fn is_direct_ref_copy_cast(&mut self, value: ValueId) -> bool {
+        let heap = self.env.heap();
+        if !heap.typed_heap_enabled
+            || heap.non_rc_raw_alloc_reachable
+            || self.env.byte_views.raw_byte_derefs
+            || !self.env.byte_views.elide_scale_scalar
+        {
+            return false;
+        }
+        let env = &self.env;
+        self.state
+            .direct_ref_copy_casts
+            .get_or_insert_with(|| {
+                crate::analysis::heap::direct_ref_copy_one_casts(env.func, env.table, env.interns)
+            })
+            .contains(&value)
+    }
+
+    /// Gives a semantic value a physical JavaScript expression. Slice-lane parameters use this
+    /// to remain one JIR value while their declaration carries three scalar lanes.
+    pub(super) fn bind_expr(&mut self, value: ValueId, expression: Expr) {
+        self.state.exprs.insert(value, expression);
+    }
+
+    /// Gives a proven field-only tagged value its virtual canonical description.
+    pub(super) fn bind_tagged_expr(&mut self, value: ValueId, expression: Expr) {
+        self.state.exprs.insert(value, expression.clone());
+        self.state.tagged_exprs.insert(value, expression);
+    }
+
+    /// Binds a 64-bit integer SSA value to its normalized signed-`Int32` `(lo, hi)` pair.
+    pub(super) fn bind_pair(&mut self, value: ValueId, lo: Expr, hi: Expr) {
+        self.state.pair_exprs.insert(value, (lo, hi));
+    }
+
+    /// Records the exact JavaScript formal parameter names in the emitted signature.
+    pub(super) fn set_formal_param_names(&mut self, names: HashSet<String>) {
+        self.state.formal_param_names = names;
+    }
+
+    /// Whether `name` is bound directly by a formal parameter in the emitted JS parameter list.
+    pub(super) fn is_formal_param_name(&self, name: &str) -> bool {
+        self.state.formal_param_names.contains(name)
+    }
+
+    /// Returns the normalized signed-`Int32` `(lo, hi)` expressions for a 64-bit SSA value.
+    pub fn pair_of(&mut self, v: ValueId) -> Res<(Expr, Expr)> {
+        if let Some(pair) = self.state.pair_exprs.get(&v) {
+            return Ok(pair.clone());
+        }
+        if self.env.plan.inline.contains(&v) {
+            let Some(def) = self.env.def_of(v) else {
+                return Err(decline(
+                    OpClass::Operand,
+                    format!("inline 64-bit value {} has no defining op", v.0),
+                ));
+            };
+            match &def.kind {
+                OpKind::Const(tree) => {
+                    let ty = self.env.ty_of(v)?;
+                    if let Some(pair) = self.const_i64_pair(tree, ty) {
+                        self.state.pair_exprs.insert(v, pair.clone());
+                        return Ok(pair);
+                    }
+                }
+                OpKind::Copy(src) | OpKind::Move(src) => {
+                    return self.pair_of(*src);
+                }
+                OpKind::Field {
+                    base,
+                    variant: None,
+                    field: 0,
+                } => {
+                    let mut root = *base;
+                    while let Some(def) = self.env.def_of(root) {
+                        match &def.kind {
+                            OpKind::Copy(src) | OpKind::Move(src) => root = *src,
+                            _ => break,
+                        }
+                    }
+                    if let Some((lo, hi, _)) = self.state.carried_i64_overflow.get(&root) {
+                        return Ok((lo.clone(), hi.clone()));
+                    }
+                }
+                _ => {}
+            }
+            let saved = self.state.origin.replace(def.origin);
+            let expr = self.op_expr(def, v);
+            self.state.origin = saved;
+            let expr = expr?;
+            let pair = if i64_pair::is_trivial(&expr) {
+                i64_pair::unpack_bigint_exprs(expr)
+            } else {
+                return Err(decline(
+                    OpClass::Operand,
+                    format!(
+                        "inline 64-bit value {} requires statement lowering before pair_of",
+                        v.0
+                    ),
+                ));
+            };
+            self.state.pair_exprs.insert(v, pair.clone());
+            return Ok(pair);
+        }
+        match self.env.plan.names.get(&v) {
+            Some(name) => {
+                let (lo, hi) = i64_pair::pair_names(name);
+                Ok((jsast::id(lo), jsast::id(hi)))
+            }
+            None => Err(decline(
+                OpClass::Operand,
+                format!("64-bit value {} has neither a name nor a cached pair", v.0),
+            )),
+        }
+    }
+
+    /// The virtual tagged description already established for `value`.
+    pub(super) fn tagged_expr(&self, value: ValueId) -> Option<Expr> {
+        self.state.tagged_exprs.get(&value).cloned()
+    }
+
+    /// The JavaScript expression of an SSA value: the inline expression the plan chose, or the
+    /// name the value was declared under.
+    ///
+    /// An inline value is lowered **lazily**, at its one use site: the plan promises the use is
+    /// in the same block, after the definition, with only commuting ops in between, so evaluating
+    /// there is evaluating in order. Laziness is what lets a synthetic view be spelled as the
+    /// walked place by the `Deref`/`StoreThrough` that consumes it rather than as a pointer.
+    pub fn expr_of(&mut self, v: ValueId) -> Res<Expr> {
+        if let Some(expr) = self.state.exprs.get(&v) {
+            return Ok(expr.clone());
+        }
+        if let Some(signed) = self
+            .env
+            .func
+            .ty(v)
+            .and_then(|ty| i64_pair::i64_signedness(self.env.table, ty))
+        {
+            let (lo, hi) = self.pair_of(v)?;
+            let packed = i64_pair::pack_bigint(signed, lo, hi);
+            if self.env.plan.inline.contains(&v) {
+                self.state.exprs.insert(v, packed.clone());
+            }
+            return Ok(packed);
+        }
+        // Every zero-sized value is `undefined`, whatever defined it and whatever it is called:
+        // naming one would only spell `x = undefined; .. x ..` where v1 spells `undefined`.
+        if self.env.table.is_zst(self.env.ty_of(v)?) {
+            return Ok(jsast::undefined());
+        }
+        if self.env.plan.inline.contains(&v) {
+            let Some(def) = self.env.def_of(v) else {
+                return Err(decline(
+                    OpClass::Operand,
+                    format!("inline value {} has no defining op", v.0),
+                ));
+            };
+            let saved = self.state.origin.replace(def.origin);
+            let expr = self.op_expr(def, v);
+            self.state.origin = saved;
+            let expr = expr?;
+            self.record_allocation_origin(v, &expr);
+            self.state.exprs.insert(v, expr.clone());
+            return Ok(expr);
+        }
+        match self.env.plan.names.get(&v) {
+            Some(name) => Ok(jsast::id(name.clone())),
+            None => Err(decline(
+                OpClass::Operand,
+                format!("value {} has neither a name nor an inline expression", v.0),
+            )),
+        }
+    }
+
+    /// Caches the expression of an inlined value, for a lowering that had to run statements at
+    /// the definition site (a call whose prelude cannot be an expression, `emit.rs::op_stmts`).
+    /// The use site then reads the value back rather than lowering the op a second time.
+    pub(super) fn cache_expr(&mut self, v: ValueId, expr: Expr) {
+        self.state.exprs.insert(v, expr);
+    }
+
+    /// Records an expression when its defining JIR op is itself an allocation site.
+    pub(super) fn record_allocation_origin(&mut self, value: ValueId, expression: &Expr) {
+        let Some(op) = self.env.def_of(value) else {
+            return;
+        };
+        if crate::analysis::alloc_sites::classify(self.env.func, op, self.env.table).is_none() {
+            return;
+        }
+        if !self
+            .state
+            .allocation_origins
+            .iter()
+            .any(|(seen, candidate)| *seen == value && candidate == expression)
+        {
+            self.state
+                .allocation_origins
+                .push((value, expression.clone()));
+        }
+    }
+
+    /// Takes the allocation-expression provenance captured while emitting this item.
+    pub(super) fn take_allocation_origins(&mut self) -> Vec<(ValueId, Expr)> {
+        std::mem::take(&mut self.state.allocation_origins)
+    }
+
+    /// Allocates a hoisted `$tN` temporary name declared in the function prelude.
+    pub fn alloc_temp(&mut self) -> String {
+        self.state.alloc_temp(&self.env.plan.globals)
+    }
+
+    /// Allocates a hoisted temporary holding `value` (`base.rs::temp`): the statement that fills
+    /// it and the expression that reads it. Declared in the prelude.
+    pub fn temp(&mut self, value: Expr) -> (Stmt, Expr) {
+        let name = self.alloc_temp();
+        (
+            jsast::assign_stmt(jsast::id(name.clone()), value),
+            jsast::id(name),
+        )
+    }
+
+    /// Binds `expr` into a hoisted temporary in `stmts` unless it is already a bare identifier.
+    pub fn bind_temp_if_needed(&mut self, expr: Expr, stmts: &mut Vec<Stmt>) -> Expr {
+        if matches!(expr, Expr::Ident(_)) {
+            expr
+        } else {
+            let (bind, id) = self.temp(expr);
+            stmts.push(bind);
+            id
+        }
+    }
+
+    /// Binds `expr` into a hoisted temporary in `stmts` unless it is already a simple atomic
+    /// expression (identifier or primitive literal) that is free and side-effect-free to re-read.
+    pub fn bind_atom(&mut self, expr: Expr, stmts: &mut Vec<Stmt>) -> Expr {
+        if ast_util::is_simple_atom(&expr) {
+            expr
+        } else {
+            let (bind, id) = self.temp(expr);
+            stmts.push(bind);
+            id
+        }
+    }
+
+    /// Companion error-payload temp for `CopyOperand::Temp(index)` during parallel edge-copy cycles.
+    pub(super) fn copy_temp_err_var(&mut self, temp_index: u32) -> String {
+        if let Some(existing) = self.state.copy_temp_errs.get(&temp_index) {
+            return existing.clone();
+        }
+        let name = self.alloc_temp();
+        self.state.copy_temp_errs.insert(temp_index, name.clone());
+        name
+    }
+
+    /// Returns virtual `SentinelResult` metadata for `v`, if `v` is kept unboxed in this body.
+    pub(super) fn virtual_sentinel(&mut self, v: ValueId) -> Option<VirtualSentinel> {
+        self.ensure_virtual_sentinels().get(&v).cloned()
+    }
+
+    /// Returns the `SentinelResultShape` of `v`, if `v` is kept unboxed in this body.
+    pub(super) fn virtual_sentinel_shape(
+        &mut self,
+        v: ValueId,
+    ) -> Option<crate::plan::abi_flat::SentinelResultShape> {
+        self.ensure_virtual_sentinels().get(&v).map(|vs| vs.shape)
+    }
+
+    /// Follows any `InlineAlias` chain to its backing `Slot` or `InlineConstruct` value.
+    pub(super) fn resolve_virtual_sentinel(&mut self, mut v: ValueId) -> ValueId {
+        let map = self.ensure_virtual_sentinels();
+        for _ in 0..32 {
+            match map.get(&v).map(|vs| &vs.rep) {
+                Some(VirtualSentinelRep::InlineAlias(src)) => v = *src,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    fn ensure_virtual_sentinels(&mut self) -> &BTreeMap<ValueId, VirtualSentinel> {
+        if self.state.virtual_sentinels.is_none() {
+            let map = if self.env.sentinel_err_expr().is_none() {
+                BTreeMap::new()
+            } else if let Some((target_sentinel, mut cands)) =
+                self.env.collect_sentinel_candidates()
+            {
+                self.env
+                    .propagate_sentinel_aliases(target_sentinel, &mut cands);
+                self.env.build_virtual_sentinels(cands, &mut self.state)
+            } else {
+                BTreeMap::new()
+            };
+            self.state.virtual_sentinels = Some(map);
+        }
+        self.state
+            .virtual_sentinels
+            .as_ref()
+            .expect("populated above")
+    }
 
     /// The hoisted temporaries allocated so far.
     pub fn temps(&self) -> Vec<String> {
-        self.temps.borrow().clone()
+        self.state.temps.clone()
     }
 
     /// Sets the origin lowering is at.
-    pub fn at(&self, origin: OriginId) {
-        self.origin.set(Some(origin));
-    }
-
-    /// The source fact of an origin, when it has one.
-    pub fn fact_of(&self, origin: OriginId) -> Option<&'a SourceFact> {
-        let origin = self.origins?.origin(origin)?;
-        self.interns.source_fact(origin.source?)
+    pub fn at(&mut self, origin: OriginId) {
+        self.state.origin = Some(origin);
     }
 
     /// The source fact of the origin lowering is at, when it has one. What
     /// `intrinsics.rs::caller_location` spells `Location::caller()` from outside a
     /// `#[track_caller]` body.
     pub fn current_fact(&self) -> Option<&'a SourceFact> {
-        self.fact_of(self.origin.get()?)
-    }
-
-    /// The `Loc` of an origin, spelled as `names.rs::location_of` does; `None` without a fact or
-    /// with source maps off.
-    pub fn loc_of(&self, origin: OriginId) -> Option<Loc> {
-        let origin = self.origins?.origin(origin)?;
-        self.loc_of_fact(origin.source?)
-    }
-
-    /// The `Loc` of an explicit source fact carried by a semantic payload.
-    pub fn loc_of_fact(&self, source: SourceFactId) -> Option<Loc> {
-        if !self.opts.source_map {
-            return None;
-        }
-        let fact = self.interns.source_fact(source)?;
-        let file = self.interns.str(fact.file)?;
-        if file.is_empty() {
-            return None;
-        }
-        Some(Loc {
-            file: file.to_owned(),
-            line: fact.line,
-            col: fact.col,
-        })
+        self.env.fact_of(self.state.origin?)
     }
 
     /// Records something the lowering cannot translate and stands in for it with a runtime abort
     /// (`base.rs::zombie`, `ZombieLog::record`).
-    pub fn zombie(&self, message: String) -> Expr {
+    pub fn zombie(&mut self, message: String) -> Expr {
         let loc = self
+            .state
             .origin
-            .get()
-            .and_then(|origin| self.fact_of(origin))
+            .and_then(|origin| self.env.fact_of(origin))
             .and_then(|fact| {
-                let file = self.interns.str(fact.file)?;
+                let file = self.env.interns.str(fact.file)?;
                 Some(format!("{file}:{}:{}", fact.line, fact.col + 1))
             })
             .unwrap_or_default();
-        self.zombies.borrow_mut().push(FlatZombie {
+        self.state.zombies.push(FlatZombie {
             loc,
             message: message.clone(),
             kind: ZombieKind::Unsupported,
@@ -1686,11 +1744,11 @@ impl<'a> JsCx<'a> {
     }
 
     /// The zombies recorded so far.
-    pub fn take_zombies(&self) -> Vec<FlatZombie> {
-        std::mem::take(&mut *self.zombies.borrow_mut())
+    pub fn take_zombies(&mut self) -> Vec<FlatZombie> {
+        std::mem::take(&mut self.state.zombies)
     }
 
-    pub fn take_hoisted_consts(&self) -> BTreeMap<JsName, Expr> {
-        std::mem::take(&mut *self.hoisted_consts.borrow_mut())
+    pub fn take_hoisted_consts(&mut self) -> BTreeMap<JsName, Expr> {
+        std::mem::take(&mut self.state.hoisted_consts)
     }
 }

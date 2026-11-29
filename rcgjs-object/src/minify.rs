@@ -636,8 +636,8 @@ pub fn apply_renames_mapped(
         return (program, map.clone());
     }
     let mut map = map.clone();
-    for (line, col, ..) in &mut map.segments {
-        *col = renamed_column(*line, *col, &replacements);
+    for segment in &mut map.segments {
+        segment.col = renamed_column(segment.line, segment.col, &replacements);
     }
     (program, map)
 }
@@ -1091,7 +1091,24 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
         let map = ItemMap {
             sources: vec!["source.rs".to_owned()],
             names: vec!["crate::long".to_owned()],
-            segments: vec![(0, second_start, 0, 1, 0, 0), (0, second_end, 0, 1, 0, -1)],
+            segments: vec![
+                crate::item::MapSegment {
+                    line: 0,
+                    col: second_start,
+                    source: 0,
+                    src_line: 1,
+                    src_col: 0,
+                    name: Some(0),
+                },
+                crate::item::MapSegment {
+                    line: 0,
+                    col: second_end,
+                    source: 0,
+                    src_line: 1,
+                    src_col: 0,
+                    name: None,
+                },
+            ],
         };
         let renames = BTreeMap::from([("long$h0".to_owned(), "$a".to_owned())]);
 
@@ -1100,8 +1117,8 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
         let expected_start = renamed[..renamed_second].encode_utf16().count() as u32;
 
         assert_eq!(renamed, "function $a(){let x=\"😀\";return $a()}\n");
-        assert_eq!(map.segments[0].1, expected_start);
-        assert_eq!(map.segments[1].1, expected_start + 2);
+        assert_eq!(map.segments[0].col, expected_start);
+        assert_eq!(map.segments[1].col, expected_start + 2);
         assert_eq!(map.names, ["crate::long"]);
     }
 

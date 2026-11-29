@@ -8,9 +8,6 @@ description = "The rustc-free JIR-S schema shared by the rustc_codegen_js produc
 [lib]
 crate-type = ["rlib"]
 
-[features]
-interp = []
-
 [dependencies]
 # Shared configuration enums and emit-arg normalization.
 mires-config = { path = "../mires-config", features = ["serde"] }

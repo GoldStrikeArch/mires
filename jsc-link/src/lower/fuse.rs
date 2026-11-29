@@ -157,12 +157,14 @@ pub fn plan(
     // an earlier effect or property read inside a different exception boundary.
     let has_invoke = func.has_invoke();
     if !has_invoke {
-        planner.decide_inline();
-        planner.physicalize_slices();
+        let doms = Dominators::of(func);
+        planner.decide_inline(&doms);
+        planner.physicalize_slices(&doms);
     } else {
         planner.inline_adjacent_place_views();
         if opts.optimizer == rcgjs_object::opts::OptimizerMode::On {
-            planner.decide_inline();
+            let doms = Dominators::of(func);
+            planner.decide_inline(&doms);
         }
     }
     planner.pin_host_environments();
@@ -261,24 +263,18 @@ impl<'a> Planner<'a> {
                     edge: None,
                 };
                 match &op.kind {
-                    OpKind::Assert { cond, .. } => {
+                    OpKind::Assert { cond, msg, .. } => {
                         // The condition is evaluated unconditionally; the message operands only
                         // when the assertion fails.
                         self.add_use(*cond, plain);
-                        for v in op.kind.uses().into_iter().skip(1) {
-                            self.add_use(
-                                v,
-                                Use {
-                                    conditional: true,
-                                    ..plain
-                                },
-                            );
-                        }
+                        let conditional = Use {
+                            conditional: true,
+                            ..plain
+                        };
+                        msg.for_each_use(|v| self.add_use(v, conditional));
                     }
                     kind => {
-                        for v in kind.uses() {
-                            self.add_use(v, plain);
-                        }
+                        kind.for_each_use(|v| self.add_use(v, plain));
                     }
                 }
             }
@@ -364,7 +360,7 @@ impl<'a> Planner<'a> {
     /// parameters are handled separately by the ABI lowerer. The set is closed over copies and
     /// block edges, so a record is rebuilt at a real boundary, never by accident in the middle of
     /// a physical chain.
-    fn physicalize_slices(&mut self) {
+    fn physicalize_slices(&mut self, doms: &Dominators) {
         let is_slice = |v: ValueId| {
             self.func.ty(v).is_some_and(|ty| {
                 self.table.pointer_form(ty) == Some(PointerForm::FatSlice)
@@ -374,7 +370,6 @@ impl<'a> Planner<'a> {
                     )
             })
         };
-        let doms = Dominators::of(self.func);
         // Only loop-carried slices are selected. Scalarizing every short-lived local slice is
         // allocation-neutral and usually byte-negative; a back edge is where the same record
         // would otherwise be rebuilt once per iteration.
@@ -527,14 +522,13 @@ impl<'a> Planner<'a> {
             let mut refused = BTreeSet::new();
             for block in &self.func.blocks {
                 for op in &block.ops {
-                    for used in op.kind.uses() {
-                        if !candidates.contains(&used)
-                            || slice_use_allowed(&op.kind, used, op.result, &candidates)
+                    op.kind.for_each_use(|used| {
+                        if candidates.contains(&used)
+                            && !slice_use_allowed(&op.kind, used, op.result, &candidates)
                         {
-                            continue;
+                            refused.insert(used);
                         }
-                        refused.insert(used);
-                    }
+                    });
                 }
                 for (target, args) in block.term.edges() {
                     for (param, arg) in self.func.blocks[target.0 as usize].params.iter().zip(args)
@@ -652,19 +646,18 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn decide_inline(&mut self) {
+    fn decide_inline(&mut self, doms: &Dominators) {
         // Blocks in reverse postorder, so a chain's head is decided before its tail and every
         // operand of a candidate has been classified when the candidate is.
-        let order = Dominators::of(self.func).rpo;
-        for block_id in order {
+        for &block_id in &doms.rpo {
             let block = &self.func.blocks[block_id.0 as usize];
             for (index, op) in block.ops.iter().enumerate() {
                 let mut purity = op_purity(&op.kind);
-                for v in op.kind.uses() {
+                op.kind.for_each_use(|v| {
                     if self.plan.inline.contains(&v) {
                         purity = purity.max(self.purity.get(&v).copied().unwrap_or(Purity::Effect));
                     }
-                }
+                });
                 let Some(result) = op.result else {
                     continue;
                 };
@@ -727,9 +720,9 @@ impl<'a> Planner<'a> {
         if depth > 32 {
             return Purity::Effect;
         }
-        for v in op.kind.uses() {
+        op.kind.for_each_use(|v| {
             purity = purity.max(self.value_bound(v, depth + 1));
-        }
+        });
         purity
     }
 
@@ -820,7 +813,9 @@ impl<'a> Planner<'a> {
                 Root::Cell(cell) => self.func.cells[cell.0 as usize].ty,
             };
             let operand = matches!(root, Root::Value(base) if *base == value)
-                || path_uses(path).contains(&value);
+                || path
+                    .iter()
+                    .any(|proj| matches!(proj, Proj::Index(v) if *v == value));
             if operand && super::js::place::reaches_unit(self.table, root_ty, path) {
                 return true;
             }
@@ -1268,7 +1263,7 @@ impl<'a> Planner<'a> {
                     other => {
                         // Any other touch of a cell (a load, a borrow, a store of a non-parameter)
                         // ends the prelude for it.
-                        for cell in cells_touched(other) {
+                        if let Some(cell) = cells_touched(other) {
                             touched.insert(cell);
                         }
                     }
@@ -1326,9 +1321,9 @@ impl<'a> Planner<'a> {
         }
         if let Some(Def::Op(block, index)) = self.defs[v.0 as usize] {
             let op = &self.func.blocks[block.0 as usize].ops[index];
-            for operand in op.kind.uses() {
+            op.kind.for_each_use(|operand| {
                 self.read_set(operand, out, depth + 1);
-            }
+            });
         }
     }
 
@@ -1687,13 +1682,13 @@ pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, 
     fresh
 }
 
-/// The cells an op touches (loads, stores, borrows, drops).
-fn cells_touched(kind: &OpKind) -> Vec<CellId> {
+/// The cell an op touches (loads, stores, borrows, drops), if any.
+fn cells_touched(kind: &OpKind) -> Option<CellId> {
     match kind {
-        OpKind::CellAlloc(cell) | OpKind::CellLoad(cell) | OpKind::CellStore { cell, .. } => {
-            vec![*cell]
-        }
-        OpKind::BorrowView {
+        OpKind::CellAlloc(cell)
+        | OpKind::CellLoad(cell)
+        | OpKind::CellStore { cell, .. }
+        | OpKind::BorrowView {
             root: Root::Cell(cell),
             ..
         }
@@ -1704,8 +1699,8 @@ fn cells_touched(kind: &OpKind) -> Vec<CellId> {
         | OpKind::Drop {
             root: Root::Cell(cell),
             ..
-        } => vec![*cell],
-        _ => Vec::new(),
+        } => Some(*cell),
+        _ => None,
     }
 }
 
