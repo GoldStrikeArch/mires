@@ -20,35 +20,78 @@ use super::interns::StrId;
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct OriginId(pub u32);
 
-/// An index into [`super::interns::Interns::source_facts`], or one of the two `Call::track_caller`
-/// ABI sentinels ([`SourceFactId::FORWARD`] / [`SourceFactId::NOT_TRACKED`]).
+/// An index into [`super::interns::Interns::source_facts`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct SourceFactId(pub u32);
 
-impl SourceFactId {
-    /// Sentinel on `Call::track_caller` meaning the callee is `#[track_caller]` and the enclosing
-    /// `#[track_caller]` body forwards its incoming `$loc` parameter directly.
-    pub const FORWARD: Self = Self(u32::MAX);
+/// How a call, intrinsic, or assert supplies a `#[track_caller]` `Location`.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+pub enum CallerLocation {
+    /// Append-only: postcard serializes this enum by index.
+    ///
+    /// No explicit caller-location override recorded (non-`#[track_caller]` call/assert, or
+    /// synthetic/legacy body whose forwarding is inferred from `AbiSignature::caller_location`).
+    #[default]
+    None,
+    /// Callee is `#[track_caller]` and receives this concrete call-site source fact.
+    Site(SourceFactId),
+    /// Callee is `#[track_caller]` and the enclosing `#[track_caller]` body forwards its incoming
+    /// `$loc` parameter directly.
+    Forward,
+    /// Encoder proved the callee is NOT `#[track_caller]`, so even inside a `#[track_caller]`
+    /// body no trailing `$loc` argument is passed and link-time lowering never needs to inspect
+    /// `ItemIndex` for the callee's ABI.
+    NotTracked,
+}
 
-    /// Sentinel on `Call::track_caller` meaning the encoder proved the callee is NOT
-    /// `#[track_caller]`, so even inside a `#[track_caller]` body no trailing `$loc` argument is
-    /// passed and link-time lowering never needs to inspect `ItemIndex` for the callee's ABI.
-    pub const NOT_TRACKED: Self = Self(u32::MAX - 1);
-
-    /// Whether this id is a `Call::track_caller` ABI sentinel rather than an index into
-    /// [`super::interns::Interns::source_facts`].
-    pub const fn is_sentinel(self) -> bool {
-        self.0 >= Self::NOT_TRACKED.0
+impl CallerLocation {
+    /// Returns the concrete [`SourceFactId`] if this is [`Self::Site`].
+    pub const fn site(self) -> Option<SourceFactId> {
+        match self {
+            Self::Site(id) => Some(id),
+            Self::None | Self::Forward | Self::NotTracked => None,
+        }
     }
 
-    /// Whether this id explicitly forwards the enclosing body's incoming `$loc`.
+    /// Whether no caller-location override is recorded.
+    pub const fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    /// Whether this explicitly forwards the enclosing body's incoming `$loc`.
     pub const fn is_forward(self) -> bool {
-        self.0 == Self::FORWARD.0
+        matches!(self, Self::Forward)
     }
 
     /// Whether the encoder proved the callee does not take a caller location.
     pub const fn is_not_tracked(self) -> bool {
-        self.0 == Self::NOT_TRACKED.0
+        matches!(self, Self::NotTracked)
+    }
+
+    /// Whether this carries an explicit tracked-caller location (`Site` or `Forward`).
+    pub const fn is_tracked(self) -> bool {
+        matches!(self, Self::Site(_) | Self::Forward)
+    }
+
+    /// Maps a [`Self::Site`] fact id, leaving other variants unchanged.
+    pub fn map_site(self, f: impl FnOnce(SourceFactId) -> SourceFactId) -> Self {
+        match self {
+            Self::Site(id) => Self::Site(f(id)),
+            other => other,
+        }
+    }
+
+    /// Fallibly maps a [`Self::Site`] fact id, leaving other variants unchanged.
+    pub fn try_map_site<E>(
+        self,
+        f: impl FnOnce(SourceFactId) -> Result<SourceFactId, E>,
+    ) -> Result<Self, E> {
+        match self {
+            Self::Site(id) => Ok(Self::Site(f(id)?)),
+            other => Ok(other),
+        }
     }
 }
 

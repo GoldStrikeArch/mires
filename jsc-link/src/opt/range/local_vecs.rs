@@ -318,9 +318,9 @@ impl Analysis {
         }
 
         for &b in &self.doms.rpo {
-            for op in &func.blocks[b.0 as usize].ops {
+            for op in func.blocks[b].all_ops() {
                 if let Some(res) = op.result {
-                    if is_unsigned_vec(func.values[res.0 as usize].ty) {
+                    if is_unsigned_vec(func.values[res].ty) {
                         if let Some(is_empty) = init_kind_of(res) {
                             tracker
                                 .init_zeroed_block
@@ -461,11 +461,11 @@ impl Analysis {
     /// unknown ops or terminators.
     fn collect_writes_and_escapes(&self, func: &Func, tracker: &mut LocalVecTracker) {
         for &b in &self.doms.rpo {
-            let blk = &func.blocks[b.0 as usize];
+            let blk = &func.blocks[b];
             for u in blk.term.uses() {
                 tracker.disqualify_value(u);
             }
-            for (oi, op) in blk.ops.iter().enumerate() {
+            for (oi, op) in blk.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::Deref(ptr) => {
                         if let (Some(res), Some(&r)) =
@@ -594,7 +594,7 @@ impl Analysis {
         // BoundsCheck asserts in this function!).
         let mut target_lens: BTreeSet<ValueId> = BTreeSet::new();
         for b in &func.blocks {
-            for op in &b.ops {
+            for op in b.all_ops() {
                 if let OpKind::Assert {
                     expected: true,
                     msg: RAssertMessage::BoundsCheck { length, .. },

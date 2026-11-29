@@ -21,8 +21,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::semantic::{
-    Body, LocalId, LocalRole, Operand, OperandKind, Place, Projection, Rvalue, StatementKind,
-    Terminator, Unwind,
+    BlockId, BlockTable, Body, LocalId, LocalRole, Operand, OperandKind, Place, Projection, Rvalue,
+    StatementKind, Terminator, Unwind,
 };
 use crate::jir::types::TypeTable;
 
@@ -41,10 +41,13 @@ pub struct Assembly {
 
 impl Assembly {
     pub fn of(body: &Body, table: &TypeTable) -> Assembly {
-        let written: BTreeSet<LocalId> = written_in_place(body)
+        let Some((locals, blocks)) = body.as_function() else {
+            return Assembly::default();
+        };
+        let written: BTreeSet<LocalId> = written_in_place(blocks)
             .into_iter()
             .filter(|local| {
-                body.locals.get(local.0 as usize).is_some_and(|decl| {
+                locals.get(*local).is_some_and(|decl| {
                     crate::lower::js::value::fresh_container(table, decl.ty).is_some()
                 })
             })
@@ -52,13 +55,19 @@ impl Assembly {
         if written.is_empty() {
             return Assembly::default();
         }
-        let blocks = body.blocks.len();
-        let mut need_in: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); blocks];
+        let block_count = blocks.len();
+        let mut need_in: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); block_count];
         let mut changed = true;
         while changed {
             changed = false;
-            for block in (0..blocks).rev() {
-                let need = block_need(body, block, &need_in, &written, &mut |_, _| {});
+            for block in (0..block_count).rev() {
+                let need = block_need(
+                    blocks,
+                    BlockId(block as u32),
+                    &need_in,
+                    &written,
+                    &mut |_, _| {},
+                );
                 if need != need_in[block] {
                     need_in[block] = need;
                     changed = true;
@@ -66,10 +75,10 @@ impl Assembly {
             }
         }
         let mut assembly = Assembly::default();
-        for block in 0..blocks {
+        for block in 0..block_count {
             block_need(
-                body,
-                block,
+                blocks,
+                BlockId(block as u32),
                 &need_in,
                 &written,
                 &mut |point, local| match point {
@@ -88,9 +97,8 @@ impl Assembly {
         }
         if let Some(entry) = need_in.first() {
             for local in entry {
-                let is_arg = body
-                    .locals
-                    .get(local.0 as usize)
+                let is_arg = locals
+                    .get(*local)
                     .is_some_and(|decl| decl.role == LocalRole::Argument);
                 if !is_arg {
                     assembly.entry.insert(*local);
@@ -121,9 +129,9 @@ enum Point {
 }
 
 /// The locals written through a projection of their own storage.
-fn written_in_place(body: &Body) -> BTreeSet<LocalId> {
+fn written_in_place(blocks: &BlockTable) -> BTreeSet<LocalId> {
     let mut written = BTreeSet::new();
-    for block in &body.blocks {
+    for block in blocks {
         for statement in &block.statements {
             match &statement.kind {
                 StatementKind::Assign { destination, .. } if into_place(destination) => {
@@ -195,13 +203,13 @@ fn write_effect(need: &mut BTreeSet<LocalId>, place: &Place, written: &BTreeSet<
 /// Runs block `block` backwards from its successors' `need_in` and returns its own, telling
 /// `event` about every point where a local that needs a container starts its storage over.
 fn block_need(
-    body: &Body,
-    block: usize,
+    blocks: &BlockTable,
+    block: BlockId,
     need_in: &[BTreeSet<LocalId>],
     written: &BTreeSet<LocalId>,
     event: &mut dyn FnMut(Point, LocalId),
 ) -> BTreeSet<LocalId> {
-    let data = &body.blocks[block];
+    let data = &blocks[block];
     let successor =
         |id: crate::jir::semantic::BlockId| need_in.get(id.0 as usize).cloned().unwrap_or_default();
     let mut need = BTreeSet::new();

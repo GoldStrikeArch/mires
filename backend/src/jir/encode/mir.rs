@@ -8,13 +8,15 @@ use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_middle::ty::{self, Instance, Ty};
 use rustc_span::Symbol;
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::decline::EncodeDecline;
-use rcgjs_object::jir::origin::OriginKind;
+use rcgjs_object::jir::origin::{CallerLocation, OriginKind};
 use rcgjs_object::jir::semantic::{
     AbiSignature, AggregateKind, AssertMessage, BasicBlock, BinaryOp, BlockId, Body, BodyKind,
-    BodySemantic, BorrowKind, CastKind, CoroutineDesugaring, CoroutineKind, CoroutineSource, Local,
-    LocalId, LocalRole, Operand, OperandKind, Place, Projection, RawPointerKind, Rvalue, Signature,
-    SpreadArgument, Statement, StatementKind, TerminateReason, Terminator, UnaryOp, Unwind,
+    BodySemantic, BorrowKind, CastKind, CoroutineDesugaring, CoroutineKind, CoroutineSource,
+    InlineHint, Local, LocalId, LocalRole, Operand, OperandKind, Place, Projection, RawPointerKind,
+    Rvalue, Signature, SpreadArgument, Statement, StatementKind, TerminateReason, Terminator,
+    UnaryOp, Unwind,
 };
 
 use super::call::MarkerSection;
@@ -95,11 +97,12 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         };
         Ok(Body {
             item: item_id(self.core.cgu, self.instance),
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: IndexVec::from(locals),
+                blocks: IndexVec::from(blocks),
+            },
             semantic,
             signature,
-            locals,
-            blocks,
         })
     }
 
@@ -120,27 +123,26 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             None => None,
         };
         let caller_location = self.instance.def.requires_caller_location(self.tcx());
-        let (inline_never, inline_hint, inline_always) = match self.instance.def {
+        let inline = match self.instance.def {
             ty::InstanceKind::Item(def_id) => {
-                let is_panic = self.tcx().lang_items().panic_impl() == Some(def_id);
-                let is_fn = matches!(
+                if self.tcx().lang_items().panic_impl() == Some(def_id) {
+                    InlineHint::Never
+                } else if matches!(
                     self.tcx().def_kind(def_id),
                     rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
-                );
-                let attr = is_fn.then(|| self.tcx().codegen_fn_attrs(def_id).inline);
-                let never = is_panic || matches!(attr, Some(rustc_hir::attrs::InlineAttr::Never));
-                let hint = !never && matches!(attr, Some(rustc_hir::attrs::InlineAttr::Hint));
-                let always = !never
-                    && matches!(
-                        attr,
-                        Some(
-                            rustc_hir::attrs::InlineAttr::Always
-                                | rustc_hir::attrs::InlineAttr::Force { .. }
-                        )
-                    );
-                (never, hint, always)
+                ) {
+                    match self.tcx().codegen_fn_attrs(def_id).inline {
+                        rustc_hir::attrs::InlineAttr::Never => InlineHint::Never,
+                        rustc_hir::attrs::InlineAttr::Hint => InlineHint::Hint,
+                        rustc_hir::attrs::InlineAttr::Always
+                        | rustc_hir::attrs::InlineAttr::Force { .. } => InlineHint::Always,
+                        rustc_hir::attrs::InlineAttr::None => InlineHint::None,
+                    }
+                } else {
+                    InlineHint::None
+                }
             }
-            _ => (false, false, false),
+            _ => InlineHint::None,
         };
         let parameters = mir
             .arg_count
@@ -153,9 +155,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             parameters,
             spread,
             caller_location,
-            inline_never,
-            inline_hint,
-            inline_always,
+            inline,
         })
     }
 
@@ -440,10 +440,15 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 // checks live in that producer, so preserve its descriptor with the assertion.
                 self.describe_caller_location_type()?;
                 self.record_assert_panic(msg);
-                let track_caller =
-                    resolve_caller_location_span(self.tcx(), self.mir, self.instance, source_info)
-                        .map(|span| self.caller_location_fact(span))
-                        .transpose()?;
+                let track_caller = match resolve_caller_location_span(
+                    self.tcx(),
+                    self.mir,
+                    self.instance,
+                    source_info,
+                ) {
+                    Some(span) => CallerLocation::Site(self.caller_location_fact(span)?),
+                    None => CallerLocation::None,
+                };
                 Terminator::Assert {
                     condition: self.operand(cond)?,
                     expected: *expected,

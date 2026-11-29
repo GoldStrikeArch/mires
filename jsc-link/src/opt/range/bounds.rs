@@ -594,25 +594,25 @@ impl Analysis {
             | OpKind::SetDiscriminant { .. }
             | OpKind::Materialize(_)
             | OpKind::Convert { .. } => true,
-            OpKind::CellStore { cell, .. } => {
-                !is_global_vec_ty(table, func.cells[cell.0 as usize].ty)
-            }
-            OpKind::SetField { base, .. } => {
-                !is_global_vec_ty(table, func.values[base.0 as usize].ty)
-            }
+            OpKind::CellStore { cell, .. } => !is_global_vec_ty(table, func.cells[*cell].ty),
+            OpKind::SetField { base, .. } => !is_global_vec_ty(table, func.values[*base].ty),
             OpKind::StoreThrough { ptr, .. } => table
-                .pointee(func.values[ptr.0 as usize].ty)
+                .pointee(func.values[*ptr].ty)
                 .is_none_or(|pt| !is_global_vec_ty(table, pt)),
             OpKind::Call { semantic, .. } => is_vec_len_preserving_call(*semantic),
             _ => is_pure_intrinsic(kind),
         };
         let effectful =
             |op: &Op| op_purity(&op.kind) == Purity::Effect && !is_len_safe_op(&op.kind);
-        let start_ops = &func.blocks[start.0 as usize].ops;
+        let start_block = &func.blocks[start];
         if start == block {
-            return start_ops[from..index].iter().any(effectful);
+            return start_block
+                .all_ops()
+                .skip(from)
+                .take(index.saturating_sub(from))
+                .any(effectful);
         }
-        if start_ops[from..].iter().any(effectful) {
+        if start_block.all_ops().skip(from).any(effectful) {
             return true;
         }
         let forward = self.flood(func, start, Direction::Forward(start));
@@ -621,12 +621,12 @@ impl Analysis {
             if *candidate == block.0 {
                 continue;
             }
-            if func.blocks[*candidate as usize].ops.iter().any(effectful) {
+            if func.blocks[RBlockId(*candidate)].all_ops().any(effectful) {
                 return true;
             }
         }
-        let assert_ops = &func.blocks[block.0 as usize].ops;
-        if assert_ops[..index].iter().any(effectful) {
+        let assert_block = &func.blocks[block];
+        if assert_block.all_ops().take(index).any(effectful) {
             return true;
         }
         // The assert block may cycle back to itself without re-establishing, and then its later
@@ -635,7 +635,7 @@ impl Analysis {
             .flood(func, start, Direction::Forward(block))
             .contains(&block.0)
         {
-            return assert_ops[index..].iter().any(effectful);
+            return assert_block.all_ops().skip(index).any(effectful);
         }
         false
     }
@@ -652,11 +652,11 @@ impl Analysis {
         };
         match direction {
             Direction::Forward(from) => {
-                for successor in func.blocks[from.0 as usize].term.successors() {
+                for successor in func.blocks[from].term.successors() {
                     push(successor.0, &mut seen, &mut queue);
                 }
                 while let Some(at) = queue.pop_front() {
-                    for successor in func.blocks[at as usize].term.successors() {
+                    for successor in func.blocks[RBlockId(at)].term.successors() {
                         push(successor.0, &mut seen, &mut queue);
                     }
                 }

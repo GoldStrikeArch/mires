@@ -110,7 +110,7 @@ fn run_impl(
     witnesses: &mut Vec<Witness>,
 ) -> RangeStats {
     let any = func.blocks.iter().any(|block| {
-        block.ops.iter().any(|op| {
+        block.all_ops().any(|op| {
             matches!(
                 op.kind,
                 OpKind::Assert {
@@ -125,7 +125,7 @@ fn run_impl(
         let mut remainder = false;
         let mut subtract = false;
         let mut compare = false;
-        for op in func.blocks.iter().flat_map(|block| &block.ops) {
+        for op in func.blocks.iter().flat_map(|block| block.all_ops()) {
             match &op.kind {
                 OpKind::Binary {
                     op: BinaryOp::Rem, ..
@@ -155,14 +155,14 @@ fn run_impl(
     // panic blocks and formatting dependencies.
     let mut folded = Vec::new();
     for block in &func.blocks {
-        for (index, op) in block.ops.iter().enumerate() {
+        for (index, op) in block.plain_ops.iter().enumerate() {
             let Some(result) = op.result else { continue };
             let Some((left, right, binary, value)) =
                 analysis.aligned_prefix_comparison(func, table, &op.kind)
             else {
                 continue;
             };
-            folded.push((block.id.0 as usize, index, result, value));
+            folded.push((block.id, index, result, value));
             witnesses.push(Witness::AlignedPrefix {
                 left,
                 right,
@@ -172,7 +172,7 @@ fn run_impl(
         }
     }
     for (block, index, _result, value) in folded {
-        func.blocks[block].ops[index].kind = OpKind::Const(ConstTree::Scalar {
+        func.blocks[block].plain_ops[index].kind = OpKind::Const(ConstTree::Scalar {
             bits: u128::from(value),
             bytes: 1,
         });
@@ -191,14 +191,13 @@ fn run_impl(
     };
     let mut deleted: BTreeSet<(u32, usize)> = BTreeSet::new();
     for &block in &analysis.doms.rpo {
-        let b = block.0 as usize;
-        for index in 0..func.blocks[b].ops.len() {
+        for (index, op) in func.blocks[block].all_ops().enumerate() {
             let OpKind::Assert {
                 cond,
                 expected: true,
                 msg: RAssertMessage::BoundsCheck { length, index: idx },
                 ..
-            } = &func.blocks[b].ops[index].kind
+            } = &op.kind
             else {
                 continue;
             };
@@ -223,16 +222,15 @@ fn run_impl(
         if deleted.range((b, 0)..=(b, usize::MAX)).next().is_none() {
             continue;
         }
-        let protected_removed = block
-            .protected_op_index()
-            .is_some_and(|idx| deleted.contains(&(b, idx)));
+        let invoke_idx = block.plain_ops.len();
+        let invoke_removed = block.is_invoke_op(invoke_idx) && deleted.contains(&(b, invoke_idx));
         let mut index = 0usize;
-        block.ops.retain(|_| {
+        block.plain_ops.retain(|_| {
             let keep = !deleted.contains(&(b, index));
             index += 1;
             keep
         });
-        if protected_removed {
+        if invoke_removed {
             if let RTerm::Invoke { normal, .. } = &mut block.term {
                 let (target, args) = (normal.0, std::mem::take(&mut normal.1));
                 block.term = RTerm::Goto(target, args);
@@ -291,7 +289,7 @@ enum Rel {
 enum Site {
     /// Taking the one edge into `target` decided the comparison `cond`.
     Edge { target: RBlockId, cond: ValueId },
-    /// The assert at `block.ops[index]` passed.
+    /// The assert at `block.op(index)` passed.
     Assert {
         block: RBlockId,
         index: usize,
@@ -429,7 +427,7 @@ impl Analysis {
 
         let mut defs: Vec<Option<(u32, usize)>> = vec![None; n];
         for block in &func.blocks {
-            for (index, op) in block.ops.iter().enumerate() {
+            for (index, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
                     defs[result.0 as usize] = Some((block.id.0, index));
                 }
@@ -499,7 +497,7 @@ impl Analysis {
 
     fn def_kind<'f>(&self, func: &'f Func, v: ValueId) -> Option<&'f OpKind> {
         let (block, index) = self.defs[v.0 as usize]?;
-        Some(&func.blocks[block as usize].ops[index].kind)
+        func.blocks[RBlockId(block)].op(index).map(|op| &op.kind)
     }
 
     fn interval(&self, v: ValueId) -> Option<Iv> {
@@ -662,7 +660,7 @@ impl Analysis {
         };
 
         for block in &func.blocks {
-            for (index, op) in block.ops.iter().enumerate() {
+            for (index, op) in block.all_ops().enumerate() {
                 if let OpKind::Assert { cond, expected, .. } = &op.kind {
                     normalize(
                         *cond,
@@ -690,7 +688,7 @@ impl Analysis {
                 scrut_ty,
                 cases,
                 default,
-            } = &func.blocks[*pred as usize].term
+            } = &func.blocks[RBlockId(*pred)].term
             else {
                 continue;
             };
@@ -869,7 +867,7 @@ impl Analysis {
         let func = ctx.func;
         let table = ctx.table;
 
-        for &param in &func.blocks[0].params {
+        for &param in &func.blocks[RBlockId(0)].params {
             if let Some(bits) = self.widths[param.0 as usize] {
                 self.intervals[param.0 as usize] = Some(Iv::full(width_max(bits)));
             }
@@ -888,11 +886,11 @@ impl Analysis {
             // Parameters first: join every edge's refined contribution.
             let mut pending: BTreeMap<ValueId, (Iv, Option<u128>)> = BTreeMap::new();
             for &block in &self.doms.rpo {
-                for (target, args) in func.blocks[block.0 as usize].term.edges() {
+                for (target, args) in func.blocks[block].term.edges() {
                     if target.0 == 0 {
                         continue;
                     }
-                    let params = &func.blocks[target.0 as usize].params;
+                    let params = &func.blocks[target].params;
                     for (position, arg) in args.iter().enumerate() {
                         let Some(&param) = params.get(position) else {
                             continue;
@@ -947,7 +945,7 @@ impl Analysis {
 
             // Then every op, in a dominance order, so operands are already current.
             for &block in &self.doms.rpo {
-                for op in &func.blocks[block.0 as usize].ops {
+                for op in func.blocks[block].all_ops() {
                     let Some(result) = op.result else {
                         continue;
                     };
@@ -980,7 +978,7 @@ impl Analysis {
                 }
             }
             for &block in &self.doms.rpo.clone() {
-                for op in &func.blocks[block.0 as usize].ops {
+                for op in func.blocks[block].all_ops() {
                     let Some(result) = op.result else {
                         continue;
                     };
@@ -1480,7 +1478,7 @@ impl Analysis {
     /// `* elem_size` arithmetic without overflow.
     fn metadata_bound(&self, func: &Func, table: &TypeTable, pointer: ValueId, bits: u32) -> Iv {
         let full = Iv::full(width_max(bits));
-        let Some(pointee) = table.pointee(func.values[pointer.0 as usize].ty) else {
+        let Some(pointee) = table.pointee(func.values[pointer].ty) else {
             return full;
         };
         let pointee = table.peeled(pointee);
@@ -1523,7 +1521,7 @@ impl Analysis {
     ) -> Result<ValueId, ValueId> {
         let mut pointer = self.canon(pointer);
         for _ in 0..8 {
-            let ptr_ty = func.values[pointer.0 as usize].ty;
+            let ptr_ty = func.values[pointer].ty;
             match self.def_kind(func, pointer) {
                 Some(OpKind::SliceView { len, .. }) => return Ok(self.canon(*len)),
                 Some(OpKind::Aggregate { ty, fields, .. })
@@ -1558,7 +1556,7 @@ impl Analysis {
                     args,
                     ..
                 }) if args.len() == 1
-                    && same_slice_pointer(table, ptr_ty, func.values[args[0].0 as usize].ty)
+                    && same_slice_pointer(table, ptr_ty, func.values[args[0]].ty)
                     && interns.is_none_or(|i| i.str(*member) == Some("byte_slice_ref")) =>
                 {
                     pointer = self.canon(args[0]);
@@ -1576,7 +1574,7 @@ impl Analysis {
                     },
                 ) if path.as_slice() == [Proj::Deref]
                     && is_slice_pointer(table, ptr_ty)
-                    && is_slice_pointer(table, func.values[source.0 as usize].ty) =>
+                    && is_slice_pointer(table, func.values[*source].ty) =>
                 {
                     pointer = self.canon(*source);
                 }
@@ -1625,7 +1623,7 @@ impl Analysis {
                     hi: hi.saturating_sub(trim),
                 };
             }
-            let ptr_ty = func.values[pointer.0 as usize].ty;
+            let ptr_ty = func.values[pointer].ty;
             match self.def_kind(func, pointer) {
                 Some(OpKind::Const(ConstTree::StaticSlice { length, .. })) => {
                     return Iv::point(u128::from(*length).saturating_sub(trim).min(max));
@@ -1682,7 +1680,7 @@ impl Analysis {
                     args,
                     ..
                 }) if args.len() == 1
-                    && same_slice_pointer(table, ptr_ty, func.values[args[0].0 as usize].ty)
+                    && same_slice_pointer(table, ptr_ty, func.values[args[0]].ty)
                     && interns.is_none_or(|i| i.str(*member) == Some("byte_slice_ref")) =>
                 {
                     pointer = self.canon(args[0]);
@@ -1833,7 +1831,7 @@ impl Analysis {
             if incoming[h].len() < 2 {
                 continue;
             }
-            for (pos, &param) in func.blocks[h].params.iter().enumerate() {
+            for (pos, &param) in func.blocks[header].params.iter().enumerate() {
                 let Some(bits) = self.widths[param.0 as usize] else {
                     continue;
                 };

@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
+use rcgjs_object::jir::repr::{
+    CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
+};
 use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, StandardOperation, UnaryOp,
 };
@@ -384,7 +386,7 @@ fn is_reusable_base_str(func: &Func, plan: Option<&Plan>, mut base: ValueId) -> 
         }
         let mut next = None;
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if op.result != Some(base) {
                     continue;
                 }
@@ -395,7 +397,7 @@ fn is_reusable_base_str(func: &Func, plan: Option<&Plan>, mut base: ValueId) -> 
                         v: src,
                         ..
                     } if func.blocks.iter().any(|b| {
-                        b.ops.iter().any(|o| {
+                        b.all_ops().any(|o| {
                             o.result == Some(*src)
                                 && matches!(&o.kind, OpKind::Const(t) if const_u8_slice_str(t).is_some())
                         })
@@ -434,7 +436,7 @@ fn is_reusable_base_str(func: &Func, plan: Option<&Plan>, mut base: ValueId) -> 
                         let single_write = func
                             .blocks
                             .iter()
-                            .flat_map(|b| &b.ops)
+                            .flat_map(|b| b.all_ops())
                             .filter(|o| match &o.kind {
                                 OpKind::CellStore { cell: c, .. }
                                 | OpKind::BorrowView {
@@ -532,7 +534,7 @@ struct ByteViewAnalyzer<'a> {
     interns: &'a Interns,
     treat_slice_phi_as_var_slice: bool,
     call_accepts: &'a dyn Fn(&Op, usize) -> Option<ByteStrParam>,
-    block_index: BTreeMap<RBlockId, usize>,
+    block_index: BTreeMap<RBlockId, RBlockId>,
     uf: UnionFind,
     slice_uf: UnionFind,
     roots: Vec<Option<ByteViewRoot>>,
@@ -574,8 +576,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         let cells = func.cells.len();
         let block_index = func
             .blocks
-            .iter()
-            .enumerate()
+            .iter_enumerated()
             .map(|(idx, block)| (block.id, idx))
             .collect();
         Self {
@@ -631,7 +632,7 @@ impl<'a> ByteViewAnalyzer<'a> {
 
     fn scan_cells_and_consts(&mut self) {
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let (Some(res), OpKind::Const(tree)) = (op.result, &op.kind) {
                     if const_u8_slice_str(tree).is_some() {
                         self.const_u8_arr[res.0 as usize] = true;
@@ -671,7 +672,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                     }
                     OpKind::CellStore { cell, v } => {
                         let ci = cell.0 as usize;
-                        if let Some(c) = self.func.cells.get(ci) {
+                        if let Some(c) = self.func.cells.get(*cell) {
                             self.cell_has_store[ci] = true;
                             let ck = classify_ty(self.table, c.ty);
                             let vk = self.func.ty(*v).and_then(|ty| classify_ty(self.table, ty));
@@ -691,7 +692,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         loop {
             let mut changed = false;
             for block in &self.func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     if let (Some(res), OpKind::Copy(src) | OpKind::Move(src)) =
                         (op.result, &op.kind)
                     {
@@ -734,7 +735,7 @@ impl<'a> ByteViewAnalyzer<'a> {
 
     fn seed_agg_containers(&mut self) {
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let (
                     Some(res),
                     OpKind::Aggregate {
@@ -769,7 +770,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         loop {
             let mut changed = false;
             for block in &self.func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     changed |= self.propagate_agg_op(op);
                 }
                 for (target, args) in block.term.edges() {
@@ -975,11 +976,11 @@ impl<'a> ByteViewAnalyzer<'a> {
 
     fn check_agg_escapes(&mut self) {
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 self.check_agg_op_escapes(op);
             }
             self.check_agg_term_escapes(&block.term);
-            for op in &block.ops {
+            for op in block.all_ops() {
                 self.check_agg_cell_escapes(op);
             }
         }
@@ -1146,7 +1147,7 @@ impl<'a> ByteViewAnalyzer<'a> {
     /// captured inside a non-escaping `agg_fields[r]`.
     fn check_ref_to_cell_escapes(&mut self) {
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let safe_ref_use = match &op.kind {
                     OpKind::Deref(p) | OpKind::Copy(p) | OpKind::Move(p)
                         if self.ref_to_cell[p.0 as usize].is_some() =>
@@ -1201,7 +1202,7 @@ impl<'a> ByteViewAnalyzer<'a> {
                     }
                 }
             }
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let Some(res) = op.result {
                     self.def_block[res.0 as usize] = Some(block.id);
                 }
@@ -1239,7 +1240,7 @@ impl<'a> ByteViewAnalyzer<'a> {
 
     fn union_byte_view_components(&mut self) {
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let Some(res) = op.result {
                     self.union_valued_op(op, res);
                 } else {
@@ -1285,7 +1286,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         if let OpKind::CellStore { cell, v } = &op.kind {
             let ci = cell.0 as usize;
             if self.cell_ok.get(ci).copied().unwrap_or(false) {
-                let ck = classify_ty(self.table, self.func.cells[ci].ty).unwrap();
+                let ck = classify_ty(self.table, self.func.cells[*cell].ty).unwrap();
                 self.union_cell_value(ci, v.0 as usize, ck);
                 return;
             }
@@ -1781,7 +1782,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         if !self.cell_ok.get(ci).copied().unwrap_or(false) {
             return false;
         }
-        let ck = classify_ty(self.table, self.func.cells[ci].ty).unwrap();
+        let ck = classify_ty(self.table, self.func.cells[CellId(ci as u32)].ty).unwrap();
         if res_kind != Some(ck) {
             return false;
         }
@@ -2142,7 +2143,7 @@ impl<'a> ByteViewAnalyzer<'a> {
         loop {
             let mut changed = false;
             for block in &self.func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     changed |= self.propagate_base_slice_op(op, &mut bs_state, &mut cell_bs);
                 }
                 for (target, args) in block.term.edges() {
@@ -2659,9 +2660,7 @@ mod tests {
                 parameters: arguments.len() as u16,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
-                inline_hint: false,
-                inline_always: false,
+                inline: rcgjs_object::jir::semantic::InlineHint::None,
             },
             arguments,
             result,
@@ -2908,7 +2907,7 @@ mod tests {
                 types: vec![U8],
                 fallback: None,
                 args: vec![cur, start],
-                track_caller: None,
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
             },
             ISIZE,
             NO_ORIGIN,
@@ -2966,7 +2965,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![bytes],
-                    track_caller: None,
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -3062,7 +3061,7 @@ mod tests {
                     types: Vec::new(),
                     fallback: None,
                     args: vec![ptr, ptr, zero],
-                    track_caller: None,
+                    track_caller: rcgjs_object::jir::origin::CallerLocation::None,
                 },
                 I32,
                 NO_ORIGIN,

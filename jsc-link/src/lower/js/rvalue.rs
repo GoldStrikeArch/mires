@@ -90,7 +90,7 @@ pub(super) fn carried_overflow_pairs(
     func: &Func,
     table: &TypeTable,
 ) -> BTreeMap<ValueId, CarriedPair> {
-    let ops = || func.blocks.iter().flat_map(|block| &block.ops);
+    let ops = || func.blocks.iter().flat_map(|block| block.all_ops());
     let roots: BTreeMap<ValueId, (BinaryOp, TypeId)> = ops()
         .filter_map(|op| match (op.result, &op.kind) {
             (Some(result), OpKind::Binary { op, ty, .. })
@@ -124,7 +124,7 @@ pub(super) fn carried_overflow_pairs(
     let mut read: BTreeMap<ValueId, [bool; 2]> = BTreeMap::new();
     let mut escaped: BTreeSet<ValueId> = BTreeSet::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Field {
                     base,
@@ -187,19 +187,17 @@ pub(super) fn int32_only_values(
         // or unsigned `Uint32` since all bit-rep-only consumers agree on both.
         if block.id.0 > 0 {
             for &param in &block.params {
-                if !carried_pairs.contains_key(&param)
-                    && is_u32_num(func.values[param.0 as usize].ty)
-                {
+                if !carried_pairs.contains_key(&param) && is_u32_num(func.values[param].ty) {
                     set.insert(param);
                 }
             }
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(result) = op.result else { continue };
             if carried_pairs.contains_key(&result) {
                 continue;
             }
-            let result_ty = func.values[result.0 as usize].ty;
+            let result_ty = func.values[result].ty;
             if !is_u32_num(result_ty) {
                 continue;
             }
@@ -275,7 +273,7 @@ pub(super) fn int32_only_values(
         for block in &func.blocks {
             // An edge argument can stay `int32_only` iff its destination block parameter is in `set`.
             for (target, args) in block.term.edges() {
-                let params = &func.blocks[target.0 as usize].params;
+                let params = &func.blocks[target].params;
                 for (pos, arg) in args.iter().enumerate() {
                     if !set.contains(arg) {
                         continue;
@@ -287,7 +285,7 @@ pub(super) fn int32_only_values(
                     }
                 }
             }
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let uses = op.kind.uses();
                 if uses.is_empty() {
                     continue;
@@ -344,7 +342,7 @@ pub(super) fn int32_only_values(
                         }
                         OpKind::Intrinsic { name, args, .. } => {
                             interns.str(*name).is_some_and(|iname| {
-                                let arg0_ty = args.first().map(|a| func.values[a.0 as usize].ty);
+                                let arg0_ty = args.first().map(|a| func.values[*a].ty);
                                 match iname {
                                     "wrapping_add" | "wrapping_sub" | "wrapping_mul"
                                     | "unchecked_add" | "unchecked_sub" | "unchecked_mul"
@@ -401,12 +399,12 @@ fn nonneg_i31_elidable_values(
     };
     let mut const_u32: BTreeMap<ValueId, u32> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(result) = op.result else { continue };
             if let OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Scalar { bits, .. }) =
                 &op.kind
             {
-                let ty = func.values[result.0 as usize].ty;
+                let ty = func.values[result].ty;
                 if table.int_repr(ty) == IntRepr::Number {
                     if let Some((false, width)) = table.int_info(ty) {
                         let v = if width < 32 {
@@ -431,12 +429,12 @@ fn nonneg_i31_elidable_values(
     loop {
         let mut grew = false;
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(result) = op.result else { continue };
                 if nonneg_i31.contains(&result) || carried_pairs.contains_key(&result) {
                     continue;
                 }
-                let result_ty = func.values[result.0 as usize].ty;
+                let result_ty = func.values[result].ty;
                 if !is_u32_num(result_ty) {
                     continue;
                 }
@@ -487,7 +485,7 @@ fn nonneg_i31_elidable_values(
 
     let mut elidable = BTreeSet::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(result) = op.result else { continue };
             if !nonneg_i31.contains(&result) {
                 continue;
@@ -534,16 +532,20 @@ fn is_32_num(table: &TypeTable, ty: TypeId) -> bool {
 
 impl StrictI32Ctx<'_> {
     fn is_const_u32(&self, v: ValueId) -> bool {
-        if !is_u32_num(self.table, self.func.values[v.0 as usize].ty) {
+        if !is_u32_num(self.table, self.func.values[v].ty) {
             return false;
         }
         let Some((bi, oi)) = self.defs.get(v).copied().flatten() else {
             return false;
         };
-        matches!(
-            self.func.blocks[bi as usize].ops[oi as usize].kind,
-            OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Scalar { .. })
-        )
+        self.func.blocks[rcgjs_object::jir::repr::RBlockId(bi)]
+            .op(oi as usize)
+            .is_some_and(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Scalar { .. })
+                )
+            })
     }
 }
 
@@ -560,7 +562,7 @@ fn collect_smi_field_sources(
 ) -> Option<(BTreeSet<ValueId>, BTreeSet<ValueId>)> {
     let mut smi_ptr_values: BTreeSet<ValueId> = BTreeSet::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let (
                 Some(res),
                 OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
@@ -583,18 +585,14 @@ fn collect_smi_field_sources(
     for block in &func.blocks {
         if block.id.0 > 0 {
             for &param in &block.params {
-                if !carried_pairs.contains_key(&param)
-                    && is_u32_num(table, func.values[param.0 as usize].ty)
-                {
+                if !carried_pairs.contains_key(&param) && is_u32_num(table, func.values[param].ty) {
                     set.insert(param);
                 }
             }
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(result) = op.result else { continue };
-            if carried_pairs.contains_key(&result)
-                || !is_u32_num(table, func.values[result.0 as usize].ty)
-            {
+            if carried_pairs.contains_key(&result) || !is_u32_num(table, func.values[result].ty) {
                 continue;
             }
             match &op.kind {
@@ -603,7 +601,7 @@ fn collect_smi_field_sources(
                     variant: None,
                     field,
                 } => {
-                    let base_ty = table.peeled(func.values[base.0 as usize].ty);
+                    let base_ty = table.peeled(func.values[*base].ty);
                     if smi_u32_fields.contains(&(base_ty, *field)) {
                         set.insert(result);
                         saw_field_read = true;
@@ -667,7 +665,7 @@ fn prune_strict_i32_producers(
                 }
             }
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let (Some(result), OpKind::Copy(src) | OpKind::Move(src)) = (op.result, &op.kind) {
                 if set.contains(&result) && !set.contains(src) {
                     set.remove(&result);
@@ -743,11 +741,11 @@ fn strict_i32_op_consumer_ok(
                 && *base != u
                 && ctx
                     .smi_u32_fields
-                    .contains(&(table.peeled(ctx.func.values[base.0 as usize].ty), *field))
+                    .contains(&(table.peeled(ctx.func.values[*base].ty), *field))
         }
         OpKind::StoreThrough { ptr, v } => *v == u && *ptr != u && ctx.smi_ptr_values.contains(ptr),
         OpKind::Intrinsic { name, args, .. } => ctx.interns.str(*name).is_some_and(|iname| {
-            let arg0_ty = args.first().map(|a| ctx.func.values[a.0 as usize].ty);
+            let arg0_ty = args.first().map(|a| ctx.func.values[*a].ty);
             match iname {
                 "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add"
                 | "unchecked_sub" | "unchecked_mul" | "disjoint_bitor" | "rotate_left"
@@ -772,7 +770,7 @@ fn prune_strict_i32_consumers(ctx: &StrictI32Ctx<'_>, set: &mut BTreeSet<ValueId
     let mut removed = false;
     for block in &ctx.func.blocks {
         for (target, args) in block.term.edges() {
-            let params = &ctx.func.blocks[target.0 as usize].params;
+            let params = &ctx.func.blocks[target].params;
             for (pos, arg) in args.iter().enumerate() {
                 if !set.contains(arg) {
                     continue;
@@ -783,7 +781,7 @@ fn prune_strict_i32_consumers(ctx: &StrictI32Ctx<'_>, set: &mut BTreeSet<ValueId
                 }
             }
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             let uses = op.kind.uses();
             if uses.is_empty() {
                 continue;

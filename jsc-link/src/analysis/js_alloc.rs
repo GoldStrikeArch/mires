@@ -528,7 +528,7 @@ fn definition_site(func: &Func, value: ValueId) -> String {
         if let Some(position) = block.params.iter().position(|param| *param == value) {
             return format!("b{}:param{position}", block.id.0);
         }
-        if let Some(position) = block.ops.iter().position(|op| op.result == Some(value)) {
+        if let Some(position) = block.all_ops().position(|op| op.result == Some(value)) {
             return format!("b{}:{position}", block.id.0);
         }
     }
@@ -574,7 +574,7 @@ fn materialization_reason(func: &Func, value: ValueId) -> String {
             continue;
         }
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if !op.kind.uses().contains(&value) {
                     continue;
                 }

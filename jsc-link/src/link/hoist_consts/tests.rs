@@ -553,7 +553,8 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
         EnumRepr, FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalDiscriminant,
         TypeDescriptor, TypeMeta, VariantDescriptor,
     };
-    use crate::jir::{Body, BodyKind, BytesId};
+    use crate::jir::{Body, BodyKind, BytesId, CallerLocation};
+    use rcgjs_object::index_vec::IndexVec;
 
     let mut interns = Interns::default();
     let u64_ty = TypeId(1);
@@ -739,95 +740,97 @@ fn collect_program_exclusions_protects_js_extern_host_call_and_closure_types() {
     let host_section = interns.intern_str("rcgjs.host.callback0");
     let caller_body = Body {
         item: caller_item_id,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::from(vec![Local {
+                id: LocalId(0),
+                role: LocalRole::Return,
+                ty: enum_ty,
+            }]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: fn_ty,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        },
+                        callee: Callee::Indirect { signature: fn_ty },
+                        semantic: CallSemantic::Host,
+                        arguments: vec![Operand {
+                            ty: struct_ty,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        }],
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: enum_ty,
+                        },
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        host: Some(HostPayload::Extern(BytesId(0))),
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: fn_ty,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        },
+                        callee: Callee::Indirect { signature: fn_ty },
+                        semantic: CallSemantic::Host,
+                        arguments: vec![Operand {
+                            ty: closure_ty,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        }],
+                        destination: Place {
+                            local: LocalId(0),
+                            projection: Vec::new(),
+                            ty: unit_ty,
+                        },
+                        target: Some(BlockId(2)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        host: Some(HostPayload::Marker {
+                            section: host_section,
+                            def: def_of(40),
+                            helpers: Vec::new(),
+                        }),
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+        },
         semantic: BodySemantic::Ordinary,
         signature: Signature {
             arguments: Vec::new(),
             result: unit_ty,
             abi: AbiSignature::default(),
         },
-        locals: vec![Local {
-            id: LocalId(0),
-            role: LocalRole::Return,
-            ty: enum_ty,
-        }],
-        blocks: vec![
-            BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: fn_ty,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    },
-                    callee: Callee::Indirect { signature: fn_ty },
-                    semantic: CallSemantic::Host,
-                    arguments: vec![Operand {
-                        ty: struct_ty,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    }],
-                    destination: Place {
-                        local: LocalId(0),
-                        projection: Vec::new(),
-                        ty: enum_ty,
-                    },
-                    target: Some(BlockId(1)),
-                    unwind: Unwind::Continue,
-                    track_caller: None,
-                    host: Some(HostPayload::Extern(BytesId(0))),
-                }),
-            },
-            BasicBlock {
-                id: BlockId(1),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: fn_ty,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    },
-                    callee: Callee::Indirect { signature: fn_ty },
-                    semantic: CallSemantic::Host,
-                    arguments: vec![Operand {
-                        ty: closure_ty,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    }],
-                    destination: Place {
-                        local: LocalId(0),
-                        projection: Vec::new(),
-                        ty: unit_ty,
-                    },
-                    target: Some(BlockId(2)),
-                    unwind: Unwind::Continue,
-                    track_caller: None,
-                    host: Some(HostPayload::Marker {
-                        section: host_section,
-                        def: def_of(40),
-                        helpers: Vec::new(),
-                    }),
-                }),
-            },
-            BasicBlock {
-                id: BlockId(2),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            },
-        ],
     };
 
     let closure_body = Body {
         item: closure_item_id,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+        },
         semantic: BodySemantic::Ordinary,
         signature: Signature {
             arguments: vec![cb_struct_ty],
             result: cb_enum_ty,
             abi: AbiSignature::default(),
         },
-        locals: Vec::new(),
-        blocks: Vec::new(),
     };
 
     let caller_name = JsName::new("internal_caller".to_owned());

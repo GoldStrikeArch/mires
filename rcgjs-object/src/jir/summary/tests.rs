@@ -81,7 +81,10 @@ mod identity_tests {
     fn body(blocks: Vec<BasicBlock>) -> Body {
         Body {
             item: item(1),
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: crate::index_vec::IndexVec::from(locals()),
+                blocks: crate::index_vec::IndexVec::from(blocks),
+            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![I32],
@@ -90,12 +93,9 @@ mod identity_tests {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
                     ..AbiSignature::default()
                 },
             },
-            locals: locals(),
-            blocks,
         }
     }
 
@@ -166,7 +166,7 @@ mod identity_tests {
                 terminator: Terminator::Return,
             },
         ]);
-        noisy.locals.push(Local {
+        noisy.as_function_mut().unwrap().0.push(Local {
             id: LocalId(5),
             role: LocalRole::Temporary,
             ty: I32,
@@ -239,21 +239,15 @@ mod identity_tests {
     #[test]
     fn the_normal_form_drops_what_it_says_it_drops() {
         let normalized = NormalizedBody::of(&noisy(), &Interns::new());
-        assert_eq!(normalized.body.blocks.len(), 2, "the dead block is gone");
+        let (norm_locals, norm_blocks) = normalized.body.as_function().unwrap();
+        assert_eq!(norm_blocks.len(), 2, "the dead block is gone");
         assert_eq!(
-            normalized
-                .body
-                .blocks
-                .iter()
-                .map(|block| block.id)
-                .collect::<Vec<_>>(),
+            norm_blocks.iter().map(|block| block.id).collect::<Vec<_>>(),
             vec![BlockId(0), BlockId(1)],
             "blocks are renumbered from the entry"
         );
         assert!(
-            normalized
-                .body
-                .blocks
+            norm_blocks
                 .iter()
                 .flat_map(|block| &block.statements)
                 .all(|statement| matches!(statement.kind, StatementKind::Assign { .. })),
@@ -261,13 +255,13 @@ mod identity_tests {
         );
         assert!(
             matches!(
-                normalized.body.blocks[0].terminator,
+                norm_blocks[BlockId(0)].terminator,
                 Terminator::Goto(BlockId(1))
             ),
             "the false edge became the edge it really is"
         );
         assert_eq!(
-            normalized.body.locals.len(),
+            norm_locals.len(),
             3,
             "the local only the storage markers mentioned is gone"
         );
@@ -277,7 +271,7 @@ mod identity_tests {
     fn a_changed_operand_changes_the_hash() {
         let interns = Interns::new();
         let mut changed = plain();
-        changed.blocks[0].statements[0] = assign(2, 1, 2);
+        changed.function_blocks_mut().unwrap()[BlockId(0)].statements[0] = assign(2, 1, 2);
         assert_ne!(
             semantic_hash(&plain(), &interns),
             semantic_hash(&changed, &interns)
@@ -288,7 +282,7 @@ mod identity_tests {
     fn a_changed_terminator_changes_the_hash() {
         let interns = Interns::new();
         let mut changed = plain();
-        changed.blocks[1].terminator = Terminator::Unreachable;
+        changed.function_blocks_mut().unwrap()[BlockId(1)].terminator = Terminator::Unreachable;
         assert_ne!(
             semantic_hash(&plain(), &interns),
             semantic_hash(&changed, &interns)
@@ -314,7 +308,7 @@ mod identity_tests {
                 destination: place(0),
                 target: None,
                 unwind: Unwind::Continue,
-                track_caller: None,
+                track_caller: crate::jir::CallerLocation::None,
                 host: None,
             }),
         };
@@ -507,8 +501,8 @@ mod identity_tests {
         let origins = |body: &Body| OriginTable {
             origins: Vec::new(),
             statements: vec![crate::jir::origin::OriginId(0); body.statement_count()],
-            terminators: vec![crate::jir::origin::OriginId(0); body.blocks.len()],
-            locals: vec![crate::jir::origin::OriginId(0); body.locals.len()],
+            terminators: vec![crate::jir::origin::OriginId(0); body.function_blocks().len()],
+            locals: vec![crate::jir::origin::OriginId(0); body.function_locals().len()],
             item_path: StrId(0),
             root: None,
         };

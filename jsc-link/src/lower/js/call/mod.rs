@@ -36,7 +36,7 @@ mod tests;
 
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::origin::SourceFactId;
+use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::repr::{Op, OpKind, Proj, Root, ValueId};
 use rcgjs_object::jir::semantic::{CallSemantic, Callee, DropGlue, ItemId, StandardOperation};
 use rcgjs_object::jsast::{self, Expr, Stmt};
@@ -194,7 +194,7 @@ impl JsCx<'_> {
         op: &Op,
         callee: &Callee,
         args: &[ValueId],
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
         semantic: &CallSemantic,
     ) -> Res<Option<Lowered>> {
         // Everything host-shaped is W9's, and is recognized before anything asks what the callee
@@ -227,7 +227,7 @@ impl JsCx<'_> {
 
         // Phase 2C: Native ByteStr `core::slice::<impl [u8]>::{starts_with,ends_with}` and inline
         // `core::slice::<impl [T]>::{reverse,revswap}` when optimized.
-        if self.opts.is_optimized() && track_caller.is_none_or(SourceFactId::is_not_tracked) {
+        if self.opts.is_optimized() && !track_caller.is_tracked() {
             if self.bstr_enabled() {
                 if let Some(lowered) = self.lower_bstr_slice_search(op, callee, args)? {
                     return Ok(Some(lowered));
@@ -246,7 +246,7 @@ impl JsCx<'_> {
         op: &Op,
         callee: &Callee,
         args: &[ValueId],
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
         semantic: &CallSemantic,
     ) -> Res<Option<Lowered>> {
         let CallSemantic::Standard(operation) = semantic else {
@@ -347,7 +347,7 @@ impl JsCx<'_> {
         &mut self,
         callee: &Callee,
         args: &[ValueId],
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
         physical: Option<&crate::plan::abi_flat::FlatSig>,
     ) -> Res<(Vec<Expr>, bool)> {
         let slice_positions = physical.map_or_else(Vec::new, |sig| sig.slice_jir_positions());
@@ -637,13 +637,11 @@ impl JsCx<'_> {
         &mut self,
         callee: &Callee,
         args: usize,
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
     ) -> Res<Option<Expr>> {
-        if let Some(fact) = track_caller {
-            if fact.is_not_tracked() {
-                return Ok(None);
-            }
-            if fact.is_forward() {
+        match track_caller {
+            CallerLocation::NotTracked => return Ok(None),
+            CallerLocation::Forward => {
                 if !self.func.sig.abi.caller_location {
                     return Err(decline(
                         OpClass::Call,
@@ -652,13 +650,16 @@ impl JsCx<'_> {
                 }
                 return Ok(Some(jsast::id(CALLER_LOCATION_PARAM)));
             }
-            let Some(fact) = self.interns.source_fact(fact) else {
-                return Err(decline(
-                    OpClass::Call,
-                    "a `#[track_caller]` call whose caller location fact is not in the interns",
-                ));
-            };
-            return Ok(Some(self.caller_location_value(fact)?));
+            CallerLocation::Site(fact) => {
+                let Some(fact) = self.interns.source_fact(fact) else {
+                    return Err(decline(
+                        OpClass::Call,
+                        "a `#[track_caller]` call whose caller location fact is not in the interns",
+                    ));
+                };
+                return Ok(Some(self.caller_location_value(fact)?));
+            }
+            CallerLocation::None => {}
         }
         if !self.func.sig.abi.caller_location {
             return Ok(None);

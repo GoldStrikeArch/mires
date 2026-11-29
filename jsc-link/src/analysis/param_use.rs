@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::jir::repr::{Func, Op, OpKind, Proj, Root, ValueId};
+use crate::jir::repr::{Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use crate::jir::semantic::{Callee, ItemId, UnaryOp};
 use crate::jir::TypeTable;
 
@@ -85,20 +85,20 @@ pub fn summarize(func: &Func, table: &TypeTable, kinds: &[Option<ParamKind>]) ->
 
 /// Where each value is used: the ops that read it, and whether a terminator does.
 struct UseIndex {
-    ops: BTreeMap<ValueId, Vec<(u32, usize)>>,
+    ops: BTreeMap<ValueId, Vec<(RBlockId, usize)>>,
     terminator: BTreeSet<ValueId>,
 }
 
 impl UseIndex {
     fn of(func: &Func) -> UseIndex {
-        let mut ops: BTreeMap<ValueId, Vec<(u32, usize)>> = BTreeMap::new();
+        let mut ops: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
         let mut terminator = BTreeSet::new();
         for block in &func.blocks {
-            for (position, op) in block.ops.iter().enumerate() {
+            for (position, op) in block.all_ops().enumerate() {
                 for v in op.kind.uses() {
                     let sites = ops.entry(v).or_default();
-                    if sites.last() != Some(&(block.id.0, position)) {
-                        sites.push((block.id.0, position));
+                    if sites.last() != Some(&(block.id, position)) {
+                        sites.push((block.id, position));
                     }
                 }
             }
@@ -107,8 +107,10 @@ impl UseIndex {
         UseIndex { ops, terminator }
     }
 
-    fn op<'a>(&self, func: &'a Func, site: (u32, usize)) -> &'a Op {
-        &func.blocks[site.0 as usize].ops[site.1]
+    fn op<'a>(&self, func: &'a Func, site: (RBlockId, usize)) -> &'a Op {
+        func.blocks[site.0]
+            .op(site.1)
+            .expect("UseIndex op index in bounds")
     }
 }
 
@@ -169,7 +171,7 @@ fn summarize_one(
                     Verdict::Object => match op.result {
                         Some(result) => {
                             let aggregate = !matches!(op.kind, OpKind::Deref(_))
-                                || table.needs_clone(func.values[result.0 as usize].ty);
+                                || table.needs_clone(func.values[result].ty);
                             if aggregate {
                                 objects.insert(result);
                             }
@@ -471,7 +473,7 @@ fn view_path(path: &[Proj], through_pointer: bool) -> bool {
 mod tests {
     use super::*;
     use crate::jir::interns::StrId;
-    use crate::jir::origin::OriginId;
+    use crate::jir::origin::{CallerLocation, OriginId};
     use crate::jir::repr::{FuncBuilder, RTerm};
     use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, Signature, TypeId};
     use crate::jir::types::{
@@ -722,7 +724,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![sub],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: crate::jir::semantic::CallSemantic::Ordinary,
                 host: None,
             },

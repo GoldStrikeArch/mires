@@ -403,7 +403,7 @@ fn analyze_reachable_graph(
         item.jir
             .body
             .as_ref()
-            .is_some_and(|body| body.blocks.iter().any(|block| block.cleanup))
+            .is_some_and(|body| body.function_blocks().iter().any(|block| block.cleanup))
     }) {
         let (live, _) = reach(dcx, table, opts);
         reject_cleanup_fallbacks(dcx, table, &live, Some(&lane_run));
@@ -621,7 +621,7 @@ fn reject_cleanup_fallbacks(
         let Some(body) = table.get(name).and_then(|item| item.jir.body.as_ref()) else {
             continue;
         };
-        if !body.blocks.iter().any(|block| block.cleanup) {
+        if !body.function_blocks().iter().any(|block| block.cleanup) {
             continue;
         }
         let outcome = run.and_then(|run| run.outcome(name));
@@ -904,6 +904,7 @@ mod tests {
     #[test]
     fn cleanup_fallback_rejection_uses_final_references_before_text_deduplication() {
         use crate::jir::semantic::*;
+        use rcgjs_object::index_vec::IndexVec;
 
         let mut entry = duplicate("entry", "function entry(){}", None, None);
         let mut cleanup = duplicate("cleanup", "function cleanup(){}", None, None);
@@ -915,20 +916,21 @@ mod tests {
                 },
                 instantiation: 0,
             },
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: true,
+                    statements: vec![],
+                    terminator: Terminator::UnwindResume,
+                }]),
+            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![],
                 result: TypeId(0),
                 abi: Default::default(),
             },
-            locals: vec![],
-            blocks: vec![BasicBlock {
-                id: BlockId(0),
-                cleanup: true,
-                statements: vec![],
-                terminator: Terminator::UnwindResume,
-            }],
         };
         cleanup.jir.body = Some(body);
         let roots = vec![entry.name.clone()];
@@ -1017,8 +1019,6 @@ mod tests {
                     result: ty,
                     abi: Default::default(),
                 },
-                locals: vec![],
-                blocks: vec![],
             };
             let origins = OriginTable {
                 origins: vec![],
@@ -1575,7 +1575,10 @@ mod tests {
                 },
                 instantiation: 0,
             },
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::new(),
+            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![str_ref_ty],
@@ -1584,13 +1587,9 @@ mod tests {
                     parameters: 2,
                     spread: None,
                     caller_location: true,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
             },
-            locals: Vec::new(),
-            blocks: Vec::new(),
         });
 
         let mut table = BTreeMap::from([(JsName::new("tc_exported".to_owned()), tc_item)]);
@@ -1621,8 +1620,10 @@ mod tests {
     #[test]
     fn track_caller_export_disambiguates_core_location_from_user_location_struct() {
         use crate::jir::interns::{Interns, StrId};
+        use crate::jir::origin::CallerLocation;
         use crate::jir::semantic::*;
         use crate::jir::types::*;
+        use rcgjs_object::index_vec::IndexVec;
         use rcgjs_object::item::LinkJir;
 
         let mut interns = Interns::new();
@@ -1789,7 +1790,52 @@ mod tests {
                 },
                 instantiation: 0,
             },
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: IndexVec::from(vec![
+                    Local {
+                        id: LocalId(0),
+                        role: LocalRole::Return,
+                        ty: u32_ty,
+                    },
+                    Local {
+                        id: LocalId(1),
+                        role: LocalRole::Argument,
+                        ty: user_loc_ref_ty,
+                    },
+                    Local {
+                        id: LocalId(2),
+                        role: LocalRole::Temporary,
+                        ty: core_loc_ref_ty,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: TypeId(1),
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        },
+                        callee: Callee::Intrinsic {
+                            name: intrinsic_name,
+                            types: Vec::new(),
+                            fallback: None,
+                        },
+                        arguments: Vec::new(),
+                        destination: Place {
+                            local: LocalId(2),
+                            projection: Vec::new(),
+                            ty: core_loc_ref_ty,
+                        },
+                        target: None,
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                        host: None,
+                    }),
+                }]),
+            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![user_loc_ref_ty],
@@ -1798,55 +1844,9 @@ mod tests {
                     parameters: 2,
                     spread: None,
                     caller_location: true,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
             },
-            locals: vec![
-                Local {
-                    id: LocalId(0),
-                    role: LocalRole::Return,
-                    ty: u32_ty,
-                },
-                Local {
-                    id: LocalId(1),
-                    role: LocalRole::Argument,
-                    ty: user_loc_ref_ty,
-                },
-                Local {
-                    id: LocalId(2),
-                    role: LocalRole::Temporary,
-                    ty: core_loc_ref_ty,
-                },
-            ],
-            blocks: vec![BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: TypeId(1),
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    },
-                    callee: Callee::Intrinsic {
-                        name: intrinsic_name,
-                        types: Vec::new(),
-                        fallback: None,
-                    },
-                    arguments: Vec::new(),
-                    destination: Place {
-                        local: LocalId(2),
-                        projection: Vec::new(),
-                        ty: core_loc_ref_ty,
-                    },
-                    target: None,
-                    unwind: Unwind::Continue,
-                    track_caller: None,
-                    semantic: CallSemantic::Ordinary,
-                    host: None,
-                }),
-            }],
         });
 
         let mut table = BTreeMap::from([(JsName::new("tc_ambig".to_owned()), tc_item)]);

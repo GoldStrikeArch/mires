@@ -5,9 +5,10 @@
 
 use std::collections::BTreeSet;
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::origin::OriginId;
+use rcgjs_object::jir::origin::{CallerLocation, OriginId};
 use rcgjs_object::jir::repr::{
     Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId,
 };
@@ -76,11 +77,12 @@ fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescri
 fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
     let body = Body {
         item: func.item,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+        },
         semantic: BodySemantic::Ordinary,
         signature: func.sig.clone(),
-        locals: Vec::new(),
-        blocks: Vec::new(),
     };
     let summary = ItemSummary {
         key: SemanticKey {
@@ -327,7 +329,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
             },
             function: None,
             args,
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(op),
             host: None,
         },
@@ -348,8 +350,8 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
             abi: AbiSignature::default(),
         },
         params: vec![ValueId(0), ValueId(1), ValueId(2)],
-        cells: Vec::new(),
-        values: vec![
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
             ValueDef {
                 ty: ref_vec_u8,
                 carrier: Carrier::Baseline,
@@ -375,11 +377,11 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 carrier: Carrier::Baseline,
                 origin: OriginId(0),
             },
-        ],
-        blocks: vec![RBlock {
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
             id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
-            ops: vec![
+            plain_ops: vec![
                 std_call(
                     Some(ValueId(3)),
                     StandardOperation::NativeVecWithCapacity,
@@ -406,7 +408,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 ),
             ],
             term: RTerm::Return(None),
-        }],
+        }]),
     };
     let js_u8 = lower_func(&interns, &f_u8, &heap);
     assert!(js_u8.contains("__rt.nv_with_cap_u8("), "{js_u8}");
@@ -434,8 +436,8 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
             abi: AbiSignature::default(),
         },
         params: vec![ValueId(0), ValueId(1), ValueId(2)],
-        cells: Vec::new(),
-        values: vec![
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
             ValueDef {
                 ty: ref_vec_obj,
                 carrier: Carrier::Baseline,
@@ -471,11 +473,11 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 carrier: Carrier::Baseline,
                 origin: OriginId(0),
             },
-        ],
-        blocks: vec![RBlock {
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
             id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
-            ops: vec![
+            plain_ops: vec![
                 Op {
                     result: Some(ValueId(3)),
                     origin: OriginId(0),
@@ -535,7 +537,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 },
             ],
             term: RTerm::Return(Some(ValueId(6))),
-        }],
+        }]),
     };
     let js_packed = lower_func(&interns, &f_obj, &heap);
     assert!(
@@ -566,8 +568,8 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
             abi: AbiSignature::default(),
         },
         params: vec![ValueId(0), ValueId(1), ValueId(2)],
-        cells: Vec::new(),
-        values: vec![
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
             ValueDef {
                 ty: ref_vec_obj,
                 carrier: Carrier::Baseline,
@@ -583,18 +585,18 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
                 carrier: Carrier::Baseline,
                 origin: OriginId(0),
             },
-        ],
-        blocks: vec![RBlock {
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
             id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
-            ops: vec![std_call(
+            plain_ops: vec![std_call(
                 None,
                 StandardOperation::VecResize,
                 vec![ValueId(0), ValueId(1), ValueId(2)],
                 resize_sym,
             )],
             term: RTerm::Return(None),
-        }],
+        }]),
     };
     let js_obj_resize = lower_func(&interns, &f_obj_resize, &heap);
     assert!(
@@ -617,11 +619,12 @@ fn lower_func_bstr(
 ) -> String {
     let body = Body {
         item: func.item,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+        },
         semantic: BodySemantic::Ordinary,
         signature: func.sig.clone(),
-        locals: Vec::new(),
-        blocks: Vec::new(),
     };
     let summary = ItemSummary {
         key: SemanticKey {
@@ -855,7 +858,7 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
             },
             function: None,
             args,
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(op),
             host: None,
         },
@@ -1021,14 +1024,14 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
             abi: AbiSignature::default(),
         },
         params: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)],
-        cells: Vec::new(),
-        values,
-        blocks: vec![RBlock {
+        cells: IndexVec::new(),
+        values: IndexVec::from(values),
+        blocks: IndexVec::from(vec![RBlock {
             id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1), ValueId(2), ValueId(3)],
-            ops,
+            plain_ops: ops,
             term: RTerm::Return(None),
-        }],
+        }]),
     };
     let items = host::ItemIndex::new();
     let js = lower_func_bstr(
@@ -1246,16 +1249,16 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
             abi: AbiSignature::default(),
         },
         params: vec![ValueId(0)],
-        cells: Vec::new(),
-        values: vec![ValueDef {
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![ValueDef {
             ty: slice_ty,
             carrier: Carrier::Baseline,
             origin: OriginId(0),
-        }],
-        blocks: vec![RBlock {
+        }]),
+        blocks: IndexVec::from(vec![RBlock {
             id: RBlockId(0),
             params: vec![ValueId(0)],
-            ops: vec![Op {
+            plain_ops: vec![Op {
                 result: None,
                 origin: OriginId(0),
                 kind: OpKind::Call {
@@ -1265,13 +1268,13 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
                     },
                     function: None,
                     args: vec![ValueId(0)],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
             }],
             term: RTerm::Return(None),
-        }],
+        }]),
     };
 
     let js_u32 = lower_func_bstr(
@@ -1374,8 +1377,8 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
             abi: AbiSignature::default(),
         },
         params: vec![ValueId(0), ValueId(1)],
-        cells: Vec::new(),
-        values: vec![
+        cells: IndexVec::new(),
+        values: IndexVec::from(vec![
             ValueDef {
                 ty: ref_slice_u8_ty,
                 carrier: Carrier::Baseline,
@@ -1401,11 +1404,11 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
                 carrier: Carrier::Baseline,
                 origin: OriginId(0),
             },
-        ],
-        blocks: vec![RBlock {
+        ]),
+        blocks: IndexVec::from(vec![RBlock {
             id: RBlockId(0),
             params: vec![ValueId(0), ValueId(1)],
-            ops: vec![
+            plain_ops: vec![
                 Op {
                     result: Some(ValueId(2)),
                     origin: OriginId(0),
@@ -1431,7 +1434,7 @@ fn phase2c_bstr_slice_search_and_slice_reverse_lowerings() {
                 },
             ],
             term: RTerm::Return(None),
-        }],
+        }]),
     };
     let opts = Opts {
         optimizer: crate::opts::OptimizerMode::On,

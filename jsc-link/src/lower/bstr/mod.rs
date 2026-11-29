@@ -105,11 +105,6 @@ pub fn literal_len_for(literal: &str, bytes: bool) -> usize {
     }
 }
 
-/// The Rust length of a `str` literal printed under the default `js-str=bytes` representation.
-pub fn literal_len(literal: &str) -> usize {
-    literal_len_for(literal, true)
-}
-
 /// A Rust `str` literal under `bytes` mode: the text itself, or its byte string.
 pub fn literal_for(text: &str, bytes: bool) -> Expr {
     if bytes {

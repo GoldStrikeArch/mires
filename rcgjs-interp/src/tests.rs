@@ -2,8 +2,9 @@
 //! against pinned values, the same programs as JIR-R functions evaluated by the representation
 //! interpreter with equal outcomes, and the JIR-R verifier's accept/reject cases.
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::{Interns, StrId};
-use rcgjs_object::jir::origin::OriginId;
+use rcgjs_object::jir::origin::{CallerLocation, OriginId};
 use rcgjs_object::jir::repr::*;
 use rcgjs_object::jir::semantic::*;
 use rcgjs_object::jir::types::*;
@@ -265,8 +266,7 @@ fn signature(arguments: Vec<TypeId>, result: TypeId) -> Signature {
             parameters: arguments.len() as u16,
             spread: None,
             caller_location: false,
-            inline_never: false,
-            ..AbiSignature::default()
+            inline: InlineHint::None,
         },
         arguments,
         result,
@@ -337,11 +337,12 @@ fn body(signature_of: Signature, locals: Vec<Local>, mut blocks: Vec<BasicBlock>
     }
     Body {
         item: item(1),
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::from(locals),
+            blocks: IndexVec::from(blocks),
+        },
         semantic: BodySemantic::Ordinary,
         signature: signature_of,
-        locals,
-        blocks,
     }
 }
 
@@ -411,7 +412,7 @@ fn arith_body() -> Body {
             },
             target: BlockId(1),
             unwind: Unwind::Continue,
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
     );
     let rest = block(
@@ -798,7 +799,7 @@ fn slice_body() -> Body {
             },
             target: BlockId(1),
             unwind: Unwind::Continue,
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
     );
     let read = block(
@@ -921,7 +922,7 @@ fn semantic_traces_calls_and_drops() {
             destination: place(0, Vec::new(), I32),
             target: Some(BlockId(1)),
             unwind: Unwind::Continue,
-            track_caller: None,
+            track_caller: CallerLocation::None,
             host: None,
         }),
     );
@@ -1008,7 +1009,7 @@ fn failed_hooks_remain_in_the_call_trace() {
                     destination: place(0, vec![], I32),
                     target: Some(BlockId(1)),
                     unwind: Unwind::Unreachable,
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 }),
@@ -1027,7 +1028,7 @@ fn failed_hooks_remain_in_the_call_trace() {
             },
             function: None,
             args: vec![arg],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -1221,7 +1222,7 @@ fn arith_func() -> Func {
                 left: a,
                 right: bb,
             },
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         ORIGIN,
     );
@@ -1555,7 +1556,7 @@ fn repr_slice_view_and_moves() {
                 length: len,
                 index: i,
             },
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         ORIGIN,
     );
@@ -1582,7 +1583,7 @@ fn repr_slice_view_and_moves() {
     }
     // A use of the moved-from array is rejected.
     let mut broken = func;
-    broken.blocks[0].ops.push(Op {
+    broken.blocks[RBlockId(0)].plain_ops.push(Op {
         result: None,
         origin: ORIGIN,
         kind: OpKind::Drop {
@@ -1681,13 +1682,13 @@ fn repr_loop_with_block_arguments() {
 
     // A value defined in the loop body does not dominate the exit.
     let mut broken = func.clone();
-    broken.blocks[exit.0 as usize].term = RTerm::Return(Some(acc2));
+    broken.blocks[exit].term = RTerm::Return(Some(acc2));
     let error = broken.verify(&interns.types).unwrap_err();
     assert!(error.message.contains("not dominated"), "{error}");
 
     // The step budget catches an endless loop.
     let mut endless = func;
-    endless.blocks[body_.0 as usize].term = RTerm::Goto(header, vec![acc2, i]);
+    endless.blocks[body_].term = RTerm::Goto(header, vec![acc2, i]);
     let hook = |_: &DirectItemRef, _: Vec<Value>| -> Result<Value, Trap> {
         Err(Trap::Hook(String::new()))
     };
@@ -1725,14 +1726,14 @@ fn repr_verifier_rejects_broken_functions() {
     };
 
     expect(
-        &|f| f.values[0].carrier = Carrier::NativeVec,
+        &|f| f.values[ValueId(0)].carrier = Carrier::NativeVec,
         "no committed plan allows",
     );
     // The same function verifies once a plan says it committed that carrier, which is the one
     // door a non-baseline carrier comes through.
     {
         let mut func = good.clone();
-        func.values[0].carrier = Carrier::NativeVec;
+        func.values[ValueId(0)].carrier = Carrier::NativeVec;
         func.verify_carriers(table, CarrierPolicy::BASELINE.with(Carrier::NativeVec))
             .unwrap();
     }
@@ -1743,9 +1744,9 @@ fn repr_verifier_rejects_broken_functions() {
     // default arm produces; both are `i32`, which is what a carrier conversion keeps.
     let convert = |from, to, operand, result| {
         move |f: &mut Func| {
-            f.values[1].carrier = operand;
-            f.values[4].carrier = result;
-            f.blocks[2].ops[0].kind = OpKind::Convert {
+            f.values[ValueId(1)].carrier = operand;
+            f.values[ValueId(4)].carrier = result;
+            f.blocks[RBlockId(2)].plain_ops[0].kind = OpKind::Convert {
                 v: ValueId(1),
                 from,
                 to,
@@ -1796,7 +1797,7 @@ fn repr_verifier_rejects_broken_functions() {
         "passes v4 as HostString to v2 as Baseline",
     );
     with_policy(
-        &|f| f.values[2].carrier = Carrier::HostString,
+        &|f| f.values[ValueId(2)].carrier = Carrier::HostString,
         "as Baseline to v2 as HostString",
     );
     {
@@ -1807,13 +1808,12 @@ fn repr_verifier_rejects_broken_functions() {
             Carrier::Baseline,
             Carrier::HostString,
         )(&mut func);
-        let restored = ValueId(func.values.len() as u32);
-        func.values.push(ValueDef {
+        let restored = func.values.push(ValueDef {
             ty: I32,
             carrier: Carrier::Baseline,
             origin: ORIGIN,
         });
-        func.blocks[2].ops.push(Op {
+        func.blocks[RBlockId(2)].plain_ops.push(Op {
             result: Some(restored),
             origin: ORIGIN,
             kind: OpKind::Convert {
@@ -1822,21 +1822,21 @@ fn repr_verifier_rejects_broken_functions() {
                 to: Carrier::Baseline,
             },
         });
-        func.blocks[2].term = RTerm::Goto(RBlockId(3), vec![restored]);
+        func.blocks[RBlockId(2)].term = RTerm::Goto(RBlockId(3), vec![restored]);
         func.verify_carriers(table, policy).unwrap();
     }
     expect(&|f| f.params.clear(), "entry block parameters");
     expect(
-        &|f| f.blocks[1].term = RTerm::Goto(RBlockId(3), Vec::new()),
+        &|f| f.blocks[RBlockId(1)].term = RTerm::Goto(RBlockId(3), Vec::new()),
         "passes 0 arguments to 1",
     );
     expect(
-        &|f| f.blocks[1].term = RTerm::Goto(RBlockId(9), Vec::new()),
+        &|f| f.blocks[RBlockId(1)].term = RTerm::Goto(RBlockId(9), Vec::new()),
         "missing block",
     );
     expect(
         &|f| {
-            if let RTerm::Switch { cases, .. } = &mut f.blocks[0].term {
+            if let RTerm::Switch { cases, .. } = &mut f.blocks[RBlockId(0)].term {
                 cases.push((1, RBlockId(2), Vec::new()));
             }
         },
@@ -1844,7 +1844,7 @@ fn repr_verifier_rejects_broken_functions() {
     );
     expect(
         &|f| {
-            if let RTerm::Switch { scrut_ty, .. } = &mut f.blocks[0].term {
+            if let RTerm::Switch { scrut_ty, .. } = &mut f.blocks[RBlockId(0)].term {
                 *scrut_ty = BOOL;
             }
         },
@@ -1853,47 +1853,45 @@ fn repr_verifier_rejects_broken_functions() {
     // A second definition of an existing value.
     expect(
         &|f| {
-            let existing = f.blocks[1].ops[0].result;
-            f.blocks[2].ops[0].result = existing;
+            let existing = f.blocks[RBlockId(1)].plain_ops[0].result;
+            f.blocks[RBlockId(2)].plain_ops[0].result = existing;
         },
         "defined twice",
     );
     // A block argument of the wrong type.
     expect(
         &|f| {
-            let bad = f.values.len() as u32;
-            f.values.push(ValueDef {
+            let bad = f.values.push(ValueDef {
                 ty: BOOL,
                 carrier: Carrier::Baseline,
                 origin: ORIGIN,
             });
-            f.blocks[2].ops.push(Op {
-                result: Some(ValueId(bad)),
+            f.blocks[RBlockId(2)].plain_ops.push(Op {
+                result: Some(bad),
                 origin: ORIGIN,
                 kind: OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
             });
-            f.blocks[2].term = RTerm::Goto(RBlockId(3), vec![ValueId(bad)]);
+            f.blocks[RBlockId(2)].term = RTerm::Goto(RBlockId(3), vec![bad]);
         },
         "block argument",
     );
     // A cell used before its alloc.
     expect(
         &|f| {
-            f.cells.push(CellDef {
+            let cell = f.cells.push(CellDef {
                 ty: I32,
                 boxed: true,
                 origin: ORIGIN,
             });
-            let v = f.values.len() as u32;
-            f.values.push(ValueDef {
+            let v = f.values.push(ValueDef {
                 ty: I32,
                 carrier: Carrier::Baseline,
                 origin: ORIGIN,
             });
-            f.blocks[0].ops.push(Op {
-                result: Some(ValueId(v)),
+            f.blocks[RBlockId(0)].plain_ops.push(Op {
+                result: Some(v),
                 origin: ORIGIN,
-                kind: OpKind::CellLoad(CellId(0)),
+                kind: OpKind::CellLoad(cell),
             });
         },
         "before being allocated",
@@ -1901,14 +1899,13 @@ fn repr_verifier_rejects_broken_functions() {
     // A borrow of a direct SSA value.
     expect(
         &|f| {
-            let v = f.values.len() as u32;
-            f.values.push(ValueDef {
+            let v = f.values.push(ValueDef {
                 ty: REF_I32,
                 carrier: Carrier::Baseline,
                 origin: ORIGIN,
             });
-            f.blocks[1].ops.push(Op {
-                result: Some(ValueId(v)),
+            f.blocks[RBlockId(1)].plain_ops.push(Op {
+                result: Some(v),
                 origin: ORIGIN,
                 kind: OpKind::BorrowView {
                     root: Root::Value(ValueId(1)),
@@ -1922,7 +1919,7 @@ fn repr_verifier_rejects_broken_functions() {
     // An intrinsic through Call.
     expect(
         &|f| {
-            f.blocks[1].ops.push(Op {
+            f.blocks[RBlockId(1)].plain_ops.push(Op {
                 result: None,
                 origin: ORIGIN,
                 kind: OpKind::Call {
@@ -1933,7 +1930,7 @@ fn repr_verifier_rejects_broken_functions() {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -1942,10 +1939,13 @@ fn repr_verifier_rejects_broken_functions() {
         "Callee::Intrinsic",
     );
     // A value op without a result.
-    expect(&|f| f.blocks[1].ops[0].result = None, "must define a value");
+    expect(
+        &|f| f.blocks[RBlockId(1)].plain_ops[0].result = None,
+        "must define a value",
+    );
     // Return type disagreement.
     expect(
-        &|f| f.blocks[3].term = RTerm::Return(Some(ValueId(0))),
+        &|f| f.blocks[RBlockId(3)].term = RTerm::Return(Some(ValueId(0))),
         "return",
     );
 }
@@ -1974,11 +1974,11 @@ fn repr_copy_and_move_preserve_carriers() {
             let result = builder.op(FuncBuilder::ENTRY, op, REF_SLICE, ORIGIN);
             builder.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(result)));
             let mut func = builder.finish();
-            func.values[source.0 as usize].carrier = carrier;
-            func.values[result.0 as usize].carrier = carrier;
+            func.values[source].carrier = carrier;
+            func.values[result].carrier = carrier;
             func.verify_carriers(&interns.types, policy).unwrap();
 
-            func.values[result.0 as usize].carrier = if carrier == Carrier::Baseline {
+            func.values[result].carrier = if carrier == Carrier::Baseline {
                 Carrier::SliceView
             } else {
                 Carrier::Baseline
@@ -2005,7 +2005,7 @@ fn repr_direct_callees_share_heap_budget_and_failures() {
                 },
                 function: None,
                 args: vec![arg],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2073,7 +2073,7 @@ fn repr_direct_callees_share_heap_budget_and_failures() {
     );
 
     let mut throwing = callee.clone();
-    throwing.blocks[0].term = RTerm::Throw(None);
+    throwing.blocks[RBlockId(0)].term = RTerm::Throw(None);
     let callees = BTreeMap::from([(name, &throwing)]);
     let mut interpreter =
         ReprInterpreter::new(&caller, &interns.types, &interns, &hooks, &mut heap)
@@ -2187,7 +2187,7 @@ fn repr_direct_calls_resume_loop_parameters_and_void_calls() {
         },
         function: None,
         args: vec![counter],
-        track_caller: None,
+        track_caller: CallerLocation::None,
         semantic: CallSemantic::Ordinary,
         host: None,
     };
@@ -2289,4 +2289,40 @@ fn repr_rejects_move_of_loop_invariant_outer_value_across_backedge() {
     let error = func.verify(&interns.types).unwrap_err();
     assert_eq!(error.kind, rcgjs_object::jir::VerifyErrorKind::UseAfterMove);
     assert!(error.message.contains("after being moved"), "{error}");
+}
+
+#[test]
+fn repr_invoke_verifies_and_declines_interpretation() {
+    let mut interns = world();
+    let name = interns.intern_str("may_throw");
+    let mut b = FuncBuilder::new(item(1), signature(vec![I32], I32));
+    let arg = b.param(I32, ORIGIN);
+    let normal = b.block();
+    let unwind = b.block();
+    let result = b.invoke_op(
+        FuncBuilder::ENTRY,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: item(2),
+                link_name: name,
+            },
+            function: None,
+            args: vec![arg],
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        I32,
+        ORIGIN,
+        (normal, Vec::new()),
+        (unwind, Vec::new()),
+    );
+    b.terminate(normal, RTerm::Return(Some(result)));
+    b.terminate(unwind, RTerm::Throw(None));
+    let func = b.finish();
+    func.verify(&interns.types).unwrap();
+    assert_eq!(
+        no_calls_func(&interns, &func, vec![i32_value(1)]).ret,
+        Err(Trap::Unsupported("exceptional call execution"))
+    );
 }

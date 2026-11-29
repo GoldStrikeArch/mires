@@ -95,7 +95,7 @@ fn build_cfg(
     let mut blocks: Vec<Block<BlockPayload, RScrut>> = Vec::with_capacity(n);
     let mut splits: Vec<Block<BlockPayload, RScrut>> = Vec::new();
     for block in &func.blocks {
-        let ops: Vec<OpRef> = (0..block.ops.len())
+        let ops: Vec<OpRef> = (0..block.op_count())
             .map(|index| OpRef {
                 block: block.id,
                 index: index as u32,
@@ -186,7 +186,7 @@ fn build_cfg(
                     )
                 }
             }
-            RTerm::Invoke { normal, unwind } => {
+            RTerm::Invoke { normal, unwind, .. } => {
                 let mut targets = Vec::with_capacity(2);
                 for (target, _) in [normal, unwind] {
                     if has_copies(*target) {

@@ -407,7 +407,7 @@ fn user_reachable_excluding_maps(
         // Also follow direct calls / drop glues spliced in by pre-B1 inlining.
         if let (Some(Ok(func)), Some(interns)) = (funcs.get(&name), item.jir.interns()) {
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     let direct_name = match &op.kind {
                         OpKind::Call {
                             callee: Callee::Direct { link_name, .. },
@@ -507,7 +507,7 @@ fn audit_reachable_items(
                         .arguments
                         .iter()
                         .chain(std::iter::once(&body.signature.result))
-                        .chain(body.locals.iter().map(|l| &l.ty))
+                        .chain(body.function_locals().iter().map(|l| &l.ty))
                     {
                         collect_contained_candidates(
                             types,
@@ -535,10 +535,10 @@ fn audit_func(
     box_internal: bool,
     audit: &mut TypeAudit,
 ) {
-    let val_ty = |v: rcgjs_object::jir::repr::ValueId| func.values.get(v.0 as usize).map(|d| d.ty);
+    let val_ty = |v: rcgjs_object::jir::repr::ValueId| func.values.get(v).map(|d| d.ty);
     let mut def_map: Vec<Option<&OpKind>> = vec![None; func.values.len()];
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let Some(res) = op.result {
                 if let Some(slot) = def_map.get_mut(res.0 as usize) {
                     *slot = Some(&op.kind);
@@ -564,7 +564,7 @@ fn audit_func(
     };
 
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let res_ty = op.result.and_then(val_ty);
             match &op.kind {
                 OpKind::Const(tree) => {

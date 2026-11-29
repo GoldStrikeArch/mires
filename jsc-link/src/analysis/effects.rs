@@ -318,7 +318,7 @@ impl<'a> Cx<'a> {
                 return true;
             }
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     match &op.kind {
                         OpKind::Const(tree)
                             if op_const_has_fn_ptr(
@@ -577,7 +577,7 @@ fn compute_local_ptrs(func: &Func) -> Vec<bool> {
     loop {
         let mut changed = false;
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(result) = op.result else {
                     continue;
                 };
@@ -601,7 +601,7 @@ fn compute_local_ptrs(func: &Func) -> Vec<bool> {
                 changed |= join(&mut locals[result.0 as usize], incoming);
             }
             for (target, args) in block.term.edges() {
-                for (param, arg) in func.blocks[target.0 as usize].params.iter().zip(args) {
+                for (param, arg) in func.blocks[target].params.iter().zip(args) {
                     let incoming = locals[arg.0 as usize];
                     changed |= join(&mut locals[param.0 as usize], incoming);
                 }
@@ -639,7 +639,7 @@ fn summarize(
         summary: Summary::bottom(),
     };
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             facts.op(&scan, op);
         }
         facts.term(&block.term);
@@ -830,7 +830,7 @@ mod tests {
     use super::*;
     use crate::descriptor::{Fact as DFact, ReturnKind, RootSpec, Shape, Slot as DSlot, SlotFacts};
     use crate::jir::interns::{BytesId, StrId};
-    use crate::jir::origin::OriginId;
+    use crate::jir::origin::{CallerLocation, OriginId};
     use crate::jir::repr::{FuncBuilder, OpKind, RTerm};
     use crate::jir::semantic::{
         AbiSignature, CastKind, ConstTree, DefinitionId, DirectItemRef, GlobalReference, Signature,
@@ -868,7 +868,7 @@ mod tests {
             },
             function: None,
             args,
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic,
             host: None,
         }
@@ -1145,7 +1145,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![p],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Host,
                     host: Some(HostPayload::Extern(bytes)),
                 },
@@ -1307,7 +1307,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Host,
                     host: None,
                 },
@@ -1586,7 +1586,7 @@ mod tests {
                 },
                 function: Some(fp),
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -1698,7 +1698,7 @@ mod tests {
                 },
                 function: Some(from_static),
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -1814,7 +1814,7 @@ mod tests {
                     },
                     function: Some(reified),
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -2057,7 +2057,7 @@ mod corpus {
     use crate::item::JsName;
     use crate::jir::interns::{Interns, StrId};
     use crate::jir::repr::Func;
-    use crate::jir::semantic::{BodyKind, DirectItemRef};
+    use crate::jir::semantic::DirectItemRef;
     use crate::jir::types::{TypeKind, TypeTable};
     use crate::lower::ssa;
     use rcgjs_interp::{Heap, HeapId, Hooks, Location, ReprInterpreter, Trap, Value};
@@ -2216,7 +2216,7 @@ mod corpus {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !matches!(body.kind, BodyKind::Function) {
+            if !body.kind.is_function() {
                 continue;
             }
             bodies.push((item.key.link_name.clone(), body, origins));
@@ -2431,10 +2431,10 @@ mod corpus {
 
     #[test]
     fn direct_call_results_are_independent_of_checked_summaries() {
-        use crate::jir::origin::OriginId;
+        use crate::jir::origin::{CallerLocation, OriginId};
         use crate::jir::repr::{FuncBuilder, Op, OpKind, RAssertMessage, RTerm};
         use crate::jir::semantic::{
-            AbiSignature, CallSemantic, Callee, DefinitionId, ItemId, Signature,
+            AbiSignature, CallSemantic, Callee, DefinitionId, InlineHint, ItemId, Signature,
         };
         use crate::jir::types::{
             JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeId, TypeMeta,
@@ -2482,9 +2482,7 @@ mod corpus {
                 parameters: arguments as u16,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
-                inline_hint: false,
-                inline_always: false,
+                inline: InlineHint::None,
             },
         };
         let item = |local_hash| ItemId {
@@ -2510,7 +2508,7 @@ mod corpus {
                 },
                 function: None,
                 args: vec![arg],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2563,7 +2561,7 @@ mod corpus {
                 },
                 function: None,
                 args: vec![pointer, value],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2589,17 +2587,18 @@ mod corpus {
                 "unsupported-before-write",
             ] {
                 let mut callee = writing_callee.clone();
+                let entry = FuncBuilder::ENTRY;
                 if !writes {
-                    callee.blocks[0].ops.clear();
+                    callee.blocks[entry].plain_ops.clear();
                     callee.values.pop();
                 }
                 if write == "same" {
-                    callee.blocks[0].ops[1].kind = OpKind::StoreThrough {
+                    callee.blocks[entry].plain_ops[1].kind = OpKind::StoreThrough {
                         ptr: callee.params[0],
                         v: saved,
                     };
                 } else if write == "restore" {
-                    callee.blocks[0].ops.push(Op {
+                    callee.blocks[entry].plain_ops.push(Op {
                         result: None,
                         origin,
                         kind: OpKind::StoreThrough {
@@ -2609,26 +2608,26 @@ mod corpus {
                     });
                 }
                 if exit == "throw" {
-                    callee.blocks[0].term = RTerm::Throw(None);
+                    callee.blocks[entry].term = RTerm::Throw(None);
                 } else if exit == "assert" {
-                    callee.blocks[0].ops.push(Op {
+                    callee.blocks[entry].plain_ops.push(Op {
                         result: None,
                         origin,
                         kind: OpKind::Assert {
                             cond: callee.params[1],
                             expected: false,
                             msg: RAssertMessage::NullPointer,
-                            track_caller: None,
+                            track_caller: CallerLocation::None,
                         },
                     });
                 } else if exit == "unsupported" {
-                    callee.blocks[0].ops.push(Op {
+                    callee.blocks[entry].plain_ops.push(Op {
                         result: None,
                         origin,
                         kind: OpKind::Zombie(name),
                     });
                 } else if exit == "unsupported-before-write" {
-                    callee.blocks[0].ops.insert(
+                    callee.blocks[entry].plain_ops.insert(
                         0,
                         Op {
                             result: None,
@@ -2637,7 +2636,7 @@ mod corpus {
                         },
                     );
                 } else if exit == "hook" {
-                    callee.blocks[0].ops.push(Op {
+                    callee.blocks[entry].plain_ops.push(Op {
                         result: None,
                         origin,
                         kind: OpKind::Call {
@@ -2647,13 +2646,14 @@ mod corpus {
                             },
                             function: None,
                             args: vec![],
-                            track_caller: None,
+                            track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
                             host: None,
                         },
                     });
                 } else if exit == "steps" {
-                    callee.blocks[0].term = RTerm::Goto(FuncBuilder::ENTRY, callee.params.clone());
+                    callee.blocks[entry].term =
+                        RTerm::Goto(FuncBuilder::ENTRY, callee.params.clone());
                 }
                 callee.verify(&interns.types).unwrap();
                 let callees = BTreeMap::from([(name, &callee)]);

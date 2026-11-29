@@ -45,7 +45,7 @@ use crate::jir::codec::{self, Codec, CodecError};
 use crate::jir::hash::{Hash128, HashAlgorithm};
 use crate::jir::interns::Interns;
 use crate::jir::origin::OriginTable;
-use crate::jir::semantic::{Body, BodyKind};
+use crate::jir::semantic::Body;
 use crate::jir::summary::{self, Availability, ItemClass, ItemSummary, SemanticKey};
 use crate::jir::JIR_SCHEMA;
 
@@ -492,7 +492,7 @@ impl Writer {
             });
             self.origin_bytes.extend_from_slice(&origin_packed);
 
-            if matches!(body.kind, BodyKind::Function) {
+            if body.kind.is_function() {
                 abi = Some(body.signature.abi);
             }
             class = ItemClass::of(body, &self.interns.types);
@@ -1046,7 +1046,15 @@ mod tests {
         }
         Body {
             item: item(n),
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: crate::index_vec::IndexVec::from(locals),
+                blocks: crate::index_vec::IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements,
+                    terminator: Terminator::Return,
+                }]),
+            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![I32],
@@ -1055,17 +1063,9 @@ mod tests {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
                     ..AbiSignature::default()
                 },
             },
-            locals,
-            blocks: vec![BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements,
-                terminator: Terminator::Return,
-            }],
         }
     }
 
@@ -1080,8 +1080,8 @@ mod tests {
         OriginTable {
             origins: vec![origin],
             statements: vec![OriginId(0); body.statement_count()],
-            terminators: vec![OriginId(0); body.blocks.len()],
-            locals: vec![OriginId(0); body.locals.len()],
+            terminators: vec![OriginId(0); body.function_blocks().len()],
+            locals: vec![OriginId(0); body.function_locals().len()],
             item_path: path,
             root: None,
         }
@@ -1200,7 +1200,6 @@ mod tests {
                 parameters: 1,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
                 ..AbiSignature::default()
             })
         );
@@ -1208,7 +1207,7 @@ mod tests {
         for (summary, expected) in object.summaries.iter().zip(&bodies) {
             let (body, origins) = object.decode_verified(summary).unwrap().unwrap();
             assert_eq!(&body, expected);
-            assert_eq!(origins.locals.len(), body.locals.len());
+            assert_eq!(origins.locals.len(), body.function_locals().len());
             let physical = summary.physical.as_ref().expect("a function summary");
             assert_eq!(
                 physical.validate(
@@ -1320,7 +1319,7 @@ mod tests {
         assert_eq!(ItemClass::empty().to_string(), "-");
 
         let mut with_call = plain.clone();
-        with_call.blocks[0].terminator = Terminator::Call(Call {
+        with_call.function_blocks_mut().unwrap()[BlockId(0)].terminator = Terminator::Call(Call {
             function: Operand {
                 ty: UNIT,
                 kind: OperandKind::Constant(Constant::ZeroSized),
@@ -1334,7 +1333,7 @@ mod tests {
             destination: place(0, I32),
             target: None,
             unwind: Unwind::Cleanup(BlockId(0)),
-            track_caller: None,
+            track_caller: crate::jir::CallerLocation::None,
             host: None,
         });
         assert_eq!(
@@ -1347,8 +1346,6 @@ mod tests {
             init: ConstTree::Unit,
             mutable: false,
         };
-        static_body.locals.clear();
-        static_body.blocks.clear();
         assert_eq!(
             ItemClass::of(&static_body, &interns.types),
             ItemClass::STATIC

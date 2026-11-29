@@ -102,19 +102,19 @@ impl VecLenTracker {
         let mut cell_store_val: BTreeMap<CellId, Option<ValueId>> = BTreeMap::new();
         let mut cell_len_mutated: BTreeSet<CellId> = BTreeSet::new();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::BorrowView {
                         root: Root::Cell(c),
                         path,
                         ..
-                    } if is_global_vec_ty(table, func.cells[c.0 as usize].ty) => {
+                    } if is_global_vec_ty(table, func.cells[*c].ty) => {
                         if path.is_empty() {
                             if let Some(res) = op.result {
                                 cell_borrows.insert(res, *c);
                             }
                         } else if !interns.is_some_and(|i| {
-                            matches!(path.as_slice(), [Proj::Field { field, .. }] if is_vec_len_field(table, i, func.cells[c.0 as usize].ty, *field))
+                            matches!(path.as_slice(), [Proj::Field { field, .. }] if is_vec_len_field(table, i, func.cells[*c].ty, *field))
                         }) {
                             cell_len_mutated.insert(*c);
                         }
@@ -122,11 +122,11 @@ impl VecLenTracker {
                     OpKind::RawView {
                         root: Root::Cell(c),
                         ..
-                    } if is_global_vec_ty(table, func.cells[c.0 as usize].ty) => {
+                    } if is_global_vec_ty(table, func.cells[*c].ty) => {
                         cell_len_mutated.insert(*c);
                     }
                     OpKind::CellStore { cell, v }
-                        if is_global_vec_ty(table, func.cells[cell.0 as usize].ty) =>
+                        if is_global_vec_ty(table, func.cells[*cell].ty) =>
                     {
                         cell_store_val
                             .entry(*cell)
@@ -143,7 +143,7 @@ impl VecLenTracker {
         // Propagate `cell_borrows` through `Copy`/`Move`/whole-ref reborrows so copying `&v` or
         // `&mut v` doesn't falsely taint `v` as length-mutated.
         for &b in &doms.rpo {
-            for op in &func.blocks[b.0 as usize].ops {
+            for op in func.blocks[b].all_ops() {
                 let Some(res) = op.result else { continue };
                 match &op.kind {
                     OpKind::Copy(s) | OpKind::Move(s) => {
@@ -167,13 +167,13 @@ impl VecLenTracker {
         // Any call/op on a borrow of a `Vec` cell other than length-preserving ops or immutable
         // `&Vec<T>` calls marks it length-mutated.
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::Call { semantic, args, .. } => {
                         for &a in args {
                             if let Some(&cid) = cell_borrows.get(&a) {
                                 if !is_vec_len_preserving_call(*semantic)
-                                    && !is_immut_ref_ty(table, func.values[a.0 as usize].ty)
+                                    && !is_immut_ref_ty(table, func.values[a].ty)
                                 {
                                     cell_len_mutated.insert(cid);
                                 }
@@ -213,7 +213,7 @@ impl VecLenTracker {
     ) -> BTreeMap<ValueId, VecRootKey> {
         let mut val_vec_root: BTreeMap<ValueId, VecRootKey> = BTreeMap::new();
         for (pi, &pv) in func.params.iter().enumerate() {
-            let pty = func.values[pv.0 as usize].ty;
+            let pty = func.values[pv].ty;
             if is_global_vec_ty(table, pty)
                 || table
                     .pointee(pty)
@@ -226,12 +226,12 @@ impl VecLenTracker {
             val_vec_root.insert(bv, VecRootKey::Cell(cid));
         }
         for &b in &doms.rpo {
-            for &param in &func.blocks[b.0 as usize].params {
-                if b.0 != 0 && is_global_vec_ty(table, func.values[param.0 as usize].ty) {
+            for &param in &func.blocks[b].params {
+                if b.0 != 0 && is_global_vec_ty(table, func.values[param].ty) {
                     val_vec_root.insert(param, VecRootKey::Value(param));
                 }
             }
-            for op in &func.blocks[b.0 as usize].ops {
+            for op in func.blocks[b].all_ops() {
                 let Some(res) = op.result else { continue };
                 match &op.kind {
                     OpKind::Copy(s) | OpKind::Move(s) => {
@@ -239,12 +239,10 @@ impl VecLenTracker {
                             val_vec_root.insert(res, rk);
                         }
                     }
-                    OpKind::CellLoad(c) if is_global_vec_ty(table, func.cells[c.0 as usize].ty) => {
+                    OpKind::CellLoad(c) if is_global_vec_ty(table, func.cells[*c].ty) => {
                         val_vec_root.insert(res, VecRootKey::Cell(*c));
                     }
-                    OpKind::Call { .. }
-                        if is_global_vec_ty(table, func.values[res.0 as usize].ty) =>
-                    {
+                    OpKind::Call { .. } if is_global_vec_ty(table, func.values[res].ty) => {
                         val_vec_root.insert(res, VecRootKey::Value(res));
                     }
                     OpKind::BorrowView { root, path, .. } => match (root, path.as_slice()) {
@@ -288,13 +286,13 @@ impl VecLenTracker {
             .map(VecRootKey::Cell)
             .collect();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::Call { semantic, args, .. } => {
                         if !is_vec_len_preserving_call(*semantic) {
                             for &a in args {
                                 if let Some(&rk) = val_vec_root.get(&a) {
-                                    if !is_immut_ref_ty(table, func.values[a.0 as usize].ty) {
+                                    if !is_immut_ref_ty(table, func.values[a].ty) {
                                         root_len_mutated.insert(rk);
                                     }
                                 }
@@ -302,7 +300,7 @@ impl VecLenTracker {
                             // Any opaque call taking `&mut Holder` could mutate `Holder`'s vec fields.
                             if !matches!(semantic, CallSemantic::Standard(_)) {
                                 for &a in args {
-                                    let aty = func.values[a.0 as usize].ty;
+                                    let aty = func.values[a].ty;
                                     if matches!(
                                         table.get(table.peeled(aty)).map(|d| &d.kind),
                                         Some(TypeKind::Reference { mutable: true, .. })
@@ -563,7 +561,7 @@ impl Analysis {
             // to prevent expression duplication in the printer; range proofs still need to see
             // through it (notably a `SliceView` handed to a bounds-check block).
             if block.0 != 0 {
-                for (position, param) in func.blocks[block.0 as usize].params.iter().enumerate() {
+                for (position, param) in func.blocks[block].params.iter().enumerate() {
                     let mut representative: Option<ValueId> = None;
                     let mut equal = true;
                     for args in &incoming[block.0 as usize] {
@@ -592,7 +590,7 @@ impl Analysis {
                 }
             }
 
-            for op in &func.blocks[block.0 as usize].ops {
+            for op in func.blocks[block].all_ops() {
                 // Track `CellStore` exact lengths for unmutated local `Vec` cells, and invalidate
                 // `block_root_len` on any length-mutating op!
                 match &op.kind {
@@ -607,12 +605,12 @@ impl Analysis {
                         if matches!(
                             &op.kind,
                             OpKind::SetField { base, .. }
-                                if is_global_vec_ty(table, func.values[base.0 as usize].ty)
+                                if is_global_vec_ty(table, func.values[*base].ty)
                         ) || matches!(
                             &op.kind,
                             OpKind::StoreThrough { ptr, .. }
                                 if table
-                                    .pointee(func.values[ptr.0 as usize].ty)
+                                    .pointee(func.values[*ptr].ty)
                                     .is_some_and(|pt| is_global_vec_ty(table, pt))
                         ) =>
                     {
@@ -624,7 +622,7 @@ impl Analysis {
                 let Some(result) = op.result else {
                     continue;
                 };
-                let ty = func.values[result.0 as usize].ty;
+                let ty = func.values[result].ty;
                 let key = match &op.kind {
                     OpKind::Copy(v) | OpKind::Move(v) => {
                         let cv = self.canon(*v);
@@ -676,7 +674,7 @@ impl Analysis {
                     }
                     OpKind::Field { base, field, .. }
                         if interns.is_some_and(|i| {
-                            let bty = func.values[base.0 as usize].ty;
+                            let bty = func.values[*base].ty;
                             is_direct_global_vec_ty(table, bty)
                                 && is_vec_len_field(table, i, bty, *field)
                         }) =>
@@ -695,25 +693,23 @@ impl Analysis {
                             {
                                 let vec_rk = match (root, path.as_slice()) {
                                     (Root::Cell(c), [Proj::Field { field, .. }])
-                                        if is_direct_global_vec_ty(
-                                            table,
-                                            func.cells[c.0 as usize].ty,
-                                        ) && is_vec_len_field(
-                                            table,
-                                            i,
-                                            func.cells[c.0 as usize].ty,
-                                            *field,
-                                        ) =>
+                                        if is_direct_global_vec_ty(table, func.cells[*c].ty)
+                                            && is_vec_len_field(
+                                                table,
+                                                i,
+                                                func.cells[*c].ty,
+                                                *field,
+                                            ) =>
                                     {
                                         Some(VecRootKey::Cell(*c))
                                     }
                                     (Root::Value(v), [Proj::Deref, Proj::Field { field, .. }])
-                                        if table
-                                            .pointee(func.values[v.0 as usize].ty)
-                                            .is_some_and(|pt| {
+                                        if table.pointee(func.values[*v].ty).is_some_and(
+                                            |pt| {
                                                 is_direct_global_vec_ty(table, pt)
                                                     && is_vec_len_field(table, i, pt, *field)
-                                            }) =>
+                                            },
+                                        ) =>
                                     {
                                         tracker.val_vec_root.get(v).copied()
                                     }
@@ -826,7 +822,7 @@ impl Analysis {
                 tracker.vec_const_len.insert(result, 0);
             }
             CallSemantic::Standard(StandardOperation::NativeVecFromArray) if !args.is_empty() => {
-                let aty = table.peeled(func.values[args[0].0 as usize].ty);
+                let aty = table.peeled(func.values[args[0]].ty);
                 if let Some(TypeKind::Array { length, .. }) = table.get(aty).map(|d| &d.kind) {
                     tracker.vec_const_len.insert(result, u128::from(*length));
                 }
@@ -1006,13 +1002,13 @@ impl Analysis {
                 if block.0 == 0 {
                     continue;
                 }
-                let params = &func.blocks[block.0 as usize].params;
+                let params = &func.blocks[block].params;
                 let edges = &incoming[block.0 as usize];
                 if params.len() < 2 || edges.is_empty() {
                     continue;
                 }
                 for (sj, &p_slice) in params.iter().enumerate() {
-                    if !is_slice_pointer(table, func.values[p_slice.0 as usize].ty)
+                    if !is_slice_pointer(table, func.values[p_slice].ty)
                         || tracker.vec_dyn_len.contains_key(&p_slice)
                     {
                         continue;
@@ -1056,7 +1052,7 @@ impl Analysis {
                 // Propagate newly discovered lockstep slice lengths to copies, reborrows, and
                 // `PtrMetadata` ops in RPO.
                 for &block in &self.doms.rpo.clone() {
-                    for op in &func.blocks[block.0 as usize].ops {
+                    for op in func.blocks[block].all_ops() {
                         let Some(res) = op.result else { continue };
                         match &op.kind {
                             OpKind::Copy(v) | OpKind::Move(v) => {
@@ -1070,7 +1066,7 @@ impl Analysis {
                                 path,
                                 ..
                             } if matches!(path.as_slice(), [Proj::Deref])
-                                && is_slice_pointer(table, func.values[res.0 as usize].ty) =>
+                                && is_slice_pointer(table, func.values[res].ty) =>
                             {
                                 let cv = self.canon(*v);
                                 if let Some(dl) = tracker.dyn_len(*v, cv) {

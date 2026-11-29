@@ -23,7 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{Func, OpKind};
+use crate::jir::origin::CallerLocation;
+use crate::jir::repr::{Func, OpKind, RBlockId};
 use crate::jir::semantic::{Callee, ConstTree, GlobalReference, ItemId, TypeId, VtableEntry};
 use crate::jir::types::TypeKind;
 use crate::jir::BodyKind;
@@ -48,7 +49,7 @@ pub struct DevirtStats {
 
 /// One planned rewrite: the site and the direct callee that replaces its dispatch.
 struct Rewrite {
-    block: usize,
+    block: RBlockId,
     op: usize,
     item: ItemId,
     link_name: StrId,
@@ -83,7 +84,9 @@ pub fn run(
             |rewritten| {
                 let mut applied_count = 0u32;
                 for rewrite in &rewrites {
-                    let op = &mut rewritten.blocks[rewrite.block].ops[rewrite.op];
+                    let Some(op) = rewritten.blocks[rewrite.block].op_mut(rewrite.op) else {
+                        continue;
+                    };
                     let OpKind::Call {
                         callee,
                         function,
@@ -305,13 +308,13 @@ fn plan(
 ) -> Vec<Rewrite> {
     let cx = PlanCx::new(func, caller_interns, funcs, items, vtables);
     let mut rewrites = Vec::new();
-    for (block_index, block) in func.blocks.iter().enumerate() {
-        for (op_index, op) in block.ops.iter().enumerate() {
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (op_index, op) in block.all_ops().enumerate() {
             let OpKind::Call {
                 callee,
                 function,
                 args,
-                track_caller: None,
+                track_caller: CallerLocation::None | CallerLocation::NotTracked,
                 host: None,
                 ..
             } = &op.kind
@@ -323,7 +326,7 @@ fn plan(
                     cx.fn_target(f).and_then(|(item, link_name)| {
                         cx.aligned(link_name, args.len())?;
                         Some(Rewrite {
-                            block: block_index,
+                            block: block_id,
                             op: op_index,
                             item,
                             link_name,
@@ -334,7 +337,7 @@ fn plan(
                 Callee::Virtual { slot, receiver } => cx
                     .virtual_target(args, *slot, *receiver)
                     .map(|(item, link_name, thin)| Rewrite {
-                        block: block_index,
+                        block: block_id,
                         op: op_index,
                         item,
                         link_name,
@@ -454,7 +457,7 @@ mod tests {
                 callee: Callee::Indirect { signature: I32 },
                 function: Some(function),
                 args: vec![p],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -500,7 +503,7 @@ mod tests {
             .and_then(|f| f.as_ref().ok())
             .expect("f");
         let g = interns.strings.iter().position(|s| s == "g").unwrap() as u32;
-        let direct = f.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        let direct = f.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
             matches!(
                 &op.kind,
                 OpKind::Call {
@@ -553,7 +556,7 @@ mod tests {
                 callee: Callee::Indirect { signature: I32 },
                 function: Some(function),
                 args: vec![p, q],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },

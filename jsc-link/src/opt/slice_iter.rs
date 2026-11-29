@@ -261,7 +261,7 @@ fn sized_non_zst_slice_element(table: &TypeTable, ty: TypeId) -> Option<TypeId> 
 
 impl<'a> MatchCx<'a> {
     fn block(&self, id: RBlockId) -> Option<&'a RBlock> {
-        self.func.blocks.get(id.0 as usize)
+        self.func.blocks.get(id)
     }
 
     fn def_site(&self, value: ValueId) -> Option<Site> {
@@ -270,11 +270,11 @@ impl<'a> MatchCx<'a> {
 
     fn definition(&self, value: ValueId) -> Option<&'a Op> {
         let site = self.def_site(value)?;
-        self.block(site.block)?.ops.get(site.op)
+        self.block(site.block)?.op(site.op)
     }
 
     fn value_ty(&self, value: ValueId) -> Option<TypeId> {
-        self.func.values.get(value.0 as usize).map(|def| def.ty)
+        self.func.values.get(value).map(|def| def.ty)
     }
 
     fn value_def_block(&self, value: ValueId) -> Option<RBlockId> {
@@ -318,7 +318,10 @@ impl<'a> MatchCx<'a> {
             _ => return None,
         };
         let cmp_val = self.strip_copies_local(header_id, *scrut);
-        let cmp_op = header.ops.iter().find(|op| op.result == Some(cmp_val))?;
+        let cmp_op = header
+            .plain_ops
+            .iter()
+            .find(|op| op.result == Some(cmp_val))?;
         let OpKind::Binary {
             op: cmp_kind @ (BinaryOp::Eq | BinaryOp::Ne),
             l,
@@ -336,8 +339,8 @@ impl<'a> MatchCx<'a> {
 
         // Header ops must only compute the comparison driving the switch and must not escape header.
         let header_results: BTreeSet<ValueId> =
-            header.ops.iter().filter_map(|op| op.result).collect();
-        for op in &header.ops {
+            header.plain_ops.iter().filter_map(|op| op.result).collect();
+        for op in &header.plain_ops {
             let allowed = matches!(
                 op.kind,
                 OpKind::Copy(_)
@@ -565,7 +568,7 @@ impl<'a> MatchCx<'a> {
         let mut next_ptr_base_val = None;
         let mut next_ptr_val = None;
         let mut one_val = None;
-        for (op_idx, op) in driver_block.ops.iter().enumerate() {
+        for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
             if let OpKind::Binary {
                 op: BinaryOp::Offset,
                 l: base,
@@ -601,7 +604,7 @@ impl<'a> MatchCx<'a> {
             if site.block == driver {
                 // Only remove `one_val` if unused outside removed_ops.
                 let used_elsewhere = self.func.blocks.iter().any(|b| {
-                    b.ops.iter().enumerate().any(|(oi, op)| {
+                    b.all_ops().enumerate().any(|(oi, op)| {
                         !(b.id == driver
                             && (oi == next_ptr_idx || removed_driver_ops.contains(&oi)))
                             && op.kind.uses().contains(&one_val)
@@ -644,7 +647,7 @@ impl<'a> MatchCx<'a> {
         let mut item_ref_ty = None;
         let mut origin = shape.cmp_origin;
 
-        for (op_idx, op) in driver_block.ops.iter().enumerate() {
+        for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
             if let OpKind::BorrowView {
                 root: Root::Value(ptr),
                 path,
@@ -677,7 +680,7 @@ impl<'a> MatchCx<'a> {
         }
         if let Some(ref_val) = old_item_ref {
             removed_driver_ops.insert(old_item_ref_op?);
-            for (op_idx, op) in driver_block.ops.iter().enumerate() {
+            for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
                 if let OpKind::Deref(target) = op.kind {
                     if self.strip_copies_local(driver, target) == ref_val {
                         if let Some(res) = op.result {
@@ -692,7 +695,7 @@ impl<'a> MatchCx<'a> {
                 }
             }
         } else {
-            for (op_idx, op) in driver_block.ops.iter().enumerate() {
+            for (op_idx, op) in driver_block.plain_ops.iter().enumerate() {
                 if let OpKind::Deref(ptr) = op.kind {
                     if self.strip_ptr_wrapper(ptr) == Some(bounds.ptr_param) {
                         if let Some(res) = op.result {
@@ -739,8 +742,8 @@ impl<'a> MatchCx<'a> {
         bounds: &CursorBounds,
         driver: &DriverMatch,
     ) -> EnumerateMatch {
-        let header = &self.func.blocks[region.header.0 as usize];
-        let preheader_args = match &self.func.blocks[region.preheader.0 as usize].term {
+        let header = &self.func.blocks[region.header];
+        let preheader_args = match &self.func.blocks[region.preheader].term {
             RTerm::Goto(_, args) => args.as_slice(),
             _ => &[],
         };
@@ -775,7 +778,7 @@ impl<'a> MatchCx<'a> {
                 let mut candidate_removed = removed_driver_ops.clone();
                 candidate_removed.extend(counter_ops.iter().copied());
                 let mut removed_map = BTreeMap::new();
-                removed_map.insert(region.header, (0..header.ops.len()).collect());
+                removed_map.insert(region.header, (0..header.plain_ops.len()).collect());
                 removed_map.insert(driver.driver, candidate_removed);
                 let mut candidate_params = removed_header_params.clone();
                 candidate_params.push(i_idx);
@@ -818,15 +821,14 @@ impl<'a> MatchCx<'a> {
         let header = self.block(region.header)?;
         let driver_block = self.block(driver.driver)?;
         let mut removed_ops = BTreeMap::new();
-        removed_ops.insert(region.header, (0..header.ops.len()).collect());
+        removed_ops.insert(region.header, (0..header.plain_ops.len()).collect());
         removed_ops.insert(driver.driver, enumerated.removed_driver_ops.clone());
 
         // Check if driver is a pure forwarding block to `body(item_ref)` or `body()`.
         let mut body = driver.driver;
         let mut pass_item_ref = false;
         let driver_remaining = driver_block
-            .ops
-            .len()
+            .op_count()
             .saturating_sub(enumerated.removed_driver_ops.len());
         let sole_header_pred =
             driver.driver != RBlockId(0)
@@ -888,7 +890,7 @@ impl<'a> MatchCx<'a> {
 
         let mut exits = BTreeSet::new();
         for &block in &region.scc {
-            for target in self.func.blocks[block.0 as usize].term.successors() {
+            for target in self.func.blocks[block].term.successors() {
                 if !region.scc.contains(&target) {
                     exits.insert(target);
                 }
@@ -948,7 +950,7 @@ impl<'a> MatchCx<'a> {
         idx_param: ValueId,
         usize_ty: TypeId,
     ) -> Option<(Vec<usize>, ValueId)> {
-        let ops = &self.func.blocks[driver.0 as usize].ops;
+        let ops = &self.func.blocks[driver].plain_ops;
         let mut next_idx_op = None;
         let mut next_idx = None;
         let mut one_val = None;
@@ -988,7 +990,7 @@ impl<'a> MatchCx<'a> {
         // Check idx_param does not escape scc.
         for b in &self.func.blocks {
             if !region.scc.contains(&b.id)
-                && (b.ops.iter().any(|op| op.kind.uses().contains(&idx_param))
+                && (b.all_ops().any(|op| op.kind.uses().contains(&idx_param))
                     || b.term.uses().contains(&idx_param))
             {
                 return None;
@@ -1004,7 +1006,7 @@ impl<'a> MatchCx<'a> {
         if let Some(site) = self.def_site(one_val) {
             if site.block == driver {
                 let used_elsewhere = self.func.blocks.iter().any(|b| {
-                    b.ops.iter().enumerate().any(|(oi, op)| {
+                    b.all_ops().enumerate().any(|(oi, op)| {
                         !(b.id == driver && oi == next_idx_op) && op.kind.uses().contains(&one_val)
                     }) || b.term.uses().contains(&one_val)
                 });
@@ -1074,8 +1076,8 @@ impl<'a> MatchCx<'a> {
 
     fn strip_copies_local(&self, block: RBlockId, mut val: ValueId) -> ValueId {
         for _ in 0..8 {
-            let Some(op) = self.func.blocks[block.0 as usize]
-                .ops
+            let Some(op) = self.func.blocks[block]
+                .plain_ops
                 .iter()
                 .find(|op| op.result == Some(val))
             else {
@@ -1221,7 +1223,9 @@ impl<'a> MatchCx<'a> {
             if site.block != block {
                 break;
             }
-            let op = &self.func.blocks[block.0 as usize].ops[site.op];
+            let Some(op) = self.func.blocks[block].op(site.op) else {
+                break;
+            };
             let next = match &op.kind {
                 OpKind::Copy(s) | OpKind::Move(s) => *s,
                 OpKind::Cast {
@@ -1294,7 +1298,7 @@ impl<'a> MatchCx<'a> {
             if site.block == driver {
                 out.insert(site.op);
             }
-            cur = match &self.func.blocks[site.block.0 as usize].ops[site.op].kind {
+            cur = match &self.func.blocks[site.block].op(site.op)?.kind {
                 OpKind::Copy(s) | OpKind::Move(s) => *s,
                 OpKind::Cast {
                     kind,
@@ -1352,7 +1356,9 @@ impl<'a> MatchCx<'a> {
             if site.block != block || removed_ops.contains(&site.op) {
                 continue;
             }
-            let op = &self.func.blocks[block.0 as usize].ops[site.op];
+            let Some(op) = self.func.blocks[block].op(site.op) else {
+                continue;
+            };
             let is_pure_zst = matches!(
                 op.kind,
                 OpKind::Const(_)
@@ -1367,7 +1373,7 @@ impl<'a> MatchCx<'a> {
                 continue;
             }
             let used_elsewhere = self.func.blocks.iter().any(|b| {
-                b.ops.iter().enumerate().any(|(oi, other)| {
+                b.all_ops().enumerate().any(|(oi, other)| {
                     !(b.id == block && removed_ops.contains(&oi))
                         && other.kind.uses().contains(&val)
                 }) || b.term.uses().contains(&val)
@@ -1406,8 +1412,7 @@ impl<'a> MatchCx<'a> {
         }
         for block in &self.func.blocks {
             if block
-                .ops
-                .iter()
+                .all_ops()
                 .any(|op| op.kind.uses().iter().any(|u| candidate_vals.contains(u)))
             {
                 return None;
@@ -1421,8 +1426,7 @@ impl<'a> MatchCx<'a> {
                 return None;
             }
             for (target, args) in block.term.edges() {
-                if map.contains_key(&target)
-                    && args.len() != self.func.blocks[target.0 as usize].params.len()
+                if map.contains_key(&target) && args.len() != self.func.blocks[target].params.len()
                 {
                     return None;
                 }
@@ -1447,16 +1451,16 @@ impl<'a> MatchCx<'a> {
         let region = check.region;
         let mut removed = BTreeSet::new();
         for &param_idx in check.removed_params {
-            if let Some(&param) = self.func.blocks[region.header.0 as usize]
-                .params
-                .get(param_idx)
-            {
+            if let Some(&param) = self.func.blocks[region.header].params.get(param_idx) {
                 removed.insert(param);
             }
         }
         for (&block_id, ops) in check.removed_ops {
             for &op_idx in ops {
-                if let Some(res) = self.func.blocks[block_id.0 as usize].ops[op_idx].result {
+                if let Some(res) = self.func.blocks[block_id]
+                    .op(op_idx)
+                    .and_then(|op| op.result)
+                {
                     removed.insert(res);
                 }
             }
@@ -1472,7 +1476,7 @@ impl<'a> MatchCx<'a> {
                 continue;
             }
             let is_bypassed = check.bypassed_driver == Some(block.id);
-            for (op_index, op) in block.ops.iter().enumerate() {
+            for (op_index, op) in block.all_ops().enumerate() {
                 if check
                     .removed_ops
                     .get(&block.id)
@@ -1559,15 +1563,13 @@ impl<'a> MatchCx<'a> {
                 for (target, args) in block.term.edges() {
                     for (position, value) in args.iter().enumerate() {
                         if tainted.contains(value) {
-                            if let Some(param) =
-                                self.func.blocks[target.0 as usize].params.get(position)
-                            {
+                            if let Some(param) = self.func.blocks[target].params.get(position) {
                                 tainted.insert(*param);
                             }
                         }
                     }
                 }
-                for op in &block.ops {
+                for op in block.all_ops() {
                     if op.kind.uses().iter().any(|value| tainted.contains(value)) {
                         if let Some(result) = op.result {
                             if Some(result) != old_index
@@ -1589,7 +1591,7 @@ impl<'a> MatchCx<'a> {
 
     fn non_escaping(&self, loop_blocks: &BTreeSet<RBlockId>, tainted: &BTreeSet<ValueId>) -> bool {
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if !op.kind.uses().iter().any(|value| tainted.contains(value)) {
                     continue;
                 }
@@ -1694,7 +1696,7 @@ impl<'a> MatchCx<'a> {
             if !block.params.is_empty()
                 || !args.is_empty()
                 || block
-                    .ops
+                    .plain_ops
                     .iter()
                     .any(|op| !self.discardable_tainted_op(tainted, op))
             {
@@ -1915,7 +1917,7 @@ fn distances(func: &Func, start: RBlockId) -> Vec<Option<usize>> {
     let mut queue = VecDeque::from([start]);
     while let Some(block) = queue.pop_front() {
         let next_distance = distance[block.0 as usize].unwrap_or(0) + 1;
-        for successor in func.blocks[block.0 as usize].term.successors() {
+        for successor in func.blocks[block].term.successors() {
             let slot = &mut distance[successor.0 as usize];
             if slot.is_none() {
                 *slot = Some(next_distance);
@@ -1931,7 +1933,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     let body_cursor = fresh_with_type(func, found.cursor_ty, found.origin);
     let bound_len = if found.cursor_ty != found.usize_ty {
         let cast_len = fresh_with_type(func, found.cursor_ty, found.origin);
-        func.blocks[found.preheader.0 as usize].ops.push(Op {
+        func.blocks[found.preheader].plain_ops.push(Op {
             result: Some(cast_len),
             origin: found.origin,
             kind: OpKind::Cast {
@@ -1946,7 +1948,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         found.len
     };
     let initial = fresh_with_type(func, found.cursor_ty, found.origin);
-    func.blocks[found.preheader.0 as usize].ops.push(Op {
+    func.blocks[found.preheader].plain_ops.push(Op {
         result: Some(initial),
         origin: found.origin,
         kind: OpKind::Const(ConstTree::Scalar {
@@ -1984,28 +1986,25 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     removed_params.sort_unstable();
     removed_params.dedup();
     for &idx in removed_params.iter().rev() {
-        func.blocks[found.header.0 as usize].params.remove(idx);
+        func.blocks[found.header].params.remove(idx);
     }
-    func.blocks[found.header.0 as usize].params.push(cursor);
-    func.blocks[found.header.0 as usize].ops = header_ops;
-    func.blocks[found.header.0 as usize].term = RTerm::Switch {
+    func.blocks[found.header].params.push(cursor);
+    func.blocks[found.header].plain_ops = header_ops;
+    func.blocks[found.header].term = RTerm::Switch {
         scrut: condition,
         scrut_ty: found.bool_ty,
         cases: vec![(0, found.exit, Vec::new())],
         default: (direct, vec![cursor]),
     };
 
-    let preheader_args = edge_to(
-        &mut func.blocks[found.preheader.0 as usize].term,
-        found.header,
-    )
-    .expect("a matched preheader edge exists");
+    let preheader_args = edge_to(&mut func.blocks[found.preheader].term, found.header)
+        .expect("a matched preheader edge exists");
     for &idx in removed_params.iter().rev() {
         preheader_args.remove(idx);
     }
     preheader_args.push(initial);
     for &backedge in &found.backedges {
-        let args = edge_to(&mut func.blocks[backedge.0 as usize].term, found.header)
+        let args = edge_to(&mut func.blocks[backedge].term, found.header)
             .expect("a matched backedge exists");
         for &idx in removed_params.iter().rev() {
             args.remove(idx);
@@ -2071,14 +2070,14 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
     func.blocks.push(RBlock {
         id: direct,
         params: vec![body_cursor],
-        ops: direct_ops,
+        plain_ops: direct_ops,
         term: RTerm::Goto(found.body, body_args),
     });
 
     if !found.removed_invariant_params.is_empty() {
         for (&block_id, positions) in &found.removed_invariant_params {
             for &pos in positions.iter().rev() {
-                func.blocks[block_id.0 as usize].params.remove(pos);
+                func.blocks[block_id].params.remove(pos);
             }
         }
         for block in &mut func.blocks {
@@ -2098,16 +2097,16 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
             if block_id == found.header {
                 continue;
             }
-            let kept = std::mem::take(&mut func.blocks[block_id.0 as usize].ops)
+            let kept = std::mem::take(&mut func.blocks[block_id].plain_ops)
                 .into_iter()
                 .enumerate()
                 .filter(|(i, _)| !drop_set.contains(i))
                 .map(|(_, op)| op)
                 .collect();
-            func.blocks[block_id.0 as usize].ops = kept;
+            func.blocks[block_id].plain_ops = kept;
         }
         if found.driver != found.body {
-            func.blocks[found.driver.0 as usize].term = RTerm::Unreachable;
+            func.blocks[found.driver].term = RTerm::Unreachable;
         }
     }
     let rewrite = |value: ValueId| {
@@ -2125,12 +2124,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
         if block == found.driver && found.driver != found.body {
             continue;
         }
-        for op in &mut func.blocks[block.0 as usize].ops {
-            op.kind.visit_values_mut(|v| *v = rewrite(*v));
-        }
-        func.blocks[block.0 as usize]
-            .term
-            .visit_values_mut(|v| *v = rewrite(*v));
+        func.blocks[block].visit_values_mut(|v| *v = rewrite(*v));
     }
 
     // The old adapter remains unreachable until DCE. Keeping structural deletion in the one
@@ -2163,7 +2157,7 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
 }
 
 fn is_immutable_slice_ref(func: &Func, table: &TypeTable, value: ValueId) -> bool {
-    let Some(def) = func.values.get(value.0 as usize) else {
+    let Some(def) = func.values.get(value) else {
         return false;
     };
     if !matches!(def.carrier, Carrier::Baseline | Carrier::SliceView) {
@@ -2290,6 +2284,7 @@ fn is_ref_to(table: &TypeTable, reference: TypeId, pointee: TypeId) -> bool {
 )]
 mod tests {
     use super::*;
+    use crate::jir::origin::CallerLocation;
     use crate::jir::repr::{FuncBuilder, RAssertMessage};
     use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature, UnaryOp};
     use crate::jir::types::{
@@ -2725,7 +2720,7 @@ mod tests {
                         left: idx_p,
                         right: idx_one,
                     },
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                 },
                 O,
             );
@@ -2743,7 +2738,7 @@ mod tests {
         let (mut func, table) = build_scalarized_slice_loop(U8, REF_SLICE, RAW_U8, REF_U8, false);
         let loops = run(&mut func, &table);
         assert_eq!(loops.len(), 1);
-        let header_idx = loops[0].header.0 as usize;
+        let header = loops[0].header;
         let expected_cursor = loops[0].cursor;
         let expected_adapter = loops[0].adapter;
         let expected_cursor_ty = loops[0].cursor_ty;
@@ -2752,8 +2747,8 @@ mod tests {
         assert_eq!(expected_cursor_ty, ISIZE);
         assert_eq!(expected_byte_ty, U8);
         assert_eq!(
-            func.blocks[header_idx].params.as_slice(),
-            &[func.blocks[header_idx].params[0], expected_cursor]
+            func.blocks[header].params.as_slice(),
+            &[func.blocks[header].params[0], expected_cursor]
         );
         crate::opt::dce::run(&mut func, &table);
         func.verify(&table).expect("Func::verify");
@@ -2781,7 +2776,7 @@ mod tests {
         assert_eq!(loop_.adapter, IteratorIdentity::Enumerate);
         assert_eq!(loop_.cursor_ty, ISIZE);
         assert!(matches!(
-            func.blocks[loop_.direct.0 as usize].ops[0].kind,
+            func.blocks[loop_.direct].plain_ops[0].kind,
             OpKind::Cast {
                 kind: CastKind::IntToInt,
                 v,
@@ -2930,7 +2925,7 @@ mod tests {
                     required: ptr_param,
                     found: end,
                 },
-                track_caller: None,
+                track_caller: CallerLocation::None,
             },
             O,
         );
@@ -3095,7 +3090,7 @@ mod tests {
         func.verify(&tbl).expect("pre-pass Func::verify");
         let loops = run(&mut func, &tbl);
         assert_eq!(loops.len(), 1);
-        assert_eq!(func.blocks[driver.0 as usize].term, RTerm::Unreachable);
+        assert_eq!(func.blocks[driver].term, RTerm::Unreachable);
         crate::opt::dce::run_with(
             &mut func,
             &tbl,
@@ -3364,7 +3359,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![buf_ptr, slice_len],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::RawParts,
                 host: None,
             },
@@ -3510,7 +3505,7 @@ mod tests {
         let loops = run(&mut func, &tbl);
         assert_eq!(loops.len(), 1);
         assert_eq!(loops[0].cursor_ty, ISIZE);
-        assert_eq!(func.blocks[driver.0 as usize].term, RTerm::Unreachable);
+        assert_eq!(func.blocks[driver].term, RTerm::Unreachable);
         crate::opt::dce::run(&mut func, &tbl);
         func.verify(&tbl).expect("post-dce Func::verify");
     }
@@ -3669,7 +3664,7 @@ mod tests {
         let loops = run(&mut func, &tbl);
         assert_eq!(loops.len(), 1);
         assert_eq!(loops[0].cursor_ty, ISIZE);
-        assert_eq!(func.blocks[header.0 as usize].params.len(), 2);
+        assert_eq!(func.blocks[header].params.len(), 2);
         crate::opt::dce::run(&mut func, &tbl);
         func.verify(&tbl).expect("post-dce Func::verify");
     }
@@ -4222,7 +4217,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![ptr_arg, len_arg],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::RawParts,
                 host: None,
             },
@@ -4663,7 +4658,7 @@ mod tests {
                         },
                         function: None,
                         args: vec![ptr_arg, len_arg],
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::RawParts,
                         host: None,
                     },
@@ -4725,7 +4720,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![p, l],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::RawParts,
                     host: None,
                 },

@@ -2,7 +2,7 @@
 //! and `[u8]` `starts_with`/`ends_with` byte-view search lowerings.
 
 use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::origin::SourceFactId;
+use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::repr::{Op, OpKind, Root, ValueId};
 use rcgjs_object::jir::semantic::{Callee, CastKind, ConstTree, ItemId, StandardOperation};
 use rcgjs_object::jir::types::{TypeId, TypeKind};
@@ -96,7 +96,7 @@ impl JsCx<'_> {
         operation: StandardOperation,
         callee: &Callee,
         args: &[ValueId],
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
     ) -> Res<Option<Lowered>> {
         let Callee::Direct { item, link_name } = callee else {
             return Ok(None);
@@ -623,7 +623,7 @@ impl JsCx<'_> {
         item: ItemId,
         link_name: StrId,
         args: &[ValueId],
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
         prelude: &mut Vec<Stmt>,
     ) -> Res<Option<Lowered>> {
         let [s, range] = args else {

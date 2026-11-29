@@ -369,15 +369,6 @@ fn fresh_item_name(
     }
 }
 
-pub(super) fn build_synthesized_link_item(
-    name: JsName,
-    kind: ItemKind,
-    decl: Stmt,
-    debug_path: &str,
-) -> LinkItem {
-    build_synthesized_link_item_for(name, kind, decl, debug_path, &Opts::default())
-}
-
 pub(super) fn build_synthesized_link_item_for(
     name: JsName,
     kind: ItemKind,

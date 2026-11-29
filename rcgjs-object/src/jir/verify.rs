@@ -12,7 +12,7 @@
 use std::fmt;
 
 use super::interns::{BytesId, Interns, StrId};
-use super::origin::{OriginTable, SourceFactId};
+use super::origin::{CallerLocation, OriginTable, SourceFactId};
 use super::semantic::{
     AggregateKind, AssertMessage, BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, Callee,
     ConstTree, Constant, DirectItemRef, DropGlue, GlobalReference, HostPayload, LocalId, LocalRole,
@@ -172,6 +172,8 @@ impl Body {
 
     /// Checks that an origin table's positional vectors match this body.
     pub fn verify_origins(&self, origins: &OriginTable) -> Result<(), VerifyError> {
+        let blocks = self.function_blocks();
+        let locals = self.function_locals();
         if origins.statements.len() != self.statement_count() {
             return Err(VerifyError::new(format!(
                 "late-IR origin table has {} statement origins for {} statements",
@@ -179,18 +181,18 @@ impl Body {
                 self.statement_count()
             )));
         }
-        if origins.terminators.len() != self.blocks.len() {
+        if origins.terminators.len() != blocks.len() {
             return Err(VerifyError::new(format!(
                 "late-IR origin table has {} terminator origins for {} blocks",
                 origins.terminators.len(),
-                self.blocks.len()
+                blocks.len()
             )));
         }
-        if origins.locals.len() != self.locals.len() {
+        if origins.locals.len() != locals.len() {
             return Err(VerifyError::new(format!(
                 "late-IR origin table has {} local origins for {} locals",
                 origins.locals.len(),
-                self.locals.len()
+                locals.len()
             )));
         }
         let count = origins.origins.len();
@@ -221,44 +223,37 @@ impl Body {
         for argument in &self.signature.arguments {
             types.require(*argument, "function argument")?;
         }
-        for (index, local) in self.locals.iter().enumerate() {
-            if local.id.0 as usize != index {
-                return Err(VerifyError::new(format!(
-                    "late-IR local {} is stored at index {index}",
-                    local.id.0
-                )));
-            }
-            types.require(local.ty, "local")?;
-        }
-        if let Some(spread) = self.signature.abi.spread {
-            if (spread.local.0 as usize) >= self.locals.len() {
-                return Err(VerifyError::new(
-                    "late-IR spread argument names a missing local",
-                ));
-            }
-        }
         if let BodySemantic::DropGlue(ty) = self.semantic {
             types.require(ty, "drop glue")?;
         }
 
-        let context = Context {
-            types,
-            interns,
-            locals: self.locals.len(),
-            blocks: self.blocks.len(),
-        };
         match &self.kind {
-            BodyKind::Function => {
-                if self.locals.first().map(|local| local.role) != Some(LocalRole::Return) {
+            BodyKind::Function { locals, blocks } => {
+                for (index, local) in locals.iter().enumerate() {
+                    if local.id.0 as usize != index {
+                        return Err(VerifyError::new(format!(
+                            "late-IR local {} is stored at index {index}",
+                            local.id.0
+                        )));
+                    }
+                    types.require(local.ty, "local")?;
+                }
+                if let Some(spread) = self.signature.abi.spread {
+                    if (spread.local.0 as usize) >= locals.len() {
+                        return Err(VerifyError::new(
+                            "late-IR spread argument names a missing local",
+                        ));
+                    }
+                }
+                if locals.first().map(|local| local.role) != Some(LocalRole::Return) {
                     return Err(VerifyError::new(
                         "late-IR function local 0 is not the return place",
                     ));
                 }
-                if self.blocks.is_empty() && !semantic_header {
+                if blocks.is_empty() && !semantic_header {
                     return Err(VerifyError::new("late-IR function has no entry block"));
                 }
-                let arguments: Vec<_> = self
-                    .locals
+                let arguments: Vec<_> = locals
                     .iter()
                     .filter(|local| local.role == LocalRole::Argument)
                     .map(|local| local.ty)
@@ -268,25 +263,56 @@ impl Body {
                         "late-IR signature does not match argument locals",
                     ));
                 }
-                if self.locals[0].ty != self.signature.result {
+                if locals[LocalId(0)].ty != self.signature.result {
                     return Err(VerifyError::new(
                         "late-IR signature does not match the return local",
                     ));
                 }
+                let context = Context {
+                    types,
+                    interns,
+                    locals: locals.len(),
+                    blocks: blocks.len(),
+                };
+                for (index, block) in blocks.iter().enumerate() {
+                    if block.id.0 as usize != index {
+                        return Err(VerifyError::new(format!(
+                            "late-IR block {} is stored at index {index}",
+                            block.id.0
+                        )));
+                    }
+                    verify_block(block, &context)?;
+                }
             }
             BodyKind::Static { init, .. } => {
-                if !self.locals.is_empty() || !self.blocks.is_empty() {
-                    return Err(VerifyError::new("late-IR static contains a function CFG"));
+                if self.signature.abi.spread.is_some() {
+                    return Err(VerifyError::new(
+                        "late-IR spread argument names a missing local",
+                    ));
                 }
+                let context = Context {
+                    types,
+                    interns,
+                    locals: 0,
+                    blocks: 0,
+                };
                 verify_const_tree(init, &context)?;
             }
             BodyKind::Vtable {
                 concrete, entries, ..
             } => {
-                if !self.locals.is_empty() || !self.blocks.is_empty() {
-                    return Err(VerifyError::new("late-IR vtable contains a function CFG"));
+                if self.signature.abi.spread.is_some() {
+                    return Err(VerifyError::new(
+                        "late-IR spread argument names a missing local",
+                    ));
                 }
                 types.require(*concrete, "vtable concrete type")?;
+                let context = Context {
+                    types,
+                    interns,
+                    locals: 0,
+                    blocks: 0,
+                };
                 for entry in entries {
                     match entry {
                         VtableEntry::Drop(Some(item)) | VtableEntry::Method(item) => {
@@ -300,16 +326,6 @@ impl Body {
                     }
                 }
             }
-        }
-
-        for (index, block) in self.blocks.iter().enumerate() {
-            if block.id.0 as usize != index {
-                return Err(VerifyError::new(format!(
-                    "late-IR block {} is stored at index {index}",
-                    block.id.0
-                )));
-            }
-            verify_block(block, &context)?;
         }
         Ok(())
     }
@@ -532,10 +548,8 @@ fn verify_terminator(terminator: &Terminator, context: &Context<'_>) -> Result<(
             verify_assert_message(message, context)?;
             context.block(*target)?;
             verify_unwind(*unwind, context)?;
-            if let Some(fact) = track_caller {
-                if !fact.is_sentinel() {
-                    context.source_fact(*fact)?;
-                }
+            if let CallerLocation::Site(fact) = *track_caller {
+                context.source_fact(fact)?;
             }
             Ok(())
         }
@@ -589,10 +603,8 @@ fn verify_call(call: &Call, context: &Context<'_>) -> Result<(), VerifyError> {
         context.block(target)?;
     }
     verify_unwind(call.unwind, context)?;
-    if let Some(location) = call.track_caller {
-        if !location.is_sentinel() {
-            context.source_fact(location)?;
-        }
+    if let CallerLocation::Site(location) = call.track_caller {
+        context.source_fact(location)?;
     }
     match &call.host {
         Some(HostPayload::Extern(bytes)) | Some(HostPayload::Block(bytes)) => {
@@ -703,7 +715,8 @@ mod tests {
         (interns, bool_ty)
     }
 
-    fn assert_body(bool_ty: TypeId, track_caller: Option<SourceFactId>) -> Body {
+    fn assert_body(bool_ty: TypeId, track_caller: CallerLocation) -> Body {
+        use crate::index_vec::IndexVec;
         Body {
             item: ItemId {
                 definition: DefinitionId {
@@ -712,7 +725,48 @@ mod tests {
                 },
                 instantiation: 0,
             },
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: IndexVec::from(vec![
+                    Local {
+                        id: LocalId(0),
+                        role: LocalRole::Return,
+                        ty: bool_ty,
+                    },
+                    Local {
+                        id: LocalId(1),
+                        role: LocalRole::Argument,
+                        ty: bool_ty,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![
+                    BasicBlock {
+                        id: BlockId(0),
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Assert {
+                            condition: Operand {
+                                ty: bool_ty,
+                                kind: OperandKind::Copy(Place {
+                                    local: LocalId(1),
+                                    projection: Vec::new(),
+                                    ty: bool_ty,
+                                }),
+                            },
+                            expected: true,
+                            message: AssertMessage::NullPointer,
+                            target: BlockId(1),
+                            unwind: Unwind::Continue,
+                            track_caller,
+                        },
+                    },
+                    BasicBlock {
+                        id: BlockId(1),
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    },
+                ]),
+            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![bool_ty],
@@ -722,51 +776,11 @@ mod tests {
                     ..AbiSignature::default()
                 },
             },
-            locals: vec![
-                Local {
-                    id: LocalId(0),
-                    role: LocalRole::Return,
-                    ty: bool_ty,
-                },
-                Local {
-                    id: LocalId(1),
-                    role: LocalRole::Argument,
-                    ty: bool_ty,
-                },
-            ],
-            blocks: vec![
-                BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Assert {
-                        condition: Operand {
-                            ty: bool_ty,
-                            kind: OperandKind::Copy(Place {
-                                local: LocalId(1),
-                                projection: Vec::new(),
-                                ty: bool_ty,
-                            }),
-                        },
-                        expected: true,
-                        message: AssertMessage::NullPointer,
-                        target: BlockId(1),
-                        unwind: Unwind::Continue,
-                        track_caller,
-                    },
-                },
-                BasicBlock {
-                    id: BlockId(1),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                },
-            ],
         }
     }
 
     #[test]
-    fn assert_terminator_allows_track_caller_sentinels_and_rejects_missing_facts() {
+    fn assert_terminator_allows_caller_locations_and_rejects_missing_facts() {
         let (mut interns, bool_ty) = bool_table();
         let file = interns.intern_str("src/lib.rs");
         let valid_fact = interns.intern_source_fact(SourceFact {
@@ -776,10 +790,10 @@ mod tests {
         });
 
         for track_caller in [
-            None,
-            Some(valid_fact),
-            Some(SourceFactId::FORWARD),
-            Some(SourceFactId::NOT_TRACKED),
+            CallerLocation::None,
+            CallerLocation::Site(valid_fact),
+            CallerLocation::Forward,
+            CallerLocation::NotTracked,
         ] {
             assert_body(bool_ty, track_caller)
                 .verify(&interns.types, &interns)
@@ -788,9 +802,9 @@ mod tests {
                 });
         }
 
-        let err = assert_body(bool_ty, Some(SourceFactId(999)))
+        let err = assert_body(bool_ty, CallerLocation::Site(SourceFactId(999)))
             .verify(&interns.types, &interns)
-            .expect_err("missing non-sentinel source fact must fail verification");
+            .expect_err("missing source fact must fail verification");
         assert!(err.message.contains("missing source fact"), "{err}");
     }
 }

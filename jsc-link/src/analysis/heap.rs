@@ -879,7 +879,7 @@ pub fn filter_smi_u32_fields_post_ssa(
         let mut field_views: Vec<Option<(TypeId, u32)>> = vec![None; func.values.len()];
         let mut any_views = false;
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let (
                     Some(res_v),
                     OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. },
@@ -904,7 +904,7 @@ pub fn filter_smi_u32_fields_post_ssa(
                     surviving.remove(&pair);
                 }
             }
-            for op in &block.ops {
+            for op in block.all_ops() {
                 for u in op.kind.uses() {
                     let Some(pair) = field_views[u.0 as usize] else {
                         continue;
@@ -1242,7 +1242,7 @@ fn func_uses_container_internals(
     is_forbidden_field: impl Fn(TypeId, u32) -> bool,
 ) -> bool {
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
                     if func
@@ -1630,7 +1630,7 @@ fn scan_func_for_packed_arr_vecs(
     use rcgjs_object::jir::semantic::StandardOperation as SO;
 
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Call {
                     callee,
@@ -1729,7 +1729,7 @@ fn jir_callees<'a>(func: &Func, interns: &'a Interns, mode: ReachMode) -> Vec<&'
     let skip_native_vec = mode.skip_native_vec;
     let mut out = Vec::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Call {
                     callee,
@@ -1899,14 +1899,14 @@ pub fn direct_ref_copy_one_casts(
     let mut bad_uses: Vec<bool> = vec![false; n];
     let mut good_uses: Vec<u32> = vec![0; n];
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let Some(res) = op.result {
                 defs[res.0 as usize] = Some(&op.kind);
             }
         }
     }
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Deref(ptr) => {
                     good_uses[ptr.0 as usize] += 1;
@@ -1990,11 +1990,11 @@ pub fn direct_ref_copy_one_casts(
         };
         if func
             .values
-            .get(idx)
+            .get(cand)
             .is_none_or(|d| d.carrier != Carrier::Baseline)
             || func
                 .values
-                .get(ref_val.0 as usize)
+                .get(ref_val)
                 .is_none_or(|d| d.carrier != Carrier::Baseline)
         {
             continue;
@@ -2099,7 +2099,7 @@ fn raw_view_may_box(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) 
     };
     let (mut ty, mut has_storage, mut object) = match root {
         Root::Cell(c) => {
-            let Some(cell) = func.cells.get(c.0 as usize) else {
+            let Some(cell) = func.cells.get(*c) else {
                 return true;
             };
             (cell.ty, cell.boxed, false)
@@ -2225,7 +2225,7 @@ fn scan_func_for_boxes(
     }
 
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Cast { kind, from, to, .. } => match kind {
                     CastKind::PointerCoercion => {
@@ -2400,7 +2400,8 @@ fn scan_func_for_boxes(
 )]
 mod tests {
     use super::*;
-    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
     use rcgjs_object::jir::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, Root, ValueDef};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, DefinitionId, ItemId, Signature,
@@ -2478,15 +2479,16 @@ mod tests {
                     },
                     instantiation: 1,
                 },
-                kind: BodyKind::Function,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
                 semantic,
                 signature: Signature {
                     arguments: Vec::new(),
                     result: TypeId(1),
                     abi: AbiSignature::default(),
                 },
-                locals: Vec::new(),
-                blocks: Vec::new(),
             });
         }
         let mut linkage = Linkage::internal();
@@ -2524,14 +2526,14 @@ mod tests {
                 abi: AbiSignature::default(),
             },
             params: Vec::new(),
-            cells: Vec::new(),
-            values,
-            blocks: vec![RBlock {
+            cells: IndexVec::new(),
+            values: IndexVec::from(values),
+            blocks: IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
                 params: Vec::new(),
-                ops,
+                plain_ops: ops,
                 term: RTerm::Return(None),
-            }],
+            }]),
         }
     }
 
@@ -2568,7 +2570,7 @@ mod tests {
                         },
                         function: None,
                         args: Vec::new(),
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
                         host: None,
                     },
@@ -2589,7 +2591,7 @@ mod tests {
                         },
                         function: None,
                         args: Vec::new(),
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
                         host: None,
                     },
@@ -2616,7 +2618,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -2638,7 +2640,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -3275,7 +3277,7 @@ mod tests {
                 },
                 function: None,
                 args,
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(op),
                 host: None,
             },
@@ -3478,7 +3480,7 @@ mod tests {
                         },
                         function: None,
                         args: Vec::new(),
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
                         host: None,
                     },
@@ -3499,7 +3501,7 @@ mod tests {
                         },
                         function: None,
                         args: Vec::new(),
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
                         host: None,
                     },
@@ -3526,7 +3528,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },

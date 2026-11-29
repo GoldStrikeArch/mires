@@ -470,12 +470,13 @@ fn function_has_cycle(cx: &JsCx<'_>) -> bool {
         state[start] = 1;
         stack.push((start, 0));
         while let Some((block, next)) = stack.pop() {
-            let successors: Vec<usize> = cx.func.blocks[block]
-                .term
-                .successors()
-                .into_iter()
-                .map(|id| id.0 as usize)
-                .collect();
+            let successors: Vec<usize> = cx.func.blocks
+                [rcgjs_object::jir::repr::RBlockId(block as u32)]
+            .term
+            .successors()
+            .into_iter()
+            .map(|id| id.0 as usize)
+            .collect();
             if next >= successors.len() {
                 state[block] = 2;
                 continue;
@@ -744,7 +745,7 @@ fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
     let carrier = cx
         .func
         .values
-        .get(arg.0 as usize)
+        .get(arg)
         .map(|v| v.carrier)
         .unwrap_or(rcgjs_object::jir::repr::Carrier::Baseline);
     if carrier == rcgjs_object::jir::repr::Carrier::HostString {

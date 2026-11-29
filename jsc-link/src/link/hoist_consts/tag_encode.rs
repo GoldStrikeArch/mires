@@ -228,7 +228,7 @@ pub(super) fn collect_boundary_exclusions(
         {
             ctx.walk_item_signature(item);
         }
-        for block in &body.blocks {
+        for block in body.function_blocks() {
             let Terminator::Call(call) = &block.terminator else {
                 continue;
             };

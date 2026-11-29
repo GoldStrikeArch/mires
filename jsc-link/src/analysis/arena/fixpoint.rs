@@ -506,7 +506,7 @@ fn seed_return_arena_candidates(
         };
         let mut param_arenas: BTreeMap<DefinitionId, Vec<(usize, Option<u32>)>> = BTreeMap::new();
         for (p_idx, &p_val) in func.params.iter().enumerate() {
-            let p_ty = func.values[p_val.0 as usize].ty;
+            let p_ty = func.values[p_val].ty;
             if let Some(def) = slice_elem_def(types, p_ty)
                 .or_else(|| vec_ref_elem_def(types, p_ty))
                 .or_else(|| vec_elem_def(types, p_ty))
@@ -550,7 +550,7 @@ fn verify_return_arena_index(
         let RTerm::Return(Some(ret_v)) = block.term else {
             continue;
         };
-        let cls = classifier.classify(block.id, block.ops.len(), ret_v, None, false);
+        let cls = classifier.classify(block.id, block.op_count(), ret_v, None, false);
         acc = Some(match acc {
             None => cls,
             Some(prev) => join_value_class(prev, cls),
@@ -652,10 +652,10 @@ fn try_summarize_elem_ctor(
             return None;
         }
         path_blocks.push(cur);
-        match &func.blocks[cur.0 as usize].term {
+        match &func.blocks[cur].term {
             RTerm::Return(Some(rv)) => break *rv,
             RTerm::Goto(target, args) => {
-                let tparams = &func.blocks[target.0 as usize].params;
+                let tparams = &func.blocks[*target].params;
                 for (pos, &arg) in args.iter().enumerate() {
                     if let Some(&tp) = tparams.get(pos) {
                         block_param_alias[tp.0 as usize] = Some(arg);
@@ -673,7 +673,7 @@ fn try_summarize_elem_ctor(
         param_map[p.0 as usize] = Some(idx);
     }
     for b in &path_blocks {
-        for op in &func.blocks[b.0 as usize].ops {
+        for op in func.blocks[*b].all_ops() {
             match &op.kind {
                 OpKind::Const(_)
                 | OpKind::Copy(_)
@@ -753,7 +753,7 @@ fn try_summarize_elem_ctor(
             match defs[p.0 as usize] {
                 Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) => {
                     let max = types
-                        .int_info(types.peeled(func.values[p.0 as usize].ty))
+                        .int_info(types.peeled(func.values[p].ty))
                         .map_or(u128::MAX, |(_, w)| width_max(w));
                     out.push(CtorFieldSrc::Const(mask_bits(*bits, *bytes).min(max)));
                 }

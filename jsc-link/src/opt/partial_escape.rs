@@ -183,24 +183,24 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
     }
 
     let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
-    let mut value_uses: BTreeMap<ValueId, Vec<(usize, usize)>> = BTreeMap::new();
-    for (block_idx, block) in func.blocks.iter().enumerate() {
+    let mut value_uses: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
+    for (block_id, block) in func.blocks.iter_enumerated() {
         for v in block.term.uses() {
             term_uses.insert(v);
         }
-        for (op_idx, op) in block.ops.iter().enumerate() {
+        for (op_idx, op) in block.all_ops().enumerate() {
             for v in op.kind.uses() {
                 let list = value_uses.entry(v).or_default();
-                if list.last().copied() != Some((block_idx, op_idx)) {
-                    list.push((block_idx, op_idx));
+                if list.last().copied() != Some((block_id, op_idx)) {
+                    list.push((block_id, op_idx));
                 }
             }
         }
     }
 
-    let mut rewrites: BTreeMap<(usize, usize), CellRewrite> = BTreeMap::new();
+    let mut rewrites: BTreeMap<(RBlockId, usize), CellRewrite> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let OpKind::BorrowView {
                 root: Root::Cell(cell),
                 path,
@@ -212,7 +212,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
             let Some(root_val) = op.result else {
                 continue;
             };
-            let Some(cell_def) = func.cells.get(cell.0 as usize) else {
+            let Some(cell_def) = func.cells.get(*cell) else {
                 continue;
             };
             let cell_ty = cell_def.ty;
@@ -226,7 +226,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
             }) else {
                 continue;
             };
-            let root_def = func.values[root_val.0 as usize];
+            let root_def = func.values[root_val];
             if root_def.carrier != Carrier::Baseline || table.pointee(root_def.ty) != Some(root_ty)
             {
                 continue;
@@ -236,8 +236,8 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
             let mut queue: Vec<ValueId> = Vec::new();
             aliases.insert(root_val, (root_steps, root_ty));
             queue.push(root_val);
-            let mut derefs: Vec<(usize, usize, Vec<CellProjStep>)> = Vec::new();
-            let mut stores: Vec<(usize, usize, ValueId)> = Vec::new();
+            let mut derefs: Vec<(RBlockId, usize, Vec<CellProjStep>)> = Vec::new();
+            let mut stores: Vec<(RBlockId, usize, ValueId)> = Vec::new();
             let mut ok = true;
 
             while let Some(ptr) = queue.pop() {
@@ -251,12 +251,15 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                 let Some(uses) = value_uses.get(&ptr) else {
                     continue;
                 };
-                for &(b_idx, o_idx) in uses {
-                    let use_op = &func.blocks[b_idx].ops[o_idx];
+                for &(b_id, o_idx) in uses {
+                    let Some(use_op) = func.blocks[b_id].op(o_idx) else {
+                        ok = false;
+                        break;
+                    };
                     match &use_op.kind {
                         OpKind::Copy(src) | OpKind::Move(src) if *src == ptr => {
                             if let Some(res) = use_op.result {
-                                let res_def = func.values[res.0 as usize];
+                                let res_def = func.values[res];
                                 if res_def.carrier != Carrier::Baseline
                                     || table.pointee(res_def.ty) != Some(ptr_ty)
                                 {
@@ -287,7 +290,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                                 break;
                             };
                             if let Some(res) = use_op.result {
-                                let res_def = func.values[res.0 as usize];
+                                let res_def = func.values[res];
                                 if res_def.carrier != Carrier::Baseline
                                     || table.pointee(res_def.ty) != Some(next_ty)
                                 {
@@ -302,7 +305,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                         }
                         OpKind::Deref(p) if *p == ptr => {
                             if let Some(res) = use_op.result {
-                                let res_def = func.values[res.0 as usize];
+                                let res_def = func.values[res];
                                 if res_def.ty != ptr_ty || res_def.carrier != Carrier::Baseline {
                                     ok = false;
                                     break;
@@ -311,17 +314,17 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                                 ok = false;
                                 break;
                             }
-                            derefs.push((b_idx, o_idx, ptr_steps.clone()));
+                            derefs.push((b_id, o_idx, ptr_steps.clone()));
                         }
                         OpKind::StoreThrough { ptr: p, v }
                             if *p == ptr && *v != ptr && ptr_steps.is_empty() =>
                         {
-                            let val_def = func.values[v.0 as usize];
+                            let val_def = func.values[*v];
                             if val_def.ty != cell_ty || val_def.carrier != Carrier::Baseline {
                                 ok = false;
                                 break;
                             }
-                            stores.push((b_idx, o_idx, *v));
+                            stores.push((b_id, o_idx, *v));
                         }
                         _ => {
                             ok = false;
@@ -337,7 +340,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
             if !ok || (derefs.is_empty() && stores.is_empty()) {
                 continue;
             }
-            for (b_idx, o_idx, steps) in derefs {
+            for (b_id, o_idx, steps) in derefs {
                 let rw = if steps.is_empty() {
                     CellRewrite::Load(*cell)
                 } else {
@@ -347,10 +350,10 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                         steps,
                     }
                 };
-                rewrites.insert((b_idx, o_idx), rw);
+                rewrites.insert((b_id, o_idx), rw);
             }
-            for (b_idx, o_idx, v) in stores {
-                rewrites.insert((b_idx, o_idx), CellRewrite::Store { cell: *cell, v });
+            for (b_id, o_idx, v) in stores {
+                rewrites.insert((b_id, o_idx), CellRewrite::Store { cell: *cell, v });
             }
         }
     }
@@ -358,12 +361,12 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
     if rewrites.is_empty() {
         return false;
     }
-    let mut by_block: BTreeMap<usize, BTreeMap<usize, CellRewrite>> = BTreeMap::new();
-    for ((b_idx, o_idx), rw) in rewrites {
-        by_block.entry(b_idx).or_default().insert(o_idx, rw);
+    let mut by_block: BTreeMap<RBlockId, BTreeMap<usize, CellRewrite>> = BTreeMap::new();
+    for ((b_id, o_idx), rw) in rewrites {
+        by_block.entry(b_id).or_default().insert(o_idx, rw);
     }
-    for (b_idx, block_rws) in by_block {
-        let old_ops = std::mem::take(&mut func.blocks[b_idx].ops);
+    for (b_id, block_rws) in by_block {
+        let old_ops = std::mem::take(&mut func.blocks[b_id].plain_ops);
         let mut new_ops = Vec::with_capacity(old_ops.len() + block_rws.len() * 2);
         for (o_idx, mut op) in old_ops.into_iter().enumerate() {
             match block_rws.get(&o_idx) {
@@ -412,7 +415,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                 }
             }
         }
-        func.blocks[b_idx].ops = new_ops;
+        func.blocks[b_id].plain_ops = new_ops;
     }
     guard_mutated_param_cells(func, table);
     true
@@ -423,7 +426,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
 pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
     let mut cell_rooted = BTreeSet::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::BorrowView {
                     root: Root::Cell(cell),
@@ -447,8 +450,7 @@ pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
         }
     }
     let mut changed = false;
-    for (idx, cell) in func.cells.iter_mut().enumerate() {
-        let id = CellId(idx as u32);
+    for (id, cell) in func.cells.iter_enumerated_mut() {
         if cell.boxed
             && !table.is_indirect(cell.ty)
             && !table.needs_clone(cell.ty)
@@ -467,14 +469,7 @@ pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
 fn count_value_uses(func: &Func, target: ValueId) -> usize {
     let mut count = 0usize;
     for block in &func.blocks {
-        for op in &block.ops {
-            op.kind.for_each_use(|v| {
-                if v == target {
-                    count += 1;
-                }
-            });
-        }
-        block.term.for_each_use(|v| {
+        block.for_each_use(|v| {
             if v == target {
                 count += 1;
             }
@@ -491,7 +486,7 @@ fn guard_mutated_param_cells(func: &mut Func, table: &TypeTable) {
     }
     let mut store_counts = vec![0usize; func.cells.len()];
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let OpKind::CellStore { cell, .. } = op.kind {
                 if let Some(slot) = store_counts.get_mut(cell.0 as usize) {
                     *slot += 1;
@@ -502,17 +497,16 @@ fn guard_mutated_param_cells(func: &mut Func, table: &TypeTable) {
 
     let mut insertions: Vec<(usize, CellId, ValueId, bool)> = Vec::new();
     let mut touched = BTreeSet::new();
-    for (op_idx, op) in func.blocks[0].ops.iter().enumerate() {
+    for (op_idx, op) in func.blocks[FuncBuilder::ENTRY].all_ops().enumerate() {
         match &op.kind {
             OpKind::CellAlloc(_) => {}
             OpKind::CellStore { cell, v } if touched.insert(*cell) => {
                 let count = store_counts.get(cell.0 as usize).copied().unwrap_or(0);
-                let cell_ty = func.cells[cell.0 as usize].ty;
+                let cell_ty = func.cells[*cell].ty;
                 if count > 1 && func.params.contains(v) {
                     if !table.needs_clone(cell_ty) {
                         insertions.push((op_idx, *cell, *v, false));
-                    } else if !func.cells[cell.0 as usize].boxed && count_value_uses(func, *v) == 1
-                    {
+                    } else if !func.cells[*cell].boxed && count_value_uses(func, *v) == 1 {
                         insertions.push((op_idx, *cell, *v, true));
                     }
                 }
@@ -542,10 +536,12 @@ fn guard_mutated_param_cells(func: &mut Func, table: &TypeTable) {
 
     // Apply back-to-front so earlier indices stay valid.
     for (op_idx, _cell, param, needs_move) in insertions.into_iter().rev() {
-        let param_def = func.values[param.0 as usize];
+        let param_def = func.values[param];
         let copy_id = func.push_value(param_def.ty, param_def.carrier, param_def.origin);
-        let origin = func.blocks[0].ops[op_idx].origin;
-        if let OpKind::CellStore { v, .. } = &mut func.blocks[0].ops[op_idx].kind {
+        let origin = func.blocks[FuncBuilder::ENTRY].plain_ops[op_idx].origin;
+        if let OpKind::CellStore { v, .. } =
+            &mut func.blocks[FuncBuilder::ENTRY].plain_ops[op_idx].kind
+        {
             *v = copy_id;
         }
         let kind = if needs_move {
@@ -553,7 +549,7 @@ fn guard_mutated_param_cells(func: &mut Func, table: &TypeTable) {
         } else {
             OpKind::Copy(param)
         };
-        func.blocks[0].ops.insert(
+        func.blocks[FuncBuilder::ENTRY].plain_ops.insert(
             op_idx,
             Op {
                 result: Some(copy_id),
@@ -586,7 +582,7 @@ impl Shape {
     }
 
     fn of(func: &Func, value: ValueId) -> Self {
-        let def = func.values[value.0 as usize];
+        let def = func.values[value];
         Self {
             ty: def.ty,
             carrier: def.carrier,
@@ -782,15 +778,11 @@ fn enum_discr_type(
             .then_some(bytes)
     };
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let OpKind::Discriminant(v) = op.kind {
-                if func
-                    .values
-                    .get(v.0 as usize)
-                    .is_some_and(|d| d.ty == enum_ty)
-                {
+                if func.values.get(v).is_some_and(|d| d.ty == enum_ty) {
                     if let Some(res) = op.result {
-                        let res_ty = func.values[res.0 as usize].ty;
+                        let res_ty = func.values[res].ty;
                         if let Some(bytes) = fits_all(res_ty) {
                             return Some((res_ty, bytes));
                         }
@@ -973,7 +965,7 @@ impl Analysis {
         // The variant each aggregate-building definition fixes, for the parameter rule below.
         let mut built_variant: BTreeMap<ValueId, u32> = BTreeMap::new();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(result) = op.result else {
                     continue;
                 };
@@ -1002,10 +994,10 @@ impl Analysis {
             for (position, param) in block.params.iter().enumerate() {
                 // D10a: a value carrying a committed non-baseline representation is a
                 // pre-escaped root — never a node.
-                if func.values[param.0 as usize].carrier != Carrier::Baseline {
+                if func.values[*param].carrier != Carrier::Baseline {
                     continue;
                 }
-                let ty = func.values[param.0 as usize].ty;
+                let ty = func.values[*param].ty;
                 if let Some(fields) = candidates::shape(table, ty, 0) {
                     self.add_node(*param, block.id, ty, 0, fields, None);
                     continue;
@@ -1048,7 +1040,7 @@ impl Analysis {
             let mut changed = false;
             // Which node each node's field holds, which is what makes a `Field` read an alias.
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     let (Some(result), OpKind::Aggregate { fields, .. }) = (op.result, &op.kind)
                     else {
                         continue;
@@ -1067,7 +1059,7 @@ impl Analysis {
                 }
             }
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     let Some(result) = op.result else {
                         continue;
                     };
@@ -1093,10 +1085,10 @@ impl Analysis {
         table: &TypeTable,
     ) -> bool {
         // D10a: a committed non-baseline value is a pre-escaped root, never a node or a view.
-        if func.values[result.0 as usize].carrier != Carrier::Baseline {
+        if func.values[result].carrier != Carrier::Baseline {
             return false;
         }
-        let ty = func.values[result.0 as usize].ty;
+        let ty = func.values[result].ty;
         match kind {
             OpKind::Aggregate {
                 ty: aggregate_ty,
@@ -1195,9 +1187,13 @@ impl Analysis {
                         // once at the copy site; later field mutation then
                         // changes only the virtual copy. This is the common
                         // `let mut chunks = slice.chunks_exact(n)` shape.
-                        let from_call = func.blocks.iter().flat_map(|block| &block.ops).any(|op| {
-                            op.result == Some(*v) && matches!(op.kind, OpKind::Call { .. })
-                        });
+                        let from_call =
+                            func.blocks
+                                .iter()
+                                .flat_map(|block| block.all_ops())
+                                .any(|op| {
+                                    op.result == Some(*v) && matches!(op.kind, OpKind::Call { .. })
+                                });
                         let Some(fields) = from_call
                             .then(|| candidates::shape(table, ty, 0))
                             .flatten()
@@ -1367,7 +1363,7 @@ impl Analysis {
 
     fn collect_mutated_nodes(&mut self, func: &Func) {
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
                         if let Some(&node) = self.node_of.get(base) {
@@ -1397,7 +1393,7 @@ impl Analysis {
             }
         }
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let OpKind::SetField {
                     base,
                     variant,
@@ -1660,7 +1656,7 @@ impl Analysis {
                 let mut aggregate_defined: BTreeSet<NodeId> = BTreeSet::new();
                 let mut has_virtual_access: BTreeSet<NodeId> = BTreeSet::new();
                 for block in &func.blocks {
-                    for op in &block.ops {
+                    for op in block.all_ops() {
                         if let (Some(res), OpKind::Aggregate { .. }) = (op.result, &op.kind) {
                             if let Some(&node) = self.node_of.get(&res) {
                                 if candidate_parents.contains(&node) {
@@ -1693,7 +1689,7 @@ impl Analysis {
                 let mut edge_materialized: BTreeSet<NodeId> = BTreeSet::new();
                 for block in &func.blocks {
                     for (target, args) in block.term.edges() {
-                        let target_params = &func.blocks[target.0 as usize].params;
+                        let target_params = &func.blocks[target].params;
                         for (pos, arg) in args.iter().enumerate() {
                             let Some(&arg_node) = self.node_of.get(arg) else {
                                 continue;
@@ -1982,7 +1978,7 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
     rewriter.run()?;
     let mut built = rewriter.builder.finish();
     for (value, carrier) in rewriter.carriers {
-        built.values[value.0 as usize].carrier = carrier;
+        built.values[value].carrier = carrier;
     }
     // Eliminating a projection may alias an existing field, but cannot relabel it. Newly
     // generated fields already have their reconstruction shape, independently of their readers.
@@ -2099,8 +2095,8 @@ impl Rewriter<'_> {
         for cell in &self.old.cells {
             self.builder.cell(cell.ty, cell.boxed, cell.origin);
         }
-        for param in self.old.blocks[0].params.clone() {
-            let def = self.old.values[param.0 as usize];
+        for param in self.old.blocks[FuncBuilder::ENTRY].params.clone() {
+            let def = self.old.values[param];
             let new = self.builder.param(def.ty, def.origin);
             self.retain(param, new);
         }
@@ -2126,8 +2122,8 @@ impl Rewriter<'_> {
             return Some(state);
         }
         let (processed, header) = self.incoming_blocks(id);
-        for param in self.old.blocks[id.0 as usize].params.clone() {
-            let def = self.old.values[param.0 as usize];
+        for param in self.old.blocks[id].params.clone() {
+            let def = self.old.values[param];
             match self.analysis.live_node(param) {
                 Some(node) => {
                     let values = self.fresh_params(id, node, def.origin);
@@ -2144,7 +2140,7 @@ impl Rewriter<'_> {
         }
         for node in self.live_in[id.0 as usize].clone() {
             let arity = self.analysis.arity(node);
-            let origin = self.old.values[self.analysis.nodes[node].def.0 as usize].origin;
+            let origin = self.old.values[self.analysis.nodes[node].def].origin;
             let mut flags = Vec::with_capacity(arity);
             let mut values = Vec::with_capacity(arity);
             for field in 0..arity {
@@ -2212,8 +2208,7 @@ impl Rewriter<'_> {
     /// A freshly emitted retained definition keeps its selected carrier. Projection aliases
     /// bypass this method because their field's carrier is already fixed.
     fn retain(&mut self, old: ValueId, new: ValueId) {
-        self.carriers
-            .insert(new, self.old.values[old.0 as usize].carrier);
+        self.carriers.insert(new, self.old.values[old].carrier);
         self.map.insert(old, new);
     }
 
@@ -2257,8 +2252,8 @@ impl Rewriter<'_> {
 
     /// Walks a block's operations, updating the state and emitting what survives.
     fn ops(&mut self, id: RBlockId, state: &mut State) -> Option<()> {
-        for position in 0..self.old.blocks[id.0 as usize].ops.len() {
-            let op = self.old.blocks[id.0 as usize].ops[position].clone();
+        for position in 0..self.old.blocks[id].plain_ops.len() {
+            let op = self.old.blocks[id].plain_ops[position].clone();
             if let Some(result) = op.result {
                 // A definition of a virtual node: the object is never built.
                 if let Some(node) = self.analysis.live_node(result) {
@@ -2291,7 +2286,7 @@ impl Rewriter<'_> {
             }
             match op.result {
                 Some(result) => {
-                    let ty = self.old.values[result.0 as usize].ty;
+                    let ty = self.old.values[result].ty;
                     let bits = match kind {
                         OpKind::Const(ConstTree::Scalar { bits, .. }) => Some(bits),
                         _ => None,
@@ -2374,7 +2369,7 @@ impl Rewriter<'_> {
         kind: &OpKind,
         state: &mut State,
     ) -> Option<bool> {
-        let origin = self.old.values[result.0 as usize].origin;
+        let origin = self.old.values[result].origin;
         let fields = self.analysis.nodes[node].fields.clone();
         let enum_info = self.analysis.nodes[node].enum_info.clone();
         let deref_from = self.analysis.nodes[node].deref_from;
@@ -2549,7 +2544,7 @@ impl Rewriter<'_> {
                     return Some(false);
                 };
                 let result = op.result?;
-                let ty = self.old.values[result.0 as usize].ty;
+                let ty = self.old.values[result].ty;
                 if let Some(info) = self.analysis.nodes[node].enum_info.clone() {
                     let tag = state.get(&node)?.first()?.value()?;
                     let out = if ty == info.discr_ty {
@@ -2722,7 +2717,7 @@ impl Rewriter<'_> {
     }
 
     fn term(&mut self, id: RBlockId) -> Option<RTerm> {
-        Some(match self.old.blocks[id.0 as usize].term.clone() {
+        Some(match self.old.blocks[id].term.clone() {
             RTerm::Goto(target, args) => RTerm::Goto(target, self.edge(id, target, &args)?),
             RTerm::Switch {
                 scrut,
@@ -2762,7 +2757,7 @@ impl Rewriter<'_> {
     /// everywhere: the edge gets a real object built from the node's exit-state fields.
     fn edge(&mut self, from: RBlockId, to: RBlockId, args: &[ValueId]) -> Option<Vec<ValueId>> {
         let mut out = Vec::with_capacity(args.len());
-        for (position, param) in self.old.blocks[to.0 as usize].params.iter().enumerate() {
+        for (position, param) in self.old.blocks[to].params.iter().enumerate() {
             let arg = *args.get(position)?;
             match self.analysis.live_node(*param) {
                 Some(target) => {
@@ -2842,7 +2837,7 @@ impl Rewriter<'_> {
             active_field: None,
             fields,
         };
-        let def = self.old.values[info.def.0 as usize];
+        let def = self.old.values[info.def];
         let value = self.builder.op(from, kind, def.ty, def.origin);
         self.materialized.insert((from, node), value);
         Some(value)
@@ -2862,7 +2857,7 @@ impl Rewriter<'_> {
             active_field: None,
             fields,
         };
-        let def = self.old.values[info.def.0 as usize];
+        let def = self.old.values[info.def];
         Some(self.builder.op(block, kind, def.ty, def.origin))
     }
 
@@ -2902,7 +2897,7 @@ mod unit {
         FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
         TypeDescriptor, TypeKind, TypeMeta, VariantDescriptor,
     };
-    use crate::jir::{OriginId, StrId};
+    use crate::jir::{CallerLocation, InlineHint, OriginId, StrId};
 
     const I32: TypeId = TypeId(1);
     const PAIR: TypeId = TypeId(2);
@@ -3054,9 +3049,7 @@ mod unit {
                         parameters: 2,
                         spread: None,
                         caller_location: false,
-                        inline_never: false,
-                        inline_hint: false,
-                        inline_always: false,
+                        inline: InlineHint::None,
                     },
                     arguments: vec![VIEW, VIEW],
                     result: I32,
@@ -3144,7 +3137,7 @@ mod unit {
             b.terminate(entry, RTerm::Return(Some(result)));
             let mut func = b.finish();
             for value in std::iter::once(native).chain(native_read) {
-                func.values[value.0 as usize].carrier = Carrier::SliceView;
+                func.values[value].carrier = Carrier::SliceView;
             }
             let policy = super::super::observed_carriers(&func);
             func.verify_carriers(&table, policy).unwrap();
@@ -3155,8 +3148,8 @@ mod unit {
             );
             func.verify_carriers(&table, policy).unwrap();
             assert!(
-                func.blocks[0]
-                    .ops
+                func.blocks[FuncBuilder::ENTRY]
+                    .plain_ops
                     .iter()
                     .any(|op| { matches!(op.kind, OpKind::Aggregate { ty: TUPLE, .. }) }),
                 "{access}: unsupported field shape stays materialized"
@@ -3188,9 +3181,7 @@ mod unit {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![VIEW],
                 result: VIEW,
@@ -3242,7 +3233,7 @@ mod unit {
         b.terminate(merge, RTerm::Return(Some(baseline)));
         let mut func = b.finish();
         for value in [native, copied, merged] {
-            func.values[value.0 as usize].carrier = Carrier::SliceView;
+            func.values[value].carrier = Carrier::SliceView;
         }
         let policy = super::super::observed_carriers(&func);
         func.verify_carriers(&table, policy).unwrap();
@@ -3270,7 +3261,7 @@ mod unit {
         assert_eq!(
             func.blocks
                 .iter()
-                .flat_map(|block| &block.ops)
+                .flat_map(|block| block.all_ops())
                 .filter(|op| matches!(op.kind, OpKind::Convert { .. }))
                 .count(),
             1,
@@ -3293,9 +3284,7 @@ mod unit {
                     parameters: 0,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: Vec::new(),
                 result: I32,
@@ -3317,7 +3306,7 @@ mod unit {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3360,12 +3349,12 @@ mod unit {
         assert_eq!(stats.scalarized, 1);
         assert_eq!(stats.escaped, 0);
         func.verify(&table).expect("scalarized call copy verifies");
-        assert!(!func.blocks[0].ops.iter().any(|op| {
+        assert!(!func.blocks[FuncBuilder::ENTRY].plain_ops.iter().any(|op| {
             op.result
-                .is_some_and(|result| func.values[result.0 as usize].ty == PAIR)
+                .is_some_and(|result| func.values[result].ty == PAIR)
                 && matches!(op.kind, OpKind::Copy(_))
         }));
-        assert!(func.blocks[0].ops.iter().any(|op| {
+        assert!(func.blocks[FuncBuilder::ENTRY].plain_ops.iter().any(|op| {
             matches!(
                 op.kind,
                 OpKind::Field {
@@ -3392,9 +3381,7 @@ mod unit {
                     parameters: 0,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: Vec::new(),
                 result: I32,
@@ -3454,7 +3441,7 @@ mod unit {
                 },
                 function: None,
                 args: vec![view],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3482,8 +3469,8 @@ mod unit {
         assert_eq!(stats.scalarized, 1, "the unrelated object keeps its fields");
         assert!(func.verify(&table).is_ok());
         assert!(
-            func.blocks[0]
-                .ops
+            func.blocks[FuncBuilder::ENTRY]
+                .plain_ops
                 .iter()
                 .any(|op| matches!(op.kind, OpKind::BorrowView { .. })),
             "the escaping object's reference is still taken"
@@ -3507,9 +3494,7 @@ mod unit {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![PAIR],
                 result: I32,
@@ -3582,8 +3567,8 @@ mod unit {
         assert_eq!(stats.scalarized, 1, "the built pair stays virtual");
         assert!(func.verify(&table).is_ok());
         assert_eq!(
-            func.blocks[right.0 as usize]
-                .ops
+            func.blocks[right]
+                .plain_ops
                 .iter()
                 .filter(|op| matches!(op.kind, OpKind::Aggregate { .. }))
                 .count(),
@@ -3591,8 +3576,8 @@ mod unit {
             "the pair is built once, on the edge that needs it"
         );
         assert!(
-            func.blocks[entry.0 as usize]
-                .ops
+            func.blocks[entry]
+                .plain_ops
                 .iter()
                 .all(|op| !matches!(op.kind, OpKind::Aggregate { .. })),
             "no object is built anywhere else"
@@ -3707,9 +3692,7 @@ mod unit {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32],
                 result: I32,
@@ -3745,8 +3728,8 @@ mod unit {
         assert_eq!(stats.scalarized, 1);
         assert_eq!(stats.escaped, 0);
         assert!(func.verify(&table).is_ok());
-        assert!(func.blocks[0]
-            .ops
+        assert!(func.blocks[FuncBuilder::ENTRY]
+            .plain_ops
             .iter()
             .all(|op| !matches!(op.kind, OpKind::Aggregate { .. })));
     }
@@ -3767,9 +3750,7 @@ mod unit {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32],
                 result: I32,
@@ -3963,7 +3944,7 @@ mod unit {
         crate::opt::dce::run(&mut func, &table);
         assert!(func.verify(&table).is_ok());
         for block in &func.blocks {
-            assert!(block.ops.iter().all(|op| !matches!(
+            assert!(block.all_ops().all(|op| !matches!(
                 op.kind,
                 OpKind::Aggregate { .. }
                     | OpKind::BorrowView { .. }
@@ -3990,9 +3971,7 @@ mod unit {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32],
                 result: I32,
@@ -4088,9 +4067,7 @@ mod unit {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32],
                 result: I32,
@@ -4134,7 +4111,7 @@ mod unit {
                 },
                 function: None,
                 args: vec![r],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4258,9 +4235,7 @@ mod unit {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32],
                 result: I32,
@@ -4461,9 +4436,7 @@ mod unit {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32],
                 result: I32,
@@ -4552,7 +4525,7 @@ mod tests {
 
     use crate::jir::interns::StrId;
     use crate::jir::repr::Func;
-    use crate::jir::semantic::{BodyKind, TypeId};
+    use crate::jir::semantic::TypeId;
     use crate::jir::types::TypeTable;
     use crate::lower::ssa;
 
@@ -4693,7 +4666,7 @@ mod tests {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !matches!(body.kind, BodyKind::Function) {
+            if !body.kind.is_function() {
                 continue;
             }
             if let Some(index) = interns
@@ -4731,7 +4704,7 @@ mod tests {
                 &before
                     .params
                     .iter()
-                    .map(|param| before.values[param.0 as usize].ty)
+                    .map(|param| before.values[*param].ty)
                     .collect::<Vec<_>>(),
                 table,
             ) else {
@@ -4774,7 +4747,7 @@ mod tests {
     mod cell_demotion_tests {
         use crate::jir::interns::Interns;
         use crate::jir::origin::OriginId;
-        use crate::jir::repr::{FuncBuilder, OpKind, Proj, RTerm, Root};
+        use crate::jir::repr::{CellId, FuncBuilder, OpKind, Proj, RTerm, Root};
         use crate::jir::semantic::{
             AbiSignature, BinaryOp, CallSemantic, Callee, ConstTree, DefinitionId, ItemId,
             Signature, TypeId,
@@ -4783,6 +4756,7 @@ mod tests {
             FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
             PointerForm, TypeDescriptor, TypeKind, TypeMeta, VariantDescriptor,
         };
+        use crate::jir::{CallerLocation, InlineHint};
 
         const O: OriginId = OriginId(0);
         const I32: TypeId = TypeId(1);
@@ -5090,23 +5064,23 @@ mod tests {
                     "unboxing optimization diverged under JIR interpreter"
                 );
             }
-            assert!(!func.cells[0].boxed, "cell should be unboxed");
+            assert!(!func.cells[CellId(0)].boxed, "cell should be unboxed");
             assert!(
-                !func.blocks[0]
-                    .ops
+                !func.blocks[FuncBuilder::ENTRY]
+                    .plain_ops
                     .iter()
                     .any(|op| matches!(op.kind, OpKind::BorrowView { .. })),
                 "dead BorrowView ops should be removed"
             );
             // Guard ensures mutated param cell is not dropped by `emit.rs` `param_cells`.
-            let stores = func.blocks[0]
-                .ops
+            let stores = func.blocks[FuncBuilder::ENTRY]
+                .plain_ops
                 .iter()
                 .filter(|op| matches!(op.kind, OpKind::CellStore { .. }))
                 .count();
             assert_eq!(stores, 2);
-            let first_store = func.blocks[0]
-                .ops
+            let first_store = func.blocks[FuncBuilder::ENTRY]
+                .plain_ops
                 .iter()
                 .find_map(|op| match op.kind {
                     OpKind::CellStore { v, .. } => Some(v),
@@ -5160,7 +5134,7 @@ mod tests {
                         },
                         function: None,
                         args: vec![r],
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
                         host: None,
                     },
@@ -5171,7 +5145,7 @@ mod tests {
                 let mut func = b.finish();
                 assert!(!super::super::promote_cell_borrows(&mut func, table));
                 assert!(!super::super::unbox_cells(&mut func, table));
-                assert!(func.cells[0].boxed);
+                assert!(func.cells[CellId(0)].boxed);
             }
 
             // 2. Escapes via BinaryOp::Eq
@@ -5206,7 +5180,7 @@ mod tests {
                 b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(v)));
                 let mut func = b.finish();
                 assert!(!super::super::promote_cell_borrows(&mut func, table));
-                assert!(func.cells[0].boxed);
+                assert!(func.cells[CellId(0)].boxed);
             }
 
             // 3. RawView on Cell prevents unboxing
@@ -5231,7 +5205,7 @@ mod tests {
                 let mut func = b.finish();
                 assert!(!super::super::promote_cell_borrows(&mut func, table));
                 assert!(!super::super::unbox_cells(&mut func, table));
-                assert!(func.cells[0].boxed);
+                assert!(func.cells[CellId(0)].boxed);
             }
         }
 
@@ -5313,7 +5287,7 @@ mod tests {
                 let mut func = b.finish();
                 assert!(!super::super::unbox_cells(&mut func, table));
                 assert!(
-                    func.cells[0].boxed,
+                    func.cells[CellId(0)].boxed,
                     "transparent needs_clone cell must remain boxed"
                 );
             }
@@ -5351,8 +5325,8 @@ mod tests {
                 super::super::guard_mutated_param_cells(&mut func, table);
                 func.verify(table).expect("valid after Move guard");
                 assert!(
-                    func.blocks[0]
-                        .ops
+                    func.blocks[FuncBuilder::ENTRY]
+                        .plain_ops
                         .iter()
                         .any(|op| matches!(op.kind, OpKind::Move(v) if v == p)),
                     "expected Move(param) guard before initial CellStore"
@@ -5535,7 +5509,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![sink_param],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -5552,16 +5526,16 @@ mod tests {
                 "expected init_pair, p_param, next_pair scalarized, got {stats:?}"
             );
             assert!(
-                func.blocks[body.0 as usize]
-                    .ops
+                func.blocks[body]
+                    .plain_ops
                     .iter()
                     .all(|op| !matches!(op.kind, OpKind::Aggregate { .. })),
                 "loop body must not allocate Pair:\n{:#?}",
-                func.blocks[body.0 as usize].ops
+                func.blocks[body].plain_ops
             );
             assert!(
-                func.blocks[exit_pack.0 as usize]
-                    .ops
+                func.blocks[exit_pack]
+                    .plain_ops
                     .iter()
                     .any(|op| matches!(op.kind, OpKind::Aggregate { ty: PAIR_ARR2, .. })),
                 "exit block must lazily materialize Pair and [Pair; 2]"
@@ -5758,9 +5732,7 @@ mod tests {
                             parameters: 1,
                             spread: None,
                             caller_location: false,
-                            inline_never: false,
-                            inline_hint: false,
-                            inline_always: false,
+                            inline: InlineHint::None,
                         },
                     },
                 );
@@ -5771,7 +5743,7 @@ mod tests {
                 let next_block = b.block();
                 if with_invoke {
                     let unwind = b.block();
-                    let _ = b.op(
+                    let _ = b.invoke_op(
                         FuncBuilder::ENTRY,
                         OpKind::Call {
                             callee: Callee::Direct {
@@ -5780,19 +5752,14 @@ mod tests {
                             },
                             function: None,
                             args: Vec::new(),
-                            track_caller: None,
+                            track_caller: CallerLocation::None,
                             semantic: CallSemantic::Ordinary,
                             host: None,
                         },
                         I32,
                         O,
-                    );
-                    b.terminate(
-                        FuncBuilder::ENTRY,
-                        RTerm::Invoke {
-                            normal: (next_block, Vec::new()),
-                            unwind: (unwind, Vec::new()),
-                        },
+                        (next_block, Vec::new()),
+                        (unwind, Vec::new()),
                     );
                     b.terminate(unwind, RTerm::Throw(None));
                 } else {
@@ -5891,11 +5858,11 @@ mod tests {
                     "expected NullNiche cell to flip boxed true -> false (with_invoke={with_invoke})"
                 );
                 func.verify(tbl).expect("post-unbox Func::verify");
-                assert!(!func.cells[cell.0 as usize].boxed);
+                assert!(!func.cells[cell].boxed);
                 assert!(
                     func.blocks
                         .iter()
-                        .flat_map(|blk| &blk.ops)
+                        .flat_map(|blk| blk.all_ops())
                         .all(|op| !matches!(op.kind, OpKind::BorrowView { .. })),
                     "dead BorrowViews must disappear (with_invoke={with_invoke})"
                 );

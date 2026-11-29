@@ -9,11 +9,13 @@ use crate::analysis::param_use::ParamUse;
 use crate::analysis::refs::{self, RefScan};
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
 use crate::jir::decline::{BoundaryDecline, Decline};
-use crate::jir::repr::{Func, Op, OpKind, RTerm, Root, ValueId};
-use crate::jir::semantic::{BodySemantic, Callee, ConstTree, ItemId, TypeId};
+use crate::jir::origin::CallerLocation;
+use crate::jir::repr::{CellId, Func, Op, OpKind, RBlock, RBlockId, RTerm, Root, ValueId};
+use crate::jir::semantic::{BodySemantic, Callee, ConstTree, InlineHint, ItemId, TypeId};
 use crate::jir::summary::ItemClass;
 use crate::jir::types::{EnumRepr, NominalForm, PinnedBoundary, PointerForm, TypeKind, TypeTable};
 use crate::opts::Opts;
+use rcgjs_object::index_vec::IndexVec;
 
 use super::plan::{
     allocate_spill_names, close_over_forwards, field_only_value, inherit_clone_retargets, refuses,
@@ -197,9 +199,7 @@ fn signature(arguments: Vec<TypeId>, result: TypeId) -> Signature {
             parameters,
             spread: None,
             caller_location: false,
-            inline_never: false,
-            inline_hint: false,
-            inline_always: false,
+            inline: InlineHint::None,
         },
     }
 }
@@ -267,7 +267,7 @@ fn caller() -> Func {
             },
             function: None,
             args: vec![view],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: None,
         },
@@ -319,7 +319,7 @@ fn result_caller() -> Func {
             },
             function: None,
             args: vec![x],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: None,
         },
@@ -353,7 +353,7 @@ fn forwarding_result_caller() -> Func {
             },
             function: None,
             args: vec![x],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: None,
         },
@@ -369,7 +369,7 @@ fn forwarding_result_caller() -> Func {
             },
             function: None,
             args: vec![pair],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: None,
         },
@@ -703,7 +703,7 @@ fn an_intrinsic_fallback_names_its_item() {
                 link_name: StrId(0),
             }),
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
         }),
         BTreeSet::from([item(9)])
     );
@@ -719,7 +719,7 @@ fn a_host_call_names_its_callee_and_its_helpers() {
             },
             function: None,
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: Some(HostPayload::Marker {
                 section: StrId(0),
@@ -760,7 +760,7 @@ fn a_host_call_names_the_body_of_a_closure_argument() {
                 },
                 function: None,
                 args: vec![closure],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: crate::jir::semantic::CallSemantic::Ordinary,
                 host: Some(HostPayload::Map { marker: StrId(0) }),
             },
@@ -790,7 +790,7 @@ fn a_plain_direct_call_names_nothing() {
         },
         function: None,
         args: Vec::new(),
-        track_caller: None,
+        track_caller: CallerLocation::None,
         semantic: crate::jir::semantic::CallSemantic::Ordinary,
         host: None,
     })
@@ -839,20 +839,22 @@ fn the_callee_rewrite_takes_fields_and_returns_out_fields() {
     assert_eq!(func.sig.result, U32);
     assert_eq!(func.sig.arguments, vec![U32, U32]);
     assert!(matches!(
-        func.blocks[0].ops[0].kind,
+        func.blocks[RBlockId(0)].plain_ops[0].kind,
         OpKind::Aggregate { ty: PAIR, .. }
     ));
     assert!(matches!(
-        func.blocks[0].ops[1].kind,
+        func.blocks[RBlockId(0)].plain_ops[1].kind,
         OpKind::BorrowView { .. }
     ));
-    let spills = func.blocks[0]
-        .ops
-        .iter()
+    let spills = func.blocks[RBlockId(0)]
+        .all_ops()
         .filter(|op| matches!(op.kind, OpKind::SpillWrite { index: 1, .. }))
         .count();
     assert_eq!(spills, 1);
-    assert!(matches!(func.blocks[0].term, RTerm::Return(Some(_))));
+    assert!(matches!(
+        func.blocks[RBlockId(0)].term,
+        RTerm::Return(Some(_))
+    ));
 }
 
 #[test]
@@ -868,9 +870,8 @@ fn the_caller_rewrite_passes_fields_and_reads_the_spill_back() {
     rewrite_calls(&mut func, &plan, Some(&interns.types));
     func.verify(&interns.types)
         .expect("the rewritten caller verifies");
-    let call = func.blocks[0]
-        .ops
-        .iter()
+    let call = func.blocks[RBlockId(0)]
+        .all_ops()
         .find(|op| matches!(op.kind, OpKind::Call { .. }))
         .expect("the call is still there");
     let OpKind::Call { args, .. } = &call.kind else {
@@ -879,17 +880,15 @@ fn the_caller_rewrite_passes_fields_and_reads_the_spill_back() {
     assert_eq!(args.len(), 2);
     assert!(call.result.is_some());
     assert_eq!(
-        func.blocks[0]
-            .ops
-            .iter()
+        func.blocks[RBlockId(0)]
+            .all_ops()
             .filter(|op| matches!(op.kind, OpKind::SpillRead(1)))
             .count(),
         1
     );
     assert_eq!(
-        func.blocks[0]
-            .ops
-            .iter()
+        func.blocks[RBlockId(0)]
+            .all_ops()
             .filter(|op| matches!(op.kind, OpKind::StoreThrough { .. }))
             .count(),
         2
@@ -905,11 +904,13 @@ fn the_callee_rewrite_returns_an_aggregate_as_lanes() {
     func.verify(&interns.types)
         .expect("the rewritten result callee verifies");
     assert_eq!(func.sig.result, U32);
-    assert!(matches!(func.blocks[0].term, RTerm::Return(Some(_))));
+    assert!(matches!(
+        func.blocks[RBlockId(0)].term,
+        RTerm::Return(Some(_))
+    ));
     assert_eq!(
-        func.blocks[0]
-            .ops
-            .iter()
+        func.blocks[RBlockId(0)]
+            .all_ops()
             .filter(|op| matches!(op.kind, OpKind::SpillWrite { index: 1, .. }))
             .count(),
         1
@@ -925,17 +926,18 @@ fn the_caller_rewrite_rebuilds_a_flat_result_for_sroa() {
     };
     plan.flat.insert(item(3), flat_result_sig());
     let mut func = result_caller();
-    let aggregate = func.blocks[0].ops[0].result.expect("the original result");
+    let aggregate = func.blocks[RBlockId(0)].plain_ops[0]
+        .result
+        .expect("the original result");
     rewrite_calls(&mut func, &plan, Some(&interns.types));
     func.verify(&interns.types)
         .expect("the rewritten result caller verifies");
-    let call = &func.blocks[0].ops[0];
+    let call = &func.blocks[RBlockId(0)].plain_ops[0];
     assert!(call.result.is_some_and(|value| value != aggregate));
-    assert!(func.blocks[0]
-        .ops
-        .iter()
+    assert!(func.blocks[RBlockId(0)]
+        .all_ops()
         .any(|op| matches!(op.kind, OpKind::SpillRead(1))));
-    assert!(func.blocks[0].ops.iter().any(|op| {
+    assert!(func.blocks[RBlockId(0)].all_ops().any(|op| {
         op.result == Some(aggregate) && matches!(op.kind, OpKind::Aggregate { ty: PAIR, .. })
     }));
 }
@@ -950,7 +952,7 @@ fn only_field_consumers_admit_a_flat_result() {
 
     let mut returned_whole = result_caller();
     returned_whole.sig.result = PAIR;
-    returned_whole.blocks[0].term = RTerm::Return(Some(ValueId(1)));
+    returned_whole.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(1)));
     assert!(field_only_value(&returned_whole, ValueId(1), &result, &BTreeMap::new()).is_none());
 }
 
@@ -1133,7 +1135,7 @@ fn a_tracked_caller_pins_its_callee_and_reports_its_own_reason() {
     // The scan records the callee of every direct call a `#[track_caller]` body makes.
     let mut pinned = BTreeSet::new();
     for block in &tracked.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let OpKind::Call {
                 callee: Callee::Direct { item, .. },
                 host: None,
@@ -1338,17 +1340,15 @@ fn the_caller_stores_back_through_the_pointer_and_not_through_the_deref() {
     let mut func = caller();
     rewrite_calls(&mut func, &plan, Some(&interns.types));
     func.verify(&interns.types).expect("verifies");
-    assert!(!func.blocks[0]
-        .ops
-        .iter()
+    assert!(!func.blocks[RBlockId(0)]
+        .all_ops()
         .any(|op| matches!(op.kind, OpKind::SetField { .. })));
-    let stores = func.blocks[0]
-        .ops
-        .iter()
+    let stores = func.blocks[RBlockId(0)]
+        .all_ops()
         .filter(|op| matches!(op.kind, OpKind::StoreThrough { .. }))
         .count();
     assert_eq!(stores, 2);
-    assert!(func.blocks[0].ops.iter().any(|op| matches!(
+    assert!(func.blocks[RBlockId(0)].all_ops().any(|op| matches!(
         &op.kind,
         OpKind::BorrowView { path, .. }
             if matches!(path.as_slice(), [Proj::Deref, Proj::Field { field: 1, .. }])
@@ -1664,7 +1664,7 @@ fn scalar_ref_and_mut_enum_rewrite_verify_and_unbox() {
             },
             function: None,
             args: vec![s_ptr, x, a_ptr],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: None,
         },
@@ -1701,12 +1701,12 @@ fn scalar_ref_and_mut_enum_rewrite_verify_and_unbox() {
     rewrite_callee_with(&mut callee_func, &sig, Some(&interns.types));
     unbox_scalar_ref_cells(&mut callee_func, &interns.types);
     callee_func.verify(&interns.types).expect("callee verifies");
-    assert!(!callee_func.cells[0].boxed, "callee cell unboxed");
+    assert!(!callee_func.cells[CellId(0)].boxed, "callee cell unboxed");
 
     rewrite_calls(&mut caller_func, &plan, Some(&interns.types));
     unbox_scalar_ref_cells(&mut caller_func, &interns.types);
     caller_func.verify(&interns.types).expect("caller verifies");
-    assert!(!caller_func.cells[0].boxed, "caller cell unboxed");
+    assert!(!caller_func.cells[CellId(0)].boxed, "caller cell unboxed");
 
     let mut opts = Opts::default();
     opts.optimizer = crate::opts::OptimizerMode::On;
@@ -1723,7 +1723,7 @@ fn scalar_ref_and_mut_enum_rewrite_verify_and_unbox() {
         callee_func
             .blocks
             .iter()
-            .flat_map(|b| &b.ops)
+            .flat_map(RBlock::all_ops)
             .any(|op| matches!(op.kind, OpKind::Binary { .. })),
         "optimized callee kept Add in Ready branch: {callee_func:#?}"
     );
@@ -2121,7 +2121,7 @@ fn mutated_recursive_by_value_param_is_not_flattened() {
             },
             function: None,
             args: vec![mut_view],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: None,
         },
@@ -2197,7 +2197,7 @@ fn mutated_recursive_by_value_param_is_not_flattened() {
                 },
                 function: None,
                 args: vec![outer_v_id],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: crate::jir::semantic::CallSemantic::Ordinary,
                 host: None,
             },
@@ -2215,11 +2215,12 @@ fn mutated_recursive_by_value_param_is_not_flattened() {
         let mut it = link_item(name, refs);
         let body = crate::jir::semantic::Body {
             item: func.item,
-            kind: crate::jir::semantic::BodyKind::Function,
+            kind: crate::jir::semantic::BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            },
             semantic: crate::jir::semantic::BodySemantic::Ordinary,
             signature: func.sig.clone(),
-            locals: Vec::new(),
-            blocks: Vec::new(),
         };
         let hash = crate::jir::summary::semantic_hash(&body, &interns);
         let physical = crate::jir::summary::PhysicalSummary::of(&body, &interns.types, hash);
@@ -2693,7 +2694,7 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
     );
     eb.terminate(b_base, RTerm::Return(Some(base_ok)));
 
-    let sub = eb.op(
+    let sub = eb.invoke_op(
         b_rec,
         OpKind::Call {
             callee: Callee::Direct {
@@ -2702,19 +2703,14 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
             },
             function: None,
             args: vec![x],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: None,
         },
         t_drop_res,
         NO_ORIGIN,
-    );
-    eb.terminate(
-        b_rec,
-        RTerm::Invoke {
-            normal: (b_norm, Vec::new()),
-            unwind: (b_unwind, Vec::new()),
-        },
+        (b_norm, Vec::new()),
+        (b_unwind, Vec::new()),
     );
     eb.terminate(b_unwind, RTerm::Throw(None));
     let discr = eb.op(b_norm, OpKind::Discriminant(sub), U32, NO_ORIGIN);
@@ -2786,7 +2782,7 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
             },
             function: None,
             args: vec![mx],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: crate::jir::semantic::CallSemantic::Ordinary,
             host: None,
         },
@@ -2803,16 +2799,17 @@ fn sentinel_result_plans_recursive_needs_drop_invoke_and_escaping_callers() {
         }
         let body = Body {
             item: id,
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            },
             semantic: BodySemantic::Ordinary,
             signature: sig,
-            locals: Vec::new(),
-            blocks: vec![BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            }],
         };
         let hash = crate::jir::summary::semantic_hash(&body, &shared);
         let physical = PhysicalSummary::of(&body, &shared.types, hash);
@@ -3196,7 +3193,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![s],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3220,7 +3217,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![s],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3236,7 +3233,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![s],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3277,7 +3274,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![prefix],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3293,7 +3290,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![s],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3317,7 +3314,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![s],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3343,7 +3340,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![v],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
                 host: None,
             },
@@ -3380,7 +3377,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![vec_sl],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3396,7 +3393,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![arr_sl],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3412,7 +3409,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![const_sl],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3446,7 +3443,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![vec_sl],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3462,7 +3459,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![sub_nonzero],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3516,7 +3513,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![off_view],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3533,7 +3530,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![vec_sl],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3579,7 +3576,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![st0],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3595,7 +3592,7 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
                 },
                 function: None,
                 args: vec![st2],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3613,16 +3610,17 @@ fn zero_offset_slice_specialization_positive_and_negative_cases() {
         }
         let body = Body {
             item: id,
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            },
             semantic: BodySemantic::Ordinary,
             signature: sig,
-            locals: Vec::new(),
-            blocks: vec![BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            }],
         };
         let hash = crate::jir::summary::semantic_hash(&body, &shared);
         let physical = PhysicalSummary::of(&body, &shared.types, hash);

@@ -2,7 +2,9 @@
 //! helpers answer the way v1's `value.rs` did.
 
 use super::interns::Interns;
-use super::origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId};
+use super::origin::{
+    CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
+};
 use super::semantic::*;
 use super::summary::NormalizedBody;
 use super::types::*;
@@ -272,7 +274,152 @@ fn build_body(interns: &mut Interns) -> Body {
     };
     Body {
         item: item(100),
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: crate::index_vec::IndexVec::from(vec![
+                Local {
+                    id: LocalId(0),
+                    role: LocalRole::Return,
+                    ty: OPTION_I32,
+                },
+                Local {
+                    id: LocalId(1),
+                    role: LocalRole::Argument,
+                    ty: I32,
+                },
+                Local {
+                    id: LocalId(2),
+                    role: LocalRole::Temporary,
+                    ty: I32,
+                },
+                Local {
+                    id: LocalId(3),
+                    role: LocalRole::Temporary,
+                    ty: DYN,
+                },
+                Local {
+                    id: LocalId(4),
+                    role: LocalRole::Temporary,
+                    ty: UNIT,
+                },
+            ]),
+            blocks: crate::index_vec::IndexVec::from(vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: vec![
+                        Statement {
+                            kind: StatementKind::StorageLive(LocalId(2)),
+                        },
+                        Statement {
+                            kind: StatementKind::Assign {
+                                destination: place(2, I32),
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: Operand {
+                                        ty: I32,
+                                        kind: OperandKind::Copy(place(1, I32)),
+                                    },
+                                    right: constant_i32(1),
+                                },
+                            },
+                        },
+                    ],
+                    terminator: Terminator::Switch {
+                        discriminant: Operand {
+                            ty: I32,
+                            kind: OperandKind::Copy(place(2, I32)),
+                        },
+                        targets: vec![(0, BlockId(1))],
+                        otherwise: BlockId(2),
+                    },
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: place(0, OPTION_I32),
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Adt {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 10,
+                                    },
+                                    variant: 0,
+                                    active_field: None,
+                                },
+                                result: OPTION_I32,
+                                operands: Vec::new(),
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: UNIT,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        },
+                        callee: Callee::Direct {
+                            item: item(200),
+                            link_name: link,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
+                            ty: I32,
+                            kind: OperandKind::Move(place(2, I32)),
+                        }],
+                        destination: place(0, OPTION_I32),
+                        target: Some(BlockId(3)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::Site(location),
+                        host: None,
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: UNIT,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        },
+                        callee: Callee::Virtual {
+                            slot: 3,
+                            receiver: DYN,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![Operand {
+                            ty: DYN,
+                            kind: OperandKind::Move(place(3, DYN)),
+                        }],
+                        destination: place(4, UNIT),
+                        target: Some(BlockId(4)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        host: Some(HostPayload::Map { marker: member }),
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(4),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Drop {
+                        place: place(0, OPTION_I32),
+                        target: BlockId(1),
+                        unwind: Unwind::Continue,
+                        replace: false,
+                        async_drop: None,
+                        glue: DropGlue::None,
+                    },
+                },
+            ]),
+        },
         semantic: BodySemantic::Ordinary,
         signature: Signature {
             arguments: vec![I32],
@@ -281,154 +428,9 @@ fn build_body(interns: &mut Interns) -> Body {
                 parameters: 1,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
                 ..AbiSignature::default()
             },
         },
-        locals: vec![
-            Local {
-                id: LocalId(0),
-                role: LocalRole::Return,
-                ty: OPTION_I32,
-            },
-            Local {
-                id: LocalId(1),
-                role: LocalRole::Argument,
-                ty: I32,
-            },
-            Local {
-                id: LocalId(2),
-                role: LocalRole::Temporary,
-                ty: I32,
-            },
-            Local {
-                id: LocalId(3),
-                role: LocalRole::Temporary,
-                ty: DYN,
-            },
-            Local {
-                id: LocalId(4),
-                role: LocalRole::Temporary,
-                ty: UNIT,
-            },
-        ],
-        blocks: vec![
-            BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: vec![
-                    Statement {
-                        kind: StatementKind::StorageLive(LocalId(2)),
-                    },
-                    Statement {
-                        kind: StatementKind::Assign {
-                            destination: place(2, I32),
-                            value: Rvalue::Binary {
-                                op: BinaryOp::Add,
-                                left: Operand {
-                                    ty: I32,
-                                    kind: OperandKind::Copy(place(1, I32)),
-                                },
-                                right: constant_i32(1),
-                            },
-                        },
-                    },
-                ],
-                terminator: Terminator::Switch {
-                    discriminant: Operand {
-                        ty: I32,
-                        kind: OperandKind::Copy(place(2, I32)),
-                    },
-                    targets: vec![(0, BlockId(1))],
-                    otherwise: BlockId(2),
-                },
-            },
-            BasicBlock {
-                id: BlockId(1),
-                cleanup: false,
-                statements: vec![Statement {
-                    kind: StatementKind::Assign {
-                        destination: place(0, OPTION_I32),
-                        value: Rvalue::Aggregate {
-                            kind: AggregateKind::Adt {
-                                definition: DefinitionId {
-                                    crate_id: 1,
-                                    local_hash: 10,
-                                },
-                                variant: 0,
-                                active_field: None,
-                            },
-                            result: OPTION_I32,
-                            operands: Vec::new(),
-                        },
-                    },
-                }],
-                terminator: Terminator::Return,
-            },
-            BasicBlock {
-                id: BlockId(2),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: UNIT,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    },
-                    callee: Callee::Direct {
-                        item: item(200),
-                        link_name: link,
-                    },
-                    semantic: CallSemantic::Ordinary,
-                    arguments: vec![Operand {
-                        ty: I32,
-                        kind: OperandKind::Move(place(2, I32)),
-                    }],
-                    destination: place(0, OPTION_I32),
-                    target: Some(BlockId(3)),
-                    unwind: Unwind::Continue,
-                    track_caller: Some(location),
-                    host: None,
-                }),
-            },
-            BasicBlock {
-                id: BlockId(3),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: UNIT,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    },
-                    callee: Callee::Virtual {
-                        slot: 3,
-                        receiver: DYN,
-                    },
-                    semantic: CallSemantic::Ordinary,
-                    arguments: vec![Operand {
-                        ty: DYN,
-                        kind: OperandKind::Move(place(3, DYN)),
-                    }],
-                    destination: place(4, UNIT),
-                    target: Some(BlockId(4)),
-                    unwind: Unwind::Continue,
-                    track_caller: None,
-                    host: Some(HostPayload::Map { marker: member }),
-                }),
-            },
-            BasicBlock {
-                id: BlockId(4),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Drop {
-                    place: place(0, OPTION_I32),
-                    target: BlockId(1),
-                    unwind: Unwind::Continue,
-                    replace: false,
-                    async_drop: None,
-                    glue: DropGlue::None,
-                },
-            },
-        ],
     }
 }
 
@@ -458,8 +460,8 @@ fn build_origins(interns: &mut Interns, body: &Body) -> OriginTable {
     OriginTable {
         origins,
         statements: vec![OriginId(0); body.statement_count()],
-        terminators: vec![OriginId(0); body.blocks.len()],
-        locals: vec![OriginId(1); body.locals.len()],
+        terminators: vec![OriginId(0); body.function_blocks().len()],
+        locals: vec![OriginId(1); body.function_locals().len()],
         item_path: path,
         root: Some(fact),
     }
@@ -523,11 +525,16 @@ fn verify_rejects_broken_bodies() {
     let body = build_body(&mut interns);
 
     let mut swapped = body.clone();
-    swapped.locals.swap(0, 1);
+    swapped
+        .as_function_mut()
+        .unwrap()
+        .0
+        .as_mut_slice()
+        .swap(0, 1);
     assert!(swapped.verify(&interns.types, &interns).is_err());
 
     let mut missing_type = body.clone();
-    missing_type.locals[2].ty = TypeId(999);
+    missing_type.as_function_mut().unwrap().0[LocalId(2)].ty = TypeId(999);
     let error = missing_type
         .verify(&interns.types, &interns)
         .expect_err("missing type");
@@ -537,7 +544,7 @@ fn verify_rejects_broken_bodies() {
     );
 
     let mut bad_block = body.clone();
-    bad_block.blocks[0].terminator = Terminator::Goto(BlockId(42));
+    bad_block.function_blocks_mut().unwrap()[BlockId(0)].terminator = Terminator::Goto(BlockId(42));
     assert_eq!(
         bad_block
             .verify(&interns.types, &interns)
@@ -547,7 +554,9 @@ fn verify_rejects_broken_bodies() {
     );
 
     let mut bad_receiver = body.clone();
-    if let Terminator::Call(call) = &mut bad_receiver.blocks[3].terminator {
+    if let Terminator::Call(call) =
+        &mut bad_receiver.function_blocks_mut().unwrap()[BlockId(3)].terminator
+    {
         call.callee = Callee::Virtual {
             slot: 3,
             receiver: I32,
@@ -561,21 +570,10 @@ fn verify_rejects_broken_bodies() {
         "late-IR virtual call receiver is not a trait object"
     );
 
-    let mut static_with_cfg = body.clone();
-    static_with_cfg.kind = BodyKind::Static {
-        init: ConstTree::Unit,
-        mutable: false,
-    };
-    assert_eq!(
-        static_with_cfg
-            .verify(&interns.types, &interns)
-            .expect_err("static with CFG")
-            .message,
-        "late-IR static contains a function CFG"
-    );
-
     let mut bad_string = body;
-    if let Terminator::Call(call) = &mut bad_string.blocks[2].terminator {
+    if let Terminator::Call(call) =
+        &mut bad_string.function_blocks_mut().unwrap()[BlockId(2)].terminator
+    {
         call.callee = Callee::Runtime {
             member: super::interns::StrId(4242),
             sysroot: true,
@@ -609,8 +607,6 @@ fn static_and_vtable_bodies_verify() {
         },
         semantic: BodySemantic::Ordinary,
         signature: signature.clone(),
-        locals: Vec::new(),
-        blocks: Vec::new(),
     };
     static_body
         .verify(&interns.types, &interns)
@@ -637,8 +633,6 @@ fn static_and_vtable_bodies_verify() {
         },
         semantic: BodySemantic::Ordinary,
         signature,
-        locals: Vec::new(),
-        blocks: Vec::new(),
     };
     vtable
         .verify(&interns.types, &interns)
@@ -757,17 +751,20 @@ fn interns_dedup_and_keep_ids_stable() {
 }
 
 #[test]
-fn schema_v25_track_caller_sentinels_and_dyn_upcast_verify_and_normalize() {
+fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() {
     const {
-        assert!(super::JIR_SCHEMA >= 25);
+        assert!(super::JIR_SCHEMA >= 27);
     }
-    assert!(SourceFactId::FORWARD.is_sentinel());
-    assert!(SourceFactId::FORWARD.is_forward());
-    assert!(!SourceFactId::FORWARD.is_not_tracked());
-    assert!(SourceFactId::NOT_TRACKED.is_sentinel());
-    assert!(SourceFactId::NOT_TRACKED.is_not_tracked());
-    assert!(!SourceFactId::NOT_TRACKED.is_forward());
-    assert!(!SourceFactId(0).is_sentinel());
+    assert!(CallerLocation::Forward.is_forward());
+    assert!(!CallerLocation::Forward.is_not_tracked());
+    assert!(CallerLocation::Forward.is_tracked());
+    assert!(CallerLocation::NotTracked.is_not_tracked());
+    assert!(!CallerLocation::NotTracked.is_forward());
+    assert!(!CallerLocation::NotTracked.is_tracked());
+    assert_eq!(
+        CallerLocation::Site(SourceFactId(0)).site(),
+        Some(SourceFactId(0))
+    );
 
     let mut interns = build_interns();
     let callee_name = interns.intern_str("callee$h1");
@@ -780,7 +777,90 @@ fn schema_v25_track_caller_sentinels_and_dyn_upcast_verify_and_normalize() {
             definition: def_id(90),
             instantiation: 0,
         },
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: crate::index_vec::IndexVec::from(vec![
+                Local {
+                    id: LocalId(0),
+                    role: LocalRole::Return,
+                    ty: I32,
+                },
+                Local {
+                    id: LocalId(1),
+                    role: LocalRole::Argument,
+                    ty: I32,
+                },
+            ]),
+            blocks: crate::index_vec::IndexVec::from(vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: place(0, I32),
+                            value: Rvalue::Cast {
+                                kind: CastKind::DynUpcast { slot: Some(4) },
+                                value: Operand {
+                                    ty: I32,
+                                    kind: OperandKind::Copy(place(1, I32)),
+                                },
+                                result: I32,
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: UNIT,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        },
+                        callee: Callee::Direct {
+                            item: ItemId {
+                                definition: def_id(91),
+                                instantiation: 0,
+                            },
+                            link_name: callee_name,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![constant_i32(1)],
+                        destination: place(0, I32),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::NotTracked,
+                        host: None,
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: UNIT,
+                            kind: OperandKind::Constant(Constant::ZeroSized),
+                        },
+                        callee: Callee::Direct {
+                            item: ItemId {
+                                definition: def_id(92),
+                                instantiation: 0,
+                            },
+                            link_name: callee_name,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: vec![constant_i32(2)],
+                        destination: place(0, I32),
+                        target: Some(BlockId(2)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::Forward,
+                        host: None,
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+        },
         semantic: BodySemantic::Ordinary,
         signature: Signature {
             arguments: vec![I32],
@@ -788,114 +868,34 @@ fn schema_v25_track_caller_sentinels_and_dyn_upcast_verify_and_normalize() {
             abi: AbiSignature {
                 parameters: 2,
                 caller_location: true,
+                inline: InlineHint::Hint,
                 ..AbiSignature::default()
             },
         },
-        locals: vec![
-            Local {
-                id: LocalId(0),
-                role: LocalRole::Return,
-                ty: I32,
-            },
-            Local {
-                id: LocalId(1),
-                role: LocalRole::Argument,
-                ty: I32,
-            },
-        ],
-        blocks: vec![
-            BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: vec![Statement {
-                    kind: StatementKind::Assign {
-                        destination: place(0, I32),
-                        value: Rvalue::Cast {
-                            kind: CastKind::DynUpcast { slot: Some(4) },
-                            value: Operand {
-                                ty: I32,
-                                kind: OperandKind::Copy(place(1, I32)),
-                            },
-                            result: I32,
-                        },
-                    },
-                }],
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: UNIT,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    },
-                    callee: Callee::Direct {
-                        item: ItemId {
-                            definition: def_id(91),
-                            instantiation: 0,
-                        },
-                        link_name: callee_name,
-                    },
-                    semantic: CallSemantic::Ordinary,
-                    arguments: vec![constant_i32(1)],
-                    destination: place(0, I32),
-                    target: Some(BlockId(1)),
-                    unwind: Unwind::Continue,
-                    track_caller: Some(SourceFactId::NOT_TRACKED),
-                    host: None,
-                }),
-            },
-            BasicBlock {
-                id: BlockId(1),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: UNIT,
-                        kind: OperandKind::Constant(Constant::ZeroSized),
-                    },
-                    callee: Callee::Direct {
-                        item: ItemId {
-                            definition: def_id(92),
-                            instantiation: 0,
-                        },
-                        link_name: callee_name,
-                    },
-                    semantic: CallSemantic::Ordinary,
-                    arguments: vec![constant_i32(2)],
-                    destination: place(0, I32),
-                    target: Some(BlockId(2)),
-                    unwind: Unwind::Continue,
-                    track_caller: Some(SourceFactId::FORWARD),
-                    host: None,
-                }),
-            },
-            BasicBlock {
-                id: BlockId(2),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            },
-        ],
     };
 
     body.verify(&interns.types, &interns)
-        .expect("sentinels and DynUpcast verify");
-    let encoded = postcard::to_allocvec(&body).expect("encode v25 body");
-    let decoded: Body = postcard::from_bytes(&encoded).expect("decode v25 body");
+        .expect("CallerLocation and DynUpcast verify");
+    let encoded = postcard::to_allocvec(&body).expect("encode v27 body");
+    let decoded: Body = postcard::from_bytes(&encoded).expect("decode v27 body");
     assert_eq!(decoded, body);
 
     let normalized = NormalizedBody::of(&body, &interns);
     assert!(normalized.source_facts.is_empty());
-    match &normalized.body.blocks[0].terminator {
-        Terminator::Call(call) => assert_eq!(call.track_caller, Some(SourceFactId::NOT_TRACKED)),
+    let norm_blocks = normalized.body.function_blocks();
+    match &norm_blocks[0].terminator {
+        Terminator::Call(call) => assert_eq!(call.track_caller, CallerLocation::NotTracked),
         other => panic!("expected call, got {other:?}"),
     }
-    match &normalized.body.blocks[1].terminator {
-        Terminator::Call(call) => assert_eq!(call.track_caller, Some(SourceFactId::FORWARD)),
+    match &norm_blocks[1].terminator {
+        Terminator::Call(call) => assert_eq!(call.track_caller, CallerLocation::Forward),
         other => panic!("expected call, got {other:?}"),
     }
 }
 
 #[test]
 fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 26);
+    assert_eq!(super::JIR_SCHEMA, 27);
 
     let mut table = TypeTable::new();
     let i32_desc = scalar(

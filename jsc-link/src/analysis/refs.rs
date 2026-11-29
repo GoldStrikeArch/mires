@@ -103,7 +103,7 @@ pub fn scan_op(func: &Func, op: &Op, table: Option<&TypeTable>, scan: &mut RefSc
                 scan.named.insert(helper.item);
             }
             for arg in args {
-                scan_closure_type(func.values[arg.0 as usize].ty, table, &mut scan.named);
+                scan_closure_type(func.values[*arg].ty, table, &mut scan.named);
             }
         }
         OpKind::Drop {

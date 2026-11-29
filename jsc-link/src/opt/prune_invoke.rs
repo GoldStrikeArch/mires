@@ -316,7 +316,7 @@ fn panic_impl_reaches_js_panic_error(
         };
         if let (Some(Ok(func)), Some(interns)) = (funcs.get(cur), item.jir.interns()) {
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     let OpKind::Call { callee, .. } = &op.kind else {
                         continue;
                     };
@@ -468,7 +468,7 @@ impl<'a> ThrowAnalysis<'a> {
                 }
             }
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     refs::scan_op(func, op, types, &mut scan);
                     let fn_ptr_boundary = match &op.kind {
                         OpKind::Host { args, .. }
@@ -500,14 +500,14 @@ impl<'a> ThrowAnalysis<'a> {
                             continue;
                         };
                         if let Some(res_val) = op.result {
-                            if let Some(vdef) = func.values.get(res_val.0 as usize) {
+                            if let Some(vdef) = func.values.get(res_val) {
                                 if type_contains_fn_ptr(vdef.ty, types, &mut BTreeSet::new()) {
                                     external_fn_ptr = true;
                                 }
                             }
                         }
                         if args.iter().any(|arg| {
-                            func.values.get(arg.0 as usize).is_some_and(|vdef| {
+                            func.values.get(*arg).is_some_and(|vdef| {
                                 type_contains_fn_ptr(vdef.ty, types, &mut BTreeSet::new())
                             })
                         }) {
@@ -640,7 +640,7 @@ impl<'a> ThrowAnalysis<'a> {
                 let Some(runtime_arg) = args.get(2) else {
                     return true;
                 };
-                let Some(vdef) = func.values.get(runtime_arg.0 as usize) else {
+                let Some(vdef) = func.values.get(*runtime_arg) else {
                     return true;
                 };
                 let peeled = interns.types.peeled(vdef.ty);
@@ -827,38 +827,35 @@ impl<'a> ThrowAnalysis<'a> {
                 let mut throws = false;
                 if !func.blocks.is_empty() {
                     let mut visited = vec![false; func.blocks.len()];
-                    let mut work = vec![0usize];
+                    let mut work = vec![RBlockId(0)];
                     while let Some(bi) = work.pop() {
-                        if visited.get(bi).copied().unwrap_or(true) {
+                        if visited.get(bi.0 as usize).copied().unwrap_or(true) {
                             continue;
                         }
-                        visited[bi] = true;
+                        visited[bi.0 as usize] = true;
                         let block = &func.blocks[bi];
                         if matches!(block.term, RTerm::Throw(_)) {
                             throws = true;
                             break;
                         }
                         match &block.term {
-                            RTerm::Invoke { normal, unwind } => {
-                                let protected_idx = block.protected_op_index().unwrap_or(0);
-                                if block.ops[..protected_idx]
+                            RTerm::Invoke { op, normal, unwind } => {
+                                if block
+                                    .plain_ops
                                     .iter()
                                     .any(|op| self.op_throws(func, op, interns, &may_throw_host))
                                 {
                                     throws = true;
                                     break;
                                 }
-                                work.push(normal.0 .0 as usize);
-                                let last_throws = block.protected_op().is_some_and(|op| {
-                                    self.op_throws(func, op, interns, &may_throw_host)
-                                });
-                                if last_throws {
-                                    work.push(unwind.0 .0 as usize);
+                                work.push(normal.0);
+                                if self.op_throws(func, op, interns, &may_throw_host) {
+                                    work.push(unwind.0);
                                 }
                             }
                             _ => {
                                 if block
-                                    .ops
+                                    .plain_ops
                                     .iter()
                                     .any(|op| self.op_throws(func, op, interns, &may_throw_host))
                                 {
@@ -866,7 +863,7 @@ impl<'a> ThrowAnalysis<'a> {
                                     break;
                                 }
                                 for succ in block.term.successors() {
-                                    work.push(succ.0 as usize);
+                                    work.push(succ);
                                 }
                             }
                         }
@@ -895,29 +892,34 @@ impl<'a> ThrowAnalysis<'a> {
         let mut pruned_sites = Vec::new();
         let block_count = rewritten.blocks.len();
         for bi in 0..block_count {
-            let (normal_target, normal_args, unwind_target) = match &rewritten.blocks[bi].term {
-                RTerm::Invoke { normal, unwind } => (normal.0, normal.1.clone(), unwind.0),
+            let block_id = RBlockId(bi as u32);
+            let unwind_target = match &rewritten.blocks[block_id].term {
+                RTerm::Invoke { unwind, .. } => unwind.0,
                 _ => continue,
             };
-            let block = &rewritten.blocks[bi];
-            let protected_idx = block.protected_op_index().unwrap_or(0);
-            let prefix_throws = block.ops[..protected_idx]
-                .iter()
+            let block = &rewritten.blocks[block_id];
+            let block_throws = block
+                .all_ops()
                 .any(|op| self.op_throws(rewritten, op, interns, may_throw_host));
-            let last_throws = block
-                .protected_op()
-                .is_some_and(|op| self.op_throws(rewritten, op, interns, may_throw_host));
-            if !prefix_throws && !last_throws {
-                rewritten.blocks[bi].term = RTerm::Goto(normal_target, normal_args);
-                pruned_sites.push(InvokePrunedSite {
-                    block: RBlockId(bi as u32),
-                    reason: InvokePruneReason::ProtectedOpCannotThrow,
-                });
+            let reason = if !block_throws {
+                Some(InvokePruneReason::ProtectedOpCannotThrow)
             } else if is_noop_unwind_chain(pre_func, interns, unwind_target, noop_funcs) {
-                rewritten.blocks[bi].term = RTerm::Goto(normal_target, normal_args);
+                Some(InvokePruneReason::NoopUnwindChain)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                let block = &mut rewritten.blocks[block_id];
+                let RTerm::Invoke { op, normal, .. } =
+                    std::mem::replace(&mut block.term, RTerm::Unreachable)
+                else {
+                    unreachable!("checked Invoke above");
+                };
+                block.plain_ops.push(*op);
+                block.term = RTerm::Goto(normal.0, normal.1);
                 pruned_sites.push(InvokePrunedSite {
-                    block: RBlockId(bi as u32),
-                    reason: InvokePruneReason::NoopUnwindChain,
+                    block: block_id,
+                    reason,
                 });
             }
         }
@@ -945,8 +947,8 @@ impl<'a> ThrowAnalysis<'a> {
             .filter_map(|(name, res)| {
                 let f = res.as_ref().ok()?;
                 (f.blocks.len() == 1
-                    && f.blocks[0].ops.is_empty()
-                    && matches!(f.blocks[0].term, RTerm::Return(None)))
+                    && f.blocks[RBlockId(0)].plain_ops.is_empty()
+                    && matches!(f.blocks[RBlockId(0)].term, RTerm::Return(None)))
                 .then(|| name.clone())
             })
             .collect();
@@ -1028,7 +1030,7 @@ const MAX_NOOP_UNWIND_BLOCKS: usize = 64;
 fn collect_escaped_cells(func: &Func) -> BTreeSet<CellId> {
     let mut escaped = BTreeSet::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::BorrowView {
                     root: Root::Cell(cell),
@@ -1090,7 +1092,7 @@ where
     let is_used = |v: ValueId| -> bool {
         func.blocks.iter().any(|b| {
             let mut found = false;
-            for op in &b.ops {
+            for op in b.all_ops() {
                 op.kind.for_each_use(|u| {
                     if u == v {
                         found = true;
@@ -1130,9 +1132,9 @@ where
         }
         let block = func
             .blocks
-            .get(cur.0 as usize)
+            .get(cur)
             .ok_or_else(|| format!("missing unwind block bb{}", cur.0))?;
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Copy(_)
                 | OpKind::Move(_)
@@ -1275,6 +1277,7 @@ mod tests {
     use super::*;
     use crate::item::{item_map, LinkJir, Linkage};
     use crate::jir::interns::Interns;
+    use crate::jir::origin::CallerLocation;
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, DefinitionId, Signature, TypeId};
     use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
@@ -1368,7 +1371,7 @@ mod tests {
         let b0 = FuncBuilder::ENTRY;
         let b_norm = b.block();
         let b_unw = b.block();
-        b.effect(
+        b.invoke_effect(
             b0,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -1377,18 +1380,13 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
-        );
-        b.terminate(
-            b0,
-            RTerm::Invoke {
-                normal: (b_norm, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
+            (b_norm, Vec::new()),
+            (b_unw, Vec::new()),
         );
         b.terminate(b_norm, RTerm::Return(None));
         b.terminate(b_unw, RTerm::Throw(None));
@@ -1422,7 +1420,7 @@ mod tests {
             .unwrap();
         assert!(!updated.has_invoke(), "non-throwing invoke must be pruned");
         assert!(
-            matches!(updated.blocks[0].term, RTerm::Goto(_, _)),
+            matches!(updated.blocks[RBlockId(0)].term, RTerm::Goto(_, _)),
             "pruned invoke becomes Goto"
         );
     }
@@ -1470,7 +1468,7 @@ mod tests {
         let c_mid = cb.block();
         let c_norm = cb.block();
         let c_unw = cb.block();
-        cb.effect(
+        cb.invoke_effect(
             c0,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -1479,20 +1477,15 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
+            (c_mid, Vec::new()),
+            (c_unw, Vec::new()),
         );
-        cb.terminate(
-            c0,
-            RTerm::Invoke {
-                normal: (c_mid, Vec::new()),
-                unwind: (c_unw, Vec::new()),
-            },
-        );
-        cb.effect(
+        cb.invoke_effect(
             c_mid,
             OpKind::Call {
                 callee: Callee::Foreign {
@@ -1504,18 +1497,13 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
-        );
-        cb.terminate(
-            c_mid,
-            RTerm::Invoke {
-                normal: (c_norm, Vec::new()),
-                unwind: (c_unw, Vec::new()),
-            },
+            (c_norm, Vec::new()),
+            (c_unw, Vec::new()),
         );
         cb.terminate(c_norm, RTerm::Return(None));
         cb.effect(
@@ -1530,7 +1518,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -1563,8 +1551,14 @@ mod tests {
             .unwrap()
             .as_ref()
             .unwrap();
-        assert!(matches!(updated.blocks[0].term, RTerm::Invoke { .. }));
-        assert!(matches!(updated.blocks[1].term, RTerm::Invoke { .. }));
+        assert!(matches!(
+            updated.blocks[RBlockId(0)].term,
+            RTerm::Invoke { .. }
+        ));
+        assert!(matches!(
+            updated.blocks[RBlockId(1)].term,
+            RTerm::Invoke { .. }
+        ));
     }
 
     #[test]
@@ -1596,7 +1590,7 @@ mod tests {
         let i0 = FuncBuilder::ENTRY;
         let i_norm = ib.block();
         let i_unw = ib.block();
-        ib.effect(
+        ib.invoke_effect(
             i0,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -1605,18 +1599,13 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
-        );
-        ib.terminate(
-            i0,
-            RTerm::Invoke {
-                normal: (i_norm, Vec::new()),
-                unwind: (i_unw, Vec::new()),
-            },
+            (i_norm, Vec::new()),
+            (i_unw, Vec::new()),
         );
         ib.terminate(i_norm, RTerm::Return(None));
         ib.terminate(i_unw, RTerm::Throw(None));
@@ -1636,7 +1625,7 @@ mod tests {
         let o0 = FuncBuilder::ENTRY;
         let o_norm = ob.block();
         let o_unw = ob.block();
-        ob.effect(
+        ob.invoke_effect(
             o0,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -1645,18 +1634,13 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
-        );
-        ob.terminate(
-            o0,
-            RTerm::Invoke {
-                normal: (o_norm, Vec::new()),
-                unwind: (o_unw, Vec::new()),
-            },
+            (o_norm, Vec::new()),
+            (o_unw, Vec::new()),
         );
         ob.terminate(o_norm, RTerm::Return(None));
         ob.terminate(o_unw, RTerm::Throw(None));
@@ -1741,7 +1725,7 @@ mod tests {
         let b0 = FuncBuilder::ENTRY;
         let b_norm = cb.block();
         let b_unw = cb.block();
-        cb.effect(
+        cb.invoke_effect(
             b0,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -1750,18 +1734,13 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::FormatArgsToString),
                 host: None,
             },
             O,
-        );
-        cb.terminate(
-            b0,
-            RTerm::Invoke {
-                normal: (b_norm, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
+            (b_norm, Vec::new()),
+            (b_unw, Vec::new()),
         );
         cb.terminate(b_norm, RTerm::Return(None));
         cb.effect(
@@ -1776,7 +1755,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -1839,7 +1818,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -1854,7 +1833,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -1910,7 +1889,7 @@ mod tests {
         let b_mid = cb.block();
         let b_norm = cb.block();
         let b_unw = cb.block();
-        cb.effect(
+        cb.invoke_effect(
             b0,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -1919,20 +1898,15 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
+            (b_mid, Vec::new()),
+            (b_unw, Vec::new()),
         );
-        cb.terminate(
-            b0,
-            RTerm::Invoke {
-                normal: (b_mid, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
-        );
-        cb.effect(
+        cb.invoke_effect(
             b_mid,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -1941,18 +1915,13 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
-        );
-        cb.terminate(
-            b_mid,
-            RTerm::Invoke {
-                normal: (b_norm, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
+            (b_norm, Vec::new()),
+            (b_unw, Vec::new()),
         );
         cb.terminate(b_norm, RTerm::Return(None));
         cb.terminate(b_unw, RTerm::Throw(None));
@@ -2048,7 +2017,7 @@ mod tests {
         let b_mid = cb.block();
         let b_norm = cb.block();
         let b_unw = cb.block();
-        cb.effect(
+        cb.invoke_effect(
             b0,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -2057,20 +2026,15 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
+            (b_mid, Vec::new()),
+            (b_unw, Vec::new()),
         );
-        cb.terminate(
-            b0,
-            RTerm::Invoke {
-                normal: (b_mid, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
-        );
-        cb.effect(
+        cb.invoke_effect(
             b_mid,
             OpKind::Call {
                 callee: Callee::Foreign {
@@ -2082,18 +2046,13 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
-        );
-        cb.terminate(
-            b_mid,
-            RTerm::Invoke {
-                normal: (b_norm, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
+            (b_norm, Vec::new()),
+            (b_unw, Vec::new()),
         );
         cb.terminate(b_norm, RTerm::Return(None));
         cb.effect(
@@ -2137,8 +2096,14 @@ mod tests {
             "throwing custom global allocator and ___rust_* import must not be pruned"
         );
         let updated = funcs[&JsName::new("caller".to_owned())].as_ref().unwrap();
-        assert!(matches!(updated.blocks[0].term, RTerm::Invoke { .. }));
-        assert!(matches!(updated.blocks[1].term, RTerm::Invoke { .. }));
+        assert!(matches!(
+            updated.blocks[RBlockId(0)].term,
+            RTerm::Invoke { .. }
+        ));
+        assert!(matches!(
+            updated.blocks[RBlockId(1)].term,
+            RTerm::Invoke { .. }
+        ));
     }
 
     #[test]
@@ -2231,20 +2196,15 @@ mod tests {
         let u1_b = cb.block();
         let u1_c = cb.block();
         let u1_d = cb.block();
-        cb.effect(
+        cb.invoke_effect(
             FuncBuilder::ENTRY,
             OpKind::Host {
                 payload: throwing_host.clone(),
                 args: Vec::new(),
             },
             O,
-        );
-        cb.terminate(
-            FuncBuilder::ENTRY,
-            RTerm::Invoke {
-                normal: (b1, Vec::new()),
-                unwind: (u1_a, Vec::new()),
-            },
+            (b1, Vec::new()),
+            (u1_a, Vec::new()),
         );
         let copied = cb.op(u1_a, OpKind::Copy(unit_val), UNIT, O);
         let moved = cb.op(u1_a, OpKind::Move(copied), UNIT, O);
@@ -2280,7 +2240,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2296,7 +2256,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2310,20 +2270,15 @@ mod tests {
         for _ in 0..65 {
             long_chain.push(cb.block());
         }
-        cb.effect(
+        cb.invoke_effect(
             b1,
             OpKind::Host {
                 payload: throwing_host.clone(),
                 args: Vec::new(),
             },
             O,
-        );
-        cb.terminate(
-            b1,
-            RTerm::Invoke {
-                normal: (b2, Vec::new()),
-                unwind: (long_chain[0], Vec::new()),
-            },
+            (b2, Vec::new()),
+            (long_chain[0], Vec::new()),
         );
         for w in long_chain.windows(2) {
             cb.terminate(w[0], RTerm::Goto(w[1], Vec::new()));
@@ -2332,20 +2287,15 @@ mod tests {
 
         // Invoke #3 (b2): unwinds via a block calling `non_noop_fn` => preserved.
         let u3 = cb.block();
-        cb.effect(
+        cb.invoke_effect(
             b2,
             OpKind::Host {
                 payload: throwing_host,
                 args: Vec::new(),
             },
             O,
-        );
-        cb.terminate(
-            b2,
-            RTerm::Invoke {
-                normal: (b_done, Vec::new()),
-                unwind: (u3, Vec::new()),
-            },
+            (b_done, Vec::new()),
+            (u3, Vec::new()),
         );
         cb.effect(
             u3,
@@ -2356,7 +2306,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2388,9 +2338,15 @@ mod tests {
         let modified = run(&table, &mut funcs, &live);
         assert_eq!(modified, 1);
         let updated = funcs[&JsName::new("caller".to_owned())].as_ref().unwrap();
-        assert!(matches!(updated.blocks[0].term, RTerm::Goto(..)));
-        assert!(matches!(updated.blocks[1].term, RTerm::Invoke { .. }));
-        assert!(matches!(updated.blocks[2].term, RTerm::Invoke { .. }));
+        assert!(matches!(updated.blocks[RBlockId(0)].term, RTerm::Goto(..)));
+        assert!(matches!(
+            updated.blocks[RBlockId(1)].term,
+            RTerm::Invoke { .. }
+        ));
+        assert!(matches!(
+            updated.blocks[RBlockId(2)].term,
+            RTerm::Invoke { .. }
+        ));
     }
 
     fn build_caller_with_cleanup_drop(
@@ -2415,24 +2371,19 @@ mod tests {
         let b0 = FuncBuilder::ENTRY;
         let b_norm = cb.block();
         let b_unw = cb.block();
-        cb.effect(
+        cb.invoke_effect(
             b0,
             OpKind::Call {
                 callee,
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             O,
-        );
-        cb.terminate(
-            b0,
-            RTerm::Invoke {
-                normal: (b_norm, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
+            (b_norm, Vec::new()),
+            (b_unw, Vec::new()),
         );
         cb.terminate(b_norm, RTerm::Return(None));
         cb.effect(
@@ -2470,7 +2421,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2502,7 +2453,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2668,7 +2619,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2752,7 +2703,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -2918,7 +2869,7 @@ mod tests {
             let b0 = FuncBuilder::ENTRY;
             let b_norm = b.block();
             let b_unw = b.block();
-            b.effect(
+            b.invoke_effect(
                 b0,
                 OpKind::Call {
                     callee: Callee::Direct {
@@ -2927,18 +2878,13 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
                 O,
-            );
-            b.terminate(
-                b0,
-                RTerm::Invoke {
-                    normal: (b_norm, Vec::new()),
-                    unwind: (b_unw, Vec::new()),
-                },
+                (b_norm, Vec::new()),
+                (b_unw, Vec::new()),
             );
             b.terminate(b_norm, RTerm::Return(None));
             b.terminate(b_unw, RTerm::Throw(None));
@@ -3006,7 +2952,7 @@ mod tests {
         let b0 = FuncBuilder::ENTRY;
         let b_norm = cb.block();
         let b_unw = cb.block();
-        cb.effect(
+        cb.invoke_effect(
             b0,
             OpKind::Call {
                 callee: Callee::Runtime {
@@ -3015,18 +2961,13 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::RawParts,
                 host: None,
             },
             O,
-        );
-        cb.terminate(
-            b0,
-            RTerm::Invoke {
-                normal: (b_norm, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
+            (b_norm, Vec::new()),
+            (b_unw, Vec::new()),
         );
         cb.terminate(b_norm, RTerm::Return(None));
         cb.effect(
@@ -3188,7 +3129,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -3240,24 +3181,19 @@ mod tests {
                 fn_ptr,
                 O,
             );
-            cb.effect(
+            cb.invoke_effect(
                 b0,
                 OpKind::Call {
                     callee: Callee::Indirect { signature: fn_ptr },
                     function: Some(const_throw_ptr),
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
                 O,
-            );
-            cb.terminate(
-                b0,
-                RTerm::Invoke {
-                    normal: (b_norm, Vec::new()),
-                    unwind: (b_unw, Vec::new()),
-                },
+                (b_norm, Vec::new()),
+                (b_unw, Vec::new()),
             );
             cb.terminate(b_norm, RTerm::Return(None));
             cb.effect(
@@ -3378,7 +3314,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -3386,24 +3322,19 @@ mod tests {
                 O,
             );
             cb.terminate(b0, RTerm::Goto(b1, Vec::new()));
-            cb.effect(
+            cb.invoke_effect(
                 b1,
                 OpKind::Call {
                     callee: Callee::Indirect { signature: fn_ptr },
                     function: Some(ext_ptr),
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
                 O,
-            );
-            cb.terminate(
-                b1,
-                RTerm::Invoke {
-                    normal: (b_norm, Vec::new()),
-                    unwind: (b_unw, Vec::new()),
-                },
+                (b_norm, Vec::new()),
+                (b_unw, Vec::new()),
             );
             cb.terminate(b_norm, RTerm::Return(None));
             cb.effect(
@@ -3491,7 +3422,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -3563,43 +3494,33 @@ mod tests {
             let b_unw = cb.block();
             let unit_val = cb.op(b0, OpKind::Const(ConstTree::Unit), unit_c, O);
             let fn_val = cb.op(b0, OpKind::Const(ConstTree::Unit), throw_fndef, O);
-            cb.effect(
+            cb.invoke_effect(
                 b0,
                 OpKind::Intrinsic {
                     name: catch_name,
                     types: Vec::new(),
                     fallback: None,
                     args: vec![unit_val, unit_val],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                 },
                 O,
+                (b1, Vec::new()),
+                (b_unw, Vec::new()),
             );
-            cb.terminate(
-                b0,
-                RTerm::Invoke {
-                    normal: (b1, Vec::new()),
-                    unwind: (b_unw, Vec::new()),
-                },
-            );
-            cb.effect(
+            cb.invoke_effect(
                 b1,
                 OpKind::Intrinsic {
                     name: ces_name,
                     types: Vec::new(),
                     fallback: None,
                     args: vec![unit_val, fn_val, fn_val],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                 },
                 O,
+                (b2, Vec::new()),
+                (b_unw, Vec::new()),
             );
-            cb.terminate(
-                b1,
-                RTerm::Invoke {
-                    normal: (b2, Vec::new()),
-                    unwind: (b_unw, Vec::new()),
-                },
-            );
-            cb.effect(
+            cb.invoke_effect(
                 b2,
                 OpKind::Call {
                     callee: Callee::Direct {
@@ -3608,18 +3529,13 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
                 O,
-            );
-            cb.terminate(
-                b2,
-                RTerm::Invoke {
-                    normal: (b_done, Vec::new()),
-                    unwind: (b_unw, Vec::new()),
-                },
+                (b_done, Vec::new()),
+                (b_unw, Vec::new()),
             );
             cb.terminate(b_done, RTerm::Return(None));
             cb.effect(
@@ -3697,7 +3613,7 @@ mod tests {
             let s0 = FuncBuilder::ENTRY;
             let s_norm = sb.block();
             let s_unw = sb.block();
-            sb.effect(
+            sb.invoke_effect(
                 s0,
                 OpKind::Host {
                     payload: HostPayload::Marker {
@@ -3711,13 +3627,8 @@ mod tests {
                     args: Vec::new(),
                 },
                 O,
-            );
-            sb.terminate(
-                s0,
-                RTerm::Invoke {
-                    normal: (s_norm, Vec::new()),
-                    unwind: (s_unw, Vec::new()),
-                },
+                (s_norm, Vec::new()),
+                (s_unw, Vec::new()),
             );
             sb.terminate(s_norm, RTerm::Return(None));
             sb.terminate(s_unw, RTerm::Return(None));
@@ -3737,7 +3648,7 @@ mod tests {
             let c0 = FuncBuilder::ENTRY;
             let c_norm = cb.block();
             let c_unw = cb.block();
-            cb.effect(
+            cb.invoke_effect(
                 c0,
                 OpKind::Call {
                     callee: Callee::Direct {
@@ -3746,18 +3657,13 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
                 O,
-            );
-            cb.terminate(
-                c0,
-                RTerm::Invoke {
-                    normal: (c_norm, Vec::new()),
-                    unwind: (c_unw, Vec::new()),
-                },
+                (c_norm, Vec::new()),
+                (c_unw, Vec::new()),
             );
             cb.terminate(c_norm, RTerm::Return(None));
             cb.terminate(c_unw, RTerm::Throw(None));
@@ -3824,7 +3730,7 @@ mod tests {
                         },
                         function: None,
                         args: Vec::new(),
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
                         host: None,
                     },
@@ -3933,15 +3839,16 @@ mod tests {
     fn semantic_body(item: ItemId, unit: TypeId, semantic: BodySemantic) -> crate::jir::Body {
         crate::jir::Body {
             item,
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: Default::default(),
+                blocks: Default::default(),
+            },
             semantic,
             signature: Signature {
                 arguments: Vec::new(),
                 result: unit,
                 abi: AbiSignature::default(),
             },
-            locals: Vec::new(),
-            blocks: Vec::new(),
         }
     }
 
@@ -3970,7 +3877,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Host,
                 host: Some(HostPayload::Marker {
                     section: host_throw,
@@ -4075,7 +3982,7 @@ mod tests {
             let entry = FuncBuilder::ENTRY;
             let normal = cb.block();
             let unwind = cb.block();
-            cb.effect(
+            cb.invoke_effect(
                 entry,
                 OpKind::Call {
                     callee: Callee::Direct {
@@ -4084,18 +3991,13 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Host,
                     host: Some(HostPayload::Map { marker: marker_str }),
                 },
                 O,
-            );
-            cb.terminate(
-                entry,
-                RTerm::Invoke {
-                    normal: (normal, Vec::new()),
-                    unwind: (unwind, Vec::new()),
-                },
+                (normal, Vec::new()),
+                (unwind, Vec::new()),
             );
             cb.terminate(normal, RTerm::Return(None));
             let val = cb.op(
@@ -4446,25 +4348,20 @@ mod tests {
             },
             O,
         );
-        cb.effect(
+        let b_done = cb.block();
+        let u_entry = cb.block();
+        let u_left = cb.block();
+        let u_right = cb.block();
+        let u_merge = cb.block();
+        cb.invoke_effect(
             FuncBuilder::ENTRY,
             OpKind::Host {
                 payload: throwing_host,
                 args: Vec::new(),
             },
             O,
-        );
-        let b_done = cb.block();
-        let u_entry = cb.block();
-        let u_left = cb.block();
-        let u_right = cb.block();
-        let u_merge = cb.block();
-        cb.terminate(
-            FuncBuilder::ENTRY,
-            RTerm::Invoke {
-                normal: (b_done, Vec::new()),
-                unwind: (u_entry, Vec::new()),
-            },
+            (b_done, Vec::new()),
+            (u_entry, Vec::new()),
         );
         cb.terminate(b_done, RTerm::Return(None));
 
@@ -4570,7 +4467,7 @@ mod tests {
                 callee: Callee::Nop,
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4756,24 +4653,19 @@ mod tests {
                     O,
                 );
             }
-            cb.effect(
+            let b_done = cb.block();
+            let u0 = cb.block();
+            let u1 = cb.block();
+            let u2 = cb.block();
+            cb.invoke_effect(
                 FuncBuilder::ENTRY,
                 OpKind::Host {
                     payload: throwing_host,
                     args: Vec::new(),
                 },
                 O,
-            );
-            let b_done = cb.block();
-            let u0 = cb.block();
-            let u1 = cb.block();
-            let u2 = cb.block();
-            cb.terminate(
-                FuncBuilder::ENTRY,
-                RTerm::Invoke {
-                    normal: (b_done, Vec::new()),
-                    unwind: (u0, Vec::new()),
-                },
+                (b_done, Vec::new()),
+                (u0, Vec::new()),
             );
             cb.terminate(b_done, RTerm::Return(None));
 
@@ -5005,7 +4897,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },

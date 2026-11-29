@@ -10,7 +10,72 @@ impl Body {
     pub fn link_dependencies(&self) -> BTreeSet<StrId> {
         let mut scan = Dependencies::default();
         match &self.kind {
-            BodyKind::Function => {}
+            BodyKind::Function { blocks, .. } => {
+                for block in blocks {
+                    for statement in &block.statements {
+                        match &statement.kind {
+                            StatementKind::Assign { value, .. } => scan.rvalue(value),
+                            StatementKind::Assume(value) => scan.operand(value),
+                            StatementKind::CopyNonOverlapping {
+                                source,
+                                destination,
+                                count,
+                            } => {
+                                for value in [source, destination, count] {
+                                    scan.operand(value);
+                                }
+                            }
+                            StatementKind::SetDiscriminant { .. }
+                            | StatementKind::StorageLive(_)
+                            | StatementKind::StorageDead(_)
+                            | StatementKind::Nop => {}
+                        }
+                    }
+                    match &block.terminator {
+                        Terminator::Call(call) => {
+                            scan.operand(&call.function);
+                            for arg in &call.arguments {
+                                scan.operand(arg);
+                            }
+                            match &call.callee {
+                                Callee::Direct { link_name, .. } => {
+                                    scan.names.insert(*link_name);
+                                }
+                                Callee::Foreign { symbol, .. } => {
+                                    scan.names.insert(*symbol);
+                                }
+                                Callee::Intrinsic {
+                                    fallback: Some(item),
+                                    ..
+                                } => scan.item(*item),
+                                Callee::Intrinsic { fallback: None, .. }
+                                | Callee::Indirect { .. }
+                                | Callee::Virtual { .. }
+                                | Callee::Runtime { .. }
+                                | Callee::Nop => {}
+                            }
+                            if let Some(host) = &call.host {
+                                scan.host(host);
+                            }
+                        }
+                        Terminator::Drop { glue, .. } => scan.drop(*glue),
+                        Terminator::Switch { discriminant, .. } => scan.operand(discriminant),
+                        Terminator::Assert {
+                            condition, message, ..
+                        } => {
+                            scan.operand(condition);
+                            message.for_each_operand(|value| scan.operand(value));
+                        }
+                        Terminator::Goto(_)
+                        | Terminator::Return
+                        | Terminator::Unreachable
+                        | Terminator::UnwindResume
+                        | Terminator::UnwindTerminate(_)
+                        | Terminator::FalseEdge { .. }
+                        | Terminator::FalseUnwind { .. } => {}
+                    }
+                }
+            }
             BodyKind::Static { init, .. } => scan.tree(init),
             BodyKind::Vtable { entries, .. } => {
                 for entry in entries {
@@ -27,92 +92,6 @@ impl Body {
                         | VtableEntry::Vacant => {}
                     }
                 }
-            }
-        }
-        for block in &self.blocks {
-            for statement in &block.statements {
-                match &statement.kind {
-                    StatementKind::Assign { value, .. } => scan.rvalue(value),
-                    StatementKind::Assume(value) => scan.operand(value),
-                    StatementKind::CopyNonOverlapping {
-                        source,
-                        destination,
-                        count,
-                    } => {
-                        for value in [source, destination, count] {
-                            scan.operand(value);
-                        }
-                    }
-                    StatementKind::SetDiscriminant { .. }
-                    | StatementKind::StorageLive(_)
-                    | StatementKind::StorageDead(_)
-                    | StatementKind::Nop => {}
-                }
-            }
-            match &block.terminator {
-                Terminator::Call(call) => {
-                    scan.operand(&call.function);
-                    for arg in &call.arguments {
-                        scan.operand(arg);
-                    }
-                    match &call.callee {
-                        Callee::Direct { link_name, .. } => {
-                            scan.names.insert(*link_name);
-                        }
-                        Callee::Foreign { symbol, .. } => {
-                            scan.names.insert(*symbol);
-                        }
-                        Callee::Intrinsic {
-                            fallback: Some(item),
-                            ..
-                        } => scan.item(*item),
-                        Callee::Intrinsic { fallback: None, .. }
-                        | Callee::Indirect { .. }
-                        | Callee::Virtual { .. }
-                        | Callee::Runtime { .. }
-                        | Callee::Nop => {}
-                    }
-                    if let Some(host) = &call.host {
-                        scan.host(host);
-                    }
-                }
-                Terminator::Drop { glue, .. } => scan.drop(*glue),
-                Terminator::Switch { discriminant, .. } => scan.operand(discriminant),
-                Terminator::Assert {
-                    condition, message, ..
-                } => {
-                    scan.operand(condition);
-                    match message {
-                        AssertMessage::BoundsCheck { length, index } => {
-                            scan.operand(length);
-                            scan.operand(index);
-                        }
-                        AssertMessage::Overflow { left, right, .. } => {
-                            scan.operand(left);
-                            scan.operand(right);
-                        }
-                        AssertMessage::MisalignedPointer { required, found } => {
-                            scan.operand(required);
-                            scan.operand(found);
-                        }
-                        AssertMessage::OverflowNeg(value)
-                        | AssertMessage::DivisionByZero(value)
-                        | AssertMessage::RemainderByZero(value)
-                        | AssertMessage::InvalidEnum(value) => scan.operand(value),
-                        AssertMessage::ResumedAfterReturn(_)
-                        | AssertMessage::ResumedAfterPanic(_)
-                        | AssertMessage::ResumedAfterDrop(_)
-                        | AssertMessage::NullPointer
-                        | AssertMessage::NullReference => {}
-                    }
-                }
-                Terminator::Goto(_)
-                | Terminator::Return
-                | Terminator::Unreachable
-                | Terminator::UnwindResume
-                | Terminator::UnwindTerminate(_)
-                | Terminator::FalseEdge { .. }
-                | Terminator::FalseUnwind { .. } => {}
             }
         }
         scan.names
@@ -217,6 +196,9 @@ impl Dependencies {
 mod tests {
     use super::*;
 
+    use crate::index_vec::IndexVec;
+    use crate::jir::origin::CallerLocation;
+
     fn body(kind: BodyKind) -> Body {
         Body {
             item: item(0).item,
@@ -227,8 +209,6 @@ mod tests {
                 result: TypeId(1),
                 abi: Default::default(),
             },
-            locals: vec![],
-            blocks: vec![],
         }
     }
     fn item(id: u32) -> DirectItemRef {
@@ -308,63 +288,65 @@ mod tests {
 
     #[test]
     fn cleanup_and_host_metadata_add_edges_without_baseline_declarations() {
-        let mut body = body(BodyKind::Function);
         let place = Place {
             local: LocalId(0),
             projection: vec![],
             ty: TypeId(1),
         };
-        body.blocks = vec![
-            BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: vec![Statement {
-                    kind: StatementKind::Assign {
+        let body = body(BodyKind::Function {
+            locals: IndexVec::new(),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: place.clone(),
+                            value: Rvalue::Aggregate {
+                                kind: AggregateKind::Tuple,
+                                result: TypeId(1),
+                                operands: vec![operand(6)],
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Call(Call {
+                        function: operand(7),
+                        callee: Callee::Intrinsic {
+                            name: StrId(90),
+                            types: vec![],
+                            fallback: Some(item(8)),
+                        },
+                        semantic: CallSemantic::Host,
+                        arguments: vec![operand(9)],
                         destination: place.clone(),
-                        value: Rvalue::Aggregate {
-                            kind: AggregateKind::Tuple,
-                            result: TypeId(1),
-                            operands: vec![operand(6)],
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Cleanup(BlockId(1)),
+                        track_caller: CallerLocation::None,
+                        host: Some(HostPayload::Marker {
+                            section: StrId(91),
+                            def: item(0).item.definition,
+                            helpers: vec![(StrId(92), item(11))],
+                        }),
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    cleanup: true,
+                    statements: vec![],
+                    terminator: Terminator::Drop {
+                        place,
+                        target: BlockId(2),
+                        unwind: Unwind::Continue,
+                        replace: false,
+                        async_drop: None,
+                        glue: DropGlue::Direct {
+                            item: item(12).item,
+                            link_name: StrId(12),
                         },
                     },
-                }],
-                terminator: Terminator::Call(Call {
-                    function: operand(7),
-                    callee: Callee::Intrinsic {
-                        name: StrId(90),
-                        types: vec![],
-                        fallback: Some(item(8)),
-                    },
-                    semantic: CallSemantic::Host,
-                    arguments: vec![operand(9)],
-                    destination: place.clone(),
-                    target: Some(BlockId(1)),
-                    unwind: Unwind::Cleanup(BlockId(1)),
-                    track_caller: None,
-                    host: Some(HostPayload::Marker {
-                        section: StrId(91),
-                        def: item(0).item.definition,
-                        helpers: vec![(StrId(92), item(11))],
-                    }),
-                }),
-            },
-            BasicBlock {
-                id: BlockId(1),
-                cleanup: true,
-                statements: vec![],
-                terminator: Terminator::Drop {
-                    place,
-                    target: BlockId(2),
-                    unwind: Unwind::Continue,
-                    replace: false,
-                    async_drop: None,
-                    glue: DropGlue::Direct {
-                        item: item(12).item,
-                        link_name: StrId(12),
-                    },
                 },
-            },
-        ];
+            ]),
+        });
         assert_eq!(body.link_dependencies(), names(&[6, 7, 8, 9, 11, 12]));
     }
 

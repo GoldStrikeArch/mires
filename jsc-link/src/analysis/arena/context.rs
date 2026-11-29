@@ -165,7 +165,7 @@ impl<'a> ArenaContextBuilder<'a> {
         let mut defs = IndexVec::from_elem(None, n);
         let mut canon = IndexVec::from_fn(n, |v| v);
         for block in &func.blocks {
-            for (i, op) in block.ops.iter().enumerate() {
+            for (i, op) in block.all_ops().enumerate() {
                 if let Some(res) = op.result {
                     defs[res] = Some((block.id, i));
                 }
@@ -173,7 +173,7 @@ impl<'a> ArenaContextBuilder<'a> {
         }
         // Canonicalize `Copy`/`Move` and same-width unsigned `Cast(IntToInt)` in RPO.
         for &b in &doms.rpo {
-            for op in &func.blocks[b.0 as usize].ops {
+            for op in func.blocks[b].all_ops() {
                 let Some(res) = op.result else { continue };
                 match &op.kind {
                     OpKind::Copy(src) | OpKind::Move(src) => {
@@ -206,7 +206,7 @@ impl<'a> ArenaContextBuilder<'a> {
                     continue;
                 }
                 for (pos, &arg) in args.iter().enumerate() {
-                    if let Some(&param) = func.blocks[target.0 as usize].params.get(pos) {
+                    if let Some(&param) = func.blocks[target].params.get(pos) {
                         param_incoming[param].push((block.id, arg));
                     }
                 }
@@ -248,7 +248,7 @@ impl<'a> ArenaContextBuilder<'a> {
     fn seed_arena_roots(&mut self) {
         // Seed entry params.
         for (p_idx, &p_val) in self.func.params.iter().enumerate() {
-            let p_ty = self.func.values[p_val.0 as usize].ty;
+            let p_ty = self.func.values[p_val].ty;
             if let Some(def) = slice_elem_def(self.types, p_ty)
                 .or_else(|| vec_ref_elem_def(self.types, p_ty))
                 .or_else(|| vec_elem_def(self.types, p_ty))
@@ -275,8 +275,7 @@ impl<'a> ArenaContextBuilder<'a> {
             }
         }
         // Seed local cells holding `Vec<Elem>` or holder structs.
-        for (c_idx, cell) in self.func.cells.iter().enumerate() {
-            let cid = CellId(c_idx as u32);
+        for (cid, cell) in self.func.cells.iter_enumerated() {
             if let Some(def) = vec_elem_def(self.types, cell.ty) {
                 if self.tables.active_defs.contains(&def) {
                     self.local_vec_cells.insert(cid, def);
@@ -302,13 +301,13 @@ impl<'a> ArenaContextBuilder<'a> {
         for _ in 0..3 {
             for rpo_idx in 0..self.doms.rpo.len() {
                 let b = self.doms.rpo[rpo_idx];
-                let block = &self.func.blocks[b.0 as usize];
+                let block = &self.func.blocks[b];
                 if b.0 != 0 {
                     for &param in &block.params {
                         self.propagate_block_param_handles(param);
                     }
                 }
-                for op in &block.ops {
+                for op in block.all_ops() {
                     if let Some(res) = op.result {
                         self.propagate_op_handle(res, op);
                     }
@@ -362,7 +361,7 @@ impl<'a> ArenaContextBuilder<'a> {
     }
 
     fn propagate_op_handle(&mut self, res: ValueId, op: &Op) {
-        let rty = self.func.values[res.0 as usize].ty;
+        let rty = self.func.values[res].ty;
         match &op.kind {
             OpKind::Copy(src) | OpKind::Move(src) => {
                 if let Some(hr) = self.holder_ref[*src] {
@@ -430,7 +429,7 @@ impl<'a> ArenaContextBuilder<'a> {
                 }
             }
             OpKind::Field { base, field, .. } => {
-                let bty = self.func.values[base.0 as usize].ty;
+                let bty = self.func.values[*base].ty;
                 if is_direct_global_vec_ty(self.types, bty)
                     && is_vec_len_field(self.types, self.interns, bty, *field)
                 {
@@ -474,9 +473,7 @@ impl<'a> ArenaContextBuilder<'a> {
                 } else if let Some((def, field, handle)) = self.field_ref_arena[*ptr] {
                     let is_vec_elem = self.is_vec_idx_field(def, field);
                     self.loaded_from[res] = Some((def, field, handle, is_vec_elem));
-                } else if value::pointee_of(self.types, self.func.values[ptr.0 as usize].ty)
-                    .is_some()
-                {
+                } else if value::pointee_of(self.types, self.func.values[*ptr].ty).is_some() {
                     if let Some((def, handle)) = self.deref_vec_len_borrow(*ptr) {
                         self.len_of_arena[res] = Some((def, handle));
                     } else if let Some((def, field, handle)) =
@@ -592,7 +589,7 @@ impl<'a> ArenaContextBuilder<'a> {
     fn classify_borrow_view(&mut self, res: ValueId, root: &Root, path: &[Proj]) {
         // Case 1: Borrow of a local `Vec<Elem>` cell (`&nodes`, `&mut nodes`) or holder struct cell.
         if let Root::Cell(c) = root {
-            let cty = self.func.cells[c.0 as usize].ty;
+            let cty = self.func.cells[*c].ty;
             if path.is_empty() {
                 if let Some(&def) = self.local_vec_cells.get(c) {
                     self.val_arena[res] = Some((def, ArenaHandle::VecCell(*c)));
@@ -695,11 +692,10 @@ impl<'a> ArenaContextBuilder<'a> {
 
     fn deref_vec_len_borrow(&self, ptr: ValueId) -> Option<(DefinitionId, ArenaHandle)> {
         let (db, di) = self.defs[ptr]?;
-        if let OpKind::BorrowView { root, path, .. } = &self.func.blocks[db.0 as usize].ops[di].kind
-        {
+        if let OpKind::BorrowView { root, path, .. } = &self.func.blocks[db].op(di)?.kind {
             match (root, path.as_slice()) {
                 (Root::Value(v), [Proj::Deref, Proj::Field { field, .. }]) => {
-                    let vty = self.func.values[v.0 as usize].ty;
+                    let vty = self.func.values[*v].ty;
                     if let Some(pt) = value::pointee_of(self.types, vty) {
                         if is_direct_global_vec_ty(self.types, pt)
                             && is_vec_len_field(self.types, self.interns, pt, *field)
@@ -727,7 +723,7 @@ impl<'a> ArenaContextBuilder<'a> {
                     }
                 }
                 (Root::Cell(c), [Proj::Field { field: lf, .. }]) => {
-                    let cty = self.func.cells[c.0 as usize].ty;
+                    let cty = self.func.cells[*c].ty;
                     if is_direct_global_vec_ty(self.types, cty)
                         && is_vec_len_field(self.types, self.interns, cty, *lf)
                     {
@@ -762,7 +758,7 @@ impl<'a> ArenaContextBuilder<'a> {
             root: Root::Value(v),
             path,
             ..
-        } = &self.func.blocks[db.0 as usize].ops[di].kind
+        } = &self.func.blocks[db].op(di)?.kind
         {
             if let Some((def, handle)) = self.val_arena[*v] {
                 if let [Proj::Deref, Proj::Index(_), Proj::Field { field, .. }]
@@ -807,11 +803,11 @@ impl<'a> ArenaContextBuilder<'a> {
         let const_of = |v: ValueId| -> Option<u128> {
             let c = self.canon[v];
             let (db, di) = self.defs[c]?;
-            match self.func.blocks[db.0 as usize].ops[di].kind {
+            match self.func.blocks[db].op(di)?.kind {
                 OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
                     let max = self
                         .types
-                        .int_info(self.types.peeled(self.func.values[c.0 as usize].ty))
+                        .int_info(self.types.peeled(self.func.values[c].ty))
                         .map_or(u128::MAX, |(_, w)| width_max(w));
                     Some(mask_bits(bits, bytes).min(max))
                 }
@@ -819,18 +815,19 @@ impl<'a> ArenaContextBuilder<'a> {
             }
         };
 
-        let mut preds: Vec<Vec<u32>> = vec![Vec::new(); self.func.blocks.len()];
+        let mut preds: IndexVec<RBlockId, Vec<RBlockId>> =
+            IndexVec::from_fn(self.func.blocks.len(), |_| Vec::new());
         for b in &self.func.blocks {
             for s in b.term.successors() {
-                if !preds[s.0 as usize].contains(&b.id.0) {
-                    preds[s.0 as usize].push(b.id.0);
+                if !preds[s].contains(&b.id) {
+                    preds[s].push(b.id);
                 }
             }
         }
 
         // 1. Executed `Assert` ops and `VecIndex`/`VecIndexMut` calls (which assert `idx < vec.len`).
         for block in &self.func.blocks {
-            for (oi, op) in block.ops.iter().enumerate() {
+            for (oi, op) in block.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::Assert {
                         cond,
@@ -839,19 +836,19 @@ impl<'a> ArenaContextBuilder<'a> {
                     } => {
                         let c = self.canon[*cond];
                         if let Some((db, di)) = self.defs[c] {
-                            if let OpKind::Binary {
+                            if let Some(OpKind::Binary {
                                 op: BinaryOp::Lt,
                                 l,
                                 r,
                                 ty,
-                            } = self.func.blocks[db.0 as usize].ops[di].kind
+                            }) = self.func.blocks[db].op(di).map(|op| &op.kind)
                             {
-                                if matches!(self.types.int_info(ty), Some((false, _))) {
-                                    if let Some((def, handle)) = arena_of_len(r) {
+                                if matches!(self.types.int_info(*ty), Some((false, _))) {
+                                    if let Some((def, handle)) = arena_of_len(*r) {
                                         self.lt_arena_facts.push((
                                             block.id,
                                             Some(oi),
-                                            self.canon[l],
+                                            self.canon[*l],
                                             def,
                                             handle,
                                         ));
@@ -868,11 +865,8 @@ impl<'a> ArenaContextBuilder<'a> {
                         args,
                         ..
                     } if args.len() >= 2
-                        && is_unsigned_index_ty(
-                            self.types,
-                            self.func.values[args[1].0 as usize].ty,
-                        )
-                        .is_some() =>
+                        && is_unsigned_index_ty(self.types, self.func.values[args[1]].ty)
+                            .is_some() =>
                     {
                         if let Some((def, handle)) = self.val_arena[args[0]] {
                             self.lt_arena_facts.push((
@@ -891,7 +885,7 @@ impl<'a> ArenaContextBuilder<'a> {
 
         // 2. Single-predecessor `Switch` edges.
         for block in self.func.blocks.iter().skip(1) {
-            let [pred] = preds[block.id.0 as usize].as_slice() else {
+            let [pred] = preds[block.id].as_slice() else {
                 continue;
             };
             let RTerm::Switch {
@@ -899,7 +893,7 @@ impl<'a> ArenaContextBuilder<'a> {
                 cases,
                 default,
                 ..
-            } = &self.func.blocks[*pred as usize].term
+            } = &self.func.blocks[*pred].term
             else {
                 continue;
             };
@@ -930,35 +924,37 @@ impl<'a> ArenaContextBuilder<'a> {
             let Some((db, di)) = self.defs[sc] else {
                 continue;
             };
-            if let OpKind::Binary { op, l, r, ty } = self.func.blocks[db.0 as usize].ops[di].kind {
-                if !matches!(self.types.int_info(ty), Some((false, _))) {
+            if let Some(OpKind::Binary { op, l, r, ty }) =
+                self.func.blocks[db].op(di).map(|op| &op.kind)
+            {
+                if !matches!(self.types.int_info(*ty), Some((false, _))) {
                     continue;
                 }
-                match (op, positive) {
+                match (*op, positive) {
                     (BinaryOp::Lt, true) => {
-                        if let Some((def, handle)) = arena_of_len(r) {
+                        if let Some((def, handle)) = arena_of_len(*r) {
                             self.lt_arena_facts
-                                .push((block.id, None, self.canon[l], def, handle));
+                                .push((block.id, None, self.canon[*l], def, handle));
                         }
                     }
                     (BinaryOp::Gt, true) => {
-                        if let Some((def, handle)) = arena_of_len(l) {
+                        if let Some((def, handle)) = arena_of_len(*l) {
                             self.lt_arena_facts
-                                .push((block.id, None, self.canon[r], def, handle));
+                                .push((block.id, None, self.canon[*r], def, handle));
                         }
                     }
                     (BinaryOp::Ne, true) | (BinaryOp::Eq, false) => {
-                        if let Some(c) = const_of(r) {
-                            self.ne_const_facts.push((block.id, self.canon[l], c));
-                        } else if let Some(c) = const_of(l) {
-                            self.ne_const_facts.push((block.id, self.canon[r], c));
+                        if let Some(c) = const_of(*r) {
+                            self.ne_const_facts.push((block.id, self.canon[*l], c));
+                        } else if let Some(c) = const_of(*l) {
+                            self.ne_const_facts.push((block.id, self.canon[*r], c));
                         }
                     }
                     (BinaryOp::Eq, true) | (BinaryOp::Ne, false) => {
-                        if let Some(c) = const_of(r) {
-                            self.eq_const_facts.push((block.id, self.canon[l], c));
-                        } else if let Some(c) = const_of(l) {
-                            self.eq_const_facts.push((block.id, self.canon[r], c));
+                        if let Some(c) = const_of(*r) {
+                            self.eq_const_facts.push((block.id, self.canon[*l], c));
+                        } else if let Some(c) = const_of(*l) {
+                            self.eq_const_facts.push((block.id, self.canon[*r], c));
                         }
                     }
                     _ => {}
@@ -987,7 +983,7 @@ impl<'a> ArenaContextBuilder<'a> {
                 if b.0 == 0 {
                     continue;
                 }
-                for &param in &self.func.blocks[b.0 as usize].params {
+                for &param in &self.func.blocks[b].params {
                     let pc = self.canon[param];
                     if self.len_of_arena_defs[pc].is_some() {
                         continue;
@@ -1040,7 +1036,7 @@ impl<'a> ArenaContextBuilder<'a> {
         }
         let mut cell_borrows_local: BTreeMap<ValueId, CellId> = BTreeMap::new();
         for b in &self.func.blocks {
-            for op in &b.ops {
+            for op in b.all_ops() {
                 if let (
                     Some(res),
                     OpKind::BorrowView {
@@ -1083,18 +1079,18 @@ impl<'a> ArenaContextBuilder<'a> {
             .keys()
             .copied()
             .filter(|&cid| {
-                global_vec_elem_ty(self.types, self.func.cells[cid.0 as usize].ty)
+                global_vec_elem_ty(self.types, self.func.cells[cid].ty)
                     .is_some_and(|elem_ty| elem_drop_cannot_read_fields(self.types, elem_ty))
             })
             .collect();
 
         for rpo_idx in 0..self.doms.rpo.len() {
             let b = self.doms.rpo[rpo_idx];
-            let block = &self.func.blocks[b.0 as usize];
+            let block = &self.func.blocks[b];
             // Track the most recent `len_of_arena` read per `(elem_def, ArenaHandle)` in this block
             // before a `VecPush` (with no intervening push on the same handle!).
             let mut last_len_read: BTreeMap<(DefinitionId, ArenaHandle), ValueId> = BTreeMap::new();
-            for (op_idx, op) in block.ops.iter().enumerate() {
+            for (op_idx, op) in block.all_ops().enumerate() {
                 if let Some(res) = op.result {
                     if let Some((def, handle)) = self.len_of_arena[res] {
                         last_len_read.insert((def, handle), res);
@@ -1148,7 +1144,7 @@ impl<'a> ArenaContextBuilder<'a> {
                     }
                     OpKind::Call { args, .. } => {
                         for &arg in args {
-                            let arg_ty = self.func.values[arg.0 as usize].ty;
+                            let arg_ty = self.func.values[arg].ty;
                             let is_mut_ref = matches!(
                                 self.types.get(self.types.peeled(arg_ty)).map(|d| &d.kind),
                                 Some(TypeKind::Reference { mutable: true, .. })
@@ -1183,7 +1179,7 @@ impl<'a> ArenaContextBuilder<'a> {
                         );
                     }
                     OpKind::SetField { base, field, v, .. } => {
-                        let bty = self.func.values[base.0 as usize].ty;
+                        let bty = self.func.values[*base].ty;
                         if let Some(def) = adt_def_of(self.types, bty) {
                             if let Some(cfields) = self.tables.candidate_fields.get(&def) {
                                 if let Some(&ckind) = cfields.get(field) {
@@ -1247,7 +1243,11 @@ impl<'a> ArenaContextBuilder<'a> {
                 disqualified.insert(def);
                 return;
             };
-            match &self.func.blocks[db.0 as usize].ops[di].kind {
+            let Some(def_op) = self.func.blocks[db].op(di) else {
+                disqualified.insert(def);
+                return;
+            };
+            match &def_op.kind {
                 OpKind::Aggregate {
                     ty,
                     variant: 0,
@@ -1415,8 +1415,7 @@ impl<'a> ArenaContextBuilder<'a> {
                 is_vec_push: is_vec,
                 local_post_check_ok: post_ok,
             });
-        } else if let Some(pt) = value::pointee_of(self.types, self.func.values[ptr.0 as usize].ty)
-        {
+        } else if let Some(pt) = value::pointee_of(self.types, self.func.values[ptr].ty) {
             if let Some((def, fi, handle)) = self.deref_elem_field_borrow(ptr, false) {
                 write_sites.push(FieldWriteSite {
                     func_idx: self.func_idx,
@@ -1467,7 +1466,7 @@ pub(super) fn resolve_holder_arg(
 ) -> Option<(DefinitionId, u32, ArenaHandle)> {
     // Entry parameter `&mut Holder` passed directly.
     if let Some((p_idx, _)) = func.params.iter().enumerate().find(|(_, &pv)| pv == av) {
-        let p_ty = func.values[av.0 as usize].ty;
+        let p_ty = func.values[av].ty;
         for &def in active_defs {
             let hfs = holder_vec_fields(types, p_ty, def);
             if hfs.len() == 1 {
@@ -1481,10 +1480,10 @@ pub(super) fn resolve_holder_arg(
         root: Root::Cell(c),
         path,
         ..
-    } = &func.blocks[db.0 as usize].ops[di].kind
+    } = &func.blocks[db].op(di)?.kind
     {
         if path.is_empty() {
-            let cty = func.cells[c.0 as usize].ty;
+            let cty = func.cells[*c].ty;
             for &def in active_defs {
                 let hfs = holder_vec_fields(types, cty, def);
                 if hfs.len() == 1 {
@@ -1553,8 +1552,7 @@ impl<'a> WorklistCollector<'a> {
             pushes: BTreeMap::new(),
             disqualified: BTreeSet::new(),
         };
-        for (ci, cell) in func.cells.iter().enumerate() {
-            let cid = CellId(ci as u32);
+        for (cid, cell) in func.cells.iter_enumerated() {
             if !is_global_vec_ty(types, cell.ty) {
                 collector.disqualified.insert(cid);
             }
@@ -1562,7 +1560,7 @@ impl<'a> WorklistCollector<'a> {
 
         let mut cell_ref_map: BTreeMap<ValueId, CellId> = BTreeMap::new();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let (
                     Some(res),
                     OpKind::BorrowView {
@@ -1584,13 +1582,13 @@ impl<'a> WorklistCollector<'a> {
 
         let mut opt_pop_cell: IndexVec<ValueId, Option<CellId>> = IndexVec::from_elem(None, n);
         for block in &func.blocks {
-            for (oi, op) in block.ops.iter().enumerate() {
+            for (oi, op) in block.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::CellStore { cell, v } if !collector.disqualified.contains(cell) => {
                         let pv = peel_copy_move_local(func, defs, *v);
                         if let Some((db, di)) = defs[pv.0 as usize] {
-                            match &func.blocks[db.0 as usize].ops[di].kind {
-                                OpKind::Call {
+                            match func.blocks[db].op(di).map(|op| &op.kind) {
+                                Some(OpKind::Call {
                                     semantic:
                                         CallSemantic::Standard(
                                             StandardOperation::VecNew
@@ -1599,8 +1597,8 @@ impl<'a> WorklistCollector<'a> {
                                             | StandardOperation::NativeVecWithCapacity,
                                         ),
                                     ..
-                                } => {}
-                                OpKind::Call {
+                                }) => {}
+                                Some(OpKind::Call {
                                     semantic:
                                         CallSemantic::Standard(
                                             StandardOperation::NativeVecFromArray
@@ -1608,7 +1606,7 @@ impl<'a> WorklistCollector<'a> {
                                         ),
                                     args,
                                     ..
-                                } if !args.is_empty() => {
+                                }) if !args.is_empty() => {
                                     collector.record_init_array(*cell, (block.id, oi), args[0]);
                                 }
                                 _ => {
@@ -1680,8 +1678,8 @@ impl<'a> WorklistCollector<'a> {
         let mut popped_ref: IndexVec<ValueId, Option<(CellId, Option<u32>)>> =
             IndexVec::from_elem(None, n);
         for &bid in &doms.rpo {
-            let block = &func.blocks[bid.0 as usize];
-            for op in &block.ops {
+            let block = &func.blocks[bid];
+            for op in block.all_ops() {
                 if let OpKind::CellStore { cell, v } = &op.kind {
                     let cv = canon[v.0 as usize];
                     if let Some(cid) = opt_pop_cell[*v].or(opt_pop_cell[cv]) {
@@ -1779,7 +1777,9 @@ impl<'a> WorklistCollector<'a> {
             self.disqualified.insert(cid);
             return;
         };
-        if let OpKind::Aggregate { fields, .. } = &self.func.blocks[db.0 as usize].ops[di].kind {
+        if let Some(OpKind::Aggregate { fields, .. }) =
+            self.func.blocks[db].op(di).map(|op| &op.kind)
+        {
             for &elem in fields {
                 self.record_push(cid, at, elem);
             }
@@ -1796,7 +1796,8 @@ impl<'a> WorklistCollector<'a> {
             .push((block, op_idx, val));
         let p = peel_copy_move_local(self.func, self.defs, val);
         if let Some((db, di)) = self.defs[p.0 as usize] {
-            if let OpKind::Aggregate { fields, .. } = &self.func.blocks[db.0 as usize].ops[di].kind
+            if let Some(OpKind::Aggregate { fields, .. }) =
+                self.func.blocks[db].op(di).map(|op| &op.kind)
             {
                 for (fi, &fv) in fields.iter().enumerate() {
                     self.pushes
@@ -1925,14 +1926,14 @@ impl ValueClassifier<'_> {
 
         // 3. Constant scalar?
         if let Some((db, di)) = self.ctx.defs[cv] {
-            if let OpKind::Const(ConstTree::Scalar { bits, bytes }) =
-                self.func.blocks[db.0 as usize].ops[di].kind
+            if let Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) =
+                self.func.blocks[db].op(di).map(|op| &op.kind)
             {
                 let max = self
                     .types
-                    .int_info(self.types.peeled(self.func.values[cv.0 as usize].ty))
+                    .int_info(self.types.peeled(self.func.values[cv].ty))
                     .map_or(u128::MAX, |(_, w)| width_max(w));
-                return ValueArenaClass::Const(mask_bits(bits, bytes).min(max));
+                return ValueArenaClass::Const(mask_bits(*bits, *bytes).min(max));
             }
         }
 
@@ -2051,7 +2052,7 @@ impl ValueClassifier<'_> {
         if !incoming.is_empty() {
             let mut acc: Option<ValueArenaClass> = None;
             for &(pred_b, arg) in incoming {
-                let pred_len = self.func.blocks[pred_b.0 as usize].ops.len();
+                let pred_len = self.func.blocks[pred_b].op_count();
                 let mut c = self.classify_rec(pred_b, pred_len, arg, None, visited);
                 if let ValueArenaClass::ValidOrSentinel(s) = c {
                     if value_ne_const_at(self.ctx, pred_b, arg, s) {
@@ -2082,12 +2083,12 @@ impl ValueClassifier<'_> {
         value: ValueId,
     ) -> Option<ValueArenaClass> {
         let cv = self.ctx.canon(value);
-        let b = &self.func.blocks[block.0 as usize];
+        let b = &self.func.blocks[block];
         let has_assert_in = |start_blk: &rcgjs_object::jir::repr::RBlock, start: usize| -> bool {
             let mut cur_b = start_blk;
             let mut idx0 = start;
             for _ in 0..3 {
-                for (i, op) in cur_b.ops.iter().enumerate().skip(idx0) {
+                for (i, op) in cur_b.all_ops().enumerate().skip(idx0) {
                     let is_bounds_check = matches!(
                         &op.kind,
                         OpKind::Assert {
@@ -2148,7 +2149,7 @@ impl ValueClassifier<'_> {
                 }
                 match &cur_b.term {
                     RTerm::Goto(next, args) if args.is_empty() && next != &cur_b.id => {
-                        cur_b = &self.func.blocks[next.0 as usize];
+                        cur_b = &self.func.blocks[*next];
                         idx0 = 0;
                     }
                     _ => break,
@@ -2164,7 +2165,7 @@ impl ValueClassifier<'_> {
         let mut cur_blk = b;
         let mut start_i = op_idx + 1;
         let switch_blk = loop {
-            for op in cur_blk.ops.iter().skip(start_i) {
+            for op in cur_blk.all_ops().skip(start_i) {
                 match &op.kind {
                     OpKind::Copy(_)
                     | OpKind::Move(_)
@@ -2181,7 +2182,7 @@ impl ValueClassifier<'_> {
             match &cur_blk.term {
                 RTerm::Switch { .. } => break cur_blk,
                 RTerm::Goto(next, args) if args.is_empty() && next != &cur_blk.id => {
-                    cur_blk = &self.func.blocks[next.0 as usize];
+                    cur_blk = &self.func.blocks[*next];
                     start_i = 0;
                 }
                 _ => return None,
@@ -2216,7 +2217,7 @@ impl ValueClassifier<'_> {
                             .ne_const_facts
                             .iter()
                             .any(|&(fb, f, c)| fb == t && f == cv && c == sentinel)
-                            && has_assert_in(&self.func.blocks[t.0 as usize], 0))
+                            && has_assert_in(&self.func.blocks[t], 0))
                 });
                 if all_other_assert {
                     return Some(ValueArenaClass::ValidOrSentinel(sentinel));

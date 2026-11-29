@@ -52,7 +52,7 @@ use rcgjs_object::item::{FlatZombie, JsName, ZombieKind};
 use rcgjs_object::jir::decline::{Decline, LowerDecline, OpClass};
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::origin::{OriginId, OriginTable, SourceFact, SourceFactId};
-use rcgjs_object::jir::repr::{CellId, Func, Op, OpKind, Root, ValueId};
+use rcgjs_object::jir::repr::{CellId, Func, Op, OpKind, RBlockId, Root, ValueId};
 use rcgjs_object::jir::summary::ItemSummary;
 use rcgjs_object::jir::types::{TypeId, TypeTable};
 use rcgjs_object::jsast::{self, Expr, Loc, Stmt};
@@ -398,13 +398,13 @@ fn compute_unboxed_map_keys(
     let mut bad_cells = BTreeSet::new();
     let mut cell_views: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
     let mut term_uses: BTreeSet<ValueId> = BTreeSet::new();
-    let mut value_uses: BTreeMap<ValueId, Vec<(usize, usize)>> = BTreeMap::new();
+    let mut value_uses: BTreeMap<ValueId, Vec<(RBlockId, usize)>> = BTreeMap::new();
 
-    for (bi, block) in func.blocks.iter().enumerate() {
+    for (bi, block) in func.blocks.iter_enumerated() {
         for v in block.term.uses() {
             term_uses.insert(v);
         }
-        for (oi, op) in block.ops.iter().enumerate() {
+        for (oi, op) in block.all_ops().enumerate() {
             for v in op.kind.uses() {
                 let list = value_uses.entry(v).or_default();
                 if list.last().copied() != Some((bi, oi)) {
@@ -439,7 +439,7 @@ fn compute_unboxed_map_keys(
                         bad_cells.insert(*c);
                         continue;
                     };
-                    let res_def = func.values[res.0 as usize];
+                    let res_def = func.values[res];
                     if !path.is_empty()
                         || *mutable
                         || res_def.carrier != Carrier::Baseline
@@ -509,11 +509,14 @@ fn compute_unboxed_map_keys(
                 continue;
             };
             for &(bi, oi) in uses {
-                let use_op = &func.blocks[bi].ops[oi];
+                let Some(use_op) = func.blocks[bi].op(oi) else {
+                    ok = false;
+                    break;
+                };
                 match &use_op.kind {
                     OpKind::Copy(src) | OpKind::Move(src) if *src == ptr => {
                         if let Some(res) = use_op.result {
-                            let res_def = func.values[res.0 as usize];
+                            let res_def = func.values[res];
                             if res_def.carrier != Carrier::Baseline
                                 || !value::is_slot(table, res_def.ty)
                             {
@@ -531,7 +534,7 @@ fn compute_unboxed_map_keys(
                         mutable: false,
                     } if *src == ptr && path.as_slice() == [Proj::Deref] => {
                         if let Some(res) = use_op.result {
-                            let res_def = func.values[res.0 as usize];
+                            let res_def = func.values[res];
                             if res_def.carrier != Carrier::Baseline
                                 || !value::is_slot(table, res_def.ty)
                             {
@@ -754,11 +757,7 @@ impl<'a> LowerEnv<'a> {
     /// The op defining `v`, if an op (rather than a block parameter) does.
     pub fn def_of(&self, v: ValueId) -> Option<&'a Op> {
         let (block, index) = self.def_loc(v)?;
-        self.func
-            .blocks
-            .get(block as usize)?
-            .ops
-            .get(index as usize)
+        self.func.blocks.get(RBlockId(block))?.op(index as usize)
     }
 
     /// The type of an SSA value.
@@ -788,16 +787,12 @@ impl<'a> LowerEnv<'a> {
 
     /// The type of a cell.
     pub fn cell_ty(&self, cell: CellId) -> Res<TypeId> {
-        self.func
-            .cells
-            .get(cell.0 as usize)
-            .map(|def| def.ty)
-            .ok_or_else(|| {
-                decline(
-                    OpClass::Place,
-                    format!("cell {} is not in the function", cell.0),
-                )
-            })
+        self.func.cells.get(cell).map(|def| def.ty).ok_or_else(|| {
+            decline(
+                OpClass::Place,
+                format!("cell {} is not in the function", cell.0),
+            )
+        })
     }
 
     /// Whether a cell is a `[v]` box.
@@ -805,10 +800,7 @@ impl<'a> LowerEnv<'a> {
         if self.unboxed_map_keys.0.contains(&cell) {
             return false;
         }
-        self.func
-            .cells
-            .get(cell.0 as usize)
-            .is_some_and(|def| def.boxed)
+        self.func.cells.get(cell).is_some_and(|def| def.boxed)
     }
 
     /// The `let` name of a cell.
@@ -912,7 +904,7 @@ impl<'a> LowerEnv<'a> {
             relevant_shapes.insert(shape.ty, shape);
         }
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let Some(shape) = self.sentinel_call_shape(op) {
                     relevant_shapes.insert(shape.ty, shape);
                     if let Some(res) = op.result {
@@ -929,7 +921,7 @@ impl<'a> LowerEnv<'a> {
         let has_slot_or_inline = |v: ValueId| self.is_inline(v) || self.name_of(v).is_some();
 
         for (&res, &shape) in &call_shapes {
-            let Some(def) = self.func.values.get(res.0 as usize) else {
+            let Some(def) = self.func.values.get(res) else {
                 continue;
             };
             if def.ty == shape.ty && def.carrier == Carrier::Baseline && has_slot_or_inline(res) {
@@ -941,7 +933,7 @@ impl<'a> LowerEnv<'a> {
                 continue;
             }
             for &param in &block.params {
-                let Some(def) = self.func.values.get(param.0 as usize) else {
+                let Some(def) = self.func.values.get(param) else {
                     continue;
                 };
                 let Some(&shape) = relevant_shapes.get(&def.ty) else {
@@ -957,12 +949,12 @@ impl<'a> LowerEnv<'a> {
             }
         }
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
                 if cands.contains_key(&res) || !has_slot_or_inline(res) {
                     continue;
                 }
-                let Some(def) = self.func.values.get(res.0 as usize) else {
+                let Some(def) = self.func.values.get(res) else {
                     continue;
                 };
                 if def.carrier != Carrier::Baseline {
@@ -1085,11 +1077,10 @@ impl<'a> LowerEnv<'a> {
     ) {
         use rcgjs_object::jir::repr::{RBlockId, RTerm};
 
-        let block_index: BTreeMap<RBlockId, usize> = self
+        let block_index: BTreeMap<RBlockId, RBlockId> = self
             .func
             .blocks
-            .iter()
-            .enumerate()
+            .iter_enumerated()
             .map(|(i, b)| (b.id, i))
             .collect();
         let mut incoming: BTreeMap<RBlockId, Vec<&[ValueId]>> = BTreeMap::new();
@@ -1139,7 +1130,7 @@ impl<'a> LowerEnv<'a> {
             // 3. Prune any candidate that has a disallowed use (and track Construct uses).
             let mut construct_used: BTreeSet<ValueId> = BTreeSet::new();
             for block in &self.func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     for u in op.kind.uses() {
                         let Some(&(shape, kind)) = cands.get(&u) else {
                             continue;
@@ -1273,7 +1264,7 @@ impl<'a> JsCx<'a> {
     ) -> Self {
         let mut defs = IndexVec::from_elem(None, func.values.len());
         for (b, block) in func.blocks.iter().enumerate() {
-            for (i, op) in block.ops.iter().enumerate() {
+            for (i, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
                     if result.0 as usize >= defs.len() {
                         defs.resize(result.0 as usize + 1, None);

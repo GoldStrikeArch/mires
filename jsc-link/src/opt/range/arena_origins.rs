@@ -137,7 +137,7 @@ impl Analysis {
             }
         }
         for (pi, &pv) in func.params.iter().enumerate() {
-            let pty = func.values[pv.0 as usize].ty;
+            let pty = func.values[pv].ty;
             if let Some(def) = slice_def(table, pty)
                 .or_else(|| vec_ref_def(table, pty))
                 .or_else(|| vec_def(table, pty))
@@ -298,7 +298,7 @@ impl Analysis {
         if edges.is_empty() {
             return;
         }
-        let params = &func.blocks[bi].params;
+        let params = &func.blocks[b].params;
         self.propagate_block_param_map(params, edges, &mut state.holder_ref, |_| true);
         self.propagate_block_param_map(params, edges, &mut state.arena_refs, |r| {
             matches!(r, ArenaRef::Arena { .. })
@@ -319,7 +319,7 @@ impl Analysis {
         for _ in 0..3 {
             for &b in &self.doms.rpo.clone() {
                 self.propagate_block_params(func, b, incoming, state);
-                for op in &func.blocks[b.0 as usize].ops {
+                for op in func.blocks[b].all_ops() {
                     self.propagate_op_arena_ref(func, table, interns, af, op, state);
                 }
             }
@@ -571,7 +571,7 @@ impl Analysis {
         field: u32,
         state: &ArenaOriginState,
     ) {
-        let bty = pcx.func.values[base.0 as usize].ty;
+        let bty = pcx.func.values[base].ty;
         if pcx.interns.is_some_and(|i| {
             is_direct_global_vec_ty(pcx.table, bty) && is_vec_len_field(pcx.table, i, bty, field)
         }) {
@@ -837,7 +837,7 @@ impl Analysis {
             if b.0 == 0 || incoming[b.0 as usize].is_empty() {
                 continue;
             }
-            for (pos, &param) in func.blocks[b.0 as usize].params.iter().enumerate() {
+            for (pos, &param) in func.blocks[b].params.iter().enumerate() {
                 if self.widths[param.0 as usize].is_none() {
                     continue;
                 }
@@ -960,7 +960,7 @@ impl Analysis {
 
     fn find_slice_len_canon(&self, func: &Func, slice_canon: ValueId) -> Option<ValueId> {
         for b in &func.blocks {
-            for op in &b.ops {
+            for op in b.all_ops() {
                 let Some(res) = op.result else { continue };
                 if let OpKind::Unary {
                     op: UnaryOp::PtrMetadata,

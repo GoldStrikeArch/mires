@@ -251,7 +251,7 @@ fn validate_same_universe(interns: &Interns, body: &Func) -> Res<()> {
         if let RTerm::Switch { scrut_ty, .. } = block.term {
             push(&mut pending, &mut seen, scrut_ty);
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Const(value) => {
                     collect_const_types(value, &mut |ty| push(&mut pending, &mut seen, ty));
@@ -427,7 +427,7 @@ fn remap_body_origin_ids(
     for cell in &mut body.cells {
         cell.origin = map(cell.origin)?;
     }
-    for op in body.blocks.iter_mut().flat_map(|block| &mut block.ops) {
+    for op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
         op.origin = map(op.origin)?;
     }
     Ok(())
@@ -440,7 +440,7 @@ fn set_body_origin_id(body: &mut Func, call: OriginId) {
     for cell in &mut body.cells {
         cell.origin = call;
     }
-    for op in body.blocks.iter_mut().flat_map(|block| &mut block.ops) {
+    for op in body.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
         op.origin = call;
     }
 }
@@ -568,9 +568,6 @@ impl Remap<'_> {
     }
 
     fn fact(&mut self, id: SourceFactId) -> Res<SourceFactId> {
-        if id.is_sentinel() {
-            return Ok(id);
-        }
         let mut fact = self
             .source
             .source_fact(id)
@@ -686,7 +683,7 @@ impl Remap<'_> {
             if let RTerm::Switch { scrut_ty, .. } = block.term {
                 self.need(scrut_ty);
             }
-            for op in &mut block.ops {
+            for op in block.all_ops_mut() {
                 match &mut op.kind {
                     OpKind::Const(value) => self.constant(value)?,
                     OpKind::Aggregate { ty, .. }
@@ -715,7 +712,7 @@ impl Remap<'_> {
                             self.host(payload)?;
                         }
                         self.callee(callee)?;
-                        *track_caller = track_caller.map(|id| self.fact(id)).transpose()?;
+                        *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
                     }
                     OpKind::Intrinsic {
                         name,
@@ -731,10 +728,10 @@ impl Remap<'_> {
                         if let Some(item) = fallback {
                             self.direct(item)?;
                         }
-                        *track_caller = track_caller.map(|id| self.fact(id)).transpose()?;
+                        *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
                     }
                     OpKind::Assert { track_caller, .. } => {
-                        *track_caller = track_caller.map(|id| self.fact(id)).transpose()?;
+                        *track_caller = track_caller.try_map_site(|id| self.fact(id))?;
                     }
                     OpKind::Zombie(_) => return Err(InlineDecline::Zombie),
                     OpKind::Host { payload, .. } => self.host(payload)?,

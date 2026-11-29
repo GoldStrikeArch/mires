@@ -420,14 +420,14 @@ struct FuncFacts {
     cell_alias: Vec<Option<CellId>>,
     val_alias: Vec<Option<ValueId>>,
     /// For each `ValueId`, the reachable `(block_idx, op_idx)` sites reading it.
-    op_uses: Vec<Vec<(usize, usize)>>,
+    op_uses: Vec<Vec<(RBlockId, usize)>>,
     /// Whether each `ValueId` is read by any reachable block terminator (including `Return` or
     /// `Switch`).
     term_uses: Vec<bool>,
     /// Whether each `ValueId` is returned directly (or via `Copy`/`Move`) by a reachable `Return`.
     returned_vals: Vec<bool>,
     /// Ordered reachable block indices in `func.blocks`.
-    reached_indices: Vec<usize>,
+    reached_indices: Vec<RBlockId>,
 }
 
 impl FuncFacts {
@@ -437,17 +437,17 @@ impl FuncFacts {
         let mut null_ptrs: Vec<bool> = vec![false; n];
         let mut cell_alias: Vec<Option<CellId>> = vec![None; n];
         let mut val_alias: Vec<Option<ValueId>> = vec![None; n];
-        let mut op_uses: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+        let mut op_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n];
         let mut term_uses: Vec<bool> = vec![false; n];
         let mut returned_vals: Vec<bool> = vec![false; n];
         let mut reached_indices = Vec::new();
 
-        for (b_idx, block) in func.blocks.iter().enumerate() {
+        for (b_idx, block) in func.blocks.iter_enumerated() {
             if !reached.contains(&block.id) {
                 continue;
             }
             reached_indices.push(b_idx);
-            for (o_idx, op) in block.ops.iter().enumerate() {
+            for (o_idx, op) in block.all_ops().enumerate() {
                 op.kind.for_each_use(|u| {
                     if let Some(list) = op_uses.get_mut(u.0 as usize) {
                         list.push((b_idx, o_idx));
@@ -518,7 +518,7 @@ impl FuncFacts {
                 RTerm::Throw(Some(v)) => {
                     term_uses[v.0 as usize] = true;
                 }
-                RTerm::Invoke { normal, unwind } => {
+                RTerm::Invoke { normal, unwind, .. } => {
                     for a in &normal.1 {
                         term_uses[a.0 as usize] = true;
                     }
@@ -534,7 +534,7 @@ impl FuncFacts {
         for _ in 0..4 {
             let mut changed = false;
             for &b_idx in &reached_indices {
-                for op in &func.blocks[b_idx].ops {
+                for op in func.blocks[b_idx].all_ops() {
                     let Some(res) = op.result else { continue };
                     let r = res.0 as usize;
                     match &op.kind {
@@ -630,7 +630,9 @@ fn classify_exposed_addr_uses(func: &Func, facts: &FuncFacts, addr: ValueId) -> 
             }
         }
         for &(b_idx, o_idx) in &facts.op_uses[ci] {
-            let op = &func.blocks[b_idx].ops[o_idx];
+            let Some(op) = func.blocks[b_idx].op(o_idx) else {
+                continue;
+            };
             match &op.kind {
                 OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
                     if let Some(res) = op.result {
@@ -883,7 +885,7 @@ fn propagate_summary_taint(
         let mut changed = false;
         for &b_idx in &facts.reached_indices {
             let block = &func.blocks[b_idx];
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::CellStore { cell, v } => {
                         let next = cell_taint[cell.0 as usize].join(val_taint[v.0 as usize]);
@@ -920,7 +922,7 @@ fn propagate_summary_taint(
 
                 let Some(res) = op.result else { continue };
                 let r = res.0 as usize;
-                let res_ty = func.values[r].ty;
+                let res_ty = func.values[res].ty;
                 let mut next = val_taint[r];
                 let mut next_addr = addr_taint[r];
 
@@ -944,12 +946,8 @@ fn propagate_summary_taint(
                     }
                     OpKind::RawView { root, path, .. } => {
                         let (base_taint, base_ty) = match root {
-                            Root::Cell(c) => {
-                                (cell_taint[c.0 as usize], func.cells[c.0 as usize].ty)
-                            }
-                            Root::Value(v) => {
-                                (val_taint[v.0 as usize], func.values[v.0 as usize].ty)
-                            }
+                            Root::Cell(c) => (cell_taint[c.0 as usize], func.cells[*c].ty),
+                            Root::Value(v) => (val_taint[v.0 as usize], func.values[*v].ty),
                         };
                         if is_const_str_ref(ty_table, base_ty)
                             && matches!(path.first(), Some(Proj::Deref))
@@ -1035,7 +1033,7 @@ fn propagate_summary_taint(
                         }
                         Some("transmute") => {
                             if let Some(a0) = args.first() {
-                                let from = func.values[a0.0 as usize].ty;
+                                let from = func.values[*a0].ty;
                                 let vt = val_taint[a0.0 as usize];
                                 if is_const_str_ref(ty_table, from)
                                     && is_byte_slice_ref(ty_table, res_ty)
@@ -1118,7 +1116,7 @@ fn propagate_summary_taint(
                 if !reached.contains(&target) {
                     return;
                 }
-                let Some(tblock) = func.blocks.get(target.0 as usize) else {
+                let Some(tblock) = func.blocks.get(target) else {
                     return;
                 };
                 for (param, arg) in tblock.params.iter().zip(edge_args.iter()) {
@@ -1142,7 +1140,7 @@ fn propagate_summary_taint(
                     }
                     propagate_edge(default.0, &default.1);
                 }
-                RTerm::Invoke { normal, unwind } => {
+                RTerm::Invoke { normal, unwind, .. } => {
                     propagate_edge(normal.0, &normal.1);
                     propagate_edge(unwind.0, &unwind.1);
                 }
@@ -1217,7 +1215,7 @@ fn collect_summary_obs(
     // Collect observations and return summaries across reachable blocks.
     for &b_idx in &facts.reached_indices {
         let block = &func.blocks[b_idx];
-        for (o_idx, op) in block.ops.iter().enumerate() {
+        for (o_idx, op) in block.all_ops().enumerate() {
             let prev_solo = out.param_solo_obs;
             match &op.kind {
                 OpKind::Cast {
@@ -1271,7 +1269,7 @@ fn collect_summary_obs(
                                 interns.str(inst.link_name).and_then(|s| summaries.get(s))
                             {
                                 if csum.param_solo_obs & 1 != 0 && !func.params.is_empty() {
-                                    let p0_ty = func.values[func.params[0].0 as usize].ty;
+                                    let p0_ty = func.values[func.params[0]].ty;
                                     if matches!(
                                         value::kind(ty_table, ty_table.peeled(p0_ty)),
                                         Some(
@@ -1388,12 +1386,12 @@ fn collect_summary_obs(
                 _ => {}
             }
             if verbose && prev_solo == 0 && out.param_solo_obs != 0 && solo_reason.is_none() {
-                solo_reason = Some(format!("bb{b_idx}#op{o_idx}: {:?}", op.kind));
+                solo_reason = Some(format!("bb{}#op{o_idx}: {:?}", b_idx.0, op.kind));
             }
         }
 
         if let RTerm::Return(Some(ret_v)) = block.term {
-            let ret_ty = func.values[ret_v.0 as usize].ty;
+            let ret_ty = func.values[ret_v].ty;
             let rt = val_taint[ret_v.0 as usize];
             if rt.params != 0 {
                 if is_const_str_ref(ty_table, ret_ty) {
@@ -1419,10 +1417,8 @@ fn collect_summary_obs(
                                 let bit = 1u64 << param;
                                 // Special case: `String::as_bytes(&self) -> &[u8]` / `String::as_ptr(&self) -> *const u8`
                                 // access `self.vec` directly inside `alloc` without going through `&str`.
-                                let p_ty = func
-                                    .params
-                                    .get(param as usize)
-                                    .map(|v| func.values[v.0 as usize].ty);
+                                let p_ty =
+                                    func.params.get(param as usize).map(|v| func.values[*v].ty);
                                 if p_ty.is_some_and(|t| is_string_or_ref_string(ty_table, t)) {
                                     if is_raw_ptr(ty_table, ret_ty) {
                                         out.param_ret_str_raw |= bit;
@@ -1454,7 +1450,7 @@ fn collect_summary_obs(
     // TWO `&str` parameters (`str::substr_range`, recorded in `param_pair_obs`).
     if is_std {
         for (i, p) in func.params.iter().enumerate() {
-            if i < 64 && is_const_str_ref(ty_table, func.values[p.0 as usize].ty) {
+            if i < 64 && is_const_str_ref(ty_table, func.values[*p].ty) {
                 out.param_solo_obs &= !(1u64 << i);
             }
         }
@@ -1522,8 +1518,8 @@ fn same_single_str_bytes(a: DemandTaint, b: DemandTaint) -> bool {
     )
 }
 
-fn site_id(b_idx: usize, o_idx: usize) -> u32 {
-    ((b_idx as u32) << 16) ^ (o_idx as u32)
+fn site_id(b_idx: RBlockId, o_idx: usize) -> u32 {
+    (b_idx.0 << 16) ^ (o_idx as u32)
 }
 
 fn detect_func_demand(
@@ -1540,7 +1536,7 @@ fn detect_func_demand(
     // Check demand sinks across all reachable blocks of this non-stdlib function.
     for &b_idx in &facts.reached_indices {
         let block = &func.blocks[b_idx];
-        for (o_idx, op) in block.ops.iter().enumerate() {
+        for (o_idx, op) in block.all_ops().enumerate() {
             if let Some(reason) = check_demand_op(
                 func,
                 interns,
@@ -1584,7 +1580,7 @@ fn propagate_demand_taint(
         let mut changed = false;
         for &b_idx in &facts.reached_indices {
             let block = &func.blocks[b_idx];
-            for (o_idx, op) in block.ops.iter().enumerate() {
+            for (o_idx, op) in block.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::CellStore { cell, v } => {
                         let next = cell_taint[cell.0 as usize].join(val_taint[v.0 as usize]);
@@ -1621,7 +1617,7 @@ fn propagate_demand_taint(
 
                 let Some(res) = op.result else { continue };
                 let r = res.0 as usize;
-                let res_ty = func.values[r].ty;
+                let res_ty = func.values[res].ty;
                 let site = site_id(b_idx, o_idx);
                 let mut next = val_taint[r];
                 let mut next_addr = addr_taint[r];
@@ -1646,12 +1642,8 @@ fn propagate_demand_taint(
                     }
                     OpKind::RawView { root, path, .. } => {
                         let (base_taint, base_ty) = match root {
-                            Root::Cell(c) => {
-                                (cell_taint[c.0 as usize], func.cells[c.0 as usize].ty)
-                            }
-                            Root::Value(v) => {
-                                (val_taint[v.0 as usize], func.values[v.0 as usize].ty)
-                            }
+                            Root::Cell(c) => (cell_taint[c.0 as usize], func.cells[*c].ty),
+                            Root::Value(v) => (val_taint[v.0 as usize], func.values[*v].ty),
                         };
                         if is_const_str_ref(ty_table, base_ty)
                             && matches!(path.first(), Some(Proj::Deref))
@@ -1738,7 +1730,7 @@ fn propagate_demand_taint(
                         }
                         Some("transmute") => {
                             if let Some(a0) = args.first() {
-                                let from = func.values[a0.0 as usize].ty;
+                                let from = func.values[*a0].ty;
                                 let vt = val_taint[a0.0 as usize];
                                 if is_const_str_ref(ty_table, from)
                                     && is_byte_slice_ref(ty_table, res_ty)
@@ -1770,7 +1762,7 @@ fn propagate_demand_taint(
                                 }
                                 let bit = 1u64 << i;
                                 let at = val_taint[a.0 as usize];
-                                let a_ty = func.values[a.0 as usize].ty;
+                                let a_ty = func.values[*a].ty;
                                 if csum.param_ret_str_raw & bit != 0
                                     && (is_const_str_ref(ty_table, a_ty)
                                         || is_string_or_ref_string(ty_table, a_ty)
@@ -1821,7 +1813,7 @@ fn propagate_demand_taint(
                 if !reached.contains(&target) {
                     return;
                 }
-                let Some(tblock) = func.blocks.get(target.0 as usize) else {
+                let Some(tblock) = func.blocks.get(target) else {
                     return;
                 };
                 for (param, arg) in tblock.params.iter().zip(edge_args.iter()) {
@@ -1845,7 +1837,7 @@ fn propagate_demand_taint(
                     }
                     propagate_edge(default.0, &default.1);
                 }
-                RTerm::Invoke { normal, unwind } => {
+                RTerm::Invoke { normal, unwind, .. } => {
                     propagate_edge(normal.0, &normal.1);
                     propagate_edge(unwind.0, &unwind.1);
                 }
@@ -1872,10 +1864,11 @@ fn check_demand_op(
     val_taint: &[DemandTaint],
     addr_taint: &[DemandTaint],
     summaries: &BTreeMap<JsName, FuncSummary>,
-    b_idx: usize,
+    b_idx: RBlockId,
     o_idx: usize,
     op: &Op,
 ) -> Option<String> {
+    let b_num = b_idx.0;
     let check_pair = |a: DemandTaint,
                       b: DemandTaint,
                       a_is_null: bool,
@@ -1886,7 +1879,7 @@ fn check_demand_op(
             return None;
         }
         if (a.is_tainted() || b.is_tainted()) && !same_single_str_bytes(a, b) {
-            return Some(format!("bb{b_idx}#op{o_idx}: {label} ({a:?} vs {b:?})"));
+            return Some(format!("bb{b_num}#op{o_idx}: {label} ({a:?} vs {b:?})"));
         }
         None
     };
@@ -1905,7 +1898,7 @@ fn check_demand_op(
             let use_out = classify_exposed_addr_uses(func, facts, res);
             if use_out.escapes_or_solo || use_out.purely_returned {
                 return Some(format!(
-                    "bb{b_idx}#op{o_idx}: PointerExposeProvenance on {vt:?}"
+                    "bb{b_num}#op{o_idx}: PointerExposeProvenance on {vt:?}"
                 ));
             }
             for partner in use_out.pair_partners {
@@ -1956,7 +1949,7 @@ fn check_demand_op(
                         .any(|a| val_taint[a.0 as usize].is_str_raw_or_multi())
                     {
                         return Some(format!(
-                            "bb{b_idx}#op{o_idx}: StrRaw passed to unsummarized `{callee_name}`"
+                            "bb{b_num}#op{o_idx}: StrRaw passed to unsummarized `{callee_name}`"
                         ));
                     }
                     return None;
@@ -1969,7 +1962,7 @@ fn check_demand_op(
                         let at = val_taint[a.0 as usize];
                         if at.is_tainted() {
                             return Some(format!(
-                                "bb{b_idx}#op{o_idx}: call `{callee_name}` solo-observes arg{i} ({at:?})"
+                                "bb{b_num}#op{o_idx}: call `{callee_name}` solo-observes arg{i} ({at:?})"
                             ));
                         }
                     }
@@ -1988,11 +1981,11 @@ fn check_demand_op(
                             return Some(r);
                         }
                         // Also catch direct `(&str, &str)` provenance helpers like `str::substr_range`.
-                        let ai_str = is_const_str_ref(ty_table, func.values[ai.0 as usize].ty);
-                        let aj_str = is_const_str_ref(ty_table, func.values[aj.0 as usize].ty);
+                        let ai_str = is_const_str_ref(ty_table, func.values[ai].ty);
+                        let aj_str = is_const_str_ref(ty_table, func.values[aj].ty);
                         if ai_str || aj_str {
                             return Some(format!(
-                                "bb{b_idx}#op{o_idx}: call `{callee_name}` compares `&str` provenance pair({i},{j})"
+                                "bb{b_num}#op{o_idx}: call `{callee_name}` compares `&str` provenance pair({i},{j})"
                             ));
                         }
                     }
@@ -2011,7 +2004,7 @@ fn check_demand_op(
                             }
                             if use_out.escapes_or_solo || use_out.purely_returned {
                                 return Some(format!(
-                                    "bb{b_idx}#op{o_idx}: exposed address from `{callee_name}` on {at:?}"
+                                    "bb{b_num}#op{o_idx}: exposed address from `{callee_name}` on {at:?}"
                                 ));
                             }
                             for partner in &use_out.pair_partners {
@@ -2039,7 +2032,7 @@ fn check_demand_op(
                     .any(|a| val_taint[a.0 as usize].is_str_raw_or_multi())
                 {
                     return Some(format!(
-                        "bb{b_idx}#op{o_idx}: StrRaw passed to indirect/foreign callee"
+                        "bb{b_num}#op{o_idx}: StrRaw passed to indirect/foreign callee"
                     ));
                 }
                 None
@@ -2053,11 +2046,12 @@ fn check_demand_op(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{
         AllocatorProvider, ItemKind, ItemMap, LinkJir, Linkage, OptimizationInfo,
     };
     use rcgjs_object::jir::interns::Interns;
-    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
     use rcgjs_object::jir::repr::{Carrier, RBlock, ValueDef};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, DefinitionId, ItemId, Signature,
@@ -2304,11 +2298,12 @@ mod tests {
                     },
                     instantiation: 1,
                 },
-                kind: BodyKind::Function,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
-                locals: Vec::new(),
-                blocks: Vec::new(),
             };
             let mut jir = LinkJir::default();
             jir.use_interns(self.interns.clone());
@@ -2374,14 +2369,14 @@ mod tests {
                 result: result_ty,
             },
             params: params.clone(),
-            values,
-            cells: Vec::new(),
-            blocks: vec![RBlock {
+            values: IndexVec::from(values),
+            cells: IndexVec::new(),
+            blocks: IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
                 params,
-                ops,
+                plain_ops: ops,
                 term,
-            }],
+            }]),
         }
     }
 
@@ -2637,7 +2632,7 @@ mod tests {
                         },
                         function: None,
                         args: vec![ValueId(2), ValueId(3)],
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
                         host: None,
                     },
@@ -2781,7 +2776,7 @@ mod tests {
                         types: vec![fb.u8_ty],
                         fallback: None,
                         args: vec![ValueId(7), ValueId(6)],
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                     },
                 ),
             ],
@@ -2892,7 +2887,7 @@ mod tests {
                         },
                         function: None,
                         args: vec![ValueId(2)],
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
                         host: None,
                     },
@@ -2917,7 +2912,7 @@ mod tests {
                         types: vec![fb.u8_ty],
                         fallback: None,
                         args: vec![ValueId(3), ValueId(2)],
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                     },
                 ),
             ],
@@ -2955,7 +2950,7 @@ mod tests {
                         },
                         function: None,
                         args: vec![ValueId(2), ValueId(1)],
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
                         host: None,
                     },
@@ -3124,7 +3119,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![ValueId(0)],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },

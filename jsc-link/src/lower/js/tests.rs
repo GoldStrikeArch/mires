@@ -8,15 +8,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::interns::{Interns, StrId};
+use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::repr::{
     Func, FuncBuilder, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
 };
 use rcgjs_object::jir::semantic::{
     AbiSignature, BinaryOp, Body, BodyKind, BodySemantic, CallSemantic, Callee, CastKind,
-    ConstTree, DefinitionId, DirectItemRef, DropGlue, HostPayload, ItemId, Signature, UnaryOp,
-    VtableEntry,
+    ConstTree, DefinitionId, DirectItemRef, DropGlue, HostPayload, InlineHint, ItemId, Signature,
+    UnaryOp, VtableEntry,
 };
 use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
 use rcgjs_object::jir::types::{
@@ -449,9 +451,7 @@ fn signature(arguments: Vec<TypeId>, result: TypeId) -> Signature {
             parameters: arguments.len() as u16,
             spread: None,
             caller_location: false,
-            inline_never: false,
-            inline_hint: false,
-            inline_always: false,
+            inline: InlineHint::None,
         },
         arguments,
         result,
@@ -486,14 +486,19 @@ fn summary(deps: &[&str]) -> ItemSummary {
     }
 }
 
+fn fn_body_kind() -> BodyKind {
+    BodyKind::Function {
+        locals: IndexVec::new(),
+        blocks: IndexVec::new(),
+    }
+}
+
 fn body_of(kind: BodyKind, sig: Signature) -> Body {
     Body {
         item: item(1),
         kind,
         semantic: BodySemantic::Ordinary,
         signature: sig,
-        locals: Vec::new(),
-        blocks: Vec::new(),
     }
 }
 
@@ -501,7 +506,7 @@ fn body_of(kind: BodyKind, sig: Signature) -> Body {
 fn payload(func: &Func, block: u32, edge: Option<(u32, u32)>) -> BlockPayload {
     BlockPayload {
         block: Some(RBlockId(block)),
-        ops: (0..func.blocks[block as usize].ops.len())
+        ops: (0..func.blocks[RBlockId(block)].op_count())
             .map(|index| OpRef {
                 block: RBlockId(block),
                 index: index as u32,
@@ -669,7 +674,7 @@ fn arith_mix_matches_the_01_arith_golden() {
     b.terminate(e, RTerm::Return(Some(xor)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "a"), (1, "b")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "mix", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -715,7 +720,7 @@ fn u8_arith_masks_and_shift_amounts_match_the_golden() {
     b.terminate(e, RTerm::Return(Some(shl)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "x"), (1, "y")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "bytes", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -932,7 +937,7 @@ impl OverflowHarness {
                 format!("c{index}"),
             );
         }
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(interns, name, &["keep"], &body, func, &plan, straight(func));
         self.add(name, &js, op, width);
         js
@@ -966,7 +971,7 @@ fn an_escaping_overflow_pair_is_an_array_without_a_closure() {
     let interns = world();
     let func = escaping_overflow(BinaryOp::AddWithOverflow, U32, OVERFLOW);
     let plan = plan_of(&func, &[(0, "a"), (1, "b")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -979,7 +984,7 @@ fn an_escaping_32_bit_product_wraps_through_imul() {
     let interns = world();
     let func = escaping_overflow(BinaryOp::MulWithOverflow, U32, OVERFLOW);
     let plan = plan_of(&func, &[(0, "a"), (1, "b")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -992,7 +997,7 @@ fn a_projected_overflow_pair_is_its_exact_result() {
     let (interns, widths) = overflow_world();
     let func = projected_overflow(BinaryOp::AddWithOverflow, I32, widths[4].pair);
     let plan = plan_of(&func, &[(0, "a"), (1, "b"), (2, "p"), (3, "r"), (4, "o")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -1005,7 +1010,7 @@ fn an_inline_projected_overflow_pair_binds_one_temporary() {
     let (mut interns, widths) = overflow_world();
     let func = one_half_overflow(BinaryOp::SubWithOverflow, widths[5], 1);
     let plan = plan_of(&func, &[(0, "a"), (1, "b")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -1037,7 +1042,7 @@ fn an_inline_projected_overflow_pair_binds_one_temporary() {
         1,
     );
     let plan128 = plan_of(&func128, &[(0, "a"), (1, "b")]);
-    let body128 = body_of(BodyKind::Function, func128.sig.clone());
+    let body128 = body_of(fn_body_kind(), func128.sig.clone());
     let js128 = lower(
         &interns,
         "f128",
@@ -1058,7 +1063,7 @@ fn a_32_bit_product_pair_is_built_when_both_halves_are_read() {
     let interns = world();
     let func = projected_overflow(BinaryOp::MulWithOverflow, U32, OVERFLOW);
     let plan = plan_of(&func, &[(0, "a"), (1, "b"), (2, "p"), (3, "r"), (4, "o")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert!(
         js.contains("p = [$t0 = Math.imul(a, b) >>> 0, $t0 !== a * b];")
@@ -1102,7 +1107,7 @@ fn a_32_bit_product_read_through_one_half_is_that_half_alone() {
     let spell = |half, named: &[(u32, &str)]| {
         let func = one_half_overflow(BinaryOp::MulWithOverflow, widths[4], half);
         let plan = plan_of(&func, named);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         lower(&interns, "f", &[], &body, &func, &plan, straight(&func))
     };
     assert_eq!(
@@ -1174,7 +1179,7 @@ fn a_moved_or_copied_projected_pair_is_still_its_exact_result() {
             &func,
             &[(0, "a"), (1, "b"), (2, "p"), (3, "o"), (4, "q"), (5, "r")],
         );
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
         assert_eq!(
             js,
@@ -1226,7 +1231,7 @@ fn overflow_pairs_agree_with_rust_at_every_width() {
                 let func = one_half_overflow(op, width, half);
                 let name = format!("{label}_half{half}");
                 let plan = plan_of(&func, &[(0, "a"), (1, "b")]);
-                let body = body_of(BodyKind::Function, func.sig.clone());
+                let body = body_of(fn_body_kind(), func.sig.clone());
                 let js = lower(&interns, &name, &[], &body, &func, &plan, straight(&func));
                 let reference = format!("{label}_projected");
                 let wrapper = if half == 0 {
@@ -1325,7 +1330,7 @@ fn an_alias_chain_is_one_family_whatever_the_block_order() {
                 Region::Return,
             ]);
             let name = format!("{spelled}_{}_out_of_order", width.label());
-            let body = body_of(BodyKind::Function, func.sig.clone());
+            let body = body_of(fn_body_kind(), func.sig.clone());
             let js = lower(&interns, &name, &[], &body, &func, &plan, region);
             harness.add(&name, &js, op, width);
         }
@@ -1410,7 +1415,7 @@ fn escaping_use(
                 },
                 function: None,
                 args: vec![arg],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -1534,9 +1539,8 @@ fn escaping_use(
     let func = b.finish();
     // Every value but a view is named, so a value used twice is never spelled twice.
     let special = [(p, "p"), (overflowed, "o"), (q, "q"), (wrapped, "r")];
-    let names = func.blocks[0]
-        .ops
-        .iter()
+    let names = func.blocks[RBlockId(0)]
+        .all_ops()
         .filter(|op| !matches!(op.kind, OpKind::BorrowView { .. } | OpKind::RawView { .. }))
         .filter_map(|op| op.result)
         .map(|v| {
@@ -1669,7 +1673,7 @@ fn bigint_and_float_and_casts_spell_as_v1() {
     b.terminate(e, RTerm::Return(Some(neg)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "a"), (1, "n"), (2, "f")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "g", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -1763,7 +1767,7 @@ fn bigint_and_float_and_casts_spell_as_v1() {
     b128.terminate(e128, RTerm::Return(Some(neg128)));
     let func128 = b128.finish();
     let plan128 = plan_of(&func128, &[(0, "a"), (1, "n"), (2, "f")]);
-    let body128 = body_of(BodyKind::Function, func128.sig.clone());
+    let body128 = body_of(fn_body_kind(), func128.sig.clone());
     let js128 = lower(
         &interns128,
         "g128",
@@ -1809,7 +1813,7 @@ fn a_hoisting_lowering_names_its_bigint_constants_and_widens_constant_shift_amou
     b.terminate(e, RTerm::Return(Some(shifted)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "a")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let names =
         crate::lower::bigint::BigIntNames::allocate(&std::collections::BTreeMap::new(), &[])
             .expect("an empty program spells no prefix");
@@ -2026,7 +2030,7 @@ fn enum_switch_matches_the_18_enum_shapes_golden() {
         Region::Block(payload(&func, b6.0, None)),
         Region::Return,
     ]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "area", &[], &body, &func, &plan, region);
     assert_eq!(
         js,
@@ -2113,7 +2117,7 @@ fn fieldless_tag_and_number_enums_switch_on_the_value() {
         Region::Block(payload(&func, b4.0, None)),
         Region::Return,
     ]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "is_not_zero", &[], &body, &func, &plan, region);
     assert_eq!(
         js,
@@ -2139,7 +2143,7 @@ fn fieldless_tag_and_number_enums_switch_on_the_value() {
     b.terminate(e, RTerm::Return(Some(widened)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "l")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "num", &[], &body, &func, &plan, straight(&func));
     assert_eq!(js, "function num(l) {\n  return l;\n}\n");
 }
@@ -2261,7 +2265,7 @@ fn if_and_while_regions_spell_tests_and_loops() {
             Region::Return,
         ])
     };
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "count", &[], &body, &func, &plan, region());
     assert_eq!(
         js,
@@ -2345,7 +2349,7 @@ fn pointer_bump_and_nth_match_the_14_pointers_golden() {
     b.terminate(e, RTerm::Return(None));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "target"), (1, "by")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "bump", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -2371,7 +2375,7 @@ fn pointer_bump_and_nth_match_the_14_pointers_golden() {
     b.terminate(e, RTerm::Return(Some(read)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "base"), (1, "index")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "nth", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -2395,7 +2399,7 @@ fn a_private_version_retargets_only_the_direct_call_spelling() {
             },
             function: None,
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -2404,7 +2408,7 @@ fn a_private_version_retargets_only_the_direct_call_spelling() {
     b.terminate(entry, RTerm::Return(None));
     let func = b.finish();
     let plan = plan_of(&func, &[]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let retargets = BTreeMap::from([(target, JsName::new("callee$h1$n1".to_owned()))]);
 
     let js = lower_retargeted(
@@ -2466,7 +2470,7 @@ fn cells_slots_and_direct_calls_match_the_14_pointers_entry() {
             },
             function: None,
             args: vec![slot, forty_one],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -2482,7 +2486,7 @@ fn cells_slots_and_direct_calls_match_the_14_pointers_entry() {
             },
             function: None,
             args: vec![load],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -2532,7 +2536,7 @@ fn cells_slots_and_direct_calls_match_the_14_pointers_entry() {
                 length: four,
                 index: i,
             },
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         NO_ORIGIN,
     );
@@ -2550,7 +2554,7 @@ fn cells_slots_and_direct_calls_match_the_14_pointers_entry() {
     let func = b.finish();
     let mut plan = plan_of(&func, &[(i.0, "_10"), (base.0, "base")]);
     plan.cell_names.insert(cell, "value".to_owned());
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let deps = [
         "x14_pointers$bump$h2b40639afb54a27c",
         "x14_pointers$mini_core$panic_bounds_check$h25e30b2ab8a7433d",
@@ -2650,7 +2654,7 @@ fn struct_aggregates_fields_and_copies() {
     b.terminate(e, RTerm::Return(Some(built)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "p"), (q.0, "q")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -2662,7 +2666,7 @@ fn struct_aggregates_fields_and_copies() {
 /// are the callees it may name.
 fn planned(interns: &Interns, func: &Func, deps: &[&str]) -> (Plan, String) {
     let plan = super::super::fuse::plan(func, None, &interns.types, interns, &Opts::default());
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(interns, "f", deps, &body, func, &plan, straight(func));
     (plan, js)
 }
@@ -3103,7 +3107,7 @@ fn set_field_and_write_through_a_reference() {
     b.terminate(e, RTerm::Return(None));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "p"), (1, "arr"), (2, "s")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -3149,7 +3153,7 @@ fn slices_from_arrays_and_subslices() {
     b.terminate(e, RTerm::Return(Some(tail)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "a"), (whole.0, "w")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -3215,7 +3219,7 @@ fn constants_spell_enums_strings_slices_and_hoisted_names() {
             (int_ref.0, "i"),
         ],
     );
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let key = super::constant::hoisted_name("s", "a string constant longer than thirty-two bytes");
     let js = lower(
         &interns,
@@ -3254,7 +3258,7 @@ fn niche_scalar_constants_name_the_niche_variant() {
     b.terminate(e, RTerm::Return(Some(none)));
     let func = b.finish();
     let plan = plan_of(&func, &[]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(js, "function f() {\n  return { TAG: \"None\" };\n}\n");
 }
@@ -3424,7 +3428,7 @@ fn niche_scalar_constants_peel_transparent_and_pattern_fields() {
         b.terminate(e, RTerm::Return(Some(v)));
         let func = b.finish();
         let plan = plan_of(&func, &[]);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
         assert_eq!(js, format!("function f() {{\n  return {expected};\n}}\n"));
     };
@@ -3488,7 +3492,7 @@ fn asserts_call_the_panic_lang_item_with_a_location() {
                 length: four,
                 index: i,
             },
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         origin,
     );
@@ -3517,7 +3521,7 @@ fn asserts_call_the_panic_lang_item_with_a_location() {
     b.terminate(e, RTerm::Return(Some(read)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "_10"), (arr.0, "arr")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let opts = Opts::default();
     let name = JsName::new("f".to_owned());
     let summary = summary(&["x14_pointers$mini_core$panic_bounds_check$h25e30b2ab8a7433d"]);
@@ -3662,7 +3666,7 @@ fn a_dyn_drop_calls_vtable_slot_zero_when_it_is_not_null() {
     b.terminate(e, RTerm::Return(None));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "p")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let opts = Opts::default();
     let name = JsName::new("f".to_owned());
     let summary = summary(&[]);
@@ -3705,7 +3709,7 @@ fn unsupported_ops_decline_with_a_class() {
     b.terminate(e, RTerm::Return(Some(v)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "p"), (1, "v")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let opts = Opts::default();
     let name = JsName::new("f".to_owned());
     let summary = summary(&[]);
@@ -3819,7 +3823,7 @@ fn a_call_returning_a_slot_is_materialized_before_dereference() {
             },
             function: None,
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -3833,7 +3837,7 @@ fn a_call_returning_a_slot_is_materialized_before_dereference() {
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &opts);
 
     assert!(!plan.inline.contains(&pointer));
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(
         &interns,
         "f",
@@ -3866,7 +3870,7 @@ fn a_track_caller_call_passes_the_location_of_its_call_site() {
             },
             function: None,
             args: vec![x],
-            track_caller: Some(fact),
+            track_caller: CallerLocation::Site(fact),
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -3876,7 +3880,7 @@ fn a_track_caller_call_passes_the_location_of_its_call_site() {
     b.terminate(e, RTerm::Return(Some(call)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "x")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -3904,7 +3908,7 @@ fn a_call_inside_a_track_caller_body_forwards_its_own_location() {
             },
             function: None,
             args: vec![x],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -3914,7 +3918,7 @@ fn a_call_inside_a_track_caller_body_forwards_its_own_location() {
     b.terminate(e, RTerm::Return(Some(call)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "x")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     // The callee's own ABI is what says it takes the location: one argument plus `$loc`.
     let mut items = super::host::ItemIndex::new();
     items.insert(
@@ -3947,7 +3951,7 @@ fn a_call_inside_a_track_caller_body_forwards_its_own_location() {
         "function f(x) {\n  return g$h0000000000000002(x, $loc);\n}\n"
     );
     let mut zero = func;
-    for operation in zero.blocks.iter_mut().flat_map(|block| &mut block.ops) {
+    for operation in zero.blocks.iter_mut().flat_map(|block| block.all_ops_mut()) {
         if let OpKind::Call { args, .. } = &mut operation.kind {
             args.clear();
         }
@@ -3984,7 +3988,7 @@ fn a_virtual_call_dispatches_through_the_receivers_vtable_slot() {
             },
             function: None,
             args: vec![receiver],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -3994,7 +3998,7 @@ fn a_virtual_call_dispatches_through_the_receivers_vtable_slot() {
     b.terminate(e, RTerm::Return(Some(call)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "s")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(js, "function f(s) {\n  return s.$m[3](s.$p);\n}\n");
 }
@@ -4028,7 +4032,7 @@ fn erased_pointer_casts_restore_the_target_units() {
         b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(restored)));
         let func = b.finish();
         let plan = plan_of(&func, &[(0, "pointer")]);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
         assert_eq!(
             js,
@@ -4053,7 +4057,7 @@ fn an_unsized_virtual_receiver_keeps_its_fat_pointer_identity() {
             },
             function: None,
             args: vec![pointee],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -4063,7 +4067,7 @@ fn an_unsized_virtual_receiver_keeps_its_fat_pointer_identity() {
     b.terminate(e, RTerm::Return(Some(call)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "receiver")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -4093,7 +4097,7 @@ fn a_direct_drop_calls_the_selected_glue_with_a_reference_to_the_place() {
     b.terminate(e, RTerm::Return(None));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "p")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -4141,7 +4145,7 @@ fn branching_intrinsics_capture_effectful_arguments_before_emission() {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -4156,7 +4160,7 @@ fn branching_intrinsics_capture_effectful_arguments_before_emission() {
                 types: Vec::new(),
                 fallback: None,
                 args: arguments.to_vec(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
             },
             F32,
             NO_ORIGIN,
@@ -4169,7 +4173,7 @@ fn branching_intrinsics_capture_effectful_arguments_before_emission() {
         // Also exercise emission independently of fusion's guard. Both consumers use the
         // same evaluation contract, so a hand-built plan cannot duplicate a host expression.
         for plan in [fused, plan_of(&func, &[])] {
-            let body = body_of(BodyKind::Function, func.sig.clone());
+            let body = body_of(fn_body_kind(), func.sig.clone());
             let js = lower(
                 &interns,
                 "f",
@@ -4219,7 +4223,7 @@ fn a_synthetic_zero_sized_place_preserves_ordered_operand_effects() {
                         },
                         function: None,
                         args: Vec::new(),
-                        track_caller: None,
+                        track_caller: CallerLocation::None,
                         semantic: CallSemantic::Ordinary,
                         host: None,
                     },
@@ -4269,7 +4273,7 @@ fn a_synthetic_zero_sized_place_preserves_ordered_operand_effects() {
             !plan.inline.contains(&value),
             "a zero-sized call must execute"
         );
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(
             &interns,
             "f",
@@ -4319,7 +4323,7 @@ fn scalar_closure_constants_keep_capture_slots_and_signed_values() {
     );
     builder.terminate(entry, RTerm::Return(Some(value)));
     let func = builder.finish();
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(
         &interns,
         "f",
@@ -4423,7 +4427,7 @@ fn fixed_host_arrays_require_private_unchanged_storage() {
                 },
                 function: None,
                 args: vec![value, value, slice],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: Some(HostPayload::Marker {
                     section,
@@ -4447,13 +4451,13 @@ fn fixed_host_arrays_require_private_unchanged_storage() {
             assert_eq!(stats.would_lower, 1, "{stats:?}");
             func.verify(&interns.types).unwrap();
             assert!(matches!(
-                func.blocks[0].ops.last().unwrap().kind,
+                func.blocks[RBlockId(0)].all_ops().next_back().unwrap().kind,
                 OpKind::Host { .. }
             ));
             let fused =
                 super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
             assert!(!fused.inline.contains(&if empty { slice } else { array }));
-            let body = body_of(BodyKind::Function, func.sig.clone());
+            let body = body_of(fn_body_kind(), func.sig.clone());
             let js = lower(&interns, "f", &[], &body, &func, &fused, straight(&func));
             assert!(js.contains("Reflect.apply"), "{js}");
             assert!(!js.contains(".slice("), "{js}");
@@ -4493,7 +4497,7 @@ fn aggregate_repeat_captures_its_producer_outside_the_callback() {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4517,7 +4521,7 @@ fn aggregate_repeat_captures_its_producer_outside_the_callback() {
             vec![fused, plan_of(&func, &[])]
         };
         for plan in plans {
-            let body = body_of(BodyKind::Function, func.sig.clone());
+            let body = body_of(fn_body_kind(), func.sig.clone());
             let js = lower(
                 &interns,
                 "f",
@@ -4554,7 +4558,7 @@ fn discriminant_evaluates_its_producer_once_for_constant_and_branching_results()
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4568,7 +4572,7 @@ fn discriminant_evaluates_its_producer_once_for_constant_and_branching_results()
         let fused = super::super::fuse::plan(&func, None, &interns.types, &interns, &opts);
         assert!(!fused.inline.contains(&argument));
         for plan in [fused, plan_of(&func, &[])] {
-            let body = body_of(BodyKind::Function, func.sig.clone());
+            let body = body_of(fn_body_kind(), func.sig.clone());
             let js = lower(
                 &interns,
                 "f",
@@ -4598,7 +4602,7 @@ fn an_intrinsic_with_a_prelude_emits_its_statements_before_the_binding() {
             types: vec![U8],
             fallback: None,
             args: vec![x, y],
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         U8,
         NO_ORIGIN,
@@ -4606,7 +4610,7 @@ fn an_intrinsic_with_a_prelude_emits_its_statements_before_the_binding() {
     b.terminate(e, RTerm::Return(Some(sum)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "x"), (1, "y"), (sum.0, "s")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -4632,7 +4636,7 @@ fn the_mul_with_overflow_intrinsic_wraps_a_32_bit_product_through_imul() {
             types: vec![U32],
             fallback: None,
             args: vec![x, y],
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         OVERFLOW,
         NO_ORIGIN,
@@ -4640,7 +4644,7 @@ fn the_mul_with_overflow_intrinsic_wraps_a_32_bit_product_through_imul() {
     b.terminate(e, RTerm::Return(Some(pair)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "x"), (1, "y"), (pair.0, "p")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -4669,7 +4673,7 @@ fn an_unknown_intrinsic_falls_back_to_the_body_the_collector_emitted() {
                 link_name: link,
             }),
             args: vec![x],
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         I32,
         NO_ORIGIN,
@@ -4677,7 +4681,7 @@ fn an_unknown_intrinsic_falls_back_to_the_body_the_collector_emitted() {
     b.terminate(e, RTerm::Return(Some(out)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "x")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -4705,7 +4709,7 @@ fn a_transmute_between_two_integers_of_one_width_remasks_the_value() {
     b.terminate(e, RTerm::Return(Some(out)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "x")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(js, "function f(x) {\n  return x | 0;\n}\n");
 }
@@ -4773,7 +4777,7 @@ fn a_zero_sized_element_is_a_place_with_no_storage() {
             },
             function: None,
             args,
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         };
@@ -4832,7 +4836,7 @@ fn a_zero_sized_element_is_a_place_with_no_storage() {
             !zero_sized,
             "an index the place does not spell must not be inline"
         );
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(
             &interns,
             "f",
@@ -4909,7 +4913,7 @@ fn call_op(callee: StrId, args: Vec<ValueId>) -> OpKind {
         },
         function: None,
         args,
-        track_caller: None,
+        track_caller: CallerLocation::None,
         semantic: CallSemantic::Ordinary,
         host: None,
     }
@@ -5028,7 +5032,7 @@ fn a_reference_read_out_of_a_place_is_a_raw_pointer_to_its_pointee() {
     // The fix is in the conversion, not a loss of fusion: the loaded reference stays inline.
     assert!(plan.inline.contains(&loaded));
     assert!(plan.inline.contains(&element));
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(
         &interns,
         "f",
@@ -5083,7 +5087,7 @@ fn a_reference_to_raw_cast_reads_a_loaded_reference_through_a_name() {
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
     assert!(!plan.inline.contains(&loaded));
     assert!(plan.inline.contains(&raw));
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(
         &interns,
         "f",
@@ -5295,7 +5299,7 @@ fn a_raw_view_boxes_a_held_object_until_a_step_reaches_storage() {
     let func = b.finish();
     func.verify(&interns.types).unwrap();
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(
         &interns,
         "f",
@@ -5402,7 +5406,7 @@ fn flat_abi_i64_pair_param_with_param_cell_declares_box_instead_of_rebinding_mis
         returns_out_field: false,
     };
 
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let opts = Opts::default();
     let name = JsName::new("callee_addr_taken".to_owned());
     let summary = summary(&[]);
@@ -5537,7 +5541,7 @@ fn i64_pair_fast_ops_mul_rotate_and_div_u32_fast_path() {
             types: vec![u64_ty],
             fallback: None,
             args: vec![m8, c31],
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         u64_ty,
         NO_ORIGIN,
@@ -5549,7 +5553,7 @@ fn i64_pair_fast_ops_mul_rotate_and_div_u32_fast_path() {
             types: vec![u64_ty],
             fallback: None,
             args: vec![rl, c33],
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         u64_ty,
         NO_ORIGIN,
@@ -5557,7 +5561,7 @@ fn i64_pair_fast_ops_mul_rotate_and_div_u32_fast_path() {
     b.terminate(e, RTerm::Return(Some(rr)));
     let func = b.finish();
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower_with(
         &interns,
         "fast_u64",
@@ -5623,7 +5627,7 @@ fn ptr_str_len_folding_bytes_str_fusion_and_single_eval_byte_ptr() {
     b0.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(len0)));
     let f0 = b0.finish();
     let p0 = super::super::fuse::plan(&f0, None, &interns.types, &interns, &Opts::default());
-    let body0 = body_of(BodyKind::Function, f0.sig.clone());
+    let body0 = body_of(fn_body_kind(), f0.sig.clone());
     let js0 = lower_with(
         &interns,
         "lit_len",
@@ -5652,7 +5656,7 @@ fn ptr_str_len_folding_bytes_str_fusion_and_single_eval_byte_ptr() {
             },
             function: None,
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -5679,7 +5683,7 @@ fn ptr_str_len_folding_bytes_str_fusion_and_single_eval_byte_ptr() {
             },
             function: None,
             args: vec![ptr_u8],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -5711,7 +5715,7 @@ fn ptr_str_len_folding_bytes_str_fusion_and_single_eval_byte_ptr() {
     b1.terminate(e1, RTerm::Return(Some(back_u8)));
     let f1 = b1.finish();
     let p1 = super::super::fuse::plan(&f1, None, &interns.types, &interns, &Opts::default());
-    let body1 = body_of(BodyKind::Function, f1.sig.clone());
+    let body1 = body_of(fn_body_kind(), f1.sig.clone());
     let js1 = lower_with(
         &interns,
         "str_ptr_and_offset",
@@ -5815,7 +5819,7 @@ fn fuse_local_bytes_str_eliminates_roundtrip_local() {
     let func = b.finish();
 
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let opts = Opts {
         optimizer: OptimizerMode::On,
         str_repr: crate::opts::StrRepr::Utf16,
@@ -5945,7 +5949,7 @@ fn simplify_addr_zero_eq_lowers_to_ptr_is_null() {
     b.terminate(e, RTerm::Return(Some(both)));
     let func = b.finish();
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower_with(
         &interns,
         "check_nulls",
@@ -6094,7 +6098,7 @@ fn simplify_addr_align_mask_lowers_bitand_and_rem() {
     b.terminate(e, RTerm::Return(Some(s2)));
     let func = b.finish();
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower_with(
         &interns,
         "check_aligns",
@@ -6147,7 +6151,7 @@ fn simplify_addr_align_mask_lowers_bitand_and_rem() {
     let func_big = b_big.finish();
     let plan_big =
         super::super::fuse::plan(&func_big, None, &interns.types, &interns, &Opts::default());
-    let body_big = body_of(BodyKind::Function, func_big.sig.clone());
+    let body_big = body_of(fn_body_kind(), func_big.sig.clone());
     let js_big = lower_with(
         &interns,
         "check_big_align",
@@ -6430,7 +6434,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
             types: Vec::new(),
             fallback: None,
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         REF_LOCATION,
         OriginId(0),
@@ -6438,7 +6442,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
     b1.terminate(e, RTerm::Return(Some(call_intr)));
     let f1 = b1.finish();
     let p1 = plan_of(&f1, &[(0, "u")]);
-    let body1 = body_of(BodyKind::Function, f1.sig.clone());
+    let body1 = body_of(fn_body_kind(), f1.sig.clone());
     let mut input1 = LowerInput {
         name: &JsName::new("direct_intr".to_owned()),
         summary: &summary(&[]),
@@ -6485,7 +6489,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
             },
             function: None,
             args: Vec::new(),
-            track_caller: Some(fact),
+            track_caller: CallerLocation::Site(fact),
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -6512,7 +6516,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
         },
     );
     input1.items = &items;
-    let body2 = body_of(BodyKind::Function, f2.sig.clone());
+    let body2 = body_of(fn_body_kind(), f2.sig.clone());
     input1.body = &body2;
     let js2 = jsast::stmt_to_string(
         &function::lower(&input1, &f2, &p2, straight(&f2))
@@ -6553,7 +6557,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
             },
             function: None,
             args: Vec::new(),
-            track_caller: Some(fact),
+            track_caller: CallerLocation::Site(fact),
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -6579,7 +6583,7 @@ fn caller_location_value_disambiguates_core_location_from_user_location_struct()
             standard: None,
         },
     );
-    let body3 = body_of(BodyKind::Function, f3.sig.clone());
+    let body3 = body_of(fn_body_kind(), f3.sig.clone());
     let input3 = LowerInput {
         name: &JsName::new("alloc_caller".to_owned()),
         summary: &summary(&[]),
@@ -6693,7 +6697,7 @@ fn signed_niche_from_scalar_compares_signed_literal() {
     b.terminate(e, RTerm::Return(Some(cast)));
     let func = b.finish();
     let plan = plan_of(&func, &[(p.0, "x")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(
         &interns,
         "dec_i8",
@@ -6723,7 +6727,7 @@ fn signed_niche_from_scalar_compares_signed_literal() {
     b2.terminate(e, RTerm::Return(Some(cast2)));
     let func2 = b2.finish();
     let plan2 = plan_of(&func2, &[(p2.0, "x")]);
-    let body2 = body_of(BodyKind::Function, func2.sig.clone());
+    let body2 = body_of(fn_body_kind(), func2.sig.clone());
     let js2 = lower(
         &interns,
         "dec_u8",
@@ -6818,7 +6822,7 @@ fn wide_u128_high_bit_niche_roundtrips_without_sign_flip() {
         &interns,
         "dec_u128",
         &[],
-        &body_of(BodyKind::Function, fd.sig.clone()),
+        &body_of(fn_body_kind(), fd.sig.clone()),
         &fd,
         &plan_of(&fd, &[(pd.0, "x")]),
         straight(&fd),
@@ -6849,7 +6853,7 @@ fn wide_u128_high_bit_niche_roundtrips_without_sign_flip() {
         &interns,
         "enc_u128",
         &[],
-        &body_of(BodyKind::Function, fe.sig.clone()),
+        &body_of(fn_body_kind(), fe.sig.clone()),
         &fe,
         &plan_of(&fe, &[(pe.0, "x")]),
         straight(&fe),
@@ -6958,7 +6962,7 @@ fn multi_wrapping_niche_and_transparent_width_decode_accurately() {
         &interns,
         "dec_wrap_i8",
         &[],
-        &body_of(BodyKind::Function, f.sig.clone()),
+        &body_of(fn_body_kind(), f.sig.clone()),
         &f,
         &plan_of(&f, &[(p.0, "x")]),
         straight(&f),
@@ -7230,7 +7234,7 @@ fn transmute_ref_aggregate_to_usize_boxes_before_addr() {
     b.terminate(e, RTerm::Return(Some(out)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "r")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -7259,7 +7263,7 @@ fn transmute_between_ref_and_raw_aggregate_converts_slot_form() {
     b1.terminate(e, RTerm::Return(Some(raw)));
     let f1 = b1.finish();
     let p1 = plan_of(&f1, &[(0, "r")]);
-    let body1 = body_of(BodyKind::Function, f1.sig.clone());
+    let body1 = body_of(fn_body_kind(), f1.sig.clone());
     let js1 = lower(&interns, "to_raw", &[], &body1, &f1, &p1, straight(&f1));
     assert_eq!(js1, "function to_raw(r) {\n  return __rt.box(r);\n}\n");
 
@@ -7279,7 +7283,7 @@ fn transmute_between_ref_and_raw_aggregate_converts_slot_form() {
     b2.terminate(e, RTerm::Return(Some(rf)));
     let f2 = b2.finish();
     let p2 = plan_of(&f2, &[(0, "p")]);
-    let body2 = body_of(BodyKind::Function, f2.sig.clone());
+    let body2 = body_of(fn_body_kind(), f2.sig.clone());
     let js2 = lower(&interns, "to_ref", &[], &body2, &f2, &p2, straight(&f2));
     assert_eq!(js2, "function to_ref(p) {\n  return p.$b[p.$o];\n}\n");
 }
@@ -7318,7 +7322,7 @@ fn transmute_and_expose_fn_ptr_to_usize_calls_addr() {
         b.terminate(e, RTerm::Return(Some(out)));
         let func = b.finish();
         let plan = plan_of(&func, &[(0, "f")]);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(&interns, "addr", &[], &body, &func, &plan, straight(&func));
         assert_eq!(
             js,
@@ -7347,7 +7351,7 @@ fn transmute_signed_isize_to_thin_pointer_masks_unsigned() {
     b.terminate(e, RTerm::Return(Some(out)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "x")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(js, "function f(x) {\n  return x >>> 0;\n}\n");
 }
@@ -7389,7 +7393,7 @@ fn transmute_single_element_array_of_pattern_pointer_to_usize() {
     b.terminate(e, RTerm::Return(Some(out)));
     let func = b.finish();
     let plan = plan_of(&func, &[(0, "a")]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
     assert_eq!(
         js,
@@ -7423,7 +7427,7 @@ fn transmute_to_array_ref_uses_array_ref_and_hoists_non_duplicable_raw_to_ref() 
     b1.terminate(e, RTerm::Return(Some(arr_ref)));
     let f1 = b1.finish();
     let p1 = plan_of(&f1, &[(0, "p")]);
-    let body1 = body_of(BodyKind::Function, f1.sig.clone());
+    let body1 = body_of(fn_body_kind(), f1.sig.clone());
     let js1 = lower(&interns, "arr_ref", &[], &body1, &f1, &p1, straight(&f1));
     assert_eq!(
         js1,
@@ -7448,7 +7452,7 @@ fn transmute_to_array_ref_uses_array_ref_and_hoists_non_duplicable_raw_to_ref() 
     b2.terminate(e, RTerm::Return(Some(pt_ref)));
     let f2 = b2.finish();
     let p2 = plan_of(&f2, &[(0, "p")]);
-    let body2 = body_of(BodyKind::Function, f2.sig.clone());
+    let body2 = body_of(fn_body_kind(), f2.sig.clone());
     let js2 = lower(
         &interns,
         "unbox_erased",
@@ -7564,7 +7568,7 @@ fn slice_view_unwindows_raw_array_pointer_for_slice_and_str() {
     b.terminate(e, RTerm::Return(Some(s)));
     let func = b.finish();
     let plan = super::super::fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let js = lower_with(
         &interns,
         "f_slice",
@@ -7600,7 +7604,7 @@ fn slice_view_unwindows_raw_array_pointer_for_slice_and_str() {
     b2.terminate(e2, RTerm::Return(Some(s2)));
     let func2 = b2.finish();
     let plan2 = super::super::fuse::plan(&func2, None, &interns.types, &interns, &Opts::default());
-    let body2 = body_of(BodyKind::Function, func2.sig.clone());
+    let body2 = body_of(fn_body_kind(), func2.sig.clone());
     let js2 = lower_with(
         &interns,
         "f_str",
@@ -7653,7 +7657,7 @@ fn slice_view_unwindows_raw_array_pointer_for_slice_and_str() {
     b3.terminate(e3, RTerm::Return(Some(s3)));
     let func3 = b3.finish();
     let plan3 = super::super::fuse::plan(&func3, None, &interns.types, &interns, &Opts::default());
-    let body3 = body_of(BodyKind::Function, func3.sig.clone());
+    let body3 = body_of(fn_body_kind(), func3.sig.clone());
     let js3 = lower_with(
         &interns,
         "f_rc_slice",
@@ -7754,7 +7758,7 @@ fn dyn_const_lowers_promoted_fndef_direct_static_and_address() {
         b.terminate(e, RTerm::Return(Some(v)));
         let func = b.finish();
         let plan = plan_of(&func, &[]);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
         assert_eq!(js, format!("function f() {{\n  return {expected};\n}}\n"));
     };
@@ -7878,7 +7882,7 @@ fn const_slice_address_lowers_zst_dangling_and_bare_slices() {
         b.terminate(e, RTerm::Return(Some(v)));
         let func = b.finish();
         let plan = plan_of(&func, &[]);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
         assert_eq!(js, format!("function f() {{\n  return {expected};\n}}\n"));
     };
@@ -7959,7 +7963,7 @@ fn const_static_field_lowers_direct_indirect_raw_nested_and_dyn_projections() {
         b.terminate(e, RTerm::Return(Some(v)));
         let func = b.finish();
         let plan = plan_of(&func, &[]);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js = lower(&interns, "f", &[], &body, &func, &plan, straight(&func));
         assert_eq!(js, format!("function f() {{\n  return {expected};\n}}\n"));
     };
@@ -8105,7 +8109,7 @@ fn const_static_field_lowers_direct_indirect_raw_nested_and_dyn_projections() {
     bad.terminate(e, RTerm::Return(Some(v)));
     let func = bad.finish();
     let plan = plan_of(&func, &[]);
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let opts = Opts::default();
     let bad_name = JsName::new("bad".to_owned());
     let bad_summary = summary(&[]);
@@ -8181,7 +8185,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
         &interns,
         "write_idx",
         &[],
-        &body_of(BodyKind::Function, f1.sig.clone()),
+        &body_of(fn_body_kind(), f1.sig.clone()),
         &f1,
         &p1,
         straight(&f1),
@@ -8220,7 +8224,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
         &interns,
         "read_last",
         &[],
-        &body_of(BodyKind::Function, f2.sig.clone()),
+        &body_of(fn_body_kind(), f2.sig.clone()),
         &f2,
         &p2,
         straight(&f2),
@@ -8252,7 +8256,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
         &interns,
         "raw_elem",
         &[],
-        &body_of(BodyKind::Function, f3.sig.clone()),
+        &body_of(fn_body_kind(), f3.sig.clone()),
         &f3,
         &p3,
         straight(&f3),
@@ -8292,7 +8296,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
             &interns,
             "sub_ref",
             &[],
-            &body_of(BodyKind::Function, f4.sig.clone()),
+            &body_of(fn_body_kind(), f4.sig.clone()),
             &f4,
             &p4,
             straight(&f4),
@@ -8329,7 +8333,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
         &interns,
         "read_ref_idx",
         &[],
-        &body_of(BodyKind::Function, f5.sig.clone()),
+        &body_of(fn_body_kind(), f5.sig.clone()),
         &f5,
         &p5,
         straight(&f5),
@@ -8386,7 +8390,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
         &interns,
         "borrow_mu_arr",
         &[],
-        &body_of(BodyKind::Function, f6.sig.clone()),
+        &body_of(fn_body_kind(), f6.sig.clone()),
         &f6,
         &p6,
         straight(&f6),
@@ -8418,7 +8422,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
         &interns,
         "borrow_mu_inner",
         &[],
-        &body_of(BodyKind::Function, f7.sig.clone()),
+        &body_of(fn_body_kind(), f7.sig.clone()),
         &f7,
         &p7,
         straight(&f7),
@@ -8499,7 +8503,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
         &interns,
         "addr_of_transparent_through_window",
         &[],
-        &body_of(BodyKind::Function, f8.sig.clone()),
+        &body_of(fn_body_kind(), f8.sig.clone()),
         &f8,
         &p8,
         straight(&f8),
@@ -8539,7 +8543,7 @@ fn slot_array_deref_projections_unwindow_once_and_keep_array_ref_direct() {
         &interns,
         "reborrow_scaled_byte_ptr",
         &[],
-        &body_of(BodyKind::Function, f9.sig.clone()),
+        &body_of(fn_body_kind(), f9.sig.clone()),
         &f9,
         &p9,
         straight(&f9),
@@ -8574,7 +8578,7 @@ fn float_nan_payload_constants_preserve_bits_and_keep_canonical_nan_compact() {
             &interns,
             name,
             &[],
-            &body_of(BodyKind::Function, f.sig.clone()),
+            &body_of(fn_body_kind(), f.sig.clone()),
             &f,
             &p,
             straight(&f),
@@ -8621,7 +8625,7 @@ fn float_nan_payload_constants_preserve_bits_and_keep_canonical_nan_compact() {
     b.terminate(e, RTerm::Return(Some(v)));
     let f = b.finish();
     let p = plan_of(&f, &[]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     let summary = summary(&[]);
     let opts = Opts::default();
     let name = JsName::new("f16_const".to_owned());
@@ -8705,7 +8709,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let p = plan_of(&f, &[(0, "s")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "to_mut_str", &[], &body, &f, &p, straight(&f)),
         "function to_mut_str(s) {\n  return s;\n}\n"
@@ -8728,7 +8732,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let p = plan_of(&f, &[(0, "s")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "as_bytes_mut", &[], &body, &f, &p, straight(&f)),
         "function as_bytes_mut(s) {\n  return s;\n}\n"
@@ -8751,7 +8755,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let p = plan_of(&f, &[(0, "s")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "as_mut_ptr", &[], &body, &f, &p, straight(&f)),
         "function as_mut_ptr(s) {\n  return { $b: s.$b, $o: s.$o };\n}\n"
@@ -8773,7 +8777,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let p = plan_of(&f, &[(0, "s")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "reborrow_const", &[], &body, &f, &p, straight(&f)),
         "function reborrow_const(s) {\n  return __rt.bytes_str(s.$b, s.$o, s.$l);\n}\n"
@@ -8795,7 +8799,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let p = plan_of(&f, &[(0, "s")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "mut_str_len", &[], &body, &f, &p, straight(&f)),
         "function mut_str_len(s) {\n  return s.$l;\n}\n"
@@ -8819,7 +8823,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let p = plan_of(&f, &[(0, "a"), (1, "b")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "mut_str_eq", &[], &body, &f, &p, straight(&f)),
         "function mut_str_eq(a, b) {\n  return __rt.slice_ptr_eq(a, b);\n}\n"
@@ -8842,7 +8846,7 @@ fn mut_str_lowering_preserves_live_slice_and_converts_on_const_boundary() {
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let p = plan_of(&f, &[(0, "s")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "mut_to_const", &[], &body, &f, &p, straight(&f)),
         "function mut_to_const(s) {\n  return s;\n}\n"
@@ -8993,7 +8997,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "p")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "nn_new", &[], &body, &f, &pl, straight(&f)),
         "function nn_new(p) {\n  return p;\n}\n"
@@ -9016,7 +9020,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "s")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(
             &interns,
@@ -9047,7 +9051,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "b")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "box_deref_mut", &[], &body, &f, &pl, straight(&f)),
         "function box_deref_mut(b) {\n  return __rt.byte_slice_ref(__rt.detach_str_memo(b));\n}\n"
@@ -9068,7 +9072,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "b")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "box_deref", &[], &body, &f, &pl, straight(&f)),
         "function box_deref(b) {\n  return __rt.bytes_str(b.$b, b.$o, b.$l);\n}\n"
@@ -9092,7 +9096,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "nn")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "nn_to_u8", &[], &body, &f, &pl, straight(&f)),
         "function nn_to_u8(nn) {\n  let $t0;\n  return $t0 = __rt.detach_str_memo(nn), { $b: $t0.$b, $o: $t0.$o };\n}\n"
@@ -9115,7 +9119,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "p")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(
             &interns,
@@ -9147,7 +9151,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     b.terminate(e, RTerm::Return(Some(out)));
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "p")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(
             &interns,
@@ -9208,7 +9212,7 @@ fn nonnull_unique_box_str_preserve_live_fat_slice_across_transmute_deref_and_loc
     b.terminate(e, RTerm::Return(Some(bytes)));
     let f = b.finish();
     let pl = plan_of(&f, &[(0, "b")]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     assert_eq!(
         lower(&interns, "box_as_bytes", &[], &body, &f, &pl, straight(&f)),
         "function box_as_bytes(b) {\n  return __rt.byte_slice_ref({ $b: b.$b, $o: b.$o, $l: b.$l });\n}\n"
@@ -9410,7 +9414,7 @@ fn wide_ptr_ordering_dispatches_slice_ptr_cmp_and_fat_ptr_cmp() {
         b.terminate(e, RTerm::Return(Some(out)));
         let f = b.finish();
         let p = plan_of(&f, &[(0, "a"), (1, "b")]);
-        let body = body_of(BodyKind::Function, f.sig.clone());
+        let body = body_of(fn_body_kind(), f.sig.clone());
         assert_eq!(
             lower(&interns, name, &[], &body, &f, &p, straight(&f)),
             format!("function {name}(a, b) {{\n  return {expected_expr};\n}}\n")
@@ -9519,7 +9523,7 @@ fn transmute_rebuild_preserves_zst_padded_tuple_arity_and_index() {
         b.terminate(e, RTerm::Return(Some(out)));
         let f = b.finish();
         let p = plan_of(&f, &[(0, "x")]);
-        let body = body_of(BodyKind::Function, f.sig.clone());
+        let body = body_of(fn_body_kind(), f.sig.clone());
         assert_eq!(
             lower(&interns, name, &[], &body, &f, &p, straight(&f)),
             format!("function {name}(x) {{\n  return {expected};\n}}\n")
@@ -9650,7 +9654,7 @@ fn array_ref_and_local_subslice_build_aliasing_window_slots() {
             &interns,
             "mut_mid",
             &[],
-            &body_of(BodyKind::Function, f.sig.clone()),
+            &body_of(fn_body_kind(), f.sig.clone()),
             &f,
             &pl,
             straight(&f),
@@ -9688,7 +9692,7 @@ fn array_ref_and_local_subslice_build_aliasing_window_slots() {
         &interns,
         "local_mid",
         &[],
-        &body_of(BodyKind::Function, f2.sig.clone()),
+        &body_of(fn_body_kind(), f2.sig.clone()),
         &f2,
         &pl2,
         straight(&f2),
@@ -9728,7 +9732,7 @@ fn array_ref_and_local_subslice_build_aliasing_window_slots() {
         &interns,
         "raw_mid",
         &[],
-        &body_of(BodyKind::Function, f3.sig.clone()),
+        &body_of(fn_body_kind(), f3.sig.clone()),
         &f3,
         &pl3,
         straight(&f3),
@@ -9779,7 +9783,7 @@ fn array_ref_and_local_subslice_build_aliasing_window_slots() {
             &interns,
             "empty_sub",
             &[],
-            &body_of(BodyKind::Function, f4.sig.clone()),
+            &body_of(fn_body_kind(), f4.sig.clone()),
             &f4,
             &pl4,
             straight(&f4),
@@ -9821,7 +9825,7 @@ fn array_ref_and_local_subslice_build_aliasing_window_slots() {
         &interns,
         "copy_mid",
         &[],
-        &body_of(BodyKind::Function, f5.sig.clone()),
+        &body_of(fn_body_kind(), f5.sig.clone()),
         &f5,
         &pl5,
         straight(&f5),
@@ -9989,7 +9993,7 @@ fn release_speed_inlines_f2i_strips_int32_only_wraps_and_uses_typed_array_repeat
     let lower_speed = |name: &str, func: &Func, plan: &Plan, region| {
         let js_name = JsName::new(name.to_owned());
         let summary = summary(&[]);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let items = super::host::ItemIndex::new();
         let vtables = super::unsize::VtableIndex::new();
         let input = LowerInput {
@@ -10042,7 +10046,7 @@ fn release_speed_inlines_f2i_strips_int32_only_wraps_and_uses_typed_array_repeat
             args: vec![a, seven],
             types: vec![U32],
             fallback: None,
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         U32,
         NO_ORIGIN,
@@ -10203,7 +10207,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
     let lower_with =
         |name: &str, func: &Func, plan: &Plan, region, heap: &crate::analysis::heap::HeapPlan| {
             let sum = summary(&[]);
-            let body = body_of(BodyKind::Function, func.sig.clone());
+            let body = body_of(fn_body_kind(), func.sig.clone());
             let js_name = JsName::new(name.to_owned());
             let input = LowerInput {
                 name: &js_name,
@@ -10255,7 +10259,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
             },
             function: None,
             args: vec![cap, f_bool],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
             host: None,
         },
@@ -10271,7 +10275,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
             },
             function: None,
             args: vec![cap, f_bool],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::TypedAlloc),
             host: None,
         },
@@ -10287,7 +10291,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
             },
             function: None,
             args: vec![p_u32, cap],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::TypedDealloc),
             host: None,
         },
@@ -10302,7 +10306,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
             },
             function: None,
             args: vec![p_js, cap],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::TypedDealloc),
             host: None,
         },
@@ -10328,7 +10332,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
             },
             function: None,
             args: vec![pair_val],
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Standard(StandardOperation::BoxNew),
             host: None,
         },
@@ -10371,7 +10375,7 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
             types: vec![pair_adt],
             fallback: None,
             args: vec![dst, v],
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         NO_ORIGIN,
     );
@@ -10509,7 +10513,7 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
     let vtables = super::unsize::VtableIndex::new();
     let lower_tier_a = |name: &str, func: &Func, plan: &Plan, region| {
         let sum = summary(&[]);
-        let body = body_of(BodyKind::Function, func.sig.clone());
+        let body = body_of(fn_body_kind(), func.sig.clone());
         let js_name = JsName::new(name.to_owned());
         let input = LowerInput {
             name: &js_name,
@@ -10617,7 +10621,7 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
             types: vec![U32],
             fallback: None,
             args: vec![src, dst, one],
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         NO_ORIGIN,
     );
@@ -10801,7 +10805,7 @@ fn smi_u32_struct_fields_store_and_compare_signed_i32_and_cast_back_to_u32() {
     let structured =
         crate::lower::structure::structure(&f, &fuse_plan, &interns.types, false).unwrap();
     let sum = summary(&[]);
-    let body = body_of(BodyKind::Function, f.sig.clone());
+    let body = body_of(fn_body_kind(), f.sig.clone());
     let js_name = JsName::new("smi_node_test".to_owned());
     let items = super::host::ItemIndex::new();
     let vtables = super::unsize::VtableIndex::new();
@@ -11010,7 +11014,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
     let struct_u =
         crate::lower::structure::structure(&f_u, &fuse_u, &interns.types, false).unwrap();
     let sum = summary(&[]);
-    let body_u = body_of(BodyKind::Function, f_u.sig.clone());
+    let body_u = body_of(fn_body_kind(), f_u.sig.clone());
     let js_name_u = JsName::new("unsigned_pow2".to_owned());
     let items = super::host::ItemIndex::new();
     let vtables = super::unsize::VtableIndex::new();
@@ -11102,7 +11106,7 @@ fn pow2_unsigned_div_rem_shifts_and_masks_while_signed_keeps_div_rem() {
     let fuse_s = crate::lower::fuse::plan(&f_s, None, &interns.types, &interns, &opts);
     let struct_s =
         crate::lower::structure::structure(&f_s, &fuse_s, &interns.types, false).unwrap();
-    let body_s = body_of(BodyKind::Function, f_s.sig.clone());
+    let body_s = body_of(fn_body_kind(), f_s.sig.clone());
     let js_name_s = JsName::new("signed_pow2".to_owned());
     let input_s = LowerInput {
         name: &js_name_s,
@@ -11253,7 +11257,7 @@ fn root2_resolve_addr_note_prefix_and_one_elem_indirect_array_transmute() {
     b1.terminate(e, RTerm::Return(Some(p1)));
     let f1 = b1.finish();
     let plan1 = plan_of(&f1, &[(0, "addr")]);
-    let body1 = body_of(BodyKind::Function, f1.sig.clone());
+    let body1 = body_of(fn_body_kind(), f1.sig.clone());
     let js1 = lower(
         &interns,
         "recover_u8",
@@ -11325,7 +11329,7 @@ fn root2_resolve_addr_note_prefix_and_one_elem_indirect_array_transmute() {
     b2.terminate(e, RTerm::Return(Some(erased)));
     let f2 = b2.finish();
     let plan2 = plan_of(&f2, &[(0, "owned")]);
-    let body2 = body_of(BodyKind::Function, f2.sig.clone());
+    let body2 = body_of(fn_body_kind(), f2.sig.clone());
     let js2 = lower(
         &interns,
         "erase_owned",
@@ -11399,7 +11403,7 @@ fn root2_resolve_addr_note_prefix_and_one_elem_indirect_array_transmute() {
     b3.terminate(e, RTerm::Return(Some(c3)));
     let f3 = b3.finish();
     let plan3 = plan_of(&f3, &[(0, "p")]);
-    let body3 = body_of(BodyKind::Function, f3.sig.clone());
+    let body3 = body_of(fn_body_kind(), f3.sig.clone());
     let js3 = lower(
         &interns,
         "cast_enum_arr",
@@ -11468,7 +11472,7 @@ fn root2_resolve_addr_note_prefix_and_one_elem_indirect_array_transmute() {
     b4.terminate(e, RTerm::Return(Some(t4)));
     let f4 = b4.finish();
     let plan4 = plan_of(&f4, &[(0, "m")]);
-    let body4 = body_of(BodyKind::Function, f4.sig.clone());
+    let body4 = body_of(fn_body_kind(), f4.sig.clone());
     let js4 = lower(
         &interns,
         "assume_init_one",

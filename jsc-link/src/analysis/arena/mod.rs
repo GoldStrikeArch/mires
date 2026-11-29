@@ -312,7 +312,7 @@ fn gather_live_program<'a>(
                         body.signature.result,
                         &mut poisoned_defs,
                     );
-                    for local in &body.locals {
+                    for local in body.function_locals() {
                         collect_all_adt_defs_in_ty(&interns.types, local.ty, &mut poisoned_defs);
                     }
                 }
@@ -377,7 +377,7 @@ fn compute_trusted_std_bodies(
     let mut non_standard_called_std: BTreeSet<ItemId> = BTreeSet::new();
     for &(_, _, func, _) in live_items {
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::Const(tree) => collect_const_fn_refs(tree, address_taken),
                     OpKind::Call {
@@ -423,7 +423,7 @@ impl ReachPolicy<usize> for UserItemReachPolicy<'_> {
             return;
         }
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::Call {
                         callee: Callee::Direct { item, .. },
@@ -530,7 +530,7 @@ impl ReachPolicy<JsName> for PruneVecDropPolicy<'_> {
         }
         if let (Some(Ok(func)), Some(interns)) = (self.funcs.get(name), item.jir.interns()) {
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     if let OpKind::Call {
                         callee: Callee::Direct { link_name, .. },
                         ..
@@ -795,11 +795,7 @@ pub(super) fn peel_copy_move_local(
             let mut unique = true;
             for blk in &func.blocks {
                 for (target, args) in blk.term.edges() {
-                    if let Some(pos) = func.blocks[target.0 as usize]
-                        .params
-                        .iter()
-                        .position(|&p| p == v)
-                    {
+                    if let Some(pos) = func.blocks[target].params.iter().position(|&p| p == v) {
                         if let Some(&arg) = args.get(pos) {
                             if inc.is_some_and(|prev| prev != arg) {
                                 unique = false;
@@ -819,14 +815,17 @@ pub(super) fn peel_copy_move_local(
             }
             break;
         };
-        match func.blocks[b.0 as usize].ops[i].kind {
+        let Some(def_op) = func.blocks[b].op(i) else {
+            break;
+        };
+        match def_op.kind {
             OpKind::Copy(s) | OpKind::Move(s) => v = s,
             OpKind::CellLoad(c) => {
                 // Single-store, non-borrowed temporary cell (`let tmp = Elem { ... }; vec.push(tmp)`).
                 let mut stored: Option<ValueId> = None;
                 let mut ok = true;
                 for blk in &func.blocks {
-                    for op in &blk.ops {
+                    for op in blk.all_ops() {
                         match &op.kind {
                             OpKind::CellStore { cell, v: sv } if *cell == c => {
                                 if stored.is_some() {
@@ -871,18 +870,20 @@ pub(super) fn is_empty_vec_val(
     let Some((b, i)) = defs[p.0 as usize] else {
         return false;
     };
-    matches!(
-        func.blocks[b.0 as usize].ops[i].kind,
-        OpKind::Call {
-            semantic: CallSemantic::Standard(
-                StandardOperation::VecNew
-                    | StandardOperation::NativeVecNew
-                    | StandardOperation::VecWithCapacity
-                    | StandardOperation::NativeVecWithCapacity
-            ),
-            ..
-        }
-    )
+    func.blocks[b].op(i).is_some_and(|op| {
+        matches!(
+            op.kind,
+            OpKind::Call {
+                semantic: CallSemantic::Standard(
+                    StandardOperation::VecNew
+                        | StandardOperation::NativeVecNew
+                        | StandardOperation::VecWithCapacity
+                        | StandardOperation::NativeVecWithCapacity
+                ),
+                ..
+            }
+        )
+    })
 }
 
 pub(super) fn propagate_cell_borrows(
@@ -891,7 +892,7 @@ pub(super) fn propagate_cell_borrows(
     cell_borrows: &mut BTreeMap<ValueId, CellId>,
 ) {
     for &bid in &doms.rpo {
-        for op in &func.blocks[bid.0 as usize].ops {
+        for op in func.blocks[bid].all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Copy(s) | OpKind::Move(s) => {

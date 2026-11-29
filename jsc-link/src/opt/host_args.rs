@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 
 use crate::jir::interns::Interns;
+use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{Carrier, Func, OpKind, Root, ValueId};
 use crate::jir::semantic::{Callee, CastKind, ConstTree, HostPayload};
 use crate::jir::types::{PinnedBoundary, TypeKind};
@@ -95,20 +96,23 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
     let def_use = DefUse::of(func);
     for block in &mut func.blocks {
         let defs: BTreeMap<_, _> = block
-            .ops
+            .plain_ops
             .iter()
             .enumerate()
             .filter_map(|(index, op)| op.result.map(|value| (value, index)))
             .collect();
-        for index in 0..block.ops.len() {
+        for index in 0..block.op_count() {
+            let Some(op) = block.op(index) else {
+                continue;
+            };
             let OpKind::Call {
                 callee: Callee::Direct { .. },
                 function: None,
-                track_caller: None,
+                track_caller: CallerLocation::None | CallerLocation::NotTracked,
                 host: Some(payload @ HostPayload::Marker { section, .. }),
                 args,
                 ..
-            } = &block.ops[index].kind
+            } = &op.kind
             else {
                 continue;
             };
@@ -127,7 +131,7 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                     if def_use.use_count(value) != 1 {
                         return Err(HostArgsDecline::PackEscapes);
                     }
-                    if func.values[value.0 as usize].carrier != Carrier::Baseline {
+                    if func.values[value].carrier != Carrier::Baseline {
                         return Err(HostArgsDecline::PackCarrier);
                     }
                     defs.get(&value)
@@ -141,7 +145,7 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                     v,
                     from,
                     to,
-                } = block.ops[cast].kind
+                } = block.plain_ops[cast].kind
                 else {
                     return Err(HostArgsDecline::PackDynamic);
                 };
@@ -175,7 +179,9 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                 }
                 let borrow = definition(v)?;
                 if *length == 0 && borrow < cast {
-                    if let OpKind::Const(ConstTree::Reference(value)) = &block.ops[borrow].kind {
+                    if let OpKind::Const(ConstTree::Reference(value)) =
+                        &block.plain_ops[borrow].kind
+                    {
                         if matches!(value.as_ref(), ConstTree::Aggregate(fields) if fields.is_empty())
                         {
                             return Ok((*args.last().unwrap(), Some((cast, *array_ty))));
@@ -186,18 +192,15 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                     root: Root::Value(array),
                     path,
                     mutable: false,
-                } = &block.ops[borrow].kind
+                } = &block.plain_ops[borrow].kind
                 else {
                     return Err(HostArgsDecline::PackBorrow);
                 };
-                if !path.is_empty()
-                    || func.values[array.0 as usize].ty != *array_ty
-                    || borrow >= cast
-                {
+                if !path.is_empty() || func.values[*array].ty != *array_ty || borrow >= cast {
                     return Err(HostArgsDecline::PackBorrow);
                 }
                 let fresh = definition(*array)?;
-                let OpKind::Aggregate { ty, fields, .. } = &block.ops[fresh].kind else {
+                let OpKind::Aggregate { ty, fields, .. } = &block.plain_ops[fresh].kind else {
                     return Err(HostArgsDecline::PackNotFresh);
                 };
                 if ty != array_ty || fields.len() as u64 != *length || fresh >= borrow {
@@ -213,15 +216,17 @@ pub fn run(func: &mut Func, table: &TypeTable, interns: &Interns) -> HostArgsSta
                     if let Some((cast, ty)) = empty {
                         // The promoted Rust allocation is never exposed to Reflect, whose
                         // replacement may retain or mutate the argument array.
-                        block.ops[cast].kind = OpKind::Aggregate {
+                        block.plain_ops[cast].kind = OpKind::Aggregate {
                             ty,
                             variant: 0,
                             active_field: None,
                             fields: Vec::new(),
                         };
-                        func.values[array.0 as usize].ty = ty;
+                        func.values[array].ty = ty;
                     }
-                    block.ops[index].kind = OpKind::Host { payload, args };
+                    if let Some(op) = block.op_mut(index) {
+                        op.kind = OpKind::Host { payload, args };
+                    }
                     stats.would_lower += 1;
                 }
                 Err(reason) => *stats.declines.entry(reason).or_default() += 1,

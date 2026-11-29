@@ -182,7 +182,7 @@ pub fn lower_item(input: &LowerInput<'_>) -> Result<LoweredItem, Decline> {
     match &input.body.kind {
         BodyKind::Static { .. } => js::function::lower_static(input, &plan::Plan::default()),
         BodyKind::Vtable { .. } => js::function::lower_vtable(input),
-        BodyKind::Function => lower_function(input),
+        BodyKind::Function { .. } => lower_function(input),
     }
 }
 

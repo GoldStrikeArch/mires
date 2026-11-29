@@ -37,7 +37,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, Root, ValueId};
+use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use crate::jir::semantic::{
     BodySemantic, CallSemantic, Callee, ConstTree, ItemId, StandardOperation,
 };
@@ -310,14 +310,14 @@ pub(crate) enum SiteKind {
 #[derive(Clone, Debug)]
 pub(crate) struct Site {
     pub kind: SiteKind,
-    /// `(block index, op index)` of the consumer call.
-    pub consumer: (usize, usize),
-    /// `(block index, op index)` of the `Arguments::new` call.
-    pub new_call: (usize, usize),
+    /// `(block id, op index)` of the consumer call.
+    pub consumer: (RBlockId, usize),
+    /// `(block id, op index)` of the `Arguments::new` call.
+    pub new_call: (RBlockId, usize),
     /// The `Arguments::new` call's result.
     pub args_value: ValueId,
-    /// `(block index, op index)` of each `Argument::new_display` call.
-    pub display_calls: Vec<(usize, usize)>,
+    /// `(block id, op index)` of each `Argument::new_display` call.
+    pub display_calls: Vec<(RBlockId, usize)>,
     /// The single-use `Copy`/`Move` renames between a constructor call's result and the operand
     /// that consumes it, each beside the result it renames: the `Arguments` operand of the
     /// consumer back to `args_value`, and each argument-array element back to its
@@ -347,14 +347,14 @@ pub(crate) struct View<'a> {
     pub func: &'a Func,
     pub table: &'a TypeTable,
     pub interns: &'a Interns,
-    defs: BTreeMap<ValueId, (usize, usize)>,
+    defs: BTreeMap<ValueId, (RBlockId, usize)>,
 }
 
 impl<'a> View<'a> {
     pub fn new(func: &'a Func, table: &'a TypeTable, interns: &'a Interns) -> View<'a> {
         let mut defs = BTreeMap::new();
-        for (b, block) in func.blocks.iter().enumerate() {
-            for (i, op) in block.ops.iter().enumerate() {
+        for (b, block) in func.blocks.iter_enumerated() {
+            for (i, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
                     defs.insert(result, (b, i));
                 }
@@ -370,10 +370,10 @@ impl<'a> View<'a> {
 
     fn def(&self, v: ValueId) -> Option<&'a Op> {
         let (b, i) = *self.defs.get(&v)?;
-        Some(&self.func.blocks[b].ops[i])
+        self.func.blocks[b].op(i)
     }
 
-    fn def_at(&self, v: ValueId) -> Option<(usize, usize)> {
+    fn def_at(&self, v: ValueId) -> Option<(RBlockId, usize)> {
         self.defs.get(&v).copied()
     }
 
@@ -566,7 +566,7 @@ impl<'a> View<'a> {
                 Some(ty) => ty,
                 None => return true,
             },
-            Root::Cell(cell) => match self.func.cells.get(cell.0 as usize) {
+            Root::Cell(cell) => match self.func.cells.get(cell) {
                 Some(c) => c.ty,
                 None => return true,
             },
@@ -745,9 +745,9 @@ fn analyze_universal(
     let used_once = |v: ValueId| uses.get(&v).copied().unwrap_or(0) == 1;
 
     // Every identity-proven machinery call, by identity.
-    let mut machinery: BTreeMap<(usize, usize), (StandardOperation, ItemId)> = BTreeMap::new();
-    for (b, block) in func.blocks.iter().enumerate() {
-        for (i, op) in block.ops.iter().enumerate() {
+    let mut machinery: BTreeMap<(RBlockId, usize), (StandardOperation, ItemId)> = BTreeMap::new();
+    for (b, block) in func.blocks.iter_enumerated() {
+        for (i, op) in block.all_ops().enumerate() {
             let OpKind::Call {
                 callee: Callee::Direct { item, .. },
                 semantic,
@@ -777,7 +777,9 @@ fn analyze_universal(
             StandardOperation::StringFmtWriteFmt => 1,
             _ => continue,
         };
-        let op = &func.blocks[position.0].ops[position.1];
+        let Some(op) = func.blocks[position.0].op(position.1) else {
+            continue;
+        };
         let OpKind::Call { args, .. } = &op.kind else {
             continue;
         };
@@ -854,7 +856,7 @@ pub(crate) fn commit_universal_native_string_sites(
         let mut candidate = func.clone();
         let mut applied_any = false;
         for site in &sites {
-            if candidate.values[site.args_value.0 as usize].carrier != Carrier::Baseline {
+            if candidate.values[site.args_value].carrier != Carrier::Baseline {
                 continue;
             }
             // Pre-check that `write_fmt`'s return type is the canonical `Result<(), fmt::Error>`
@@ -863,18 +865,17 @@ pub(crate) fn commit_universal_native_string_sites(
                 result: Some(res), ..
             } = site.kind
             {
-                let res_ty = candidate.values[res.0 as usize].ty;
+                let res_ty = candidate.values[res].ty;
                 if write_ok_expr(&interns.types, interns, res_ty).is_err() {
                     continue;
                 }
             }
-            candidate.values[site.args_value.0 as usize].carrier = Carrier::HostString;
+            candidate.values[site.args_value].carrier = Carrier::HostString;
             for arg in &site.args {
-                candidate.values[arg.value.0 as usize].carrier = Carrier::HostString;
+                candidate.values[arg.value].carrier = Carrier::HostString;
             }
-            for (rename, renamed) in &site.renames {
-                candidate.values[rename.0 as usize].carrier =
-                    candidate.values[renamed.0 as usize].carrier;
+            for &(rename, renamed) in &site.renames {
+                candidate.values[rename].carrier = candidate.values[renamed].carrier;
             }
             applied_any = true;
         }
@@ -896,14 +897,9 @@ pub(crate) fn commit_universal_native_string_sites(
 fn use_counts(func: &Func) -> BTreeMap<ValueId, u32> {
     let mut uses: BTreeMap<ValueId, u32> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
-            for v in op.kind.uses() {
-                *uses.entry(v).or_default() += 1;
-            }
-        }
-        for v in block.term.uses() {
+        block.for_each_use(|v| {
             *uses.entry(v).or_default() += 1;
-        }
+        });
     }
     uses
 }
@@ -912,7 +908,7 @@ fn use_counts(func: &Func) -> BTreeMap<ValueId, u32> {
 /// `collect_format_site`). `consumer` and `callees` are filled by the caller.
 fn prove_site(
     view: &View<'_>,
-    machinery: &BTreeMap<(usize, usize), (StandardOperation, ItemId)>,
+    machinery: &BTreeMap<(RBlockId, usize), (StandardOperation, ItemId)>,
     used_once: &dyn Fn(ValueId) -> bool,
     kind: SiteKind,
     arguments: ValueId,
@@ -940,7 +936,7 @@ fn prove_site(
     let (StandardOperation::FormatArgsNew, new_item) = *machinery.get(&new_call)? else {
         return None;
     };
-    let OpKind::Call { args: new_args, .. } = &view.func.blocks[new_call.0].ops[new_call.1].kind
+    let OpKind::Call { args: new_args, .. } = &view.func.blocks[new_call.0].op(new_call.1)?.kind
     else {
         return None;
     };
@@ -985,7 +981,7 @@ fn prove_site(
         };
         let OpKind::Call {
             args: display_args, ..
-        } = &view.func.blocks[display_call.0].ops[display_call.1].kind
+        } = &view.func.blocks[display_call.0].op(display_call.1)?.kind
         else {
             return None;
         };
@@ -1029,7 +1025,7 @@ fn prove_site(
     }
     Some(Site {
         kind,
-        consumer: (0, 0),
+        consumer: (RBlockId(0), 0),
         new_call,
         args_value,
         display_calls,
@@ -1077,7 +1073,7 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
         _ => return Ok(None),
     };
     let func = cx.func;
-    let marked = |v: ValueId| func.values[v.0 as usize].carrier != Carrier::Baseline;
+    let marked = |v: ValueId| func.values[v].carrier != Carrier::Baseline;
     let view = View::new(func, cx.table, cx.interns);
     match operation {
         StandardOperation::FormatArgumentNewDisplay
@@ -1115,7 +1111,7 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
                 kind,
                 format,
                 spec,
-                cx.func.values[result.0 as usize].carrier,
+                cx.func.values[result].carrier,
             )?;
             if stmts.is_empty() {
                 Ok(Some(Lowered::value(text)))
@@ -1172,7 +1168,7 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
                 .result
                 .ok_or_else(|| kernel_decline("marked format! has no destination"))?;
             let text = cx.expr_of(*arguments)?;
-            match cx.func.values[result.0 as usize].carrier {
+            match cx.func.values[result].carrier {
                 Carrier::Baseline if cx.heap().native_string_enabled => {
                     let (bind, name) = cx.temp(text);
                     Ok(Some(Lowered::Value(
@@ -1235,7 +1231,7 @@ fn find_placeholder_spec(
 ) -> Option<PlaceholderSpec> {
     let mut found: Option<PlaceholderSpec> = None;
     for block in &view.func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let OpKind::Call {
                 callee: Callee::Direct { item, .. },
                 args,
@@ -1250,7 +1246,7 @@ fn find_placeholder_spec(
             let Some(res) = op.result else {
                 continue;
             };
-            if view.func.values[res.0 as usize].carrier == Carrier::Baseline {
+            if view.func.values[res].carrier == Carrier::Baseline {
                 continue;
             }
             let [template, list] = args.as_slice() else {

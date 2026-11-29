@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::origin::SourceFactId;
+use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::repr::{CellId, Op, OpKind, RAssertMessage, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{BinaryOp, CoroutineDesugaring, CoroutineKind, TypeId};
 use rcgjs_object::jir::types::{EnumRepr, IntRepr, NominalForm, PointerForm, TypeKind};
@@ -1005,10 +1005,8 @@ impl<'a> JsCx<'a> {
                 }
                 _ => self.op_stmts(op)?,
             };
-            let block = &self.func.blocks[op_ref.block.0 as usize];
-            if matches!(block.term, RTerm::Invoke { .. })
-                && op_ref.index as usize + 1 == block.ops.len()
-            {
+            let block = &self.func.blocks[op_ref.block];
+            if block.is_invoke_op(op_ref.index as usize) {
                 let success =
                     self.plan.invoke_names.get(&block.id).ok_or_else(|| {
                         decline(OpClass::Terminator, "invoke control name missing")
@@ -1206,7 +1204,7 @@ impl<'a> JsCx<'a> {
         // on the recovered loop header rather than an absent body statement.
         if out.is_empty() {
             if let Some(block) = payload.block {
-                if matches!(self.func.blocks[block.0 as usize].term, RTerm::Goto(target, _) if target == block)
+                if matches!(self.func.blocks[block].term, RTerm::Goto(target, _) if target == block)
                 {
                     self.mark(&mut out, &mut last, self.term_loc(block));
                 }
@@ -1256,8 +1254,8 @@ impl<'a> JsCx<'a> {
     fn op(&self, op_ref: OpRef) -> Res<&'a Op> {
         self.func
             .blocks
-            .get(op_ref.block.0 as usize)
-            .and_then(|block| block.ops.get(op_ref.index as usize))
+            .get(op_ref.block)
+            .and_then(|block| block.op(op_ref.index as usize))
             .ok_or_else(|| {
                 decline(
                     OpClass::Other,
@@ -1282,7 +1280,7 @@ impl<'a> JsCx<'a> {
     /// What a terminator runs before it transfers control: a `Throw` throws its value; a
     /// `Return` parks its value for the `Region::Return` that follows (the region carries none).
     fn term_stmts(&mut self, block: RBlockId) -> Res<Vec<Stmt>> {
-        let Some(term) = self.func.blocks.get(block.0 as usize).map(|b| &b.term) else {
+        let Some(term) = self.func.blocks.get(block).map(|b| &b.term) else {
             return Err(decline(
                 OpClass::Terminator,
                 format!("block {} is out of range", block.0),
@@ -2737,7 +2735,7 @@ impl<'a> JsCx<'a> {
         let ty = self.ty_of(v)?;
         // A committed carrier is cloned at its own shape: the baseline field-wise clone reads a
         // structure the value no longer has (Phase 4).
-        match self.func.values[v.0 as usize].carrier {
+        match self.func.values[v].carrier {
             rcgjs_object::jir::repr::Carrier::HostString
             | rcgjs_object::jir::repr::Carrier::NativeMap => Ok(value),
             _ => Ok(if self.table.needs_clone(ty) {
@@ -3655,7 +3653,7 @@ impl<'a> JsCx<'a> {
             return Ok(false);
         }
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if !op.kind.uses().contains(&v) {
                     continue;
                 }
@@ -3740,7 +3738,7 @@ impl<'a> JsCx<'a> {
         let mut stores = 0usize;
         let mut loaded = std::collections::BTreeSet::new();
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::CellStore { cell: c, .. } if *c == cell => stores += 1,
                     OpKind::CellLoad(c) if *c == cell => {
@@ -3760,7 +3758,7 @@ impl<'a> JsCx<'a> {
         while changed {
             changed = false;
             for block in &self.func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     let Some(res) = op.result else { continue };
                     if loaded.contains(&res) {
                         continue;
@@ -3776,7 +3774,7 @@ impl<'a> JsCx<'a> {
             }
         }
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::BorrowView { root, .. } | OpKind::RawView { root, .. } => match root {
                         Root::Cell(c) if *c == cell => return true,
@@ -3794,8 +3792,7 @@ impl<'a> JsCx<'a> {
         let mut target = v;
         for _ in 0..8 {
             if self.func.blocks.iter().any(|b| {
-                b.ops
-                    .iter()
+                b.all_ops()
                     .any(|op| matches!(op.kind, OpKind::SetField { base, .. } if base == target))
             }) {
                 return true;
@@ -3878,7 +3875,7 @@ impl<'a> JsCx<'a> {
         cond: ValueId,
         expected: bool,
         msg: &RAssertMessage,
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
     ) -> Res<Vec<Stmt>> {
         // `is_optional_overflow_check`: the arithmetic overflow checks rustc emits regardless of
         // `-Coverflow-checks`, which v1 drops when the session has them off. The link step does
@@ -3908,7 +3905,7 @@ impl<'a> JsCx<'a> {
     fn assert_failure(
         &mut self,
         msg: &RAssertMessage,
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
     ) -> Res<Vec<Stmt>> {
         let (lang_fn, args): (&str, Vec<ValueId>) = match msg {
             RAssertMessage::BoundsCheck { length, index } => {
@@ -3941,24 +3938,38 @@ impl<'a> JsCx<'a> {
                 // `track_caller` fact (which handles MIR-inlined `#[track_caller]` frames as
                 // well as non-`#[track_caller]` helpers inlined into a `#[track_caller]` body),
                 // then `$loc` inside a `#[track_caller]` body, and finally the assert's origin.
-                if let Some(fact_id) = track_caller {
-                    let Some(fact) = self.interns.source_fact(fact_id) else {
-                        return Err(decline(
-                            OpClass::Terminator,
-                            "an assert whose track_caller source fact is missing",
-                        ));
-                    };
-                    arguments.push(self.caller_location_value(fact)?);
-                } else if self.func.sig.abi.caller_location {
-                    arguments.push(jsast::id(CALLER_LOCATION_PARAM));
-                } else {
-                    let Some(fact) = self.current_fact() else {
-                        return Err(decline(
-                            OpClass::Terminator,
-                            "an assert whose panic takes a caller location has no source fact",
-                        ));
-                    };
-                    arguments.push(self.caller_location_value(fact)?);
+                match track_caller {
+                    CallerLocation::Site(fact_id) => {
+                        let Some(fact) = self.interns.source_fact(fact_id) else {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "an assert whose track_caller source fact is missing",
+                            ));
+                        };
+                        arguments.push(self.caller_location_value(fact)?);
+                    }
+                    CallerLocation::Forward => {
+                        if !self.func.sig.abi.caller_location {
+                            return Err(decline(
+                                OpClass::Terminator,
+                                "an assert forwarding caller location outside a `#[track_caller]` body",
+                            ));
+                        }
+                        arguments.push(jsast::id(CALLER_LOCATION_PARAM));
+                    }
+                    CallerLocation::None | CallerLocation::NotTracked => {
+                        if self.func.sig.abi.caller_location {
+                            arguments.push(jsast::id(CALLER_LOCATION_PARAM));
+                        } else {
+                            let Some(fact) = self.current_fact() else {
+                                return Err(decline(
+                                    OpClass::Terminator,
+                                    "an assert whose panic takes a caller location has no source fact",
+                                ));
+                            };
+                            arguments.push(self.caller_location_value(fact)?);
+                        }
+                    }
                 }
                 let call = jsast::call(jsast::id((*name).clone()), arguments);
                 let stmt = if self.opts.is_optimized() {
@@ -4562,7 +4573,7 @@ mod sentinel_tests {
             },
         );
 
-        let sub = eb.op(
+        let sub = eb.invoke_op(
             b_rec,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -4571,19 +4582,14 @@ mod sentinel_tests {
                 },
                 function: None,
                 args: vec![x],
-                track_caller: None,
+                track_caller: super::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             t_res,
             OriginId(0),
-        );
-        eb.terminate(
-            b_rec,
-            RTerm::Invoke {
-                normal: (b_norm, Vec::new()),
-                unwind: (b_unwind, Vec::new()),
-            },
+            (b_norm, Vec::new()),
+            (b_unwind, Vec::new()),
         );
         eb.terminate(b_unwind, RTerm::Throw(None));
         let discr = eb.op(b_norm, OpKind::Discriminant(sub), t_u32, OriginId(0));
@@ -4689,7 +4695,7 @@ mod sentinel_tests {
                 },
                 function: None,
                 args: vec![wx],
-                track_caller: None,
+                track_caller: super::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },

@@ -141,7 +141,7 @@ fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
 
     let mut candidates: BTreeMap<ValueId, Candidate> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let (
                 Some(result),
                 OpKind::Binary {
@@ -175,7 +175,7 @@ fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
     }
 
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             for used in op.kind.uses() {
                 let Some(candidate) = candidates.get_mut(&used) else {
                     continue;
@@ -188,7 +188,7 @@ fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
                             field: 0,
                         },
                         Some(result),
-                    ) if *base == used && func.values[result.0 as usize].ty == candidate.ty => {
+                    ) if *base == used && func.values[result].ty == candidate.ty => {
                         candidate.projected = true;
                     }
                     (
@@ -199,7 +199,7 @@ fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
                         },
                         Some(result),
                     ) if *base == used => {
-                        let ty = func.values[result.0 as usize].ty;
+                        let ty = func.values[result].ty;
                         candidate.projected = true;
                         candidate.valid &= candidate.bool_ty.is_none_or(|known| known == ty);
                         candidate.bool_ty = Some(ty);
@@ -221,7 +221,7 @@ fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
 
     let mut overflow_values: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for (pair, candidate) in &candidates {
-        func.values[pair.0 as usize].ty = candidate.ty;
+        func.values[*pair].ty = candidate.ty;
         if let Some(bool_ty) = candidate.bool_ty {
             let overflow = func.push_value(bool_ty, Carrier::Baseline, candidate.origin);
             overflow_values.insert(*pair, overflow);
@@ -229,8 +229,8 @@ fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
     }
 
     for block in &mut func.blocks {
-        let mut rewritten = Vec::with_capacity(block.ops.len() + overflow_values.len());
-        for mut op in std::mem::take(&mut block.ops) {
+        let mut rewritten = Vec::with_capacity(block.plain_ops.len() + overflow_values.len());
+        for mut op in std::mem::take(&mut block.plain_ops) {
             let result = op.result;
             if let Some(pair) = result.filter(|pair| candidates.contains_key(pair)) {
                 let candidate = candidates[&pair];
@@ -286,7 +286,7 @@ fn split_unsigned_checked_adds(func: &mut Func, table: &TypeTable) -> bool {
             }
             rewritten.push(op);
         }
-        block.ops = rewritten;
+        block.plain_ops = rewritten;
     }
     true
 }
@@ -301,9 +301,9 @@ struct SignedStepCandidate {
 struct SignedStepCx<'a> {
     func: &'a Func,
     table: &'a TypeTable,
-    defs: Vec<Option<(usize, usize)>>,
+    defs: Vec<Option<(RBlockId, usize)>>,
     reachable: Vec<bool>,
-    preds: Vec<Vec<(usize, Vec<ValueId>)>>,
+    preds: Vec<Vec<(RBlockId, Vec<ValueId>)>>,
     single_edge: Vec<Option<ValueId>>,
 }
 
@@ -316,11 +316,11 @@ impl<'a> SignedStepCx<'a> {
         }
 
         let mut has_signed_add_ovf = false;
-        let mut defs: Vec<Option<(usize, usize)>> = vec![None; n_values];
-        for (b_idx, block) in func.blocks.iter().enumerate() {
-            for (op_idx, op) in block.ops.iter().enumerate() {
+        let mut defs: Vec<Option<(RBlockId, usize)>> = vec![None; n_values];
+        for (b_id, block) in func.blocks.iter_enumerated() {
+            for (op_idx, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
-                    defs[result.0 as usize] = Some((b_idx, op_idx));
+                    defs[result.0 as usize] = Some((b_id, op_idx));
                 }
                 if let OpKind::Binary {
                     op: BinaryOp::AddWithOverflow,
@@ -340,37 +340,38 @@ impl<'a> SignedStepCx<'a> {
 
         let mut reachable = vec![false; n_blocks];
         reachable[0] = true;
-        let mut stack = vec![0usize];
+        let mut stack = vec![RBlockId(0)];
         while let Some(b) = stack.pop() {
             for succ in func.blocks[b].term.successors() {
                 let s = succ.0 as usize;
                 if s < n_blocks && !reachable[s] {
                     reachable[s] = true;
-                    stack.push(s);
+                    stack.push(succ);
                 }
             }
         }
 
-        let mut preds: Vec<Vec<(usize, Vec<ValueId>)>> = vec![Vec::new(); n_blocks];
-        for (pred_idx, block) in func.blocks.iter().enumerate() {
-            if !reachable[pred_idx] {
+        let mut preds: Vec<Vec<(RBlockId, Vec<ValueId>)>> = vec![Vec::new(); n_blocks];
+        for (pred_id, block) in func.blocks.iter_enumerated() {
+            if !reachable[pred_id.0 as usize] {
                 continue;
             }
             for (target, args) in block.term.edges() {
                 let t = target.0 as usize;
                 if t < n_blocks {
-                    preds[t].push((pred_idx, args.to_vec()));
+                    preds[t].push((pred_id, args.to_vec()));
                 }
             }
         }
 
         let mut single_edge: Vec<Option<ValueId>> = vec![None; n_values];
-        for (b_idx, block) in func.blocks.iter().enumerate() {
+        for (b_id, block) in func.blocks.iter_enumerated() {
+            let b_idx = b_id.0 as usize;
             if b_idx == 0 || !reachable[b_idx] {
                 continue;
             }
-            if let [(pred_idx, args)] = preds[b_idx].as_slice() {
-                if *pred_idx != b_idx && args.len() == block.params.len() {
+            if let [(pred_id, args)] = preds[b_idx].as_slice() {
+                if *pred_id != b_id && args.len() == block.params.len() {
                     for (&param, &arg) in block.params.iter().zip(args.iter()) {
                         single_edge[param.0 as usize] = Some(arg);
                     }
@@ -390,7 +391,7 @@ impl<'a> SignedStepCx<'a> {
 
     fn def_op(&self, v: ValueId) -> Option<&'a Op> {
         let (b, i) = self.defs.get(v.0 as usize).copied().flatten()?;
-        self.func.blocks.get(b)?.ops.get(i)
+        self.func.blocks.get(b)?.op(i)
     }
 
     fn strip_aliases(&self, mut v: ValueId) -> ValueId {
@@ -417,7 +418,7 @@ impl<'a> SignedStepCx<'a> {
             if let Some(op) = self.def_op(cur) {
                 match op.kind {
                     OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
-                        base = Some((mask(bits, bytes), self.func.values[cur.0 as usize].ty));
+                        base = Some((mask(bits, bytes), self.func.values[cur].ty));
                         break;
                     }
                     OpKind::Copy(s) | OpKind::Move(s) => cur = s,
@@ -473,8 +474,9 @@ impl<'a> SignedStepCx<'a> {
             if !self.reachable[t_idx] || self.preds[t_idx].len() != 1 {
                 continue;
             }
-            let pred_idx = self.preds[t_idx][0].0;
-            if pred_idx == t_idx {
+            let t_id = RBlockId(t_idx as u32);
+            let pred_id = self.preds[t_idx][0].0;
+            if pred_id == t_id {
                 continue;
             }
             let RTerm::Switch {
@@ -482,11 +484,10 @@ impl<'a> SignedStepCx<'a> {
                 scrut_ty,
                 cases,
                 default,
-            } = &self.func.blocks[pred_idx].term
+            } = &self.func.blocks[pred_id].term
             else {
                 continue;
             };
-            let t_id = RBlockId(t_idx as u32);
             let width_bytes = self
                 .table
                 .int_info(*scrut_ty)
@@ -544,7 +545,7 @@ impl<'a> SignedStepCx<'a> {
                 continue;
             }
             let b_id = RBlockId(b_idx as u32);
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let (
                     Some(result),
                     OpKind::Binary {
@@ -587,7 +588,7 @@ impl<'a> SignedStepCx<'a> {
 
     fn validate_candidate_uses(&self, candidates: &mut BTreeMap<ValueId, SignedStepCandidate>) {
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 for used in op.kind.uses() {
                     let Some(cand) = candidates.get_mut(&used) else {
                         continue;
@@ -600,8 +601,7 @@ impl<'a> SignedStepCx<'a> {
                                 field: 0,
                             },
                             Some(result),
-                        ) if *base == used && self.func.values[result.0 as usize].ty == cand.ty => {
-                        }
+                        ) if *base == used && self.func.values[result].ty == cand.ty => {}
                         (
                             OpKind::Field {
                                 base,
@@ -611,9 +611,7 @@ impl<'a> SignedStepCx<'a> {
                             Some(result),
                         ) if *base == used
                             && matches!(
-                                self.table
-                                    .get(self.func.values[result.0 as usize].ty)
-                                    .map(|d| &d.kind),
+                                self.table.get(self.func.values[result].ty).map(|d| &d.kind),
                                 Some(TypeKind::Bool)
                             ) =>
                         {
@@ -638,10 +636,10 @@ fn rewrite_signed_step_candidates(
     candidates: &BTreeMap<ValueId, SignedStepCandidate>,
 ) {
     for (&pair, cand) in candidates {
-        func.values[pair.0 as usize].ty = cand.ty;
+        func.values[pair].ty = cand.ty;
     }
     for block in &mut func.blocks {
-        for op in &mut block.ops {
+        for op in block.all_ops_mut() {
             if let Some(_pair) = op.result.filter(|r| candidates.contains_key(r)) {
                 if let OpKind::Binary {
                     op: BinaryOp::AddWithOverflow,
@@ -718,7 +716,7 @@ fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
     let n_values = func.values.len();
     let mut total_uses = vec![0usize; n_values];
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             for v in op.kind.uses() {
                 if let Some(slot) = total_uses.get_mut(v.0 as usize) {
                     *slot += 1;
@@ -736,11 +734,11 @@ fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
     let mut fresh_owned = vec![false; n_values];
     let mut def_in_block: Vec<Option<usize>> = vec![None; n_values];
     for (b_idx, block) in func.blocks.iter_mut().enumerate() {
-        for op in &mut block.ops {
+        for op in &mut block.plain_ops {
             let Some(res) = op.result else {
                 continue;
             };
-            let res_def = func.values[res.0 as usize];
+            let res_def = func.values[res];
             def_in_block[res.0 as usize] = Some(b_idx);
             if res_def.carrier != Carrier::Baseline {
                 continue;
@@ -748,7 +746,7 @@ fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
             match &op.kind {
                 OpKind::Copy(v1) => {
                     let v1_val = *v1;
-                    let v1_def = func.values[v1_val.0 as usize];
+                    let v1_def = func.values[v1_val];
                     let can_elide = table.needs_clone(res_def.ty)
                         && v1_def.ty == res_def.ty
                         && v1_def.carrier == Carrier::Baseline
@@ -783,7 +781,7 @@ fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
                     }
                 }
                 OpKind::Repeat { v: elem, .. } => {
-                    let elem_ty = func.values[elem.0 as usize].ty;
+                    let elem_ty = func.values[*elem].ty;
                     if !table.needs_clone(elem_ty) || table.is_zst(elem_ty) {
                         fresh_owned[res.0 as usize] = true;
                     }
@@ -794,11 +792,11 @@ fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
                     ..
                 } => {
                     let all_fields_fresh = fields.iter().all(|f| {
-                        let f_ty = func.values[f.0 as usize].ty;
+                        let f_ty = func.values[*f].ty;
                         if !table.needs_clone(f_ty) || table.is_zst(f_ty) {
                             return true;
                         }
-                        func.values[f.0 as usize].carrier == Carrier::Baseline
+                        func.values[*f].carrier == Carrier::Baseline
                             && total_uses.get(f.0 as usize).copied() == Some(1)
                             && def_in_block.get(f.0 as usize).copied().flatten() == Some(b_idx)
                             && fresh_owned.get(f.0 as usize).copied().unwrap_or(false)
@@ -818,14 +816,14 @@ fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
     // `src` is moved), forward those reads directly to `src` so DCE deletes the redundant clone
     // (`Object.assign({}, opt)`) without moving `src`.
     for block in &mut func.blocks {
-        let len = block.ops.len();
+        let len = block.plain_ops.len();
         for i in 0..len {
-            let (res, src) = match (block.ops[i].result, &block.ops[i].kind) {
+            let (res, src) = match (block.plain_ops[i].result, &block.plain_ops[i].kind) {
                 (Some(res), OpKind::Copy(src)) => (res, *src),
                 _ => continue,
             };
-            let res_def = func.values[res.0 as usize];
-            let src_def = func.values[src.0 as usize];
+            let res_def = func.values[res];
+            let src_def = func.values[src];
             if res_def.carrier != Carrier::Baseline
                 || src_def.carrier != Carrier::Baseline
                 || res_def.ty != src_def.ty
@@ -840,14 +838,14 @@ fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
             let mut local_safe_uses = 0usize;
             let mut last_use_idx = i;
             let mut unsafe_found = false;
-            for (offset, op) in block.ops[i + 1..].iter().enumerate() {
+            for (offset, op) in block.plain_ops[i + 1..].iter().enumerate() {
                 let uses_res = op.kind.uses().contains(&res);
                 if uses_res {
                     let safe_read = match &op.kind {
                         OpKind::Discriminant(v) if *v == res => true,
                         OpKind::Field { base, .. } if *base == res => op
                             .result
-                            .is_some_and(|r| !table.needs_clone(func.values[r.0 as usize].ty)),
+                            .is_some_and(|r| !table.needs_clone(func.values[r].ty)),
                         _ => false,
                     };
                     if !safe_read {
@@ -872,7 +870,7 @@ fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
                 }
             }
             if !unsafe_found && local_safe_uses == expected_uses {
-                for op in &mut block.ops[i + 1..=last_use_idx] {
+                for op in &mut block.plain_ops[i + 1..=last_use_idx] {
                     match &mut op.kind {
                         OpKind::Discriminant(v) if *v == res => *v = src,
                         OpKind::Field { base, .. } if *base == res => *base = src,
@@ -904,11 +902,11 @@ fn cse_ptr_metadata(func: &mut Func, table: &TypeTable) -> bool {
     let n = func.values.len();
     let mut copy_of: Vec<Option<ValueId>> = vec![None; n];
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let Some(res) = op.result {
                 if let OpKind::Copy(src) | OpKind::Move(src) = op.kind {
-                    let rdef = func.values[res.0 as usize];
-                    let sdef = func.values[src.0 as usize];
+                    let rdef = func.values[res];
+                    let sdef = func.values[src];
                     if rdef.carrier == Carrier::Baseline
                         && sdef.carrier == Carrier::Baseline
                         && rdef.ty == sdef.ty
@@ -935,7 +933,7 @@ fn cse_ptr_metadata(func: &mut Func, table: &TypeTable) -> bool {
     type PtrMetaDef = (RBlockId, usize, ValueId);
     let mut defs: BTreeMap<(ValueId, TypeId), Vec<PtrMetaDef>> = BTreeMap::new();
     for block in &func.blocks {
-        for (op_idx, op) in block.ops.iter().enumerate() {
+        for (op_idx, op) in block.all_ops().enumerate() {
             let Some(res) = op.result else {
                 continue;
             };
@@ -947,7 +945,7 @@ fn cse_ptr_metadata(func: &mut Func, table: &TypeTable) -> bool {
             else {
                 continue;
             };
-            let rdef = func.values[res.0 as usize];
+            let rdef = func.values[res];
             if rdef.carrier != Carrier::Baseline {
                 continue;
             }
@@ -1035,7 +1033,7 @@ fn has_orphaned_values(func: &Func) -> bool {
                 *slot = true;
             }
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let Some(result) = op.result {
                 if let Some(slot) = defined.get_mut(result.0 as usize) {
                     *slot = true;
@@ -1052,7 +1050,7 @@ fn compact_values(func: &mut Func) {
         for param in &block.params {
             dead.remove(param);
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let Some(result) = op.result {
                 dead.remove(&result);
             }
@@ -1133,14 +1131,14 @@ fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool {
     for _ in 0..4 {
         let before = const_refs.len();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(result) = op.result else {
                     continue;
                 };
                 if const_refs.contains_key(&result) {
                     continue;
                 }
-                let res_def = func.values[result.0 as usize];
+                let res_def = func.values[result];
                 if res_def.carrier != Carrier::Baseline {
                     continue;
                 }
@@ -1196,7 +1194,7 @@ fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool {
 
     let mut changed = false;
     for block in &mut func.blocks {
-        for op in &mut block.ops {
+        for op in &mut block.plain_ops {
             let OpKind::Deref(ptr) = op.kind else {
                 continue;
             };
@@ -1206,7 +1204,7 @@ fn fold_const_ref_derefs(func: &mut Func, table: &TypeTable) -> bool {
             let Some((tree, pointee)) = const_refs.get(&ptr) else {
                 continue;
             };
-            let res_def = func.values[res.0 as usize];
+            let res_def = func.values[res];
             if res_def.carrier != Carrier::Baseline
                 || res_def.ty != *pointee
                 || table.is_indirect(*pointee)
@@ -1229,21 +1227,21 @@ fn fold_constant_discriminants(func: &mut Func, table: &TypeTable) -> bool {
     let built = built_unpinned(func, table);
     let mut changed = false;
     for block in &mut func.blocks {
-        for op in &mut block.ops {
+        for op in &mut block.plain_ops {
             let OpKind::Discriminant(base) = op.kind else {
                 continue;
             };
             let Some(res) = op.result else {
                 continue;
             };
-            let res_def = func.values[res.0 as usize];
+            let res_def = func.values[res];
             if res_def.carrier != Carrier::Baseline {
                 continue;
             }
             let Some((_, bits)) = table.int_info(res_def.ty) else {
                 continue;
             };
-            let base_ty = func.values[base.0 as usize].ty;
+            let base_ty = func.values[base].ty;
             let discr = built
                 .get(&base)
                 .and_then(|&(ty, variant)| {
@@ -1304,7 +1302,7 @@ fn forward_single_store_cells(func: &mut Func, table: &TypeTable) -> bool {
     let mut moved: BTreeSet<ValueId> = BTreeSet::new();
 
     for block in &func.blocks {
-        for (op_idx, op) in block.ops.iter().enumerate() {
+        for (op_idx, op) in block.all_ops().enumerate() {
             if let Some(m) = op.kind.moved() {
                 moved.insert(m);
             }
@@ -1359,9 +1357,9 @@ fn forward_single_store_cells(func: &mut Func, table: &TypeTable) -> bool {
         let Some((sb, si, v)) = stores[c] else {
             continue;
         };
-        let v_def = func.values[v.0 as usize];
-        if v_def.carrier != Carrier::Baseline || v_def.ty != func.cells[c].ty || moved.contains(&v)
-        {
+        let cell_ty = func.cells[CellId(c as u32)].ty;
+        let v_def = func.values[v];
+        if v_def.carrier != Carrier::Baseline || v_def.ty != cell_ty || moved.contains(&v) {
             continue;
         }
         candidate_cells.push((c, sb, si, v));
@@ -1376,6 +1374,7 @@ fn forward_single_store_cells(func: &mut Func, table: &TypeTable) -> bool {
         if !doms.is_reachable(sb) {
             continue;
         }
+        let cell_ty = func.cells[CellId(c as u32)].ty;
         let all_valid = loads[c].iter().all(|&(lb, li, res)| {
             let dom_ok = if lb == sb {
                 si < li
@@ -1383,8 +1382,8 @@ fn forward_single_store_cells(func: &mut Func, table: &TypeTable) -> bool {
                 doms.is_reachable(lb) && doms.dominates(sb, lb)
             };
             let ty_ok = res.is_none_or(|r| {
-                let rdef = func.values[r.0 as usize];
-                rdef.carrier == Carrier::Baseline && rdef.ty == func.cells[c].ty
+                let rdef = func.values[r];
+                rdef.carrier == Carrier::Baseline && rdef.ty == cell_ty
             });
             dom_ok && ty_ok
         });
@@ -1398,7 +1397,9 @@ fn forward_single_store_cells(func: &mut Func, table: &TypeTable) -> bool {
         return false;
     }
     for (lb, li, v) in rewrites {
-        func.blocks[lb.0 as usize].ops[li].kind = OpKind::Copy(v);
+        if let Some(op) = func.blocks[lb].op_mut(li) {
+            op.kind = OpKind::Copy(v);
+        }
     }
     true
 }
@@ -1493,7 +1494,7 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
         for &p in &block.params {
             def_pos[p.0 as usize] = Some((block.id, None));
         }
-        for (op_idx, op) in block.ops.iter().enumerate() {
+        for (op_idx, op) in block.all_ops().enumerate() {
             if let Some(m) = op.kind.moved() {
                 moved.insert(m);
             }
@@ -1511,16 +1512,16 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
         }
         if block.id.0 > 0 {
             for &p in &block.params {
-                if func.values[p.0 as usize].carrier == Carrier::Baseline {
+                if func.values[p].carrier == Carrier::Baseline {
                     state[p.0 as usize] = RoundtripLat::Top;
                 }
             }
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(res) = op.result else {
                 continue;
             };
-            let res_def = func.values[res.0 as usize];
+            let res_def = func.values[res];
             if res_def.carrier != Carrier::Baseline {
                 continue;
             }
@@ -1531,7 +1532,7 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
                     from,
                     to,
                 } => {
-                    let src_def = func.values[src.0 as usize];
+                    let src_def = func.values[*src];
                     if src_def.carrier != Carrier::Baseline
                         || src_def.ty != *from
                         || res_def.ty != *to
@@ -1609,7 +1610,7 @@ fn solve_roundtrip_fixpoint(
             if block.id.0 > 0 {
                 let edges = &incoming[block.id.0 as usize];
                 for (pos, &param) in block.params.iter().enumerate() {
-                    if func.values[param.0 as usize].carrier != Carrier::Baseline {
+                    if func.values[param].carrier != Carrier::Baseline {
                         continue;
                     }
                     let next = if edges.is_empty() {
@@ -1631,12 +1632,12 @@ fn solve_roundtrip_fixpoint(
                     }
                 }
             }
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(res) = op.result else {
                     continue;
                 };
                 let cur = state[res.0 as usize];
-                if func.values[res.0 as usize].carrier != Carrier::Baseline {
+                if func.values[res].carrier != Carrier::Baseline {
                     continue;
                 }
                 let next = match &op.kind {
@@ -1668,7 +1669,7 @@ fn solve_roundtrip_fixpoint(
                         variant: None,
                         field: 0,
                     } if table
-                        .ptr_info(func.values[res.0 as usize].ty)
+                        .ptr_info(func.values[res].ty)
                         .is_some_and(|(_, _, is_raw)| is_raw) =>
                     {
                         match state[base.0 as usize] {
@@ -1678,7 +1679,7 @@ fn solve_roundtrip_fixpoint(
                                 src_ref,
                                 src_ty,
                                 pointee,
-                            }) if table.ptr_info(func.values[res.0 as usize].ty).is_some_and(
+                            }) if table.ptr_info(func.values[res].ty).is_some_and(
                                 |(pt, _, is_raw)| is_raw && table.peeled(pt) == pointee,
                             ) =>
                             {
@@ -1722,7 +1723,7 @@ fn collect_untainted_consumers(
     doms: &Dominators,
     def_pos: &[Option<(RBlockId, Option<usize>)>],
     prov: &[Option<PtrProv>],
-) -> Vec<(usize, usize, OpKind)> {
+) -> Vec<(RBlockId, usize, OpKind)> {
     let dominates_op = |v: ValueId, use_block: RBlockId, use_op_idx: usize| -> bool {
         let Some((db, dop)) = def_pos.get(v.0 as usize).copied().flatten() else {
             return false;
@@ -1735,9 +1736,9 @@ fn collect_untainted_consumers(
     };
 
     let mut tainted: BTreeSet<ValueId> = BTreeSet::new();
-    let mut consumers: Vec<(usize, usize, ValueId, OpKind)> = Vec::new();
-    for (b_idx, block) in func.blocks.iter().enumerate() {
-        for (op_idx, op) in block.ops.iter().enumerate() {
+    let mut consumers: Vec<(RBlockId, usize, ValueId, OpKind)> = Vec::new();
+    for (b_id, block) in func.blocks.iter_enumerated() {
+        for (op_idx, op) in block.all_ops().enumerate() {
             for used in op.kind.uses() {
                 let Some(used_prov) = prov[used.0 as usize] else {
                     continue;
@@ -1777,7 +1778,7 @@ fn collect_untainted_consumers(
                                 ..
                             },
                             Some(res),
-                        ) if func.values[res.0 as usize].carrier == Carrier::Baseline
+                        ) if func.values[res].carrier == Carrier::Baseline
                             && table.ptr_info(*to).is_some_and(|(to_pt, _, is_raw)| {
                                 !is_raw && table.peeled(to_pt) == pointee
                             })
@@ -1793,7 +1794,7 @@ fn collect_untainted_consumers(
                                     to: *to,
                                 }
                             };
-                            consumers.push((b_idx, op_idx, root, new_kind));
+                            consumers.push((b_id, op_idx, root, new_kind));
                             true
                         }
                         _ => false,
@@ -1804,11 +1805,11 @@ fn collect_untainted_consumers(
                                 src_ref, src_ty, ..
                             },
                             Some(res),
-                        ) if func.values[res.0 as usize].carrier == Carrier::Baseline
-                            && table.pointee(src_ty) == Some(func.values[res.0 as usize].ty)
+                        ) if func.values[res].carrier == Carrier::Baseline
+                            && table.pointee(src_ty) == Some(func.values[res].ty)
                             && dominates_op(src_ref, block.id, op_idx) =>
                         {
-                            consumers.push((b_idx, op_idx, root, OpKind::Deref(src_ref)));
+                            consumers.push((b_id, op_idx, root, OpKind::Deref(src_ref)));
                             true
                         }
                         _ => false,
@@ -1836,7 +1837,7 @@ fn collect_untainted_consumers(
             _ => {}
         }
         for (target, args) in block.term.edges() {
-            let target_params = &func.blocks[target.0 as usize].params;
+            let target_params = &func.blocks[target].params;
             for (pos, &arg) in args.iter().enumerate() {
                 let Some(arg_prov) = prov[arg.0 as usize] else {
                     continue;
@@ -1854,7 +1855,7 @@ fn collect_untainted_consumers(
     consumers
         .into_iter()
         .filter(|(_, _, root, _)| !tainted.contains(root))
-        .map(|(b_idx, op_idx, _, new_kind)| (b_idx, op_idx, new_kind))
+        .map(|(b_id, op_idx, _, new_kind)| (b_id, op_idx, new_kind))
         .collect()
 }
 
@@ -1870,8 +1871,10 @@ fn elide_ref_raw_roundtrips(func: &mut Func, table: &TypeTable) -> bool {
     let prov = solve_roundtrip_fixpoint(func, table, &cfg, seed.state);
     let consumers = collect_untainted_consumers(func, table, &cfg.doms, &seed.def_pos, &prov);
     let changed = !consumers.is_empty();
-    for (b_idx, op_idx, new_kind) in consumers {
-        func.blocks[b_idx].ops[op_idx].kind = new_kind;
+    for (b_id, op_idx, new_kind) in consumers {
+        if let Some(op) = func.blocks[b_id].op_mut(op_idx) {
+            op.kind = new_kind;
+        }
     }
     changed
 }
@@ -1900,7 +1903,7 @@ fn fold_constant_comparisons(
     for _ in 0..4 {
         let before = constants.len();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(result) = op.result else {
                     continue;
                 };
@@ -1952,7 +1955,7 @@ fn fold_constant_comparisons(
     }
     let mut changed = false;
     for block in &mut func.blocks {
-        for op in &mut block.ops {
+        for op in &mut block.plain_ops {
             let OpKind::Binary {
                 op: binary,
                 l,
@@ -2026,7 +2029,7 @@ fn fold_constant_comparisons(
 fn remove_settled_asserts(func: &mut Func) -> bool {
     let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let (Some(result), OpKind::Const(ConstTree::Scalar { bits, bytes })) =
                 (op.result, &op.kind)
             {
@@ -2036,15 +2039,15 @@ fn remove_settled_asserts(func: &mut Func) -> bool {
     }
     let mut changed = false;
     for block in &mut func.blocks {
-        let before = block.ops.len();
-        block.retain_ops_preserving_protected(|_, op| match &op.kind {
+        let before = block.plain_ops.len();
+        block.plain_ops.retain(|op| match &op.kind {
             OpKind::Assert { cond, expected, .. } => match constants.get(cond) {
                 Some((bits, bytes)) => (mask(*bits, *bytes) != 0) != *expected,
                 None => true,
             },
             _ => true,
         });
-        changed |= block.ops.len() != before;
+        changed |= block.plain_ops.len() != before;
     }
     changed
 }
@@ -2076,7 +2079,7 @@ fn pinned_values(func: &Func) -> Vec<bool> {
         }
     }
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if matches!(
                 op.kind,
                 OpKind::Discriminant(_) | OpKind::Field { .. } | OpKind::Copy(_)
@@ -2095,14 +2098,14 @@ fn built_unpinned(func: &Func, table: &TypeTable) -> BTreeMap<ValueId, (TypeId, 
     let pinned = pinned_values(func);
     let mut built: BTreeMap<ValueId, (TypeId, u32)> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(result) = op.result else {
                 continue;
             };
             if pinned[result.0 as usize] {
                 continue;
             }
-            let ty = func.values[result.0 as usize].ty;
+            let ty = func.values[result].ty;
             let variant = match &op.kind {
                 OpKind::Aggregate { variant, .. } => *variant,
                 OpKind::Const(ConstTree::Variant { variant, .. }) => *variant,
@@ -2171,7 +2174,7 @@ fn fold_constant_switches(
     let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
     let mut discriminants: BTreeMap<ValueId, i128> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(result) = op.result else {
                 continue;
             };
@@ -2180,7 +2183,7 @@ fn fold_constant_switches(
                     constants.insert(result, (*bits, *bytes));
                 }
                 OpKind::Discriminant(base) => {
-                    let ty = func.values[base.0 as usize].ty;
+                    let ty = func.values[*base].ty;
                     if let Some(discr) = static_discriminant(table, ty) {
                         discriminants.insert(result, discr);
                     } else if let Some(&(ty, variant)) = built.get(base) {
@@ -2343,7 +2346,7 @@ fn thread_one_merge(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witn
             continue;
         };
         // The threadable edges: (predecessor block, edge index, known logical discriminant).
-        let mut threadable: Vec<(usize, usize, i128)> = Vec::new();
+        let mut threadable: Vec<(RBlockId, usize, i128)> = Vec::new();
         for pred in &func.blocks {
             // Invoke's normal successor is private and dominates its result uses. Threading
             // either edge requires preserving that boundary as a separate rewrite.
@@ -2364,7 +2367,7 @@ fn thread_one_merge(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witn
                 let Some(discr) = variants.get(variant as usize).map(|v| v.logical_discr) else {
                     continue;
                 };
-                threadable.push((pred.id.0 as usize, edge, discr));
+                threadable.push((pred.id, edge, discr));
             }
         }
         if threadable.is_empty() {
@@ -2375,10 +2378,10 @@ fn thread_one_merge(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witn
         }
 
         // Everything below reads the merge as `localize_merge_values` left it.
-        let mut retargets: Vec<(usize, usize, RBlockId, Vec<ValueId>)> = Vec::new();
+        let mut retargets: Vec<(RBlockId, usize, RBlockId, Vec<ValueId>)> = Vec::new();
         for (pred, edge, discr) in threadable {
             let args: Vec<ValueId> = func.blocks[pred].term.edges()[edge].1.to_vec();
-            let merge = &func.blocks[merge_index];
+            let merge = &func.blocks[merge_id];
             let RTerm::Switch { cases, default, .. } = &merge.term else {
                 break;
             };
@@ -2391,7 +2394,7 @@ fn thread_one_merge(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witn
             if taken == merge_id {
                 continue;
             }
-            let merge_discr = merge.ops.first().and_then(|op| op.result);
+            let merge_discr = merge.plain_ops.first().and_then(|op| op.result);
             let mapped: Option<Vec<ValueId>> = taken_args
                 .iter()
                 .map(|v| match merge.params.iter().position(|param| param == v) {
@@ -2439,8 +2442,8 @@ fn thread_one_merge(func: &mut Func, table: &TypeTable, witnesses: &mut Vec<Witn
 /// the block's own parameters, switched on. Returns the parameter position and the switch's
 /// mask width.
 fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(usize, u8)> {
-    let merge = &func.blocks[block.0 as usize];
-    let [op] = merge.ops.as_slice() else {
+    let merge = &func.blocks[block];
+    let [op] = merge.plain_ops.as_slice() else {
         return None;
     };
     let (Some(discr), OpKind::Discriminant(base)) = (op.result, &op.kind) else {
@@ -2472,13 +2475,12 @@ fn merge_candidate(func: &Func, table: &TypeTable, block: RBlockId) -> Option<(u
 fn localize_merge_values(func: &mut Func, merge_id: RBlockId) -> bool {
     use crate::jir::repr::Dominators;
 
-    let merge_index = merge_id.0 as usize;
-    let discr = func.blocks[merge_index]
-        .ops
+    let discr = func.blocks[merge_id]
+        .plain_ops
         .first()
         .and_then(|op| op.result)
         .expect("a merge candidate has the discriminant op");
-    let defined: BTreeSet<ValueId> = func.blocks[merge_index]
+    let defined: BTreeSet<ValueId> = func.blocks[merge_id]
         .params
         .iter()
         .copied()
@@ -2492,18 +2494,11 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId) -> bool {
             continue;
         }
         let mut used: BTreeSet<ValueId> = BTreeSet::new();
-        for op in &block.ops {
-            for v in op.kind.uses() {
-                if defined.contains(&v) {
-                    used.insert(v);
-                }
-            }
-        }
-        for v in block.term.uses() {
+        block.for_each_use(|v| {
             if defined.contains(&v) {
                 used.insert(v);
             }
-        }
+        });
         if !used.is_empty() {
             use_blocks.insert(block.id.0, used);
         }
@@ -2523,7 +2518,7 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId) -> bool {
             preds[successor.0 as usize].insert(block.id.0);
         }
     }
-    let arm_targets: BTreeSet<u32> = func.blocks[merge_index]
+    let arm_targets: BTreeSet<u32> = func.blocks[merge_id]
         .term
         .successors()
         .into_iter()
@@ -2559,14 +2554,14 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId) -> bool {
         let arm = covering[use_block];
         for &v in used {
             needed.entry((arm, v)).or_insert_with(|| {
-                let def = func.values[v.0 as usize];
+                let def = func.values[v];
                 func.push_value(def.ty, def.carrier, def.origin)
             });
         }
     }
     for (&(arm, v), &fresh) in &needed {
-        func.blocks[arm as usize].params.push(fresh);
-        func.blocks[merge_index].term.edges_mut(|target, args| {
+        func.blocks[RBlockId(arm)].params.push(fresh);
+        func.blocks[merge_id].term.edges_mut(|target, args| {
             if target.0 == arm {
                 args.push(v);
             }
@@ -2577,11 +2572,7 @@ fn localize_merge_values(func: &mut Func, merge_id: RBlockId) -> bool {
         let map: BTreeMap<ValueId, ValueId> =
             used.iter().map(|&v| (v, needed[&(arm, v)])).collect();
         let rewrite = |v: ValueId| map.get(&v).copied().unwrap_or(v);
-        let block = &mut func.blocks[*use_block as usize];
-        for op in &mut block.ops {
-            op.kind.visit_values_mut(|v| *v = rewrite(*v));
-        }
-        block.term.visit_values_mut(|v| *v = rewrite(*v));
+        func.blocks[RBlockId(*use_block)].visit_values_mut(|v| *v = rewrite(*v));
     }
     true
 }
@@ -2654,7 +2645,7 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
     // Every `Discriminant`, by its result: the switch-proven edges.
     let mut discr_base: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(result) = op.result else {
                 continue;
             };
@@ -2685,7 +2676,7 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
     let mut is_merge_param = vec![false; n_values];
     for block in func.blocks.iter().skip(1) {
         for &param in &block.params {
-            if func.values[param.0 as usize].carrier == Carrier::Baseline {
+            if func.values[param].carrier == Carrier::Baseline {
                 is_merge_param[param.0 as usize] = true;
             }
         }
@@ -2695,7 +2686,7 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
     let mut param_projs: BTreeMap<ValueId, Vec<PayloadProj>> = BTreeMap::new();
     let mut incoming: Vec<Vec<(usize, usize)>> = vec![Vec::new(); func.blocks.len()];
     for (block_index, block) in func.blocks.iter().enumerate() {
-        for (op_index, op) in block.ops.iter().enumerate() {
+        for (op_index, op) in block.all_ops().enumerate() {
             if let OpKind::Field {
                 base,
                 variant: Some(k),
@@ -2708,7 +2699,7 @@ fn index_payload_merges(func: &Func, table: &TypeTable) -> Option<PayloadMergeIn
                         if *param_variant[idx].get_or_insert(*k) != *k {
                             invalid[idx] = true;
                         } else if let Some(result) = op.result {
-                            if func.values[result.0 as usize].carrier != Carrier::Baseline {
+                            if func.values[result].carrier != Carrier::Baseline {
                                 invalid[idx] = true;
                             } else {
                                 param_projs.entry(*base).or_default().push((
@@ -2781,7 +2772,7 @@ fn plan_payload_merge_edges(
     let mut plans: Vec<(usize, usize, PayloadEdgePlan)> = Vec::new();
     let mut direct = false;
     for &(pred_index, edge) in merge_incoming {
-        let pred = &func.blocks[pred_index];
+        let pred = &func.blocks[RBlockId(pred_index as u32)];
         let (_, args) = pred.term.edges()[edge];
         let &arg = args.get(position)?;
         if let Some((built_variant, fields)) = index.agg_fields.get(&arg) {
@@ -2815,7 +2806,7 @@ fn plan_payload_merge_edges(
         if index.discr_base.get(scrut) != Some(&arg) || edge >= cases.len() {
             return None;
         }
-        let arg_ty = func.values[arg.0 as usize].ty;
+        let arg_ty = func.values[arg].ty;
         let variants = table.variants(table.peeled(arg_ty));
         let discr = variants.get(variant as usize)?.logical_discr;
         let width = table
@@ -2835,8 +2826,9 @@ fn find_splittable_payload_merge(
     index: &PayloadMergeIndex,
 ) -> Option<PayloadSplitPlan> {
     for (merge_index, merge_incoming) in index.incoming.iter().enumerate().skip(1) {
-        for position in 0..func.blocks[merge_index].params.len() {
-            let param = func.blocks[merge_index].params[position];
+        let merge_id = RBlockId(merge_index as u32);
+        for position in 0..func.blocks[merge_id].params.len() {
+            let param = func.blocks[merge_id].params[position];
             let p_idx = param.0 as usize;
             if !index.is_merge_param[p_idx] || index.invalid[p_idx] {
                 continue;
@@ -2893,7 +2885,7 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan) {
         .iter()
         .map(|&(_, _, _, result, _)| result)
         .collect();
-    func.blocks[merge_index]
+    func.blocks[merge_id]
         .params
         .splice(position..=position, new_params);
     let mut by_block: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
@@ -2903,18 +2895,21 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan) {
     for (block_index, mut ops) in by_block {
         ops.sort_unstable_by(|a, b| b.cmp(a));
         for op_index in ops {
-            func.blocks[block_index].ops.remove(op_index);
+            func.blocks[RBlockId(block_index as u32)]
+                .plain_ops
+                .remove(op_index);
         }
     }
 
     // Rewrite each incoming edge according to its plan.
     let origin = projections[0].4;
     for (pred_index, edge, edge_plan) in edges {
+        let pred_id = RBlockId(pred_index as u32);
         match edge_plan {
             PayloadEdgePlan::Direct(values) => {
                 let mut values = Some(values);
                 let mut idx = 0usize;
-                func.blocks[pred_index].term.edges_mut(|_, args| {
+                func.blocks[pred_id].term.edges_mut(|_, args| {
                     if idx == edge {
                         if let Some(vals) = values.take() {
                             args.splice(position..=position, vals);
@@ -2928,15 +2923,11 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan) {
                 // then the jump the edge was making, with the fields in the object's
                 // place. One read per distinct field; a repeated projection binds the
                 // same read twice.
-                let mut args: Vec<ValueId> = func.blocks[pred_index].term.edges()[edge].1.to_vec();
+                let mut args: Vec<ValueId> = func.blocks[pred_id].term.edges()[edge].1.to_vec();
                 let mut values = Vec::with_capacity(projections.len());
                 let mut ops = Vec::with_capacity(projections.len());
                 for &(_, _, field, result, _) in &projections {
-                    let value = func.push_value(
-                        func.values[result.0 as usize].ty,
-                        Carrier::Baseline,
-                        origin,
-                    );
+                    let value = func.push_value(func.values[result].ty, Carrier::Baseline, origin);
                     ops.push(Op {
                         result: Some(value),
                         origin,
@@ -2949,15 +2940,15 @@ fn apply_payload_merge_split(func: &mut Func, plan: PayloadSplitPlan) {
                     values.push(value);
                 }
                 args.splice(position..=position, values);
-                let split_id = RBlockId(func.blocks.len() as u32);
+                let split_id = func.blocks.next_idx();
                 func.blocks.push(RBlock {
                     id: split_id,
                     params: Vec::new(),
-                    ops,
+                    plain_ops: ops,
                     term: RTerm::Goto(merge_id, args),
                 });
                 let mut idx = 0usize;
-                func.blocks[pred_index].term.edges_mut(|target, edge_args| {
+                func.blocks[pred_id].term.edges_mut(|target, edge_args| {
                     if idx == edge {
                         edge_args.clear();
                         *target = split_id;
@@ -2990,13 +2981,13 @@ fn split_one_payload_merge(func: &mut Func, table: &TypeTable) -> bool {
 fn remove_unreachable_blocks(func: &mut Func) -> bool {
     let mut seen = vec![false; func.blocks.len()];
     seen[0] = true;
-    let mut stack = vec![0usize];
+    let mut stack = vec![RBlockId(0)];
     while let Some(block) = stack.pop() {
         for successor in func.blocks[block].term.successors() {
             let index = successor.0 as usize;
             if !seen[index] {
                 seen[index] = true;
-                stack.push(index);
+                stack.push(successor);
             }
         }
     }
@@ -3023,7 +3014,7 @@ fn remove_unreachable_blocks(func: &mut Func) -> bool {
         });
         kept.push(block);
     }
-    func.blocks = kept;
+    func.blocks = kept.into();
     true
 }
 
@@ -3051,12 +3042,12 @@ fn remove_dead_ops(func: &mut Func, pure_call: Option<&dyn Fn(&Callee) -> bool>)
             }
         };
         for block in &func.blocks {
-            // The final operation and Invoke form one exception boundary, even when a purity
-            // oracle says the call has no ordinary effects and its result is otherwise dead.
-            if let Some(result) = block.protected_op().and_then(|op| op.result) {
+            // The embedded Invoke op and its terminator form one exception boundary, even when a
+            // purity oracle says the call has no ordinary effects and its result is otherwise dead.
+            if let Some(result) = block.invoke_op().and_then(|op| op.result) {
                 mark(result, &mut used);
             }
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::CellLoad(cell) => {
                         mark_cell(*cell, &mut used_cells);
@@ -3094,8 +3085,8 @@ fn remove_dead_ops(func: &mut Func, pure_call: Option<&dyn Fn(&Callee) -> bool>)
         }
         let mut round = false;
         for block in &mut func.blocks {
-            let before = block.ops.len();
-            block.retain_ops_preserving_protected(|_, op| match op.result {
+            let before = block.plain_ops.len();
+            block.plain_ops.retain(|op| match op.result {
                 Some(result) if !used[result.0 as usize] => match &op.kind {
                     // Only a plain call is the oracle's to vouch for. A call the lowering
                     // intercepts — a host payload, a `rcgjs.tc.*`/`rcgjs.host.*` marker, raw
@@ -3135,7 +3126,7 @@ fn remove_dead_ops(func: &mut Func, pure_call: Option<&dyn Fn(&Callee) -> bool>)
                 },
                 _ => true,
             });
-            round |= block.ops.len() != before;
+            round |= block.plain_ops.len() != before;
         }
         changed |= round;
         if !round {
@@ -3177,7 +3168,7 @@ fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bool {
             for param in &block.params {
                 leaf[param.0 as usize] = true;
             }
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let Some(result) = op.result {
                     match &op.kind {
                         OpKind::Const(tree) => {
@@ -3216,7 +3207,7 @@ fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bool {
             }
         };
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 op.kind
                     .for_each_use(|v| mark_live(v, &mut live_param, &mut work));
             }
@@ -3290,15 +3281,14 @@ fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bool {
                         candidates.push((index, position, *param, Replacement::Value(first)));
                     }
                 } else if let (true, Some(&tree)) = (constant_merge, constants.get(&first)) {
-                    let ty = func.values[first.0 as usize].ty;
+                    let ty = func.values[first].ty;
                     let equal_constants = passed.iter().all(|arg| {
-                        func.values[arg.0 as usize].ty == ty
+                        func.values[*arg].ty == ty
                             && constants.get(arg).is_some_and(|other| *other == tree)
                     });
                     if equal_constants
-                        && func.values[param.0 as usize].ty == ty
-                        && func.values[param.0 as usize].carrier
-                            == crate::jir::repr::Carrier::Baseline
+                        && func.values[*param].ty == ty
+                        && func.values[*param].carrier == crate::jir::repr::Carrier::Baseline
                     {
                         candidates.push((
                             index,
@@ -3333,7 +3323,7 @@ fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bool {
                 value
             }
             Replacement::Constant(tree, ty) => {
-                let def = func.values[param.0 as usize];
+                let def = func.values[param];
                 let fresh = func.push_value(ty, def.carrier, def.origin);
                 inserted[index].push(Op {
                     result: Some(fresh),
@@ -3360,7 +3350,7 @@ fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bool {
             block.params.remove(*position);
         }
         for (offset, op) in std::mem::take(&mut inserted[index]).into_iter().enumerate() {
-            block.ops.insert(offset, op);
+            block.plain_ops.insert(offset, op);
         }
         block.term.edges_mut(|target, args| {
             for position in dropped[target.0 as usize].iter().rev() {
@@ -3393,14 +3383,7 @@ fn stays_named(uses: &[usize], leaf: &[bool], value: ValueId, edges: usize) -> b
 /// Rewrites every use of a value in `map` to what it maps to.
 fn substitute(func: &mut Func, map: &BTreeMap<ValueId, ValueId>) {
     for block in &mut func.blocks {
-        for op in &mut block.ops {
-            op.kind.visit_values_mut(|v| {
-                if let Some(&new) = map.get(v) {
-                    *v = new;
-                }
-            });
-        }
-        block.term.visit_values_mut(|v| {
+        block.visit_values_mut(|v| {
             if let Some(&new) = map.get(v) {
                 *v = new;
             }
@@ -3415,9 +3398,11 @@ fn substitute(func: &mut Func, map: &BTreeMap<ValueId, ValueId>) {
 )]
 mod tests {
     use super::*;
+    use crate::jir::origin::CallerLocation;
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{
-        AbiSignature, BinaryOp, CallSemantic, Callee, DefinitionId, ItemId, Signature, TypeId,
+        AbiSignature, BinaryOp, CallSemantic, Callee, DefinitionId, InlineHint, ItemId, Signature,
+        TypeId,
     };
     use crate::jir::types::{
         IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
@@ -3478,9 +3463,7 @@ mod tests {
                     parameters: 0,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: Vec::new(),
                 result: I32,
@@ -3617,14 +3600,14 @@ mod tests {
             &mut witnesses
         ));
         func.verify(&types).expect("split checked add verifies");
-        assert!(!func.blocks[0].ops.iter().any(|op| matches!(
+        assert!(!func.blocks[RBlockId(0)].all_ops().any(|op| matches!(
             op.kind,
             OpKind::Binary {
                 op: BinaryOp::AddWithOverflow,
                 ..
             } | OpKind::Field { .. }
         )));
-        assert!(func.blocks[0].ops.iter().any(|op| matches!(
+        assert!(func.blocks[RBlockId(0)].all_ops().any(|op| matches!(
             op.kind,
             OpKind::Binary {
                 op: BinaryOp::Lt,
@@ -3659,7 +3642,10 @@ mod tests {
 
         assert!(run(&mut func, &table()));
         assert_eq!(func.blocks.len(), 2, "the default arm is unreachable");
-        assert!(matches!(func.blocks[0].term, RTerm::Goto(RBlockId(1), _)));
+        assert!(matches!(
+            func.blocks[RBlockId(0)].term,
+            RTerm::Goto(RBlockId(1), _)
+        ));
         // Block ids stay dense and equal to their index, which the verifier requires.
         for (index, block) in func.blocks.iter().enumerate() {
             assert_eq!(block.id.0 as usize, index);
@@ -3701,7 +3687,7 @@ mod tests {
             cond,
             expected,
             msg: RAssertMessage::NullPointer,
-            track_caller: None,
+            track_caller: CallerLocation::None,
         };
         b.effect(entry, assert(truth, true), NO_ORIGIN); // settled: goes
         b.effect(entry, assert(falsity, false), NO_ORIGIN); // settled: goes
@@ -3712,9 +3698,8 @@ mod tests {
         let mut func = b.finish();
 
         assert!(run(&mut func, &table()));
-        let kept: Vec<bool> = func.blocks[0]
-            .ops
-            .iter()
+        let kept: Vec<bool> = func.blocks[RBlockId(0)]
+            .all_ops()
             .filter_map(|op| match &op.kind {
                 OpKind::Assert { expected, .. } => Some(*expected),
                 _ => None,
@@ -3760,7 +3745,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3772,8 +3757,15 @@ mod tests {
         let mut func = b.finish();
 
         assert!(run(&mut func, &table()));
-        assert_eq!(func.blocks[0].ops.len(), 2, "the call and the return value");
-        assert!(matches!(func.blocks[0].ops[0].kind, OpKind::Call { .. }));
+        assert_eq!(
+            func.blocks[RBlockId(0)].plain_ops.len(),
+            2,
+            "the call and the return value"
+        );
+        assert!(matches!(
+            func.blocks[RBlockId(0)].plain_ops[0].kind,
+            OpKind::Call { .. }
+        ));
     }
 
     /// A loop-carried parameter whose only other incoming value is one constant is trivial: the
@@ -3801,9 +3793,18 @@ mod tests {
         let mut func = b.finish();
 
         assert!(run(&mut func, &table()));
-        assert!(func.blocks[1].params.is_empty(), "the parameter is trivial");
-        assert!(matches!(func.blocks[0].term, RTerm::Goto(_, ref args) if args.is_empty()));
-        assert!(matches!(func.blocks[2].term, RTerm::Return(Some(v)) if v == seed));
+        assert!(
+            func.blocks[RBlockId(1)].params.is_empty(),
+            "the parameter is trivial"
+        );
+        assert!(matches!(
+            func.blocks[RBlockId(0)].term,
+            RTerm::Goto(_, ref args) if args.is_empty()
+        ));
+        assert!(matches!(
+            func.blocks[RBlockId(2)].term,
+            RTerm::Return(Some(v)) if v == seed
+        ));
     }
 
     /// A used trivial parameter and an unused neighbor are removed in one stable positional edit.
@@ -3821,9 +3822,15 @@ mod tests {
         let mut func = b.finish();
 
         assert!(run(&mut func, &table()));
-        assert!(func.blocks[1].params.is_empty());
-        assert!(matches!(func.blocks[0].term, RTerm::Goto(_, ref args) if args.is_empty()));
-        assert!(matches!(func.blocks[1].term, RTerm::Return(Some(value)) if value == kept));
+        assert!(func.blocks[RBlockId(1)].params.is_empty());
+        assert!(matches!(
+            func.blocks[RBlockId(0)].term,
+            RTerm::Goto(_, ref args) if args.is_empty()
+        ));
+        assert!(matches!(
+            func.blocks[RBlockId(1)].term,
+            RTerm::Return(Some(value)) if value == kept
+        ));
         func.verify(&table()).unwrap();
     }
 
@@ -4022,7 +4029,7 @@ mod tests {
     fn discriminants(func: &Func) -> usize {
         func.blocks
             .iter()
-            .flat_map(|block| &block.ops)
+            .flat_map(|block| block.all_ops())
             .filter(|op| matches!(op.kind, OpKind::Discriminant(_)))
             .count()
     }
@@ -4058,7 +4065,7 @@ mod tests {
         let (some, other, some_value, other_value, normal) = merge_shape(&mut b);
         let cleanup = b.block();
         let payload = b.op(other, constant(9), I32, NO_ORIGIN);
-        b.effect(
+        b.invoke_effect(
             some,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -4073,33 +4080,28 @@ mod tests {
                 },
                 function: None,
                 args: vec![],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             NO_ORIGIN,
-        );
-        b.terminate(
-            some,
-            RTerm::Invoke {
-                normal: (normal, vec![some_value]),
-                unwind: (cleanup, vec![]),
-            },
+            (normal, vec![some_value]),
+            (cleanup, vec![]),
         );
         b.terminate(cleanup, RTerm::Throw(None));
         let mut func = finished(b);
         let RTerm::Switch {
             default: (shared, _),
             ..
-        } = func.blocks[normal.0 as usize].term
+        } = func.blocks[normal].term
         else {
             unreachable!()
         };
-        let other = &mut func.blocks[other.0 as usize];
-        other.ops.rotate_right(1);
+        let other = &mut func.blocks[other];
+        other.plain_ops.rotate_right(1);
         let OpKind::Aggregate {
             variant, fields, ..
-        } = &mut other.ops[1].kind
+        } = &mut other.plain_ops[1].kind
         else {
             unreachable!()
         };
@@ -4243,12 +4245,12 @@ mod tests {
         let mut func = finished(b);
 
         assert!(run(&mut func, &table()));
-        let join_block = &func.blocks[3];
+        let join_block = &func.blocks[RBlockId(3)];
         assert!(join_block.params.is_empty(), "the parameter folded");
         assert!(
             matches!(join_block.term, RTerm::Return(Some(v))
             if matches!(
-                func.blocks.iter().flat_map(|b| &b.ops).find(|op| op.result == Some(v)),
+                func.blocks.iter().flat_map(|b| b.all_ops()).find(|op| op.result == Some(v)),
                 Some(op) if matches!(op.kind, OpKind::Const(_))
             )),
             "the return reads a constant"
@@ -4283,7 +4285,7 @@ mod tests {
         let mut func = finished(b);
 
         assert!(!run(&mut func, &table()), "nothing here folds");
-        assert_eq!(func.blocks[3].params.len(), 1);
+        assert_eq!(func.blocks[RBlockId(3)].params.len(), 1);
     }
 
     /// A dead call goes only when the oracle vouches for its callee, and stays without one.
@@ -4302,7 +4304,7 @@ mod tests {
             },
             function: None,
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         };
@@ -4317,7 +4319,11 @@ mod tests {
 
         let mut without = build();
         run(&mut without, &table());
-        assert_eq!(without.blocks[0].ops.len(), 2, "no oracle, the call stays");
+        assert_eq!(
+            without.blocks[RBlockId(0)].plain_ops.len(),
+            2,
+            "no oracle, the call stays"
+        );
 
         let mut with = build();
         let oracle = |_: &Callee| true;
@@ -4326,8 +4332,15 @@ mod tests {
             ..Options::default()
         };
         assert!(run_with(&mut with, &table(), &options, &mut Vec::new()));
-        assert_eq!(with.blocks[0].ops.len(), 1, "the oracle deletes the call");
-        assert!(matches!(with.blocks[0].ops[0].kind, OpKind::Const(_)));
+        assert_eq!(
+            with.blocks[RBlockId(0)].plain_ops.len(),
+            1,
+            "the oracle deletes the call"
+        );
+        assert!(matches!(
+            with.blocks[RBlockId(0)].plain_ops[0].kind,
+            OpKind::Const(_)
+        ));
     }
 
     #[test]
@@ -4338,7 +4351,7 @@ mod tests {
         let cleanup = b.block();
         let kept = b.op(entry, constant(3), I32, NO_ORIGIN);
         b.op(entry, constant(9), I32, NO_ORIGIN);
-        b.op(
+        b.invoke_op(
             entry,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -4353,19 +4366,14 @@ mod tests {
                 },
                 function: None,
                 args: vec![],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             I32,
             NO_ORIGIN,
-        );
-        b.terminate(
-            entry,
-            RTerm::Invoke {
-                normal: (normal, vec![]),
-                unwind: (cleanup, vec![]),
-            },
+            (normal, vec![]),
+            (cleanup, vec![]),
         );
         b.terminate(normal, RTerm::Return(Some(kept)));
         b.terminate(cleanup, RTerm::Throw(None));
@@ -4378,12 +4386,15 @@ mod tests {
         };
         assert!(run_with(&mut func, &table(), &options, &mut vec![]));
         func.verify(&table()).unwrap();
-        assert_eq!(func.blocks[0].ops.len(), 2);
+        assert_eq!(func.blocks[RBlockId(0)].op_count(), 2);
         assert!(matches!(
-            func.blocks[0].ops.last().unwrap().kind,
+            func.blocks[RBlockId(0)].invoke_op().unwrap().kind,
             OpKind::Call { .. }
         ));
-        assert!(matches!(func.blocks[0].term, RTerm::Invoke { .. }));
+        assert!(matches!(
+            func.blocks[RBlockId(0)].term,
+            RTerm::Invoke { .. }
+        ));
     }
 
     /// An intercepted call — a host-semantic callee here — is never the oracle's to vouch
@@ -4404,7 +4415,7 @@ mod tests {
             },
             function: None,
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Host,
             host: None,
         };
@@ -4422,7 +4433,7 @@ mod tests {
         };
         run_with(&mut func, &table(), &options, &mut Vec::new());
         assert_eq!(
-            func.blocks[0].ops.len(),
+            func.blocks[RBlockId(0)].plain_ops.len(),
             2,
             "the intercepted call stays, oracle or no oracle"
         );
@@ -4523,8 +4534,11 @@ mod tests {
 
         assert!(!run(&mut func, &table()), "nothing here is dead");
         assert_eq!(func.blocks.len(), 4);
-        assert_eq!(func.blocks[3].params, vec![param]);
-        assert!(matches!(func.blocks[3].term, RTerm::Return(Some(v)) if v == param));
+        assert_eq!(func.blocks[RBlockId(3)].params, vec![param]);
+        assert!(matches!(
+            func.blocks[RBlockId(3)].term,
+            RTerm::Return(Some(v)) if v == param
+        ));
     }
 
     /// A merge parameter read only as the `Some` payload is split per edge: the creation edge
@@ -4615,8 +4629,7 @@ mod tests {
         assert!(
             func.blocks.iter().any(|block| {
                 block
-                    .ops
-                    .iter()
+                    .all_ops()
                     .any(|op| matches!(op.kind, OpKind::Field { base, .. } if base == opaque))
                     && matches!(block.term, RTerm::Goto(target, _) if target == merge.id)
             }),
@@ -4721,7 +4734,7 @@ mod tests {
         let mut func = finished(b);
         // Simulate an upstream pass (such as `slice_iter`) removing an op/param while leaving its
         // `ValueDef` in `func.values` for witness checking.
-        func.blocks[0].ops.clear();
+        func.blocks[RBlockId(0)].plain_ops.clear();
         let table = option_table();
 
         let opts = Options {
@@ -4873,7 +4886,7 @@ mod tests {
         func.verify(&tbl).expect("pre-dce Func::verify");
         assert!(super::run(&mut func, &tbl));
         assert!(
-            func.blocks[callee_entry.0 as usize].params.is_empty(),
+            func.blocks[callee_entry].params.is_empty(),
             "single-use BorrowView trivial param should be eliminated"
         );
         func.verify(&tbl).expect("post-dce Func::verify");
@@ -4943,9 +4956,8 @@ mod tests {
         func.verify(&tbl).expect("pre-dce Func::verify");
         assert!(super::run(&mut func, &tbl));
         assert!(
-            !func.blocks[entry.0 as usize]
-                .ops
-                .iter()
+            !func.blocks[entry]
+                .all_ops()
                 .any(|op| matches!(op.kind, OpKind::CellAlloc(_))),
             "dead CellAlloc should be removed once dead BorrowView drops"
         );
@@ -5173,7 +5185,7 @@ mod tests {
                         left: x,
                         right: step_val,
                     },
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                 },
                 NO_ORIGIN,
             );
@@ -5187,7 +5199,7 @@ mod tests {
             let changed = super::run(&mut func, &tbl);
             func.verify(&tbl).expect("post-dce Func::verify");
             let has_ovf_add = func.blocks.iter().any(|blk| {
-                blk.ops.iter().any(|op| {
+                blk.all_ops().any(|op| {
                     matches!(
                         op.kind,
                         OpKind::Binary {
@@ -5198,8 +5210,7 @@ mod tests {
                 })
             });
             let has_assert = func.blocks.iter().any(|blk| {
-                blk.ops
-                    .iter()
+                blk.all_ops()
                     .any(|op| matches!(op.kind, OpKind::Assert { .. }))
             });
             (folded_signed, changed, has_ovf_add, has_assert)
@@ -5285,9 +5296,8 @@ mod tests {
             let mut func = b.finish();
             func.verify(&tbl).expect("pre-dce Func::verify");
             assert!(super::run(&mut func, &tbl));
-            let copy_count = func.blocks[entry.0 as usize]
-                .ops
-                .iter()
+            let copy_count = func.blocks[entry]
+                .all_ops()
                 .filter(|op| matches!(op.kind, OpKind::Copy(_)))
                 .count();
             assert_eq!(
@@ -5365,7 +5375,7 @@ mod tests {
             let remaining_copies: usize = func
                 .blocks
                 .iter()
-                .flat_map(|blk| &blk.ops)
+                .flat_map(|blk| blk.all_ops())
                 .filter(|op| matches!(op.kind, OpKind::Copy(_)))
                 .count();
             assert_eq!(
@@ -5589,9 +5599,7 @@ mod tests {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![ORDERING],
                 result: BOOL,
@@ -5670,7 +5678,7 @@ mod tests {
         assert!(super::run(&mut func, &tbl));
         func.verify(&tbl).expect("post-dce Func::verify");
         for blk in &func.blocks {
-            for op in &blk.ops {
+            for op in blk.all_ops() {
                 assert!(
                     !matches!(op.kind, OpKind::Const(ConstTree::Reference(_))),
                     "promoted constant reference must be eliminated: {op:?}"
@@ -5682,7 +5690,7 @@ mod tests {
             }
         }
         assert!(
-            func.blocks.iter().flat_map(|blk| &blk.ops).any(|op| {
+            func.blocks.iter().flat_map(|blk| blk.all_ops()).any(|op| {
                 matches!(
                     op.kind,
                     OpKind::Const(ConstTree::Scalar {
@@ -5882,9 +5890,7 @@ mod tests {
                     parameters: 2,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32, MUT_CONTEXT],
                 result: I32,
@@ -5955,7 +5961,7 @@ mod tests {
             MUT_CONTEXT,
             NO_ORIGIN,
         );
-        let poll_res = b.op(
+        let poll_res = b.invoke_op(
             poll_blk,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -5967,19 +5973,14 @@ mod tests {
                 },
                 function: None,
                 args: vec![recovered_cx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             I32,
             NO_ORIGIN,
-        );
-        b.terminate(
-            poll_blk,
-            RTerm::Invoke {
-                normal: (done_blk, Vec::new()),
-                unwind: (unwind_blk, Vec::new()),
-            },
+            (done_blk, Vec::new()),
+            (unwind_blk, Vec::new()),
         );
         b.terminate(done_blk, RTerm::Return(Some(poll_res)));
         b.terminate(unwind_blk, RTerm::Throw(None));
@@ -5989,7 +5990,7 @@ mod tests {
         assert!(super::run(&mut func, &tbl));
         func.verify(&tbl).expect("post-dce Func::verify");
         for blk in &func.blocks {
-            for op in &blk.ops {
+            for op in blk.all_ops() {
                 assert!(
                     !matches!(
                         op.kind,
@@ -6019,9 +6020,7 @@ mod tests {
                     parameters: 2,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32, MUT_CONTEXT],
                 result: I32,
@@ -6089,7 +6088,7 @@ mod tests {
             MUT_CONTEXT,
             NO_ORIGIN,
         );
-        let poll_out = b_loop.op(
+        let poll_out = b_loop.invoke_op(
             l_poll,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -6101,19 +6100,14 @@ mod tests {
                 },
                 function: None,
                 args: vec![poll_cx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             I32,
             NO_ORIGIN,
-        );
-        b_loop.terminate(
-            l_poll,
-            RTerm::Invoke {
-                normal: (l_done, Vec::new()),
-                unwind: (l_unwind, Vec::new()),
-            },
+            (l_done, Vec::new()),
+            (l_unwind, Vec::new()),
         );
         b_loop.terminate(
             l_done,
@@ -6131,7 +6125,7 @@ mod tests {
         assert!(super::run(&mut func_loop, &tbl));
         func_loop.verify(&tbl).expect("post-dce loop Func::verify");
         for blk in &func_loop.blocks {
-            for op in &blk.ops {
+            for op in blk.all_ops() {
                 assert!(
                     !matches!(
                         op.kind,
@@ -6160,9 +6154,7 @@ mod tests {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![MUT_CONTEXT],
                 result: I32,
@@ -6203,7 +6195,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![nn2, back_ref],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -6215,9 +6207,8 @@ mod tests {
         let mut func2 = b2.finish();
         func2.verify(&tbl).expect("pre-dce neg Func::verify");
         assert!(!super::run(&mut func2, &tbl));
-        let transmute_count = func2.blocks[0]
-            .ops
-            .iter()
+        let transmute_count = func2.blocks[RBlockId(0)]
+            .all_ops()
             .filter(|op| {
                 matches!(
                     op.kind,
@@ -6283,9 +6274,7 @@ mod tests {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: vec![I32],
                 result: I32,
@@ -6312,7 +6301,7 @@ mod tests {
                 callee: Callee::Nop,
                 function: None,
                 args: vec![raw],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -6325,7 +6314,7 @@ mod tests {
         func.verify(&tbl).expect("pre-dce Func::verify");
         assert!(super::run(&mut func, &tbl));
         func.verify(&tbl).expect("post-dce Func::verify");
-        for op in &func.blocks[0].ops {
+        for op in func.blocks[RBlockId(0)].all_ops() {
             assert!(
                 !matches!(
                     op.kind,
@@ -6361,7 +6350,7 @@ mod corpus {
 
     use crate::jir::interns::StrId;
     use crate::jir::repr::Func;
-    use crate::jir::semantic::{BodyKind, TypeId};
+    use crate::jir::semantic::TypeId;
     use crate::jir::types::TypeTable;
     use crate::lower::ssa;
 
@@ -6461,7 +6450,7 @@ mod corpus {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !matches!(body.kind, BodyKind::Function) {
+            if !body.kind.is_function() {
                 continue;
             }
             if let Some(index) = interns
@@ -6493,7 +6482,7 @@ mod corpus {
                 &before
                     .params
                     .iter()
-                    .map(|param| before.values[param.0 as usize].ty)
+                    .map(|param| before.values[*param].ty)
                     .collect::<Vec<_>>(),
                 table,
             ) else {

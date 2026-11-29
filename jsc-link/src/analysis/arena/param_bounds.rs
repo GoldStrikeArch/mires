@@ -50,7 +50,7 @@ pub(super) fn analyze_param_arena_indices(
         let types = &interns.types;
         let mut arena_params: Vec<(usize, Option<u32>, DefinitionId)> = Vec::new();
         for (pi, &pv) in func.params.iter().enumerate() {
-            let pty = func.values[pv.0 as usize].ty;
+            let pty = func.values[pv].ty;
             if let Some(def) = slice_elem_def(types, pty)
                 .or_else(|| vec_ref_elem_def(types, pty))
                 .or_else(|| vec_elem_def(types, pty))
@@ -69,7 +69,7 @@ pub(super) fn analyze_param_arena_indices(
             continue;
         }
         for (pi, &pv) in func.params.iter().enumerate() {
-            if is_unsigned_index_ty(types, func.values[pv.0 as usize].ty).is_none() {
+            if is_unsigned_index_ty(types, func.values[pv].ty).is_none() {
                 continue;
             }
             for &(ap, hf, def) in &arena_params {
@@ -89,7 +89,7 @@ pub(super) fn analyze_param_arena_indices(
             continue;
         }
         for block in &func.blocks {
-            for (oi, op) in block.ops.iter().enumerate() {
+            for (oi, op) in block.all_ops().enumerate() {
                 if let OpKind::Call {
                     callee: Callee::Direct { item, .. },
                     args,
@@ -298,7 +298,7 @@ pub(super) fn analyze_param_slice_eq_len(
             .iter()
             .enumerate()
             .filter_map(|(pi, &pv)| {
-                let pty = func.values[pv.0 as usize].ty;
+                let pty = func.values[pv].ty;
                 let pt = value::pointee_of(types, pty)?;
                 matches!(
                     types.get(types.peeled(pt)).map(|d| &d.kind),
@@ -324,7 +324,7 @@ pub(super) fn analyze_param_slice_eq_len(
             continue;
         }
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let OpKind::Call {
                     callee: Callee::Direct { item, .. },
                     args,
@@ -418,14 +418,14 @@ fn local_equal_len_slices(func: &Func, types: &TypeTable) -> BTreeSet<(ValueId, 
     let mut defs = IndexVec::from_elem(None, n);
     let mut canon = IndexVec::from_fn(n, |v| v);
     for b in &func.blocks {
-        for (i, op) in b.ops.iter().enumerate() {
+        for (i, op) in b.all_ops().enumerate() {
             if let Some(res) = op.result {
                 defs[res] = Some((b.id, i));
             }
         }
     }
     for &b in &doms.rpo {
-        for op in &func.blocks[b.0 as usize].ops {
+        for op in func.blocks[b].all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Copy(s) | OpKind::Move(s) => canon[res] = canon[*s],
@@ -444,7 +444,7 @@ fn local_equal_len_slices(func: &Func, types: &TypeTable) -> BTreeSet<(ValueId, 
     // Map `len_val -> slice_canon`.
     let mut len_of_slice: IndexVec<ValueId, Option<ValueId>> = IndexVec::from_elem(None, n);
     for &b in &doms.rpo {
-        for op in &func.blocks[b.0 as usize].ops {
+        for op in func.blocks[b].all_ops() {
             let Some(res) = op.result else { continue };
             if let OpKind::Unary {
                 op: UnaryOp::PtrMetadata,
@@ -460,7 +460,7 @@ fn local_equal_len_slices(func: &Func, types: &TypeTable) -> BTreeSet<(ValueId, 
     let mut cell_eq_slice: BTreeMap<CellId, ValueId> = BTreeMap::new();
     let mut cell_borrows: BTreeMap<ValueId, CellId> = BTreeMap::new();
     for b in &func.blocks {
-        for op in &b.ops {
+        for op in b.all_ops() {
             if let (
                 Some(res),
                 OpKind::BorrowView {
@@ -470,7 +470,7 @@ fn local_equal_len_slices(func: &Func, types: &TypeTable) -> BTreeSet<(ValueId, 
                 },
             ) = (op.result, &op.kind)
             {
-                if path.is_empty() && is_global_vec_ty(types, func.cells[c.0 as usize].ty) {
+                if path.is_empty() && is_global_vec_ty(types, func.cells[*c].ty) {
                     cell_borrows.insert(res, *c);
                 }
             }
@@ -478,11 +478,10 @@ fn local_equal_len_slices(func: &Func, types: &TypeTable) -> BTreeSet<(ValueId, 
     }
     propagate_cell_borrows(func, &doms, &mut cell_borrows);
 
-    for (ci, cell) in func.cells.iter().enumerate() {
+    for (cid, cell) in func.cells.iter_enumerated() {
         if !is_global_vec_ty(types, cell.ty) {
             continue;
         }
-        let cid = CellId(ci as u32);
         if let Some(bound_len) = find_counted_push_loop_len(
             func,
             types,
@@ -501,7 +500,7 @@ fn local_equal_len_slices(func: &Func, types: &TypeTable) -> BTreeSet<(ValueId, 
     let mut out = BTreeSet::new();
     let mut slice_group: IndexVec<ValueId, Option<ValueId>> = IndexVec::from_elem(None, n);
     for &b in &doms.rpo {
-        for op in &func.blocks[b.0 as usize].ops {
+        for op in func.blocks[b].all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Copy(s) | OpKind::Move(s) => {
@@ -592,7 +591,7 @@ impl CountedPushLoopCx<'_> {
         let mut store_block = None;
         let mut push_site: Option<(RBlockId, usize)> = None;
         for b in &self.func.blocks {
-            for (oi, op) in b.ops.iter().enumerate() {
+            for (oi, op) in b.all_ops().enumerate() {
                 match &op.kind {
                     OpKind::CellStore { cell, v } if *cell == self.cid => {
                         if store_block.is_some() || !is_empty_vec_val(self.func, self.defs, *v) {
@@ -691,27 +690,27 @@ impl CountedPushLoopCx<'_> {
         if !self.doms.dominates(init_blk, pre) || !self.doms.dominates(push_blk, back) {
             return None;
         }
-        let h_idx = header.0 as usize;
         let RTerm::Switch {
             scrut,
             cases,
             default,
             ..
-        } = &self.func.blocks[h_idx].term
+        } = &self.func.blocks[header].term
         else {
             return None;
         };
         let sc = self.canon[scrut.0 as usize];
         let (cb, ci) = self.defs[sc.0 as usize]?;
-        let OpKind::Binary {
+        let Some(OpKind::Binary {
             op: BinaryOp::Lt,
-            l: iv_val,
-            r: bound_val,
+            l,
+            r,
             ty,
-        } = self.func.blocks[cb.0 as usize].ops[ci].kind
+        }) = self.func.blocks[cb].op(ci).map(|op| &op.kind)
         else {
             return None;
         };
+        let (iv_val, bound_val, ty) = (*l, *r, *ty);
         if !matches!(self.types.int_info(ty), Some((false, _))) {
             return None;
         }
@@ -726,7 +725,7 @@ impl CountedPushLoopCx<'_> {
         }
 
         let iv_c = self.canon[iv_val.0 as usize];
-        let pos = self.func.blocks[h_idx]
+        let pos = self.func.blocks[header]
             .params
             .iter()
             .position(|&p| self.canon[p.0 as usize] == iv_c)?;
@@ -734,32 +733,32 @@ impl CountedPushLoopCx<'_> {
         let back_v = self.canon[back_args.get(pos)?.0 as usize];
         let init_is_zero = self.defs[init_v.0 as usize].is_some_and(|(ib, ii)| {
             matches!(
-                self.func.blocks[ib.0 as usize].ops[ii].kind,
-                OpKind::Const(ConstTree::Scalar { bits: 0, .. })
+                self.func.blocks[ib].op(ii).map(|op| &op.kind),
+                Some(OpKind::Const(ConstTree::Scalar { bits: 0, .. }))
             )
         });
         if !init_is_zero {
             return None;
         }
         let back_is_inc = self.defs[back_v.0 as usize].is_some_and(|(bb, bi)| {
-            match self.func.blocks[bb.0 as usize].ops[bi].kind {
-                OpKind::Binary {
+            match self.func.blocks[bb].op(bi).map(|op| &op.kind) {
+                Some(OpKind::Binary {
                     op: BinaryOp::Add | BinaryOp::AddUnchecked,
                     l,
                     r,
                     ..
-                } => {
+                }) => {
                     let is_one = |v: ValueId| {
                         let cv = self.canon[v.0 as usize];
                         self.defs[cv.0 as usize].is_some_and(|(ob, oi)| {
                             matches!(
-                                self.func.blocks[ob.0 as usize].ops[oi].kind,
-                                OpKind::Const(ConstTree::Scalar { bits: 1, .. })
+                                self.func.blocks[ob].op(oi).map(|op| &op.kind),
+                                Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
                             )
                         })
                     };
-                    (self.canon[l.0 as usize] == iv_c && is_one(r))
-                        || (self.canon[r.0 as usize] == iv_c && is_one(l))
+                    (self.canon[l.0 as usize] == iv_c && is_one(*r))
+                        || (self.canon[r.0 as usize] == iv_c && is_one(*l))
                 }
                 _ => false,
             }
@@ -792,11 +791,11 @@ impl CountedPushLoopCx<'_> {
             if lb == false_blk {
                 return false;
             }
-            match self.func.blocks[lb.0 as usize].term {
+            match self.func.blocks[lb].term {
                 RTerm::Return(_) => return false,
                 RTerm::Unreachable | RTerm::Throw(_) => continue,
                 _ => {
-                    for s in self.func.blocks[lb.0 as usize].term.successors() {
+                    for s in self.func.blocks[lb].term.successors() {
                         if s != header && !visited.contains(&s) {
                             stack.push(s);
                         }
@@ -805,7 +804,7 @@ impl CountedPushLoopCx<'_> {
             }
         }
         for b in &self.func.blocks {
-            for op in &b.ops {
+            for op in b.all_ops() {
                 if let OpKind::Call {
                     semantic:
                         CallSemantic::Standard(

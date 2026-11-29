@@ -1,8 +1,11 @@
 use super::super::witness::BoundsFact;
 use super::*;
 use crate::analysis::arena::ArenaFieldKind;
+use crate::jir::origin::CallerLocation;
 use crate::jir::repr::FuncBuilder;
-use crate::jir::semantic::{AbiSignature, CallSemantic, Callee, DefinitionId, ItemId, Signature};
+use crate::jir::semantic::{
+    AbiSignature, CallSemantic, Callee, DefinitionId, InlineHint, ItemId, Signature,
+};
 use crate::jir::types::{
     IntFacts, IntRepr, JsFacts, LayoutFacts, PointerForm, TypeDescriptor, TypeMeta,
 };
@@ -102,9 +105,7 @@ fn builder() -> FuncBuilder {
                 parameters: 0,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
-                inline_hint: false,
-                inline_always: false,
+                inline: InlineHint::None,
             },
             arguments: Vec::new(),
             result: U32,
@@ -156,7 +157,7 @@ fn bounds_assert(b: &mut FuncBuilder, block: RBlockId, index: ValueId, length: V
             cond,
             expected: true,
             msg: RAssertMessage::BoundsCheck { length, index },
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         NO_ORIGIN,
     );
@@ -165,7 +166,7 @@ fn bounds_assert(b: &mut FuncBuilder, block: RBlockId, index: ValueId, length: V
 fn asserts(func: &Func) -> usize {
     func.blocks
         .iter()
-        .flat_map(|block| &block.ops)
+        .flat_map(|block| block.all_ops())
         .filter(|op| matches!(op.kind, OpKind::Assert { .. }))
         .count()
 }
@@ -186,7 +187,7 @@ fn effect_call(b: &mut FuncBuilder, block: RBlockId) {
             },
             function: None,
             args: Vec::new(),
-            track_caller: None,
+            track_caller: CallerLocation::None,
             semantic: CallSemantic::Ordinary,
             host: None,
         },
@@ -769,8 +770,8 @@ fn an_aligned_slice_prefix_folds_only_its_two_proven_relations() {
         }
     );
     let kind = |value| {
-        func.blocks[0]
-            .ops
+        func.blocks[RBlockId(0)]
+            .plain_ops
             .iter()
             .find(|op| op.result == Some(value))
             .map(|op| &op.kind)
@@ -982,7 +983,7 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
                 },
                 function: None,
                 args: vec![ptr, sixteen],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::RawParts,
                 host: None,
             },
@@ -998,7 +999,7 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
                 },
                 function: None,
                 args: vec![raw_slice],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -1077,7 +1078,7 @@ fn peels_raw_parts_byte_slice_ref_and_str_cast_with_interns() {
                 callee,
                 function: None,
                 args: vec![ptr, sixteen],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::RawParts,
                 host: None,
             },
@@ -1474,7 +1475,7 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
                 },
                 function: None,
                 args: vec![len],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed),
                 host: None,
             },
@@ -1507,7 +1508,7 @@ fn bitmask_one_shl_exact_alloc_len_eliminates_and_adversarial_cases_keep() {
                 },
                 function: None,
                 args: vec![vref],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::VecAsSlice),
                 host: None,
             },
@@ -1884,7 +1885,7 @@ mod corpus {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !matches!(body.kind, BodyKind::Function) {
+            if !matches!(body.kind, BodyKind::Function { .. }) {
                 continue;
             }
             if let Some(index) = interns
@@ -1918,7 +1919,7 @@ mod corpus {
                 &before
                     .params
                     .iter()
-                    .map(|param| before.values[param.0 as usize].ty)
+                    .map(|param| before.values[*param].ty)
                     .collect::<Vec<_>>(),
                 table,
             ) else {

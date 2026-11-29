@@ -24,7 +24,7 @@
 use rcgjs_object::evaluation::OperandEvaluation;
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
-use rcgjs_object::jir::origin::SourceFactId;
+use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::repr::{Op, OpKind, ValueId};
 use rcgjs_object::jir::semantic::{BinaryOp, ConstTree, DirectItemRef};
 use rcgjs_object::jir::types::{IntRepr, NominalForm, TypeId, TypeKind};
@@ -63,7 +63,7 @@ pub fn lower(
     types: &[TypeId],
     fallback: Option<DirectItemRef>,
     args: &[ValueId],
-    track_caller: Option<SourceFactId>,
+    track_caller: CallerLocation,
 ) -> Res<Lowered> {
     let Some(name) = cx.interns.str(name) else {
         return Err(decline(
@@ -267,7 +267,7 @@ struct Intrinsic<'a, 'b> {
     args: &'a [ValueId],
     result_ty: Option<TypeId>,
     int32_only: bool,
-    track_caller: Option<SourceFactId>,
+    track_caller: CallerLocation,
     captured: Option<Vec<Expr>>,
     prelude: Vec<Stmt>,
 }
@@ -753,29 +753,42 @@ impl Intrinsic<'_, '_> {
         Ok(Outcome::Value(jsast::call(jsast::id(name), arguments)))
     }
 
-    /// The caller's `Location`: a concrete MIR-resolved call site when `track_caller` is `Some`,
+    /// The caller's `Location`: a concrete MIR-resolved call site when `track_caller` is `Site`,
     /// this body's own `$loc` inside a `#[track_caller]` function otherwise, or the call's own
     /// origin source fact as fallback.
     fn caller_location(&mut self) -> Res<Expr> {
-        if let Some(fact_id) = self.track_caller {
-            let Some(fact) = self.cx.interns.source_fact(fact_id) else {
-                return Err(decline(
-                    OpClass::Intrinsic,
-                    "`caller_location` carries a source fact missing from interns",
-                ));
-            };
-            return self.cx.caller_location_value(fact);
+        match self.track_caller {
+            CallerLocation::Site(fact_id) => {
+                let Some(fact) = self.cx.interns.source_fact(fact_id) else {
+                    return Err(decline(
+                        OpClass::Intrinsic,
+                        "`caller_location` carries a source fact missing from interns",
+                    ));
+                };
+                self.cx.caller_location_value(fact)
+            }
+            CallerLocation::Forward => {
+                if !self.cx.func.sig.abi.caller_location {
+                    return Err(decline(
+                        OpClass::Intrinsic,
+                        "`caller_location` forwarding outside a `#[track_caller]` body",
+                    ));
+                }
+                Ok(jsast::id(super::CALLER_LOCATION_PARAM))
+            }
+            CallerLocation::None | CallerLocation::NotTracked => {
+                if self.cx.func.sig.abi.caller_location {
+                    return Ok(jsast::id(super::CALLER_LOCATION_PARAM));
+                }
+                let Some(fact) = self.cx.current_fact() else {
+                    return Err(decline(
+                        OpClass::Intrinsic,
+                        "`caller_location` outside a `#[track_caller]` body needs the call's source fact",
+                    ));
+                };
+                self.cx.caller_location_value(fact)
+            }
         }
-        if self.cx.func.sig.abi.caller_location {
-            return Ok(jsast::id(super::CALLER_LOCATION_PARAM));
-        }
-        let Some(fact) = self.cx.current_fact() else {
-            return Err(decline(
-                OpClass::Intrinsic,
-                "`caller_location` outside a `#[track_caller]` body needs the call's source fact",
-            ));
-        };
-        self.cx.caller_location_value(fact)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2716,11 +2729,12 @@ mod tests {
         let lower = |func: &Func| -> String {
             let body = Body {
                 item: func.item,
-                kind: BodyKind::Function,
+                kind: BodyKind::Function {
+                    locals: rcgjs_object::index_vec::IndexVec::new(),
+                    blocks: rcgjs_object::index_vec::IndexVec::new(),
+                },
                 semantic: BodySemantic::Ordinary,
                 signature: func.sig.clone(),
-                locals: Vec::new(),
-                blocks: Vec::new(),
             };
             let summary = ItemSummary {
                 key: SemanticKey {
@@ -2798,8 +2812,8 @@ mod tests {
                 abi: AbiSignature::default(),
             },
             params: vec![ValueId(0), ValueId(1), ValueId(2)],
-            cells: Vec::new(),
-            values: vec![
+            cells: rcgjs_object::index_vec::IndexVec::new(),
+            values: rcgjs_object::index_vec::IndexVec::from(vec![
                 ValueDef {
                     ty: ptr_const_u8,
                     carrier: Carrier::Baseline,
@@ -2815,11 +2829,11 @@ mod tests {
                     carrier: Carrier::Baseline,
                     origin: OriginId(0),
                 },
-            ],
-            blocks: vec![RBlock {
+            ]),
+            blocks: rcgjs_object::index_vec::IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1), ValueId(2)],
-                ops: vec![Op {
+                plain_ops: vec![Op {
                     result: None,
                     origin: OriginId(0),
                     kind: OpKind::Intrinsic {
@@ -2827,11 +2841,11 @@ mod tests {
                         types: vec![u8_ty],
                         fallback: None,
                         args: vec![ValueId(0), ValueId(1), ValueId(2)],
-                        track_caller: None,
+                        track_caller: super::CallerLocation::None,
                     },
                 }],
                 term: RTerm::Return(None),
-            }],
+            }]),
         };
         let js_dyn = lower(&f_dyn);
         assert!(js_dyn.contains("ArrayBuffer.isView("), "{js_dyn}");
@@ -2854,8 +2868,8 @@ mod tests {
                 abi: AbiSignature::default(),
             },
             params: vec![ValueId(0), ValueId(1)],
-            cells: Vec::new(),
-            values: vec![
+            cells: rcgjs_object::index_vec::IndexVec::new(),
+            values: rcgjs_object::index_vec::IndexVec::from(vec![
                 ValueDef {
                     ty: ptr_const_u8,
                     carrier: Carrier::Baseline,
@@ -2871,11 +2885,11 @@ mod tests {
                     carrier: Carrier::Baseline,
                     origin: OriginId(0),
                 },
-            ],
-            blocks: vec![RBlock {
+            ]),
+            blocks: rcgjs_object::index_vec::IndexVec::from(vec![RBlock {
                 id: RBlockId(0),
                 params: vec![ValueId(0), ValueId(1)],
-                ops: vec![
+                plain_ops: vec![
                     Op {
                         result: Some(ValueId(2)),
                         origin: OriginId(0),
@@ -2889,12 +2903,12 @@ mod tests {
                             types: vec![u8_ty],
                             fallback: None,
                             args: vec![ValueId(0), ValueId(1), ValueId(2)],
-                            track_caller: None,
+                            track_caller: super::CallerLocation::None,
                         },
                     },
                 ],
                 term: RTerm::Return(None),
-            }],
+            }]),
         };
         let js_16 = lower(&f_16);
         assert!(js_16.contains("ArrayBuffer.isView("), "{js_16}");
@@ -2903,7 +2917,8 @@ mod tests {
 
         // 3. Const count 0: complete no-op.
         let mut f_0 = f_16;
-        f_0.blocks[0].ops[0].kind = OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 });
+        f_0.blocks[RBlockId(0)].plain_ops[0].kind =
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 });
         let js_0 = lower(&f_0);
         assert!(!js_0.contains("copy_nonoverlapping"), "{js_0}");
         assert!(!js_0.contains("ArrayBuffer.isView"), "{js_0}");

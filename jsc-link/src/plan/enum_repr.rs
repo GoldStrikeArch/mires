@@ -550,18 +550,27 @@ impl<'a> EnumBoundaryScanner<'a> {
             body,
             item_is_offered && self.opts.applies(OptimizerPass::AstDce),
         );
-        for block in &body.blocks {
+        let Some((locals, blocks)) = body.as_function() else {
+            return;
+        };
+        for block in blocks {
             if !reachable_blocks.contains(&block.id) {
                 continue;
             }
             for stmt in &block.statements {
-                self.scan_stmt(stmt, body, local, interns);
+                self.scan_stmt(stmt, locals.as_slice(), local, interns);
             }
             self.scan_terminator(&block.terminator, item_is_offered, local, interns);
         }
     }
 
-    fn scan_stmt(&mut self, stmt: &Statement, body: &Body, local: &TypeTable, interns: &Interns) {
+    fn scan_stmt(
+        &mut self,
+        stmt: &Statement,
+        locals: &[crate::jir::semantic::Local],
+        local: &TypeTable,
+        interns: &Interns,
+    ) {
         match &stmt.kind {
             StatementKind::Assign {
                 destination: place,
@@ -579,7 +588,7 @@ impl<'a> EnumBoundaryScanner<'a> {
                 Rvalue::Use(op) => {
                     self.scan_operand_consts(op, local, interns);
                     self.smi
-                        .record_use_assign(place, op, &body.locals, local, self.global_types);
+                        .record_use_assign(place, op, locals, local, self.global_types);
                 }
                 Rvalue::Repeat { value: op, .. }
                 | Rvalue::Unary { value: op, .. }
@@ -601,7 +610,7 @@ impl<'a> EnumBoundaryScanner<'a> {
                 | Rvalue::RawPointer { place, .. }
                 | Rvalue::Reborrow { place, .. } => {
                     self.smi
-                        .record_ref_place(place, &body.locals, local, self.global_types);
+                        .record_ref_place(place, locals, local, self.global_types);
                 }
                 Rvalue::Discriminant(_) | Rvalue::CopyForDeref(_) => {}
             },
@@ -1707,15 +1716,12 @@ fn walk_type_id_global(
 
 fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BTreeSet<BlockId> {
     let mut visited = BTreeSet::new();
-    let Some(entry) = body.blocks.first().map(|b| b.id) else {
+    let blocks = body.function_blocks();
+    let Some(entry) = blocks.first().map(|b| b.id) else {
         return visited;
     };
-    let by_id: BTreeMap<BlockId, usize> = body
-        .blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| (b.id, i))
-        .collect();
+    let by_id: BTreeMap<BlockId, usize> =
+        blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut work = vec![entry];
     while let Some(bid) = work.pop() {
         if !visited.insert(bid) {
@@ -1724,7 +1730,7 @@ fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BTreeSet<Bloc
         let Some(&idx) = by_id.get(&bid) else {
             continue;
         };
-        let block = &body.blocks[idx];
+        let block = &blocks[idx];
         let mut const_locals: BTreeMap<LocalId, u128> = BTreeMap::new();
         if fold_runtime_checks {
             for stmt in &block.statements {
@@ -2192,20 +2198,21 @@ mod tests {
                 },
                 instantiation: 0,
             },
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                }]),
+            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![arg_ty],
                 result: TypeId(1),
                 abi: AbiSignature::default(),
             },
-            locals: Vec::new(),
-            blocks: vec![BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            }],
         };
         let mut jir = LinkJir::default();
         jir.body = Some(body);
@@ -2465,15 +2472,16 @@ mod tests {
         let mut jir = LinkJir::default();
         jir.body = Some(Body {
             item: item_id,
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::from(blocks),
+            },
             semantic,
             signature: Signature {
                 arguments,
                 result,
                 abi: AbiSignature::default(),
             },
-            locals: Vec::new(),
-            blocks,
         });
         jir.use_shared_interns(interns);
         LinkItem {
@@ -2792,7 +2800,7 @@ mod tests {
                 destination: dummy_place(dest_ty),
                 target: Some(next),
                 unwind: Unwind::Continue,
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 host,
             }),
         };

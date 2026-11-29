@@ -82,7 +82,7 @@ pub const NO_ORIGIN: OriginId = OriginId(u32::MAX);
 /// `intrinsics::CALLER_LOCATION_PARAM`).
 pub const CALLER_LOCATION_NAME: &str = "$loc";
 
-/// An op inside a JIR-R block, by position: `func.blocks[block].ops[index]`.
+/// An op inside a JIR-R block, by position: `func.blocks[block].op(index)`.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct OpRef {
     pub block: RBlockId,

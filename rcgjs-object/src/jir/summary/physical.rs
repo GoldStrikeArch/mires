@@ -37,12 +37,11 @@ pub struct PhysicalSummary {
 impl PhysicalSummary {
     /// Builds representation-neutral facts for a function body.
     pub fn of(body: &Body, types: &TypeTable, semantic_hash: Hash128) -> Option<PhysicalSummary> {
-        if !matches!(body.kind, BodyKind::Function) {
+        let BodyKind::Function { locals, .. } = &body.kind else {
             return None;
-        }
+        };
 
-        let arguments: Vec<&Local> = body
-            .locals
+        let arguments: Vec<&Local> = locals
             .iter()
             .filter(|local| local.role == LocalRole::Argument)
             .collect();
@@ -248,7 +247,7 @@ struct PhysicalScan<'a> {
 impl PhysicalScan<'_> {
     fn body(&mut self, body: &Body) {
         let reachable: BTreeSet<BlockId> = reverse_postorder(body).into_iter().collect();
-        for block in &body.blocks {
+        for block in body.function_blocks() {
             if !reachable.contains(&block.id) {
                 continue;
             }

@@ -912,7 +912,7 @@ pub(super) fn slice_param(
     let usize_ty = func
         .blocks
         .iter()
-        .flat_map(|block| &block.ops)
+        .flat_map(|block| block.all_ops())
         .find_map(|op| match op.kind {
             OpKind::Unary {
                 op: crate::jir::semantic::UnaryOp::PtrMetadata,
@@ -1581,15 +1581,11 @@ fn enum_discr_type(
 ) -> Option<(TypeId, u8)> {
     if let Some(func) = func {
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let OpKind::Discriminant(v) = op.kind {
-                    if func
-                        .values
-                        .get(v.0 as usize)
-                        .is_some_and(|d| d.ty == enum_ty)
-                    {
+                    if func.values.get(v).is_some_and(|d| d.ty == enum_ty) {
                         if let Some(res) = op.result {
-                            let res_ty = func.values[res.0 as usize].ty;
+                            let res_ty = func.values[res].ty;
                             if let Some(bytes) = fits_discr_ty(table, res_ty, variants) {
                                 return Some((res_ty, bytes));
                             }

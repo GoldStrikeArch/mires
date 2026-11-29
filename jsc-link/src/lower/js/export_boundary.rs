@@ -5259,9 +5259,9 @@ mod tests {
                 },
             },
             params: Vec::new(),
-            values: Vec::new(),
-            cells: Vec::new(),
-            blocks: Vec::new(),
+            values: rcgjs_object::index_vec::IndexVec::new(),
+            cells: rcgjs_object::index_vec::IndexVec::new(),
+            blocks: rcgjs_object::index_vec::IndexVec::new(),
         }
     }
 
@@ -6250,69 +6250,70 @@ mod tests {
                 },
                 instantiation: 1,
             },
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                    Local {
+                        id: LocalId(0),
+                        role: LocalRole::Return,
+                        ty: js_val,
+                    },
+                    Local {
+                        id: LocalId(1),
+                        role: LocalRole::Argument,
+                        ty: str_ty,
+                    },
+                ]),
+                blocks: rcgjs_object::index_vec::IndexVec::from(vec![
+                    BasicBlock {
+                        id: BlockId(0),
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Call(Call {
+                            function: Operand {
+                                ty: unit,
+                                kind: OperandKind::Constant(Constant::ZeroSized),
+                            },
+                            callee: Callee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 100,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: dummy_callee,
+                            },
+                            semantic: CallSemantic::Ordinary,
+                            arguments: Vec::new(),
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: js_val,
+                            },
+                            target: Some(BlockId(1)),
+                            unwind: Unwind::Continue,
+                            track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                            host: None,
+                        }),
+                    },
+                    BasicBlock {
+                        id: BlockId(1),
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    },
+                ]),
+            },
             semantic: BodySemantic::JsExportOut,
             signature: Signature {
                 arguments: vec![str_ty],
                 result: js_val,
                 abi: AbiSignature {
                     parameters: 1,
-                    inline_never: true,
+                    inline: rcgjs_object::jir::semantic::InlineHint::Never,
                     ..AbiSignature::default()
                 },
             },
-            locals: vec![
-                Local {
-                    id: LocalId(0),
-                    role: LocalRole::Return,
-                    ty: js_val,
-                },
-                Local {
-                    id: LocalId(1),
-                    role: LocalRole::Argument,
-                    ty: str_ty,
-                },
-            ],
-            blocks: vec![
-                BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Call(Call {
-                        function: Operand {
-                            ty: unit,
-                            kind: OperandKind::Constant(Constant::ZeroSized),
-                        },
-                        callee: Callee::Direct {
-                            item: ItemId {
-                                definition: DefinitionId {
-                                    crate_id: 1,
-                                    local_hash: 100,
-                                },
-                                instantiation: 1,
-                            },
-                            link_name: dummy_callee,
-                        },
-                        semantic: CallSemantic::Ordinary,
-                        arguments: Vec::new(),
-                        destination: Place {
-                            local: LocalId(0),
-                            projection: Vec::new(),
-                            ty: js_val,
-                        },
-                        target: Some(BlockId(1)),
-                        unwind: Unwind::Continue,
-                        track_caller: None,
-                        host: None,
-                    }),
-                },
-                BasicBlock {
-                    id: BlockId(1),
-                    cleanup: false,
-                    statements: Vec::new(),
-                    terminator: Terminator::Return,
-                },
-            ],
         };
 
         let heap = HeapPlan {

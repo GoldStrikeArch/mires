@@ -74,7 +74,7 @@ pub fn build(
         let Ok(func) = func else { continue };
         let table = interns.get(name).map(|interns| &interns.types);
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 refs::scan_op(func, op, table, &mut scan);
             }
         }
@@ -97,7 +97,7 @@ pub fn build(
         let interns = interns.get(name).copied();
         let callees = graph.callees.entry(name.clone()).or_default();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 edge_targets(
                     func,
                     op,

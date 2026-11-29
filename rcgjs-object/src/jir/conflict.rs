@@ -21,7 +21,7 @@ use std::path::Path;
 use super::hash::Hash128;
 use super::interns::StrId;
 use super::origin::OriginTable;
-use super::semantic::{BasicBlock, BodyKind, Statement, Terminator};
+use super::semantic::{BasicBlock, Statement, Terminator};
 use super::summary::NormalizedBody;
 use crate::lane_report::push_string;
 
@@ -212,9 +212,9 @@ pub fn cause(
             return DiffCause::Inlined;
         }
     }
-    if left.body.blocks.len() != right.body.blocks.len()
+    if left.body.function_blocks().len() != right.body.function_blocks().len()
         || left.body.statement_count() != right.body.statement_count()
-        || left.body.locals.len() != right.body.locals.len()
+        || left.body.function_locals().len() != right.body.function_locals().len()
     {
         return DiffCause::Shape;
     }
@@ -252,7 +252,7 @@ pub fn first_difference(left: &NormalizedBody, right: &NormalizedBody) -> Option
         ));
     }
     // A static's initializer or a vtable's slots: the whole body, for those two kinds.
-    if !matches!(a.kind, BodyKind::Function) && a.kind != b.kind {
+    if !a.kind.is_function() && a.kind != b.kind {
         return Some(field(
             "kind payload",
             render(left, &format!("{:?}", a.kind)),
@@ -266,14 +266,16 @@ pub fn first_difference(left: &NormalizedBody, right: &NormalizedBody) -> Option
             format!("{:?}", b.signature),
         ));
     }
-    if a.locals.len() != b.locals.len() {
+    let (a_locals, a_blocks) = (a.function_locals(), a.function_blocks());
+    let (b_locals, b_blocks) = (b.function_locals(), b.function_blocks());
+    if a_locals.len() != b_locals.len() {
         return Some(field(
             "locals",
-            format!("{} locals", a.locals.len()),
-            format!("{} locals", b.locals.len()),
+            format!("{} locals", a_locals.len()),
+            format!("{} locals", b_locals.len()),
         ));
     }
-    for (index, (one, two)) in a.locals.iter().zip(&b.locals).enumerate() {
+    for (index, (one, two)) in a_locals.iter().zip(b_locals).enumerate() {
         if one != two {
             return Some(field(
                 &format!("local {index}"),
@@ -282,14 +284,14 @@ pub fn first_difference(left: &NormalizedBody, right: &NormalizedBody) -> Option
             ));
         }
     }
-    if a.blocks.len() != b.blocks.len() {
+    if a_blocks.len() != b_blocks.len() {
         return Some(field(
             "blocks",
-            format!("{} blocks", a.blocks.len()),
-            format!("{} blocks", b.blocks.len()),
+            format!("{} blocks", a_blocks.len()),
+            format!("{} blocks", b_blocks.len()),
         ));
     }
-    for (index, (one, two)) in a.blocks.iter().zip(&b.blocks).enumerate() {
+    for (index, (one, two)) in a_blocks.iter().zip(b_blocks).enumerate() {
         if let Some(difference) = block_difference(left, right, index, one, two) {
             return Some(difference);
         }

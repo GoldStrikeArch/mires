@@ -1196,13 +1196,13 @@ impl<'a> JsCx<'a> {
         let mut std_core_crates = BTreeSet::new();
         let mut named_core_crates = BTreeSet::new();
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     rcgjs_object::jir::repr::OpKind::Intrinsic { name, .. }
                         if self.interns.str(*name) == Some("caller_location") =>
                     {
                         if let Some(res_val) = op.result {
-                            if let Some(info) = self.func.values.get(res_val.0 as usize) {
+                            if let Some(info) = self.func.values.get(res_val) {
                                 let loc_ty =
                                     value::pointee_of(self.table, info.ty).unwrap_or(info.ty);
                                 exact_tys.insert(self.table.peeled(loc_ty));

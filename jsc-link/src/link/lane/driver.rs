@@ -559,6 +559,7 @@ impl<'a> LaneDriver<'a> {
                     if let Some(bs_item) = crate::link::hoist_consts::synthesize_bstr_const_item(
                         name.as_str(),
                         &item.js,
+                        self.opts,
                     ) {
                         if !self.table.contains_key(&bs_item.name)
                             && !self.defined.contains(&bs_item.name)
@@ -1371,7 +1372,7 @@ fn compute_hot_items(
         let mut callees = BTreeSet::new();
         for block in &func.blocks {
             let in_loop = looping.get(block.id.0 as usize).copied().unwrap_or(false);
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let link_name = match &op.kind {
                     crate::jir::repr::OpKind::Call {
                         callee: crate::jir::semantic::Callee::Direct { link_name, .. },
@@ -1624,7 +1625,7 @@ pub(super) fn build_funcs(
         let Some(input) = lower_input(name, item, ctx, &[]) else {
             continue;
         };
-        if !matches!(input.body.kind, crate::jir::BodyKind::Function) {
+        if !input.body.kind.is_function() {
             continue;
         }
         funcs.insert(name.clone(), crate::lower::build_func(&input));

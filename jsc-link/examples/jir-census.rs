@@ -102,10 +102,10 @@ fn emit(
         let mut types = BTreeSet::new();
         let mut calls = Vec::new();
         let signature = if let Some(body) = &body {
-            types.extend(body.locals.iter().map(|local| local.ty));
+            types.extend(body.function_locals().iter().map(|local| local.ty));
             types.extend(body.signature.arguments.iter().copied());
             types.insert(body.signature.result);
-            for (index, block) in body.blocks.iter().enumerate() {
+            for (index, block) in body.function_blocks().iter().enumerate() {
                 if let Terminator::Call(call) = &block.terminator {
                     types.extend(call.arguments.iter().map(|argument| argument.ty));
                     types.insert(call.destination.ty);

@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::JsName;
 use rcgjs_object::jir::decline::{Decline, OpClass};
 use rcgjs_object::jir::repr::Func;
@@ -662,7 +663,7 @@ fn try_lower_slice_sort(
     }
     let mut cmp_target = None;
     'search: for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let OpKind::Call {
                 callee: Callee::Direct { item, link_name },
                 semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
@@ -808,9 +809,9 @@ fn empty_func(input: &LowerInput<'_>) -> Func {
         item: input.body.item,
         sig: input.body.signature.clone(),
         params: Vec::new(),
-        values: Vec::new(),
-        cells: Vec::new(),
-        blocks: Vec::new(),
+        values: IndexVec::new(),
+        cells: IndexVec::new(),
+        blocks: IndexVec::new(),
     }
 }
 

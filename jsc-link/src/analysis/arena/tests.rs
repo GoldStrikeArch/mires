@@ -12,7 +12,8 @@ use crate::jir::types::{
     AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts,
     PointerForm, RepresentationCandidate, TypeDescriptor, TypeMeta, VariantDescriptor,
 };
-use crate::jir::OriginId;
+use crate::jir::{CallerLocation, OriginId};
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::AllocatorProvider;
 use rcgjs_object::jir::repr::{RAssertMessage, RTerm};
 use rcgjs_object::object::Linkage;
@@ -279,11 +280,12 @@ fn make_link_item(
     jir.use_interns(interns);
     jir.body = Some(Body {
         item: item_id,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::new(),
+            blocks: IndexVec::new(),
+        },
         semantic: BodySemantic::Ordinary,
         signature: sig,
-        locals: Vec::new(),
-        blocks: Vec::new(),
     });
     let mut linkage = Linkage::internal();
     linkage.root = root;
@@ -325,7 +327,7 @@ fn std_call_op(
         },
         function: None,
         args,
-        track_caller: None,
+        track_caller: CallerLocation::None,
         semantic: CallSemantic::Standard(std_op),
         host: None,
     };
@@ -491,7 +493,7 @@ fn run_arena_scenario(mode: ArenaMutation) -> ProgramBoundsFacts {
                 length: sl_len,
                 index: zero,
             },
-            track_caller: None,
+            track_caller: CallerLocation::None,
         },
         NO_ORIGIN,
     );

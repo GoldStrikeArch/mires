@@ -1454,6 +1454,7 @@ mod tests {
         }
 
         pub fn sample(interns: &mut Interns) -> (Body, OriginTable) {
+            use crate::index_vec::IndexVec;
             interns.intern_type(i32_descriptor());
             let body = Body {
                 item: ItemId {
@@ -1463,7 +1464,44 @@ mod tests {
                     },
                     instantiation: 7,
                 },
-                kind: BodyKind::Function,
+                kind: BodyKind::Function {
+                    locals: IndexVec::from(vec![
+                        Local {
+                            id: LocalId(0),
+                            role: LocalRole::Return,
+                            ty: I32,
+                        },
+                        Local {
+                            id: LocalId(1),
+                            role: LocalRole::Argument,
+                            ty: I32,
+                        },
+                    ]),
+                    blocks: IndexVec::from(vec![BasicBlock {
+                        id: BlockId(0),
+                        cleanup: false,
+                        statements: vec![Statement {
+                            kind: StatementKind::Assign {
+                                destination: place(0),
+                                value: Rvalue::Binary {
+                                    op: BinaryOp::Add,
+                                    left: Operand {
+                                        ty: I32,
+                                        kind: OperandKind::Copy(place(1)),
+                                    },
+                                    right: Operand {
+                                        ty: I32,
+                                        kind: OperandKind::Constant(Constant::Scalar {
+                                            bits: 1,
+                                            bytes: 4,
+                                        }),
+                                    },
+                                },
+                            },
+                        }],
+                        terminator: Terminator::Return,
+                    }]),
+                },
                 semantic: BodySemantic::Ordinary,
                 signature: Signature {
                     arguments: vec![I32],
@@ -1472,46 +1510,9 @@ mod tests {
                         parameters: 1,
                         spread: None,
                         caller_location: false,
-                        inline_never: false,
                         ..AbiSignature::default()
                     },
                 },
-                locals: vec![
-                    Local {
-                        id: LocalId(0),
-                        role: LocalRole::Return,
-                        ty: I32,
-                    },
-                    Local {
-                        id: LocalId(1),
-                        role: LocalRole::Argument,
-                        ty: I32,
-                    },
-                ],
-                blocks: vec![BasicBlock {
-                    id: BlockId(0),
-                    cleanup: false,
-                    statements: vec![Statement {
-                        kind: StatementKind::Assign {
-                            destination: place(0),
-                            value: Rvalue::Binary {
-                                op: BinaryOp::Add,
-                                left: Operand {
-                                    ty: I32,
-                                    kind: OperandKind::Copy(place(1)),
-                                },
-                                right: Operand {
-                                    ty: I32,
-                                    kind: OperandKind::Constant(Constant::Scalar {
-                                        bits: 1,
-                                        bytes: 4,
-                                    }),
-                                },
-                            },
-                        },
-                    }],
-                    terminator: Terminator::Return,
-                }],
             };
             let origins = OriginTable {
                 origins: vec![Origin {

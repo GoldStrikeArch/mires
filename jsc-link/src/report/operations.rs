@@ -140,12 +140,16 @@ pub(super) fn write_item(out: &mut String, jir: &LinkJir) {
             out.push('}');
         }
     }
-    let mut types: BTreeSet<_> = body.locals.iter().map(|local| local.ty).collect();
+    let mut types: BTreeSet<_> = body
+        .function_locals()
+        .iter()
+        .map(|local| local.ty)
+        .collect();
     types.extend(body.signature.arguments.iter().copied());
     types.insert(body.signature.result);
     out.push_str(",\"calls\":[");
     let mut first = true;
-    for (index, block) in body.blocks.iter().enumerate() {
+    for (index, block) in body.function_blocks().iter().enumerate() {
         let Terminator::Call(call) = &block.terminator else {
             continue;
         };
@@ -244,7 +248,10 @@ pub(super) fn write_item(out: &mut String, jir: &LinkJir) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jir::semantic::{AbiSignature, Body, BodyKind, BodySemantic, DefinitionId};
+    use crate::jir::semantic::{
+        AbiSignature, Body, BodyKind, BodySemantic, DefinitionId, InlineHint,
+    };
+    use rcgjs_object::index_vec::IndexVec;
 
     #[test]
     fn known_operation_identity_does_not_certify_a_signature_or_native_lowering() {
@@ -288,22 +295,21 @@ mod tests {
                     },
                     instantiation: 3,
                 },
-                kind: BodyKind::Function,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
                 semantic,
                 signature: Signature {
                     abi: AbiSignature {
                         parameters: 1,
                         spread: None,
                         caller_location: false,
-                        inline_never: false,
-                        inline_hint: false,
-                        inline_always: false,
+                        inline: InlineHint::None,
                     },
                     arguments: vec![TypeId(1)],
                     result: TypeId(1),
                 },
-                locals: vec![],
-                blocks: vec![],
             });
             let mut out = String::new();
             write_item(&mut out, &jir);

@@ -194,7 +194,7 @@ impl<'a> BstrPlanner<'a> {
                 .iter()
                 .enumerate()
                 .filter_map(|(pos, &param)| {
-                    let val = &func.values[param.0 as usize];
+                    let val = &func.values[param];
                     (val.carrier == Carrier::Baseline && is_immutable_byte_slice_pub(types, val.ty))
                         .then_some((pos, val.ty))
                 })
@@ -240,7 +240,7 @@ impl<'a> BstrPlanner<'a> {
             };
             let is_cand = self.cands.contains_key(&func.item);
             let calls_cand = func.blocks.iter().any(|b| {
-                b.ops.iter().any(|op| {
+                b.all_ops().any(|op| {
                     matches!(
                         &op.kind,
                         OpKind::Call {
@@ -425,7 +425,7 @@ impl<'a> BstrPlanner<'a> {
                     continue;
                 }
                 for block in &caller_func.blocks {
-                    for op in &block.ops {
+                    for op in block.all_ops() {
                         let OpKind::Call {
                             callee: Callee::Direct { item: callee, .. },
                             host: None,
@@ -669,7 +669,7 @@ impl<'a> BstrPlanner<'a> {
             let Ok(caller_func) = res else { continue };
             let tracked = caller_func.sig.abi.caller_location;
             for block in &caller_func.blocks {
-                for (op_idx, op) in block.ops.iter().enumerate() {
+                for (op_idx, op) in block.all_ops().enumerate() {
                     if let OpKind::Call {
                         callee: Callee::Direct { item, .. },
                         host: None,
@@ -789,7 +789,7 @@ impl<'a> BstrPlanner<'a> {
                     returns_out_field: false,
                 });
             for (&pos, &mode) in params {
-                let param_ty = cand.func.values[cand.func.params[pos].0 as usize].ty;
+                let param_ty = cand.func.values[cand.func.params[pos]].ty;
                 sig.params[pos] = Some(FlatParam::byte_str_param(param_ty, cand.usize_ty, mode));
             }
 
@@ -905,7 +905,8 @@ fn stamp_candidate_call_sites(
 ) -> Vec<(CallSiteKey, ItemId)> {
     let mut orig_sites = Vec::new();
     for block in &mut scratch.blocks {
-        for (op_idx, op) in block.ops.iter_mut().enumerate() {
+        let block_id = block.id;
+        for (op_idx, op) in block.all_ops_mut().enumerate() {
             if let OpKind::Call {
                 callee: Callee::Direct { item, .. },
                 host: None,
@@ -916,7 +917,7 @@ fn stamp_candidate_call_sites(
                     let site_idx = orig_sites.len() as u32;
                     orig_sites.push((
                         CallSiteKey {
-                            block: block.id,
+                            block: block_id,
                             op_idx,
                         },
                         *item,
@@ -943,7 +944,7 @@ fn collect_matched_sites(
     }
     let mut site_ok: Vec<Option<bool>> = vec![None; probed_caller.orig_sites.len()];
     for block in &probed_caller.scratch.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let OpKind::Call {
                 callee: Callee::Direct { item: callee, .. },
                 host: None,

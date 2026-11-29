@@ -127,7 +127,7 @@ impl AllocSites {
         let mut sites = Self::default();
         for block in &func.blocks {
             let depth = depths.get(block.id.0 as usize).copied().unwrap_or_default();
-            for (index, op) in block.ops.iter().enumerate() {
+            for (index, op) in block.all_ops().enumerate() {
                 let Some((kind, ty)) = classify(func, op, table) else {
                     continue;
                 };
@@ -204,7 +204,7 @@ pub(crate) fn classify(
         // A copy of a primitive is a rename and costs nothing; only a `needs_clone` type prints
         // v1's clone expression, which is where the allocation is.
         OpKind::Copy(v) => {
-            let ty = func.values.get(v.0 as usize)?.ty;
+            let ty = func.values.get(*v)?.ty;
             table.needs_clone(ty).then_some((AllocKind::Copy, Some(ty)))
         }
         // A borrow, a raw pointer or a slice view prints a fresh `{ buf, off }` / `{ buf, off,
@@ -228,7 +228,7 @@ pub(crate) fn classify(
             ..
         } => Some((AllocKind::Alloc, None)),
         OpKind::Host { args, .. } => {
-            let ty = func.values.get(args.last()?.0 as usize)?.ty;
+            let ty = func.values.get(*args.last()?)?.ty;
             matches!(table.get(ty)?.kind, TypeKind::Array { length: 0, .. })
                 .then_some((AllocKind::Materialize, Some(ty)))
         }
@@ -251,7 +251,7 @@ fn record_pointer(table: &TypeTable, ty: TypeId) -> bool {
 /// The type of the value an op defines.
 fn result_type(func: &Func, op: &Op) -> Option<TypeId> {
     let result = op.result?;
-    func.values.get(result.0 as usize).map(|value| value.ty)
+    func.values.get(result).map(|value| value.ty)
 }
 
 /// The allocated type's printed Rust path, or its id when the producer recorded no name.
@@ -343,7 +343,7 @@ mod tests {
     use crate::jir::repr::{FuncBuilder, RTerm};
     use crate::jir::semantic::{AbiSignature, Callee, ConstTree, DefinitionId, ItemId, Signature};
     use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
-    use crate::jir::OriginId;
+    use crate::jir::{CallerLocation, InlineHint, OriginId};
 
     const U32: TypeId = TypeId(1);
     const PAIR: TypeId = TypeId(2);
@@ -446,9 +446,7 @@ mod tests {
                     parameters: 0,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
                 arguments: Vec::new(),
                 result: U32,
@@ -530,7 +528,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::GlobalAllocator,
                 host: None,
             },

@@ -45,7 +45,7 @@ struct PanicLocationKeys {
 /// intrinsic inside `body`, if present.
 pub(crate) fn item_caller_location_def(body: &Body, interns: &Interns) -> Option<DefinitionId> {
     let types = &interns.types;
-    for block in &body.blocks {
+    for block in body.function_blocks() {
         let Terminator::Call(call) = &block.terminator else {
             continue;
         };
@@ -80,7 +80,7 @@ pub(crate) fn collect_panic_location_context(
         if let Some(def) = item_caller_location_def(body, interns) {
             global_loc_defs.insert(def);
         }
-        for block in &body.blocks {
+        for block in body.function_blocks() {
             let Terminator::Call(call) = &block.terminator else {
                 continue;
             };
@@ -123,7 +123,7 @@ fn panic_location_field_keys(
     let mut own_crate = None;
     if let Some(body) = body {
         own_crate = Some(body.item.definition.crate_id);
-        for block in &body.blocks {
+        for block in body.function_blocks() {
             if let Terminator::Call(call) = &block.terminator {
                 if let Callee::Intrinsic { name, .. } = &call.callee {
                     if interns.str(*name) == Some("caller_location") {

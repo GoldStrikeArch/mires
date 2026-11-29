@@ -160,7 +160,7 @@ pub(crate) fn collect_std_crate_ids(table: &BTreeMap<JsName, LinkItem>) -> BTree
         if item.crate_name == "core" || item.crate_name == "alloc" {
             ids.insert(body.item.definition.crate_id);
         }
-        for block in &body.blocks {
+        for block in body.function_blocks() {
             if let Terminator::Call(call) = &block.terminator {
                 if matches!(call.semantic, CallSemantic::Standard(_)) {
                     if let Callee::Direct {
@@ -287,7 +287,7 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
                 if !reached.contains(&block.id) {
                     continue;
                 }
-                for op in &block.ops {
+                for op in block.all_ops() {
                     match &op.kind {
                         OpKind::Call { callee, host, .. } => {
                             if host.is_some() {
@@ -324,7 +324,7 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
                         } => {
                             if interns.str(*name) == Some("const_eval_select") {
                                 if let Some(rt_arg) = args.get(2) {
-                                    let ty = func.values[rt_arg.0 as usize].ty;
+                                    let ty = func.values[*rt_arg].ty;
                                     if let Some(TypeKind::FnDef {
                                         instance: Some(d), ..
                                     }) = value::kind(&interns.types, interns.types.peeled(ty))
@@ -430,7 +430,7 @@ pub(crate) fn collect_reachable_items(
 pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RBlockId> {
     let mut consts: Vec<Option<u128>> = vec![None; func.values.len()];
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Const(ConstTree::Scalar { bits, .. }) => {
@@ -484,14 +484,13 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
     }
 
     let mut reached = BTreeSet::new();
-    if func.blocks.is_empty() {
+    let Some(entry_block) = func.blocks.first() else {
         return reached;
-    }
-    let entry = func.blocks[0].id;
-    let block_map: BTreeMap<RBlockId, usize> = func
+    };
+    let entry = entry_block.id;
+    let block_map: BTreeMap<RBlockId, RBlockId> = func
         .blocks
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .map(|(i, b)| (b.id, i))
         .collect();
     let mut queue = VecDeque::new();
@@ -515,7 +514,7 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                 default,
                 ..
             } => {
-                let scrut_ty = func.values[scrut.0 as usize].ty;
+                let scrut_ty = func.values[*scrut].ty;
                 let can_fold_switch = matches!(
                     value::kind(ty_table, ty_table.peeled(scrut_ty)),
                     Some(TypeKind::Bool | TypeKind::Integer { .. } | TypeKind::Char)
@@ -541,7 +540,7 @@ pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RB
                     queue.push_back(default.0);
                 }
             }
-            RTerm::Invoke { normal, unwind } => {
+            RTerm::Invoke { normal, unwind, .. } => {
                 if reached.insert(normal.0) {
                     queue.push_back(normal.0);
                 }
@@ -608,7 +607,7 @@ fn analyze_func(
         if !reached.contains(&block.id) {
             continue;
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Cast { .. } => {
                     if let Some((is_raw, reason)) = classify_cast(ty_table, op, &mut cast_hits) {
@@ -628,9 +627,9 @@ fn analyze_func(
                 }
                 OpKind::SliceView { ptr, .. } => {
                     if let Some(res) = op.result {
-                        let res_ty = func.values[res.0 as usize].ty;
+                        let res_ty = func.values[res].ty;
                         if is_byte_slice_or_str_ptr(ty_table, res_ty) {
-                            let ptr_ty = func.values[ptr.0 as usize].ty;
+                            let ptr_ty = func.values[*ptr].ty;
                             if ptr_pointee_is_wide_or_erased(ty_table, ptr_ty) {
                                 if debug {
                                     eprintln!(
@@ -648,9 +647,9 @@ fn analyze_func(
                     let intr = interns.str(*name).unwrap_or("");
                     if intr == "aggregate_raw_ptr" {
                         if let (Some(res), Some(data)) = (op.result, args.first()) {
-                            let res_ty = func.values[res.0 as usize].ty;
+                            let res_ty = func.values[res].ty;
                             if is_byte_ptr_or_slice_or_str(ty_table, res_ty) {
-                                let data_ty = func.values[data.0 as usize].ty;
+                                let data_ty = func.values[*data].ty;
                                 if ptr_pointee_is_wide_or_erased(ty_table, data_ty) {
                                     if debug {
                                         eprintln!(
@@ -680,8 +679,8 @@ fn analyze_func(
                 OpKind::Field { base, .. } => {
                     if !in_stdlib_alloc {
                         if let Some(res) = op.result {
-                            let base_ty = func.values[base.0 as usize].ty;
-                            let res_ty = func.values[res.0 as usize].ty;
+                            let base_ty = func.values[*base].ty;
+                            let res_ty = func.values[res].ty;
                             if let Some(elem_size) = wide_vec_or_rawvec_elem_size(
                                 ty_table,
                                 interns,
@@ -704,7 +703,7 @@ fn analyze_func(
                     if !in_stdlib_alloc =>
                 {
                     if let Some(res) = op.result {
-                        let res_ty = func.values[res.0 as usize].ty;
+                        let res_ty = func.values[res].ty;
                         if is_byte_ptr_or_rawvec_inner(ty_table, interns, res_ty, std_crate_ids) {
                             if let Some(elem_size) = root_wide_vec_elem_size(
                                 func,
@@ -880,8 +879,7 @@ impl<'a> ByteViewFuncCx<'a> {
                     // Verify `cell` is locally allocated via `CellAlloc` (not a parameter cell).
                     let is_local_alloc = self.func.blocks.iter().any(|b| {
                         self.reached.contains(&b.id)
-                            && b.ops
-                                .iter()
+                            && b.all_ops()
                                 .any(|o| matches!(o.kind, OpKind::CellAlloc(c) if c == *cell))
                     });
                     return is_local_alloc.then_some(*cell);
@@ -1282,7 +1280,7 @@ fn collect_def_map<'a>(func: &'a Func, reached: &BTreeSet<RBlockId>) -> Vec<Opti
         if !reached.contains(&block.id) {
             continue;
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let Some(res) = op.result {
                 map[res.0 as usize] = Some(op);
             }
@@ -1297,7 +1295,7 @@ fn collect_zero_consts(func: &Func, reached: &BTreeSet<RBlockId>) -> Vec<bool> {
         if !reached.contains(&block.id) {
             continue;
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Const(ConstTree::Scalar { bits: 0, .. }) => {
@@ -1323,9 +1321,9 @@ fn collect_unsigned_consts(
         if !reached.contains(&block.id) {
             continue;
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             let Some(res) = op.result else { continue };
-            let res_ty = func.values[res.0 as usize].ty;
+            let res_ty = func.values[res].ty;
             match &op.kind {
                 OpKind::Const(ConstTree::Scalar { bits, .. })
                     if matches!(
@@ -1389,7 +1387,7 @@ fn collect_value_uses<'a>(
         if !reached.contains(&block.id) {
             continue;
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             for used in op.kind.uses() {
                 map[used.0 as usize].push(UseSite::Op(op));
             }
@@ -1487,11 +1485,11 @@ fn propagate_scalar_origins(
     table: &TypeTable,
     scalar_scales: &[(ValueId, ScalarView)],
 ) -> Vec<Option<ScalarOrigin>> {
-    if func.blocks.is_empty() {
+    let Some(entry_block) = func.blocks.first() else {
         return vec![None; func.values.len()];
-    }
+    };
 
-    let entry_id = func.blocks[0].id;
+    let entry_id = entry_block.id;
     let block_params: BTreeMap<RBlockId, &[ValueId]> = func
         .blocks
         .iter()
@@ -1527,7 +1525,7 @@ fn propagate_scalar_origins(
         if !reached.contains(&block.id) {
             continue;
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::CellAlloc(cell) => {
                     alloc_cells.insert(*cell);
@@ -2065,7 +2063,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         || dp.starts_with("raw_vec::RawVecInner"))
                 {
                     if let Some(res) = result {
-                        let res_ty = self.func.values[res.0 as usize].ty;
+                        let res_ty = self.func.values[res].ty;
                         if is_pure_metadata_ret(self.table, res_ty) {
                             return CallEffect::Sink;
                         }
@@ -2118,7 +2116,7 @@ fn classify_wrapper_cast_result(
     let Some(res) = result else {
         return CallEffect::Sink;
     };
-    let res_ty = table.peeled(func.values[res.0 as usize].ty);
+    let res_ty = table.peeled(func.values[res].ty);
     if is_byte_ptr(table, res_ty) {
         return CallEffect::PropagateToResult;
     }
@@ -2282,7 +2280,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 match site {
                     UseSite::EdgeArg(param) => queue.push(*param),
                     UseSite::Return => {
-                        let ty = self.func.values[v.0 as usize].ty;
+                        let ty = self.func.values[v].ty;
                         if !is_returnable_container(
                             self.table,
                             self.interns,
@@ -2339,7 +2337,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         }
                         OpKind::Field { .. } => {
                             if let Some(res) = op.result {
-                                let res_ty = self.func.values[res.0 as usize].ty;
+                                let res_ty = self.func.values[res].ty;
                                 if !is_pure_metadata_ret(self.table, res_ty) {
                                     queue.push(res);
                                 }
@@ -2388,7 +2386,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             }
                         }
                         OpKind::Drop { glue, .. } => {
-                            let dropped_ty = self.func.values[v.0 as usize].ty;
+                            let dropped_ty = self.func.values[v].ty;
                             if !is_safe_std_drop(
                                 glue,
                                 dropped_ty,
@@ -2415,7 +2413,7 @@ impl<'a> ByteViewFuncCx<'a> {
                                 && wide_vec_or_rawvec_elem_size(
                                     self.table,
                                     self.interns,
-                                    self.func.values[v.0 as usize].ty,
+                                    self.func.values[v].ty,
                                     self.std_crate_ids,
                                 )
                                 .is_some()
@@ -2446,7 +2444,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 match site {
                     UseSite::EdgeArg(param) => queue.push(*param),
                     UseSite::Return => {
-                        let ty = self.func.values[v.0 as usize].ty;
+                        let ty = self.func.values[v].ty;
                         if !is_returnable_container(
                             self.table,
                             self.interns,
@@ -2468,7 +2466,7 @@ impl<'a> ByteViewFuncCx<'a> {
                         }
                         OpKind::Field { .. } => {
                             if let Some(res) = op.result {
-                                let res_ty = self.func.values[res.0 as usize].ty;
+                                let res_ty = self.func.values[res].ty;
                                 if !is_pure_metadata_ret(self.table, res_ty) {
                                     queue.push(res);
                                 }
@@ -2484,7 +2482,7 @@ impl<'a> ByteViewFuncCx<'a> {
                                 && wide_vec_or_rawvec_elem_size(
                                     self.table,
                                     self.interns,
-                                    self.func.values[v.0 as usize].ty,
+                                    self.func.values[v].ty,
                                     self.std_crate_ids,
                                 )
                                 .is_some()
@@ -2540,7 +2538,7 @@ impl<'a> ByteViewFuncCx<'a> {
                             }
                         }
                         OpKind::Drop { glue, .. } => {
-                            let dropped_ty = self.func.values[v.0 as usize].ty;
+                            let dropped_ty = self.func.values[v].ty;
                             if !is_safe_std_drop(
                                 glue,
                                 dropped_ty,
@@ -2587,6 +2585,7 @@ fn same_byte_ptr_sign(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::jir::origin::OriginId;
     use rcgjs_object::jir::repr::{Carrier, RBlock, ValueDef};
     use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
@@ -2656,9 +2655,9 @@ mod tests {
                     origin: OriginId(0),
                 })
                 .collect(),
-            cells: Vec::new(),
+            cells: IndexVec::new(),
             params: Vec::new(),
-            blocks,
+            blocks: IndexVec::from(blocks),
         }
     }
 
@@ -2705,7 +2704,7 @@ mod tests {
                 RBlock {
                     id: RBlockId(0),
                     params: vec![],
-                    ops: vec![
+                    plain_ops: vec![
                         op(
                             Some(0),
                             OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
@@ -2745,13 +2744,13 @@ mod tests {
                 RBlock {
                     id: RBlockId(1),
                     params: vec![],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
                 RBlock {
                     id: RBlockId(2),
                     params: vec![],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
             ],
@@ -2770,7 +2769,7 @@ mod tests {
                 RBlock {
                     id: RBlockId(0),
                     params: vec![],
-                    ops: vec![
+                    plain_ops: vec![
                         op(
                             Some(0),
                             OpKind::Const(ConstTree::Scalar {
@@ -2802,13 +2801,13 @@ mod tests {
                 RBlock {
                     id: RBlockId(1),
                     params: vec![],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
                 RBlock {
                     id: RBlockId(2),
                     params: vec![],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
             ],
@@ -2826,7 +2825,7 @@ mod tests {
                 RBlock {
                     id: RBlockId(0),
                     params: vec![],
-                    ops: vec![
+                    plain_ops: vec![
                         op(
                             Some(0),
                             OpKind::Const(ConstTree::Scalar {
@@ -2861,13 +2860,13 @@ mod tests {
                 RBlock {
                     id: RBlockId(1),
                     params: vec![],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
                 RBlock {
                     id: RBlockId(2),
                     params: vec![],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
             ],
@@ -3003,7 +3002,7 @@ mod tests {
                 RBlock {
                     id: RBlockId(0),
                     params: vec![ValueId(0), ValueId(1), ValueId(2)],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Switch {
                         scrut: ValueId(0),
                         scrut_ty: t_bool,
@@ -3014,19 +3013,19 @@ mod tests {
                 RBlock {
                     id: RBlockId(1),
                     params: vec![],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Goto(RBlockId(3), vec![ValueId(1)]),
                 },
                 RBlock {
                     id: RBlockId(2),
                     params: vec![],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Goto(RBlockId(3), vec![ValueId(2)]),
                 },
                 RBlock {
                     id: RBlockId(3),
                     params: vec![ValueId(3)],
-                    ops: vec![],
+                    plain_ops: vec![],
                     term: RTerm::Return(None),
                 },
             ],

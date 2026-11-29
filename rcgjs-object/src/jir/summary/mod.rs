@@ -202,15 +202,21 @@ impl ItemClass {
     /// describe is treated as non-scalar.
     pub fn of(body: &Body, types: &TypeTable) -> ItemClass {
         let mut class = ItemClass::empty();
-        match &body.kind {
-            BodyKind::Function => {}
-            BodyKind::Static { .. } => class.insert(Self::STATIC),
-            BodyKind::Vtable { .. } => class.insert(Self::VTABLE),
-        }
+        let (locals, blocks) = match &body.kind {
+            BodyKind::Function { locals, blocks } => (locals.as_slice(), blocks.as_slice()),
+            BodyKind::Static { .. } => {
+                class.insert(Self::STATIC);
+                return class;
+            }
+            BodyKind::Vtable { .. } => {
+                class.insert(Self::VTABLE);
+                return class;
+            }
+        };
 
         let mut calls = false;
         let mut all_scalar = true;
-        for local in &body.locals {
+        for local in locals {
             match types.get(local.ty).map(|descriptor| &descriptor.kind) {
                 Some(
                     TypeKind::Bool
@@ -236,7 +242,7 @@ impl ItemClass {
             }
         }
 
-        for block in &body.blocks {
+        for block in blocks {
             if block.cleanup {
                 class.insert(Self::UNWIND);
             }
@@ -294,7 +300,7 @@ impl ItemClass {
             }
         }
 
-        if matches!(body.kind, BodyKind::Function) && !calls && all_scalar {
+        if !calls && all_scalar {
             class.insert(Self::SCALAR_LEAF);
         }
         class

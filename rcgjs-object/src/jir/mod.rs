@@ -38,7 +38,8 @@ mod tests;
 /// | 21 | v4 Phase 3 typed `Rc<[T]>`/`Arc<[T]>` slice allocation hooks (`RcAllocSlice`, `ArcAllocSlice`). |
 /// | 25 | Seam 5: `CastKind::DynUpcast { slot }` for explicit `dyn` supertrait upcasting and `SourceFactId::{FORWARD, NOT_TRACKED}` explicit caller-location sentinels on `Call::track_caller`. |
 /// | 26 | Root 3: canonical `BoundaryKind` in `TypeMeta` unifying `.d.mts` synthesis and JS↔Rust boundary marshaling (`Box<T>`, `HashSet`, `BTreeSet`, `JsSetEntries`, `JsBTreeSetEntries`, and all host/std boundary types). |
-pub const JIR_SCHEMA: u16 = 26;
+/// | 27 | Stage 3 type-level invariants: `InlineHint` enum on `AbiSignature`, `CallerLocation` enum replacing `SourceFactId` magic sentinels, `BodyKind::Function { locals, blocks }` eliminating illegal empty-CFG states on `Static`/`Vtable`, and generic `AssertMessage<V>`. |
+pub const JIR_SCHEMA: u16 = 27;
 
 use serde::{Deserialize, Serialize};
 
@@ -55,8 +56,12 @@ pub struct JirItem {
 pub use decline::Decline;
 pub use hash::Hash128;
 pub use interns::{BytesId, Interns, SigId, StrId};
-pub use origin::{Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId};
-pub use semantic::{Body, BodyKind, Call, Callee, DefinitionId, DirectItemRef, ItemId, TypeId};
+pub use origin::{
+    CallerLocation, Origin, OriginId, OriginKind, OriginTable, SourceFact, SourceFactId,
+};
+pub use semantic::{
+    Body, BodyKind, Call, Callee, DefinitionId, DirectItemRef, InlineHint, ItemId, TypeId,
+};
 pub use summary::{
     Availability, ItemClass, ItemSummary, PhysicalSummary, PhysicalSummaryValidation, SemanticKey,
 };

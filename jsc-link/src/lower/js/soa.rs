@@ -1375,7 +1375,7 @@ impl<'a> JsCx<'a> {
             if block.term.uses().contains(&result) {
                 return Ok(None);
             }
-            for use_op in &block.ops {
+            for use_op in block.all_ops() {
                 if !use_op.kind.uses().contains(&result) {
                     continue;
                 }

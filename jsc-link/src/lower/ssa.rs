@@ -47,16 +47,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rcgjs_object::index_vec::IndexVec;
+
 use crate::jir::decline::{Decline, LowerDecline, OpClass};
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::origin::{OriginId, OriginTable};
+use crate::jir::origin::{CallerLocation, OriginId, OriginTable};
 use crate::jir::repr::{
-    CellId, Func, FuncBuilder, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
+    CellId, Func, FuncBuilder, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{
-    AggregateKind, AssertMessage, BlockId, Body, BodyKind, BorrowKind, Call, Callee, CastKind,
-    ConstTree, Constant, LocalId, LocalRole, Operand, OperandKind, Place, Projection, Rvalue,
-    StatementKind, TerminateReason, Terminator, TypeId, Unwind,
+    AggregateKind, AssertMessage, BlockId, BlockTable, Body, BodyKind, BorrowKind, Call, Callee,
+    CastKind, ConstTree, Constant, LocalId, LocalRole, LocalTable, Operand, OperandKind, Place,
+    Projection, Rvalue, StatementKind, TerminateReason, Terminator, TypeId, Unwind,
 };
 use crate::jir::types::{EnumRepr, NominalForm, TypeKind, TypeTable};
 use crate::jir::VerifyErrorKind;
@@ -90,24 +92,24 @@ pub fn build_with(
     interns: &Interns,
     fold_runtime_checks: bool,
 ) -> Result<Func, Decline> {
-    if !matches!(body.kind, BodyKind::Function) {
+    let Some((locals, blocks)) = body.as_function() else {
         // Named by what the body IS, so a report groups the two non-function kinds apart: they
         // have their own lowerings (`js::function::lower_static`, `lower_vtable`) and reaching
         // here at all means the caller dispatched wrongly.
         let op = match body.kind {
             BodyKind::Static { .. } => OpClass::Static,
             BodyKind::Vtable { .. } => OpClass::Vtable,
-            BodyKind::Function => OpClass::Other,
+            BodyKind::Function { .. } => OpClass::Other,
         };
         return Err(decline(
             op,
             format!("{} bodies are not functions", body.kind.as_str()),
         ));
-    }
-    if body.blocks.is_empty() {
+    };
+    if blocks.is_empty() {
         return Err(decline(OpClass::Region, "function body has no blocks"));
     }
-    let mut analysis = Analysis::of(body, table, interns);
+    let mut analysis = Analysis::of(body, locals, blocks, table, interns);
     let mut cells: BTreeSet<LocalId> = analysis.cells.clone();
     let mut moves = true;
     // Demotion rounds: the first pass finds any local read where no definition reaches or any
@@ -196,7 +198,7 @@ fn ensure_addressable_cells(
     };
 
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let (root, path) = match &op.kind {
                 OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. } => {
                     (root, path.as_slice())
@@ -210,7 +212,7 @@ fn ensure_addressable_cells(
             };
             match root {
                 Root::Cell(cell) => {
-                    if let Some(def) = func.cells.get(cell.0 as usize) {
+                    if let Some(def) = func.cells.get(*cell) {
                         if !def.boxed && stays_direct_root(def.ty, path) {
                             needs_boxing.insert(*cell);
                         }
@@ -230,7 +232,7 @@ fn ensure_addressable_cells(
     }
 
     for cell in needs_boxing {
-        if let Some(def) = func.cells.get_mut(cell.0 as usize) {
+        if let Some(def) = func.cells.get_mut(cell) {
             def.boxed = true;
         }
     }
@@ -300,8 +302,14 @@ fn leading_field(place: &Place) -> Option<(Option<u32>, u32, TypeId)> {
 }
 
 impl Analysis {
-    fn of(body: &Body, table: &TypeTable, interns: &Interns) -> Analysis {
-        let mut uses = vec![LocalUse::default(); body.locals.len()];
+    fn of(
+        body: &Body,
+        locals: &LocalTable,
+        blocks: &BlockTable,
+        table: &TypeTable,
+        interns: &Interns,
+    ) -> Analysis {
+        let mut uses = vec![LocalUse::default(); locals.len()];
         let mut borrowed_indirect_locals: BTreeSet<LocalId> = BTreeSet::new();
         let mut borrowed_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> = BTreeSet::new();
         let mut written_single_indirect_fields: BTreeSet<(LocalId, Option<u32>, u32)> =
@@ -327,9 +335,9 @@ impl Analysis {
                 }
             }
             if borrow {
-                if names_the_local(place, body, table) {
+                if names_the_local(place, locals, table) {
                     slot.bare_borrowed = true;
-                    if let Some(local) = body.locals.get(place.local.0 as usize) {
+                    if let Some(local) = locals.get(place.local) {
                         if table.is_indirect(local.ty) {
                             borrowed_indirect_locals.insert(place.local);
                         }
@@ -342,7 +350,7 @@ impl Analysis {
                 }
             }
         };
-        for block in &body.blocks {
+        for block in blocks {
             for statement in &block.statements {
                 match &statement.kind {
                     StatementKind::Assign { destination, value } => {
@@ -388,7 +396,7 @@ impl Analysis {
         let identity_preserved_locals: BTreeSet<LocalId> = borrowed_indirect_locals
             .into_iter()
             .filter(|local| {
-                let Some(decl) = body.locals.get(local.0 as usize) else {
+                let Some(decl) = locals.get(*local) else {
                     return false;
                 };
                 uses[local.0 as usize].defs > 1
@@ -411,7 +419,7 @@ impl Analysis {
         // express (`assembly.rs`), so it is storage: a cell, allocated again at each point.
         let assembly = super::assembly::Assembly::of(body, table);
         cells.extend(assembly.locals());
-        for local in &body.locals {
+        for local in locals {
             let use_ = uses[local.id.0 as usize];
             let is_arg = local.role == LocalRole::Argument;
             if use_.bare_borrowed && !table.is_indirect(local.ty) {
@@ -422,7 +430,7 @@ impl Analysis {
             }
         }
         let location_ty = if body.signature.abi.caller_location {
-            location_type(body, table, interns)
+            location_type(blocks, table, interns)
         } else {
             None
         };
@@ -466,8 +474,8 @@ impl Analysis {
 
 /// Whether a place still names its local: every projection on it produces no JavaScript at all
 /// (v1 `uses.rs` `names_the_local`).
-fn names_the_local(place: &Place, body: &Body, table: &TypeTable) -> bool {
-    let Some(local) = body.locals.get(place.local.0 as usize) else {
+fn names_the_local(place: &Place, locals: &LocalTable, table: &TypeTable) -> bool {
+    let Some(local) = locals.get(place.local) else {
         return false;
     };
     let mut ty = local.ty;
@@ -500,8 +508,8 @@ fn names_the_local(place: &Place, body: &Body, table: &TypeTable) -> bool {
 
 /// The type of the trailing caller `Location` parameter: the result type of a `caller_location`
 /// intrinsic in the body, else the one reference-to-`Location` type the table describes.
-fn location_type(body: &Body, table: &TypeTable, interns: &Interns) -> Option<TypeId> {
-    for block in &body.blocks {
+fn location_type(blocks: &BlockTable, table: &TypeTable, interns: &Interns) -> Option<TypeId> {
+    for block in blocks {
         let Terminator::Call(call) = &block.terminator else {
             continue;
         };
@@ -585,6 +593,7 @@ struct Param {
 enum TermShape {
     Goto(u32),
     Invoke {
+        op: Box<Op>,
         normal: u32,
         unwind: u32,
     },
@@ -601,6 +610,8 @@ enum TermShape {
 
 struct Builder<'a> {
     body: &'a Body,
+    locals: &'a LocalTable,
+    blocks: &'a BlockTable,
     origins: Option<&'a OriginTable>,
     table: &'a TypeTable,
     interns: &'a Interns,
@@ -659,14 +670,19 @@ impl<'a> Builder<'a> {
         cells: &BTreeSet<LocalId>,
         (moves, fold): (bool, bool),
     ) -> Result<Self, Decline> {
-        let mut successors: Vec<_> = body
-            .blocks
+        let Some((locals, blocks)) = body.as_function() else {
+            return Err(decline(
+                OpClass::Other,
+                format!("{} bodies are not functions", body.kind.as_str()),
+            ));
+        };
+        let mut successors: Vec<_> = blocks
             .iter()
             .map(|block| block_successors(&block.terminator, fold))
             .collect();
-        let mut normal_blocks = vec![None; body.blocks.len()];
+        let mut normal_blocks = vec![None; blocks.len()];
         let mut normal_sources = Vec::new();
-        for (index, block) in body.blocks.iter().enumerate() {
+        for (index, block) in blocks.iter().enumerate() {
             if let Some(unwind) = cleanup_target(&block.terminator) {
                 let normal = successors.len() as u32;
                 normal_blocks[index] = Some(normal);
@@ -684,8 +700,8 @@ impl<'a> Builder<'a> {
         for _ in 1..n {
             fb.block();
         }
-        let mut kinds = Vec::with_capacity(body.locals.len());
-        for local in &body.locals {
+        let mut kinds = Vec::with_capacity(locals.len());
+        for local in locals {
             if cells.contains(&local.id) {
                 let origin = origins
                     .and_then(|origins| origins.locals.get(local.id.0 as usize).copied())
@@ -698,12 +714,14 @@ impl<'a> Builder<'a> {
         }
         let mut statement_base = Vec::with_capacity(n);
         let mut base = 0;
-        for block in &body.blocks {
+        for block in blocks {
             statement_base.push(base);
             base += block.statements.len();
         }
         Ok(Builder {
             body,
+            locals,
+            blocks,
             origins,
             table,
             interns,
@@ -713,10 +731,10 @@ impl<'a> Builder<'a> {
             moves,
             fold,
             undefined: BTreeSet::new(),
-            current_def: vec![vec![None; n]; body.locals.len()],
+            current_def: vec![vec![None; n]; locals.len()],
             normal_blocks,
             normal_sources,
-            call_results: vec![None; body.blocks.len()],
+            call_results: vec![None; blocks.len()],
             successors,
             order,
             reachable,
@@ -762,7 +780,7 @@ impl<'a> Builder<'a> {
     }
 
     fn local_ty(&self, local: LocalId) -> TypeId {
-        self.body.locals[local.0 as usize].ty
+        self.locals[local].ty
     }
 
     fn rblock(&self) -> RBlockId {
@@ -788,7 +806,7 @@ impl<'a> Builder<'a> {
     }
 
     fn ty_of(&self, v: ValueId) -> TypeId {
-        self.fb.func().values[v.0 as usize].ty
+        self.fb.func().values[v].ty
     }
 
     // -- Braun's algorithm --------------------------------------------------------------------
@@ -1023,7 +1041,7 @@ impl<'a> Builder<'a> {
             .unwrap_or(NO_ORIGIN);
         let spread = self.body.signature.abi.spread;
         let mut param_values: Vec<(LocalId, ValueId)> = Vec::new();
-        for local in &self.body.locals {
+        for local in self.locals {
             if local.role != LocalRole::Argument {
                 continue;
             }
@@ -1104,10 +1122,10 @@ impl<'a> Builder<'a> {
 
     fn fill(&mut self, block: u32) -> Result<(), Decline> {
         self.block = block;
-        if block as usize >= self.body.blocks.len() {
+        if block as usize >= self.blocks.len() {
             return self.fill_normal(block);
         }
-        let data = &self.body.blocks[block as usize];
+        let data = &self.blocks[BlockId(block)];
         for (index, statement) in data.statements.iter().enumerate() {
             self.origin = self.statement_origin(block, index);
             self.statement(&statement.kind)?;
@@ -1122,9 +1140,9 @@ impl<'a> Builder<'a> {
     }
 
     fn fill_normal(&mut self, block: u32) -> Result<(), Decline> {
-        let source = self.normal_sources[block as usize - self.body.blocks.len()];
+        let source = self.normal_sources[block as usize - self.blocks.len()];
         self.origin = self.terminator_origin(source);
-        let terminator = &self.body.blocks[source as usize].terminator;
+        let terminator = &self.blocks[BlockId(source)].terminator;
         let target = match terminator {
             Terminator::Call(call) => {
                 if let Some(value) = self.call_results[source as usize] {
@@ -1885,7 +1903,7 @@ impl<'a> Builder<'a> {
                     types: vec![pointee],
                     fallback: None,
                     args: vec![src, dst, count],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                 });
                 Ok(())
             }
@@ -2075,26 +2093,36 @@ impl<'a> Builder<'a> {
                 if async_drop.is_some() {
                     return Err(decline(OpClass::Drop, "async drop"));
                 }
-                if !matches!(glue, crate::jir::semantic::DropGlue::None) {
+                if let Some(normal) = self.normal_blocks[self.block as usize] {
                     let root = self.root_of(place.local);
                     let path = self.full_path(place);
-                    self.effect(OpKind::Drop {
-                        root,
-                        path,
-                        glue: *glue,
-                    });
-                }
-                match self.normal_blocks[self.block as usize] {
-                    Some(normal) => {
-                        let Unwind::Cleanup(unwind) = unwind else {
-                            unreachable!()
-                        };
-                        TermShape::Invoke {
-                            normal,
-                            unwind: unwind.0,
-                        }
+                    let Unwind::Cleanup(unwind) = unwind else {
+                        unreachable!()
+                    };
+                    TermShape::Invoke {
+                        op: Box::new(Op {
+                            result: None,
+                            origin: self.origin,
+                            kind: OpKind::Drop {
+                                root,
+                                path,
+                                glue: *glue,
+                            },
+                        }),
+                        normal,
+                        unwind: unwind.0,
                     }
-                    None => TermShape::Goto(target.0),
+                } else {
+                    if !matches!(glue, crate::jir::semantic::DropGlue::None) {
+                        let root = self.root_of(place.local);
+                        let path = self.full_path(place);
+                        self.effect(OpKind::Drop {
+                            root,
+                            path,
+                            glue: *glue,
+                        });
+                    }
+                    TermShape::Goto(target.0)
                 }
             }
             Terminator::Assert {
@@ -2107,23 +2135,31 @@ impl<'a> Builder<'a> {
             } => {
                 let cond = self.operand(condition)?;
                 let msg = self.assert_message(message)?;
-                self.effect(OpKind::Assert {
+                let kind = OpKind::Assert {
                     cond,
                     expected: *expected,
                     msg,
                     track_caller: *track_caller,
-                });
+                };
                 match self.normal_blocks[self.block as usize] {
                     Some(normal) => {
                         let Unwind::Cleanup(unwind) = unwind else {
                             unreachable!()
                         };
                         TermShape::Invoke {
+                            op: Box::new(Op {
+                                result: None,
+                                origin: self.origin,
+                                kind,
+                            }),
                             normal,
                             unwind: unwind.0,
                         }
                     }
-                    None => TermShape::Goto(target.0),
+                    None => {
+                        self.effect(kind);
+                        TermShape::Goto(target.0)
+                    }
                 }
             }
         })
@@ -2207,16 +2243,22 @@ impl<'a> Builder<'a> {
             },
         };
         if let Some(normal) = self.normal_blocks[self.block as usize] {
-            if produces {
-                let value = self.op(kind, dest_ty);
+            let result = if produces {
+                let value = self.fb.value(dest_ty, self.origin);
                 self.call_results[self.block as usize] = Some(value);
+                Some(value)
             } else {
-                self.effect(kind);
-            }
+                None
+            };
             let Unwind::Cleanup(unwind) = call.unwind else {
                 unreachable!()
             };
             return Ok(TermShape::Invoke {
+                op: Box::new(Op {
+                    result,
+                    origin: self.origin,
+                    kind,
+                }),
                 normal,
                 unwind: unwind.0,
             });
@@ -2255,7 +2297,7 @@ impl<'a> Builder<'a> {
             if !self.reachable[block as usize] {
                 continue;
             }
-            let params: Vec<ValueId> = self.fb.func().blocks[block as usize].params.clone();
+            let params: Vec<ValueId> = self.fb.func().blocks[RBlockId(block)].params.clone();
             let kept: Vec<ValueId> = params
                 .iter()
                 .copied()
@@ -2303,14 +2345,14 @@ impl<'a> Builder<'a> {
             .collect();
         let terms = std::mem::take(&mut self.terms);
         let local_of_value = std::mem::take(&mut self.local_of_value);
-        let local_origins: Vec<OriginId> = (0..self.body.locals.len())
+        let local_origins: Vec<OriginId> = (0..self.locals.len())
             .map(|index| self.local_origin(LocalId(index as u32)))
             .collect();
         let mut func = self.fb.finish();
         // A value that defines a MIR local carries the local's origin, whose `local_name` is
         // what the value is named after.
         for (value, local) in local_of_value {
-            if let Some(def) = func.values.get_mut(value.0 as usize) {
+            if let Some(def) = func.values.get_mut(value) {
                 if let Some(origin) = local_origins.get(local.0 as usize) {
                     def.origin = *origin;
                 }
@@ -2318,7 +2360,7 @@ impl<'a> Builder<'a> {
         }
         for block in &mut func.blocks {
             block.params.retain(|param| !removed.contains(param));
-            for op in &mut block.ops {
+            for op in &mut block.plain_ops {
                 op.kind.visit_values_mut(|v| *v = resolve(*v));
             }
         }
@@ -2332,10 +2374,18 @@ impl<'a> Builder<'a> {
             };
             let term = match shape {
                 TermShape::Goto(target) => RTerm::Goto(RBlockId(target), args(target)),
-                TermShape::Invoke { normal, unwind } => RTerm::Invoke {
-                    normal: (RBlockId(normal), args(normal)),
-                    unwind: (RBlockId(unwind), args(unwind)),
-                },
+                TermShape::Invoke {
+                    mut op,
+                    normal,
+                    unwind,
+                } => {
+                    op.kind.visit_values_mut(|v| *v = resolve(*v));
+                    RTerm::Invoke {
+                        op,
+                        normal: (RBlockId(normal), args(normal)),
+                        unwind: (RBlockId(unwind), args(unwind)),
+                    }
+                }
                 TermShape::Switch {
                     scrut,
                     scrut_ty,
@@ -2354,7 +2404,7 @@ impl<'a> Builder<'a> {
                 TermShape::Unreachable => RTerm::Unreachable,
                 TermShape::Throw => RTerm::Throw(None),
             };
-            func.blocks[index].term = term;
+            func.blocks[RBlockId(block)].term = term;
         }
         // A removed parameter is referenced by nothing now and defined by nothing either, which
         // the verifier rejects: compact it out of the value table.
@@ -2373,13 +2423,12 @@ pub(crate) fn compact_values(func: &mut Func, dead: &BTreeSet<ValueId>) {
         return;
     }
     let mut map: Vec<Option<ValueId>> = Vec::with_capacity(func.values.len());
-    let mut values = Vec::with_capacity(func.values.len());
-    for (index, def) in func.values.iter().enumerate() {
-        if dead.contains(&ValueId(index as u32)) {
+    let mut values = IndexVec::with_capacity(func.values.len());
+    for (v, def) in func.values.iter_enumerated() {
+        if dead.contains(&v) {
             map.push(None);
         } else {
-            map.push(Some(ValueId(values.len() as u32)));
-            values.push(*def);
+            map.push(Some(values.push(*def)));
         }
     }
     let renumber = |v: ValueId| -> ValueId { map[v.0 as usize].unwrap_or(v) };
@@ -2387,7 +2436,7 @@ pub(crate) fn compact_values(func: &mut Func, dead: &BTreeSet<ValueId>) {
     func.params = func.params.iter().map(|v| renumber(*v)).collect();
     for block in &mut func.blocks {
         block.params = block.params.iter().map(|v| renumber(*v)).collect();
-        for op in &mut block.ops {
+        for op in block.all_ops_mut() {
             if let Some(result) = op.result.as_mut() {
                 *result = renumber(*result);
             }
@@ -3019,7 +3068,7 @@ pub(crate) mod check {
         // A `SetDiscriminant` through a pointer relies on the baseline carrier's aliasing
         // `Deref` (`ssa.rs::set_discriminant`), which the JIR-R interpreter's value semantics do
         // not model.
-        if body.blocks.iter().any(|block| {
+        if body.function_blocks().iter().any(|block| {
             block.statements.iter().any(|statement| {
                 matches!(
                     &statement.kind,
@@ -3032,7 +3081,7 @@ pub(crate) mod check {
         }
         // A host marker call reads its arguments at lowering time (`ssa.rs`, consumed
         // arguments): the two sides pass them differently on purpose.
-        if body.blocks.iter().any(|block| {
+        if body.function_blocks().iter().any(|block| {
             matches!(&block.terminator, crate::jir::semantic::Terminator::Call(call) if call.host.is_some())
         }) {
             return Verdict::Skipped("host marker call".to_owned());
@@ -3081,7 +3130,7 @@ pub(crate) mod check {
         // A spread tuple arrives at the function as its elements.
         if let Some(spread) = body.signature.abi.spread {
             let position = body
-                .locals
+                .function_locals()
                 .iter()
                 .filter(|local| local.role == LocalRole::Argument)
                 .position(|local| local.id == spread.local);
@@ -3122,8 +3171,8 @@ mod tests {
     use super::check::{argument_sets, compare, Verdict};
     use super::*;
     use crate::jir::semantic::{
-        AbiSignature, BasicBlock, BinaryOp, BodySemantic, DirectItemRef, DropGlue, Local,
-        Signature, Statement, Unwind,
+        AbiSignature, BasicBlock, BinaryOp, BodySemantic, DirectItemRef, DropGlue, InlineHint,
+        Local, Signature, Statement, Unwind,
     };
     use crate::jir::types::*;
     use crate::lower::fuse;
@@ -3338,9 +3387,7 @@ mod tests {
                 parameters: arguments.len() as u16,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
-                inline_hint: false,
-                inline_always: false,
+                inline: InlineHint::None,
             },
             arguments,
             result,
@@ -3421,11 +3468,12 @@ mod tests {
                 },
                 instantiation: 1,
             },
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: IndexVec::from(locals),
+                blocks: IndexVec::from(blocks),
+            },
             semantic: BodySemantic::Ordinary,
             signature: signature_of,
-            locals,
-            blocks,
         }
     }
 
@@ -3493,7 +3541,7 @@ mod tests {
         let mut faulty = original.clone();
         let mut removed = 0;
         for block in &mut faulty.blocks {
-            block.ops.retain(|op| {
+            block.plain_ops.retain(|op| {
                 if matches!(op.kind, OpKind::StoreThrough { .. }) {
                     removed += 1;
                     false
@@ -3587,7 +3635,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![arg],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -3615,13 +3663,13 @@ mod tests {
         };
         assert_eq!(compare(&original), Verdict::Agree);
         let mut omitted = original.clone();
-        omitted.blocks[0].ops.remove(0);
+        omitted.blocks[RBlockId(0)].plain_ops.remove(0);
         let mut duplicated = original.clone();
-        duplicated.blocks[0]
-            .ops
-            .insert(0, original.blocks[0].ops[0].clone());
+        duplicated.blocks[RBlockId(0)]
+            .plain_ops
+            .insert(0, original.blocks[RBlockId(0)].plain_ops[0].clone());
         let mut reversed = original.clone();
-        reversed.blocks[0].ops.swap(0, 1);
+        reversed.blocks[RBlockId(0)].plain_ops.swap(0, 1);
         for faulty in &[omitted, duplicated, reversed] {
             faulty.verify(&interns.types).unwrap();
             assert!(matches!(compare(faulty), Verdict::Mismatch(_)));
@@ -3694,11 +3742,15 @@ mod tests {
         let interns = world(true);
         let (func, plan) = check(&interns, &sum_body());
         // The header carries `i` and `acc` as parameters; the entry and the latch pass them.
-        assert_eq!(func.blocks[1].params.len(), 2);
+        assert_eq!(func.blocks[RBlockId(1)].params.len(), 2);
         assert!(plan.copies.contains_key(&(RBlockId(0), RBlockId(1))));
         assert!(plan.copies.contains_key(&(RBlockId(2), RBlockId(1))));
         // The condition is inline into the switch; the increments are inline into the copies.
-        let cond = func.blocks[1].ops.last().and_then(|op| op.result).unwrap();
+        let cond = func.blocks[RBlockId(1)]
+            .plain_ops
+            .last()
+            .and_then(|op| op.result)
+            .unwrap();
         assert!(plan.inline.contains(&cond));
         assert!(func.cells.is_empty());
     }
@@ -3747,8 +3799,11 @@ mod tests {
     fn a_merge_becomes_one_block_parameter() {
         let interns = world(true);
         let (func, _) = check(&interns, &abs_body());
-        assert_eq!(func.blocks[3].params.len(), 1);
-        assert!(matches!(func.blocks[3].term, RTerm::Return(Some(_))));
+        assert_eq!(func.blocks[RBlockId(3)].params.len(), 1);
+        assert!(matches!(
+            func.blocks[RBlockId(3)].term,
+            RTerm::Return(Some(_))
+        ));
     }
 
     /// `fn f(a: i32) -> i32 { let mut p = Point { x: 1, y: 2 }; p.x = a; p.x + p.y }`
@@ -3796,8 +3851,8 @@ mod tests {
     fn a_field_write_mutates_the_reaching_value() {
         let interns = world(true);
         let (func, _) = check(&interns, &field_write_body());
-        assert!(func.blocks[0]
-            .ops
+        assert!(func.blocks[RBlockId(0)]
+            .plain_ops
             .iter()
             .any(|op| matches!(op.kind, OpKind::SetField { .. })));
         assert!(func.cells.is_empty());
@@ -3832,8 +3887,8 @@ mod tests {
         let interns = world(true);
         let (func, _) = check(&interns, &transparent_write_body());
         let a = func.params[0];
-        let written: Vec<ValueId> = func.blocks[0]
-            .ops
+        let written: Vec<ValueId> = func.blocks[RBlockId(0)]
+            .plain_ops
             .iter()
             .filter_map(|op| match op.kind {
                 OpKind::SetField { base, .. } => Some(base),
@@ -3880,7 +3935,7 @@ mod tests {
                 },
                 target: BlockId(1),
                 unwind: Unwind::Continue,
-                track_caller: None,
+                track_caller: CallerLocation::None,
             },
         );
         let read = block(
@@ -3905,8 +3960,8 @@ mod tests {
     fn an_element_read_is_a_view_and_a_deref() {
         let interns = world(true);
         let (func, plan) = check(&interns, &slice_body());
-        let view = func.blocks[1]
-            .ops
+        let view = func.blocks[RBlockId(1)]
+            .plain_ops
             .iter()
             .find(|op| matches!(op.kind, OpKind::BorrowView { .. }))
             .expect("a view");
@@ -3921,8 +3976,8 @@ mod tests {
         let mut interns = world(false);
         interns.intern_type(reference(REF_SLICE, SLICE, PointerForm::FatSlice));
         let (func, _) = check(&interns, &slice_body());
-        let view = func.blocks[1]
-            .ops
+        let view = func.blocks[RBlockId(1)]
+            .plain_ops
             .iter()
             .find(|op| matches!(op.kind, OpKind::BorrowView { .. }))
             .expect("a view");
@@ -3964,14 +4019,14 @@ mod tests {
         let interns = world(true);
         let (func, plan) = check(&interns, &boxed_body());
         assert_eq!(func.cells.len(), 1);
-        assert!(func.cells[0].boxed);
+        assert!(func.cells[CellId(0)].boxed);
         // Without origins the cell cannot be told apart from the parameter's own, and the
         // parameter is read nowhere else: the cell shares its name (`a = [a]`).
         assert_eq!(plan.param_cells.get(&CellId(0)), Some(&func.params[0]));
         assert_eq!(plan.cell_names[&CellId(0)], plan.names[&func.params[0]]);
         // The write through the reference is a `StoreThrough` on the borrowed cell.
-        assert!(func.blocks[0]
-            .ops
+        assert!(func.blocks[RBlockId(0)]
+            .plain_ops
             .iter()
             .any(|op| matches!(op.kind, OpKind::StoreThrough { .. })));
     }
@@ -4059,8 +4114,8 @@ mod tests {
         let interns = world(true);
         let (func, _) = check(&interns, &drop_flag_body());
         assert_eq!(func.cells.len(), 1);
-        assert!(!func.cells[0].boxed);
-        assert!(func.blocks[3].ops.iter().any(|op| matches!(
+        assert!(!func.cells[CellId(0)].boxed);
+        assert!(func.blocks[RBlockId(3)].plain_ops.iter().any(|op| matches!(
             op.kind,
             OpKind::Drop {
                 root: Root::Cell(_),
@@ -4116,7 +4171,7 @@ mod tests {
     fn a_discriminant_only_switched_on_reads_the_tag() {
         let interns = world(true);
         let (func, plan) = check(&interns, &option_body());
-        let discr = func.blocks[0].ops[0].result.unwrap();
+        let discr = func.blocks[RBlockId(0)].plain_ops[0].result.unwrap();
         assert!(plan.tag_values.contains(&discr));
         assert!(matches!(
             plan.scrutinees[&RBlockId(0)],
@@ -4136,8 +4191,6 @@ mod tests {
             init: ConstTree::Unit,
             mutable: false,
         };
-        static_body.locals.clear();
-        static_body.blocks.clear();
         assert!(build(&static_body, None, &interns.types, &interns).is_err());
     }
 
@@ -4168,7 +4221,7 @@ mod tests {
         );
         let body = body(signature(vec![REF_POINT], I32), locals, vec![entry]);
         let (func, plan) = check(&interns, &body);
-        let RTerm::Return(Some(returned)) = func.blocks[0].term else {
+        let RTerm::Return(Some(returned)) = func.blocks[RBlockId(0)].term else {
             panic!("returns a value");
         };
         assert!(!plan.inline.contains(&returned));
@@ -4212,7 +4265,7 @@ mod tests {
                 destination: place(3, vec![], UNIT),
                 target: Some(BlockId(1)),
                 unwind: Unwind::Continue,
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 host: None,
             }),
         );
@@ -4224,7 +4277,7 @@ mod tests {
         let func = build(&body, None, &interns.types, &interns).expect("builds");
         func.verify(&interns.types).expect("verifies");
         let plan = fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-        let RTerm::Return(Some(returned)) = func.blocks[1].term else {
+        let RTerm::Return(Some(returned)) = func.blocks[RBlockId(1)].term else {
             panic!("returns a value");
         };
         assert!(!plan.inline.contains(&returned));
@@ -4274,11 +4327,20 @@ mod tests {
         );
         let folded = build_with(&body, None, &interns.types, &interns, true).expect("builds");
         folded.verify(&interns.types).expect("verifies");
-        assert!(matches!(folded.blocks[0].term, RTerm::Goto(RBlockId(2), _)));
-        assert!(folded.blocks[1].ops.is_empty());
-        assert!(matches!(folded.blocks[1].term, RTerm::Unreachable));
+        assert!(matches!(
+            folded.blocks[RBlockId(0)].term,
+            RTerm::Goto(RBlockId(2), _)
+        ));
+        assert!(folded.blocks[RBlockId(1)].plain_ops.is_empty());
+        assert!(matches!(
+            folded.blocks[RBlockId(1)].term,
+            RTerm::Unreachable
+        ));
         let (unfolded, _) = check(&interns, &body);
-        assert!(matches!(unfolded.blocks[0].term, RTerm::Switch { .. }));
+        assert!(matches!(
+            unfolded.blocks[RBlockId(0)].term,
+            RTerm::Switch { .. }
+        ));
         for set in &argument_sets(&[I32], &interns.types).unwrap() {
             assert_eq!(
                 compare(
@@ -4330,7 +4392,7 @@ mod tests {
                 destination: place(2, vec![], I32),
                 target: Some(BlockId(1)),
                 unwind: Unwind::Continue,
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 host: None,
             }),
         );
@@ -4351,8 +4413,8 @@ mod tests {
         // The call's result is defined at the end of the entry and used in the next block, a
         // straight-line chain: inline, as v1's queue carried it into the next statement.
         let plan = fuse::plan(&func, None, &interns.types, &interns, &Opts::default());
-        let call = func.blocks[0]
-            .ops
+        let call = func.blocks[RBlockId(0)]
+            .plain_ops
             .iter()
             .find(|op| matches!(op.kind, OpKind::Call { .. }))
             .and_then(|op| op.result)
@@ -4545,7 +4607,7 @@ mod fixtures {
             let Ok(Some((body, origins))) = object.decode_verified(item) else {
                 continue;
             };
-            if !matches!(body.kind, BodyKind::Function) {
+            if !matches!(body.kind, BodyKind::Function { .. }) {
                 continue;
             }
             let link_name = interns
@@ -4588,7 +4650,7 @@ mod fixtures {
                     if std::env::var("RCGJS_SSA_VERBOSE").is_ok() {
                         eprintln!("declined {label} {name}: {detail}");
                         if detail.contains("takes the address") {
-                            for block in &body.blocks {
+                            for block in body.function_blocks() {
                                 for statement in &block.statements {
                                     if let crate::jir::semantic::StatementKind::Assign {
                                         destination,

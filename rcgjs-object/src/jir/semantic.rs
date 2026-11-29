@@ -14,8 +14,10 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::index_vec::IndexVec;
+
 use super::interns::{BytesId, StrId};
-use super::origin::SourceFactId;
+use super::origin::CallerLocation;
 pub use super::types::TypeId;
 use super::types::{TypeKind, TypeTable};
 
@@ -51,16 +53,23 @@ pub struct Body {
     pub kind: BodyKind,
     pub semantic: BodySemantic,
     pub signature: Signature,
-    /// Indexed by [`LocalId`]. Empty for statics and vtables.
-    pub locals: Vec<Local>,
-    /// Indexed by [`BlockId`]. Empty for statics and vtables.
-    pub blocks: Vec<BasicBlock>,
 }
+
+/// Dense table of JIR-S locals indexed by [`LocalId`].
+pub type LocalTable = IndexVec<LocalId, Local>;
+
+/// Dense table of JIR-S basic blocks indexed by [`BlockId`].
+pub type BlockTable = IndexVec<BlockId, BasicBlock>;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum BodyKind {
     /// Append-only: postcard serializes this enum by index.
-    Function,
+    Function {
+        /// Indexed by [`LocalId`].
+        locals: LocalTable,
+        /// Indexed by [`BlockId`].
+        blocks: BlockTable,
+    },
     /// A `static` with its evaluated initializer decoded into a constant tree (v1 kept the
     /// initializer in the printed JavaScript only). `signature.result` is the static's type.
     Static { init: ConstTree, mutable: bool },
@@ -78,10 +87,14 @@ pub enum BodyKind {
 impl BodyKind {
     pub fn as_str(&self) -> &'static str {
         match self {
-            Self::Function => "function",
+            Self::Function { .. } => "function",
             Self::Static { .. } => "static",
             Self::Vtable { .. } => "vtable",
         }
+    }
+
+    pub fn is_function(&self) -> bool {
+        matches!(self, Self::Function { .. })
     }
 }
 
@@ -113,6 +126,40 @@ pub struct Signature {
     pub abi: AbiSignature,
 }
 
+/// Rust `#[inline(...)]` attribute carried on a function's [`AbiSignature`].
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+pub enum InlineHint {
+    /// Append-only: postcard serializes this enum by index.
+    #[default]
+    None,
+    /// `#[inline(never)]`.
+    Never,
+    /// `#[inline]`.
+    Hint,
+    /// `#[inline(always)]` or `#[rustc_force_inline]`.
+    Always,
+}
+
+impl InlineHint {
+    pub const fn is_never(self) -> bool {
+        matches!(self, Self::Never)
+    }
+
+    pub const fn is_hint(self) -> bool {
+        matches!(self, Self::Hint)
+    }
+
+    pub const fn is_always(self) -> bool {
+        matches!(self, Self::Always)
+    }
+
+    pub const fn wants_inline(self) -> bool {
+        matches!(self, Self::Hint | Self::Always)
+    }
+}
+
 /// The JavaScript parameter shape MIR lowering gives this Rust body.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AbiSignature {
@@ -122,12 +169,8 @@ pub struct AbiSignature {
     pub spread: Option<SpreadArgument>,
     /// Whether the body takes a trailing caller `Location` (`#[track_caller]`).
     pub caller_location: bool,
-    /// Whether Rust marked the item `#[inline(never)]`.
-    pub inline_never: bool,
-    /// Whether Rust marked the item `#[inline]`.
-    pub inline_hint: bool,
-    /// Whether Rust marked the item `#[inline(always)]` (or `#[rustc_force_inline]`).
-    pub inline_always: bool,
+    /// Rust `#[inline(...)]` hint on this item.
+    pub inline: InlineHint,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -553,14 +596,56 @@ impl StandardOperation {
 }
 
 impl Body {
+    /// Returns `(&locals, &blocks)` if this body is a function, or `None` for statics/vtables.
+    pub fn as_function(&self) -> Option<(&LocalTable, &BlockTable)> {
+        match &self.kind {
+            BodyKind::Function { locals, blocks } => Some((locals, blocks)),
+            BodyKind::Static { .. } | BodyKind::Vtable { .. } => None,
+        }
+    }
+
+    /// Returns `(&mut locals, &mut blocks)` if this body is a function.
+    pub fn as_function_mut(&mut self) -> Option<(&mut LocalTable, &mut BlockTable)> {
+        match &mut self.kind {
+            BodyKind::Function { locals, blocks } => Some((locals, blocks)),
+            BodyKind::Static { .. } | BodyKind::Vtable { .. } => None,
+        }
+    }
+
+    /// Returns the function's locals slice, or an empty slice for statics/vtables.
+    pub fn function_locals(&self) -> &[Local] {
+        match &self.kind {
+            BodyKind::Function { locals, .. } => locals.as_slice(),
+            BodyKind::Static { .. } | BodyKind::Vtable { .. } => &[],
+        }
+    }
+
+    /// Returns the function's basic blocks slice, or an empty slice for statics/vtables.
+    pub fn function_blocks(&self) -> &[BasicBlock] {
+        match &self.kind {
+            BodyKind::Function { blocks, .. } => blocks.as_slice(),
+            BodyKind::Static { .. } | BodyKind::Vtable { .. } => &[],
+        }
+    }
+
+    /// Returns a mutable reference to the function's basic blocks, if this body is a function.
+    pub fn function_blocks_mut(&mut self) -> Option<&mut BlockTable> {
+        match &mut self.kind {
+            BodyKind::Function { blocks, .. } => Some(blocks),
+            BodyKind::Static { .. } | BodyKind::Vtable { .. } => None,
+        }
+    }
+
     /// Turns every `str` call-site identity back into an ordinary call: what the link step does
     /// unless it holds `str` as byte strings, so every other mode sees the bodies it always saw.
     pub fn forget_str_calls(&mut self) {
-        for block in &mut self.blocks {
-            if let Terminator::Call(call) = &mut block.terminator {
-                if matches!(call.semantic, CallSemantic::Standard(operation) if operation.is_str())
-                {
-                    call.semantic = CallSemantic::Ordinary;
+        if let Some(blocks) = self.function_blocks_mut() {
+            for block in blocks {
+                if let Terminator::Call(call) = &mut block.terminator {
+                    if matches!(call.semantic, CallSemantic::Standard(operation) if operation.is_str())
+                    {
+                        call.semantic = CallSemantic::Ordinary;
+                    }
                 }
             }
         }
@@ -970,9 +1055,8 @@ pub enum Terminator {
         target: BlockId,
         unwind: Unwind,
         /// Resolved caller location when this assert came from a MIR-inlined `#[track_caller]`
-        /// body or sits inside a non-`#[track_caller]` body; `None` forwards the enclosing `$loc`
-        /// parameter (or falls back to the terminator origin for legacy/synthetic bodies).
-        track_caller: Option<SourceFactId>,
+        /// body or sits inside a non-`#[track_caller]` body.
+        track_caller: CallerLocation,
     },
     UnwindResume,
     UnwindTerminate(TerminateReason),
@@ -995,17 +1079,16 @@ pub struct Call {
     pub destination: Place,
     pub target: Option<BlockId>,
     pub unwind: Unwind,
-    /// `Some(location)` when the callee is `#[track_caller]`: the caller `Location` this call
-    /// passes as its trailing argument (the call's own span, or the enclosing body's incoming
-    /// location when that body is itself `#[track_caller]` — the encoder resolves which; a
-    /// `Some` here is always a concrete fact to spell as a `Location` constant, and a
-    /// `#[track_caller]` body forwarding its own parameter records `None` and
-    /// `AbiSignature::caller_location`). The fact is the outermost macro expansion of the call's
-    /// `fn_span`, with `col` the 0-based display column: the `Location` value's `col` field is
-    /// `col + 1`, its `line` the fact's line, its `file` the fact's file. The encoder also
-    /// describes the `panic_location` lang item's reference type in the type table whenever it
-    /// records a `Some`, so the consumer can spell the value's field keys.
-    pub track_caller: Option<SourceFactId>,
+    /// How this call supplies a `#[track_caller]` caller `Location` as its trailing argument.
+    ///
+    /// [`CallerLocation::Site`] carries the concrete call-site fact (outermost macro expansion of
+    /// the call's `fn_span`, with `col` the 0-based display column: `Location.col` is `col + 1`,
+    /// `line` is the fact's line, `file` is the fact's file). [`CallerLocation::Forward`] forwards
+    /// an enclosing `#[track_caller]` body's incoming `$loc`. [`CallerLocation::NotTracked`]
+    /// certifies the callee does not take a caller location. The encoder describes the
+    /// `panic_location` lang item's reference type in the type table whenever it records a
+    /// [`CallerLocation::Site`], so the consumer can spell the value's field keys.
+    pub track_caller: CallerLocation,
     /// The host-side payload of a call the JavaScript lowering intercepts instead of emitting a
     /// call to the callee's body (`CallSemantic::{Host, RawJavaScript, ViewAbi}` and the
     /// `rcgjs.map.*`/`rcgjs.host.*` markers). `None` for an ordinary Rust call.
@@ -1187,30 +1270,126 @@ pub enum TerminateReason {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum AssertMessage {
+pub enum AssertMessage<V = Operand> {
     /// Append-only: postcard serializes this enum by index.
     BoundsCheck {
-        length: Operand,
-        index: Operand,
+        length: V,
+        index: V,
     },
     Overflow {
         op: BinaryOp,
-        left: Operand,
-        right: Operand,
+        left: V,
+        right: V,
     },
-    OverflowNeg(Operand),
-    DivisionByZero(Operand),
-    RemainderByZero(Operand),
+    OverflowNeg(V),
+    DivisionByZero(V),
+    RemainderByZero(V),
     ResumedAfterReturn(CoroutineKind),
     ResumedAfterPanic(CoroutineKind),
     ResumedAfterDrop(CoroutineKind),
     MisalignedPointer {
-        required: Operand,
-        found: Operand,
+        required: V,
+        found: V,
     },
     NullPointer,
     NullReference,
-    InvalidEnum(Operand),
+    InvalidEnum(V),
+}
+
+impl<V> AssertMessage<V> {
+    /// Invokes `f` with a shared reference to every operand read by this assertion message.
+    pub fn for_each_operand(&self, mut f: impl FnMut(&V)) {
+        match self {
+            Self::BoundsCheck {
+                length: a,
+                index: b,
+            }
+            | Self::Overflow {
+                left: a, right: b, ..
+            }
+            | Self::MisalignedPointer {
+                required: a,
+                found: b,
+            } => {
+                f(a);
+                f(b);
+            }
+            Self::OverflowNeg(v)
+            | Self::DivisionByZero(v)
+            | Self::RemainderByZero(v)
+            | Self::InvalidEnum(v) => f(v),
+            Self::ResumedAfterReturn(_)
+            | Self::ResumedAfterPanic(_)
+            | Self::ResumedAfterDrop(_)
+            | Self::NullPointer
+            | Self::NullReference => {}
+        }
+    }
+
+    /// Invokes `f` with a copy of every operand read by this assertion message.
+    pub fn for_each_use(&self, mut f: impl FnMut(V))
+    where
+        V: Copy,
+    {
+        self.for_each_operand(|v| f(*v));
+    }
+
+    /// Mutably visits every operand read by this assertion message.
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut V)) {
+        match self {
+            Self::BoundsCheck {
+                length: a,
+                index: b,
+            }
+            | Self::Overflow {
+                left: a, right: b, ..
+            }
+            | Self::MisalignedPointer {
+                required: a,
+                found: b,
+            } => {
+                f(a);
+                f(b);
+            }
+            Self::OverflowNeg(v)
+            | Self::DivisionByZero(v)
+            | Self::RemainderByZero(v)
+            | Self::InvalidEnum(v) => f(v),
+            Self::ResumedAfterReturn(_)
+            | Self::ResumedAfterPanic(_)
+            | Self::ResumedAfterDrop(_)
+            | Self::NullPointer
+            | Self::NullReference => {}
+        }
+    }
+
+    /// Maps every operand using `f`.
+    pub fn map_operands<U>(self, mut f: impl FnMut(V) -> U) -> AssertMessage<U> {
+        match self {
+            Self::BoundsCheck { length, index } => AssertMessage::BoundsCheck {
+                length: f(length),
+                index: f(index),
+            },
+            Self::Overflow { op, left, right } => AssertMessage::Overflow {
+                op,
+                left: f(left),
+                right: f(right),
+            },
+            Self::OverflowNeg(v) => AssertMessage::OverflowNeg(f(v)),
+            Self::DivisionByZero(v) => AssertMessage::DivisionByZero(f(v)),
+            Self::RemainderByZero(v) => AssertMessage::RemainderByZero(f(v)),
+            Self::ResumedAfterReturn(k) => AssertMessage::ResumedAfterReturn(k),
+            Self::ResumedAfterPanic(k) => AssertMessage::ResumedAfterPanic(k),
+            Self::ResumedAfterDrop(k) => AssertMessage::ResumedAfterDrop(k),
+            Self::MisalignedPointer { required, found } => AssertMessage::MisalignedPointer {
+                required: f(required),
+                found: f(found),
+            },
+            Self::NullPointer => AssertMessage::NullPointer,
+            Self::NullReference => AssertMessage::NullReference,
+            Self::InvalidEnum(v) => AssertMessage::InvalidEnum(f(v)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1244,7 +1423,7 @@ pub enum CoroutineSource {
 impl Body {
     /// Every statement in block-major order, the order `OriginTable::statements` uses.
     pub fn statements(&self) -> impl Iterator<Item = (BlockId, usize, &Statement)> + '_ {
-        self.blocks.iter().flat_map(|block| {
+        self.function_blocks().iter().flat_map(|block| {
             block
                 .statements
                 .iter()
@@ -1255,6 +1434,9 @@ impl Body {
 
     /// The number of statements across all blocks.
     pub fn statement_count(&self) -> usize {
-        self.blocks.iter().map(|block| block.statements.len()).sum()
+        self.function_blocks()
+            .iter()
+            .map(|block| block.statements.len())
+            .sum()
     }
 }

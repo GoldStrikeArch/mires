@@ -250,7 +250,7 @@ impl<'a> Planner<'a> {
                     *slot = Some(Def::Param(block.id));
                 }
             }
-            for (index, op) in block.ops.iter().enumerate() {
+            for (index, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
                     if let Some(slot) = self.defs.get_mut(result.0 as usize) {
                         *slot = Some(Def::Op(block.id, index));
@@ -278,9 +278,10 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
+            let op_count = block.op_count();
             let terminator = Use {
                 block: block.id,
-                position: block.ops.len(),
+                position: op_count,
                 conditional: false,
                 edge: None,
             };
@@ -290,7 +291,7 @@ impl<'a> Planner<'a> {
                         self.add_use(
                             *v,
                             Use {
-                                position: block.ops.len() + 1,
+                                position: op_count + 1,
                                 edge: Some(*target),
                                 ..terminator
                             },
@@ -320,7 +321,7 @@ impl<'a> Planner<'a> {
                             self.add_use(
                                 *v,
                                 Use {
-                                    position: block.ops.len() + 1,
+                                    position: op_count + 1,
                                     edge: Some(target),
                                     ..terminator
                                 },
@@ -328,13 +329,13 @@ impl<'a> Planner<'a> {
                         }
                     }
                 }
-                RTerm::Invoke { normal, unwind } => {
+                RTerm::Invoke { normal, unwind, .. } => {
                     for (target, args) in [normal, unwind] {
                         for v in args {
                             self.add_use(
                                 *v,
                                 Use {
-                                    position: block.ops.len() + 1,
+                                    position: op_count + 1,
                                     edge: Some(*target),
                                     ..terminator
                                 },
@@ -383,14 +384,12 @@ impl<'a> Planner<'a> {
                 }
                 let carried = self.preds[block.id.0 as usize].iter().any(|&pred_id| {
                     doms.dominates(block.id, pred_id)
-                        && self.func.blocks[pred_id.0 as usize]
-                            .term
-                            .edges()
-                            .into_iter()
-                            .any(|(target, args)| {
+                        && self.func.blocks[pred_id].term.edges().into_iter().any(
+                            |(target, args)| {
                                 target == block.id
                                     && args.get(position).is_some_and(|arg| *arg != *param)
-                            })
+                            },
+                        )
                 });
                 if carried && candidates.insert(*param) {
                     headers.insert(block.id);
@@ -426,7 +425,7 @@ impl<'a> Planner<'a> {
             if !loop_blocks.contains(&block.id) {
                 continue;
             }
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(result) = op
                     .result
                     .filter(|result| is_slice(*result))
@@ -456,22 +455,20 @@ impl<'a> Planner<'a> {
         };
         while let Some(value) = work.pop() {
             for use_ in &self.uses[value.0 as usize] {
-                let block = &self.func.blocks[use_.block.0 as usize];
+                let block = &self.func.blocks[use_.block];
                 if let Some(target) = use_.edge {
                     for (edge_target, args) in block.term.edges() {
                         if edge_target != target {
                             continue;
                         }
-                        for (param, arg) in
-                            self.func.blocks[target.0 as usize].params.iter().zip(args)
-                        {
+                        for (param, arg) in self.func.blocks[target].params.iter().zip(args) {
                             if *arg == value && is_slice(*param) && candidates.insert(*param) {
                                 work.push(*param);
                             }
                         }
                     }
                 } else if loop_blocks.contains(&use_.block) {
-                    if let Some(op) = block.ops.get(use_.position) {
+                    if let Some(op) = block.op(use_.position) {
                         if let Some(result) = op.result.filter(|result| is_slice(*result)) {
                             if related_source(&op.kind) == Some(value) && candidates.insert(result)
                             {
@@ -483,25 +480,24 @@ impl<'a> Planner<'a> {
             }
             match self.defs[value.0 as usize] {
                 Some(Def::Op(def_block, def_index)) if loop_blocks.contains(&def_block) => {
-                    let op = &self.func.blocks[def_block.0 as usize].ops[def_index];
-                    if is_slice(value) {
-                        if let Some(source) = related_source(&op.kind) {
-                            if candidates.insert(source) {
-                                work.push(source);
+                    if let Some(op) = self.func.blocks[def_block].op(def_index) {
+                        if is_slice(value) {
+                            if let Some(source) = related_source(&op.kind) {
+                                if candidates.insert(source) {
+                                    work.push(source);
+                                }
                             }
                         }
                     }
                 }
                 Some(Def::Param(target)) => {
-                    let params = &self.func.blocks[target.0 as usize].params;
+                    let params = &self.func.blocks[target].params;
                     if let Some(position) = params.iter().position(|param| *param == value) {
                         for &pred_id in &self.preds[target.0 as usize] {
                             if !doms.dominates(target, pred_id) {
                                 continue;
                             }
-                            for (edge_target, args) in
-                                self.func.blocks[pred_id.0 as usize].term.edges()
-                            {
+                            for (edge_target, args) in self.func.blocks[pred_id].term.edges() {
                                 if edge_target == target {
                                     if let Some(&arg) = args.get(position) {
                                         if is_slice(arg) && candidates.insert(arg) {
@@ -521,7 +517,7 @@ impl<'a> Planner<'a> {
             let before = candidates.clone();
             let mut refused = BTreeSet::new();
             for block in &self.func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     op.kind.for_each_use(|used| {
                         if candidates.contains(&used)
                             && !slice_use_allowed(&op.kind, used, op.result, &candidates)
@@ -531,8 +527,7 @@ impl<'a> Planner<'a> {
                     });
                 }
                 for (target, args) in block.term.edges() {
-                    for (param, arg) in self.func.blocks[target.0 as usize].params.iter().zip(args)
-                    {
+                    for (param, arg) in self.func.blocks[target].params.iter().zip(args) {
                         // A physical value flowing out to a canonical parameter is a real escape
                         // and is materialized on the edge. A physical parameter may receive a
                         // canonical preheader value, which is decomposed once there.
@@ -565,7 +560,7 @@ impl<'a> Planner<'a> {
         // or projects it. Calls, stores, control-flow edges, and abrupt exits remain canonical.
         let mut slots = BTreeSet::new();
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let OpKind::Cast {
                     kind: CastKind::PtrToPtr,
                     v,
@@ -585,9 +580,8 @@ impl<'a> Planner<'a> {
                 }
                 let legal_uses = self.uses[result.0 as usize].iter().all(|use_| {
                     use_.edge.is_none()
-                        && self.func.blocks[use_.block.0 as usize]
-                            .ops
-                            .get(use_.position)
+                        && self.func.blocks[use_.block]
+                            .op(use_.position)
                             .is_some_and(|user| slot_use_allowed(&user.kind, result))
                 });
                 if legal_uses {
@@ -609,7 +603,7 @@ impl<'a> Planner<'a> {
     /// defined at the end of one block and used in the next), so a value may be inlined across
     /// it exactly as within a block.
     fn chain_next(&self, block: RBlockId) -> Option<RBlockId> {
-        let RTerm::Goto(target, _) = &self.func.blocks[block.0 as usize].term else {
+        let RTerm::Goto(target, _) = &self.func.blocks[block].term else {
             return None;
         };
         (self.preds[target.0 as usize].as_slice() == [block]).then_some(*target)
@@ -620,7 +614,7 @@ impl<'a> Planner<'a> {
     /// no evaluation crosses a protected call or a normal/exceptional edge.
     fn inline_adjacent_place_views(&mut self) {
         for block in &self.func.blocks {
-            for (index, pair) in block.ops.windows(2).enumerate() {
+            for (index, pair) in block.plain_ops.windows(2).enumerate() {
                 let Some(value) = pair[0].result else {
                     continue;
                 };
@@ -650,8 +644,8 @@ impl<'a> Planner<'a> {
         // Blocks in reverse postorder, so a chain's head is decided before its tail and every
         // operand of a candidate has been classified when the candidate is.
         for &block_id in &doms.rpo {
-            let block = &self.func.blocks[block_id.0 as usize];
-            for (index, op) in block.ops.iter().enumerate() {
+            let block = &self.func.blocks[block_id];
+            for (index, op) in block.all_ops().enumerate() {
                 let mut purity = op_purity(&op.kind);
                 op.kind.for_each_use(|v| {
                     if self.plan.inline.contains(&v) {
@@ -675,7 +669,7 @@ impl<'a> Planner<'a> {
     /// such an argument stays a named value whatever the ladder says.
     fn pin_host_environments(&mut self) {
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let OpKind::Call {
                     args,
                     host: Some(_),
@@ -685,7 +679,7 @@ impl<'a> Planner<'a> {
                     continue;
                 };
                 for arg in args {
-                    let ty = self.func.values[arg.0 as usize].ty;
+                    let ty = self.func.values[*arg].ty;
                     if !self.table.needs_clone(ty) {
                         continue;
                     }
@@ -696,8 +690,8 @@ impl<'a> Planner<'a> {
                     for _ in 0..8 {
                         match self.defs[root.0 as usize] {
                             Some(Def::Op(block, index)) => {
-                                match self.func.blocks[block.0 as usize].ops[index].kind {
-                                    OpKind::Move(inner) => root = inner,
+                                match self.func.blocks[block].op(index).map(|op| &op.kind) {
+                                    Some(OpKind::Move(inner)) => root = *inner,
                                     _ => break,
                                 }
                             }
@@ -736,9 +730,9 @@ impl<'a> Planner<'a> {
             };
         }
         match self.defs.get(v.0 as usize).copied().flatten() {
-            Some(Def::Op(block, index)) => {
-                self.bound(&self.func.blocks[block.0 as usize].ops[index], depth)
-            }
+            Some(Def::Op(block, index)) => self.func.blocks[block]
+                .op(index)
+                .map_or(Purity::Const, |op| self.bound(op, depth)),
             _ => Purity::Const,
         }
     }
@@ -771,8 +765,8 @@ impl<'a> Planner<'a> {
     /// its rules: `clone_expr` is asked for the clone of a placeholder and the mentions are
     /// counted.
     fn requires_captured_operand(&self, value: ValueId, use_: &Use, purity: Purity) -> bool {
-        let block = &self.func.blocks[use_.block.0 as usize];
-        let Some(op) = block.ops.get(use_.position) else {
+        let block = &self.func.blocks[use_.block];
+        let Some(op) = block.op(use_.position) else {
             return false;
         };
         if uses_as_storage(&op.kind, value) {
@@ -782,7 +776,7 @@ impl<'a> Planner<'a> {
         // operands at their definitions, where calls and other effects still execute.
         if op
             .result
-            .is_some_and(|result| self.table.is_zst(self.func.values[result.0 as usize].ty))
+            .is_some_and(|result| self.table.is_zst(self.func.values[result].ty))
             && !matches!(
                 op.kind,
                 OpKind::Call { .. } | OpKind::Intrinsic { .. } | OpKind::Host { .. }
@@ -809,8 +803,8 @@ impl<'a> Planner<'a> {
         | OpKind::Drop { root, path, .. } = &op.kind
         {
             let root_ty = match root {
-                Root::Value(base) => self.func.values[base.0 as usize].ty,
-                Root::Cell(cell) => self.func.cells[cell.0 as usize].ty,
+                Root::Value(base) => self.func.values[*base].ty,
+                Root::Cell(cell) => self.func.cells[*cell].ty,
             };
             let operand = matches!(root, Root::Value(base) if *base == value)
                 || path
@@ -882,20 +876,18 @@ impl<'a> Planner<'a> {
                 let Def::Op(block, index) = def else {
                     return false;
                 };
-                matches!(
-                    self.func.blocks[block.0 as usize].ops[index].kind,
-                    OpKind::Const(_)
-                )
+                self.func.blocks[block]
+                    .op(index)
+                    .is_some_and(|op| matches!(op.kind, OpKind::Const(_)))
             });
             return OperandEvaluation::repeat(
-                self.table.needs_clone(self.func.values[v.0 as usize].ty),
+                self.table.needs_clone(self.func.values[*v].ty),
                 is_constant,
             ) == OperandEvaluation::Materialize;
         }
         if purity == Purity::Effect
             && matches!(
-                self.table
-                    .pointer_form(self.func.values[value.0 as usize].ty),
+                self.table.pointer_form(self.func.values[value].ty),
                 Some(PointerForm::Slot)
             )
         {
@@ -927,7 +919,7 @@ impl<'a> Planner<'a> {
         let Some(result) = op.result else {
             return false;
         };
-        let ty = self.func.values[result.0 as usize].ty;
+        let ty = self.func.values[result].ty;
         if !self.table.needs_clone(ty) {
             return false;
         }
@@ -992,19 +984,17 @@ impl<'a> Planner<'a> {
         // execute at its definition instead of disappearing with that value. Synthetic views
         // can use the pointee type as a placeholder, including a zero-sized closure field.
         // They describe places, so the emitter must still fuse them into their dereference/store.
-        if self.table.is_zst(self.func.values[result.0 as usize].ty)
-            && !matches!(
-                self.func.blocks[block.0 as usize].ops[index].kind,
-                OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. }
-            )
+        if self.table.is_zst(self.func.values[result].ty)
+            && !self.func.blocks[block].op(index).is_some_and(|op| {
+                matches!(
+                    op.kind,
+                    OpKind::BorrowView { .. } | OpKind::RawView { .. } | OpKind::SliceView { .. }
+                )
+            })
         {
             return false;
         }
-        if matches!(
-            self.func.blocks[block.0 as usize].term,
-            RTerm::Invoke { .. }
-        ) && index + 1 >= self.func.blocks[block.0 as usize].ops.len()
-        {
+        if self.func.blocks[block].is_invoke_op(index) {
             return false;
         }
         let uses = &self.uses[result.0 as usize];
@@ -1015,18 +1005,15 @@ impl<'a> Planner<'a> {
             return false;
         }
         // Keep operands of the protected operation (and edge copies) materialized before `try`.
-        if matches!(
-            self.func.blocks[use_.block.0 as usize].term,
-            RTerm::Invoke { .. }
-        ) && use_.position + 1 >= self.func.blocks[use_.block.0 as usize].ops.len()
-        {
+        let use_block = &self.func.blocks[use_.block];
+        if use_block.invoke_op().is_some() && use_.position >= use_block.plain_ops.len() {
             return false;
         }
         if self.requires_captured_operand(result, use_, purity) {
             return false;
         }
-        let ops = |b: RBlockId| &self.func.blocks[b.0 as usize].ops;
-        let scrutinee = |b: RBlockId| match &self.func.blocks[b.0 as usize].term {
+        let ops = |b: RBlockId| &self.func.blocks[b].plain_ops;
+        let scrutinee = |b: RBlockId| match &self.func.blocks[b].term {
             RTerm::Switch { scrut, .. } => Some(*scrut),
             _ => None,
         };
@@ -1072,7 +1059,7 @@ impl<'a> Planner<'a> {
             }
         }
         // An edge copy runs after the terminator's scrutinee is evaluated.
-        if use_.position > ops(use_.block).len() {
+        if use_.position > self.func.blocks[use_.block].op_count() {
             if let Some(scrut) = scrutinee(use_.block) {
                 if !commutes(purity, self.value_bound(scrut, 0)) {
                     return false;
@@ -1174,7 +1161,7 @@ impl<'a> Planner<'a> {
     }
 
     fn name(&mut self) {
-        for op in self.func.blocks.iter().flat_map(|block| &block.ops) {
+        for op in self.func.blocks.iter().flat_map(|block| block.all_ops()) {
             let bytes = match &op.kind {
                 OpKind::Call {
                     host: Some(HostPayload::Extern(bytes)),
@@ -1224,25 +1211,23 @@ impl<'a> Planner<'a> {
             let name = if caller_location && index + 1 == params.len() {
                 CALLER_LOCATION_NAME.to_owned()
             } else {
-                self.fresh_name(self.func.values[param.0 as usize].origin, param.0)
+                self.fresh_name(self.func.values[*param].origin, param.0)
             };
             self.plan.names.insert(*param, name);
         }
         // Then every other value that needs a name, in id order.
-        for index in 0..self.func.values.len() {
-            let v = ValueId(index as u32);
+        for (v, def) in self.func.values.iter_enumerated() {
             if self.plan.names.contains_key(&v) || !self.needs_name(v) {
                 continue;
             }
-            let origin = self.func.values[index].origin;
-            let name = self.fresh_name(origin, index as u32);
+            let name = self.fresh_name(def.origin, v.0);
             self.plan.names.insert(v, name);
         }
         // Cells: a cell that holds an entry parameter shares the parameter's name.
         let mut param_cells: BTreeMap<CellId, ValueId> = BTreeMap::new();
         if let Some(entry) = self.func.blocks.first() {
             let mut touched: BTreeSet<CellId> = BTreeSet::new();
-            for op in &entry.ops {
+            for op in entry.all_ops() {
                 match &op.kind {
                     OpKind::CellAlloc(_) => {}
                     OpKind::CellStore { cell, v } if !touched.contains(cell) => {
@@ -1250,8 +1235,8 @@ impl<'a> Planner<'a> {
                         // The prelude's store of a parameter into its own cell: the parameter is
                         // read nowhere else, and (when origins are known) the cell is the
                         // parameter's local. `x = [x]` is then a rebinding nothing observes.
-                        let same_local = self.func.values[v.0 as usize].origin
-                            == self.func.cells[cell.0 as usize].origin;
+                        let same_local =
+                            self.func.values[*v].origin == self.func.cells[*cell].origin;
                         if self.func.params.contains(v)
                             && self.uses[v.0 as usize].len() == 1
                             && same_local
@@ -1270,8 +1255,7 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        for (index, cell) in self.func.cells.iter().enumerate() {
-            let id = CellId(index as u32);
+        for (id, cell) in self.func.cells.iter_enumerated() {
             let name = match param_cells.get(&id) {
                 Some(param) => self.plan.names[param].clone(),
                 None => self.fresh_name(cell.origin, u32::MAX),
@@ -1320,10 +1304,11 @@ impl<'a> Planner<'a> {
             return;
         }
         if let Some(Def::Op(block, index)) = self.defs[v.0 as usize] {
-            let op = &self.func.blocks[block.0 as usize].ops[index];
-            op.kind.for_each_use(|operand| {
-                self.read_set(operand, out, depth + 1);
-            });
+            if let Some(op) = self.func.blocks[block].op(index) {
+                op.kind.for_each_use(|operand| {
+                    self.read_set(operand, out, depth + 1);
+                });
+            }
         }
     }
 
@@ -1339,14 +1324,14 @@ impl<'a> Planner<'a> {
             }
         }
         for (from, to, args) in edges {
-            let params = self.func.blocks[to.0 as usize].params.clone();
+            let params = self.func.blocks[to].params.clone();
             // Retry after un-inlining a source that would need a temporary.
             let sequence = loop {
                 match self.sequence(&params, &args) {
                     Ok(copies) => break copies,
                     Err(v) => {
                         self.plan.inline.remove(&v);
-                        let origin = self.func.values[v.0 as usize].origin;
+                        let origin = self.func.values[v].origin;
                         let name = self.fresh_name(origin, v.0);
                         self.plan.names.insert(v, name);
                     }
@@ -1434,11 +1419,11 @@ impl<'a> Planner<'a> {
         // v1 `tag.rs`: a `Discriminant` of a tagged, multi-variant enum whose every use is a
         // switch scrutinee reads the tag.
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let (Some(result), OpKind::Discriminant(base)) = (op.result, &op.kind) else {
                     continue;
                 };
-                let base_ty = self.func.values[base.0 as usize].ty;
+                let base_ty = self.func.values[*base].ty;
                 if !matches!(
                     self.table.enum_repr(base_ty),
                     Some(
@@ -1458,9 +1443,9 @@ impl<'a> Planner<'a> {
                     && uses.iter().all(|use_| {
                         use_.edge.is_none()
                             && !use_.conditional
-                            && use_.position == self.func.blocks[use_.block.0 as usize].ops.len()
+                            && use_.position == self.func.blocks[use_.block].op_count()
                             && matches!(
-                                &self.func.blocks[use_.block.0 as usize].term,
+                                &self.func.blocks[use_.block].term,
                                 RTerm::Switch { scrut, .. } if *scrut == result
                             )
                     });
@@ -1479,10 +1464,8 @@ impl<'a> Planner<'a> {
             let tag_enum = if self.plan.tag_values.contains(scrut) {
                 match self.defs[scrut.0 as usize] {
                     Some(Def::Op(b, index)) => {
-                        match &self.func.blocks[b.0 as usize].ops[index].kind {
-                            OpKind::Discriminant(base) => {
-                                Some(self.func.values[base.0 as usize].ty)
-                            }
+                        match self.func.blocks[b].op(index).map(|op| &op.kind) {
+                            Some(OpKind::Discriminant(base)) => Some(self.func.values[*base].ty),
                             _ => None,
                         }
                     }
@@ -1506,8 +1489,7 @@ impl<'a> Planner<'a> {
 
     fn finish(mut self) -> Plan {
         let params: BTreeSet<ValueId> = self.func.params.iter().copied().collect();
-        for index in 0..self.func.values.len() {
-            let v = ValueId(index as u32);
+        for v in self.func.values.indices() {
             if params.contains(&v) || !self.plan.names.contains_key(&v) {
                 continue;
             }
@@ -1616,7 +1598,7 @@ pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, 
     let loads: BTreeMap<ValueId, CellId> = func
         .blocks
         .iter()
-        .flat_map(|block| &block.ops)
+        .flat_map(|block| block.all_ops())
         .filter_map(|op| match (op.result, &op.kind) {
             (Some(result), OpKind::CellLoad(cell)) => Some((result, *cell)),
             _ => None,
@@ -1654,7 +1636,7 @@ pub fn fresh_cell_allocs(func: &Func, table: &TypeTable) -> BTreeSet<(RBlockId, 
                 need.extend(successor.iter().copied());
             }
         }
-        for (index, op) in block.ops.iter().enumerate().rev() {
+        for (index, op) in block.all_ops().enumerate().rev() {
             if let (OpKind::CellAlloc(cell), Some(fresh)) = (&op.kind, fresh.as_deref_mut()) {
                 if need.contains(cell) {
                     fresh.insert((block.id, index as u32));
@@ -1835,8 +1817,11 @@ mod tests {
 
     /// Two `Invoke`s (blocks 0 and 1) whose unwind edges share one handler.
     fn invoking() -> Func {
+        use crate::jir::origin::CallerLocation;
         use crate::jir::repr::FuncBuilder;
-        use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+        use crate::jir::semantic::{
+            AbiSignature, CallSemantic, Callee, DefinitionId, InlineHint, ItemId, Signature,
+        };
         let item = ItemId {
             definition: DefinitionId {
                 crate_id: 1,
@@ -1849,9 +1834,7 @@ mod tests {
                 parameters: 0,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
-                inline_hint: false,
-                inline_always: false,
+                inline: InlineHint::None,
             },
             arguments: Vec::new(),
             result: TypeId(0),
@@ -1861,19 +1844,27 @@ mod tests {
         let second = b.block();
         let done = b.block();
         let handler = b.block();
-        b.terminate(
+        let nop_call = || OpKind::Call {
+            callee: Callee::Nop,
+            function: None,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        };
+        b.invoke_effect(
             entry,
-            RTerm::Invoke {
-                normal: (second, Vec::new()),
-                unwind: (handler, Vec::new()),
-            },
+            nop_call(),
+            OriginId(0),
+            (second, Vec::new()),
+            (handler, Vec::new()),
         );
-        b.terminate(
+        b.invoke_effect(
             second,
-            RTerm::Invoke {
-                normal: (done, Vec::new()),
-                unwind: (handler, Vec::new()),
-            },
+            nop_call(),
+            OriginId(0),
+            (done, Vec::new()),
+            (handler, Vec::new()),
         );
         b.terminate(done, RTerm::Return(None));
         b.terminate(handler, RTerm::Throw(None));
@@ -1976,7 +1967,7 @@ mod tests {
         );
         let mut straight = func;
         straight.blocks.truncate(1);
-        straight.blocks[0].term = RTerm::Return(None);
+        straight.blocks[RBlockId(0)].term = RTerm::Return(None);
         assert_eq!(
             catch_names(&plan(&straight, None, &table, &indexed, &opts)),
             (BTreeMap::new(), None, None)
@@ -2084,7 +2075,7 @@ mod tests {
             u32_ty,
             o,
         );
-        let v_call_res = b.op(
+        let v_call_res = b.invoke_op(
             b0,
             OpKind::Call {
                 callee: Callee::Direct {
@@ -2093,19 +2084,14 @@ mod tests {
                 },
                 function: None,
                 args: vec![v_arg],
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
             u32_ty,
             o,
-        );
-        b.terminate(
-            b0,
-            RTerm::Invoke {
-                normal: (b_norm, Vec::new()),
-                unwind: (b_unw, Vec::new()),
-            },
+            (b_norm, Vec::new()),
+            (b_unw, Vec::new()),
         );
         let v_after = b.op(
             b_norm,
@@ -2277,7 +2263,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },

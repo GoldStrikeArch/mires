@@ -2235,11 +2235,12 @@ mod type_id_tests {
         }
         let body = Body {
             item: func.item,
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::new(),
+            },
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
-            locals: Vec::new(),
-            blocks: Vec::new(),
         };
         let summary = ItemSummary {
             key: SemanticKey {
@@ -2271,7 +2272,7 @@ mod type_id_tests {
         let region = Region::Seq(vec![
             Region::Block(BlockPayload {
                 block: Some(RBlockId(0)),
-                ops: (0..func.blocks[0].ops.len())
+                ops: (0..func.blocks[RBlockId(0)].op_count())
                     .map(|index| OpRef {
                         block: RBlockId(0),
                         index: index as u32,
@@ -2317,9 +2318,7 @@ mod type_id_tests {
                 parameters: arguments.len() as u16,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
-                inline_hint: false,
-                inline_always: false,
+                inline: rcgjs_object::jir::semantic::InlineHint::None,
             },
             arguments,
             result,
@@ -3171,7 +3170,7 @@ mod type_id_tests {
                 args: vec![a, c],
                 types: vec![nested_u32],
                 fallback: None,
-                track_caller: None,
+                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
             },
             bool_ty,
             NO_ORIGIN,

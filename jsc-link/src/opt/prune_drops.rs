@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::repr::{OpKind, RBlock, RBlockId, RTerm};
 use rcgjs_object::jir::semantic::{
     BinaryOp, BodySemantic, CallSemantic, Callee, DropGlue, StandardOperation,
@@ -137,9 +138,9 @@ impl<'a> DropPruner<'a> {
             let Some(interns) = item.and_then(|i| i.jir.interns()) else {
                 continue;
             };
-            let mut to_clear: Vec<(usize, usize)> = Vec::new();
-            for (bi, block) in func.blocks.iter().enumerate() {
-                for (oi, op) in block.ops.iter().enumerate() {
+            let mut to_clear: Vec<(RBlockId, usize)> = Vec::new();
+            for (bi, block) in func.blocks.iter_enumerated() {
+                for (oi, op) in block.all_ops().enumerate() {
                     if let OpKind::Drop {
                         root,
                         path,
@@ -173,13 +174,15 @@ impl<'a> DropPruner<'a> {
                 modified.insert(name.clone());
             }
             for (bi, oi) in to_clear {
-                if let OpKind::Drop { glue, .. } = &mut func.blocks[bi].ops[oi].kind {
-                    *glue = DropGlue::None;
+                if let Some(op) = func.blocks[bi].op_mut(oi) {
+                    if let OpKind::Drop { glue, .. } = &mut op.kind {
+                        *glue = DropGlue::None;
+                    }
                 }
             }
             if func.blocks.len() == 1
-                && func.blocks[0].ops.is_empty()
-                && matches!(func.blocks[0].term, RTerm::Return(None))
+                && func.blocks[RBlockId(0)].op_count() == 0
+                && matches!(func.blocks[RBlockId(0)].term, RTerm::Return(None))
             {
                 direct_noop.insert(name.clone());
             }
@@ -310,7 +313,7 @@ impl<'a> DropPruner<'a> {
 
         let mut deps: Vec<JsName> = Vec::new();
         for b in &func.blocks {
-            for op in &b.ops {
+            for op in b.all_ops() {
                 let ok = self.is_pure_drop_op(&op.kind, interns, |target| match target {
                     DirectTarget::Drop(s) => {
                         if direct_noop.contains(s) {
@@ -385,7 +388,7 @@ impl<'a> DropPruner<'a> {
                 return false;
             }
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     let ok = self.is_pure_drop_op(&op.kind, interns, |direct| match direct {
                         DirectTarget::Drop(_) => false,
                         DirectTarget::Call(s) => {
@@ -495,7 +498,7 @@ impl<'a> DropPruner<'a> {
             };
             let mut changed = false;
             for block in &mut func.blocks {
-                for op in &mut block.ops {
+                for op in block.all_ops_mut() {
                     if let OpKind::Drop { glue, .. } = &mut op.kind {
                         let clear = match glue {
                             DropGlue::Direct { link_name, .. } => interns
@@ -517,17 +520,17 @@ impl<'a> DropPruner<'a> {
     }
 }
 
-fn empty_blocks(func: &Func) -> Vec<RBlock> {
-    vec![RBlock {
+fn empty_blocks(func: &Func) -> IndexVec<RBlockId, RBlock> {
+    IndexVec::from(vec![RBlock {
         id: RBlockId(0),
         params: func
             .blocks
             .first()
             .map(|b| b.params.clone())
             .unwrap_or_default(),
-        ops: Vec::new(),
+        plain_ops: Vec::new(),
         term: RTerm::Return(None),
-    }]
+    }])
 }
 
 fn has_cfg_cycle(func: &Func) -> bool {
@@ -540,7 +543,7 @@ fn has_cfg_cycle(func: &Func) -> bool {
     color[0] = 1;
     while let Some((b, edge_idx)) = stack.last_mut() {
         let bi = *b;
-        let succs: Vec<usize> = func.blocks[bi]
+        let succs: Vec<usize> = func.blocks[RBlockId(bi as u32)]
             .term
             .successors()
             .into_iter()

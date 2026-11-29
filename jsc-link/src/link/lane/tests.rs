@@ -674,12 +674,12 @@ fn the_sidecar_path_sits_beside_the_program() {
 
 #[test]
 fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
-    use crate::jir::origin::{Origin, OriginKind, OriginTable};
+    use crate::jir::origin::{CallerLocation, Origin, OriginKind, OriginTable};
     use crate::jir::semantic::{
         AbiSignature, AggregateKind, BasicBlock, BinaryOp, BlockId, Body, BodyKind, BodySemantic,
-        Call, CallSemantic, Callee, Constant, DefinitionId, DirectItemRef, Local, LocalId,
-        LocalRole, Operand, OperandKind, Place, Projection, Rvalue, Signature, StandardOperation,
-        Statement, StatementKind, Terminator, Unwind,
+        Call, CallSemantic, Callee, Constant, DefinitionId, DirectItemRef, InlineHint, Local,
+        LocalId, LocalRole, Operand, OperandKind, Place, Projection, Rvalue, Signature,
+        StandardOperation, Statement, StatementKind, Terminator, Unwind,
     };
     use crate::jir::types::{
         FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeId,
@@ -687,6 +687,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     };
     use crate::jir::{Interns, OriginId};
     use crate::opts::{OptimizerMode, Opts};
+    use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{
         read_object, write_object, JirItem, JsItem, JsItemJir, ObjectIdentity,
     };
@@ -826,7 +827,34 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     // inlining so it only inlines during post-repr `o_group_with_mode(..., true)`.
     let vec_push_body = Body {
         item: push_id,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::from(vec![
+                Local {
+                    id: LocalId(0),
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    id: LocalId(1),
+                    role: LocalRole::Argument,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                id: BlockId(0),
+                cleanup: false,
+                statements: vec![assign(
+                    0,
+                    U32,
+                    Rvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: copy(1, U32),
+                        right: u32_const(1),
+                    },
+                )],
+                terminator: Terminator::Return,
+            }]),
+        },
         semantic: BodySemantic::Standard(StandardOperation::VecLen),
         signature: Signature {
             arguments: vec![U32],
@@ -835,37 +863,9 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                 parameters: 1,
                 spread: None,
                 caller_location: false,
-                inline_never: false,
-                inline_hint: false,
-                inline_always: false,
+                inline: InlineHint::None,
             },
         },
-        locals: vec![
-            Local {
-                id: LocalId(0),
-                role: LocalRole::Return,
-                ty: U32,
-            },
-            Local {
-                id: LocalId(1),
-                role: LocalRole::Argument,
-                ty: U32,
-            },
-        ],
-        blocks: vec![BasicBlock {
-            id: BlockId(0),
-            cleanup: false,
-            statements: vec![assign(
-                0,
-                U32,
-                Rvalue::Binary {
-                    op: BinaryOp::Add,
-                    left: copy(1, U32),
-                    right: u32_const(1),
-                },
-            )],
-            terminator: Terminator::Return,
-        }],
     };
 
     // `flat_callee$h2(p: (u32, u32)) -> u32`: big enough not to inline across 4 sites, small
@@ -919,7 +919,41 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
     flat_stmts.push(assign(0, U32, Rvalue::Use(copy(4, U32))));
     let flat_body = Body {
         item: flat_id,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::from(vec![
+                Local {
+                    id: LocalId(0),
+                    role: LocalRole::Return,
+                    ty: U32,
+                },
+                Local {
+                    id: LocalId(1),
+                    role: LocalRole::Argument,
+                    ty: PAIR,
+                },
+                Local {
+                    id: LocalId(2),
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+                Local {
+                    id: LocalId(3),
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+                Local {
+                    id: LocalId(4),
+                    role: LocalRole::Temporary,
+                    ty: U32,
+                },
+            ]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                id: BlockId(0),
+                cleanup: false,
+                statements: flat_stmts,
+                terminator: Terminator::Return,
+            }]),
+        },
         semantic: BodySemantic::Ordinary,
         signature: Signature {
             arguments: vec![PAIR],
@@ -928,44 +962,9 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                 parameters: 1,
                 spread: None,
                 caller_location: false,
-                inline_never: true,
-                inline_hint: false,
-                inline_always: false,
+                inline: InlineHint::Never,
             },
         },
-        locals: vec![
-            Local {
-                id: LocalId(0),
-                role: LocalRole::Return,
-                ty: U32,
-            },
-            Local {
-                id: LocalId(1),
-                role: LocalRole::Argument,
-                ty: PAIR,
-            },
-            Local {
-                id: LocalId(2),
-                role: LocalRole::Temporary,
-                ty: U32,
-            },
-            Local {
-                id: LocalId(3),
-                role: LocalRole::Temporary,
-                ty: U32,
-            },
-            Local {
-                id: LocalId(4),
-                role: LocalRole::Temporary,
-                ty: U32,
-            },
-        ],
-        blocks: vec![BasicBlock {
-            id: BlockId(0),
-            cleanup: false,
-            statements: flat_stmts,
-            terminator: Terminator::Return,
-        }],
     };
 
     // `caller$h1(x: u32) -> u32`: calls `vec_push$h3(x)`, then calls `flat_callee$h2` 4 times
@@ -990,7 +989,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                 destination: place(2, U32, Vec::new()),
                 target: Some(BlockId(1)),
                 unwind: Unwind::Continue,
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 host: None,
             }),
         });
@@ -1023,7 +1022,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                     destination: place(res_local, U32, Vec::new()),
                     target: Some(BlockId(2 + idx)),
                     unwind: Unwind::Continue,
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     host: None,
                 }),
             });
@@ -1103,7 +1102,10 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
         });
         Body {
             item: fn_item(1),
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: IndexVec::from(locals),
+                blocks: IndexVec::from(blocks),
+            },
             semantic: BodySemantic::Ordinary,
             signature: Signature {
                 arguments: vec![U32],
@@ -1112,18 +1114,18 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                     parameters: 1,
                     spread: None,
                     caller_location: false,
-                    inline_never: false,
-                    inline_hint: false,
-                    inline_always: false,
+                    inline: InlineHint::None,
                 },
             },
-            locals,
-            blocks,
         }
     };
 
     let body_origins = |item_path, body: &Body| {
-        let stmt_count: usize = body.blocks.iter().map(|b| b.statements.len()).sum();
+        let stmt_count: usize = body
+            .function_blocks()
+            .iter()
+            .map(|b| b.statements.len())
+            .sum();
         let make_origin = |kind| Origin {
             kind,
             source: None,
@@ -1137,8 +1139,8 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
                 make_origin(OriginKind::Local),
             ],
             statements: vec![OriginId(0); stmt_count],
-            terminators: vec![OriginId(1); body.blocks.len()],
-            locals: vec![OriginId(2); body.locals.len()],
+            terminators: vec![OriginId(1); body.function_blocks().len()],
+            locals: vec![OriginId(2); body.function_locals().len()],
             item_path,
             root: None,
         }
@@ -1286,7 +1288,7 @@ fn abi_fault_retry_matches_flat_abi_off_with_post_repr_vec_push() {
 
 #[test]
 fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
-    use crate::jir::origin::{Origin, OriginKind, OriginTable};
+    use crate::jir::origin::{CallerLocation, Origin, OriginKind, OriginTable};
     use crate::jir::semantic::{
         AbiSignature, BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, CallSemantic,
         Callee, DefinitionId, DirectItemRef, HostPayload, Local, LocalId, LocalRole, Operand,
@@ -1295,6 +1297,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     use crate::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeId, TypeKind, TypeMeta};
     use crate::jir::{Interns, OriginId};
     use crate::opts::{OptimizerMode, Opts};
+    use rcgjs_object::index_vec::IndexVec;
     use rcgjs_object::item::{
         read_object, write_object, JirItem, JsItem, JsItemJir, ObjectIdentity,
     };
@@ -1402,56 +1405,58 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     // `empty_drop$h3() { return; }`
     let empty_body = Body {
         item: empty_id,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::from(vec![unit_ret_local]),
+            blocks: IndexVec::from(vec![BasicBlock {
+                id: BlockId(0),
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Return,
+            }]),
+        },
         semantic: BodySemantic::Ordinary,
         signature: unit_sig.clone(),
-        locals: vec![unit_ret_local],
-        blocks: vec![BasicBlock {
-            id: BlockId(0),
-            cleanup: false,
-            statements: Vec::new(),
-            terminator: Terminator::Return,
-        }],
     };
 
     // `wrapper$h2() { empty_drop$h3(); return; }` — non-empty before `inline`, becomes
     // 0-op `Return(None)` after `inline` splices `empty_drop$h3`.
     let wrapper_body = Body {
         item: wrapper_id,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::from(vec![unit_ret_local]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: FN_EMPTY,
+                            kind: OperandKind::Constant(crate::jir::semantic::Constant::ZeroSized),
+                        },
+                        callee: Callee::Direct {
+                            item: empty_id,
+                            link_name: empty_str,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: Vec::new(),
+                        destination: unit_place.clone(),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Continue,
+                        track_caller: CallerLocation::None,
+                        host: None,
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]),
+        },
         semantic: BodySemantic::Ordinary,
         signature: unit_sig.clone(),
-        locals: vec![unit_ret_local],
-        blocks: vec![
-            BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: FN_EMPTY,
-                        kind: OperandKind::Constant(crate::jir::semantic::Constant::ZeroSized),
-                    },
-                    callee: Callee::Direct {
-                        item: empty_id,
-                        link_name: empty_str,
-                    },
-                    semantic: CallSemantic::Ordinary,
-                    arguments: Vec::new(),
-                    destination: unit_place.clone(),
-                    target: Some(BlockId(1)),
-                    unwind: Unwind::Continue,
-                    track_caller: None,
-                    host: None,
-                }),
-            },
-            BasicBlock {
-                id: BlockId(1),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            },
-        ],
     };
 
     // `caller$h1()` invokes a throwing host marker; its unwind cleanup calls `wrapper$h2` and
@@ -1459,75 +1464,76 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
     // `prune_invoke::run` discover `wrapper$h2` is a noop and prune `caller`'s `Invoke`.
     let caller_body = Body {
         item: caller_id,
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::from(vec![unit_ret_local]),
+            blocks: IndexVec::from(vec![
+                BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: FN_HOST,
+                            kind: OperandKind::Constant(crate::jir::semantic::Constant::ZeroSized),
+                        },
+                        callee: Callee::Direct {
+                            item: fn_item(4),
+                            link_name: empty_str,
+                        },
+                        semantic: CallSemantic::Host,
+                        arguments: Vec::new(),
+                        destination: unit_place.clone(),
+                        target: Some(BlockId(1)),
+                        unwind: Unwind::Cleanup(BlockId(2)),
+                        track_caller: CallerLocation::None,
+                        host: Some(HostPayload::Marker {
+                            section: host_sec,
+                            def: DefinitionId {
+                                crate_id: 0,
+                                local_hash: 4,
+                            },
+                            helpers: Vec::new(),
+                        }),
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(1),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+                BasicBlock {
+                    id: BlockId(2),
+                    cleanup: true,
+                    statements: Vec::new(),
+                    terminator: Terminator::Call(Call {
+                        function: Operand {
+                            ty: FN_WRAP,
+                            kind: OperandKind::Constant(crate::jir::semantic::Constant::ZeroSized),
+                        },
+                        callee: Callee::Direct {
+                            item: wrapper_id,
+                            link_name: wrapper_str,
+                        },
+                        semantic: CallSemantic::Ordinary,
+                        arguments: Vec::new(),
+                        destination: unit_place,
+                        target: Some(BlockId(3)),
+                        unwind: Unwind::Terminate(crate::jir::semantic::TerminateReason::InCleanup),
+                        track_caller: CallerLocation::None,
+                        host: None,
+                    }),
+                },
+                BasicBlock {
+                    id: BlockId(3),
+                    cleanup: true,
+                    statements: Vec::new(),
+                    terminator: Terminator::UnwindResume,
+                },
+            ]),
+        },
         semantic: BodySemantic::Ordinary,
         signature: unit_sig,
-        locals: vec![unit_ret_local],
-        blocks: vec![
-            BasicBlock {
-                id: BlockId(0),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: FN_HOST,
-                        kind: OperandKind::Constant(crate::jir::semantic::Constant::ZeroSized),
-                    },
-                    callee: Callee::Direct {
-                        item: fn_item(4),
-                        link_name: empty_str,
-                    },
-                    semantic: CallSemantic::Host,
-                    arguments: Vec::new(),
-                    destination: unit_place.clone(),
-                    target: Some(BlockId(1)),
-                    unwind: Unwind::Cleanup(BlockId(2)),
-                    track_caller: None,
-                    host: Some(HostPayload::Marker {
-                        section: host_sec,
-                        def: DefinitionId {
-                            crate_id: 0,
-                            local_hash: 4,
-                        },
-                        helpers: Vec::new(),
-                    }),
-                }),
-            },
-            BasicBlock {
-                id: BlockId(1),
-                cleanup: false,
-                statements: Vec::new(),
-                terminator: Terminator::Return,
-            },
-            BasicBlock {
-                id: BlockId(2),
-                cleanup: true,
-                statements: Vec::new(),
-                terminator: Terminator::Call(Call {
-                    function: Operand {
-                        ty: FN_WRAP,
-                        kind: OperandKind::Constant(crate::jir::semantic::Constant::ZeroSized),
-                    },
-                    callee: Callee::Direct {
-                        item: wrapper_id,
-                        link_name: wrapper_str,
-                    },
-                    semantic: CallSemantic::Ordinary,
-                    arguments: Vec::new(),
-                    destination: unit_place,
-                    target: Some(BlockId(3)),
-                    unwind: Unwind::Terminate(crate::jir::semantic::TerminateReason::InCleanup),
-                    track_caller: None,
-                    host: None,
-                }),
-            },
-            BasicBlock {
-                id: BlockId(3),
-                cleanup: true,
-                statements: Vec::new(),
-                terminator: Terminator::UnwindResume,
-            },
-        ],
     };
 
     let make_origins = |item_path, body: &Body| OriginTable {
@@ -1546,8 +1552,8 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
             },
         ],
         statements: Vec::new(),
-        terminators: vec![OriginId(0); body.blocks.len()],
-        locals: vec![OriginId(1); body.locals.len()],
+        terminators: vec![OriginId(0); body.function_blocks().len()],
+        locals: vec![OriginId(1); body.function_locals().len()],
         item_path,
         root: None,
     };

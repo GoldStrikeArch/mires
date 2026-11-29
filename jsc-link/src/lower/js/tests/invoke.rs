@@ -11,7 +11,7 @@ fn call(interns: &mut Interns, name: &str, args: Vec<ValueId>) -> OpKind {
         },
         function: None,
         args,
-        track_caller: None,
+        track_caller: CallerLocation::None,
         semantic: CallSemantic::Ordinary,
         host: None,
     }
@@ -57,46 +57,31 @@ fn fixture(interns: &mut Interns) -> Func {
         NO_ORIGIN,
     );
     let before = b.op(entry, call(interns, "before", vec![x]), I32, NO_ORIGIN);
-    let a = b.op(
+    let a = b.invoke_op(
         entry,
         call(interns, "$invoke0", vec![one, before]),
         I32,
         NO_ORIGIN,
-    );
-    b.terminate(
-        entry,
-        RTerm::Invoke {
-            normal: (first, vec![before]),
-            unwind: (cleanup, vec![one]),
-        },
+        (first, vec![before]),
+        (cleanup, vec![one]),
     );
     b.effect(first, OpKind::CellStore { cell: state, v: a }, NO_ORIGIN);
-    let result = b.op(
+    let result = b.invoke_op(
         first,
         call(interns, "$invoke0", vec![two, carry]),
         I32,
         NO_ORIGIN,
-    );
-    b.terminate(
-        first,
-        RTerm::Invoke {
-            normal: (second, vec![]),
-            unwind: (cleanup, vec![two]),
-        },
+        (second, vec![]),
+        (cleanup, vec![two]),
     );
     b.terminate(second, RTerm::Return(Some(result)));
     let loaded = b.op(cleanup, OpKind::CellLoad(state), I32, NO_ORIGIN);
-    b.effect(
+    b.invoke_effect(
         cleanup,
         call(interns, "$exception", vec![phase, loaded]),
         NO_ORIGIN,
-    );
-    b.terminate(
-        cleanup,
-        RTerm::Invoke {
-            normal: (cleaned, vec![]),
-            unwind: (outer, vec![]),
-        },
+        (cleaned, vec![]),
+        (outer, vec![]),
     );
     b.terminate(cleaned, RTerm::Goto(outer, vec![]));
     b.effect(outer, call(interns, "$caught", vec![]), NO_ORIGIN);
@@ -109,37 +94,41 @@ fn invoke_result_and_rethrow_require_their_control_path() {
     let mut interns = world();
     let func = fixture(&mut interns);
     func.verify(&interns.types).unwrap();
-    let result = func.blocks[0].ops.last().unwrap().result.unwrap();
+    let result = func.blocks[RBlockId(0)]
+        .invoke_op()
+        .unwrap()
+        .result
+        .unwrap();
     let mut bad = func.clone();
-    bad.blocks[3].term = RTerm::Return(Some(result));
+    bad.blocks[RBlockId(3)].term = RTerm::Return(Some(result));
     assert!(bad
         .verify(&interns.types)
         .unwrap_err()
         .to_string()
         .contains("not dominated"));
     let mut bad = func.clone();
-    bad.blocks[2].term = RTerm::Goto(RBlockId(1), vec![func.params[0]]);
+    bad.blocks[RBlockId(2)].term = RTerm::Goto(RBlockId(1), vec![func.params[0]]);
     assert!(bad
         .verify(&interns.types)
         .unwrap_err()
         .to_string()
         .contains("must be private"));
     let mut bad = func.clone();
-    bad.blocks[2].term = RTerm::Goto(RBlockId(5), vec![]);
+    bad.blocks[RBlockId(2)].term = RTerm::Goto(RBlockId(5), vec![]);
     assert!(bad
         .verify(&interns.types)
         .unwrap_err()
         .to_string()
         .contains("no pending exception"));
     let mut bad = func.clone();
-    bad.blocks[0].ops.last_mut().unwrap().kind = OpKind::Copy(func.params[0]);
+    bad.blocks[RBlockId(0)].invoke_op_mut().unwrap().kind = OpKind::Copy(func.params[0]);
     assert!(bad
         .verify(&interns.types)
         .unwrap_err()
         .to_string()
         .contains("call, drop, or assert"));
     let mut bad = func.clone();
-    if let RTerm::Invoke { normal, .. } = &mut bad.blocks[0].term {
+    if let RTerm::Invoke { normal, .. } = &mut bad.blocks[RBlockId(0)].term {
         normal.1[0] = result;
     }
     assert!(bad
@@ -148,7 +137,7 @@ fn invoke_result_and_rethrow_require_their_control_path() {
         .to_string()
         .contains("not dominated"));
     let mut bad = func.clone();
-    if let RTerm::Invoke { unwind, .. } = &mut bad.blocks[0].term {
+    if let RTerm::Invoke { unwind, .. } = &mut bad.blocks[RBlockId(0)].term {
         unwind.1.clear();
     }
     assert!(bad
@@ -165,7 +154,7 @@ fn invoke_emission_preserves_order_state_and_exception_identity() {
     let mut interns = world();
     let func = fixture(&mut interns);
     func.verify(&interns.types).unwrap();
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let harness = r#"
 const assert = require('node:assert/strict');
 let trace, failAt, cleanupThrows, outerThrows, thrown, replacement;
@@ -248,7 +237,7 @@ fn check_emission(
                             .inline
                             .iter()
                             .all(|value| func.blocks.iter().any(|block| {
-                                block.ops.iter().any(|op| {
+                                block.all_ops().any(|op| {
                                     op.result == Some(*value)
                                         && matches!(
                                             op.kind,
@@ -264,14 +253,13 @@ fn check_emission(
                                 .enumerate()
                                 .find_map(|(bi, block)| {
                                     block
-                                        .ops
-                                        .iter()
+                                        .all_ops()
                                         .position(|op| op.result == Some(value))
                                         .map(|oi| (bi, oi))
                                 })
                                 .expect("inlined value must be defined by an op in a single block");
                             for (bi, block) in func.blocks.iter().enumerate() {
-                                if let crate::jir::repr::RTerm::Invoke { normal, unwind } =
+                                if let crate::jir::repr::RTerm::Invoke { normal, unwind, .. } =
                                     &block.term
                                 {
                                     assert!(
@@ -279,7 +267,7 @@ fn check_emission(
                                         "inlined value {value:?} must not be used on Invoke edge"
                                     );
                                 }
-                                for (oi, op) in block.ops.iter().enumerate() {
+                                for (oi, op) in block.all_ops().enumerate() {
                                     if !op.kind.uses().contains(&value) {
                                         continue;
                                     }
@@ -287,9 +275,7 @@ fn check_emission(
                                         bi, def_block,
                                         "inlined value {value:?} in Invoke fn must stay block-local and not cross Invoke boundary"
                                     );
-                                    if matches!(block.term, crate::jir::repr::RTerm::Invoke { .. })
-                                    {
-                                        let is_last = oi + 1 == block.ops.len();
+                                    if block.is_invoke_op(oi) {
                                         let is_throwing = matches!(
                                             op.kind,
                                             OpKind::Call { .. }
@@ -299,11 +285,13 @@ fn check_emission(
                                                 | OpKind::Assert { .. }
                                         );
                                         assert!(
-                                            !(is_last && is_throwing),
+                                            !is_throwing,
                                             "inlined value {value:?} must not be consumed by protected Invoke op"
                                         );
                                     }
-                                    for between in &block.ops[def_pos + 1..oi] {
+                                    for between in
+                                        &block.plain_ops[def_pos + 1..oi.min(block.plain_ops.len())]
+                                    {
                                         assert!(
                                             !matches!(
                                                 between.kind,
@@ -424,7 +412,7 @@ fn protected_drop_runs_each_loop_iteration_and_rethrows_its_error() {
         },
         NO_ORIGIN,
     );
-    b.effect(
+    b.invoke_effect(
         header,
         OpKind::Drop {
             root: Root::Cell(state),
@@ -435,13 +423,8 @@ fn protected_drop_runs_each_loop_iteration_and_rethrows_its_error() {
             },
         },
         NO_ORIGIN,
-    );
-    b.terminate(
-        header,
-        RTerm::Invoke {
-            normal: (normal, vec![]),
-            unwind: (cleanup, vec![]),
-        },
+        (normal, vec![]),
+        (cleanup, vec![]),
     );
     let more = b.op(
         normal,
@@ -468,7 +451,7 @@ fn protected_drop_runs_each_loop_iteration_and_rethrows_its_error() {
     b.terminate(cleanup, RTerm::Throw(None));
     let func = b.finish();
     func.verify(&interns.types).unwrap();
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let harness = r#"
 const assert = require('node:assert/strict');
 let trace, failAt, thrown;
@@ -629,7 +612,7 @@ fn semantic_fixture(interns: &mut Interns, shape: usize) -> Body {
             destination,
             target,
             unwind,
-            track_caller: None,
+            track_caller: CallerLocation::None,
             host: None,
         })
     };
@@ -715,41 +698,45 @@ fn semantic_fixture(interns: &mut Interns, shape: usize) -> Body {
     ];
     Body {
         item: item(1),
-        kind: BodyKind::Function,
+        kind: BodyKind::Function {
+            locals: IndexVec::from(
+                [
+                    I32,
+                    BOOL,
+                    REF_I32,
+                    if shape == 4 { POINT } else { I32 },
+                    I32,
+                    BOOL,
+                    REF_I32,
+                    UNIT,
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, ty)| Local {
+                    id: LocalId(index as u32),
+                    ty,
+                    role: match index {
+                        0 => LocalRole::Return,
+                        1 | 2 => LocalRole::Argument,
+                        _ => LocalRole::Temporary,
+                    },
+                })
+                .collect::<Vec<_>>(),
+            ),
+            blocks: IndexVec::from(
+                data.into_iter()
+                    .enumerate()
+                    .map(|(index, (statements, terminator))| BasicBlock {
+                        id: BlockId(index as u32),
+                        cleanup: index >= 4,
+                        statements,
+                        terminator,
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        },
         semantic: BodySemantic::Ordinary,
         signature: signature(vec![BOOL, REF_I32], I32),
-        locals: [
-            I32,
-            BOOL,
-            REF_I32,
-            if shape == 4 { POINT } else { I32 },
-            I32,
-            BOOL,
-            REF_I32,
-            UNIT,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(index, ty)| Local {
-            id: LocalId(index as u32),
-            ty,
-            role: match index {
-                0 => LocalRole::Return,
-                1 | 2 => LocalRole::Argument,
-                _ => LocalRole::Temporary,
-            },
-        })
-        .collect(),
-        blocks: data
-            .into_iter()
-            .enumerate()
-            .map(|(index, (statements, terminator))| BasicBlock {
-                id: BlockId(index as u32),
-                cleanup: index >= 4,
-                statements,
-                terminator,
-            })
-            .collect(),
     }
 }
 
@@ -796,15 +783,21 @@ console.log(checks);
         body.verify(&interns.types, &interns).unwrap();
         let func = crate::lower::ssa::build(&body, None, &interns.types, &interns).unwrap();
         func.verify(&interns.types).unwrap();
-        assert_eq!(func.blocks.len(), body.blocks.len() + 2);
-        assert!(matches!(func.blocks[2].term, RTerm::Invoke { .. }));
-        assert!(matches!(func.blocks[4].term, RTerm::Invoke { .. }));
-        let RTerm::Invoke { normal, .. } = &func.blocks[2].term else {
+        assert_eq!(func.blocks.len(), body.function_blocks().len() + 2);
+        assert!(matches!(
+            func.blocks[RBlockId(2)].term,
+            RTerm::Invoke { .. }
+        ));
+        assert!(matches!(
+            func.blocks[RBlockId(4)].term,
+            RTerm::Invoke { .. }
+        ));
+        let RTerm::Invoke { normal, .. } = &func.blocks[RBlockId(2)].term else {
             unreachable!()
         };
         assert_ne!(normal.0, RBlockId(1));
         assert!(matches!(
-            func.blocks[normal.0 .0 as usize].term,
+            func.blocks[normal.0].term,
             RTerm::Goto(RBlockId(1), _)
         ));
         check_emission(
@@ -840,7 +833,7 @@ fn semantic_cleanup_obeys_initialization_flags_and_zero_sized_call_results() {
             }),
         },
     };
-    let Terminator::Call(mut make) = body.blocks[2].terminator.clone() else {
+    let Terminator::Call(mut make) = body.function_blocks()[2].terminator.clone() else {
         unreachable!()
     };
     make.callee = Callee::Direct {
@@ -850,7 +843,7 @@ fn semantic_cleanup_obeys_initialization_flags_and_zero_sized_call_results() {
     make.arguments.clear();
     make.target = Some(BlockId(1));
     make.unwind = Unwind::Cleanup(BlockId(3));
-    let Terminator::Call(mut step) = body.blocks[2].terminator.clone() else {
+    let Terminator::Call(mut step) = body.function_blocks()[2].terminator.clone() else {
         unreachable!()
     };
     step.arguments.clear();
@@ -865,7 +858,7 @@ fn semantic_cleanup_obeys_initialization_flags_and_zero_sized_call_results() {
         async_drop: None,
         glue: DropGlue::Direct {
             item: item(2),
-            link_name: match &body.blocks[4].terminator {
+            link_name: match &body.function_blocks()[4].terminator {
                 Terminator::Drop {
                     glue: DropGlue::Direct { link_name, .. },
                     ..
@@ -896,16 +889,17 @@ fn semantic_cleanup_obeys_initialization_flags_and_zero_sized_call_results() {
         (vec![], Terminator::UnwindResume),
         (vec![], Terminator::Return),
     ];
-    body.blocks = data
-        .into_iter()
-        .enumerate()
-        .map(|(index, (statements, terminator))| BasicBlock {
-            id: BlockId(index as u32),
-            cleanup: (3..6).contains(&index),
-            statements,
-            terminator,
-        })
-        .collect();
+    *body.function_blocks_mut().unwrap() = IndexVec::from(
+        data.into_iter()
+            .enumerate()
+            .map(|(index, (statements, terminator))| BasicBlock {
+                id: BlockId(index as u32),
+                cleanup: (3..6).contains(&index),
+                statements,
+                terminator,
+            })
+            .collect::<Vec<_>>(),
+    );
     body.verify(&interns.types, &interns).unwrap();
     let func = crate::lower::ssa::build(&body, None, &interns.types, &interns).unwrap();
     let harness = r#"
@@ -949,7 +943,7 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
     point.layout.size = Some(4);
     interns.types.replace(point);
     let mut body = semantic_fixture(&mut interns, 0);
-    let Terminator::Call(mut step) = body.blocks[2].terminator.clone() else {
+    let Terminator::Call(mut step) = body.function_blocks()[2].terminator.clone() else {
         unreachable!()
     };
     step.arguments.clear();
@@ -983,35 +977,40 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
         kind: OperandKind::Constant(Constant::ZeroSized),
     };
     body.signature = signature(vec![REF_POINT], UNIT);
-    body.locals = [UNIT, REF_POINT, UNIT, I32]
+    let (body_locals, body_blocks) = body.as_function_mut().unwrap();
+    *body_locals = IndexVec::from(
+        [UNIT, REF_POINT, UNIT, I32]
+            .into_iter()
+            .enumerate()
+            .map(|(index, ty)| Local {
+                id: LocalId(index as u32),
+                ty,
+                role: match index {
+                    0 => LocalRole::Return,
+                    1 => LocalRole::Argument,
+                    _ => LocalRole::Temporary,
+                },
+            })
+            .collect::<Vec<_>>(),
+    );
+    *body_blocks = IndexVec::from(
+        [
+            Terminator::Call(step),
+            Terminator::Return,
+            Terminator::Call(cleanup),
+            Terminator::UnwindResume,
+        ]
         .into_iter()
         .enumerate()
-        .map(|(index, ty)| Local {
-            id: LocalId(index as u32),
-            ty,
-            role: match index {
-                0 => LocalRole::Return,
-                1 => LocalRole::Argument,
-                _ => LocalRole::Temporary,
-            },
+        .map(|(index, terminator)| BasicBlock {
+            id: BlockId(index as u32),
+            cleanup: index >= 2,
+            statements: vec![],
+            terminator,
         })
-        .collect();
-    body.blocks = [
-        Terminator::Call(step),
-        Terminator::Return,
-        Terminator::Call(cleanup),
-        Terminator::UnwindResume,
-    ]
-    .into_iter()
-    .enumerate()
-    .map(|(index, terminator)| BasicBlock {
-        id: BlockId(index as u32),
-        cleanup: index >= 2,
-        statements: vec![],
-        terminator,
-    })
-    .collect();
-    body.blocks[1].statements.push(Statement {
+        .collect::<Vec<_>>(),
+    );
+    body_blocks[BlockId(1)].statements.push(Statement {
         kind: StatementKind::Assign {
             destination: zero_destination,
             value: Rvalue::Use(Operand {
@@ -1025,7 +1024,7 @@ fn semantic_zero_sized_destination_keeps_its_synthetic_place() {
     assert!(func
         .blocks
         .iter()
-        .flat_map(|block| &block.ops)
+        .flat_map(|block| block.all_ops())
         .any(|op| matches!(op.kind, OpKind::BorrowView { .. })
             && op.result.is_some_and(|value| func.ty(value) == Some(UNIT))));
     let harness = r#"
@@ -1049,10 +1048,11 @@ console.log(checks);
 
 #[test]
 fn semantic_diverging_call_rethrows_or_aborts_after_an_unexpected_return() {
-    use rcgjs_object::jir::semantic::Terminator;
+    use rcgjs_object::jir::semantic::{BlockId, Terminator};
     let mut interns = world();
     let mut body = semantic_fixture(&mut interns, 0);
-    let Terminator::Call(call) = &mut body.blocks[2].terminator else {
+    let Terminator::Call(call) = &mut body.function_blocks_mut().unwrap()[BlockId(2)].terminator
+    else {
         unreachable!()
     };
     call.target = None;
@@ -1083,12 +1083,12 @@ console.log(checks);
 #[test]
 fn synthetic_success_writes_retain_the_call_origin_and_in_cleanup_termination_declines() {
     use rcgjs_object::jir::origin::{Origin, OriginId, OriginKind, OriginTable};
-    use rcgjs_object::jir::semantic::{TerminateReason, Terminator};
+    use rcgjs_object::jir::semantic::{BlockId, TerminateReason, Terminator};
     let mut interns = world();
     let mut body = semantic_fixture(&mut interns, 1);
     let origins = OriginTable {
         origins: body
-            .blocks
+            .function_blocks()
             .iter()
             .map(|_| Origin {
                 kind: OriginKind::Terminator,
@@ -1097,26 +1097,33 @@ fn synthetic_success_writes_retain_the_call_origin_and_in_cleanup_termination_de
                 inline_stack: vec![],
             })
             .collect(),
-        statements: vec![OriginId(0); body.blocks.iter().map(|block| block.statements.len()).sum()],
-        terminators: (0..body.blocks.len())
+        statements: vec![
+            OriginId(0);
+            body.function_blocks()
+                .iter()
+                .map(|block| block.statements.len())
+                .sum()
+        ],
+        terminators: (0..body.function_blocks().len())
             .map(|index| OriginId(index as u32))
             .collect(),
-        locals: vec![OriginId(0); body.locals.len()],
+        locals: vec![OriginId(0); body.function_locals().len()],
         item_path: interns.intern_str("entry"),
         root: None,
     };
     let func = crate::lower::ssa::build(&body, Some(&origins), &interns.types, &interns).unwrap();
-    let RTerm::Invoke { normal, .. } = func.blocks[2].term.clone() else {
+    let RTerm::Invoke { normal, .. } = func.blocks[RBlockId(2)].term.clone() else {
         unreachable!()
     };
-    let operations = &func.blocks[normal.0 .0 as usize].ops;
+    let operations = &func.blocks[normal.0].plain_ops;
     assert!(operations
         .iter()
         .any(|op| matches!(op.kind, OpKind::CellStore { .. })));
     assert!(operations.iter().all(|op| op.origin == OriginId(2)));
     let resumed = crate::lower::ssa::build(&body, None, &interns.types, &interns).unwrap();
     // A terminate inside cleanup still declines: it needs an abort boundary of its own.
-    body.blocks[7].terminator = Terminator::UnwindTerminate(TerminateReason::InCleanup);
+    body.function_blocks_mut().unwrap()[BlockId(7)].terminator =
+        Terminator::UnwindTerminate(TerminateReason::InCleanup);
     assert!(
         crate::lower::ssa::build(&body, None, &interns.types, &interns)
             .unwrap_err()
@@ -1126,7 +1133,8 @@ fn synthetic_success_writes_retain_the_call_origin_and_in_cleanup_termination_de
     // The `Abi` reason ends the cleanup path of an `extern "C" fn` under `-Cpanic=unwind`. What
     // reaches it is a host exception (a Rust panic is an abort every handler rethrows), and it
     // leaves with its identity once the drops ran: the same lowering as `UnwindResume`.
-    body.blocks[7].terminator = Terminator::UnwindTerminate(TerminateReason::Abi);
+    body.function_blocks_mut().unwrap()[BlockId(7)].terminator =
+        Terminator::UnwindTerminate(TerminateReason::Abi);
     body.verify(&interns.types, &interns).unwrap();
     let terminated = crate::lower::ssa::build(&body, None, &interns.types, &interns).unwrap();
     terminated.verify(&interns.types).unwrap();
@@ -1208,13 +1216,13 @@ fn goto_chain_in_invoke_function_never_fuses_across_blocks() {
         I32,
         NO_ORIGIN,
     );
-    let call_res = b.op(mid, call(&mut interns, "step", vec![arg]), I32, NO_ORIGIN);
-    b.terminate(
+    let call_res = b.invoke_op(
         mid,
-        RTerm::Invoke {
-            normal: (after, Vec::new()),
-            unwind: (cleanup, Vec::new()),
-        },
+        call(&mut interns, "step", vec![arg]),
+        I32,
+        NO_ORIGIN,
+        (after, Vec::new()),
+        (cleanup, Vec::new()),
     );
     b.terminate(after, RTerm::Return(Some(call_res)));
     b.effect(cleanup, call(&mut interns, "cleanup", vec![x]), NO_ORIGIN);
@@ -1222,7 +1230,7 @@ fn goto_chain_in_invoke_function_never_fuses_across_blocks() {
 
     let func = b.finish();
     func.verify(&interns.types).unwrap();
-    let body = body_of(BodyKind::Function, func.sig.clone());
+    let body = body_of(fn_body_kind(), func.sig.clone());
     let harness = r#"
 const assert = require('node:assert/strict');
 let trace, shouldThrow, thrown;

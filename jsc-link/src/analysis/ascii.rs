@@ -258,7 +258,7 @@ where
     for (name, func) in input.funcs {
         let types = get_interns(name).map(|i| &i.types);
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 refs::scan_op(func, op, types, &mut scan);
                 if let OpKind::Host { payload, .. } = &op.kind {
                     for (_, helper) in payload.helpers() {
@@ -341,7 +341,7 @@ impl<'a> AsciiFuncCx<'a> {
         let mut defs: IndexVec<ValueId, Option<&'a Op>> =
             IndexVec::from_elem(None, func.values.len());
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let Some(res) = op.result {
                     defs[res] = Some(op);
                 }
@@ -417,7 +417,7 @@ impl<'a> AsciiFuncCx<'a> {
         // Ops and calls.
         let mut returns = Vec::new();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 // Record direct call edges regardless of whether the result is trackable.
                 if let OpKind::Call {
                     callee: Callee::Direct { item, link_name },
@@ -1009,9 +1009,8 @@ fn analyze_owned_strings(
 ) -> OwnedStringAnalysis {
     let owned_cells: BTreeSet<CellId> = func
         .cells
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, cell)| is_owned_string_ty(table, cell.ty).then_some(CellId(idx as u32)))
+        .iter_enumerated()
+        .filter_map(|(cell_id, cell)| is_owned_string_ty(table, cell.ty).then_some(cell_id))
         .collect();
     let has_owned_vals = val_types.contains(&AsciiType::OwnedString);
     if owned_cells.is_empty() && !has_owned_vals {
@@ -1040,7 +1039,7 @@ fn analyze_owned_strings(
 
 fn collect_owned_string_ops(func: &Func, val_types: &[AsciiType], state: &mut OwnedStringState) {
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::CellStore { cell, v } if state.owned_cells.contains(cell) => {
                     if val_types.get(v.0 as usize).copied() == Some(AsciiType::OwnedString) {
@@ -1111,7 +1110,7 @@ fn propagate_mut_string_refs(func: &Func, mut_refs: &mut BTreeMap<ValueId, Strin
     loop {
         let mut changed = false;
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let Some(res) = op.result else { continue };
                 if mut_refs.contains_key(&res) {
                     continue;
@@ -1154,7 +1153,7 @@ fn audit_mut_string_ref_uses(cx: &OwnedStringCx<'_>, state: &mut OwnedStringStat
                 state.bad.insert(target);
             }
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             let uses = op.kind.uses();
             let mut touched: Vec<(ValueId, StringTarget)> = Vec::new();
             for u in &uses {
@@ -1351,7 +1350,7 @@ fn unsigned_upper_bound(
     if depth > 8 {
         return None;
     }
-    let ty = func.values.get(v.0 as usize)?.ty;
+    let ty = func.values.get(v)?.ty;
     let bit_width: u32 = match table.get(table.peeled(ty)).map(|d| &d.kind) {
         Some(TypeKind::Char) => 32,
         Some(TypeKind::Integer {
@@ -1449,7 +1448,7 @@ fn collect_disqualified(
 ) -> BTreeSet<ValueId> {
     let mut bad = BTreeSet::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::SetField { base, .. } | OpKind::SetDiscriminant { base, .. } => {
                     bad.insert(*base);
@@ -1583,7 +1582,7 @@ where
             }
         }
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let OpKind::Call {
                     callee: Callee::Direct { item, .. },
                     function: None,
@@ -1668,7 +1667,7 @@ where
         ) && func.params.len() == 1
             && type_table.is_zst(func.sig.result)
         {
-            if let Some(p0_ty) = func.values.get(func.params[0].0 as usize).map(|v| v.ty) {
+            if let Some(p0_ty) = func.values.get(func.params[0]).map(|v| v.ty) {
                 if let Some(elem) = is_mut_slice_ref(type_table, p0_ty) {
                     if type_table.get(elem).is_some_and(|d| d.layout.sized) {
                         insert_with_clones(&mut out.reverse);
@@ -1681,9 +1680,9 @@ where
         ) && func.params.len() == 3
             && type_table.is_zst(func.sig.result)
         {
-            let p0_ty = func.values.get(func.params[0].0 as usize).map(|v| v.ty);
-            let p1_ty = func.values.get(func.params[1].0 as usize).map(|v| v.ty);
-            let p2_ty = func.values.get(func.params[2].0 as usize).map(|v| v.ty);
+            let p0_ty = func.values.get(func.params[0]).map(|v| v.ty);
+            let p1_ty = func.values.get(func.params[1]).map(|v| v.ty);
+            let p2_ty = func.values.get(func.params[2]).map(|v| v.ty);
             let is_usize = p2_ty.is_some_and(|ty| {
                 matches!(
                     type_table.get(type_table.peeled(ty)).map(|d| &d.kind),
@@ -1719,11 +1718,11 @@ where
         {
             let p0_ok = func
                 .values
-                .get(func.params[0].0 as usize)
+                .get(func.params[0])
                 .is_some_and(|v| is_shared_u8_slice_ref(type_table, v.ty));
             let p1_ok = func
                 .values
-                .get(func.params[1].0 as usize)
+                .get(func.params[1])
                 .is_some_and(|v| is_shared_u8_slice_ref(type_table, v.ty));
             if p0_ok && p1_ok {
                 if origin_path.ends_with("starts_with") {
@@ -1753,7 +1752,7 @@ where
             continue;
         }
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if let OpKind::Call {
                     callee: Callee::Direct { item, .. },
                     function: None,
@@ -1825,9 +1824,9 @@ where
         let [p0, p1, p2, _p3] = func.params.as_slice() else {
             continue;
         };
-        let p0_ty = func.values.get(p0.0 as usize).map(|v| v.ty);
-        let p1_ty = func.values.get(p1.0 as usize).map(|v| v.ty);
-        let p2_ty = func.values.get(p2.0 as usize).map(|v| v.ty);
+        let p0_ty = func.values.get(*p0).map(|v| v.ty);
+        let p1_ty = func.values.get(*p1).map(|v| v.ty);
+        let p2_ty = func.values.get(*p2).map(|v| v.ty);
         let is_usize = |ty: Option<TypeId>| {
             ty.is_some_and(|ty| {
                 matches!(
@@ -1960,7 +1959,7 @@ mod tests {
     use rcgjs_object::jir::types::{
         FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalForm, TypeDescriptor, TypeMeta,
     };
-    use rcgjs_object::jir::OriginId;
+    use rcgjs_object::jir::{CallerLocation, InlineHint, OriginId};
     use rcgjs_object::object::Linkage;
 
     const STR_PRIM: TypeId = TypeId(1);
@@ -2098,9 +2097,7 @@ mod tests {
                 parameters: args.len() as u16 + u16::from(caller_location),
                 spread: None,
                 caller_location,
-                inline_never: false,
-                inline_hint: false,
-                inline_always: false,
+                inline: InlineHint::None,
             },
             arguments: args,
             result,
@@ -2172,7 +2169,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![p],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrTrim),
                 host: None,
             },
@@ -2199,7 +2196,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2245,7 +2242,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![lit_ascii, slice_idx_arg],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrIndex),
                 host: None,
             },
@@ -2264,7 +2261,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::IntToString),
                 host: None,
             },
@@ -2290,7 +2287,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![base_borrow],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
                 host: None,
             },
@@ -2306,7 +2303,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::IntToString),
                 host: None,
             },
@@ -2342,7 +2339,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![host_mut_borrow],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
                 host: None,
             },
@@ -2351,7 +2348,7 @@ mod tests {
         );
         other_str_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(base_as_str)));
         let mut string_cases_func = other_str_b.finish();
-        string_cases_func.values[host_mutated.0 as usize].carrier = Carrier::HostString;
+        string_cases_func.values[host_mutated].carrier = Carrier::HostString;
 
         let int_str = caller_b.op(
             FuncBuilder::ENTRY,
@@ -2362,7 +2359,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::IntToString),
                 host: None,
             },
@@ -2388,7 +2385,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![int_str_ref],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StringAsStr),
                 host: None,
             },
@@ -2404,7 +2401,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![lit_ascii, lit_wide],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrStripPrefix),
                 host: None,
             },
@@ -2430,7 +2427,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![unwrapped],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2446,7 +2443,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![lit_ascii],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2462,7 +2459,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![lit_wide],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2478,7 +2475,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![lit_ascii],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -2505,7 +2502,7 @@ mod tests {
             },
         );
         let mut caller_func = caller_b.finish();
-        caller_func.values[int_str.0 as usize].carrier = Carrier::HostString;
+        caller_func.values[int_str].carrier = Carrier::HostString;
 
         let fail_path = StrId(interns.strings.len() as u32);
         interns.strings.push("str::slice_error_fail".to_owned());
@@ -2650,7 +2647,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![lit, idx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrIndex),
                 host: None,
             },
@@ -2896,7 +2893,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrNew),
                 host: None,
             },
@@ -2932,7 +2929,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![mref1, ch_dash],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPush),
                 host: None,
             },
@@ -3005,7 +3002,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![mref2, digit_ch],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPush),
                 host: None,
             },
@@ -3036,7 +3033,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![mref3, lit_ascii],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPushStr),
                 host: None,
             },
@@ -3069,7 +3066,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrNew),
                 host: None,
             },
@@ -3109,7 +3106,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![bmref, lit_wide],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrPushStr),
                 host: None,
             },
@@ -3154,7 +3151,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![clit],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::StrLen),
                 host: None,
             },
@@ -3170,7 +3167,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![cp],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3206,7 +3203,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![good_ref],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
                 host: None,
             },
@@ -3222,7 +3219,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3258,7 +3255,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![bad_ref],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
                 host: None,
             },

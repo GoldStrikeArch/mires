@@ -1,10 +1,11 @@
 //! The JIR-S interpreter: evaluates a [`Body`] with every local a heap object.
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    AggregateKind, AssertMessage, BlockId, Body, BodyKind, Call, Callee, Constant, DirectItemRef,
-    LocalId, LocalRole, Operand, OperandKind, Place, Projection, Rvalue, StatementKind, Terminator,
-    TypeId,
+    AggregateKind, AssertMessage, BlockId, BlockTable, Body, Call, Callee, Constant, DirectItemRef,
+    LocalId, LocalRole, LocalTable, Operand, OperandKind, Place, Projection, Rvalue, StatementKind,
+    Terminator, TypeId,
 };
 use rcgjs_object::jir::types::TypeTable;
 
@@ -45,11 +46,13 @@ pub fn run_body(
 /// a function.
 pub struct SemanticInterpreter<'a> {
     body: &'a Body,
+    body_locals: &'a LocalTable,
+    body_blocks: &'a BlockTable,
     table: &'a TypeTable,
     interns: &'a Interns,
     hooks: &'a Hooks<'a>,
     heap: &'a mut Heap,
-    locals: Vec<HeapId>,
+    locals: IndexVec<LocalId, HeapId>,
     budget: Budget,
     pub trace: Vec<Event>,
 }
@@ -63,12 +66,12 @@ impl<'a> SemanticInterpreter<'a> {
         heap: &'a mut Heap,
         args: Vec<Value>,
     ) -> Result<Self, Trap> {
-        if !matches!(body.kind, BodyKind::Function) {
+        let Some((body_locals, body_blocks)) = body.as_function() else {
             return Err(Trap::Unsupported("evaluating a static or vtable body"));
-        }
-        let mut locals = Vec::with_capacity(body.locals.len());
+        };
+        let mut locals = IndexVec::with_capacity(body_locals.len());
         let mut args = args.into_iter();
-        for local in &body.locals {
+        for local in body_locals {
             let value = match local.role {
                 LocalRole::Argument => args
                     .next()
@@ -82,6 +85,8 @@ impl<'a> SemanticInterpreter<'a> {
         }
         Ok(Self {
             body,
+            body_locals,
+            body_blocks,
             table,
             interns,
             hooks,
@@ -96,15 +101,14 @@ impl<'a> SemanticInterpreter<'a> {
 
     fn local(&self, local: LocalId) -> Result<HeapId, Trap> {
         self.locals
-            .get(local.0 as usize)
+            .get(local)
             .copied()
             .ok_or(Trap::Malformed("statement names a missing local"))
     }
 
     fn local_type(&self, local: LocalId) -> Result<TypeId, Trap> {
-        self.body
-            .locals
-            .get(local.0 as usize)
+        self.body_locals
+            .get(local)
             .map(|local| local.ty)
             .ok_or(Trap::Malformed("statement names a missing local"))
     }
@@ -392,9 +396,8 @@ impl<'a> SemanticInterpreter<'a> {
         let mut block = BlockId(0);
         loop {
             let basic_block = self
-                .body
-                .blocks
-                .get(block.0 as usize)
+                .body_blocks
+                .get(block)
                 .ok_or(Trap::Malformed("terminator names a missing block"))?;
             if basic_block.cleanup {
                 return Err(Trap::Unwind);

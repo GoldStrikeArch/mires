@@ -156,9 +156,9 @@ fn expand_copies(
     interns: &Interns,
     contracts: &BTreeMap<JsName, Contract>,
 ) -> u32 {
-    let mut calls: BTreeMap<ValueId, (usize, usize, Contract, Vec<ValueId>)> = BTreeMap::new();
-    for (block_index, block) in func.blocks.iter().enumerate() {
-        for (op_index, op) in block.ops.iter().enumerate() {
+    let mut calls: BTreeMap<ValueId, (RBlockId, usize, Contract, Vec<ValueId>)> = BTreeMap::new();
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (op_index, op) in block.all_ops().enumerate() {
             let (
                 Some(result),
                 OpKind::Call {
@@ -178,17 +178,14 @@ fn expand_copies(
             let Some(contract) = contracts.get(name) else {
                 continue;
             };
-            if contract.ty == func.values[result.0 as usize].ty
+            if contract.ty == func.values[result].ty
                 && contract
                     .fields
                     .iter()
                     .flatten()
                     .all(|parameter| *parameter < args.len())
             {
-                calls.insert(
-                    result,
-                    (block_index, op_index, contract.clone(), args.clone()),
-                );
+                calls.insert(result, (block_id, op_index, contract.clone(), args.clone()));
             }
         }
     }
@@ -202,9 +199,9 @@ fn expand_copies(
     // unconditionally enters a unique-predecessor successor, and the copy occurs before any use
     // of the result or effect in that successor. The same predicate within one block admits pure
     // producer bookkeeping while continuing to reject the mutation regression protected below.
-    let mut safe_copies: BTreeSet<(usize, usize)> = BTreeSet::new();
-    for (block_index, block) in func.blocks.iter().enumerate() {
-        for (op_index, op) in block.ops.iter().enumerate() {
+    let mut safe_copies: BTreeSet<(RBlockId, usize)> = BTreeSet::new();
+    for (block_id, block) in func.blocks.iter_enumerated() {
+        for (op_index, op) in block.plain_ops.iter().enumerate() {
             let (Some(_), OpKind::Copy(source)) = (op.result, &op.kind) else {
                 continue;
             };
@@ -225,27 +222,27 @@ fn expand_copies(
                     !uses_source
                 })
             };
-            let safe = if *call_block == block_index {
-                *call_index < op_index && prefix_is_safe(&block.ops[call_index + 1..op_index])
+            let safe = if *call_block == block_id {
+                *call_index < op_index && prefix_is_safe(&block.plain_ops[call_index + 1..op_index])
             } else {
                 let source_block = &func.blocks[*call_block];
-                *call_index + 1 == source_block.ops.len()
+                *call_index + 1 == source_block.op_count()
                     && matches!(
                         source_block.term,
                         crate::jir::repr::RTerm::Goto(target, _) if target == block.id
                     )
-                    && cfg.preds[block_index].as_slice() == [RBlockId(*call_block as u32)]
-                    && prefix_is_safe(&block.ops[..op_index])
+                    && cfg.preds[block_id.0 as usize].as_slice() == [*call_block]
+                    && prefix_is_safe(&block.plain_ops[..op_index])
             };
             if safe {
-                safe_copies.insert((block_index, op_index));
+                safe_copies.insert((block_id, op_index));
             }
         }
     }
 
     let mut forwarded = 0u32;
-    for block_index in 0..func.blocks.len() {
-        let ops = std::mem::take(&mut func.blocks[block_index].ops);
+    for block_id in func.blocks.indices() {
+        let ops = std::mem::take(&mut func.blocks[block_id].plain_ops);
         let mut rewritten = Vec::with_capacity(ops.len());
         for (op_index, mut op) in ops.into_iter().enumerate() {
             let (Some(result), OpKind::Copy(source)) = (op.result, &op.kind) else {
@@ -256,11 +253,11 @@ fn expand_copies(
                 rewritten.push(op);
                 continue;
             };
-            if !safe_copies.contains(&(block_index, op_index)) {
+            if !safe_copies.contains(&(block_id, op_index)) {
                 rewritten.push(op);
                 continue;
             }
-            let result_def = func.values[result.0 as usize];
+            let result_def = func.values[result];
             if result_def.ty != contract.ty || result_def.carrier != Carrier::Baseline {
                 rewritten.push(op);
                 continue;
@@ -272,8 +269,7 @@ fn expand_copies(
             if shape.len() != contract.fields.len()
                 || !candidates::field_reads_resolve(&interns.types, result_def.ty, 0, shape.len())
                 || shape.iter().zip(&contract.fields).any(|(&ty, parameter)| {
-                    parameter
-                        .is_some_and(|parameter| func.values[args[parameter].0 as usize].ty != ty)
+                    parameter.is_some_and(|parameter| func.values[args[parameter]].ty != ty)
                 })
             {
                 rewritten.push(op);
@@ -321,7 +317,7 @@ fn expand_copies(
             };
             rewritten.push(op);
         }
-        func.blocks[block_index].ops = rewritten;
+        func.blocks[block_id].plain_ops = rewritten;
     }
     forwarded
 }
@@ -329,6 +325,7 @@ fn expand_copies(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jir::origin::CallerLocation;
     use crate::jir::repr::{CarrierPolicy, FuncBuilder, RTerm};
     use crate::jir::semantic::{AbiSignature, ConstTree, DefinitionId, ItemId, Signature};
     use crate::jir::types::{
@@ -475,7 +472,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![first_arg, second_arg],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -498,14 +495,14 @@ mod tests {
 
         assert_eq!(expand_copies(&mut caller, &interns, &contracts), 1);
         assert!(matches!(
-            caller.blocks[copy_block.0 as usize]
-                .ops
+            caller.blocks[copy_block]
+                .plain_ops
                 .last()
                 .map(|op| &op.kind),
             Some(OpKind::Aggregate { fields, .. }) if fields.len() == 2
         ));
-        assert!(caller.blocks[copy_block.0 as usize]
-            .ops
+        assert!(caller.blocks[copy_block]
+            .plain_ops
             .iter()
             .any(|op| matches!(op.kind, OpKind::Copy(value) if value == first_arg)));
         caller
@@ -550,7 +547,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![first_arg, second_arg],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -613,7 +610,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![first_arg, second_arg],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },

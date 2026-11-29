@@ -55,7 +55,7 @@ impl Cfg {
         let n = func.blocks.len();
         let mut incoming: Vec<Vec<&'a [ValueId]>> = vec![Vec::new(); n];
         for &id in &self.doms.rpo {
-            for (target, args) in func.blocks[id.0 as usize].term.edges() {
+            for (target, args) in func.blocks[id].term.edges() {
                 if let Some(slot) = incoming.get_mut(target.0 as usize) {
                     slot.push(args);
                 }
@@ -124,14 +124,13 @@ impl DefUse {
         let mut def_op = vec![None; n];
         let mut def_param = vec![None; n];
         let mut use_counts = vec![0u32; n];
-        for (bi, block) in func.blocks.iter().enumerate() {
-            let block_id = RBlockId(bi as u32);
+        for (block_id, block) in func.blocks.iter_enumerated() {
             for (pos, &param) in block.params.iter().enumerate() {
                 if let Some(slot) = def_param.get_mut(param.0 as usize) {
                     *slot = Some((block_id, pos));
                 }
             }
-            for (oi, op) in block.ops.iter().enumerate() {
+            for (oi, op) in block.all_ops().enumerate() {
                 if let Some(result) = op.result {
                     if let Some(slot) = def_op.get_mut(result.0 as usize) {
                         *slot = Some((block_id, oi));
@@ -169,7 +168,7 @@ impl DefUse {
     /// The defining [`Op`] of `v`, if `v` is defined by an op.
     pub(crate) fn def_op<'a>(&self, func: &'a Func, v: ValueId) -> Option<&'a Op> {
         let (block, idx) = self.def_site(v)?;
-        func.blocks.get(block.0 as usize)?.ops.get(idx)
+        func.blocks.get(block)?.op(idx)
     }
 
     /// The defining [`OpKind`] of `v`, if `v` is defined by an op.

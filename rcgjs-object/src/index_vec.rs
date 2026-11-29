@@ -165,6 +165,31 @@ impl<I: Idx, T> IndexVec<I, T> {
         self.raw.resize(new_len, value);
     }
 
+    /// Returns a reference to the first element, or `None` if empty.
+    pub fn first(&self) -> Option<&T> {
+        self.raw.first()
+    }
+
+    /// Returns a mutable reference to the first element, or `None` if empty.
+    pub fn first_mut(&mut self) -> Option<&mut T> {
+        self.raw.first_mut()
+    }
+
+    /// Returns a reference to the last element, or `None` if empty.
+    pub fn last(&self) -> Option<&T> {
+        self.raw.last()
+    }
+
+    /// Returns a mutable reference to the last element, or `None` if empty.
+    pub fn last_mut(&mut self) -> Option<&mut T> {
+        self.raw.last_mut()
+    }
+
+    /// Retains only the elements specified by the predicate.
+    pub fn retain(&mut self, f: impl FnMut(&T) -> bool) {
+        self.raw.retain(f);
+    }
+
     /// Truncates the vector, keeping the first `len` elements.
     pub fn truncate(&mut self, len: usize) {
         self.raw.truncate(len);

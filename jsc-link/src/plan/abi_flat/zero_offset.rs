@@ -47,7 +47,7 @@ struct OffZeroBody<'a> {
     calls: Vec<(ItemId, Vec<ValueId>)>,
     pure_cell_stores: BTreeMap<CellId, Vec<ValueId>>,
     block_param_incomings: BTreeMap<ValueId, Vec<ValueId>>,
-    value_defs: BTreeMap<ValueId, (usize, usize)>,
+    value_defs: BTreeMap<ValueId, (RBlockId, usize)>,
     param_indices: BTreeMap<ValueId, usize>,
     mutated_values: BTreeSet<ValueId>,
     tracked_slices: Vec<ValueId>,
@@ -125,7 +125,7 @@ fn compute_reachable_items(
         let caller_sites = plan.caller_site_retargets(name);
         let callee_list = edges.entry(func.item).or_default();
         for block in &func.blocks {
-            for (oi, op) in block.ops.iter().enumerate() {
+            for (oi, op) in block.all_ops().enumerate() {
                 if let OpKind::Call {
                     callee: Callee::Direct { item, .. },
                     function: None,
@@ -211,7 +211,7 @@ fn collect_bodies<'a>(
         let Some(types) = type_table(ctx.table, name) else {
             let caller_sites = plan.caller_site_retargets(name);
             for block in &func.blocks {
-                for (oi, op) in block.ops.iter().enumerate() {
+                for (oi, op) in block.all_ops().enumerate() {
                     if let OpKind::Call {
                         callee: Callee::Direct { item, .. },
                         function: None,
@@ -364,7 +364,7 @@ fn seed_fixpoint_sets(
             continue;
         }
         for (pos, &p) in body.func.params.iter().enumerate() {
-            let def = body.func.values[p.0 as usize];
+            let def = body.func.values[p];
             if def.carrier == Carrier::Baseline && slice_element_ty(body.types, def.ty).is_some() {
                 param_zero.insert((body.item, SliceSlot::Top(pos)));
             }
@@ -561,13 +561,13 @@ fn build_off_zero_body<'a>(
     let mut mutated_values = BTreeSet::new();
     let mut cell_stores: BTreeMap<CellId, Vec<ValueId>> = BTreeMap::new();
     let mut bad_cells: BTreeSet<CellId> = BTreeSet::new();
-    let mut block_index: BTreeMap<RBlockId, usize> = BTreeMap::new();
+    let mut block_index: BTreeMap<RBlockId, RBlockId> = BTreeMap::new();
     let mut returns = Vec::new();
     let mut has_void_return = false;
 
-    for (bi, block) in func.blocks.iter().enumerate() {
+    for (bi, block) in func.blocks.iter_enumerated() {
         block_index.insert(block.id, bi);
-        for (oi, op) in block.ops.iter().enumerate() {
+        for (oi, op) in block.all_ops().enumerate() {
             if let Some(res) = op.result {
                 value_defs.insert(res, (bi, oi));
             }
@@ -664,11 +664,10 @@ fn build_off_zero_body<'a>(
 
     let mut tracked_slices = Vec::new();
     let mut tracked_ptrs = Vec::new();
-    for (idx, def) in func.values.iter().enumerate() {
+    for (v, def) in func.values.iter_enumerated() {
         if def.carrier != Carrier::Baseline {
             continue;
         }
-        let v = ValueId(idx as u32);
         if slice_element_ty(types, def.ty).is_some() {
             tracked_slices.push(v);
         } else if ptr_pointee_ty(types, def.ty).is_some() {
@@ -704,7 +703,7 @@ fn borrowed_vec_is_slice_view(body: &OffZeroBody<'_>, mut v: ValueId) -> bool {
         if body
             .func
             .values
-            .get(v.0 as usize)
+            .get(v)
             .is_some_and(|d| d.carrier == Carrier::SliceView)
         {
             return true;
@@ -712,7 +711,10 @@ fn borrowed_vec_is_slice_view(body: &OffZeroBody<'_>, mut v: ValueId) -> bool {
         let Some(&(bi, oi)) = body.value_defs.get(&v) else {
             return false;
         };
-        match &body.func.blocks[bi].ops[oi].kind {
+        let Some(op) = body.func.blocks[bi].op(oi) else {
+            return false;
+        };
+        match &op.kind {
             OpKind::Copy(src) | OpKind::Move(src) => v = *src,
             OpKind::BorrowView {
                 root: Root::Value(src),
@@ -730,7 +732,10 @@ fn is_const_zero_scalar(body: &OffZeroBody<'_>, mut v: ValueId) -> bool {
         let Some(&(bi, oi)) = body.value_defs.get(&v) else {
             return false;
         };
-        match &body.func.blocks[bi].ops[oi].kind {
+        let Some(op) = body.func.blocks[bi].op(oi) else {
+            return false;
+        };
+        match &op.kind {
             OpKind::Const(ConstTree::Scalar { bits: 0, .. }) => return true,
             OpKind::Copy(src) | OpKind::Move(src) => v = *src,
             _ => return false,
@@ -757,7 +762,10 @@ fn arg_recursive_field_is_zero(
         let Some(&(bi, oi)) = body.value_defs.get(&v) else {
             return false;
         };
-        match &body.func.blocks[bi].ops[oi].kind {
+        let Some(op) = body.func.blocks[bi].op(oi) else {
+            return false;
+        };
+        match &op.kind {
             OpKind::Copy(src) | OpKind::Move(src) => v = *src,
             OpKind::Aggregate {
                 variant: 0, fields, ..
@@ -789,9 +797,11 @@ fn value_is_zero_offset_slice(
     let Some(&(bi, oi)) = body.value_defs.get(&v) else {
         return false;
     };
-    let op = &body.func.blocks[bi].ops[oi];
+    let Some(op) = body.func.blocks[bi].op(oi) else {
+        return false;
+    };
     let types = body.types;
-    let v_ty = body.func.values[v.0 as usize].ty;
+    let v_ty = body.func.values[v].ty;
 
     match &op.kind {
         OpKind::Copy(src) | OpKind::Move(src) => slice_zero.contains(src),
@@ -823,7 +833,7 @@ fn value_is_zero_offset_slice(
                 Root::Cell(cell) => {
                     body.func
                         .cells
-                        .get(cell.0 as usize)
+                        .get(*cell)
                         .is_some_and(|c| slice_element_ty(types, c.ty).is_some())
                         && body
                             .pure_cell_stores
@@ -940,7 +950,9 @@ fn value_is_zero_offset_ptr(
     let Some(&(bi, oi)) = body.value_defs.get(&v) else {
         return false;
     };
-    let op = &body.func.blocks[bi].ops[oi];
+    let Some(op) = body.func.blocks[bi].op(oi) else {
+        return false;
+    };
     let types = body.types;
 
     match &op.kind {
@@ -1017,7 +1029,7 @@ fn value_is_zero_offset_ptr(
                         from_end: false,
                         ..
                     }],
-                ) => body.func.cells.get(c.0 as usize).is_some_and(|cell| {
+                ) => body.func.cells.get(*c).is_some_and(|cell| {
                     matches!(
                         types.get(types.peeled(cell.ty)).map(|d| &d.kind),
                         Some(TypeKind::Array { .. })

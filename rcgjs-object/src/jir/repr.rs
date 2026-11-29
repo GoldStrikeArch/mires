@@ -56,14 +56,14 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::interns::StrId;
-use super::origin::{OriginId, SourceFactId};
+use super::origin::{CallerLocation, OriginId};
 use super::semantic::{
-    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, CoroutineKind, DirectItemRef, DropGlue,
+    AssertMessage, BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DirectItemRef, DropGlue,
     HostPayload, ItemId, Signature, TypeId, UnaryOp,
 };
 use super::types::{NominalForm, TypeKind, TypeTable};
 use super::verify::{VerifyError, VerifyErrorKind};
-use crate::index_vec::Idx;
+use crate::index_vec::{Idx, IndexVec};
 
 /// An SSA value: an index into [`Func::values`].
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -117,11 +117,11 @@ pub struct Func {
     /// counted as its arity by `sig.abi`. Equal to block 0's `params`.
     pub params: Vec<ValueId>,
     /// Indexed by [`ValueId`].
-    pub values: Vec<ValueDef>,
+    pub values: IndexVec<ValueId, ValueDef>,
     /// Indexed by [`CellId`].
-    pub cells: Vec<CellDef>,
+    pub cells: IndexVec<CellId, CellDef>,
     /// Indexed by [`RBlockId`].
-    pub blocks: Vec<RBlock>,
+    pub blocks: IndexVec<RBlockId, RBlock>,
 }
 
 /// The definition-site facts of one SSA value.
@@ -265,60 +265,182 @@ impl CarrierPolicy {
     }
 }
 
-/// One block: parameters, straight-line ops, one terminator.
+/// One block: parameters, straight-line plain ops, and one terminator.
+///
+/// Any unwind-protected operation lives inside [`RTerm::Invoke::op`] rather than in `plain_ops`,
+/// so appending to or retaining `plain_ops` can never displace or delete a protected op.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RBlock {
     pub id: RBlockId,
     /// The values bound on entry from the incoming edge's arguments.
     pub params: Vec<ValueId>,
-    pub ops: Vec<Op>,
+    /// Non-protected operations executed before [`Self::term`].
+    pub plain_ops: Vec<Op>,
     pub term: RTerm,
 }
 
+/// Iterator over every [`Op`] in an [`RBlock`] in execution order (`plain_ops`, followed by the
+/// embedded [`RTerm::Invoke::op`] if present).
+#[derive(Clone, Debug)]
+pub struct BlockOps<'a> {
+    plain: std::slice::Iter<'a, Op>,
+    invoke: Option<&'a Op>,
+}
+
+impl<'a> Iterator for BlockOps<'a> {
+    type Item = &'a Op;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.plain.next().or_else(|| self.invoke.take())
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for BlockOps<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.invoke.take().or_else(|| self.plain.next_back())
+    }
+}
+
+impl ExactSizeIterator for BlockOps<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.plain.len() + usize::from(self.invoke.is_some())
+    }
+}
+
+impl std::iter::FusedIterator for BlockOps<'_> {}
+
+/// Mutable iterator over every [`Op`] in an [`RBlock`] in execution order (`plain_ops`, followed
+/// by the embedded [`RTerm::Invoke::op`] if present).
+#[derive(Debug)]
+pub struct BlockOpsMut<'a> {
+    plain: std::slice::IterMut<'a, Op>,
+    invoke: Option<&'a mut Op>,
+}
+
+impl<'a> Iterator for BlockOpsMut<'a> {
+    type Item = &'a mut Op;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.plain.next().or_else(|| self.invoke.take())
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl DoubleEndedIterator for BlockOpsMut<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.invoke.take().or_else(|| self.plain.next_back())
+    }
+}
+
+impl ExactSizeIterator for BlockOpsMut<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.plain.len() + usize::from(self.invoke.is_some())
+    }
+}
+
+impl std::iter::FusedIterator for BlockOpsMut<'_> {}
+
 impl RBlock {
-    /// Index of the trailing operation protected by [`RTerm::Invoke`], if this block terminates
-    /// with `Invoke` and contains at least one op.
-    pub fn protected_op_index(&self) -> Option<usize> {
-        matches!(self.term, RTerm::Invoke { .. })
-            .then(|| self.ops.len().checked_sub(1))
-            .flatten()
+    /// The operation protected by [`RTerm::Invoke`], if this block terminates with `Invoke`.
+    #[inline]
+    pub fn invoke_op(&self) -> Option<&Op> {
+        self.term.invoke_op()
     }
 
-    /// The trailing operation protected by [`RTerm::Invoke`], if any.
-    pub fn protected_op(&self) -> Option<&Op> {
-        self.protected_op_index().and_then(|idx| self.ops.get(idx))
+    /// Mutable access to the operation protected by [`RTerm::Invoke`], if any.
+    #[inline]
+    pub fn invoke_op_mut(&mut self) -> Option<&mut Op> {
+        self.term.invoke_op_mut()
     }
 
-    /// Whether `idx` is the trailing operation protected by [`RTerm::Invoke`].
-    pub fn is_protected_op(&self, idx: usize) -> bool {
-        self.protected_op_index() == Some(idx)
-    }
-
-    /// Appends `op` to this block without displacing a trailing [`RTerm::Invoke`]-protected op.
-    ///
-    /// When `self.term` is [`RTerm::Invoke`] and `self.ops` is non-empty, inserts `op`
-    /// immediately before the final protected op; otherwise pushes to the end.
-    pub fn push_before_protected(&mut self, op: Op) {
-        if let Some(protected) = self.protected_op_index() {
-            self.ops.insert(protected, op);
-        } else {
-            self.ops.push(op);
+    /// Iterates over every op executed by this block (`plain_ops`, then `invoke_op` if any).
+    #[inline]
+    pub fn all_ops(&self) -> BlockOps<'_> {
+        BlockOps {
+            plain: self.plain_ops.iter(),
+            invoke: self.term.invoke_op(),
         }
     }
 
-    /// Retains ops satisfying `keep(index, op)`, always keeping the trailing
-    /// [`RTerm::Invoke`]-protected op if present.
-    pub fn retain_ops_preserving_protected<F>(&mut self, mut keep: F)
-    where
-        F: FnMut(usize, &Op) -> bool,
-    {
-        let protected = self.protected_op_index();
-        let mut idx = 0usize;
-        self.ops.retain(|op| {
-            let current = idx;
-            idx += 1;
-            protected == Some(current) || keep(current, op)
-        });
+    /// Mutably iterates over every op executed by this block (`plain_ops`, then `invoke_op` if
+    /// any).
+    #[inline]
+    pub fn all_ops_mut(&mut self) -> BlockOpsMut<'_> {
+        BlockOpsMut {
+            plain: self.plain_ops.iter_mut(),
+            invoke: self.term.invoke_op_mut(),
+        }
+    }
+
+    /// Total number of ops in this block (`plain_ops.len()` plus 1 if terminated by `Invoke`).
+    #[inline]
+    pub fn op_count(&self) -> usize {
+        self.plain_ops.len() + usize::from(self.term.invoke_op().is_some())
+    }
+
+    /// Returns the op at logical index `idx` (`0..plain_ops.len()` for plain ops, `plain_ops.len()`
+    /// for the embedded `Invoke` op).
+    #[inline]
+    pub fn op(&self, idx: usize) -> Option<&Op> {
+        if idx < self.plain_ops.len() {
+            Some(&self.plain_ops[idx])
+        } else if idx == self.plain_ops.len() {
+            self.term.invoke_op()
+        } else {
+            None
+        }
+    }
+
+    /// Returns a mutable reference to the op at logical index `idx`.
+    #[inline]
+    pub fn op_mut(&mut self, idx: usize) -> Option<&mut Op> {
+        if idx < self.plain_ops.len() {
+            Some(&mut self.plain_ops[idx])
+        } else if idx == self.plain_ops.len() {
+            self.term.invoke_op_mut()
+        } else {
+            None
+        }
+    }
+
+    /// Whether logical index `idx` refers to the embedded [`RTerm::Invoke::op`].
+    #[inline]
+    pub fn is_invoke_op(&self, idx: usize) -> bool {
+        self.term.invoke_op().is_some() && idx == self.plain_ops.len()
+    }
+
+    /// Visits every [`ValueId`] read by this block (all ops in order, then terminator uses).
+    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
+        for op in self.all_ops() {
+            op.kind.for_each_use(&mut f);
+        }
+        self.term.for_each_use(f);
+    }
+
+    /// Mutably visits every [`ValueId`] read by this block (all ops in order, then terminator
+    /// uses).
+    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
+        for op in self.all_ops_mut() {
+            op.kind.visit_values_mut(&mut f);
+        }
+        self.term.visit_values_mut(f);
     }
 }
 
@@ -424,13 +546,13 @@ pub enum OpKind {
     },
     /// A call. `function` is the callee operand for [`Callee::Indirect`] (the function pointer
     /// value) and `None` otherwise. `result` is `None` when the callee returns `()`, never, or
-    /// the result is unused. Exceptions propagate unless this is the block's final
-    /// operation and its terminator is [`RTerm::Invoke`].
+    /// the result is unused. Exceptions propagate unless this op is embedded inside
+    /// [`RTerm::Invoke::op`].
     Call {
         callee: Callee,
         function: Option<ValueId>,
         args: Vec<ValueId>,
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
         semantic: CallSemantic,
         host: Option<HostPayload>,
     },
@@ -441,7 +563,7 @@ pub enum OpKind {
         types: Vec<TypeId>,
         fallback: Option<DirectItemRef>,
         args: Vec<ValueId>,
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
     },
     /// A host operation with no Rust callee. Invoke/construct markers consume a proven private
     /// fixed array as their last argument, rather than the Rust slice a `Call` consumes.
@@ -461,7 +583,7 @@ pub enum OpKind {
         cond: ValueId,
         expected: bool,
         msg: RAssertMessage,
-        track_caller: Option<SourceFactId>,
+        track_caller: CallerLocation,
     },
     /// Turns a virtual value into a stored one. Reserved for the representation phases; the
     /// result has the same type as `v`.
@@ -746,93 +868,8 @@ pub enum Proj {
     },
 }
 
-/// [`super::semantic::AssertMessage`] with SSA values for its operands.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum RAssertMessage {
-    /// Append-only: postcard serializes this enum by index.
-    BoundsCheck {
-        length: ValueId,
-        index: ValueId,
-    },
-    Overflow {
-        op: BinaryOp,
-        left: ValueId,
-        right: ValueId,
-    },
-    OverflowNeg(ValueId),
-    DivisionByZero(ValueId),
-    RemainderByZero(ValueId),
-    ResumedAfterReturn(CoroutineKind),
-    ResumedAfterPanic(CoroutineKind),
-    ResumedAfterDrop(CoroutineKind),
-    MisalignedPointer {
-        required: ValueId,
-        found: ValueId,
-    },
-    NullPointer,
-    NullReference,
-    InvalidEnum(ValueId),
-}
-
-impl RAssertMessage {
-    /// Invokes `f` with every [`ValueId`] operand read by this assertion message.
-    pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
-        match self {
-            Self::BoundsCheck {
-                length: a,
-                index: b,
-            }
-            | Self::Overflow {
-                left: a, right: b, ..
-            }
-            | Self::MisalignedPointer {
-                required: a,
-                found: b,
-            } => {
-                f(*a);
-                f(*b);
-            }
-            Self::OverflowNeg(v)
-            | Self::DivisionByZero(v)
-            | Self::RemainderByZero(v)
-            | Self::InvalidEnum(v) => f(*v),
-            Self::ResumedAfterReturn(_)
-            | Self::ResumedAfterPanic(_)
-            | Self::ResumedAfterDrop(_)
-            | Self::NullPointer
-            | Self::NullReference => {}
-        }
-    }
-
-    /// Mutably visits every [`ValueId`] operand read by this assertion message.
-    pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
-        match self {
-            Self::BoundsCheck {
-                length: a,
-                index: b,
-            }
-            | Self::Overflow {
-                left: a, right: b, ..
-            }
-            | Self::MisalignedPointer {
-                required: a,
-                found: b,
-            } => {
-                f(a);
-                f(b);
-            }
-            Self::OverflowNeg(v)
-            | Self::DivisionByZero(v)
-            | Self::RemainderByZero(v)
-            | Self::InvalidEnum(v) => f(v),
-            Self::ResumedAfterReturn(_)
-            | Self::ResumedAfterPanic(_)
-            | Self::ResumedAfterDrop(_)
-            | Self::NullPointer
-            | Self::NullReference => {}
-        }
-    }
-}
+/// [`super::semantic::AssertMessage`] specialized to SSA [`ValueId`] operands.
+pub type RAssertMessage = AssertMessage<ValueId>;
 
 /// A block terminator.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -852,16 +889,36 @@ pub enum RTerm {
     Unreachable,
     /// Throws `Some(v)` or rethrows the exception in flight (`UnwindResume`).
     Throw(Option<ValueId>),
-    /// Protects the block's final call or drop. Its result is defined at the
-    /// private normal successor, never on the unwind edge. Earlier operations
-    /// execute outside the protected region.
+    /// Protects `op` (a call, intrinsic, host op, drop, or assert) with an unwind handler.
+    /// `op.result` is defined at the private `normal` successor, never on the `unwind` edge.
+    /// Operations in [`RBlock::plain_ops`] execute outside the protected region.
     Invoke {
+        op: Box<Op>,
         normal: (RBlockId, Vec<ValueId>),
         unwind: (RBlockId, Vec<ValueId>),
     },
 }
 
 impl RTerm {
+    /// Returns the protected operation if this terminator is [`Self::Invoke`].
+    #[inline]
+    pub fn invoke_op(&self) -> Option<&Op> {
+        match self {
+            Self::Invoke { op, .. } => Some(op),
+            _ => None,
+        }
+    }
+
+    /// Returns a mutable reference to the protected operation if this terminator is
+    /// [`Self::Invoke`].
+    #[inline]
+    pub fn invoke_op_mut(&mut self) -> Option<&mut Op> {
+        match self {
+            Self::Invoke { op, .. } => Some(op),
+            _ => None,
+        }
+    }
+
     /// The successor blocks with the arguments passed on each edge, in order.
     pub fn edges(&self) -> Vec<(RBlockId, &[ValueId])> {
         match self {
@@ -871,7 +928,7 @@ impl RTerm {
                 .map(|(_, block, args)| (*block, args.as_slice()))
                 .chain(std::iter::once((default.0, default.1.as_slice())))
                 .collect(),
-            Self::Invoke { normal, unwind } => vec![
+            Self::Invoke { normal, unwind, .. } => vec![
                 (normal.0, normal.1.as_slice()),
                 (unwind.0, unwind.1.as_slice()),
             ],
@@ -889,7 +946,7 @@ impl RTerm {
                 }
                 f(default.0);
             }
-            Self::Invoke { normal, unwind } => {
+            Self::Invoke { normal, unwind, .. } => {
                 f(normal.0);
                 f(unwind.0);
             }
@@ -914,7 +971,7 @@ impl RTerm {
                 }
                 f(&mut default.0, &mut default.1);
             }
-            Self::Invoke { normal, unwind } => {
+            Self::Invoke { normal, unwind, .. } => {
                 f(&mut normal.0, &mut normal.1);
                 f(&mut unwind.0, &mut unwind.1);
             }
@@ -927,8 +984,9 @@ impl RTerm {
         self.edges_mut(|block, _| f(block));
     }
 
-    /// Invokes `f` with every [`ValueId`] read by this terminator (scrutinee, returned/thrown
-    /// value, and edge arguments), in order.
+    /// Invokes `f` with every [`ValueId`] read by this terminator itself (scrutinee,
+    /// returned/thrown value, and edge arguments), excluding any embedded [`Self::Invoke::op`]
+    /// (which [`RBlock::all_ops`] visits).
     pub fn for_each_use(&self, mut f: impl FnMut(ValueId)) {
         match self {
             Self::Goto(_, args) => args.iter().copied().for_each(f),
@@ -944,7 +1002,7 @@ impl RTerm {
                 }
                 default.1.iter().copied().for_each(f);
             }
-            Self::Invoke { normal, unwind } => {
+            Self::Invoke { normal, unwind, .. } => {
                 normal.1.iter().copied().for_each(&mut f);
                 unwind.1.iter().copied().for_each(f);
             }
@@ -957,7 +1015,9 @@ impl RTerm {
         }
     }
 
-    /// Mutably visits every [`ValueId`] read by this terminator, in order.
+    /// Mutably visits every [`ValueId`] read by this terminator itself (scrutinee,
+    /// returned/thrown value, and edge arguments), excluding any embedded [`Self::Invoke::op`]
+    /// (which [`RBlock::all_ops_mut`] visits).
     pub fn visit_values_mut(&mut self, mut f: impl FnMut(&mut ValueId)) {
         match self {
             Self::Goto(_, args) => {
@@ -981,7 +1041,7 @@ impl RTerm {
                     f(v);
                 }
             }
-            Self::Invoke { normal, unwind } => {
+            Self::Invoke { normal, unwind, .. } => {
                 for v in &mut normal.1 {
                     f(v);
                 }
@@ -1026,14 +1086,14 @@ impl FuncBuilder {
                 item,
                 sig,
                 params: Vec::new(),
-                values: Vec::new(),
-                cells: Vec::new(),
-                blocks: vec![RBlock {
+                values: IndexVec::new(),
+                cells: IndexVec::new(),
+                blocks: IndexVec::from(vec![RBlock {
                     id: RBlockId(0),
                     params: Vec::new(),
-                    ops: Vec::new(),
+                    plain_ops: Vec::new(),
                     term: RTerm::Unreachable,
-                }],
+                }]),
             },
         }
     }
@@ -1055,40 +1115,37 @@ impl FuncBuilder {
     pub fn param(&mut self, ty: TypeId, origin: OriginId) -> ValueId {
         let id = self.value(ty, origin);
         self.func.params.push(id);
-        self.func.blocks[0].params.push(id);
+        self.func.blocks[Self::ENTRY].params.push(id);
         id
     }
 
     /// Declares a cell.
     pub fn cell(&mut self, ty: TypeId, boxed: bool, origin: OriginId) -> CellId {
-        let id = CellId(self.func.cells.len() as u32);
-        self.func.cells.push(CellDef { ty, boxed, origin });
-        id
+        self.func.cells.push(CellDef { ty, boxed, origin })
     }
 
     /// Adds an empty block terminated by `Unreachable` until `terminate` replaces that.
     pub fn block(&mut self) -> RBlockId {
-        let id = RBlockId(self.func.blocks.len() as u32);
+        let id = self.func.blocks.next_idx();
         self.func.blocks.push(RBlock {
             id,
             params: Vec::new(),
-            ops: Vec::new(),
+            plain_ops: Vec::new(),
             term: RTerm::Unreachable,
-        });
-        id
+        })
     }
 
     /// Adds a parameter to `block` (not the entry: use `param` for that).
     pub fn block_param(&mut self, block: RBlockId, ty: TypeId, origin: OriginId) -> ValueId {
         let id = self.value(ty, origin);
-        self.func.blocks[block.0 as usize].params.push(id);
+        self.func.blocks[block].params.push(id);
         id
     }
 
     /// Pushes an op that defines a value of type `ty` and returns the value.
     pub fn op(&mut self, block: RBlockId, kind: OpKind, ty: TypeId, origin: OriginId) -> ValueId {
         let result = self.value(ty, origin);
-        self.func.blocks[block.0 as usize].ops.push(Op {
+        self.func.blocks[block].plain_ops.push(Op {
             result: Some(result),
             origin,
             kind,
@@ -1098,15 +1155,65 @@ impl FuncBuilder {
 
     /// Pushes an op that defines no value.
     pub fn effect(&mut self, block: RBlockId, kind: OpKind, origin: OriginId) {
-        self.func.blocks[block.0 as usize].ops.push(Op {
+        self.func.blocks[block].plain_ops.push(Op {
             result: None,
             origin,
             kind,
         });
     }
 
+    /// Terminates `block` with an [`RTerm::Invoke`] whose protected op defines a value of type
+    /// `ty`.
+    pub fn invoke_op(
+        &mut self,
+        block: RBlockId,
+        kind: OpKind,
+        ty: TypeId,
+        origin: OriginId,
+        normal: (RBlockId, Vec<ValueId>),
+        unwind: (RBlockId, Vec<ValueId>),
+    ) -> ValueId {
+        let result = self.value(ty, origin);
+        self.terminate(
+            block,
+            RTerm::Invoke {
+                op: Box::new(Op {
+                    result: Some(result),
+                    origin,
+                    kind,
+                }),
+                normal,
+                unwind,
+            },
+        );
+        result
+    }
+
+    /// Terminates `block` with an [`RTerm::Invoke`] whose protected op defines no value.
+    pub fn invoke_effect(
+        &mut self,
+        block: RBlockId,
+        kind: OpKind,
+        origin: OriginId,
+        normal: (RBlockId, Vec<ValueId>),
+        unwind: (RBlockId, Vec<ValueId>),
+    ) {
+        self.terminate(
+            block,
+            RTerm::Invoke {
+                op: Box::new(Op {
+                    result: None,
+                    origin,
+                    kind,
+                }),
+                normal,
+                unwind,
+            },
+        );
+    }
+
     pub fn terminate(&mut self, block: RBlockId, term: RTerm) {
-        self.func.blocks[block.0 as usize].term = term;
+        self.func.blocks[block].term = term;
     }
 
     pub fn finish(self) -> Func {
@@ -1397,21 +1504,21 @@ impl<'a> Verifier<'a> {
     fn value_def(&self, v: ValueId) -> Result<&'a ValueDef, VerifyError> {
         self.func
             .values
-            .get(v.0 as usize)
+            .get(v)
             .ok_or_else(|| Self::err(format!("references missing value v{}", v.0)))
     }
 
     fn cell_def(&self, c: CellId) -> Result<&'a CellDef, VerifyError> {
         self.func
             .cells
-            .get(c.0 as usize)
+            .get(c)
             .ok_or_else(|| Self::err(format!("references missing cell c{}", c.0)))
     }
 
     fn block(&self, b: RBlockId) -> Result<&'a RBlock, VerifyError> {
         self.func
             .blocks
-            .get(b.0 as usize)
+            .get(b)
             .ok_or_else(|| Self::err(format!("references missing block b{}", b.0)))
     }
 
@@ -1464,7 +1571,7 @@ impl<'a> Verifier<'a> {
         if func.blocks.is_empty() {
             return Err(Self::err("function has no entry block"));
         }
-        if func.blocks[0].params != func.params {
+        if func.blocks[RBlockId(0)].params != func.params {
             return Err(Self::err(
                 "entry block parameters differ from the function parameters",
             ));
@@ -1486,6 +1593,19 @@ impl<'a> Verifier<'a> {
             *slot = Some(site);
             Ok(())
         };
+        let check_produces = |index: usize, position: usize, op: &Op| -> Result<(), VerifyError> {
+            match (op.kind.produces_value(), op.result) {
+                (Some(true), None) => Err(Self::err(format!(
+                    "op {position} of b{index} ({}) must define a value",
+                    op_name(&op.kind)
+                ))),
+                (Some(false), Some(_)) => Err(Self::err(format!(
+                    "op {position} of b{index} ({}) cannot define a value",
+                    op_name(&op.kind)
+                ))),
+                _ => Ok(()),
+            }
+        };
         let mut defs = vec![None; func.values.len()];
         for (index, block) in func.blocks.iter().enumerate() {
             if block.id.0 as usize != index {
@@ -1494,7 +1614,16 @@ impl<'a> Verifier<'a> {
                     block.id.0
                 )));
             }
-            if let RTerm::Invoke { normal, unwind } = &block.term {
+            for param in &block.params {
+                define(*param, DefSite::Param(block.id), &mut defs)?;
+            }
+            for (position, op) in block.plain_ops.iter().enumerate() {
+                check_produces(index, position, op)?;
+                if let Some(result) = op.result {
+                    define(result, DefSite::Op(block.id, position), &mut defs)?;
+                }
+            }
+            if let RTerm::Invoke { op, normal, unwind } = &block.term {
                 self.block(normal.0)?;
                 self.block(unwind.0)?;
                 if normal.0 == RBlockId(0)
@@ -1514,46 +1643,19 @@ impl<'a> Verifier<'a> {
                 {
                     return Err(Self::err("invoke normal successor must be private"));
                 }
-                if !block.ops.last().is_some_and(|op| {
-                    matches!(
-                        op.kind,
-                        OpKind::Call { .. }
-                            | OpKind::Intrinsic { .. }
-                            | OpKind::Host { .. }
-                            | OpKind::Drop { .. }
-                            | OpKind::Assert { .. }
-                    )
-                }) {
-                    return Err(Self::err("invoke must end with a call, drop, or assert"));
+                if !matches!(
+                    op.kind,
+                    OpKind::Call { .. }
+                        | OpKind::Intrinsic { .. }
+                        | OpKind::Host { .. }
+                        | OpKind::Drop { .. }
+                        | OpKind::Assert { .. }
+                ) {
+                    return Err(Self::err("invoke must protect a call, drop, or assert"));
                 }
-            }
-            for param in &block.params {
-                define(*param, DefSite::Param(block.id), &mut defs)?;
-            }
-            for (position, op) in block.ops.iter().enumerate() {
-                match (op.kind.produces_value(), op.result) {
-                    (Some(true), None) => {
-                        return Err(Self::err(format!(
-                            "op {position} of b{index} ({}) must define a value",
-                            op_name(&op.kind)
-                        )));
-                    }
-                    (Some(false), Some(_)) => {
-                        return Err(Self::err(format!(
-                            "op {position} of b{index} ({}) cannot define a value",
-                            op_name(&op.kind)
-                        )));
-                    }
-                    _ => {}
-                }
+                check_produces(index, block.plain_ops.len(), op)?;
                 if let Some(result) = op.result {
-                    let site = match &block.term {
-                        RTerm::Invoke { normal, .. } if position + 1 == block.ops.len() => {
-                            DefSite::Param(normal.0)
-                        }
-                        _ => DefSite::Op(block.id, position),
-                    };
-                    define(result, site, &mut defs)?;
+                    define(result, DefSite::Param(normal.0), &mut defs)?;
                 }
             }
         }
@@ -1655,7 +1757,7 @@ impl<'a> Verifier<'a> {
             self.defs.get(v.0 as usize).copied().flatten(),
             Some(DefSite::Op(block, pos))
                 if matches!(
-                    self.func.blocks[block.0 as usize].ops[pos].kind,
+                    self.func.blocks[block].plain_ops[pos].kind,
                     OpKind::BorrowView { .. } | OpKind::RawView { .. }
                 )
         )
@@ -1979,7 +2081,7 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_term(&self, block: &RBlock) -> Result<(), VerifyError> {
-        let position = block.ops.len();
+        let position = block.plain_ops.len();
         let mut use_err = None;
         block.term.for_each_use(|v| {
             if use_err.is_none() {
@@ -1996,7 +2098,7 @@ impl<'a> Verifier<'a> {
         }
         match &block.term {
             RTerm::Goto(target, args) => self.check_edge(block.id, *target, args)?,
-            RTerm::Invoke { normal, unwind } => {
+            RTerm::Invoke { normal, unwind, .. } => {
                 self.check_edge(block.id, normal.0, &normal.1)?;
                 self.check_edge(block.id, unwind.0, &unwind.1)?;
             }
@@ -2046,8 +2148,8 @@ impl<'a> Verifier<'a> {
         pending[0] = false;
         loop {
             let mut changed = false;
-            for id in &self.doms.rpo {
-                let block = &self.func.blocks[id.0 as usize];
+            for &id in &self.doms.rpo {
+                let block = &self.func.blocks[id];
                 block.term.for_each_succ(|target| {
                     let caught = matches!(&block.term, RTerm::Invoke { unwind, .. }
                         if unwind.0 == target);
@@ -2063,10 +2165,8 @@ impl<'a> Verifier<'a> {
                 break;
             }
         }
-        for id in &self.doms.rpo {
-            if matches!(self.func.blocks[id.0 as usize].term, RTerm::Throw(None))
-                && !pending[id.0 as usize]
-            {
+        for &id in &self.doms.rpo {
+            if matches!(self.func.blocks[id].term, RTerm::Throw(None)) && !pending[id.0 as usize] {
                 return Err(Self::err(format!(
                     "rethrow in b{} has no pending exception",
                     id.0
@@ -2095,13 +2195,13 @@ impl<'a> Verifier<'a> {
             let mut changed = false;
             for &block_id in &self.doms.rpo {
                 let block_idx = block_id.0 as usize;
-                let block = &self.func.blocks[block_idx];
+                let block = &self.func.blocks[block_id];
                 moved.copy_from(&moved_in[block_idx]);
                 for param in &block.params {
                     moved.remove(param.0 as usize);
                 }
                 allocated.copy_from(&alloc_in[block_idx]);
-                for op in &block.ops {
+                for op in block.all_ops() {
                     if let OpKind::CellAlloc(cell) = op.kind {
                         allocated.insert(cell.0 as usize);
                     }
@@ -2128,13 +2228,13 @@ impl<'a> Verifier<'a> {
         }
         for &block_id in &self.doms.rpo {
             let block_idx = block_id.0 as usize;
-            let block = &self.func.blocks[block_idx];
+            let block = &self.func.blocks[block_id];
             moved.copy_from(&moved_in[block_idx]);
             for param in &block.params {
                 moved.remove(param.0 as usize);
             }
             allocated.copy_from(&alloc_in[block_idx]);
-            for (position, op) in block.ops.iter().enumerate() {
+            for (position, op) in block.all_ops().enumerate() {
                 let mut moved_use = None;
                 op.kind.for_each_use(|v| {
                     if moved_use.is_none() && moved.contains(v.0 as usize) {
@@ -2295,9 +2395,17 @@ impl Func {
         for block in &self.blocks {
             if !verifier.doms.is_reachable(block.id) {
                 // Unreachable blocks are checked for structure only: dominance is undefined there.
-                for op in &block.ops {
-                    for v in op.kind.uses() {
-                        verifier.value_def(v)?;
+                for op in block.all_ops() {
+                    let mut err = None;
+                    op.kind.for_each_use(|v| {
+                        if err.is_none() {
+                            if let Err(e) = verifier.value_def(v) {
+                                err = Some(e);
+                            }
+                        }
+                    });
+                    if let Some(e) = err {
+                        return Err(e);
                     }
                 }
                 for (target, args) in block.term.edges() {
@@ -2305,7 +2413,7 @@ impl Func {
                 }
                 continue;
             }
-            for (position, op) in block.ops.iter().enumerate() {
+            for (position, op) in block.all_ops().enumerate() {
                 verifier.check_op(block.id, position, op)?;
             }
             verifier.check_term(block)?;
@@ -2317,60 +2425,58 @@ impl Func {
     /// Returns the definition of SSA value `id`.
     #[inline]
     pub fn value(&self, id: ValueId) -> &ValueDef {
-        &self.values[id.index()]
+        &self.values[id]
     }
 
     /// Returns a mutable reference to the definition of SSA value `id`.
     #[inline]
     pub fn value_mut(&mut self, id: ValueId) -> &mut ValueDef {
-        &mut self.values[id.index()]
+        &mut self.values[id]
     }
 
     /// Returns the definition of storage cell `id`.
     #[inline]
     pub fn cell(&self, id: CellId) -> &CellDef {
-        &self.cells[id.index()]
+        &self.cells[id]
     }
 
     /// Returns a mutable reference to the definition of storage cell `id`.
     #[inline]
     pub fn cell_mut(&mut self, id: CellId) -> &mut CellDef {
-        &mut self.cells[id.index()]
+        &mut self.cells[id]
     }
 
     /// Returns basic block `id`.
     #[inline]
     pub fn block(&self, id: RBlockId) -> &RBlock {
-        &self.blocks[id.index()]
+        &self.blocks[id]
     }
 
     /// Returns a mutable reference to basic block `id`.
     #[inline]
     pub fn block_mut(&mut self, id: RBlockId) -> &mut RBlock {
-        &mut self.blocks[id.index()]
+        &mut self.blocks[id]
     }
 
     /// Allocates and appends a new SSA value definition, returning its [`ValueId`].
     pub fn push_value(&mut self, ty: TypeId, carrier: Carrier, origin: OriginId) -> ValueId {
-        let id = ValueId(u32::try_from(self.values.len()).expect("ValueId overflows u32"));
         self.values.push(ValueDef {
             ty,
             carrier,
             origin,
-        });
-        id
+        })
     }
 
     /// The type of `v`.
     pub fn ty(&self, v: ValueId) -> Option<TypeId> {
-        self.values.get(v.0 as usize).map(|def| def.ty)
+        self.values.get(v).map(|def| def.ty)
     }
 
     /// The type of a place [`Root`] (either an SSA value or a storage cell).
     pub fn root_ty(&self, root: Root) -> Option<TypeId> {
         match root {
-            Root::Value(v) => self.values.get(v.0 as usize).map(|def| def.ty),
-            Root::Cell(c) => self.cells.get(c.0 as usize).map(|def| def.ty),
+            Root::Value(v) => self.values.get(v).map(|def| def.ty),
+            Root::Cell(c) => self.cells.get(c).map(|def| def.ty),
         }
     }
 }
@@ -2445,15 +2551,16 @@ mod tests {
         }
     }
 
-    fn invoke_term() -> RTerm {
+    fn invoke_term(op: Op) -> RTerm {
         RTerm::Invoke {
+            op: Box::new(op),
             normal: (RBlockId(1), Vec::new()),
             unwind: (RBlockId(2), Vec::new()),
         }
     }
 
     #[test]
-    fn rblock_protected_op_helpers_respect_invoke_blocks() {
+    fn rblock_all_ops_and_invoke_op_preserve_separation() {
         let op0 = dummy_op(Some(ValueId(0)), OpKind::Const(ConstTree::Unit));
         let op1 = dummy_op(Some(ValueId(1)), OpKind::Copy(ValueId(0)));
         let protected_call = dummy_op(
@@ -2462,73 +2569,58 @@ mod tests {
                 callee: Callee::Nop,
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
         );
 
-        // Non-invoke block has no protected op.
         let mut plain = RBlock {
             id: RBlockId(0),
             params: Vec::new(),
-            ops: vec![op0.clone()],
+            plain_ops: vec![op0.clone()],
             term: RTerm::Return(None),
         };
-        assert_eq!(plain.protected_op_index(), None);
-        assert_eq!(plain.protected_op(), None);
-        assert!(!plain.is_protected_op(0));
-        plain.push_before_protected(op1.clone());
-        assert_eq!(plain.ops, vec![op0.clone(), op1.clone()]);
-        let mut seen_indices = Vec::new();
-        plain.retain_ops_preserving_protected(|idx, _| {
-            seen_indices.push(idx);
-            idx == 1
-        });
-        assert_eq!(seen_indices, vec![0, 1]);
-        assert_eq!(plain.ops, vec![op1.clone()]);
+        assert_eq!(plain.invoke_op(), None);
+        assert_eq!(plain.op_count(), 1);
+        assert!(!plain.is_invoke_op(0));
+        plain.plain_ops.push(op1.clone());
+        assert_eq!(
+            plain.all_ops().cloned().collect::<Vec<_>>(),
+            vec![op0.clone(), op1.clone()]
+        );
 
-        // Empty invoke block has no protected op until an op is inserted.
-        let mut empty_invoke = RBlock {
-            id: RBlockId(0),
-            params: Vec::new(),
-            ops: Vec::new(),
-            term: invoke_term(),
-        };
-        assert_eq!(empty_invoke.protected_op_index(), None);
-        assert_eq!(empty_invoke.protected_op(), None);
-        assert!(!empty_invoke.is_protected_op(0));
-        empty_invoke.push_before_protected(protected_call.clone());
-        assert_eq!(empty_invoke.protected_op_index(), Some(0));
-        assert_eq!(empty_invoke.protected_op(), Some(&protected_call));
-        assert!(empty_invoke.is_protected_op(0));
-
-        // Non-empty invoke block inserts before the trailing protected op.
+        // Invoke block keeps the protected op inside RTerm::Invoke so plain_ops mutation
+        // can never displace or drop it.
         let mut invoke = RBlock {
             id: RBlockId(0),
             params: Vec::new(),
-            ops: vec![op0.clone(), protected_call.clone()],
-            term: invoke_term(),
+            plain_ops: vec![op0.clone()],
+            term: invoke_term(protected_call.clone()),
         };
-        assert_eq!(invoke.protected_op_index(), Some(1));
-        assert_eq!(invoke.protected_op(), Some(&protected_call));
-        assert!(!invoke.is_protected_op(0));
-        assert!(invoke.is_protected_op(1));
+        assert_eq!(invoke.invoke_op(), Some(&protected_call));
+        assert_eq!(invoke.op_count(), 2);
+        assert_eq!(invoke.op(0), Some(&op0));
+        assert_eq!(invoke.op(1), Some(&protected_call));
+        assert!(!invoke.is_invoke_op(0));
+        assert!(invoke.is_invoke_op(1));
 
-        invoke.push_before_protected(op1.clone());
-        assert_eq!(invoke.ops, vec![op0.clone(), op1, protected_call.clone()]);
-        assert_eq!(invoke.protected_op_index(), Some(2));
-        assert_eq!(invoke.protected_op(), Some(&protected_call));
+        invoke.plain_ops.push(op1.clone());
+        assert_eq!(invoke.op_count(), 3);
+        assert_eq!(
+            invoke.all_ops().cloned().collect::<Vec<_>>(),
+            vec![op0.clone(), op1.clone(), protected_call.clone()]
+        );
+        assert_eq!(
+            invoke.all_ops().rev().cloned().collect::<Vec<_>>(),
+            vec![protected_call.clone(), op1, op0]
+        );
 
-        // Retaining with a predicate keeps only matching pre-ops plus the protected op.
-        invoke.retain_ops_preserving_protected(|idx, _| idx == 0);
-        assert_eq!(invoke.ops, vec![op0, protected_call.clone()]);
-        assert_eq!(invoke.protected_op_index(), Some(1));
-
-        // Even rejecting every op preserves the protected op.
-        invoke.retain_ops_preserving_protected(|_, _| false);
-        assert_eq!(invoke.ops, vec![protected_call]);
-        assert_eq!(invoke.protected_op_index(), Some(0));
+        // Clearing plain_ops still leaves the protected invoke op intact.
+        invoke.plain_ops.clear();
+        assert_eq!(invoke.op_count(), 1);
+        assert_eq!(invoke.op(0), Some(&protected_call));
+        assert!(invoke.is_invoke_op(0));
     }
 
     #[test]
@@ -2928,9 +3020,8 @@ mod tests {
         func.value_mut(p0).origin = OriginId(1);
         assert_eq!(func.value(p0).origin, OriginId(1));
         assert_eq!(func.block(merge).id, merge);
-        func.block_mut(merge).ops.clear();
-        let cell_id = CellId(0);
-        func.cells.push(CellDef {
+        func.block_mut(merge).plain_ops.clear();
+        let cell_id = func.cells.push(CellDef {
             ty: TypeId(1),
             boxed: false,
             origin: OriginId(0),
@@ -3045,7 +3136,7 @@ mod tests {
         // Fix the move use, then load `last_c` in `merge`: must fail because `right` never
         // allocated `last_c`.
         let loaded = func.push_value(I32, Carrier::Baseline, OriginId(0));
-        func.block_mut(merge).ops.push(Op {
+        func.block_mut(merge).plain_ops.push(Op {
             result: Some(loaded),
             origin: OriginId(0),
             kind: OpKind::CellLoad(last_c),
@@ -3057,7 +3148,7 @@ mod tests {
         assert!(err.message.contains("before being allocated"), "{err}");
 
         // Allocating `last_c` on `right` too makes it verify cleanly.
-        func.block_mut(right).ops.push(Op {
+        func.block_mut(right).plain_ops.push(Op {
             result: None,
             origin: OriginId(0),
             kind: OpKind::CellAlloc(last_c),

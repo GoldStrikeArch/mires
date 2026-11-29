@@ -49,7 +49,7 @@ impl<'a> ReturnVecLenCx<'a> {
         let doms = Dominators::of(func);
         let mut defs = IndexVec::from_elem(None, n);
         for b in &func.blocks {
-            for (i, op) in b.ops.iter().enumerate() {
+            for (i, op) in b.all_ops().enumerate() {
                 if let Some(res) = op.result {
                     defs[res] = Some((b.id, i));
                 }
@@ -74,11 +74,11 @@ impl<'a> ReturnVecLenCx<'a> {
             return Some(ReturnVecLen::Param(pi));
         }
         let (db, di) = self.defs[p]?;
-        match &self.func.blocks[db.0 as usize].ops[di].kind {
+        match &self.func.blocks[db].op(di)?.kind {
             OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
                 let max = self
                     .types
-                    .int_info(self.types.peeled(self.func.values[p.0 as usize].ty))
+                    .int_info(self.types.peeled(self.func.values[p].ty))
                     .map_or(u128::MAX, |(_, w)| width_max(w));
                 Some(ReturnVecLen::Const(mask_bits(*bits, *bytes).min(max)))
             }
@@ -101,8 +101,8 @@ impl<'a> ReturnVecLenCx<'a> {
                 let rp = peel_copy_move_local(self.func, self.defs.as_slice(), *r);
                 let l_is_one = self.defs[lp].is_some_and(|(lb, li)| {
                     matches!(
-                        self.func.blocks[lb.0 as usize].ops[li].kind,
-                        OpKind::Const(ConstTree::Scalar { bits: 1, .. })
+                        self.func.blocks[lb].op(li).map(|op| &op.kind),
+                        Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
                     )
                 });
                 if l_is_one {
@@ -125,7 +125,7 @@ impl<'a> ReturnVecLenCx<'a> {
     ) -> Option<ReturnVecLen> {
         let p = peel_copy_move_local(self.func, self.defs.as_slice(), v);
         let (db, di) = self.defs[p]?;
-        match &self.func.blocks[db.0 as usize].ops[di].kind {
+        match &self.func.blocks[db].op(di)?.kind {
             OpKind::CellLoad(c) => cell_lens.get(c).cloned(),
             OpKind::Call {
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecFromElemZeroed),
@@ -167,7 +167,7 @@ impl<'a> ReturnVecLenCx<'a> {
         let mut cell_stores: BTreeMap<CellId, usize> = BTreeMap::new();
 
         for b in &self.func.blocks {
-            for op in &b.ops {
+            for op in b.all_ops() {
                 if let (
                     Some(res),
                     OpKind::BorrowView {
@@ -177,9 +177,7 @@ impl<'a> ReturnVecLenCx<'a> {
                     },
                 ) = (op.result, &op.kind)
                 {
-                    if path.is_empty()
-                        && is_global_vec_ty(self.types, self.func.cells[c.0 as usize].ty)
-                    {
+                    if path.is_empty() && is_global_vec_ty(self.types, self.func.cells[*c].ty) {
                         cell_borrows.insert(res, *c);
                     } else {
                         cell_disqualified.insert(*c);
@@ -191,10 +189,10 @@ impl<'a> ReturnVecLenCx<'a> {
 
         let empty_cells = BTreeMap::new();
         for b in &self.func.blocks {
-            for op in &b.ops {
+            for op in b.all_ops() {
                 match &op.kind {
                     OpKind::CellStore { cell, v }
-                        if is_global_vec_ty(self.types, self.func.cells[cell.0 as usize].ty) =>
+                        if is_global_vec_ty(self.types, self.func.cells[*cell].ty) =>
                     {
                         let cnt = cell_stores.entry(*cell).or_insert(0);
                         *cnt += 1;
@@ -314,7 +312,7 @@ impl<'a> ReturnVecLenCx<'a> {
             };
             if !matches!(
                 self.types
-                    .get(self.types.peeled(self.func.values[sp.0 as usize].ty))
+                    .get(self.types.peeled(self.func.values[sp].ty))
                     .map(|d| &d.kind),
                 Some(TypeKind::Bool)
             ) {
@@ -380,7 +378,7 @@ pub(super) fn analyze_return_vec_elem_bounds(
         }
         // Check each slice parameter as a potential bound target.
         for (p_idx, &p_val) in func.params.iter().enumerate() {
-            let p_ty = func.values[p_val.0 as usize].ty;
+            let p_ty = func.values[p_val].ty;
             let Some(pt) = value::pointee_of(types, p_ty) else {
                 continue;
             };
@@ -421,14 +419,14 @@ fn func_returns_vec_lt_param_slice(
     let mut defs = IndexVec::from_elem(None, n);
     let mut canon = IndexVec::from_fn(n, |v| v);
     for b in &func.blocks {
-        for (i, op) in b.ops.iter().enumerate() {
+        for (i, op) in b.all_ops().enumerate() {
             if let Some(res) = op.result {
                 defs[res] = Some((b.id, i));
             }
         }
     }
     for &b in &doms.rpo {
-        for op in &func.blocks[b.0 as usize].ops {
+        for op in func.blocks[b].all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Copy(s) | OpKind::Move(s) => canon[res] = canon[*s],
@@ -479,7 +477,7 @@ fn collect_slice_lt_asserts(
     slice_vals[slice_param_val] = true;
     let mut len_vals = IndexVec::from_elem(false, n);
     for &b in &doms.rpo {
-        for op in &func.blocks[b.0 as usize].ops {
+        for op in func.blocks[b].all_ops() {
             let Some(res) = op.result else { continue };
             match &op.kind {
                 OpKind::Copy(s) | OpKind::Move(s) => {
@@ -511,7 +509,7 @@ fn collect_slice_lt_asserts(
 
     let mut checked_lt: Vec<(RBlockId, Option<usize>, ValueId)> = Vec::new();
     for b in &func.blocks {
-        for (oi, op) in b.ops.iter().enumerate() {
+        for (oi, op) in b.all_ops().enumerate() {
             if let OpKind::Assert {
                 cond,
                 expected: true,
@@ -520,15 +518,15 @@ fn collect_slice_lt_asserts(
             {
                 let cc = canon[*cond];
                 if let Some((db, di)) = defs[cc] {
-                    if let OpKind::Binary {
+                    if let Some(OpKind::Binary {
                         op: BinaryOp::Lt,
                         l,
                         r,
                         ty,
-                    } = func.blocks[db.0 as usize].ops[di].kind
+                    }) = func.blocks[db].op(di).map(|op| &op.kind)
                     {
-                        if matches!(types.int_info(ty), Some((false, _))) && len_vals[canon[r]] {
-                            checked_lt.push((b.id, Some(oi), canon[l]));
+                        if matches!(types.int_info(*ty), Some((false, _))) && len_vals[canon[*r]] {
+                            checked_lt.push((b.id, Some(oi), canon[*l]));
                         }
                     }
                 }
@@ -547,7 +545,7 @@ fn find_returned_vec_cells(
         if let RTerm::Return(Some(rv)) = b.term {
             let pv = peel_copy_move_local(func, defs.as_slice(), rv);
             let (db, di) = defs[pv]?;
-            match func.blocks[db.0 as usize].ops[di].kind {
+            match func.blocks[db].op(di)?.kind {
                 OpKind::CellLoad(c) => {
                     ret_cells.insert(c);
                 }
@@ -568,8 +566,8 @@ fn audit_returned_vec_cell(cx: &ReturnVecAuditCx<'_>, rc: CellId) -> bool {
     let mut pushed: Vec<(RBlockId, usize, ValueId)> = Vec::new();
 
     for &bid in &cx.doms.rpo {
-        let b = &cx.func.blocks[bid.0 as usize];
-        for op in &b.ops {
+        let b = &cx.func.blocks[bid];
+        for op in b.all_ops() {
             match &op.kind {
                 OpKind::BorrowView {
                     root: Root::Cell(c),
@@ -628,7 +626,7 @@ fn audit_returned_vec_cell(cx: &ReturnVecAuditCx<'_>, rc: CellId) -> bool {
     }
 
     for b in &cx.func.blocks {
-        for (oi, op) in b.ops.iter().enumerate() {
+        for (oi, op) in b.all_ops().enumerate() {
             match &op.kind {
                 OpKind::CellStore { cell, v } if *cell == rc => {
                     stores += 1;
@@ -761,11 +759,11 @@ fn value_asserted_before_return(
     }) {
         return true;
     }
-    if matches!(func.blocks[start_block.0 as usize].term, RTerm::Return(_)) {
+    if matches!(func.blocks[start_block].term, RTerm::Return(_)) {
         return false;
     }
     let mut visited = BTreeSet::new();
-    let mut stack = func.blocks[start_block.0 as usize].term.successors();
+    let mut stack = func.blocks[start_block].term.successors();
     while let Some(b) = stack.pop() {
         if !visited.insert(b) {
             continue;
@@ -776,11 +774,11 @@ fn value_asserted_before_return(
         {
             continue;
         }
-        match func.blocks[b.0 as usize].term {
+        match func.blocks[b].term {
             RTerm::Return(_) => return false,
             RTerm::Unreachable | RTerm::Throw(_) => continue,
             _ => {
-                for s in func.blocks[b.0 as usize].term.successors() {
+                for s in func.blocks[b].term.successors() {
                     if !visited.contains(&s) {
                         stack.push(s);
                     }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::repr::{
     CellId, Func, Op, OpKind, Proj, RAssertMessage, RBlockId, RTerm, Root, ValueId,
@@ -43,8 +44,8 @@ pub fn run_func(
 /// A suspended direct caller. Frames use the interpreter heap, not the host call stack.
 struct Caller<'a> {
     func: &'a Func,
-    values: Vec<Option<HeapId>>,
-    cells: Vec<Option<HeapId>>,
+    values: IndexVec<ValueId, Option<HeapId>>,
+    cells: IndexVec<CellId, Option<HeapId>>,
     block: RBlockId,
     next_op: usize,
     result: Option<ValueId>,
@@ -60,9 +61,9 @@ pub struct ReprInterpreter<'a> {
     hooks: &'a Hooks<'a>,
     heap: &'a mut Heap,
     /// The heap slot of each value, once defined on the current path.
-    values: Vec<Option<HeapId>>,
+    values: IndexVec<ValueId, Option<HeapId>>,
     /// The heap object of each cell, once allocated.
-    cells: Vec<Option<HeapId>>,
+    cells: IndexVec<CellId, Option<HeapId>>,
     budget: Budget,
     callees: Option<&'a BTreeMap<StrId, &'a Func>>,
     pub trace: Vec<Event>,
@@ -82,8 +83,8 @@ impl<'a> ReprInterpreter<'a> {
             interns,
             hooks,
             heap,
-            values: vec![None; func.values.len()],
-            cells: vec![None; func.cells.len()],
+            values: IndexVec::from_elem(None, func.values.len()),
+            cells: IndexVec::from_elem(None, func.cells.len()),
             budget: Budget {
                 remaining: hooks.step_limit,
             },
@@ -102,7 +103,7 @@ impl<'a> ReprInterpreter<'a> {
 
     fn slot(&self, v: ValueId) -> Result<HeapId, Trap> {
         self.values
-            .get(v.0 as usize)
+            .get(v)
             .copied()
             .flatten()
             .ok_or(Trap::Malformed("use of an undefined value"))
@@ -125,7 +126,7 @@ impl<'a> ReprInterpreter<'a> {
     fn define(&mut self, v: ValueId, value: Value) -> Result<(), Trap> {
         let slot = self
             .values
-            .get_mut(v.0 as usize)
+            .get_mut(v)
             .ok_or(Trap::Malformed("definition of a missing value"))?;
         // A block re-entered in a loop redefines its values: give each definition fresh storage
         // so a pointer taken in an earlier iteration keeps naming that iteration's value.
@@ -135,7 +136,7 @@ impl<'a> ReprInterpreter<'a> {
 
     fn cell(&self, c: CellId) -> Result<HeapId, Trap> {
         self.cells
-            .get(c.0 as usize)
+            .get(c)
             .copied()
             .flatten()
             .ok_or(Trap::Ub("use of an unallocated cell"))
@@ -184,7 +185,7 @@ impl<'a> ReprInterpreter<'a> {
                 self.cell(*c)?,
                 self.func
                     .cells
-                    .get(c.0 as usize)
+                    .get(*c)
                     .ok_or(Trap::Malformed("use of a missing cell"))?
                     .ty,
             ),
@@ -385,7 +386,7 @@ impl<'a> ReprInterpreter<'a> {
                 let heap = self.heap.alloc(Value::Undef);
                 *self
                     .cells
-                    .get_mut(cell.0 as usize)
+                    .get_mut(*cell)
                     .ok_or(Trap::Malformed("alloc of a missing cell"))? = Some(heap);
                 return Ok(());
             }
@@ -573,7 +574,7 @@ impl<'a> ReprInterpreter<'a> {
                 let current = self
                     .func
                     .blocks
-                    .get(block.0 as usize)
+                    .get(block)
                     .ok_or(Trap::Malformed("terminator names a missing block"))?;
                 if let Some(incoming) = incoming.take() {
                     if current.params.len() != incoming.len() {
@@ -585,7 +586,7 @@ impl<'a> ReprInterpreter<'a> {
                         self.define(*param, value)?;
                     }
                 }
-                if let Some(op) = current.ops.get(next_op) {
+                if let Some(op) = current.plain_ops.get(next_op) {
                     self.budget.step()?;
                     if let (
                         Some(callees),
@@ -618,9 +619,12 @@ impl<'a> ReprInterpreter<'a> {
                             func: self.func,
                             values: std::mem::replace(
                                 &mut self.values,
-                                vec![None; func.values.len()],
+                                IndexVec::from_elem(None, func.values.len()),
                             ),
-                            cells: std::mem::replace(&mut self.cells, vec![None; func.cells.len()]),
+                            cells: std::mem::replace(
+                                &mut self.cells,
+                                IndexVec::from_elem(None, func.cells.len()),
+                            ),
                             block,
                             next_op: next_op + 1,
                             result: op.result,

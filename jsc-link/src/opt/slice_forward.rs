@@ -33,8 +33,7 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
             let before = views.len();
             for &block in &cfg.doms.rpo {
                 if block.0 != 0 {
-                    for (position, param) in func.blocks[block.0 as usize].params.iter().enumerate()
-                    {
+                    for (position, param) in func.blocks[block].params.iter().enumerate() {
                         let mut agreed: Option<View> = None;
                         let mut valid = true;
                         for args in &incoming[block.0 as usize] {
@@ -65,7 +64,7 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
                         }
                     }
                 }
-                for op in &func.blocks[block.0 as usize].ops {
+                for op in func.blocks[block].all_ops() {
                     let Some(result) = op.result else {
                         continue;
                     };
@@ -73,8 +72,8 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
                         OpKind::SliceView { ptr, len }
                             if slice_view_ptr_matches_element(
                                 table,
-                                func.values[ptr.0 as usize].ty,
-                                func.values[result.0 as usize].ty,
+                                func.values[*ptr].ty,
+                                func.values[result].ty,
                             ) =>
                         {
                             Some(View {
@@ -88,10 +87,7 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
                             path,
                             mutable: false,
                         } if matches!(path.as_slice(), [Proj::Deref])
-                            && super::range::is_slice_pointer(
-                                table,
-                                func.values[result.0 as usize].ty,
-                            ) =>
+                            && super::range::is_slice_pointer(table, func.values[result].ty) =>
                         {
                             views.get(value).copied()
                         }
@@ -112,8 +108,8 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
     }
 
     let mut changed = 0u32;
-    for block_index in 0..func.blocks.len() {
-        let ops = std::mem::take(&mut func.blocks[block_index].ops);
+    for block_id in func.blocks.indices() {
+        let ops = std::mem::take(&mut func.blocks[block_id].plain_ops);
         let mut rewritten = Vec::with_capacity(ops.len());
         for mut op in ops {
             let view_and_index = match &op.kind {
@@ -133,7 +129,7 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
                 rewritten.push(op);
                 continue;
             };
-            let ptr_def = func.values[view.ptr.0 as usize];
+            let ptr_def = func.values[view.ptr];
             let offset = func.push_value(ptr_def.ty, ptr_def.carrier, op.origin);
             rewritten.push(Op {
                 result: Some(offset),
@@ -153,7 +149,7 @@ pub fn run(func: &mut Func, table: &TypeTable) -> u32 {
             rewritten.push(op);
             changed += 1;
         }
-        func.blocks[block_index].ops = rewritten;
+        func.blocks[block_id].plain_ops = rewritten;
     }
     changed
 }
@@ -327,7 +323,7 @@ mod tests {
         let mut func = b.finish();
 
         assert_eq!(run(&mut func, &table()), 1);
-        assert!(func.blocks[0].ops.iter().any(|op| matches!(
+        assert!(func.blocks[entry].plain_ops.iter().any(|op| matches!(
             op.kind,
             OpKind::Binary {
                 op: BinaryOp::Offset,
@@ -336,7 +332,7 @@ mod tests {
                 ..
             } if l == ptr && r == index
         )));
-        assert!(func.blocks[0].ops.iter().any(|op| matches!(
+        assert!(func.blocks[entry].plain_ops.iter().any(|op| matches!(
             &op.kind,
             OpKind::BorrowView {
                 root: Root::Value(_),
@@ -432,7 +428,7 @@ mod tests {
         let mut func = b.finish();
 
         assert_eq!(run(&mut func, &t), 0);
-        assert!(func.blocks[0].ops.iter().any(|op| matches!(
+        assert!(func.blocks[entry].plain_ops.iter().any(|op| matches!(
             &op.kind,
             OpKind::BorrowView {
                 root: Root::Value(v),

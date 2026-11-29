@@ -161,7 +161,7 @@ impl<'a> PreconditionChecker<'a> {
     fn run(&mut self) {
         self.check_fixed_arrays();
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 self.check_op(block.id, op);
             }
         }
@@ -179,10 +179,10 @@ impl<'a> PreconditionChecker<'a> {
     /// Disqualifies every active candidate reachable from any value in `values` or `result`.
     fn disqualify_reaching_values(&mut self, values: &[ValueId], result: Option<ValueId>) {
         for &v in values {
-            self.disqualify_reaching(self.func.values[v.0 as usize].ty);
+            self.disqualify_reaching(self.func.values[v].ty);
         }
         if let Some(r) = result {
-            self.disqualify_reaching(self.func.values[r.0 as usize].ty);
+            self.disqualify_reaching(self.func.values[r].ty);
         }
     }
 
@@ -252,7 +252,7 @@ impl<'a> PreconditionChecker<'a> {
             OpKind::RawView { root, path, .. } => {
                 // Reject ANY raw pointer into `Elem`, `[Elem]`, or `Vec<Elem>`.
                 if let Some(r) = op.result {
-                    self.disqualify_reaching(self.func.values[r.0 as usize].ty);
+                    self.disqualify_reaching(self.func.values[r].ty);
                 }
                 for &def in &self.active {
                     if !self.disqualified.contains(&def)
@@ -266,9 +266,7 @@ impl<'a> PreconditionChecker<'a> {
                 // Arbitrary `SliceView` on `[Elem]` could subslice or fabricate a shorter
                 // slice length -> disqualify!
                 if let Some(res) = op.result {
-                    if let Some(def) =
-                        slice_elem_def(self.types, self.func.values[res.0 as usize].ty)
-                    {
+                    if let Some(def) = slice_elem_def(self.types, self.func.values[res].ty) {
                         if self.active.contains(&def) {
                             self.disqualified.insert(def);
                         }
@@ -294,7 +292,7 @@ impl<'a> PreconditionChecker<'a> {
                 }
             }
             OpKind::SetField { base, field, .. } => {
-                let base_ty = self.func.values[base.0 as usize].ty;
+                let base_ty = self.func.values[*base].ty;
                 for &def in &self.active {
                     if self.disqualified.contains(&def) {
                         continue;
@@ -313,8 +311,7 @@ impl<'a> PreconditionChecker<'a> {
                 }
             }
             OpKind::StoreThrough { ptr, .. } => {
-                if let Some(pt) = value::pointee_of(self.types, self.func.values[ptr.0 as usize].ty)
-                {
+                if let Some(pt) = value::pointee_of(self.types, self.func.values[*ptr].ty) {
                     for &def in &self.active {
                         if self.disqualified.contains(&def) {
                             continue;
@@ -331,7 +328,7 @@ impl<'a> PreconditionChecker<'a> {
                 }
             }
             OpKind::CellStore { cell, .. } => {
-                let cty = self.func.cells[cell.0 as usize].ty;
+                let cty = self.func.cells[*cell].ty;
                 for &def in &self.active {
                     if self.disqualified.contains(&def) {
                         continue;
@@ -364,13 +361,13 @@ impl<'a> PreconditionChecker<'a> {
             OpKind::Const(tree) => {
                 if !matches!(tree, ConstTree::Unit) {
                     if let Some(res) = op.result {
-                        self.disqualify_reaching(self.func.values[res.0 as usize].ty);
+                        self.disqualify_reaching(self.func.values[res].ty);
                     }
                 }
             }
             OpKind::Repeat { .. } => {
                 if let Some(res) = op.result {
-                    self.disqualify_reaching(self.func.values[res.0 as usize].ty);
+                    self.disqualify_reaching(self.func.values[res].ty);
                 }
             }
             _ => {}
@@ -398,10 +395,10 @@ impl<'a> PreconditionChecker<'a> {
                         continue;
                     }
                     let touches_res = op.result.is_some_and(|res| {
-                        vec_elem_def(self.types, self.func.values[res.0 as usize].ty) == Some(def)
+                        vec_elem_def(self.types, self.func.values[res].ty) == Some(def)
                     });
                     let touches_arg0 = args.first().is_some_and(|&a0| {
-                        let a0_ty = self.func.values[a0.0 as usize].ty;
+                        let a0_ty = self.func.values[a0].ty;
                         vec_elem_def(self.types, a0_ty) == Some(def)
                             || vec_ref_elem_def(self.types, a0_ty) == Some(def)
                             || slice_elem_def(self.types, a0_ty) == Some(def)
@@ -569,7 +566,7 @@ fn value_flows_only_to_vec_push(func: &Func, root_v: ValueId) -> bool {
     let mut cell_store_count: Vec<usize> = vec![0; func.cells.len()];
     let mut cell_borrowed: Vec<bool> = vec![false; func.cells.len()];
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::CellStore { cell, .. } => {
                     cell_store_count[cell.0 as usize] += 1;
@@ -596,7 +593,7 @@ fn value_flows_only_to_vec_push(func: &Func, root_v: ValueId) -> bool {
     while changed {
         changed = false;
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match (&op.kind, op.result) {
                     (OpKind::Move(src) | OpKind::Copy(src), Some(res)) => {
                         if tracked[src.0 as usize] && !tracked[res.0 as usize] {
@@ -630,7 +627,7 @@ fn value_flows_only_to_vec_push(func: &Func, root_v: ValueId) -> bool {
                 }
                 for (pos, &arg) in args.iter().enumerate() {
                     if tracked[arg.0 as usize] {
-                        if let Some(&param) = func.blocks[target.0 as usize].params.get(pos) {
+                        if let Some(&param) = func.blocks[target].params.get(pos) {
                             if !tracked[param.0 as usize] {
                                 tracked[param.0 as usize] = true;
                                 changed = true;
@@ -658,7 +655,7 @@ fn value_flows_only_to_vec_push(func: &Func, root_v: ValueId) -> bool {
                 }
             }
         }
-        for op in &block.ops {
+        for op in block.all_ops() {
             for u in op.kind.uses() {
                 if !tracked[u.0 as usize] {
                     continue;

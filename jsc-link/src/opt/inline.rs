@@ -42,7 +42,7 @@ use crate::analysis::callgraph::Callgraph;
 use crate::item::JsName;
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
-use crate::jir::origin::{OriginId, SourceFactId};
+use crate::jir::origin::{CallerLocation, OriginId, SourceFactId};
 use crate::jir::repr::{
     CellId, Func, Op, OpKind, RAssertMessage, RBlock, RBlockId, RTerm, ValueId,
 };
@@ -249,7 +249,7 @@ fn is_speed_tiny_exempt(callee_func: &Func, callee_bytes: u64, trivial_leaf: boo
                     && callee_func
                         .blocks
                         .iter()
-                        .map(|b| b.ops.len())
+                        .map(|b| b.op_count())
                         .sum::<usize>()
                         <= 8
                     && callee_bytes <= 256)))
@@ -441,8 +441,7 @@ impl CostModel {
             || (self.speed
                 && callee_is_leaf
                 && (input.callee_bytes <= 180
-                    || ((input.callee_func.sig.abi.inline_hint
-                        || input.callee_func.sig.abi.inline_always
+                    || ((input.callee_func.sig.abi.inline.wants_inline()
                         || input.site.has_track_caller)
                         && input.callee_bytes <= 384)));
         const SPEED_SOLE_RECURSIVE_FOOTPRINT: u64 = 2_560;
@@ -523,7 +522,7 @@ struct SiteLookup<'a, 'm> {
 struct CallSiteAbi {
     args_len: usize,
     caller_caller_location: bool,
-    track_caller: Option<SourceFactId>,
+    track_caller: CallerLocation,
 }
 
 /// Mutable state for the caller currently being processed.
@@ -1216,22 +1215,23 @@ impl<'a> InlineCx<'a> {
             let speed_tiny_leaf = speed_tiny_exempt
                 || (callee_is_leaf
                     && (callee_bytes <= 180
-                        || ((callee_func.sig.abi.inline_hint
-                            || callee_func.sig.abi.inline_always
-                            || site.has_track_caller)
+                        || ((callee_func.sig.abi.inline.wants_inline() || site.has_track_caller)
                             && callee_bytes <= 384)));
             all_tiny_leaf &= speed_tiny_leaf;
             all_budget_free &= speed_tiny_leaf;
             sum_effective = sum_effective.saturating_add(callee_bytes.saturating_add(96));
 
-            let origin = trial_spliced.blocks[site.block].ops[site.op].origin;
-            let (site_args_len, site_track_caller) =
-                match &trial_spliced.blocks[site.block].ops[site.op].kind {
-                    OpKind::Call {
-                        args, track_caller, ..
-                    } => (args.len(), *track_caller),
-                    _ => return SpeedBatchOutcome::Failed,
-                };
+            let Some(call_op) = trial_spliced.blocks[RBlockId(site.block as u32)].op(site.op)
+            else {
+                return SpeedBatchOutcome::Failed;
+            };
+            let origin = call_op.origin;
+            let (site_args_len, site_track_caller) = match &call_op.kind {
+                OpKind::Call {
+                    args, track_caller, ..
+                } => (args.len(), *track_caller),
+                _ => return SpeedBatchOutcome::Failed,
+            };
             let site_abi = CallSiteAbi {
                 args_len: site_args_len,
                 caller_caller_location: trial_spliced.sig.abi.caller_location,
@@ -1400,17 +1400,21 @@ impl<'a> InlineCx<'a> {
         let mut batch_used_pool = state.used_pool_interns;
         for &idx in &batch_indices {
             let site = &sites[idx];
-            let origin = trial_spliced.blocks[site.block].ops[site.op].origin;
-            let (site_args_len, site_track_caller) =
-                match &trial_spliced.blocks[site.block].ops[site.op].kind {
-                    OpKind::Call {
-                        args, track_caller, ..
-                    } => (args.len(), *track_caller),
-                    _ => {
-                        batch_failed_callees.insert(callee.clone());
-                        return false;
-                    }
-                };
+            let Some(call_op) = trial_spliced.blocks[RBlockId(site.block as u32)].op(site.op)
+            else {
+                batch_failed_callees.insert(callee.clone());
+                return false;
+            };
+            let origin = call_op.origin;
+            let (site_args_len, site_track_caller) = match &call_op.kind {
+                OpKind::Call {
+                    args, track_caller, ..
+                } => (args.len(), *track_caller),
+                _ => {
+                    batch_failed_callees.insert(callee.clone());
+                    return false;
+                }
+            };
             let site_abi = CallSiteAbi {
                 args_len: site_args_len,
                 caller_caller_location: trial_spliced.sig.abi.caller_location,
@@ -1485,9 +1489,7 @@ impl<'a> InlineCx<'a> {
             let speed_tiny_leaf = speed_tiny_exempt
                 || (callee_is_leaf
                     && (callee_bytes <= 180
-                        || ((callee_func.sig.abi.inline_hint
-                            || callee_func.sig.abi.inline_always
-                            || all_track_caller)
+                        || ((callee_func.sig.abi.inline.wants_inline() || all_track_caller)
                             && callee_bytes <= 384)));
             let speed_budget_free = speed_hot_loop || speed_tiny_leaf;
             let size_limit = if speed_tiny_exempt {
@@ -1614,14 +1616,16 @@ impl<'a> InlineCx<'a> {
         let Some(provider) = lookup.metadata.get(&site.callee) else {
             return;
         };
-        let origin = state.current.blocks[site.block].ops[site.op].origin;
-        let (site_args_len, site_track_caller) =
-            match &state.current.blocks[site.block].ops[site.op].kind {
-                OpKind::Call {
-                    args, track_caller, ..
-                } => (args.len(), *track_caller),
-                _ => return,
-            };
+        let Some(call_op) = state.current.blocks[RBlockId(site.block as u32)].op(site.op) else {
+            return;
+        };
+        let origin = call_op.origin;
+        let (site_args_len, site_track_caller) = match &call_op.kind {
+            OpKind::Call {
+                args, track_caller, ..
+            } => (args.len(), *track_caller),
+            _ => return,
+        };
         let site_abi = CallSiteAbi {
             args_len: site_args_len,
             caller_caller_location: state.current.sig.abi.caller_location,
@@ -1741,14 +1745,16 @@ impl<'a> InlineCx<'a> {
         let mut batch_used_pool = state.used_pool_interns;
 
         for site in remaining.iter().rev() {
-            let origin = trial_func.blocks[site.block].ops[site.op].origin;
-            let (site_args_len, site_track_caller) =
-                match &trial_func.blocks[site.block].ops[site.op].kind {
-                    OpKind::Call {
-                        args, track_caller, ..
-                    } => (args.len(), *track_caller),
-                    _ => return Err(InlineDecline::SpliceInvalid),
-                };
+            let Some(call_op) = trial_func.blocks[RBlockId(site.block as u32)].op(site.op) else {
+                return Err(InlineDecline::SpliceInvalid);
+            };
+            let origin = call_op.origin;
+            let (site_args_len, site_track_caller) = match &call_op.kind {
+                OpKind::Call {
+                    args, track_caller, ..
+                } => (args.len(), *track_caller),
+                _ => return Err(InlineDecline::SpliceInvalid),
+            };
             let site_abi = CallSiteAbi {
                 args_len: site_args_len,
                 caller_caller_location: trial_func.sig.abi.caller_location,
@@ -1832,7 +1838,7 @@ impl<'a> InlineCx<'a> {
         if callee_func.sig.abi.caller_location && callee_func.params.len() == site_abi.args_len + 1
         {
             for block in &mut callee_func.blocks {
-                for op in &mut block.ops {
+                for op in block.all_ops_mut() {
                     if let OpKind::Assert { msg, .. } = &op.kind {
                         if is_optional_assert(&op.kind) {
                             continue;
@@ -1844,7 +1850,7 @@ impl<'a> InlineCx<'a> {
                     }
                 }
             }
-            if let Some(site_fact) = site_abi.track_caller.filter(|f| !f.is_sentinel()) {
+            if let Some(site_fact) = site_abi.track_caller.site() {
                 let imported_interns = self.pool.interns_of(&imported);
                 rewrite_forwarded_track_caller(
                     &mut callee_func,
@@ -1864,7 +1870,7 @@ impl<'a> InlineCx<'a> {
             strip_unused_last_param(&mut callee_func);
         } else {
             for block in &callee_func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     if let OpKind::Assert { msg, .. } = &op.kind {
                         if !is_optional_assert(&op.kind) {
                             let _ = try_import_assert_panic_dep(&mut imported, provider, msg);
@@ -1910,9 +1916,9 @@ impl<'a> InlineCx<'a> {
                 return Some(Criterion::LoopVirtualizable);
             }
             if let Some(Ok(callee_func)) = funcs.get(callee) {
-                if (callee_func.sig.abi.inline_always
+                if (callee_func.sig.abi.inline.is_always()
                     && callee_bytes <= SPEED_INLINE_ALWAYS_FOOTPRINT)
-                    || (callee_func.sig.abi.inline_hint
+                    || (callee_func.sig.abi.inline.is_hint()
                         && callee_bytes <= SPEED_INLINE_HINT_FOOTPRINT)
                 {
                     return Some(Criterion::InlineHint);
@@ -1923,11 +1929,11 @@ impl<'a> InlineCx<'a> {
             if !looping.get(site.block).copied().unwrap_or(false) {
                 return false;
             }
-            let ty_of = |v: ValueId| func.values[v.0 as usize].ty;
+            let ty_of = |v: ValueId| func.values[v].ty;
             let Some(op) = func
                 .blocks
-                .get(site.block)
-                .and_then(|block| block.ops.get(site.op))
+                .get(RBlockId(site.block as u32))
+                .and_then(|block| block.op(site.op))
             else {
                 return false;
             };
@@ -1993,7 +1999,7 @@ impl<'a> InlineCx<'a> {
         };
         let mut sites = Vec::new();
         for (block_index, block) in func.blocks.iter().enumerate() {
-            for op_index in 0..block.ops.len() {
+            for op_index in 0..block.op_count() {
                 match self.evaluate_call_site(&cx, block_index, op_index) {
                     Some(Ok(site)) => sites.push(site),
                     Some(Err(reason)) if record_declines => self.stats.decline(reason),
@@ -2016,8 +2022,8 @@ impl<'a> InlineCx<'a> {
         op_index: usize,
     ) -> Option<Result<Site, InlineDecline>> {
         let speed = self.cost.speed;
-        let block = &cx.func.blocks[block_index];
-        let op = &block.ops[op_index];
+        let block = &cx.func.blocks[RBlockId(block_index as u32)];
+        let op = block.op(op_index)?;
         let OpKind::Call {
             callee: Callee::Direct { item, link_name },
             function: None,
@@ -2035,8 +2041,7 @@ impl<'a> InlineCx<'a> {
         {
             return Some(Err(InlineDecline::ReprRetarget));
         }
-        let is_invoke =
-            matches!(block.term, RTerm::Invoke { .. }) && op_index + 1 == block.ops.len();
+        let is_invoke = block.is_invoke_op(op_index);
         if is_invoke {
             let unwind_uses_result = matches!(
                 &block.term,
@@ -2093,7 +2098,7 @@ impl<'a> InlineCx<'a> {
         {
             return Some(Err(InlineDecline::ReprRetarget));
         }
-        if callee_func.sig.abi.inline_never {
+        if callee_func.sig.abi.inline.is_never() {
             return Some(Err(InlineDecline::Never));
         }
         if self.is_protected_callee(&callee, callee_func, callee_interns) {
@@ -2125,7 +2130,7 @@ impl<'a> InlineCx<'a> {
             block: block_index,
             op: op_index,
             callee,
-            has_track_caller: track_caller.is_some_and(|f| !f.is_not_tracked())
+            has_track_caller: track_caller.is_tracked()
                 || (callee_func.sig.abi.caller_location && unused_caller_location(callee_func)),
             host_boundary: callee_has_host_boundary(callee_func, callee_interns, speed),
         }))
@@ -2175,10 +2180,7 @@ impl<'a> InlineCx<'a> {
                     && !(speed
                         && *std_op == crate::jir::semantic::StandardOperation::VecResize
                         && args.first().is_some_and(|&recv| {
-                            is_ta_vec_resize_receiver(
-                                &caller_interns.types,
-                                func.values[recv.0 as usize].ty,
-                            )
+                            is_ta_vec_resize_receiver(&caller_interns.types, func.values[recv].ty)
                         }))
             }
             _ => false,
@@ -2224,9 +2226,9 @@ impl<'a> InlineCx<'a> {
             && callee.as_str().starts_with("core$ptr$drop_glue$")
             && callee_func.sig.arguments.len() == 1
             && !(callee_func.blocks.len() == 1
-                && callee_func.blocks[0].ops.is_empty()
+                && callee_func.blocks[RBlockId(0)].plain_ops.is_empty()
                 && matches!(
-                    callee_func.blocks[0].term,
+                    callee_func.blocks[RBlockId(0)].term,
                     rcgjs_object::jir::repr::RTerm::Return(None)
                 ));
         let is_protected_drop_glue = is_nonempty_drop_glue
@@ -2294,10 +2296,10 @@ impl<'a> InlineCx<'a> {
         let caller_caller_location = site_abi.caller_caller_location;
         let site_track_caller = site_abi.track_caller;
 
-        let site_concrete = site_track_caller.filter(|f| !f.is_sentinel());
-        let site_forwards = site_track_caller.is_some_and(SourceFactId::is_forward)
+        let site_concrete = site_track_caller.site();
+        let site_forwards = site_track_caller.is_forward()
             || (caller_caller_location && site_track_caller.is_none());
-        let site_is_not_tracked = site_track_caller.is_some_and(SourceFactId::is_not_tracked);
+        let site_is_not_tracked = site_track_caller.is_not_tracked();
 
         if callee.has_invoke() && !(speed && callee_has_only_noop_invokes(callee)) {
             return Some(InlineDecline::ExceptionalControlFlow);
@@ -2311,9 +2313,7 @@ impl<'a> InlineCx<'a> {
                     && callee
                         .params
                         .last()
-                        .and_then(|p| {
-                            location_param_fields(&interns.types, callee.values[p.0 as usize].ty)
-                        })
+                        .and_then(|p| location_param_fields(&interns.types, callee.values[*p].ty))
                         .is_some()
             });
             if callee.params.len() == args + 1
@@ -2323,7 +2323,7 @@ impl<'a> InlineCx<'a> {
             } else {
                 return Some(InlineDecline::TrackCallerUnavailable);
             }
-        } else if site_track_caller.is_some_and(|f| !f.is_not_tracked()) {
+        } else if site_track_caller.is_tracked() {
             return Some(InlineDecline::TrackCallerUnavailable);
         } else {
             args
@@ -2341,7 +2341,7 @@ impl<'a> InlineCx<'a> {
         callee
             .blocks
             .iter()
-            .flat_map(|block| &block.ops)
+            .flat_map(|block| block.all_ops())
             .find_map(|op| match &op.kind {
                 // Resume assertions identify coroutine bodies until JIR-R carries a dedicated flag.
                 OpKind::Assert {
@@ -2366,7 +2366,7 @@ impl<'a> InlineCx<'a> {
                     ..
                 } if interns.str(*name) == Some("caller_location") => {
                     let ok = speed
-                        && (inner_tc.is_some_and(|f| !f.is_sentinel())
+                        && (inner_tc.site().is_some()
                             || (callee.sig.abi.caller_location
                                 && (site_concrete.is_some() || forwards_caller_location)));
                     (!ok).then_some(InlineDecline::TrackCallerUnavailable)
@@ -2386,20 +2386,19 @@ impl<'a> InlineCx<'a> {
                     Some(InlineDecline::SemanticBoundary)
                 }
                 OpKind::Call {
-                    track_caller: Some(inner_tc),
+                    track_caller: CallerLocation::NotTracked,
                     ..
-                } if inner_tc.is_not_tracked() => None,
+                } => None,
                 OpKind::Call {
-                    track_caller: Some(inner_tc),
+                    track_caller: CallerLocation::Forward,
                     ..
-                } if callee.sig.abi.caller_location && inner_tc.is_forward() => {
-                    (site_concrete.is_none() && !forwards_caller_location)
-                        .then_some(InlineDecline::TrackCallerUnavailable)
-                }
+                } if callee.sig.abi.caller_location => (site_concrete.is_none()
+                    && !forwards_caller_location)
+                    .then_some(InlineDecline::TrackCallerUnavailable),
                 OpKind::Call {
                     callee: inner_callee,
                     args: inner_args,
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     ..
                 } if callee.sig.abi.caller_location => match inner_callee {
                     Callee::Direct { item, .. } => {
@@ -2442,7 +2441,7 @@ struct CollectSiteCx<'a, 'm> {
 fn count_direct_sites<'a>(func: &Func, interns: &'a Interns) -> BTreeMap<&'a str, usize> {
     let mut counts: BTreeMap<&'a str, usize> = BTreeMap::new();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if let OpKind::Call {
                 callee: Callee::Direct { link_name, .. },
                 function: None,
@@ -2465,7 +2464,7 @@ fn callee_retargets_collide(
     caller_retargets: &crate::lower::CallRetargets,
 ) -> bool {
     callee_func.blocks.iter().any(|b| {
-        b.ops.iter().any(|op| match &op.kind {
+        b.all_ops().any(|op| match &op.kind {
             OpKind::Call {
                 callee: Callee::Direct { item, .. },
                 host: None,
@@ -2493,7 +2492,7 @@ fn has_non_baseline_carrier(
             .iter()
             .copied()
             .chain(result)
-            .any(|v| func.values[v.0 as usize].carrier != baseline)
+            .any(|v| func.values[v].carrier != baseline)
 }
 
 /// Whether a callee is the narrow iterator step whose inlining exposes scalar pointer state.
@@ -2507,7 +2506,7 @@ fn bounded_iterator_step(func: &Func, table: &TypeTable) -> bool {
         [self_param] | [self_param, _] => *self_param,
         _ => return false,
     };
-    let self_ty = func.values[self_param.0 as usize].ty;
+    let self_ty = func.values[self_param].ty;
     let Some(TypeKind::Reference {
         pointee,
         mutable: true,
@@ -2654,8 +2653,7 @@ fn clean_candidate(
     if let Some(sentinel) = sentinel_assert_origin {
         if candidate.blocks.iter().any(|block| {
             block
-                .ops
-                .iter()
+                .all_ops()
                 .any(|op| matches!(op.kind, OpKind::Assert { .. }) && op.origin == sentinel)
         }) {
             return Err(InlineDecline::TrackCallerUnavailable);
@@ -2723,7 +2721,7 @@ fn callee_is_inline_leaf(callee_func: &Func) -> bool {
     callee_func.blocks.iter().all(|b| {
         let cold_diverging = matches!(b.term, RTerm::Unreachable);
         let ops_leaf = cold_diverging
-            || b.ops.iter().all(|op| {
+            || b.all_ops().all(|op| {
                 !matches!(op.kind, OpKind::Call { .. })
                     || matches!(
                         op.kind,
@@ -2749,11 +2747,11 @@ fn trivial_pure_leaf(func: &Func) -> bool {
     if func.blocks.len() != 1 || func.has_invoke() {
         return false;
     }
-    let block = &func.blocks[0];
-    if block.ops.len() > 4 || !matches!(block.term, RTerm::Return(_)) {
+    let block = &func.blocks[RBlockId(0)];
+    if block.plain_ops.len() > 4 || !matches!(block.term, RTerm::Return(_)) {
         return false;
     }
-    block.ops.iter().all(|op| {
+    block.plain_ops.iter().all(|op| {
         matches!(
             op.kind,
             OpKind::Copy(_)
@@ -2817,7 +2815,7 @@ fn bind_caller_location_param(
     let Some(&last_param) = callee.params.last() else {
         return Err(InlineDecline::TrackCallerUnavailable);
     };
-    let last_def = callee.values[last_param.0 as usize];
+    let last_def = callee.values[last_param];
     let Some(field_count) = location_param_fields(&interns.types, last_def.ty) else {
         return Err(InlineDecline::TrackCallerUnavailable);
     };
@@ -2838,21 +2836,14 @@ fn bind_caller_location_param(
     let tree = ConstTree::Reference(Box::new(ConstTree::Aggregate(fields)));
     let const_val = callee.push_value(last_def.ty, last_def.carrier, last_def.origin);
     for block in &mut callee.blocks {
-        for op in &mut block.ops {
-            op.kind.visit_values_mut(|v| {
-                if *v == last_param {
-                    *v = const_val;
-                }
-            });
-        }
-        block.term.visit_values_mut(|v| {
+        block.visit_values_mut(|v| {
             if *v == last_param {
                 *v = const_val;
             }
         });
     }
     if let Some(entry) = callee.blocks.first_mut() {
-        entry.ops.insert(
+        entry.plain_ops.insert(
             0,
             Op {
                 result: Some(const_val),
@@ -2876,10 +2867,10 @@ enum Criterion {
 
 fn is_noop_rethrow_block(callee: &Func, mut blk_id: RBlockId) -> bool {
     for _ in 0..4 {
-        let Some(ub) = callee.blocks.get(blk_id.0 as usize) else {
+        let Some(ub) = callee.blocks.get(blk_id) else {
             return false;
         };
-        let ops_noop = ub.ops.iter().all(|op| {
+        let ops_noop = ub.all_ops().all(|op| {
             matches!(
                 op.kind,
                 OpKind::Drop {
@@ -2934,7 +2925,7 @@ fn callee_invoke_safe(callee: &Func, interns: &Interns) -> bool {
     let mut non_cold_calls = 0usize;
     for b in &callee.blocks {
         let cold_diverging = matches!(b.term, RTerm::Unreachable);
-        for op in &b.ops {
+        for op in b.all_ops() {
             let ok = match &op.kind {
                 OpKind::Assert { .. } | OpKind::Zombie(_) => false,
                 OpKind::Drop {
@@ -3007,7 +2998,7 @@ fn callee_invoke_safe(callee: &Func, interns: &Interns) -> bool {
 
 fn directly_calls_self(func: &Func, interns: &Interns, self_name: &JsName) -> bool {
     func.blocks.iter().any(|block| {
-        block.ops.iter().any(|op| {
+        block.all_ops().any(|op| {
             matches!(
                 &op.kind,
                 OpKind::Call {
@@ -3026,7 +3017,7 @@ fn unused_caller_location(callee: &Func) -> bool {
     };
     !callee.blocks.iter().any(|block| {
         let mut used = false;
-        for op in &block.ops {
+        for op in block.all_ops() {
             op.kind.for_each_use(|v| {
                 if v == last_param {
                     used = true;
@@ -3055,7 +3046,9 @@ fn strip_unused_last_param(callee: &mut Func) {
     }
     callee.sig.abi.parameters = callee.sig.abi.parameters.saturating_sub(1);
     callee.sig.abi.caller_location = false;
-    callee.values.remove(removed.0 as usize);
+    let mut values = std::mem::take(&mut callee.values).into_vec();
+    values.remove(removed.0 as usize);
+    callee.values = values.into();
     let remap_val = |v: ValueId| {
         if v.0 > removed.0 {
             ValueId(v.0 - 1)
@@ -3070,7 +3063,7 @@ fn strip_unused_last_param(callee: &mut Func) {
         for p in &mut block.params {
             *p = remap_val(*p);
         }
-        for op in &mut block.ops {
+        for op in block.all_ops_mut() {
             if let Some(res) = &mut op.result {
                 *res = remap_val(*res);
             }
@@ -3105,35 +3098,35 @@ fn rewrite_forwarded_track_caller(
     interns: &Interns,
 ) {
     for block in &mut callee.blocks {
-        for op in &mut block.ops {
+        for op in block.all_ops_mut() {
             match &mut op.kind {
                 OpKind::Call {
-                    track_caller: Some(f),
+                    track_caller: tc @ CallerLocation::Forward,
                     ..
-                } if f.is_forward() => {
-                    *f = site_fact;
+                } => {
+                    *tc = CallerLocation::Site(site_fact);
                 }
                 OpKind::Call {
                     callee: Callee::Direct { item, .. },
-                    track_caller: tc @ None,
+                    track_caller: tc @ CallerLocation::None,
                     ..
                 } => {
                     if items.get(item).is_some_and(|entry| entry.caller_location) {
-                        *tc = Some(site_fact);
+                        *tc = CallerLocation::Site(site_fact);
                     }
                 }
                 OpKind::Intrinsic {
                     name,
-                    track_caller: tc @ None,
+                    track_caller: tc @ (CallerLocation::None | CallerLocation::Forward),
                     ..
                 } if interns.str(*name) == Some("caller_location") => {
-                    *tc = Some(site_fact);
+                    *tc = CallerLocation::Site(site_fact);
                 }
                 OpKind::Assert {
-                    track_caller: tc @ None,
+                    track_caller: tc @ (CallerLocation::None | CallerLocation::Forward),
                     ..
                 } => {
-                    *tc = Some(site_fact);
+                    *tc = CallerLocation::Site(site_fact);
                 }
                 _ => {}
             }
@@ -3184,7 +3177,7 @@ fn const_item_refs(tree: &ConstTree, interns: &Interns, target: &str) -> usize {
 fn count_item_refs(func: &Func, interns: &Interns, target: &str) -> usize {
     func.blocks
         .iter()
-        .flat_map(|block| &block.ops)
+        .flat_map(|block| block.all_ops())
         .map(|op| match &op.kind {
             OpKind::Const(tree) => const_item_refs(tree, interns, target),
             OpKind::Drop {
@@ -3226,7 +3219,7 @@ fn callee_has_host_boundary(callee: &Func, interns: &Interns, speed: bool) -> bo
     callee
         .blocks
         .iter()
-        .flat_map(|block| &block.ops)
+        .flat_map(|block| block.all_ops())
         .any(|op| is_host_boundary_op(&op.kind, interns, speed))
 }
 
@@ -3334,7 +3327,7 @@ fn virtualizable(table: &crate::jir::TypeTable, ty: crate::jir::semantic::TypeId
     false
 }
 
-/// Splices `callee`'s body over the call at `func.blocks[block].ops[at]`.
+/// Splices `callee`'s body over the call at logical op index `at` of `func.blocks[block]`.
 ///
 /// The call's block keeps the ops before the call and jumps into the mapped callee entry with
 /// the call's arguments; the ops after the call and the old terminator move to a fresh
@@ -3342,12 +3335,17 @@ fn virtualizable(table: &crate::jir::TypeTable, ty: crate::jir::semantic::TypeId
 /// becomes an edge into it. Callee values, cells and blocks are appended with their ids offset;
 /// spliced definitions retain the provider origins imported into the caller's metadata.
 fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
+    let block_id = RBlockId(block as u32);
     let value_offset = func.values.len() as u32;
     let cell_offset = func.cells.len() as u32;
     let block_offset = func.blocks.len() as u32;
     let continuation = RBlockId(block_offset + callee.blocks.len() as u32);
 
-    let call = func.blocks[block].ops[at].clone();
+    let is_invoke_site = func.blocks[block_id].is_invoke_op(at);
+    let call = func.blocks[block_id]
+        .op(at)
+        .expect("splice is only called on a valid collected call site")
+        .clone();
     let OpKind::Call { args, .. } = &call.kind else {
         unreachable!("splice is only called on a collected call site");
     };
@@ -3362,21 +3360,21 @@ fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
     let map_value = |v: ValueId| ValueId(v.0 + value_offset);
     let map_cell = |c: CellId| CellId(c.0 + cell_offset);
     let map_block = |b: RBlockId| RBlockId(b.0 + block_offset);
+    let remap_op = |op: &Op| -> Op {
+        let mut kind = op.kind.clone();
+        kind.visit_values_mut(|v| *v = map_value(*v));
+        kind.visit_cells_mut(|c| *c = map_cell(*c));
+        Op {
+            result: op.result.map(map_value),
+            origin: op.origin,
+            kind,
+        }
+    };
 
     // The callee's blocks, remapped, with every `Return` turned into the continuation edge.
     let returns_value = call.result.is_some();
     for source in &callee.blocks {
-        let mut ops: Vec<Op> = Vec::with_capacity(source.ops.len());
-        for op in &source.ops {
-            let mut kind = op.kind.clone();
-            kind.visit_values_mut(|v| *v = map_value(*v));
-            kind.visit_cells_mut(|c| *c = map_cell(*c));
-            ops.push(Op {
-                result: op.result.map(map_value),
-                origin: op.origin,
-                kind,
-            });
-        }
+        let plain_ops: Vec<Op> = source.plain_ops.iter().map(remap_op).collect();
         let term = match &source.term {
             RTerm::Return(v) => {
                 let args = match (returns_value, v) {
@@ -3386,6 +3384,17 @@ fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
                 };
                 RTerm::Goto(continuation, args)
             }
+            RTerm::Invoke { op, normal, unwind } => RTerm::Invoke {
+                op: Box::new(remap_op(op)),
+                normal: (
+                    map_block(normal.0),
+                    normal.1.iter().copied().map(map_value).collect(),
+                ),
+                unwind: (
+                    map_block(unwind.0),
+                    unwind.1.iter().copied().map(map_value).collect(),
+                ),
+            },
             other => {
                 let mut term = other.clone();
                 term.visit_values_mut(|v| *v = map_value(*v));
@@ -3396,28 +3405,34 @@ fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
         func.blocks.push(RBlock {
             id: map_block(source.id),
             params: source.params.iter().copied().map(map_value).collect(),
-            ops,
+            plain_ops,
             term,
         });
     }
 
     // The continuation: the rest of the split block, parameterized on the call's result.
-    let rest = func.blocks[block].ops.split_off(at + 1);
-    func.blocks[block].ops.pop();
-    let old_term = std::mem::replace(
-        &mut func.blocks[block].term,
-        RTerm::Goto(map_block(RBlockId(0)), call_args),
-    );
-    let (cont_term, invoke_unwind) = match old_term {
-        RTerm::Invoke { normal, unwind } if rest.is_empty() => {
-            (RTerm::Goto(normal.0, normal.1), Some(unwind))
-        }
-        other => (other, None),
+    let (rest, cont_term, invoke_unwind) = if is_invoke_site {
+        let old_term = std::mem::replace(
+            &mut func.blocks[block_id].term,
+            RTerm::Goto(map_block(RBlockId(0)), call_args),
+        );
+        let RTerm::Invoke { normal, unwind, .. } = old_term else {
+            unreachable!("is_invoke_site requires RTerm::Invoke");
+        };
+        (Vec::new(), RTerm::Goto(normal.0, normal.1), Some(unwind))
+    } else {
+        let rest = func.blocks[block_id].plain_ops.split_off(at + 1);
+        func.blocks[block_id].plain_ops.pop();
+        let old_term = std::mem::replace(
+            &mut func.blocks[block_id].term,
+            RTerm::Goto(map_block(RBlockId(0)), call_args),
+        );
+        (rest, old_term, None)
     };
     func.blocks.push(RBlock {
         id: continuation,
         params: call.result.into_iter().collect(),
-        ops: rest,
+        plain_ops: rest,
         term: cont_term,
     });
     // When splicing a callee at an `RTerm::Invoke` site, redirect any potentially-throwing op
@@ -3425,27 +3440,12 @@ fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
     if let Some(unwind) = invoke_unwind {
         let mut idx = block_offset as usize;
         while idx < func.blocks.len() {
-            if idx == continuation.0 as usize {
+            let cur_id = RBlockId(idx as u32);
+            if cur_id == continuation {
                 idx += 1;
                 continue;
             }
-            match &mut func.blocks[idx].term {
-                RTerm::Invoke {
-                    unwind: inner_unwind,
-                    ..
-                } => {
-                    *inner_unwind = unwind.clone();
-                    idx += 1;
-                    continue;
-                }
-                RTerm::Throw(None) => {
-                    func.blocks[idx].term = RTerm::Goto(unwind.0, unwind.1.clone());
-                    idx += 1;
-                    continue;
-                }
-                _ => {}
-            }
-            let throwing_pos = func.blocks[idx].ops.iter().position(|op| {
+            let throwing_pos = func.blocks[cur_id].plain_ops.iter().position(|op| {
                 matches!(
                     op.kind,
                     OpKind::Call { .. }
@@ -3459,11 +3459,17 @@ fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
                 )
             });
             if let Some(pos) = throwing_pos {
-                let fresh_next = RBlockId(func.blocks.len() as u32);
-                let tail_ops = func.blocks[idx].ops.split_off(pos + 1);
+                let fresh_next = func.blocks.next_idx();
+                let cur_block = &mut func.blocks[cur_id];
+                let tail_ops = cur_block.plain_ops.split_off(pos + 1);
+                let throwing_op = cur_block
+                    .plain_ops
+                    .pop()
+                    .expect("throwing_pos is inside plain_ops");
                 let tail_term = std::mem::replace(
-                    &mut func.blocks[idx].term,
+                    &mut cur_block.term,
                     RTerm::Invoke {
+                        op: Box::new(throwing_op),
                         normal: (fresh_next, Vec::new()),
                         unwind: unwind.clone(),
                     },
@@ -3471,22 +3477,43 @@ fn splice(func: &mut Func, block: usize, at: usize, callee: &Func) {
                 func.blocks.push(RBlock {
                     id: fresh_next,
                     params: Vec::new(),
-                    ops: tail_ops,
+                    plain_ops: tail_ops,
                     term: tail_term,
                 });
+                idx += 1;
+                continue;
+            }
+            match &mut func.blocks[cur_id].term {
+                RTerm::Invoke {
+                    unwind: inner_unwind,
+                    ..
+                } => {
+                    *inner_unwind = unwind.clone();
+                }
+                RTerm::Throw(None) => {
+                    func.blocks[cur_id].term = RTerm::Goto(unwind.0, unwind.1.clone());
+                }
+                _ => {}
             }
             idx += 1;
         }
     } else {
         // Non-Invoke call site: any no-op `Invoke` admitted under speed mode unwinds straight out
-        // of the caller, so replace it with `Goto(normal)`.
+        // of the caller, so move its protected op into `plain_ops` and lower to `Goto(normal)`.
         for idx in (block_offset as usize)..func.blocks.len() {
-            if idx == continuation.0 as usize {
+            let cur_id = RBlockId(idx as u32);
+            if cur_id == continuation {
                 continue;
             }
-            if let RTerm::Invoke { normal, .. } = &func.blocks[idx].term {
-                let normal = normal.clone();
-                func.blocks[idx].term = RTerm::Goto(normal.0, normal.1);
+            let cur_block = &mut func.blocks[cur_id];
+            if matches!(cur_block.term, RTerm::Invoke { .. }) {
+                let RTerm::Invoke { op, normal, .. } =
+                    std::mem::replace(&mut cur_block.term, RTerm::Unreachable)
+                else {
+                    unreachable!("checked Invoke above");
+                };
+                cur_block.plain_ops.push(*op);
+                cur_block.term = RTerm::Goto(normal.0, normal.1);
             }
         }
     }
@@ -3512,7 +3539,7 @@ fn collapse_forwarders(func: &mut Func) {
     let mut op_uses = vec![0u32; n_values];
     let mut term_uses = vec![0u32; n_values];
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             op.kind.for_each_use(|v| {
                 if let Some(slot) = op_uses.get_mut(v.0 as usize) {
                     *slot = slot.saturating_add(1);
@@ -3530,8 +3557,8 @@ fn collapse_forwarders(func: &mut Func) {
     let mut forwarders: Vec<Option<(RBlockId, Vec<usize>, usize)>> = vec![None; n];
     let mut any_forwarder = false;
     for (index, slot) in forwarders.iter_mut().enumerate().skip(1) {
-        let forwarder = &func.blocks[index];
-        if !forwarder.ops.is_empty() || forwarder.params.is_empty() {
+        let forwarder = &func.blocks[RBlockId(index as u32)];
+        if !forwarder.plain_ops.is_empty() || forwarder.params.is_empty() {
             continue;
         }
         let RTerm::Goto(target, args) = &forwarder.term else {
@@ -3591,7 +3618,7 @@ fn collapse_forwarders(func: &mut Func) {
             }
         };
         for pred in 0..n {
-            match &mut func.blocks[pred].term {
+            match &mut func.blocks[RBlockId(pred as u32)].term {
                 RTerm::Goto(t, a) => retarget(pred, t, a),
                 RTerm::Switch { cases, default, .. } => {
                     for (_, t, a) in cases.iter_mut() {
@@ -3626,22 +3653,24 @@ fn fuse_straight_lines(func: &mut Func) {
         }
     }
     for index in 0..n {
-        while let RTerm::Goto(target, args) = &func.blocks[index].term {
-            let target = target.0 as usize;
+        let block_id = RBlockId(index as u32);
+        while let RTerm::Goto(target, args) = &func.blocks[block_id].term {
+            let target_id = *target;
+            let target = target_id.0 as usize;
             if target == index
                 || target == 0
                 || target >= n
                 || !args.is_empty()
-                || !func.blocks[target].params.is_empty()
+                || !func.blocks[target_id].params.is_empty()
                 || preds[target] != 1
             {
                 break;
             }
-            let ops = std::mem::take(&mut func.blocks[target].ops);
-            let term = std::mem::replace(&mut func.blocks[target].term, RTerm::Unreachable);
+            let ops = std::mem::take(&mut func.blocks[target_id].plain_ops);
+            let term = std::mem::replace(&mut func.blocks[target_id].term, RTerm::Unreachable);
             preds[target] = 0;
-            func.blocks[index].ops.extend(ops);
-            func.blocks[index].term = term;
+            func.blocks[block_id].plain_ops.extend(ops);
+            func.blocks[block_id].term = term;
         }
     }
 }
@@ -3657,7 +3686,7 @@ mod tests {
     use crate::jir::interns::StrId;
     use crate::jir::repr::{Carrier, FuncBuilder, Root};
     use crate::jir::semantic::{
-        AbiSignature, BinaryOp, ConstTree, DefinitionId, ItemId, Signature, TypeId,
+        AbiSignature, BinaryOp, ConstTree, DefinitionId, InlineHint, ItemId, Signature, TypeId,
     };
     use crate::jir::types::{
         IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
@@ -3821,7 +3850,7 @@ mod tests {
             self.func(name)
                 .blocks
                 .iter()
-                .flat_map(|block| &block.ops)
+                .flat_map(|block| block.all_ops())
                 .filter(|op| matches!(op.kind, OpKind::Call { .. }))
                 .count()
         }
@@ -3831,11 +3860,11 @@ mod tests {
     /// Inlining a small callee therefore shrinks its
     /// caller, the shape the pass pays for, while the budget tests can still starve it.
     fn measured(func: &Func) -> u64 {
-        let ops: u64 = func.blocks.iter().map(|b| b.ops.len() as u64).sum();
+        let ops: u64 = func.blocks.iter().map(|b| b.op_count() as u64).sum();
         let calls: u64 = func
             .blocks
             .iter()
-            .flat_map(|b| &b.ops)
+            .flat_map(|b| b.all_ops())
             .filter(|op| matches!(op.kind, OpKind::Call { .. }))
             .count() as u64;
         ops + 50 * calls + 10
@@ -3845,7 +3874,7 @@ mod tests {
         let refs = func
             .blocks
             .iter()
-            .flat_map(|block| &block.ops)
+            .flat_map(|block| block.all_ops())
             .filter_map(|op| {
                 let OpKind::Call {
                     callee: Callee::Direct { link_name, .. },
@@ -3903,7 +3932,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![p],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3928,7 +3957,7 @@ mod tests {
         assert!(stats.items.contains(&JsName::new("f".to_owned())));
         // The spliced body carries the callee's add.
         let has_add = prog.func("f").blocks.iter().any(|block| {
-            block.ops.iter().any(|op| {
+            block.all_ops().any(|op| {
                 matches!(
                     op.kind,
                     OpKind::Binary {
@@ -3962,7 +3991,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![x],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -3999,7 +4028,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![x],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -4022,7 +4051,7 @@ mod tests {
     fn a_committed_carrier_boundary_is_refused() {
         let mut prog = Prog::new();
         let mut g = add_one(&mut prog);
-        g.values[0].carrier = Carrier::NativeVec;
+        g.values[ValueId(0)].carrier = Carrier::NativeVec;
         let f = calls_g(&mut prog);
         prog.add("g", g);
         prog.add("f", f);
@@ -4063,7 +4092,7 @@ mod tests {
                 msg: RAssertMessage::ResumedAfterReturn(
                     crate::jir::semantic::CoroutineKind::Coroutine { movable: false },
                 ),
-                track_caller: None,
+                track_caller: CallerLocation::None,
             },
             O,
         );
@@ -4092,7 +4121,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![x],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Host,
                 host: None,
             },
@@ -4204,7 +4233,7 @@ mod tests {
                     types: vec![I32],
                     fallback: None,
                     args: vec![field],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                 },
                 I32,
                 O,
@@ -4320,7 +4349,7 @@ mod tests {
                 let op = f
                     .blocks
                     .iter()
-                    .flat_map(|b| &b.ops)
+                    .flat_map(|b| b.all_ops())
                     .find(|op| matches!(op.kind, OpKind::Intrinsic { .. }))
                     .unwrap();
                 let OpKind::Intrinsic { name, .. } = op.kind else {
@@ -4464,7 +4493,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![p],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4571,7 +4600,7 @@ mod tests {
         g_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(sum)));
         let g = g_b.finish();
 
-        // Call `g(p)` with 1 explicit arg and `track_caller: Some(fact)`.
+        // Call `g(p)` with 1 explicit arg and `track_caller: CallerLocation::Site(fact)`.
         let mut f_b = FuncBuilder::new(item(1), sig(1));
         let p = f_b.param(I32, O);
         let g_str = prog.strid("g");
@@ -4584,7 +4613,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![p],
-                track_caller: Some(fact),
+                track_caller: CallerLocation::Site(fact),
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4682,7 +4711,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![zero, p],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4729,7 +4758,7 @@ mod tests {
                 types: Vec::new(),
                 args: Vec::new(),
                 fallback: None,
-                track_caller: None,
+                track_caller: CallerLocation::None,
             },
             I32,
             O,
@@ -4751,7 +4780,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4761,7 +4790,7 @@ mod tests {
         through_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(forwarded)));
         let through = through_b.finish();
 
-        // `fn caller() -> u32 { through() }` with `track_caller: Some(site_fact)`
+        // `fn caller() -> u32 { through() }` with `track_caller: CallerLocation::Site(site_fact)`
         let mut caller_b = FuncBuilder::new(item(1), sig(0));
         let res = caller_b.op(
             FuncBuilder::ENTRY,
@@ -4772,7 +4801,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: Some(site_fact),
+                track_caller: CallerLocation::Site(site_fact),
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4792,7 +4821,7 @@ mod tests {
             .func("caller")
             .blocks
             .iter()
-            .flat_map(|b| &b.ops)
+            .flat_map(|b| b.all_ops())
             .filter_map(|op| match &op.kind {
                 OpKind::Call {
                     callee: Callee::Direct { item, .. },
@@ -4802,7 +4831,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(calls, vec![(item(3), Some(site_fact))]);
+        assert_eq!(calls, vec![(item(3), CallerLocation::Site(site_fact))]);
     }
 
     #[test]
@@ -4832,7 +4861,7 @@ mod tests {
                     length: x,
                     index: x,
                 },
-                track_caller: None,
+                track_caller: CallerLocation::None,
             },
             O,
         );
@@ -4850,7 +4879,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![p],
-                track_caller: Some(site_fact),
+                track_caller: CallerLocation::Site(site_fact),
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4891,7 +4920,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![fx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -4939,7 +4968,7 @@ mod tests {
                 items: &items,
                 measure: &|_name, func, _meta| {
                     let mut refs = BTreeSet::new();
-                    for op in func.blocks.iter().flat_map(|b| &b.ops) {
+                    for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                         if let OpKind::Call {
                             callee: Callee::Direct { .. },
                             ..
@@ -5001,7 +5030,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![fx],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -5061,7 +5090,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![fx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -5077,7 +5106,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![first],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -5173,7 +5202,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![rx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -5240,7 +5269,7 @@ mod tests {
                 items: &items,
                 measure: &|_name, func, _meta| {
                     let mut refs = BTreeSet::new();
-                    for op in func.blocks.iter().flat_map(|b| &b.ops) {
+                    for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                         if let OpKind::Call {
                             callee: Callee::Direct { .. },
                             ..
@@ -5448,7 +5477,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![r_pair],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -5504,7 +5533,7 @@ mod tests {
                     let calls = func
                         .blocks
                         .iter()
-                        .flat_map(|b| &b.ops)
+                        .flat_map(|b| b.all_ops())
                         .filter(|op| matches!(op.kind, OpKind::Call { .. }))
                         .count() as u64;
                     let refs = if calls > 0 {
@@ -5570,7 +5599,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![fx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -5615,7 +5644,7 @@ mod tests {
                 items: &items,
                 measure: &|_name, func, _meta| {
                     let mut refs = BTreeSet::new();
-                    for op in func.blocks.iter().flat_map(|b| &b.ops) {
+                    for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                         if matches!(op.kind, OpKind::Call { .. }) {
                             refs.insert(g_name.clone());
                         }
@@ -5648,7 +5677,7 @@ mod tests {
         let mut prog = Prog::new();
         let g_str = prog.strid("g");
         let mut g_sig = sig(1);
-        g_sig.abi.inline_never = true;
+        g_sig.abi.inline = InlineHint::Never;
         let mut g_b = FuncBuilder::new(item(2), g_sig);
         let gp = g_b.param(I32, O);
         g_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(gp)));
@@ -5665,7 +5694,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![fx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -5902,7 +5931,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![p],
-                track_caller: Some(site_fact),
+                track_caller: CallerLocation::Site(site_fact),
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -5922,7 +5951,7 @@ mod tests {
         assert_eq!(prog.calls_in("f"), 0);
         let f_after = prog.func("f");
         f_after.verify(&prog.interns.types).expect("verified");
-        let has_loc_const = f_after.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        let has_loc_const = f_after.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
             matches!(
                 &op.kind,
                 OpKind::Const(ConstTree::Reference(inner))
@@ -5990,7 +6019,7 @@ mod tests {
                     cond: cmp,
                     expected: false,
                     msg: RAssertMessage::RemainderByZero(x),
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                 },
                 OriginId(0),
             );
@@ -5999,7 +6028,7 @@ mod tests {
         };
 
         // Case 1: Live non-optional Assert inside #[track_caller] callee MUST decline even when
-        // OriginTable is present (both direct site_track_caller = Some(...) and forwarded None).
+        // OriginTable is present (both direct site_track_caller = Site(...) and forwarded None).
         for forward_in_track_caller in [false, true] {
             let mut prog = Prog::new();
             let caller_file = prog.strid("caller.rs");
@@ -6031,9 +6060,9 @@ mod tests {
                     function: None,
                     args: vec![p],
                     track_caller: if forward_in_track_caller {
-                        None
+                        CallerLocation::None
                     } else {
-                        Some(site_fact)
+                        CallerLocation::Site(site_fact)
                     },
                     semantic: CallSemantic::Ordinary,
                     host: None,
@@ -6139,7 +6168,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![sixteen],
-                    track_caller: Some(site_fact),
+                    track_caller: CallerLocation::Site(site_fact),
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -6263,7 +6292,7 @@ mod tests {
                 items: &ItemIndex::new(),
                 measure: &|_, func, _| {
                     let mut refs = BTreeSet::new();
-                    for op in func.blocks.iter().flat_map(|b| &b.ops) {
+                    for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                         if matches!(op.kind, OpKind::Call { .. }) {
                             refs.insert(g_name.clone());
                         }
@@ -6313,7 +6342,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![cur],
-                    track_caller: None,
+                    track_caller: CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -6361,7 +6390,7 @@ mod tests {
                 measure: &|_, func, _| {
                     let mut call_count = 0u64;
                     let mut refs = BTreeSet::new();
-                    for op in func.blocks.iter().flat_map(|b| &b.ops) {
+                    for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                         if matches!(op.kind, OpKind::Call { .. }) {
                             call_count += 1;
                             refs.insert(g_name.clone());
@@ -6490,7 +6519,7 @@ mod tests {
                     length: len,
                     index: idx,
                 },
-                track_caller: None,
+                track_caller: CallerLocation::None,
             },
             OriginId(0),
         );
@@ -6508,7 +6537,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![p],
-                track_caller: Some(site_fact),
+                track_caller: CallerLocation::Site(site_fact),
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -6670,7 +6699,7 @@ mod tests {
         // 1) Identity helper (`Range::into_iter`: `function(a){return a}`, 23 B, `#[inline]`).
         let id_str = prog.strid("into_iter");
         let mut id_sig = sig(1);
-        id_sig.abi.inline_hint = true;
+        id_sig.abi.inline = InlineHint::Hint;
         let mut id_b = FuncBuilder::new(item(2), id_sig);
         let p = id_b.param(I32, O);
         id_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(p)));
@@ -6679,7 +6708,7 @@ mod tests {
         // 2) `Ord::min`-shaped 3-block leaf (`b < a ? b : a`, 35 B, `#[inline]`).
         let min_str = prog.strid("ord_min");
         let mut min_sig = sig(2);
-        min_sig.abi.inline_hint = true;
+        min_sig.abi.inline = InlineHint::Hint;
         let mut min_b = FuncBuilder::new(item(3), min_sig);
         let a = min_b.param(I32, O);
         let b = min_b.param(I32, O);
@@ -6711,16 +6740,15 @@ mod tests {
 
         // 3) `Vec::len` (`CallSemantic::Standard(VecLen)`, `Deref` + `Field`, 27 B, `#[inline]`).
         let len_str = prog.strid("vec_len");
-        let mut len_sig = Signature {
+        let len_sig = Signature {
             arguments: vec![ref_vec_ty],
             result: I32,
             abi: AbiSignature {
                 parameters: 1,
-                inline_hint: true,
+                inline: InlineHint::Hint,
                 ..AbiSignature::default()
             },
         };
-        len_sig.abi.inline_hint = true;
         let mut len_b = FuncBuilder::new(item(4), len_sig);
         let vref = len_b.param(ref_vec_ty, O);
         let vval = len_b.op(FuncBuilder::ENTRY, OpKind::Deref(vref), vec_ty, O);
@@ -6758,7 +6786,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![px],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -6774,7 +6802,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![pv],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::VecLen),
                 host: None,
             },
@@ -6790,7 +6818,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![c1, c2],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -6843,7 +6871,7 @@ mod tests {
                     }
                     let mut remaining = 0u64;
                     let mut refs = BTreeSet::new();
-                    for op in func.blocks.iter().flat_map(|b| &b.ops) {
+                    for op in func.blocks.iter().flat_map(|b| b.all_ops()) {
                         if let OpKind::Call {
                             callee: Callee::Direct { link_name, .. },
                             ..
@@ -7170,7 +7198,7 @@ mod tests {
             abi: AbiSignature {
                 parameters: 3,
                 caller_location: true,
-                inline_hint: true,
+                inline: InlineHint::Hint,
                 ..AbiSignature::default()
             },
         };
@@ -7187,7 +7215,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![p_vec],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecAsSlice),
                 host: None,
             },
@@ -7225,7 +7253,7 @@ mod tests {
             result: unit_ty,
             abi: AbiSignature {
                 parameters: 3,
-                inline_hint: true,
+                inline: InlineHint::Hint,
                 ..AbiSignature::default()
             },
         };
@@ -7258,7 +7286,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![pmv, pi, px],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::VecResize),
                 host: None,
             },
@@ -7273,7 +7301,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![pv, pi],
-                track_caller: Some(site_fact),
+                track_caller: CallerLocation::Site(site_fact),
                 semantic: CallSemantic::Standard(StandardOperation::VecIndex),
                 host: None,
             },
@@ -7393,7 +7421,7 @@ mod tests {
                     if name != &f_name {
                         return Some((sizes[name], BTreeSet::new()));
                     }
-                    let has_idx = func.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+                    let has_idx = func.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
                         matches!(
                             &op.kind,
                             OpKind::Call {
@@ -7436,7 +7464,7 @@ mod tests {
             .func("caller")
             .blocks
             .iter()
-            .flat_map(|b| &b.ops)
+            .flat_map(|b| b.all_ops())
             .filter_map(|op| match &op.kind {
                 OpKind::Call {
                     callee: Callee::Direct { item, .. },
@@ -7471,7 +7499,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![cx],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -7497,7 +7525,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![lp],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -7523,7 +7551,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![ep],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -7566,7 +7594,7 @@ mod tests {
                     let remaining = func
                         .blocks
                         .iter()
-                        .flat_map(|b| &b.ops)
+                        .flat_map(|b| b.all_ops())
                         .filter(|op| {
                             matches!(
                                 &op.kind,
@@ -7604,7 +7632,7 @@ mod tests {
             .func("analyse")
             .blocks
             .iter()
-            .flat_map(|b| &b.ops)
+            .flat_map(|b| b.all_ops())
             .filter(|op| {
                 matches!(
                     &op.kind,
@@ -7638,7 +7666,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![hp],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -7671,7 +7699,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![ep],
-                track_caller: None,
+                track_caller: CallerLocation::None,
                 semantic: CallSemantic::Ordinary,
                 host: None,
             },
@@ -7706,38 +7734,38 @@ mod tests {
             funcs,
             &mut metadata,
             InlineConfig {
-        graph: &graph,
-        items: &ItemIndex::new(),
-        measure: &|name, func, _| {
-                if name != &e_name {
-                    return Some((1_400, BTreeSet::new()));
-                }
-                let calls_helper = func.blocks.iter().flat_map(|b| &b.ops).any(|op| {
-                    matches!(
-                        &op.kind,
-                        OpKind::Call {
-                            callee: Callee::Direct { item: id, .. },
-                            ..
-                        } if *id == item(2)
-                    )
-                });
-                let mut refs = BTreeSet::new();
-                if calls_helper {
-                    refs.insert(h_name.clone());
-                }
-                Some((if calls_helper { 1_600 } else { 2_900 }, refs))
+                graph: &graph,
+                items: &ItemIndex::new(),
+                measure: &|name, func, _| {
+                    if name != &e_name {
+                        return Some((1_400, BTreeSet::new()));
+                    }
+                    let calls_helper = func.blocks.iter().flat_map(|b| b.all_ops()).any(|op| {
+                        matches!(
+                            &op.kind,
+                            OpKind::Call {
+                                callee: Callee::Direct { item: id, .. },
+                                ..
+                            } if *id == item(2)
+                        )
+                    });
+                    let mut refs = BTreeSet::new();
+                    if calls_helper {
+                        refs.insert(h_name.clone());
+                    }
+                    Some((if calls_helper { 1_600 } else { 2_900 }, refs))
+                },
+                // Only `helper` has sole referrer `eval`; `eval` is an external entry point.
+                sole_referrer: &|callee, caller| callee == &h_name && caller == &e_name,
+                zombie_free: &|_| true,
+                program_bytes: 50_000,
+                sizes: &sizes,
+                allow_std_post_repr: true,
+                profile: Some(crate::opts::Profile::ReleaseSpeed),
+                call_retargets: None,
+                fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
-        sole_referrer: // Only `helper` has sole referrer `eval`; `eval` is an external entry point.
-            &|callee, caller| callee == &h_name && caller == &e_name,
-        zombie_free: &|_| true,
-        program_bytes: 50_000,
-        sizes: &sizes,
-        allow_std_post_repr: true,
-        profile: Some(crate::opts::Profile::ReleaseSpeed),
-        call_retargets: None,
-        fat_str: false,
-                    str_repr: crate::opts::StrRepr::default(),
-    },
         );
         assert_eq!(
             stats.applied, 1,
@@ -7748,7 +7776,7 @@ mod tests {
             .func("eval")
             .blocks
             .iter()
-            .flat_map(|b| &b.ops)
+            .flat_map(|b| b.all_ops())
             .any(|op| {
                 matches!(
                     &op.kind,
@@ -7762,7 +7790,7 @@ mod tests {
             .func("eval")
             .blocks
             .iter()
-            .flat_map(|b| &b.ops)
+            .flat_map(|b| b.all_ops())
             .any(|op| {
                 matches!(
                     &op.kind,

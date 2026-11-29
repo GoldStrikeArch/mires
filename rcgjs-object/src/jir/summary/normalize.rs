@@ -146,62 +146,88 @@ impl<'a> Normalizer<'a> {
     }
 
     fn run(mut self, body: &Body) -> NormalizedBody {
-        let order = reverse_postorder(body);
-        for (position, &id) in order.iter().enumerate() {
-            self.blocks.insert(id, BlockId(position as u32));
-        }
-        // The return local and the arguments hold their positions: they are the JavaScript
-        // parameter shape, not an internal numbering.
-        for local in &body.locals {
-            if matches!(local.role, LocalRole::Return | LocalRole::Argument) {
-                self.local(local.id);
+        let kind = match &body.kind {
+            BodyKind::Function {
+                locals: raw_locals,
+                blocks: raw_blocks,
+            } => {
+                let order = reverse_postorder(body);
+                for (position, &id) in order.iter().enumerate() {
+                    self.blocks.insert(id, BlockId(position as u32));
+                }
+                // The return local and the arguments hold their positions: they are the JavaScript
+                // parameter shape, not an internal numbering.
+                for local in raw_locals {
+                    if matches!(local.role, LocalRole::Return | LocalRole::Argument) {
+                        self.local(local.id);
+                    }
+                }
+
+                let lookup: BTreeMap<BlockId, &BasicBlock> =
+                    raw_blocks.iter().map(|block| (block.id, block)).collect();
+                let mut blocks = crate::index_vec::IndexVec::with_capacity(order.len());
+                for (position, id) in order.iter().enumerate() {
+                    let Some(block) = lookup.get(id) else {
+                        continue;
+                    };
+                    let statements = block
+                        .statements
+                        .iter()
+                        .filter(|statement| {
+                            !matches!(
+                                statement.kind,
+                                StatementKind::StorageLive(_)
+                                    | StatementKind::StorageDead(_)
+                                    | StatementKind::Nop
+                            )
+                        })
+                        .map(|statement| Statement {
+                            kind: self.statement(&statement.kind),
+                        })
+                        .collect();
+                    let terminator = self.terminator(&block.terminator);
+                    blocks.push(BasicBlock {
+                        id: BlockId(position as u32),
+                        cleanup: block.cleanup,
+                        statements,
+                        terminator,
+                    });
+                }
+
+                // Only the locals the surviving body mentions, in their new order.
+                let mut locals: Vec<Local> = raw_locals
+                    .iter()
+                    .filter_map(|local| {
+                        self.locals.get(&local.id).map(|id| Local {
+                            id: *id,
+                            role: local.role,
+                            ty: local.ty,
+                        })
+                    })
+                    .collect();
+                locals.sort_by_key(|local| local.id);
+                BodyKind::Function {
+                    locals: crate::index_vec::IndexVec::from(locals),
+                    blocks,
+                }
             }
-        }
-
-        let lookup: BTreeMap<BlockId, &BasicBlock> =
-            body.blocks.iter().map(|block| (block.id, block)).collect();
-        let mut blocks = Vec::with_capacity(order.len());
-        for (position, id) in order.iter().enumerate() {
-            let Some(block) = lookup.get(id) else {
-                continue;
-            };
-            let statements = block
-                .statements
-                .iter()
-                .filter(|statement| {
-                    !matches!(
-                        statement.kind,
-                        StatementKind::StorageLive(_)
-                            | StatementKind::StorageDead(_)
-                            | StatementKind::Nop
-                    )
-                })
-                .map(|statement| Statement {
-                    kind: self.statement(&statement.kind),
-                })
-                .collect();
-            let terminator = self.terminator(&block.terminator);
-            blocks.push(BasicBlock {
-                id: BlockId(position as u32),
-                cleanup: block.cleanup,
-                statements,
-                terminator,
-            });
-        }
-
-        // Only the locals the surviving body mentions, in their new order.
-        let mut locals: Vec<Local> = body
-            .locals
-            .iter()
-            .filter_map(|local| {
-                self.locals.get(&local.id).map(|id| Local {
-                    id: *id,
-                    role: local.role,
-                    ty: local.ty,
-                })
-            })
-            .collect();
-        locals.sort_by_key(|local| local.id);
+            BodyKind::Static { init, mutable } => BodyKind::Static {
+                init: self.const_tree(init),
+                mutable: *mutable,
+            },
+            BodyKind::Vtable {
+                concrete,
+                trait_ref,
+                entries,
+            } => BodyKind::Vtable {
+                concrete: *concrete,
+                trait_ref: *trait_ref,
+                entries: entries
+                    .iter()
+                    .map(|entry| self.vtable_entry(entry))
+                    .collect(),
+            },
+        };
 
         let signature = Signature {
             arguments: body.signature.arguments.clone(),
@@ -213,12 +239,9 @@ impl<'a> Normalizer<'a> {
                     arity: spread.arity,
                 }),
                 caller_location: body.signature.abi.caller_location,
-                inline_never: body.signature.abi.inline_never,
-                inline_hint: body.signature.abi.inline_hint,
-                inline_always: body.signature.abi.inline_always,
+                inline: body.signature.abi.inline,
             },
         };
-        let kind = self.body_kind(&body.kind);
 
         NormalizedBody {
             body: Body {
@@ -226,8 +249,6 @@ impl<'a> Normalizer<'a> {
                 kind,
                 semantic: body.semantic,
                 signature,
-                locals,
-                blocks,
             },
             strings: self.strings,
             bytes: self.bytes,
@@ -285,9 +306,6 @@ impl<'a> Normalizer<'a> {
     }
 
     fn source_fact(&mut self, id: SourceFactId) -> SourceFactId {
-        if id.is_sentinel() {
-            return id;
-        }
         if let Some(mapped) = self.source_fact_index.get(&id) {
             return *mapped;
         }
@@ -311,28 +329,6 @@ impl<'a> Normalizer<'a> {
     }
 
     // -- the walk --
-
-    fn body_kind(&mut self, kind: &BodyKind) -> BodyKind {
-        match kind {
-            BodyKind::Function => BodyKind::Function,
-            BodyKind::Static { init, mutable } => BodyKind::Static {
-                init: self.const_tree(init),
-                mutable: *mutable,
-            },
-            BodyKind::Vtable {
-                concrete,
-                trait_ref,
-                entries,
-            } => BodyKind::Vtable {
-                concrete: *concrete,
-                trait_ref: *trait_ref,
-                entries: entries
-                    .iter()
-                    .map(|entry| self.vtable_entry(entry))
-                    .collect(),
-            },
-        }
-    }
 
     fn vtable_entry(&mut self, entry: &VtableEntry) -> VtableEntry {
         match entry {
@@ -627,7 +623,7 @@ impl<'a> Normalizer<'a> {
                 message: self.assert_message(message),
                 target: self.block(*target),
                 unwind: self.unwind(*unwind),
-                track_caller: track_caller.map(|fact| self.source_fact(fact)),
+                track_caller: track_caller.map_site(|fact| self.source_fact(fact)),
             },
             Terminator::UnwindResume => Terminator::UnwindResume,
             Terminator::UnwindTerminate(reason) => Terminator::UnwindTerminate(*reason),
@@ -638,40 +634,7 @@ impl<'a> Normalizer<'a> {
     }
 
     fn assert_message(&mut self, message: &AssertMessage) -> AssertMessage {
-        match message {
-            AssertMessage::BoundsCheck { length, index } => AssertMessage::BoundsCheck {
-                length: self.operand(length),
-                index: self.operand(index),
-            },
-            AssertMessage::Overflow { op, left, right } => AssertMessage::Overflow {
-                op: *op,
-                left: self.operand(left),
-                right: self.operand(right),
-            },
-            AssertMessage::OverflowNeg(operand) => {
-                AssertMessage::OverflowNeg(self.operand(operand))
-            }
-            AssertMessage::DivisionByZero(operand) => {
-                AssertMessage::DivisionByZero(self.operand(operand))
-            }
-            AssertMessage::RemainderByZero(operand) => {
-                AssertMessage::RemainderByZero(self.operand(operand))
-            }
-            AssertMessage::MisalignedPointer { required, found } => {
-                AssertMessage::MisalignedPointer {
-                    required: self.operand(required),
-                    found: self.operand(found),
-                }
-            }
-            AssertMessage::InvalidEnum(operand) => {
-                AssertMessage::InvalidEnum(self.operand(operand))
-            }
-            AssertMessage::ResumedAfterReturn(kind) => AssertMessage::ResumedAfterReturn(*kind),
-            AssertMessage::ResumedAfterPanic(kind) => AssertMessage::ResumedAfterPanic(*kind),
-            AssertMessage::ResumedAfterDrop(kind) => AssertMessage::ResumedAfterDrop(*kind),
-            AssertMessage::NullPointer => AssertMessage::NullPointer,
-            AssertMessage::NullReference => AssertMessage::NullReference,
-        }
+        message.clone().map_operands(|op| self.operand(&op))
     }
 
     fn call(&mut self, call: &Call) -> Call {
@@ -693,7 +656,7 @@ impl<'a> Normalizer<'a> {
             destination: self.place(&call.destination),
             target: call.target.map(|block| self.block(block)),
             unwind: self.unwind(call.unwind),
-            track_caller: call.track_caller.map(|fact| self.source_fact(fact)),
+            track_caller: call.track_caller.map_site(|fact| self.source_fact(fact)),
             host: call.host.as_ref().map(|host| self.host(host)),
         }
     }
@@ -820,9 +783,10 @@ pub fn successors(terminator: &Terminator) -> Vec<BlockId> {
 /// Reverse postorder rather than the order the blocks happen to be stored in: two passes that
 /// produce the same CFG may store it differently, and the walk order is a property of the graph.
 pub fn reverse_postorder(body: &Body) -> Vec<BlockId> {
+    let blocks = body.function_blocks();
     let lookup: BTreeMap<BlockId, &BasicBlock> =
-        body.blocks.iter().map(|block| (block.id, block)).collect();
-    let Some(entry) = body.blocks.first().map(|block| block.id) else {
+        blocks.iter().map(|block| (block.id, block)).collect();
+    let Some(entry) = blocks.first().map(|block| block.id) else {
         return Vec::new();
     };
     let children_of = |id: BlockId| {
@@ -831,7 +795,7 @@ pub fn reverse_postorder(body: &Body) -> Vec<BlockId> {
             .map(|block| successors(&block.terminator))
             .unwrap_or_default()
     };
-    let mut postorder = Vec::with_capacity(body.blocks.len());
+    let mut postorder = Vec::with_capacity(blocks.len());
     let mut seen: BTreeSet<BlockId> = BTreeSet::new();
     // (block, its successors, index of the next successor to visit); an explicit stack, because a
     // body can be deeper than the native one.

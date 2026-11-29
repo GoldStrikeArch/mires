@@ -832,8 +832,9 @@ impl AbiPlan {
                 };
                 let Ok(func) = entry else { continue };
                 for block in &mut func.blocks {
-                    for (op_idx, op) in block.ops.iter_mut().enumerate() {
-                        if let Some(&target_item) = sites.get(&(block.id, op_idx)) {
+                    let block_id = block.id;
+                    for (op_idx, op) in block.all_ops_mut().enumerate() {
+                        if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
                             if let OpKind::Call {
                                 callee: Callee::Direct { item, .. },
                                 ..
@@ -893,8 +894,9 @@ impl AbiPlan {
                 };
                 let Ok(func) = entry else { continue };
                 for block in &mut func.blocks {
-                    for (op_idx, op) in block.ops.iter_mut().enumerate() {
-                        if let Some(&target_item) = sites.get(&(block.id, op_idx)) {
+                    let block_id = block.id;
+                    for (op_idx, op) in block.all_ops_mut().enumerate() {
+                        if let Some(&target_item) = sites.get(&(block_id, op_idx)) {
                             if let OpKind::Call {
                                 callee: Callee::Direct { item, .. },
                                 ..
@@ -1112,7 +1114,7 @@ fn record_physical_summaries(
         let aggregate_signature = func.as_ref().ok().is_some_and(|func| {
             type_table(table, name).is_some_and(|types| {
                 func.params.iter().any(|param| {
-                    let ty = func.values[param.0 as usize].ty;
+                    let ty = func.values[*param].ty;
                     slice_param(func, types, *param, ty).is_some()
                         || flat_param_with(Some(func), types, ty, true).is_some()
                 }) || flat_result_with(types, func.sig.result, allow_sentinel && !item_is_standard)
@@ -1163,8 +1165,7 @@ fn scan_program_refs_and_callers(
         let Ok(func) = func else { continue };
         let types = type_table(table, name);
         for block in &func.blocks {
-            let last_op = block.ops.len().saturating_sub(1);
-            for (op_index, op) in block.ops.iter().enumerate() {
+            for (op_index, op) in block.all_ops().enumerate() {
                 refs::scan_op(func, op, types, &mut scan);
                 if let OpKind::Call {
                     callee: Callee::Direct { item, .. },
@@ -1179,7 +1180,7 @@ fn scan_program_refs_and_callers(
                     if func.sig.abi.caller_location {
                         pinned_by_tracked_caller.insert(*item);
                     }
-                    if matches!(block.term, RTerm::Invoke { .. }) && op_index == last_op {
+                    if block.is_invoke_op(op_index) {
                         invoke_call_sites.insert(*item);
                     }
                 }
@@ -1235,10 +1236,10 @@ fn build_potential_params(
                 .params
                 .iter()
                 .map(|param| {
-                    if func.values[param.0 as usize].carrier != Carrier::Baseline {
+                    if func.values[*param].carrier != Carrier::Baseline {
                         return None;
                     }
-                    let ty = func.values[param.0 as usize].ty;
+                    let ty = func.values[*param].ty;
                     slice_param(func, types, *param, ty)
                         .or_else(|| flat_param_with(Some(func), types, ty, true))
                 })
@@ -1517,7 +1518,7 @@ fn build_candidates(cx: &CandidateBuildCx<'_>, plan: &mut AbiPlan) -> BTreeMap<I
             && func
                 .blocks
                 .iter()
-                .all(|block| block.ops.iter().all(|op| scalar_leaf_op(types, func, op)));
+                .all(|block| block.all_ops().all(|op| scalar_leaf_op(types, func, op)));
         for (shape, use_) in shapes.iter_mut().zip(&uses) {
             if shape
                 .as_ref()
@@ -1960,7 +1961,7 @@ fn caller_accepts_result(
             let func = funcs.get(caller)?.as_ref().ok()?;
             let mut saw_call = false;
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     let OpKind::Call {
                         callee: Callee::Direct { item, .. },
                         host: None,
@@ -1974,7 +1975,7 @@ fn caller_accepts_result(
                     }
                     saw_call = true;
                     if let Some(value) = op.result {
-                        let definition = func.values.get(value.0 as usize)?;
+                        let definition = func.values.get(value)?;
                         if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
                             return None;
                         }
@@ -1996,7 +1997,7 @@ fn caller_accepts_result(
                 && !table.get(caller).is_some_and(|item| item.linkage.exported);
             let mut use_ = ResultUse::default();
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     let OpKind::Call {
                         callee: Callee::Direct { item, .. },
                         host: None,
@@ -2012,7 +2013,7 @@ fn caller_accepts_result(
                         use_.read = true;
                         continue;
                     };
-                    let definition = func.values.get(value.0 as usize)?;
+                    let definition = func.values.get(value)?;
                     if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
                         return None;
                     }
@@ -2053,7 +2054,7 @@ fn caller_accepts_result(
     let loop_depths = crate::analysis::alloc_sites::loop_depths(func);
     let mut use_ = ResultUse::default();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let OpKind::Call {
                 callee: Callee::Direct { item, .. },
                 host: None,
@@ -2066,7 +2067,7 @@ fn caller_accepts_result(
                 continue;
             }
             let Some(value) = op.result else { continue };
-            let definition = func.values.get(value.0 as usize)?;
+            let definition = func.values.get(value)?;
             if definition.ty != result.ty || definition.carrier != Carrier::Baseline {
                 return None;
             }
@@ -2108,16 +2109,15 @@ fn sentinel_result_site_unboxed(
             .err_field
             .is_some_and(|(_, ty)| types.needs_clone(ty));
     let mut aliases = BTreeSet::from([value]);
-    let block_index: BTreeMap<RBlockId, usize> = func
+    let block_index: BTreeMap<RBlockId, RBlockId> = func
         .blocks
-        .iter()
-        .enumerate()
+        .iter_enumerated()
         .map(|(i, b)| (b.id, i))
         .collect();
     loop {
         let before = aliases.len();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let source = match &op.kind {
                     OpKind::Move(src) => *src,
                     OpKind::Copy(src) if !payload_needs_clone => *src,
@@ -2151,14 +2151,14 @@ fn sentinel_result_site_unboxed(
     }
     if aliases.iter().any(|alias| {
         func.values
-            .get(alias.0 as usize)
+            .get(*alias)
             .is_none_or(|d| d.ty != sentinel.ty || d.carrier != Carrier::Baseline)
     }) {
         return false;
     }
     let mut saw_use = false;
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             if !op.kind.uses().iter().any(|u| aliases.contains(u)) {
                 continue;
             }
@@ -2247,7 +2247,7 @@ pub(super) fn field_only_value(
     loop {
         let before = aliases.len();
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let source = match &op.kind {
                     OpKind::Move(source) | OpKind::Copy(source) => *source,
                     _ => continue,
@@ -2263,7 +2263,7 @@ pub(super) fn field_only_value(
     }
     if aliases.iter().any(|alias| {
         func.values
-            .get(alias.0 as usize)
+            .get(*alias)
             .is_none_or(|definition| definition.carrier != Carrier::Baseline)
     }) {
         return None;
@@ -2271,7 +2271,7 @@ pub(super) fn field_only_value(
 
     let mut use_ = ResultUse::default();
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             let used_alias = op
                 .kind
                 .uses()
@@ -2362,7 +2362,7 @@ pub(super) fn result_forwards_survive(
 /// Every returned aggregate still has its baseline carrier before the ABI rewrite.
 fn returns_baseline(func: &Func, ty: TypeId) -> bool {
     func.blocks.iter().all(|block| match block.term {
-        RTerm::Return(Some(value)) => func.values.get(value.0 as usize).is_some_and(|definition| {
+        RTerm::Return(Some(value)) => func.values.get(value).is_some_and(|definition| {
             definition.ty == ty && definition.carrier == Carrier::Baseline
         }),
         RTerm::Return(None) => false,

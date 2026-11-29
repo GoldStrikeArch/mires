@@ -2,13 +2,18 @@
 
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jsast;
+use crate::opts::Opts;
 
-use super::build_synthesized_link_item;
+use super::build_synthesized_link_item_for;
 use super::exclusions::decode_js_quoted_string;
 
 /// Extracts the byte-string sibling `const bs$h... = "<byte_string>";` for a non-ASCII
 /// backend-hoisted `const s$h... = "<utf16>";` constant under `js-str=bytes`.
-pub(in crate::link) fn synthesize_bstr_const_item(s_name: &str, js: &str) -> Option<LinkItem> {
+pub(in crate::link) fn synthesize_bstr_const_item(
+    s_name: &str,
+    js: &str,
+    opts: &Opts,
+) -> Option<LinkItem> {
     let (_, rhs) = js.split_once('=')?;
     let rhs = rhs.trim();
     let mut i = 0;
@@ -27,11 +32,12 @@ pub(in crate::link) fn synthesize_bstr_const_item(s_name: &str, js: &str) -> Opt
     }
     let bs_name = JsName::new(crate::lower::js::constant::hoisted_name("bs", &text));
     let encoded = crate::lower::bstr::byte_string(&text);
-    Some(build_synthesized_link_item(
+    Some(build_synthesized_link_item_for(
         bs_name.clone(),
         ItemKind::Const,
         jsast::const_(bs_name.as_str(), jsast::string(encoded)),
         "hoisted byte-string constant",
+        opts,
     ))
 }
 

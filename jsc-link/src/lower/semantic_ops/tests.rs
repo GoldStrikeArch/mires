@@ -9,8 +9,9 @@
 
 use crate::item::JsName;
 use crate::jir::interns::Interns;
+use crate::jir::origin::CallerLocation;
 use crate::jir::repr::Carrier;
-use crate::jir::semantic::{AbiSignature, BodySemantic, Signature, StandardOperation};
+use crate::jir::semantic::{AbiSignature, BodySemantic, InlineHint, Signature, StandardOperation};
 use crate::jir::types::{
     AllocatorIdentity, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts,
     NominalDiscriminant, NominalForm, RepresentationCandidate, TypeDescriptor, TypeId, TypeKind,
@@ -545,9 +546,7 @@ fn sig(arguments: Vec<TypeId>, result: TypeId) -> Signature {
             parameters,
             spread: None,
             caller_location: false,
-            inline_never: false,
-            inline_hint: false,
-            inline_always: false,
+            inline: InlineHint::None,
         },
     }
 }
@@ -893,7 +892,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
         callee: callee.clone(),
         function: None,
         args,
-        track_caller: None,
+        track_caller: CallerLocation::None,
         semantic,
         host: None,
     };
@@ -1288,11 +1287,12 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
         item.jir.use_interns(interns.clone());
         item.jir.body = Some(Body {
             item: func.item,
-            kind: BodyKind::Function,
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::new(),
+                blocks: rcgjs_object::index_vec::IndexVec::new(),
+            },
             semantic: BodySemantic::Ordinary,
             signature: func.sig.clone(),
-            locals: Vec::new(),
-            blocks: Vec::new(),
         });
         item.jir.summary = Some(ItemSummary {
             key: SemanticKey {

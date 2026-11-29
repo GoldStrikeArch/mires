@@ -22,7 +22,7 @@ use crate::analysis::heap::{
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, Root, ValueId};
+use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use crate::jir::semantic::{
     Body, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, ConstTree, DropGlue,
     GlobalReference, Operand, OperandKind, Place, Projection, Rvalue, StandardOperation,
@@ -820,79 +820,83 @@ fn body_mentioned_types(body: &Body) -> BTreeSet<TypeId> {
     if let BodyKind::Vtable { concrete, .. } = &body.kind {
         out.insert(*concrete);
     }
-    for local in &body.locals {
-        out.insert(local.ty);
-    }
-    for block in &body.blocks {
-        for stmt in &block.statements {
-            match &stmt.kind {
-                StatementKind::Assign { destination, value } => {
-                    collect_place_types(destination, &mut out);
-                    match value {
-                        Rvalue::Use(op)
-                        | Rvalue::Unary { value: op, .. }
-                        | Rvalue::WrapUnsafeBinder(op) => {
-                            collect_operand_types(op, &mut out);
-                        }
-                        Rvalue::Repeat { value, .. } => collect_operand_types(value, &mut out),
-                        Rvalue::Reference { place, .. }
-                        | Rvalue::RawPointer { place, .. }
-                        | Rvalue::Discriminant(place)
-                        | Rvalue::CopyForDeref(place)
-                        | Rvalue::Reborrow { place, .. } => collect_place_types(place, &mut out),
-                        Rvalue::Cast { value, result, .. } => {
-                            collect_operand_types(value, &mut out);
-                            out.insert(*result);
-                        }
-                        Rvalue::Binary { left, right, .. } => {
-                            collect_operand_types(left, &mut out);
-                            collect_operand_types(right, &mut out);
-                        }
-                        Rvalue::Aggregate {
-                            result, operands, ..
-                        } => {
-                            out.insert(*result);
-                            for op in operands {
+    if let Some((locals, blocks)) = body.as_function() {
+        for local in locals {
+            out.insert(local.ty);
+        }
+        for block in blocks {
+            for stmt in &block.statements {
+                match &stmt.kind {
+                    StatementKind::Assign { destination, value } => {
+                        collect_place_types(destination, &mut out);
+                        match value {
+                            Rvalue::Use(op)
+                            | Rvalue::Unary { value: op, .. }
+                            | Rvalue::WrapUnsafeBinder(op) => {
                                 collect_operand_types(op, &mut out);
+                            }
+                            Rvalue::Repeat { value, .. } => collect_operand_types(value, &mut out),
+                            Rvalue::Reference { place, .. }
+                            | Rvalue::RawPointer { place, .. }
+                            | Rvalue::Discriminant(place)
+                            | Rvalue::CopyForDeref(place)
+                            | Rvalue::Reborrow { place, .. } => {
+                                collect_place_types(place, &mut out);
+                            }
+                            Rvalue::Cast { value, result, .. } => {
+                                collect_operand_types(value, &mut out);
+                                out.insert(*result);
+                            }
+                            Rvalue::Binary { left, right, .. } => {
+                                collect_operand_types(left, &mut out);
+                                collect_operand_types(right, &mut out);
+                            }
+                            Rvalue::Aggregate {
+                                result, operands, ..
+                            } => {
+                                out.insert(*result);
+                                for op in operands {
+                                    collect_operand_types(op, &mut out);
+                                }
                             }
                         }
                     }
-                }
-                StatementKind::SetDiscriminant { place, .. } => {
-                    collect_place_types(place, &mut out)
-                }
-                StatementKind::Assume(op) => collect_operand_types(op, &mut out),
-                StatementKind::CopyNonOverlapping {
-                    source,
-                    destination,
-                    count,
-                } => {
-                    collect_operand_types(source, &mut out);
-                    collect_operand_types(destination, &mut out);
-                    collect_operand_types(count, &mut out);
-                }
-                StatementKind::StorageLive(_)
-                | StatementKind::StorageDead(_)
-                | StatementKind::Nop => {}
-            }
-        }
-        match &block.terminator {
-            Terminator::Call(call) => {
-                collect_operand_types(&call.function, &mut out);
-                for arg in &call.arguments {
-                    collect_operand_types(arg, &mut out);
-                }
-                collect_place_types(&call.destination, &mut out);
-                if let Callee::Intrinsic { types, .. } = &call.callee {
-                    out.extend(types.iter().copied());
+                    StatementKind::SetDiscriminant { place, .. } => {
+                        collect_place_types(place, &mut out);
+                    }
+                    StatementKind::Assume(op) => collect_operand_types(op, &mut out),
+                    StatementKind::CopyNonOverlapping {
+                        source,
+                        destination,
+                        count,
+                    } => {
+                        collect_operand_types(source, &mut out);
+                        collect_operand_types(destination, &mut out);
+                        collect_operand_types(count, &mut out);
+                    }
+                    StatementKind::StorageLive(_)
+                    | StatementKind::StorageDead(_)
+                    | StatementKind::Nop => {}
                 }
             }
-            Terminator::Drop { place, .. } => collect_place_types(place, &mut out),
-            Terminator::Switch { discriminant, .. } => {
-                collect_operand_types(discriminant, &mut out)
+            match &block.terminator {
+                Terminator::Call(call) => {
+                    collect_operand_types(&call.function, &mut out);
+                    for arg in &call.arguments {
+                        collect_operand_types(arg, &mut out);
+                    }
+                    collect_place_types(&call.destination, &mut out);
+                    if let Callee::Intrinsic { types, .. } = &call.callee {
+                        out.extend(types.iter().copied());
+                    }
+                }
+                Terminator::Drop { place, .. } => collect_place_types(place, &mut out),
+                Terminator::Switch { discriminant, .. } => {
+                    collect_operand_types(discriminant, &mut out);
+                }
+                Terminator::Assert { condition, .. } => collect_operand_types(condition, &mut out),
+                _ => {}
             }
-            Terminator::Assert { condition, .. } => collect_operand_types(condition, &mut out),
-            _ => {}
         }
     }
     out
@@ -911,7 +915,7 @@ fn func_referenced_types(func: &Func) -> BTreeSet<TypeId> {
         out.insert(c.ty);
     }
     for block in &func.blocks {
-        for op in &block.ops {
+        for op in block.all_ops() {
             match &op.kind {
                 OpKind::Aggregate { ty, .. } => {
                     out.insert(*ty);
@@ -1100,15 +1104,15 @@ fn call_vec_ty(
         | StandardOperation::NativeVecFromArray
         | StandardOperation::NativeVecFromRawParts => {
             let res = op.result?;
-            Some(func.values.get(res.0 as usize)?.ty)
+            Some(func.values.get(res)?.ty)
         }
         StandardOperation::NativeVecIntoBoxedSlice => {
             let &v0 = args.first()?;
-            Some(func.values.get(v0.0 as usize)?.ty)
+            Some(func.values.get(v0)?.ty)
         }
         _ => {
             let &v0 = args.first()?;
-            let arg_ty = func.values.get(v0.0 as usize)?.ty;
+            let arg_ty = func.values.get(v0)?.ty;
             value::pointee_of(types, arg_ty)
         }
     }
@@ -1157,16 +1161,16 @@ impl<V> SoaFuncAuditor<'_, V> {
 
         // Pre-index value uses and terminator uses in dense Vecs indexed by `ValueId.0`.
         let n_vals = self.func.values.len();
-        let mut value_uses: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_vals];
+        let mut value_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n_vals];
         let mut term_uses: Vec<bool> = vec![false; n_vals];
         let mut const_scalars: Vec<bool> = vec![false; n_vals];
-        for (bi, block) in self.func.blocks.iter().enumerate() {
+        for (bi, block) in self.func.blocks.iter_enumerated() {
             for v in block.term.uses() {
                 if let Some(slot) = term_uses.get_mut(v.0 as usize) {
                     *slot = true;
                 }
             }
-            for (oi, op) in block.ops.iter().enumerate() {
+            for (oi, op) in block.all_ops().enumerate() {
                 if let (
                     Some(res),
                     OpKind::Const(ConstTree::Scalar { .. } | ConstTree::Address(_)),
@@ -1190,7 +1194,7 @@ impl<V> SoaFuncAuditor<'_, V> {
         let debug = soa_debug();
 
         for block in &self.func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 if self.state.candidates.is_empty() {
                     return;
                 }
@@ -1207,7 +1211,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                     }
                     OpKind::Field { base, field, .. } | OpKind::SetField { base, field, .. } => {
                         if *field == 0 {
-                            if let Some(base_def) = self.func.values.get(base.0 as usize) {
+                            if let Some(base_def) = self.func.values.get(*base) {
                                 if let Some(t) =
                                     is_soa_vec(self.types, base_def.ty, &self.state.candidates)
                                 {
@@ -1223,25 +1227,20 @@ impl<V> SoaFuncAuditor<'_, V> {
                     }
                     OpKind::Const(tree) => {
                         if let Some(res) = op.result {
-                            if let Some(res_def) = self.func.values.get(res.0 as usize) {
+                            if let Some(res_def) = self.func.values.get(res) {
                                 self.audit_const_tree(tree, res_def.ty, 0, &mut to_disqualify);
                             }
                         }
                     }
                     OpKind::SliceView { ptr, .. } => {
                         if let Some(res) = op.result {
-                            if let Some(res_def) = self.func.values.get(res.0 as usize) {
+                            if let Some(res_def) = self.func.values.get(res) {
                                 if let Some(t) =
                                     is_soa_slice_ptr(self.types, res_def.ty, &self.state.candidates)
                                 {
-                                    let ptr_ok =
-                                        self.func.values.get(ptr.0 as usize).and_then(|d| {
-                                            is_soa_elem_ptr(
-                                                self.types,
-                                                d.ty,
-                                                &self.state.candidates,
-                                            )
-                                        }) == Some(t);
+                                    let ptr_ok = self.func.values.get(*ptr).and_then(|d| {
+                                        is_soa_elem_ptr(self.types, d.ty, &self.state.candidates)
+                                    }) == Some(t);
                                     if !ptr_ok {
                                         to_disqualify.insert(t);
                                     }
@@ -1278,7 +1277,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                     }
                     OpKind::Host { args, .. } => {
                         for &arg in args {
-                            if let Some(d) = self.func.values.get(arg.0 as usize) {
+                            if let Some(d) = self.func.values.get(arg) {
                                 collect_any_soa_mentions(
                                     self.types,
                                     d.ty,
@@ -1288,7 +1287,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                             }
                         }
                         if let Some(res) = op.result {
-                            if let Some(d) = self.func.values.get(res.0 as usize) {
+                            if let Some(d) = self.func.values.get(res) {
                                 collect_any_soa_mentions(
                                     self.types,
                                     d.ty,
@@ -1313,7 +1312,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                         }
                     }
                     OpKind::Convert { v, .. } => {
-                        if let Some(d) = self.func.values.get(v.0 as usize) {
+                        if let Some(d) = self.func.values.get(*v) {
                             collect_soa_container_or_ptr_mentions(
                                 self.types,
                                 d.ty,
@@ -1322,7 +1321,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                             );
                         }
                         if let Some(res) = op.result {
-                            if let Some(d) = self.func.values.get(res.0 as usize) {
+                            if let Some(d) = self.func.values.get(res) {
                                 collect_soa_container_or_ptr_mentions(
                                     self.types,
                                     d.ty,
@@ -1360,7 +1359,9 @@ impl<V> SoaFuncAuditor<'_, V> {
                 continue;
             };
             let all_direct = uses.iter().all(|&(bi, oi)| {
-                let use_op = &self.func.blocks[bi].ops[oi];
+                let Some(use_op) = self.func.blocks[bi].op(oi) else {
+                    return false;
+                };
                 match &use_op.kind {
                     OpKind::Deref(p) if *p == view_v => true,
                     OpKind::StoreThrough { ptr, v } if *ptr == view_v && *v != view_v => true,
@@ -1828,7 +1829,7 @@ impl<V> SoaFuncAuditor<'_, V> {
     ) {
         if has_host {
             for &arg in args {
-                if let Some(d) = self.func.values.get(arg.0 as usize) {
+                if let Some(d) = self.func.values.get(arg) {
                     collect_any_soa_mentions(
                         self.types,
                         d.ty,
@@ -1838,7 +1839,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                 }
             }
             if let Some(res) = op.result {
-                if let Some(d) = self.func.values.get(res.0 as usize) {
+                if let Some(d) = self.func.values.get(res) {
                     collect_any_soa_mentions(
                         self.types,
                         d.ty,
@@ -1892,7 +1893,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                 | StandardOperation::RcAllocSlice
                 | StandardOperation::ArcAllocSlice => {
                     for &arg in args {
-                        if let Some(d) = self.func.values.get(arg.0 as usize) {
+                        if let Some(d) = self.func.values.get(arg) {
                             collect_any_soa_mentions(
                                 self.types,
                                 d.ty,
@@ -1902,7 +1903,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                         }
                     }
                     if let Some(res) = op.result {
-                        if let Some(d) = self.func.values.get(res.0 as usize) {
+                        if let Some(d) = self.func.values.get(res) {
                             collect_any_soa_mentions(
                                 self.types,
                                 d.ty,
@@ -1916,7 +1917,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                 _ => {
                     let mut touched = BTreeSet::new();
                     for &arg in args {
-                        if let Some(d) = self.func.values.get(arg.0 as usize) {
+                        if let Some(d) = self.func.values.get(arg) {
                             collect_soa_container_or_ptr_mentions(
                                 self.types,
                                 d.ty,
@@ -1926,7 +1927,7 @@ impl<V> SoaFuncAuditor<'_, V> {
                         }
                     }
                     if let Some(res) = op.result {
-                        if let Some(d) = self.func.values.get(res.0 as usize) {
+                        if let Some(d) = self.func.values.get(res) {
                             collect_soa_container_or_ptr_mentions(
                                 self.types,
                                 d.ty,
@@ -1945,7 +1946,7 @@ impl<V> SoaFuncAuditor<'_, V> {
 
         let mut touched = BTreeSet::new();
         for &arg in args {
-            if let Some(d) = self.func.values.get(arg.0 as usize) {
+            if let Some(d) = self.func.values.get(arg) {
                 collect_soa_container_or_ptr_mentions(
                     self.types,
                     d.ty,
@@ -1955,7 +1956,7 @@ impl<V> SoaFuncAuditor<'_, V> {
             }
         }
         if let Some(res) = op.result {
-            if let Some(d) = self.func.values.get(res.0 as usize) {
+            if let Some(d) = self.func.values.get(res) {
                 collect_soa_container_or_ptr_mentions(
                     self.types,
                     d.ty,
@@ -2002,7 +2003,7 @@ impl<V> SoaFuncAuditor<'_, V> {
     ) {
         let mut touched = BTreeSet::new();
         for &arg in args {
-            if let Some(d) = self.func.values.get(arg.0 as usize) {
+            if let Some(d) = self.func.values.get(arg) {
                 collect_soa_container_or_ptr_mentions(
                     self.types,
                     d.ty,
@@ -2012,7 +2013,7 @@ impl<V> SoaFuncAuditor<'_, V> {
             }
         }
         if let Some(res) = op.result {
-            if let Some(d) = self.func.values.get(res.0 as usize) {
+            if let Some(d) = self.func.values.get(res) {
                 collect_soa_container_or_ptr_mentions(
                     self.types,
                     d.ty,
@@ -2072,13 +2073,13 @@ impl<V> SoaFuncAuditor<'_, V> {
             | "const_eval_select" => {}
             "aggregate_raw_ptr" => {
                 if let Some(res) = op.result {
-                    if let Some(res_def) = self.func.values.get(res.0 as usize) {
+                    if let Some(res_def) = self.func.values.get(res) {
                         if let Some(t) =
                             is_soa_slice_ptr(self.types, res_def.ty, &self.state.candidates)
                         {
                             let data_ok = args
                                 .first()
-                                .and_then(|a| self.func.values.get(a.0 as usize))
+                                .and_then(|a| self.func.values.get(*a))
                                 .and_then(|d| {
                                     is_soa_elem_ptr(self.types, d.ty, &self.state.candidates)
                                 })
@@ -2093,11 +2094,11 @@ impl<V> SoaFuncAuditor<'_, V> {
             "transmute" | "transmute_unchecked" => {
                 let from_ty = args
                     .first()
-                    .and_then(|a| self.func.values.get(a.0 as usize))
+                    .and_then(|a| self.func.values.get(*a))
                     .map(|d| d.ty);
                 let to_ty = op
                     .result
-                    .and_then(|r| self.func.values.get(r.0 as usize))
+                    .and_then(|r| self.func.values.get(r))
                     .map(|d| d.ty);
                 let allowed = match (from_ty, to_ty) {
                     (Some(f), Some(t)) => {
@@ -2754,7 +2755,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
                 host: None,
             },
@@ -2826,7 +2827,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![v_mut, node_val],
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
                 host: None,
             },
@@ -2858,7 +2859,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![v_mut2],
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
                 host: None,
             },
@@ -3085,7 +3086,7 @@ mod tests {
                 carrier: Carrier::Baseline,
                 origin: OriginId(0),
             });
-            func.blocks[0].ops.push(Op {
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
                 result: Some(res),
                 kind: OpKind::BorrowView {
                     root: Root::Cell(c),
@@ -3113,7 +3114,7 @@ mod tests {
                 carrier: Carrier::Baseline,
                 origin: OriginId(0),
             });
-            func.blocks[0].ops.push(Op {
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
                 result: Some(res),
                 kind: OpKind::Cast {
                     kind: CastKind::PointerCoercion,
@@ -3137,7 +3138,7 @@ mod tests {
                 carrier: Carrier::Baseline,
                 origin: OriginId(0),
             });
-            func.blocks[0].ops.push(Op {
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
                 result: Some(res),
                 kind: OpKind::Call {
                     callee: Callee::Direct {
@@ -3152,7 +3153,7 @@ mod tests {
                     },
                     function: None,
                     args: Vec::new(),
-                    track_caller: None,
+                    track_caller: crate::jir::origin::CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::NativeVecFromRawParts),
                     host: None,
                 },
@@ -3174,9 +3175,8 @@ mod tests {
             let mut f = build_node_fixture();
             let mut func = build_clean_func(&mut f);
             let s_ext = f.interns.intern_str("takes_bool_ref");
-            let bool_view = func.blocks[0]
-                .ops
-                .iter()
+            let bool_view = func.blocks[RBlockId(0)]
+                .all_ops()
                 .find_map(|op| match &op.kind {
                     OpKind::BorrowView { path, .. }
                         if matches!(path.last(), Some(Proj::Field { field: 3, .. })) =>
@@ -3186,7 +3186,7 @@ mod tests {
                     _ => None,
                 })
                 .expect("steiner borrow");
-            func.blocks[0].ops.push(Op {
+            func.blocks[RBlockId(0)].plain_ops.push(Op {
                 result: None,
                 kind: OpKind::Call {
                     callee: Callee::Runtime {
@@ -3195,7 +3195,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![bool_view],
-                    track_caller: None,
+                    track_caller: crate::jir::origin::CallerLocation::None,
                     semantic: CallSemantic::Ordinary,
                     host: None,
                 },
@@ -3254,7 +3254,7 @@ mod tests {
                 },
                 function: None,
                 args: Vec::new(),
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecNew),
                 host: None,
             },
@@ -3353,7 +3353,7 @@ mod tests {
                     },
                     function: None,
                     args: vec![vm, node],
-                    track_caller: None,
+                    track_caller: crate::jir::origin::CallerLocation::None,
                     semantic: CallSemantic::Standard(StandardOperation::NativeVecPush),
                     host: None,
                 },
@@ -3388,7 +3388,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![vm_ptr],
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutPtr),
                 host: None,
             },
@@ -3419,7 +3419,7 @@ mod tests {
                 types: vec![f.t_node],
                 fallback: None,
                 args: vec![p0, p1],
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
             },
             f.t_unit,
             OriginId(0),
@@ -3451,7 +3451,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![vm_s],
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecAsMutSlice),
                 host: None,
             },
@@ -3594,7 +3594,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![vr_cap],
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecCapacity),
                 host: None,
             },
@@ -3638,7 +3638,7 @@ mod tests {
                 },
                 function: None,
                 args: vec![vm_pop],
-                track_caller: None,
+                track_caller: crate::jir::origin::CallerLocation::None,
                 semantic: CallSemantic::Standard(StandardOperation::NativeVecPop),
                 host: None,
             },
@@ -3846,8 +3846,6 @@ mod tests {
                 result,
                 abi: AbiSignature::default(),
             },
-            locals: vec![],
-            blocks: vec![],
         };
 
         let make_extra = |name: &str, kind: ItemKind, body: Option<Body>| {
@@ -3904,7 +3902,10 @@ mod tests {
                 "unrelated_declined_fn",
                 ItemKind::Fn,
                 Some(make_body(
-                    BodyKind::Function,
+                    BodyKind::Function {
+                        locals: rcgjs_object::index_vec::IndexVec::new(),
+                        blocks: rcgjs_object::index_vec::IndexVec::new(),
+                    },
                     BodySemantic::Ordinary,
                     f.t_u32,
                 )),
@@ -3913,7 +3914,10 @@ mod tests {
                 "unrelated_repr_body",
                 ItemKind::Fn,
                 Some(make_body(
-                    BodyKind::Function,
+                    BodyKind::Function {
+                        locals: rcgjs_object::index_vec::IndexVec::new(),
+                        blocks: rcgjs_object::index_vec::IndexVec::new(),
+                    },
                     BodySemantic::Ordinary,
                     f.t_u32,
                 )),

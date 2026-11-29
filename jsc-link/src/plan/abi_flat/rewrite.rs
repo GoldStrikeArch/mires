@@ -39,10 +39,10 @@ pub fn rewrite_callee(func: &mut Func, sig: &FlatSig) {
 pub(super) fn rewrite_callee_with(func: &mut Func, sig: &FlatSig, types: Option<&TypeTable>) {
     let (entry_ops, params, state) = rewrite_callee_params(func, sig, types);
     func.params.clone_from(&params);
-    func.blocks[0].params = params;
-    let orig_ops = std::mem::take(&mut func.blocks[0].ops);
+    func.blocks[RBlockId(0)].params = params;
+    let orig_ops = std::mem::take(&mut func.blocks[RBlockId(0)].plain_ops);
     if state.mut_enum_entries.is_empty() {
-        func.blocks[0].ops = entry_ops.into_iter().chain(orig_ops).collect();
+        func.blocks[RBlockId(0)].plain_ops = entry_ops.into_iter().chain(orig_ops).collect();
     } else {
         emit_mut_enum_entry_rebuilds(func, types, entry_ops, orig_ops, &state.mut_enum_entries);
     }
@@ -56,7 +56,7 @@ pub(super) fn rewrite_callee_with(func: &mut Func, sig: &FlatSig, types: Option<
     func.sig.arguments = func
         .params
         .iter()
-        .map(|param| func.values[param.0 as usize].ty)
+        .map(|param| func.values[*param].ty)
         .collect();
 }
 
@@ -80,7 +80,7 @@ fn rewrite_callee_params(
             params.push(*param);
             continue;
         };
-        let origin = func.values[param.0 as usize].origin;
+        let origin = func.values[*param].origin;
         match &flat.kind {
             FlatParamKind::Slice { .. }
             | FlatParamKind::ByteStr { .. }
@@ -93,8 +93,7 @@ fn rewrite_callee_params(
             FlatParamKind::ScalarRef { mutable, .. } => {
                 let v_in = define(func, flat.ty, origin);
                 params.push(v_in);
-                let cell = CellId(func.cells.len() as u32);
-                func.cells.push(CellDef {
+                let cell = func.cells.push(CellDef {
                     ty: flat.ty,
                     boxed: true,
                     origin,
@@ -206,11 +205,11 @@ fn emit_mut_enum_entry_rebuilds(
     orig_ops: Vec<Op>,
     entries: &[MutEnumEntry],
 ) {
-    let orig_term = std::mem::replace(&mut func.blocks[0].term, RTerm::Unreachable);
-    func.blocks[0].ops = entry_ops;
+    let orig_term = std::mem::replace(&mut func.blocks[RBlockId(0)].term, RTerm::Unreachable);
+    func.blocks[RBlockId(0)].plain_ops = entry_ops;
     let mut cur_block = RBlockId(0);
     for entry in entries {
-        let origin = func.values[entry.orig_param.0 as usize].origin;
+        let origin = func.values[entry.orig_param].origin;
         let (join, agg_init) = emit_mut_enum_rebuild_switch(
             func,
             types,
@@ -220,7 +219,7 @@ fn emit_mut_enum_entry_rebuilds(
             &entry.payload_params,
             origin,
         );
-        func.blocks[join.0 as usize].ops.push(Op {
+        func.blocks[join].plain_ops.push(Op {
             result: Some(entry.orig_param),
             origin,
             kind: OpKind::BorrowView {
@@ -231,8 +230,8 @@ fn emit_mut_enum_entry_rebuilds(
         });
         cur_block = join;
     }
-    func.blocks[cur_block.0 as usize].ops.extend(orig_ops);
-    func.blocks[cur_block.0 as usize].term = orig_term;
+    func.blocks[cur_block].plain_ops.extend(orig_ops);
+    func.blocks[cur_block].term = orig_term;
 }
 
 fn rewrite_callee_returns(
@@ -242,14 +241,14 @@ fn rewrite_callee_returns(
     outs: &[(usize, u32)],
     state: &CalleeParamState,
 ) {
-    let orig_block_count = func.blocks.len();
-    for block in 0..orig_block_count {
+    let orig_blocks: Vec<RBlockId> = func.blocks.indices().collect();
+    for block in orig_blocks {
         let returned = match &func.blocks[block].term {
             RTerm::Return(value) => *value,
             _ => continue,
         };
         let origin = func.blocks[block]
-            .ops
+            .plain_ops
             .last()
             .map(|op| op.origin)
             .unwrap_or(OriginId(0));
@@ -261,7 +260,7 @@ fn rewrite_callee_returns(
                         .iter()
                         .map(|&field| {
                             let value = define(func, field_tys[field as usize], origin);
-                            func.blocks[block].ops.push(Op {
+                            func.blocks[block].plain_ops.push(Op {
                                 result: Some(value),
                                 origin,
                                 kind: OpKind::Field {
@@ -282,7 +281,7 @@ fn rewrite_callee_returns(
             None => Vec::new(),
         };
 
-        let mut cur_block = RBlockId(block as u32);
+        let mut cur_block = block;
         let mut out_reads: Vec<ValueId> = Vec::with_capacity(outs.len());
         for (position, param_opt) in sig.params.iter().enumerate() {
             let Some(param) = param_opt else { continue };
@@ -292,7 +291,7 @@ fn rewrite_callee_returns(
                     written: true,
                 } => {
                     let value = define(func, param.ty, origin);
-                    func.blocks[cur_block.0 as usize].ops.push(Op {
+                    func.blocks[cur_block].plain_ops.push(Op {
                         result: Some(value),
                         origin,
                         kind: OpKind::CellLoad(state.scalar_cells[&position]),
@@ -308,13 +307,13 @@ fn rewrite_callee_returns(
                     let shape = mut_enum_shape(None, types, param.ty, Some(field_tys))
                         .expect("validated mut_enum shape");
                     let cur = define(func, shape.ty, origin);
-                    func.blocks[cur_block.0 as usize].ops.push(Op {
+                    func.blocks[cur_block].plain_ops.push(Op {
                         result: Some(cur),
                         origin,
                         kind: OpKind::Deref(state.orig_params_by_pos[&position]),
                     });
                     let discr = define(func, shape.discr_ty, origin);
-                    func.blocks[cur_block.0 as usize].ops.push(Op {
+                    func.blocks[cur_block].plain_ops.push(Op {
                         result: Some(discr),
                         origin,
                         kind: OpKind::Discriminant(cur),
@@ -338,7 +337,7 @@ fn rewrite_callee_returns(
                     let base = state.aggregates[&position];
                     for &field in passed {
                         let value = define(func, field_tys[field as usize], origin);
-                        func.blocks[cur_block.0 as usize].ops.push(Op {
+                        func.blocks[cur_block].plain_ops.push(Op {
                             result: Some(value),
                             origin,
                             kind: OpKind::Field {
@@ -362,7 +361,7 @@ fn rewrite_callee_returns(
             .filter(|result| !result.is_aggregate())
             .map_or(0, |_| sig.result_spills());
         for (index, value) in spilled.into_iter().enumerate() {
-            func.blocks[cur_block.0 as usize].ops.push(Op {
+            func.blocks[cur_block].plain_ops.push(Op {
                 result: None,
                 origin,
                 kind: OpKind::SpillWrite {
@@ -375,9 +374,9 @@ fn rewrite_callee_returns(
             .first()
             .or_else(|| sig.returns_out_field.then(|| &out_reads[0]))
         {
-            func.blocks[cur_block.0 as usize].term = RTerm::Return(Some(*primary));
-        } else if cur_block.0 as usize != block {
-            func.blocks[cur_block.0 as usize].term = RTerm::Return(returned);
+            func.blocks[cur_block].term = RTerm::Return(Some(*primary));
+        } else if cur_block != block {
+            func.blocks[cur_block].term = RTerm::Return(returned);
         }
     }
 
@@ -412,7 +411,7 @@ impl MutEnumEmit<'_> {
         for (variant_index, variant) in self.shape.variants.iter().enumerate() {
             let arm = push_block(self.func);
             let tag_val = define(self.func, self.shape.discr_ty, self.origin);
-            self.func.blocks[arm.0 as usize].ops.push(Op {
+            self.func.blocks[arm].plain_ops.push(Op {
                 result: Some(tag_val),
                 origin: self.origin,
                 kind: OpKind::Const(ConstTree::Scalar {
@@ -429,7 +428,7 @@ impl MutEnumEmit<'_> {
                     }
                     let val = define(self.func, field_ty, self.origin);
                     if w_index == variant_index {
-                        self.func.blocks[arm.0 as usize].ops.push(Op {
+                        self.func.blocks[arm].plain_ops.push(Op {
                             result: Some(val),
                             origin: self.origin,
                             kind: OpKind::Field {
@@ -441,7 +440,7 @@ impl MutEnumEmit<'_> {
                     } else {
                         let dummy = default_const_tree(self.types, field_ty)
                             .expect("validated mut_enum field");
-                        self.func.blocks[arm.0 as usize].ops.push(Op {
+                        self.func.blocks[arm].plain_ops.push(Op {
                             result: Some(val),
                             origin: self.origin,
                             kind: OpKind::Const(dummy),
@@ -450,7 +449,7 @@ impl MutEnumEmit<'_> {
                     edge_args.push(val);
                 }
             }
-            self.func.blocks[arm.0 as usize].term = RTerm::Goto(join, edge_args);
+            self.func.blocks[arm].term = RTerm::Goto(join, edge_args);
             arms.push(arm);
         }
         let cases: Vec<(u128, RBlockId, Vec<ValueId>)> = self.shape.variants[..k - 1]
@@ -464,7 +463,7 @@ impl MutEnumEmit<'_> {
                 )
             })
             .collect();
-        self.func.blocks[switch_block.0 as usize].term = RTerm::Switch {
+        self.func.blocks[switch_block].term = RTerm::Switch {
             scrut: discr,
             scrut_ty: self.shape.discr_ty,
             cases,
@@ -475,7 +474,7 @@ impl MutEnumEmit<'_> {
         for &ty in &self.shape.payload_tys {
             join_params.push(define(self.func, ty, self.origin));
         }
-        self.func.blocks[join.0 as usize].params = join_params.clone();
+        self.func.blocks[join].params = join_params.clone();
         join_params
     }
 }
@@ -501,7 +500,7 @@ fn emit_mut_enum_rebuild_switch(
         for &field_ty in &variant.field_tys {
             if types.is_some_and(|types| types.is_zst(field_ty)) {
                 let unit = define(func, field_ty, origin);
-                func.blocks[arm.0 as usize].ops.push(Op {
+                func.blocks[arm].plain_ops.push(Op {
                     result: Some(unit),
                     origin,
                     kind: OpKind::Const(ConstTree::Unit),
@@ -513,7 +512,7 @@ fn emit_mut_enum_rebuild_switch(
             }
         }
         let agg_v = define(func, shape.ty, origin);
-        func.blocks[arm.0 as usize].ops.push(Op {
+        func.blocks[arm].plain_ops.push(Op {
             result: Some(agg_v),
             origin,
             kind: OpKind::Aggregate {
@@ -523,7 +522,7 @@ fn emit_mut_enum_rebuild_switch(
                 fields,
             },
         });
-        func.blocks[arm.0 as usize].term = RTerm::Goto(join, vec![agg_v]);
+        func.blocks[arm].term = RTerm::Goto(join, vec![agg_v]);
         arms.push(arm);
     }
     let cases: Vec<(u128, RBlockId, Vec<ValueId>)> = shape.variants[..k - 1]
@@ -537,37 +536,77 @@ fn emit_mut_enum_rebuild_switch(
             )
         })
         .collect();
-    func.blocks[switch_block.0 as usize].term = RTerm::Switch {
+    func.blocks[switch_block].term = RTerm::Switch {
         scrut: tag_val,
         scrut_ty: shape.discr_ty,
         cases,
         default: (arms[k - 1], Vec::new()),
     };
     let rebuilt = define(func, shape.ty, origin);
-    func.blocks[join.0 as usize].params.push(rebuilt);
+    func.blocks[join].params.push(rebuilt);
     (join, rebuilt)
 }
 
 fn push_block(func: &mut Func) -> RBlockId {
-    let id = RBlockId(func.blocks.len() as u32);
+    let id = func.blocks.next_idx();
     func.blocks.push(RBlock {
         id,
         params: Vec::new(),
-        ops: Vec::new(),
+        plain_ops: Vec::new(),
         term: RTerm::Unreachable,
-    });
-    id
+    })
+}
+
+struct InvokePost {
+    normal: RBlockId,
+    sig: FlatSig,
+    outs: Vec<(usize, u32)>,
+    aggregate_result: Option<ValueId>,
+    flat_primary: Option<ValueId>,
+    primary: Option<ValueId>,
+    pointers: BTreeMap<usize, ValueId>,
+    origin: OriginId,
+}
+
+fn rewrite_call_result(
+    func: &mut Func,
+    op: &mut Op,
+    sig: &FlatSig,
+    outs: &[(usize, u32)],
+    origin: OriginId,
+) -> Option<ValueId> {
+    let aggregate_result = op.result;
+    let flat_primary = match (&sig.result, aggregate_result) {
+        (Some(result), Some(_)) => match &result.kind {
+            FlatResultKind::Aggregate { field_tys, passed } => {
+                let value = define(func, field_tys[passed[0] as usize], origin);
+                op.result = Some(value);
+                Some(value)
+            }
+            _ => None,
+        },
+        (Some(result), None) if result.is_aggregate() => {
+            op.result = None;
+            None
+        }
+        _ => None,
+    };
+    if sig.result.is_none() && sig.returns_out_field {
+        op.result = Some(define(func, sig.out_ty(outs[0]), origin));
+    }
+    flat_primary
 }
 
 /// Rewrites every call `func` makes to a flat callee, in place.
 ///
 /// `table` is the *caller's* type table, which is what the copy-back's views are typed out of.
 pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>) {
-    let orig_block_count = func.blocks.len();
-    for block in 0..orig_block_count {
-        let ops = std::mem::take(&mut func.blocks[block].ops);
+    let orig_blocks: Vec<RBlockId> = func.blocks.indices().collect();
+    let mut invoke_posts: Vec<InvokePost> = Vec::new();
+    for block in orig_blocks {
+        let ops = std::mem::take(&mut func.blocks[block].plain_ops);
         let orig_term = std::mem::replace(&mut func.blocks[block].term, RTerm::Unreachable);
-        let mut cur_block = RBlockId(block as u32);
+        let mut cur_block = block;
         for mut op in ops {
             let sig = match &op.kind {
                 OpKind::Call {
@@ -578,7 +617,7 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
                 _ => None,
             };
             let (Some(sig), OpKind::Call { args, .. }) = (sig, &op.kind) else {
-                func.blocks[cur_block.0 as usize].ops.push(op);
+                func.blocks[cur_block].plain_ops.push(op);
                 continue;
             };
             let origin = op.origin;
@@ -588,29 +627,12 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
 
             let outs = sig.out_fields();
             let aggregate_result = op.result;
-            let flat_primary = match (&sig.result, aggregate_result) {
-                (Some(result), Some(_)) => match &result.kind {
-                    FlatResultKind::Aggregate { field_tys, passed } => {
-                        let value = define(func, field_tys[passed[0] as usize], origin);
-                        op.result = Some(value);
-                        Some(value)
-                    }
-                    _ => None,
-                },
-                (Some(result), None) if result.is_aggregate() => {
-                    op.result = None;
-                    None
-                }
-                _ => None,
-            };
-            if sig.result.is_none() && sig.returns_out_field {
-                op.result = Some(define(func, sig.out_ty(outs[0]), origin));
-            }
+            let flat_primary = rewrite_call_result(func, &mut op, &sig, &outs, origin);
             let primary = op.result;
             if let OpKind::Call { args, .. } = &mut op.kind {
                 *args = flat_args;
             }
-            func.blocks[cur_block.0 as usize].ops.push(op);
+            func.blocks[cur_block].plain_ops.push(op);
 
             if let (Some(result), Some(aggregate), Some(first)) =
                 (&sig.result, aggregate_result, flat_primary)
@@ -628,7 +650,79 @@ pub fn rewrite_calls(func: &mut Func, plan: &AbiPlan, table: Option<&TypeTable>)
                 copy_back.emit(&sig, &outs, primary, &pointers);
             }
         }
-        func.blocks[cur_block.0 as usize].term = orig_term;
+        match orig_term {
+            RTerm::Invoke {
+                mut op,
+                normal,
+                unwind,
+            } => {
+                let sig = match &op.kind {
+                    OpKind::Call {
+                        callee: Callee::Direct { item, .. },
+                        host: None,
+                        ..
+                    } => plan.call_signature(*item).cloned(),
+                    _ => None,
+                };
+                if let (Some(sig), OpKind::Call { args, .. }) = (sig, &op.kind) {
+                    let origin = op.origin;
+                    let orig_args = args.clone();
+                    let (flat_args, pointers) =
+                        rewrite_call_args(func, &mut cur_block, &sig, &orig_args, table, origin);
+
+                    let outs = sig.out_fields();
+                    let aggregate_result = op.result;
+                    let flat_primary = rewrite_call_result(func, &mut op, &sig, &outs, origin);
+                    let primary = op.result;
+                    if let OpKind::Call { args, .. } = &mut op.kind {
+                        *args = flat_args;
+                    }
+                    let needs_rebuild = matches!(
+                        (&sig.result, aggregate_result, flat_primary),
+                        (Some(_), Some(_), Some(_))
+                    );
+                    if needs_rebuild || !outs.is_empty() {
+                        invoke_posts.push(InvokePost {
+                            normal: normal.0,
+                            sig,
+                            outs,
+                            aggregate_result,
+                            flat_primary,
+                            primary,
+                            pointers,
+                            origin,
+                        });
+                    }
+                }
+                func.blocks[cur_block].term = RTerm::Invoke { op, normal, unwind };
+            }
+            other => {
+                func.blocks[cur_block].term = other;
+            }
+        }
+    }
+
+    for post in invoke_posts {
+        let orig_normal_ops = std::mem::take(&mut func.blocks[post.normal].plain_ops);
+        let orig_normal_term =
+            std::mem::replace(&mut func.blocks[post.normal].term, RTerm::Unreachable);
+        let mut cur_block = post.normal;
+        if let (Some(result), Some(aggregate), Some(first)) =
+            (&post.sig.result, post.aggregate_result, post.flat_primary)
+        {
+            emit_aggregate_result_rebuild(func, cur_block, result, aggregate, first, post.origin);
+        }
+        if !post.outs.is_empty() {
+            let mut copy_back = CopyBackCx {
+                func,
+                cur_block: &mut cur_block,
+                table,
+                origin: post.origin,
+            };
+            copy_back.emit(&post.sig, &post.outs, post.primary, &post.pointers);
+        }
+        func.blocks[cur_block].plain_ops.extend(orig_normal_ops);
+        func.blocks[cur_block].term = orig_normal_term;
     }
 }
 
@@ -657,7 +751,7 @@ fn rewrite_call_args(
             }
             FlatParamKind::ScalarRef { .. } => {
                 let val = define(func, flat.ty, origin);
-                func.blocks[cur_block.0 as usize].ops.push(Op {
+                func.blocks[*cur_block].plain_ops.push(Op {
                     result: Some(val),
                     origin,
                     kind: OpKind::Deref(*arg),
@@ -670,13 +764,13 @@ fn rewrite_call_args(
                 let shape = mut_enum_shape(None, types, flat.ty, Some(field_tys))
                     .expect("validated mut_enum shape");
                 let cur = define(func, shape.ty, origin);
-                func.blocks[cur_block.0 as usize].ops.push(Op {
+                func.blocks[*cur_block].plain_ops.push(Op {
                     result: Some(cur),
                     origin,
                     kind: OpKind::Deref(*arg),
                 });
                 let discr = define(func, shape.discr_ty, origin);
-                func.blocks[cur_block.0 as usize].ops.push(Op {
+                func.blocks[*cur_block].plain_ops.push(Op {
                     result: Some(discr),
                     origin,
                     kind: OpKind::Discriminant(cur),
@@ -702,7 +796,7 @@ fn rewrite_call_args(
                     *arg
                 } else {
                     let base = define(func, flat.ty, origin);
-                    func.blocks[cur_block.0 as usize].ops.push(Op {
+                    func.blocks[*cur_block].plain_ops.push(Op {
                         result: Some(base),
                         origin,
                         kind: OpKind::Deref(*arg),
@@ -712,7 +806,7 @@ fn rewrite_call_args(
                 for &field in passed {
                     let ty = field_tys[field as usize];
                     let value = define(func, ty, origin);
-                    func.blocks[cur_block.0 as usize].ops.push(Op {
+                    func.blocks[*cur_block].plain_ops.push(Op {
                         result: Some(value),
                         origin,
                         kind: OpKind::Field {
@@ -750,7 +844,7 @@ fn emit_aggregate_result_rebuild(
                 first
             } else {
                 let value = define(func, ty, origin);
-                func.blocks[cur_block.0 as usize].ops.push(Op {
+                func.blocks[cur_block].plain_ops.push(Op {
                     result: Some(value),
                     origin,
                     kind: OpKind::SpillRead(lane),
@@ -761,7 +855,7 @@ fn emit_aggregate_result_rebuild(
             value
         } else {
             let value = define(func, ty, origin);
-            func.blocks[cur_block.0 as usize].ops.push(Op {
+            func.blocks[cur_block].plain_ops.push(Op {
                 result: Some(value),
                 origin,
                 kind: OpKind::Const(ConstTree::Unit),
@@ -770,7 +864,7 @@ fn emit_aggregate_result_rebuild(
         };
         fields.push(value);
     }
-    func.blocks[cur_block.0 as usize].ops.push(Op {
+    func.blocks[cur_block].plain_ops.push(Op {
         result: Some(aggregate),
         origin,
         kind: OpKind::Aggregate {
@@ -809,7 +903,7 @@ impl CopyBackCx<'_> {
                     let register =
                         sig.result_spills() + index as u32 + 1 - u32::from(sig.returns_out_field);
                     let value = define(self.func, sig.out_ty(*out_field), origin);
-                    self.func.blocks[self.cur_block.0 as usize].ops.push(Op {
+                    self.func.blocks[*self.cur_block].plain_ops.push(Op {
                         result: Some(value),
                         origin,
                         kind: OpKind::SpillRead(register),
@@ -829,7 +923,7 @@ impl CopyBackCx<'_> {
                 } => {
                     let value = out_values[out_cursor];
                     out_cursor += 1;
-                    self.func.blocks[self.cur_block.0 as usize].ops.push(Op {
+                    self.func.blocks[*self.cur_block].plain_ops.push(Op {
                         result: None,
                         origin,
                         kind: OpKind::StoreThrough {
@@ -859,7 +953,7 @@ impl CopyBackCx<'_> {
                         out_payloads,
                         origin,
                     );
-                    self.func.blocks[join.0 as usize].ops.push(Op {
+                    self.func.blocks[join].plain_ops.push(Op {
                         result: None,
                         origin,
                         kind: OpKind::StoreThrough {
@@ -883,7 +977,7 @@ impl CopyBackCx<'_> {
                             .and_then(|table| store_view_ty(table, field_ty))
                             .unwrap_or(field_ty);
                         let view = define(self.func, view_ty, origin);
-                        self.func.blocks[self.cur_block.0 as usize].ops.push(Op {
+                        self.func.blocks[*self.cur_block].plain_ops.push(Op {
                             result: Some(view),
                             origin,
                             kind: OpKind::BorrowView {
@@ -898,7 +992,7 @@ impl CopyBackCx<'_> {
                                 mutable: true,
                             },
                         });
-                        self.func.blocks[self.cur_block.0 as usize].ops.push(Op {
+                        self.func.blocks[*self.cur_block].plain_ops.push(Op {
                             result: None,
                             origin,
                             kind: OpKind::StoreThrough {
@@ -918,16 +1012,16 @@ impl CopyBackCx<'_> {
 /// `Deref`/`StoreThrough` operations after `rewrite_callee`/`rewrite_calls`.
 pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
     let mut dead_views: BTreeSet<ValueId> = BTreeSet::new();
-    for cell_idx in 0..func.cells.len() {
-        let cell_id = CellId(cell_idx as u32);
-        let cell = func.cells[cell_idx];
+    let cell_ids: Vec<CellId> = func.cells.indices().collect();
+    for cell_id in cell_ids {
+        let cell = func.cells[cell_id];
         if !cell.boxed || !is_flattenable_scalar(types, cell.ty) {
             continue;
         }
         let mut views = BTreeSet::new();
         let mut cell_ok = true;
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 match &op.kind {
                     OpKind::BorrowView {
                         root: Root::Cell(c),
@@ -969,7 +1063,7 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
         loop {
             let before = views.len();
             for block in &func.blocks {
-                for op in &block.ops {
+                for op in block.all_ops() {
                     match &op.kind {
                         OpKind::Copy(src) | OpKind::Move(src) if views.contains(src) => {
                             if let Some(result) = op.result {
@@ -1000,7 +1094,7 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
                 uses_ok = false;
                 break;
             }
-            for op in &block.ops {
+            for op in block.all_ops() {
                 let uses_view = op.kind.uses().iter().any(|u| views.contains(u));
                 if !uses_view {
                     continue;
@@ -1042,10 +1136,10 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
             continue;
         }
 
-        func.cells[cell_idx].boxed = false;
+        func.cells[cell_id].boxed = false;
         for block in &mut func.blocks {
-            let mut new_ops = Vec::with_capacity(block.ops.len());
-            for mut op in std::mem::take(&mut block.ops) {
+            let mut new_ops = Vec::with_capacity(block.plain_ops.len());
+            for mut op in std::mem::take(&mut block.plain_ops) {
                 if let Some(r) = op.result.filter(|r| views.contains(r)) {
                     dead_views.insert(r);
                     continue;
@@ -1064,7 +1158,7 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
                 }
                 new_ops.push(op);
             }
-            block.ops = new_ops;
+            block.plain_ops = new_ops;
         }
     }
     crate::lower::ssa::compact_values(func, &dead_views);
@@ -1072,11 +1166,9 @@ pub(super) fn unbox_scalar_ref_cells(func: &mut Func, types: &TypeTable) {
 
 /// Defines a fresh SSA value of type `ty`. The caller owes it exactly one definition site.
 fn define(func: &mut Func, ty: TypeId, origin: OriginId) -> ValueId {
-    let id = ValueId(func.values.len() as u32);
     func.values.push(ValueDef {
         ty,
         carrier: Carrier::Baseline,
         origin,
-    });
-    id
+    })
 }

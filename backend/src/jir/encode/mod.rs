@@ -219,8 +219,6 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 result: type_id,
                 abi: AbiSignature::default(),
             },
-            locals: Vec::new(),
-            blocks: Vec::new(),
         })
     }
 
@@ -317,8 +315,6 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 result: concrete,
                 abi: AbiSignature::default(),
             },
-            locals: Vec::new(),
-            blocks: Vec::new(),
         })
     }
 }

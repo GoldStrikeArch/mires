@@ -542,12 +542,11 @@ impl<'a> WitnessCheckCx<'a> {
     /// `guard_block` (including an `Invoke`-protected trailing assert) or as the single-predecessor
     /// target entered along exactly one arm of its predecessor's `Switch` on `cond` (`Site::Edge`).
     fn cond_established_at(&self, guard_block: RBlockId, cond: ValueId) -> bool {
-        let Some(block) = self.func.blocks.get(guard_block.0 as usize) else {
+        let Some(block) = self.func.blocks.get(guard_block) else {
             return false;
         };
         if block
-            .ops
-            .iter()
+            .all_ops()
             .any(|op| matches!(&op.kind, OpKind::Assert { cond: c, .. } if *c == cond))
         {
             return true;
@@ -563,7 +562,7 @@ impl<'a> WitnessCheckCx<'a> {
             cases,
             default,
             ..
-        } = &self.func.blocks[pred.0 as usize].term
+        } = &self.func.blocks[*pred].term
         else {
             return false;
         };
@@ -719,7 +718,7 @@ fn peel_transparent(cx: &WitnessCheckCx<'_>, table: &TypeTable, mut v: ValueId) 
                 let mut same = true;
                 if let Some((blk_id, pos)) = cx.def_use().param_site(v).filter(|(b, _)| b.0 != 0) {
                     for &pred_id in &cx.cfg().preds[blk_id.0 as usize] {
-                        let pred = &cx.func.blocks[pred_id.0 as usize];
+                        let pred = &cx.func.blocks[pred_id];
                         for (target, args) in pred.term.edges() {
                             if target != blk_id {
                                 continue;
@@ -765,7 +764,7 @@ fn check_bounds_removed(
     fact: &BoundsFact,
 ) -> Result<(), WitnessError> {
     let func = cx.func;
-    if func.blocks.get(site.block.0 as usize).is_none() {
+    if func.blocks.get(site.block).is_none() {
         return Err(WitnessError::MissingBlock(site.block));
     }
     if (site.index.0 as usize) >= func.values.len() || (site.length.0 as usize) >= func.values.len()
@@ -989,7 +988,7 @@ fn check_bounds_monotone_arena(
         return Err(WitnessError::ArenaFactsMissing);
     };
     if !matches!(
-        table.int_info(table.peeled(func.values[site.index.0 as usize].ty)),
+        table.int_info(table.peeled(func.values[site.index].ty)),
         Some((false, _))
     ) {
         return Err(WitnessError::ArenaIndexNotUnsigned);
@@ -1113,7 +1112,7 @@ fn check_bounds_local_bounded_vec(
     let func = cx.func;
     match vec_root {
         LocalVecRoot::Cell(cell) => {
-            let Some(cdef) = func.cells.get(cell.0 as usize) else {
+            let Some(cdef) = func.cells.get(cell) else {
                 return Err(WitnessError::LocalVecRootInvalid {
                     root: vec_root,
                     detail: "is gone",
@@ -1126,7 +1125,7 @@ fn check_bounds_local_bounded_vec(
                 });
             }
             if func.blocks.iter().any(|b| {
-                b.ops.iter().any(|op| {
+                b.all_ops().any(|op| {
                     matches!(&op.kind, OpKind::RawView { root: Root::Cell(c), .. } if *c == cell)
                 })
             }) {
@@ -1137,7 +1136,7 @@ fn check_bounds_local_bounded_vec(
             }
         }
         LocalVecRoot::Value(val) => {
-            let Some(vdef) = func.values.get(val.0 as usize) else {
+            let Some(vdef) = func.values.get(val) else {
                 return Err(WitnessError::LocalVecRootInvalid {
                     root: vec_root,
                     detail: "is gone",
@@ -1150,7 +1149,7 @@ fn check_bounds_local_bounded_vec(
                 });
             }
             if func.blocks.iter().any(|b| {
-                b.ops.iter().any(|op| {
+                b.all_ops().any(|op| {
                     matches!(&op.kind, OpKind::RawView { root: Root::Value(v), .. } if *v == val)
                 })
             }) {
@@ -1239,7 +1238,7 @@ fn is_positive_doubling_param(cx: &WitnessCheckCx<'_>, table: &TypeTable, v: Val
     let mut has_pos_init = false;
     let mut all_ok = true;
     for &pred_id in &cx.cfg().preds[header_id.0 as usize] {
-        let b = &cx.func.blocks[pred_id.0 as usize];
+        let b = &cx.func.blocks[pred_id];
         for (target, args) in b.term.edges() {
             if target != header_id {
                 continue;
@@ -1316,13 +1315,17 @@ fn assert_len_matches_target(
         }
     };
     let unique_cell_store = |c: CellId| -> Option<ValueId> {
-        let mut stores = func.blocks.iter().flat_map(|b| &b.ops).filter_map(|op| {
-            if let OpKind::CellStore { cell, v } = op.kind {
-                (cell == c).then_some(v)
-            } else {
-                None
-            }
-        });
+        let mut stores = func
+            .blocks
+            .iter()
+            .flat_map(|b| b.all_ops())
+            .filter_map(|op| {
+                if let OpKind::CellStore { cell, v } = op.kind {
+                    (cell == c).then_some(v)
+                } else {
+                    None
+                }
+            });
         let init_v = stores.next()?;
         stores.next().is_none().then_some(init_v)
     };
@@ -1664,7 +1667,7 @@ pub(crate) fn check_invoke_pruning(
     for site in sites {
         let block = pre_func
             .blocks
-            .get(site.block.0 as usize)
+            .get(site.block)
             .ok_or(WitnessError::InvokePruneMissingBlock(site.block))?;
         let RTerm::Invoke { unwind, .. } = &block.term else {
             return Err(WitnessError::InvokePruneNotInvoke(site.block));
@@ -1698,8 +1701,8 @@ fn verify_empty_return_callee(
         .and_then(|res| res.as_ref().ok())
         .ok_or_else(|| format!("unwind callee `{name}` has no compiled JIR body"))?;
     if callee.blocks.len() == 1
-        && callee.blocks[0].ops.is_empty()
-        && matches!(callee.blocks[0].term, RTerm::Return(None))
+        && callee.blocks[RBlockId(0)].plain_ops.is_empty()
+        && matches!(callee.blocks[RBlockId(0)].term, RTerm::Return(None))
     {
         Ok(())
     } else {
@@ -1879,7 +1882,7 @@ fn build_witness_indirect_scope(
             }
         }
         for block in &func.blocks {
-            for op in &block.ops {
+            for op in block.all_ops() {
                 refs::scan_op(func, op, types, &mut scan);
                 let fn_ptr_boundary = match &op.kind {
                     OpKind::Host { args, .. }
@@ -1914,7 +1917,7 @@ fn build_witness_indirect_scope(
                         ));
                     };
                     if let Some(res_val) = op.result {
-                        if let Some(vdef) = func.values.get(res_val.0 as usize) {
+                        if let Some(vdef) = func.values.get(res_val) {
                             if type_contains_fn_ptr(vdef.ty, types, &mut BTreeSet::new()) {
                                 return Err(format!(
                                     "unbounded indirect call: external/host op in `{name}` returns a fn ptr"
@@ -1923,7 +1926,7 @@ fn build_witness_indirect_scope(
                         }
                     }
                     if args.iter().any(|arg| {
-                        func.values.get(arg.0 as usize).is_some_and(|vdef| {
+                        func.values.get(*arg).is_some_and(|vdef| {
                             type_contains_fn_ptr(vdef.ty, types, &mut BTreeSet::new())
                         })
                     }) {
@@ -1950,7 +1953,7 @@ fn verify_protected_block_cannot_throw(
 ) -> Result<(), String> {
     let mut queue = VecDeque::new();
     let mut visited_callees = BTreeSet::new();
-    for op in &block.ops {
+    for op in block.all_ops() {
         check_op_no_throw(pre_func, op, interns, cx, &mut visited_callees, &mut queue)?;
     }
     drain_callee_queue(cx, &mut visited_callees, &mut queue)
@@ -1975,49 +1978,46 @@ fn drain_callee_queue(
                 continue;
             }
             let mut visited_blocks = vec![false; callee_func.blocks.len()];
-            let mut work = vec![0usize];
+            let mut work = vec![RBlockId(0)];
             while let Some(bi) = work.pop() {
-                if visited_blocks.get(bi).copied().unwrap_or(true) {
+                if visited_blocks.get(bi.0 as usize).copied().unwrap_or(true) {
                     continue;
                 }
-                visited_blocks[bi] = true;
+                visited_blocks[bi.0 as usize] = true;
                 let cb = &callee_func.blocks[bi];
                 if matches!(cb.term, RTerm::Throw(_)) {
                     return Err(format!(
-                        "callee `{callee_name}` reaches RTerm::Throw at bb{bi}"
+                        "callee `{callee_name}` reaches RTerm::Throw at bb{}",
+                        bi.0
                     ));
                 }
                 match &cb.term {
-                    RTerm::Invoke { normal, unwind } => {
-                        work.push(normal.0 .0 as usize);
-                        if let Some(protected_idx) = cb.protected_op_index() {
-                            for op in &cb.ops[..protected_idx] {
-                                check_op_no_throw(
-                                    callee_func,
-                                    op,
-                                    callee_interns,
-                                    cx,
-                                    visited_callees,
-                                    queue,
-                                )?;
-                            }
-                            if let Some(protected) = cb.protected_op() {
-                                if op_no_throw_isolated(
-                                    callee_func,
-                                    protected,
-                                    callee_interns,
-                                    cx,
-                                    visited_callees,
-                                )
-                                .is_err()
-                                {
-                                    work.push(unwind.0 .0 as usize);
-                                }
-                            }
+                    RTerm::Invoke { op, normal, unwind } => {
+                        work.push(normal.0);
+                        for plain_op in &cb.plain_ops {
+                            check_op_no_throw(
+                                callee_func,
+                                plain_op,
+                                callee_interns,
+                                cx,
+                                visited_callees,
+                                queue,
+                            )?;
+                        }
+                        if op_no_throw_isolated(
+                            callee_func,
+                            op,
+                            callee_interns,
+                            cx,
+                            visited_callees,
+                        )
+                        .is_err()
+                        {
+                            work.push(unwind.0);
                         }
                     }
                     other => {
-                        for op in &cb.ops {
+                        for op in &cb.plain_ops {
                             check_op_no_throw(
                                 callee_func,
                                 op,
@@ -2028,7 +2028,7 @@ fn drain_callee_queue(
                             )?;
                         }
                         for succ in other.successors() {
-                            work.push(succ.0 as usize);
+                            work.push(succ);
                         }
                     }
                 }
@@ -2111,7 +2111,7 @@ fn check_intrinsic_without_fallback(
                 .ok_or_else(|| "const_eval_select missing runtime arm".to_owned())?;
             let vdef = func
                 .values
-                .get(runtime_arg.0 as usize)
+                .get(*runtime_arg)
                 .ok_or_else(|| "const_eval_select runtime arm value missing".to_owned())?;
             let peeled = interns.types.peeled(vdef.ty);
             let desc = interns
@@ -2312,6 +2312,7 @@ fn check_op_no_throw(
 )]
 mod tests {
     use super::*;
+    use crate::jir::origin::CallerLocation;
     use crate::jir::repr::FuncBuilder;
     use crate::jir::semantic::{AbiSignature, Signature};
     use crate::jir::types::{
@@ -2511,25 +2512,20 @@ mod tests {
             OpKind::CellAlloc(flag_cell),
             OriginId(0),
         );
-        b.effect(
+        let normal = b.block();
+        let u_head = b.block();
+        let u_a = b.block();
+        let u_b = b.block();
+        let u_tail = b.block();
+        b.invoke_effect(
             FuncBuilder::ENTRY,
             OpKind::Host {
                 payload: host.clone(),
                 args: Vec::new(),
             },
             OriginId(0),
-        );
-        let normal = b.block();
-        let u_head = b.block();
-        let u_a = b.block();
-        let u_b = b.block();
-        let u_tail = b.block();
-        b.terminate(
-            FuncBuilder::ENTRY,
-            RTerm::Invoke {
-                normal: (normal, Vec::new()),
-                unwind: (u_head, Vec::new()),
-            },
+            (normal, Vec::new()),
+            (u_head, Vec::new()),
         );
         b.terminate(normal, RTerm::Return(Some(zero)));
         let loaded = b.op(u_head, OpKind::CellLoad(flag_cell), bool_ty, OriginId(0));
@@ -2595,7 +2591,7 @@ mod tests {
 
         // 2. Cycle in cleanup DAG must be rejected.
         let mut cyc = valid_func;
-        cyc.blocks[u_a.0 as usize].term = RTerm::Goto(u_head, Vec::new());
+        cyc.blocks[u_a].term = RTerm::Goto(u_head, Vec::new());
         let err = check_invoke_pruning(
             &cyc,
             &interns,
@@ -2628,22 +2624,17 @@ mod tests {
             raw_i32_ty,
             OriginId(0),
         );
-        esc.effect(
+        let en = esc.block();
+        let eu = esc.block();
+        esc.invoke_effect(
             FuncBuilder::ENTRY,
             OpKind::Host {
                 payload: host.clone(),
                 args: Vec::new(),
             },
             OriginId(0),
-        );
-        let en = esc.block();
-        let eu = esc.block();
-        esc.terminate(
-            FuncBuilder::ENTRY,
-            RTerm::Invoke {
-                normal: (en, Vec::new()),
-                unwind: (eu, Vec::new()),
-            },
+            (en, Vec::new()),
+            (eu, Vec::new()),
         );
         esc.terminate(en, RTerm::Return(Some(val)));
         esc.effect(
@@ -2679,22 +2670,17 @@ mod tests {
             I32,
             OriginId(0),
         );
-        big.effect(
+        let bn = big.block();
+        let chain: Vec<RBlockId> = (0..65).map(|_| big.block()).collect();
+        big.invoke_effect(
             FuncBuilder::ENTRY,
             OpKind::Host {
                 payload: host,
                 args: Vec::new(),
             },
             OriginId(0),
-        );
-        let bn = big.block();
-        let chain: Vec<RBlockId> = (0..65).map(|_| big.block()).collect();
-        big.terminate(
-            FuncBuilder::ENTRY,
-            RTerm::Invoke {
-                normal: (bn, Vec::new()),
-                unwind: (chain[0], Vec::new()),
-            },
+            (bn, Vec::new()),
+            (chain[0], Vec::new()),
         );
         big.terminate(bn, RTerm::Return(Some(z)));
         for w in chain.windows(2) {
@@ -3036,7 +3022,7 @@ mod tests {
                     length: len,
                     index: j,
                 },
-                track_caller: None,
+                track_caller: CallerLocation::None,
             },
             OriginId(0),
         );
