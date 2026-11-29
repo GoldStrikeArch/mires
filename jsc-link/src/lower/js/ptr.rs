@@ -866,6 +866,14 @@ impl<'a> JsCx<'a> {
                 Err(raw) => return jsast::rt_call("pod_init_ref", vec![raw, dag]),
             }
         }
+        if let Some((_, _, dag)) =
+            super::pod_codec::classify_pod_elem_dag_auto(self.table, self.interns, pointee)
+        {
+            match unwrap_rt_box(unwrap_offset_cond(raw)) {
+                Ok((prefix, inner)) => return sequenced_vec(prefix, inner),
+                Err(raw) => return jsast::rt_call("pod_init_ref", vec![raw, dag]),
+            }
+        }
         slot_element_read(self, raw)
     }
 
@@ -1454,8 +1462,26 @@ impl<'a> JsCx<'a> {
         })
     }
 
-    /// [`Self::cast_str`] over two **pointer** types (`ptr.rs::cast_str_ptr`).
+    /// [`Self::cast_str`] over two **pointer** types (`ptr.rs::cast_str_ptr`), plus lazy
+    /// live-address provenance recovery for integer -> sized raw pointer casts.
     pub fn cast_str_ptr(&self, from_ty: TypeId, to_ty: TypeId, value: Expr) -> Option<Res<Expr>> {
+        if self
+            .table
+            .int_info(self.table.peeled(from_ty))
+            .is_some_and(|(signed, bits)| !signed && bits == 32)
+            && value::is_raw(self.table, to_ty)
+        {
+            if let Some(to_pointee) = value::pointee_of(self.table, to_ty) {
+                if let Some(size) = size_of(self.table, self.table.peeled(to_pointee)) {
+                    if size > 0 && !matches!(value, Expr::Num(n) if (0.0..4096.0).contains(&n)) {
+                        return Some(Ok(jsast::rt_call(
+                            "resolve_addr",
+                            vec![value, jsast::num(size as f64)],
+                        )));
+                    }
+                }
+            }
+        }
         let from_pointee = value::pointee_of(self.table, from_ty)?;
         let to_pointee = value::pointee_of(self.table, to_ty)?;
         let from_repr = StrPtrRepr::from_ptr_ty(self.table, from_ty);
@@ -1517,6 +1543,11 @@ impl<'a> JsCx<'a> {
                 {
                     return Ok(jsast::rt_call("pod_init_slot", vec![value, dag]));
                 }
+                if let Some((_, _, dag)) =
+                    super::pod_codec::classify_pod_elem_dag_auto(table, self.interns, to)
+                {
+                    return Ok(jsast::rt_call("pod_init_slot", vec![value, dag]));
+                }
             }
             return Ok(value);
         }
@@ -1541,6 +1572,11 @@ impl<'a> JsCx<'a> {
                 Some(TypeKind::Slice(element)) => (table.peeled(*element), *element, true),
                 _ => (from, from_pointee, false),
             };
+            if !is_slice_src && table.is_indirect(erase_ty) {
+                if let Some(chain) = self.offset0_strict_prefix_chain(erase_ty) {
+                    return Ok(jsast::rt_call("note_prefix", vec![reference, chain]));
+                }
+            }
             return Ok(match size_of(table, erase_ty) {
                 Some(size) if size > 1 && (is_slice_src || !table.is_indirect(erase_ty)) => {
                     let mut arguments = vec![reference, jsast::num(size as f64)];
@@ -1703,29 +1739,11 @@ impl<'a> JsCx<'a> {
             if let Some(zero) = self.non_byte_zero_factory(to_pointee) {
                 return Ok(jsast::rt_call("retype", vec![value, jsast::num(1), zero]));
             }
-            match (value::kind(table, from), value::kind(table, to)) {
-                (
-                    Some(TypeKind::Integer {
-                        signed: false,
-                        bits: 8,
-                    }),
-                    Some(TypeKind::Integer {
-                        signed: true,
-                        bits: 8,
-                    }),
-                ) => {
+            match (byte_signedness(table, from), byte_signedness(table, to)) {
+                (Some(false), Some(true)) => {
                     return Ok(jsast::rt_call("byte_sign", vec![value, Expr::Bool(true)]));
                 }
-                (
-                    Some(TypeKind::Integer {
-                        signed: true,
-                        bits: 8,
-                    }),
-                    Some(TypeKind::Integer {
-                        signed: false,
-                        bits: 8,
-                    }),
-                ) => {
+                (Some(true), Some(false)) => {
                     return Ok(jsast::rt_call("byte_sign", vec![value, Expr::Bool(false)]));
                 }
                 _ => {}
@@ -1744,6 +1762,7 @@ impl<'a> JsCx<'a> {
             && !is_struct_vs_array_pair(table, from, to)
             && equal_size_tagged_enum_payload_key(table, from, to).is_none()
             && !is_distinct_homogeneous_bytes_pair(table, self.interns, from, to)
+            && !is_distinct_homogeneous_elems_pair(table, self.interns, from, to)
         {
             return Ok(value);
         }
@@ -1851,6 +1870,69 @@ impl<'a> JsCx<'a> {
         unsupported()
     }
 
+    /// Homogeneous-element aggregate <-> element pointer (`GenericArray<i32, U4> <-> *const i32`)
+    /// and equal-or-shrinking aggregate -> aggregate over the same homogeneous leaf type
+    /// (`from_size >= to_size`, keeping size-growing struct puns like `Pair -> Triple` a zombie).
+    fn cast_pod_elem_aggregate_ptr(
+        &self,
+        from: TypeId,
+        to: TypeId,
+        from_size: u64,
+        to_size: u64,
+        value: &Expr,
+    ) -> Option<Expr> {
+        let table = self.table;
+        if !(to_size == 1 && !table.is_indirect(to)) {
+            if let Some((count, dag)) =
+                super::pod_codec::classify_pod_elem_dag(table, self.interns, from, to, true)
+            {
+                return Some(jsast::rt_call(
+                    "pod_elem_view",
+                    vec![value.clone(), jsast::num(count as f64), dag],
+                ));
+            }
+        }
+        if !(from_size == 1 && !table.is_indirect(from)) {
+            if let Some((count, dag)) =
+                super::pod_codec::classify_pod_elem_dag(table, self.interns, to, from, true)
+            {
+                let view_call = |p: Expr| {
+                    jsast::rt_call("pod_unelem_view", vec![p, jsast::num(count as f64), dag])
+                };
+                if let Some(key) = self.zero_offset_field(to, from) {
+                    return Some(jsast::rt_call(
+                        "pod_unproject_or",
+                        vec![
+                            value.clone(),
+                            self.field_key_expr(key),
+                            jsast::arrow(vec!["$p".to_owned()], view_call(jsast::id("$p"))),
+                        ],
+                    ));
+                }
+                return Some(view_call(value.clone()));
+            }
+        }
+        if from != to && from_size >= to_size {
+            if let Some((leaf_ty, from_cnt, from_dag)) =
+                super::pod_codec::classify_pod_elem_dag_auto(table, self.interns, from)
+            {
+                if let Some((to_cnt, to_dag)) =
+                    super::pod_codec::classify_pod_elem_dag(table, self.interns, to, leaf_ty, true)
+                {
+                    let elems = jsast::rt_call(
+                        "pod_elem_view",
+                        vec![value.clone(), jsast::num(from_cnt as f64), from_dag],
+                    );
+                    return Some(jsast::rt_call(
+                        "pod_unelem_view",
+                        vec![elems, jsast::num(to_cnt as f64), to_dag],
+                    ));
+                }
+            }
+        }
+        None
+    }
+
     /// The initialized sized-pointer cast rows after array windowing and 1-byte identity checks:
     /// sole-field reprojection, single- and multi-level offset-0 layout-prefix casts, equal-size
     /// POD pointer views (`*const Identifier -> *const NonZero<u64>`), and byte scale/unscale.
@@ -1918,6 +2000,11 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
+        if let Some(elem_cast) =
+            self.cast_pod_elem_aggregate_ptr(from, to, from_size, to_size, &value)
+        {
+            return Some(elem_cast);
+        }
         if let Some(reprojected) = self.reproject_to_field(from, to, &value, depth) {
             return Some(reprojected);
         }
@@ -1964,13 +2051,13 @@ impl<'a> JsCx<'a> {
                 return Some(projected);
             }
         }
-        // Homogeneous-byte struct -> `[u8; N]` / `[i8; N]` of equal size (e.g.
-        // `sha2::compress256` casting `*const GenericArray<u8, U64> -> *const [u8; 64]`).
+        // Homogeneous-byte or homogeneous-element struct -> `[T; N]` of equal size (e.g.
+        // `sha2::compress256` casting `*const GenericArray<u8, U64> -> *const [u8; 64]`, or
+        // `generic-array` casting `*const GenericArray<i32, U4> -> *const [i32; 4]`).
         if from_size == to_size && from_size > 0 {
-            if let Some(TypeKind::Array { element, .. }) = value::kind(table, to) {
-                if let Some(TypeKind::Integer { signed, bits: 8 }) =
-                    value::kind(table, table.peeled(*element))
-                {
+            if let Some(TypeKind::Array { element, length }) = value::kind(table, to) {
+                let elem_ty = table.peeled(*element);
+                if let Some(TypeKind::Integer { signed, bits: 8 }) = value::kind(table, elem_ty) {
                     if let Some((super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
                         super::pod_codec::classify_pod_byte_dag(table, self.interns, from)
                     {
@@ -1979,6 +2066,20 @@ impl<'a> JsCx<'a> {
                             arguments.push(Expr::Bool(true));
                         }
                         return Some(jsast::rt_call("pod_byte_array_view", arguments));
+                    }
+                }
+                if let Some((count, dag)) = super::pod_codec::classify_pod_elem_dag(
+                    table,
+                    self.interns,
+                    from,
+                    elem_ty,
+                    false,
+                ) {
+                    if count == *length {
+                        return Some(jsast::rt_call(
+                            "pod_elem_array_view",
+                            vec![value, jsast::num(count as f64), dag],
+                        ));
                     }
                 }
             }
@@ -2136,6 +2237,33 @@ impl<'a> JsCx<'a> {
             Some(value.clone())
         } else if from_size == 1
             && !table.is_indirect(from)
+            && element_size == Some(1)
+            && !table.is_indirect(element)
+            && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
+        {
+            if let Some(zero) = self.non_byte_zero_factory(to_element) {
+                Some(jsast::rt_call(
+                    "retype",
+                    vec![value.clone(), jsast::num(1), zero],
+                ))
+            } else {
+                match (
+                    byte_signedness(table, from),
+                    byte_signedness(table, element),
+                ) {
+                    (Some(false), Some(true)) => Some(jsast::rt_call(
+                        "byte_sign",
+                        vec![value.clone(), Expr::Bool(true)],
+                    )),
+                    (Some(true), Some(false)) => Some(jsast::rt_call(
+                        "byte_sign",
+                        vec![value.clone(), Expr::Bool(false)],
+                    )),
+                    _ => Some(value.clone()),
+                }
+            }
+        } else if from_size == 1
+            && !table.is_indirect(from)
             && element_size.is_some()
             && !(is_vec_alloc_hook && !table.crosses_transparent_union(to_pointee))
         {
@@ -2181,24 +2309,40 @@ impl<'a> JsCx<'a> {
     }
 
     /// Equal-size slice pointer conversion when element JS representations differ (e.g.
-    /// `*const [GenericArray<u8, U64>] -> *const [[u8; 64]]` in `sha1::compress`).
+    /// `*const [GenericArray<u8, U64>] -> *const [[u8; 64]]` in `sha1::compress` or
+    /// `*const [GenericArray<i32, U4>] -> *const [[i32; 4]]`).
     fn cast_equal_size_slice(&self, from_el: TypeId, to_el: TypeId, value: &Expr) -> Option<Expr> {
-        if from_el == to_el || self.byte_views.elide_scale_scalar {
+        if from_el == to_el {
             return None;
         }
         let table = self.table;
-        if let Some(TypeKind::Array { element, .. }) = value::kind(table, to_el) {
-            if let Some(TypeKind::Integer { signed, bits: 8 }) =
-                value::kind(table, table.peeled(*element))
-            {
-                if let Some((super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
-                    super::pod_codec::classify_pod_byte_dag(table, self.interns, from_el)
-                {
-                    let mut args = vec![value.clone(), jsast::num(size as f64), dag];
-                    if *signed {
-                        args.push(Expr::Bool(true));
+        if let Some(TypeKind::Array { element, length }) = value::kind(table, to_el) {
+            let elem_ty = table.peeled(*element);
+            if !self.byte_views.elide_scale_scalar {
+                if let Some(TypeKind::Integer { signed, bits: 8 }) = value::kind(table, elem_ty) {
+                    if let Some((super::pod_codec::PodByteKind::HomogeneousBytes, size, dag)) =
+                        super::pod_codec::classify_pod_byte_dag(table, self.interns, from_el)
+                    {
+                        let mut args = vec![value.clone(), jsast::num(size as f64), dag];
+                        if *signed {
+                            args.push(Expr::Bool(true));
+                        }
+                        return Some(jsast::rt_call("pod_byte_array_slice", args));
                     }
-                    return Some(jsast::rt_call("pod_byte_array_slice", args));
+                }
+            }
+            if let Some((count, dag)) = super::pod_codec::classify_pod_elem_dag(
+                table,
+                self.interns,
+                from_el,
+                elem_ty,
+                false,
+            ) {
+                if count == *length {
+                    return Some(jsast::rt_call(
+                        "pod_elem_array_slice",
+                        vec![value.clone(), jsast::num(count as f64), dag],
+                    ));
                 }
             }
         }
@@ -2206,8 +2350,9 @@ impl<'a> JsCx<'a> {
     }
 
     /// Equal-size pointer-to-reference conversion when the pointed-to references name a
-    /// homogeneous-byte aggregate vs an equal-size byte array (e.g.
-    /// `generic_array::transmute::<&GenericArray<u8, U16>, &[u8; 16]>` in `aes`).
+    /// homogeneous-byte or homogeneous-element aggregate vs an equal-size array (e.g.
+    /// `generic_array::transmute::<&GenericArray<u8, U16>, &[u8; 16]>` or
+    /// `generic_array::transmute::<&GenericArray<i32, U4>, &[i32; 4]>`).
     fn cast_ref_to_pod_byte_array(&self, from: TypeId, to: TypeId, value: &Expr) -> Option<Expr> {
         let table = self.table;
         let from_inner = table.peeled(value::pointee_of(table, from)?);
@@ -2258,6 +2403,54 @@ impl<'a> JsCx<'a> {
                     "pod_view",
                     vec![value.clone(), read, jsast::null()],
                 ));
+            }
+        }
+        if let Some(TypeKind::Array { element, length }) = value::kind(table, to_inner) {
+            let elem_ty = table.peeled(*element);
+            if let Some((count, dag)) = super::pod_codec::classify_pod_elem_dag(
+                table,
+                self.interns,
+                from_inner,
+                elem_ty,
+                false,
+            ) {
+                if count == *length {
+                    let read = jsast::arrow(
+                        vec!["$v".to_owned()],
+                        jsast::rt_call(
+                            "pod_elem_array_ref",
+                            vec![jsast::id("$v"), jsast::num(count as f64), dag],
+                        ),
+                    );
+                    return Some(jsast::rt_call(
+                        "pod_view",
+                        vec![value.clone(), read, jsast::null()],
+                    ));
+                }
+            }
+        }
+        if let Some(TypeKind::Array { element, length }) = value::kind(table, from_inner) {
+            let elem_ty = table.peeled(*element);
+            if let Some((count, dag)) = super::pod_codec::classify_pod_elem_dag(
+                table,
+                self.interns,
+                to_inner,
+                elem_ty,
+                false,
+            ) {
+                if count == *length {
+                    let read = jsast::arrow(
+                        vec!["$v".to_owned()],
+                        jsast::rt_call(
+                            "pod_unelem_ref",
+                            vec![jsast::id("$v"), jsast::num(count as f64), dag],
+                        ),
+                    );
+                    return Some(jsast::rt_call(
+                        "pod_view",
+                        vec![value.clone(), read, jsast::null()],
+                    ));
+                }
             }
         }
         None
@@ -2515,6 +2708,48 @@ impl<'a> JsCx<'a> {
         }
         let _ = steps;
         None
+    }
+
+    /// Offset-0 strict-prefix field chain `[outer_size, key0, size0, ...]` for an indirect
+    /// struct/tuple erased to `*const/mut ()`, so `thin` can recover a smaller offset-0 field
+    /// (e.g. `Bytes::from_owner` casting `*mut Owned<T>` -> `*mut ()` -> `*mut AtomicUsize`)
+    /// without altering the erased object's identity for full-struct recovery.
+    fn offset0_strict_prefix_chain(&self, ty: TypeId) -> Option<Expr> {
+        let table = self.table;
+        let outer = table.peeled(ty);
+        let outer_size = size_of(table, outer)?;
+        let mut current = outer;
+        let mut items = vec![jsast::num(outer_size as f64)];
+        for _ in 0..CAST_DEPTH {
+            let desc = table.get(current)?;
+            if desc.meta.candidate != RepresentationCandidate::None {
+                break;
+            }
+            let fields = match &desc.kind {
+                TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    variants,
+                    ..
+                } => &variants.first()?.fields,
+                TypeKind::Tuple(_) => &desc.js.fields,
+                _ => break,
+            };
+            let first = fields.iter().find(|f| {
+                f.offset == 0 && !table.is_zst(f.ty) && !matches!(f.key, FieldKey::Transparent)
+            })?;
+            let fty = table.peeled(first.ty);
+            let fsize = size_of(table, fty)?;
+            if fsize == 0 || fsize >= outer_size {
+                break;
+            }
+            items.push(self.field_key_expr(first.key));
+            items.push(jsast::num(fsize as f64));
+            if !table.is_indirect(fty) {
+                break;
+            }
+            current = fty;
+        }
+        (items.len() > 1).then(|| jsast::array(items))
     }
 
     /// The optional clone argument handed to `__rt.scale` / `__rt.unscale` / `__rt.unscale_uninit`
@@ -2922,7 +3157,9 @@ impl<'a> JsCx<'a> {
                     &descriptor.js.fields,
                     upvars.len().max(descriptor.js.fields.len()),
                 ),
-                TypeKind::Array { element, length: 1 } if !table.is_zst(*element) => {
+                TypeKind::Array { element, length: 1 }
+                    if !table.is_zst(*element) && !table.is_indirect(table.peeled(*element)) =>
+                {
                     return Some((*element, FieldKey::Index(0), 1));
                 }
                 _ => return None,
@@ -3187,6 +3424,41 @@ fn duplicable(value: &Expr, reads: &[&str]) -> bool {
             .all(|name| jsast::folds_property(entries, name)),
         _ => false,
     }
+}
+
+/// Signedness of a 1-byte direct integer or `#[repr(u8|i8)]` fieldless numeric enum
+/// (`u8`, `i8`, `tinystr::AsciiByte`, `utf_types::Ascii`).
+fn byte_signedness(table: &TypeTable, ty: TypeId) -> Option<bool> {
+    let peeled = table.peeled(ty);
+    match value::kind(table, peeled) {
+        Some(TypeKind::Integer { signed, bits: 8 }) => Some(*signed),
+        Some(TypeKind::Adt {
+            form: NominalForm::Enum,
+            ..
+        }) if !table.is_indirect(peeled) => match table.enum_repr(peeled) {
+            Some(EnumRepr::Number { signed, bits: 8 }) => Some(signed),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `from` and `to` are two distinct homogeneous-element aggregates over the same leaf type
+/// whose JS field shapes differ even though their Rust byte sizes match.
+fn is_distinct_homogeneous_elems_pair(
+    table: &TypeTable,
+    interns: &rcgjs_object::jir::Interns,
+    from: TypeId,
+    to: TypeId,
+) -> bool {
+    if from == to {
+        return false;
+    }
+    let Some((leaf_ty, _, _)) = super::pod_codec::classify_pod_elem_dag_auto(table, interns, from)
+    else {
+        return false;
+    };
+    super::pod_codec::classify_pod_elem_dag(table, interns, to, leaf_ty, true).is_some()
 }
 
 /// Whether `from` and `to` are two distinct homogeneous-byte aggregates (e.g.

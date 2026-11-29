@@ -10982,4 +10982,275 @@ fn licm_does_not_hoist_var_reassigned_before_continue_with_trailing_throw() {
     );
 }
 
+#[test]
+fn root2_resolve_addr_note_prefix_and_one_elem_indirect_array_transmute() {
+    use rcgjs_object::jir::types::{EnumRepr, FieldDescriptor, NominalForm, VariantDescriptor};
+
+    const RAW_U8: TypeId = TypeId(450);
+    const RAW_POINT: TypeId = TypeId(451);
+    const RAW_UNIT: TypeId = TypeId(452);
+    const REF_OWNED: TypeId = TypeId(453);
+    const OWNED: TypeId = TypeId(454);
+    const ASCII_ENUM: TypeId = TypeId(455);
+    const ARR_ENUM_4: TypeId = TypeId(456);
+    const RAW_ARR_ENUM_4: TypeId = TypeId(457);
+    const ARR_U8_4: TypeId = TypeId(458);
+    const RAW_ARR_U8_4: TypeId = TypeId(459);
+    const ONE_PT_ARR: TypeId = TypeId(460);
+    const MU_ONE_PT_ARR: TypeId = TypeId(461);
+
+    let mut interns = world();
+    interns.intern_type(pointer(RAW_U8, U8, PointerForm::Slot, true));
+    interns.intern_type(pointer(RAW_POINT, POINT, PointerForm::Slot, true));
+    interns.intern_type(pointer(RAW_UNIT, UNIT, PointerForm::Thin, true));
+
+    // 1. `usize -> *mut u8` emits `__rt.resolve_addr(addr, 1)` for non-small unsigned addresses.
+    let e = FuncBuilder::ENTRY;
+    let mut b1 = FuncBuilder::new(item(1), signature(vec![USIZE], RAW_U8));
+    let a1 = b1.param(USIZE, NO_ORIGIN);
+    let p1 = b1.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PointerWithExposedProvenance,
+            v: a1,
+            from: USIZE,
+            to: RAW_U8,
+        },
+        RAW_U8,
+        NO_ORIGIN,
+    );
+    b1.terminate(e, RTerm::Return(Some(p1)));
+    let f1 = b1.finish();
+    let plan1 = plan_of(&f1, &[(0, "addr")]);
+    let body1 = body_of(BodyKind::Function, f1.sig.clone());
+    let js1 = lower(
+        &interns,
+        "recover_u8",
+        &[],
+        &body1,
+        &f1,
+        &plan1,
+        straight(&f1),
+    );
+    assert!(
+        js1.contains("__rt.resolve_addr(addr, 1)"),
+        "expected resolve_addr(addr, 1): {js1}"
+    );
+
+    // 2. Indirect struct with strict offset-0 prefix (`Owned { rc: u32, payload: Point }`)
+    // erased to `*mut ()` records its prefix chain via `__rt.note_prefix`.
+    let rc_k = interns.intern_str("rc");
+    let pay_k = interns.intern_str("payload");
+    let owned_name = interns.intern_str("Owned");
+    let mut owned_desc = descriptor(
+        OWNED,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 454,
+            },
+            args: vec![],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: owned_name,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(rc_k),
+                        ty: U32,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(pay_k),
+                        ty: POINT,
+                        offset: 4,
+                    },
+                ],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: vec![],
+            }],
+            niche: None,
+        },
+        12,
+    );
+    owned_desc.js.is_indirect = true;
+    interns.intern_type(owned_desc);
+    interns.intern_type(pointer(REF_OWNED, OWNED, PointerForm::Thin, false));
+
+    let mut b2 = FuncBuilder::new(item(2), signature(vec![REF_OWNED], RAW_UNIT));
+    let o2 = b2.param(REF_OWNED, NO_ORIGIN);
+    let erased = b2.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: o2,
+            from: REF_OWNED,
+            to: RAW_UNIT,
+        },
+        RAW_UNIT,
+        NO_ORIGIN,
+    );
+    b2.terminate(e, RTerm::Return(Some(erased)));
+    let f2 = b2.finish();
+    let plan2 = plan_of(&f2, &[(0, "owned")]);
+    let body2 = body_of(BodyKind::Function, f2.sig.clone());
+    let js2 = lower(
+        &interns,
+        "erase_owned",
+        &[],
+        &body2,
+        &f2,
+        &plan2,
+        straight(&f2),
+    );
+    assert!(
+        js2.contains("__rt.note_prefix(owned, [12, \"rc\", 4])"),
+        "expected __rt.note_prefix for strict offset-0 erasure: {js2}"
+    );
+
+    // 3. `*const [AsciiEnum; 4] -> *const [u8; 4]` skips `unscale` and uses `pod_window_slot`.
+    let mut enum_desc = descriptor(
+        ASCII_ENUM,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 455,
+            },
+            args: vec![],
+            form: NominalForm::Enum,
+            variants: vec![],
+            niche: None,
+        },
+        1,
+    );
+    enum_desc.js.enum_repr = Some(EnumRepr::Number {
+        bits: 8,
+        signed: false,
+    });
+    interns.intern_type(enum_desc);
+    let mut arr_enum = descriptor(
+        ARR_ENUM_4,
+        TypeKind::Array {
+            element: ASCII_ENUM,
+            length: 4,
+        },
+        4,
+    );
+    arr_enum.js.is_indirect = true;
+    interns.intern_type(arr_enum);
+    interns.intern_type(pointer(RAW_ARR_ENUM_4, ARR_ENUM_4, PointerForm::Slot, true));
+    let mut arr_u8 = descriptor(
+        ARR_U8_4,
+        TypeKind::Array {
+            element: U8,
+            length: 4,
+        },
+        4,
+    );
+    arr_u8.js.is_indirect = true;
+    interns.intern_type(arr_u8);
+    interns.intern_type(pointer(RAW_ARR_U8_4, ARR_U8_4, PointerForm::Slot, true));
+
+    let mut b3 = FuncBuilder::new(item(3), signature(vec![RAW_ARR_ENUM_4], RAW_ARR_U8_4));
+    let p3 = b3.param(RAW_ARR_ENUM_4, NO_ORIGIN);
+    let c3 = b3.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: p3,
+            from: RAW_ARR_ENUM_4,
+            to: RAW_ARR_U8_4,
+        },
+        RAW_ARR_U8_4,
+        NO_ORIGIN,
+    );
+    b3.terminate(e, RTerm::Return(Some(c3)));
+    let f3 = b3.finish();
+    let plan3 = plan_of(&f3, &[(0, "p")]);
+    let body3 = body_of(BodyKind::Function, f3.sig.clone());
+    let js3 = lower(
+        &interns,
+        "cast_enum_arr",
+        &[],
+        &body3,
+        &f3,
+        &plan3,
+        straight(&f3),
+    );
+    assert!(
+        js3.contains("__rt.pod_window_slot") && !js3.contains("__rt.unscale("),
+        "1-byte enum array cast must skip unscale: {js3}"
+    );
+
+    // 4. `MaybeUninit<[Point; 1]> -> [Point; 1]` transmute must stay an identity move (not
+    // dereference `x[0].field` on an uninitialized 1-element array, as in `smallvec::test_retain`).
+    let mut one_pt = descriptor(
+        ONE_PT_ARR,
+        TypeKind::Array {
+            element: POINT,
+            length: 1,
+        },
+        8,
+    );
+    one_pt.js.is_indirect = true;
+    interns.intern_type(one_pt);
+    let mu_name = interns.intern_str("MaybeUninit");
+    let mut mu_one_pt = descriptor(
+        MU_ONE_PT_ARR,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 9,
+                local_hash: 461,
+            },
+            args: vec![ONE_PT_ARR],
+            form: NominalForm::Union,
+            variants: vec![VariantDescriptor {
+                name: mu_name,
+                fields: vec![],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: vec![],
+            }],
+            niche: None,
+        },
+        8,
+    );
+    mu_one_pt.js.is_indirect = true;
+    mu_one_pt.js.peeled = ONE_PT_ARR;
+    interns.intern_type(mu_one_pt);
+
+    let mut b4 = FuncBuilder::new(item(4), signature(vec![MU_ONE_PT_ARR], ONE_PT_ARR));
+    let m4 = b4.param(MU_ONE_PT_ARR, NO_ORIGIN);
+    let t4 = b4.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: m4,
+            from: MU_ONE_PT_ARR,
+            to: ONE_PT_ARR,
+        },
+        ONE_PT_ARR,
+        NO_ORIGIN,
+    );
+    b4.terminate(e, RTerm::Return(Some(t4)));
+    let f4 = b4.finish();
+    let plan4 = plan_of(&f4, &[(0, "m")]);
+    let body4 = body_of(BodyKind::Function, f4.sig.clone());
+    let js4 = lower(
+        &interns,
+        "assume_init_one",
+        &[],
+        &body4,
+        &f4,
+        &plan4,
+        straight(&f4),
+    );
+    assert_eq!(
+        js4, "function assume_init_one(m) {\n  return m;\n}\n",
+        "MaybeUninit<[Indirect; 1]> assume_init must be an identity move: {js4}"
+    );
+}
+
 mod invoke;

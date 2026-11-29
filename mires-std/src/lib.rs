@@ -102,46 +102,107 @@ pub mod alloc {
 
     use core_crate::ptr::NonNull;
 
-    /// The default system allocator backed by the Mires JS runtime heap.
+    /// The default system allocator backed directly by the Mires JS runtime heap.
+    ///
+    /// Calls the runtime allocator primitives directly rather than `alloc::alloc::{alloc, ...}`
+    /// so custom `#[global_allocator]` wrappers that delegate to `std::alloc::System` never
+    /// recurse back into `__rust_alloc`.
     #[derive(Debug, Default, Copy, Clone)]
     pub struct System;
 
     unsafe impl GlobalAlloc for System {
         #[inline]
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            unsafe { alloc_crate::alloc::alloc(layout) }
+            unsafe { crate::sys::rt_alloc(layout.size(), layout.align()) }
         }
 
         #[inline]
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            unsafe { alloc_crate::alloc::alloc_zeroed(layout) }
+            unsafe { crate::sys::rt_alloc_zeroed(layout.size(), layout.align()) }
         }
 
         #[inline]
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { alloc_crate::alloc::dealloc(ptr, layout) }
+            unsafe { crate::sys::rt_dealloc(ptr, layout.size(), layout.align()) }
         }
 
         #[inline]
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            unsafe { alloc_crate::alloc::realloc(ptr, layout, new_size) }
+            unsafe { crate::sys::rt_realloc(ptr, layout.size(), layout.align(), new_size) }
+        }
+    }
+
+    impl System {
+        #[inline]
+        fn alloc_impl(&self, layout: Layout, zeroed: bool) -> Result<NonNull<[u8]>, AllocError> {
+            match layout.size() {
+                0 => Ok(NonNull::slice_from_raw_parts(layout.dangling_ptr(), 0)),
+                size => unsafe {
+                    let raw = if zeroed {
+                        GlobalAlloc::alloc_zeroed(self, layout)
+                    } else {
+                        GlobalAlloc::alloc(self, layout)
+                    };
+                    let ptr = NonNull::new(raw).ok_or(AllocError)?;
+                    Ok(NonNull::slice_from_raw_parts(ptr, size))
+                },
+            }
+        }
+
+        #[inline]
+        unsafe fn grow_impl(
+            &self,
+            ptr: NonNull<u8>,
+            old_layout: Layout,
+            new_layout: Layout,
+            zeroed: bool,
+        ) -> Result<NonNull<[u8]>, AllocError> {
+            debug_assert!(new_layout.size() >= old_layout.size());
+            match old_layout.size() {
+                0 => self.alloc_impl(new_layout, zeroed),
+                old_size if old_layout.align() == new_layout.align() => unsafe {
+                    let new_size = new_layout.size();
+                    let raw = GlobalAlloc::realloc(self, ptr.as_ptr(), old_layout, new_size);
+                    let new_ptr = NonNull::new(raw).ok_or(AllocError)?;
+                    if zeroed {
+                        core_crate::ptr::write_bytes(
+                            new_ptr.as_ptr().add(old_size),
+                            0,
+                            new_size - old_size,
+                        );
+                    }
+                    Ok(NonNull::slice_from_raw_parts(new_ptr, new_size))
+                },
+                old_size => unsafe {
+                    let new_ptr = self.alloc_impl(new_layout, zeroed)?;
+                    core_crate::ptr::copy_nonoverlapping(
+                        ptr.as_ptr(),
+                        new_ptr.as_ptr() as *mut u8,
+                        old_size,
+                    );
+                    self.deallocate(ptr, old_layout);
+                    Ok(new_ptr)
+                },
+            }
         }
     }
 
     unsafe impl Allocator for System {
         #[inline]
         fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            Global.allocate(layout)
+            self.alloc_impl(layout, false)
         }
 
         #[inline]
         fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            Global.allocate_zeroed(layout)
+            self.alloc_impl(layout, true)
         }
 
         #[inline]
         unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-            unsafe { Global.deallocate(ptr, layout) }
+            if layout.size() != 0 {
+                unsafe { GlobalAlloc::dealloc(self, ptr.as_ptr(), layout) };
+            }
         }
 
         #[inline]
@@ -151,7 +212,7 @@ pub mod alloc {
             old_layout: Layout,
             new_layout: Layout,
         ) -> Result<NonNull<[u8]>, AllocError> {
-            unsafe { Global.grow(ptr, old_layout, new_layout) }
+            unsafe { self.grow_impl(ptr, old_layout, new_layout, false) }
         }
 
         #[inline]
@@ -161,7 +222,7 @@ pub mod alloc {
             old_layout: Layout,
             new_layout: Layout,
         ) -> Result<NonNull<[u8]>, AllocError> {
-            unsafe { Global.grow_zeroed(ptr, old_layout, new_layout) }
+            unsafe { self.grow_impl(ptr, old_layout, new_layout, true) }
         }
 
         #[inline]
@@ -171,7 +232,28 @@ pub mod alloc {
             old_layout: Layout,
             new_layout: Layout,
         ) -> Result<NonNull<[u8]>, AllocError> {
-            unsafe { Global.shrink(ptr, old_layout, new_layout) }
+            debug_assert!(new_layout.size() <= old_layout.size());
+            match new_layout.size() {
+                0 => {
+                    unsafe { self.deallocate(ptr, old_layout) };
+                    Ok(NonNull::slice_from_raw_parts(new_layout.dangling_ptr(), 0))
+                }
+                new_size if old_layout.align() == new_layout.align() => unsafe {
+                    let raw = GlobalAlloc::realloc(self, ptr.as_ptr(), old_layout, new_size);
+                    let new_ptr = NonNull::new(raw).ok_or(AllocError)?;
+                    Ok(NonNull::slice_from_raw_parts(new_ptr, new_size))
+                },
+                new_size => unsafe {
+                    let new_ptr = self.allocate(new_layout)?;
+                    core_crate::ptr::copy_nonoverlapping(
+                        ptr.as_ptr(),
+                        new_ptr.as_ptr() as *mut u8,
+                        new_size,
+                    );
+                    self.deallocate(ptr, old_layout);
+                    Ok(new_ptr)
+                },
+            }
         }
     }
 }
