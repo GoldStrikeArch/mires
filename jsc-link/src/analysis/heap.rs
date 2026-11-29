@@ -110,6 +110,9 @@ pub struct HeapPlan {
     /// everywhere (never observes `.capacity()`, raw pointers `as_ptr`/`as_mut_ptr`,
     /// `from_raw_parts`, `grow_one`, direct `.len` mutation, or `Const`/`Static` frozen `_nv_ea`).
     pub packed_arr_vec_types: BTreeSet<TypeId>,
+    /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
+    /// slices (forcing `native_string_enabled = false` and keeping `fast_str_op` bodies live).
+    pub fat_str: bool,
 }
 
 /// Conservative default heap plan (Tier A off, all indirect writes keep `_put` / `_boxes`).
@@ -126,6 +129,7 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     all_adts_boxed: true,
     smi_u32_fields: BTreeSet::new(),
     packed_arr_vec_types: BTreeSet::new(),
+    fat_str: false,
 };
 
 impl Default for HeapPlan {
@@ -229,14 +233,17 @@ impl ReachPolicy<JsName> for FilterReprPolicy<'_> {
         if self.heap.skips_hook(Some(item)) || reach::is_host_delegated_body(item, false) {
             return;
         }
-        let skip_typed = self.heap.typed_heap_enabled;
-        let skip_nstr = self.heap.native_string_enabled;
-        let skip_nvec = self.heap.native_vec_enabled;
+        let mode = ReachMode {
+            typed_heap_enabled: self.heap.typed_heap_enabled,
+            skip_native_string: self.heap.native_string_enabled,
+            skip_native_vec: self.heap.native_vec_enabled,
+            fat_str: self.heap.fat_str,
+        };
         let func_opt = self.funcs.get(name).and_then(|r| r.as_ref().ok());
         if let (Some(func), Some(interns)) = (func_opt, item.jir.interns()) {
-            for callee in jir_callees(func, interns, skip_typed, skip_nstr, skip_nvec) {
+            for callee in jir_callees(func, interns, mode) {
                 let target_item = self.table.get(callee);
-                if skip_nvec
+                if mode.skip_native_vec
                     && is_global_vec_drop_glue(Some(item))
                     && is_raw_vec_drop_glue(target_item)
                 {
@@ -252,13 +259,13 @@ impl ReachPolicy<JsName> for FilterReprPolicy<'_> {
                 if !self.live.contains(r) || self.heap.skips_hook(self.table.get(r)) {
                     continue;
                 }
-                if skip_nvec
+                if mode.skip_native_vec
                     && is_global_vec_drop_glue(Some(item))
                     && is_raw_vec_drop_glue(self.table.get(r))
                 {
                     continue;
                 }
-                if skip_typed
+                if mode.typed_heap_enabled
                     && (is_global_alloc_impl_item_opt(self.table.get(r))
                         || is_raw_alloc_shim_name(r.as_str()))
                     && !is_rc_or_sync_item(item)
@@ -324,12 +331,26 @@ pub fn filter_live_for_repr(
 }
 
 /// Computes the conservative whole-program [`HeapPlan`] over items reachable from program roots.
+#[cfg(test)]
 pub fn analyze_reachable(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     byte_views: ByteViewPlan,
+) -> HeapPlan {
+    analyze_reachable_with_fat_str(table, funcs, native_bodies, opts, byte_views, false)
+}
+
+/// Computes the conservative whole-program [`HeapPlan`] over items reachable from program roots,
+/// respecting selective fat-slice `&str` promotion (`fat_str`).
+pub fn analyze_reachable_with_fat_str(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    opts: &Opts,
+    byte_views: ByteViewPlan,
+    fat_str: bool,
 ) -> HeapPlan {
     let allocator_provider = table
         .values()
@@ -342,20 +363,20 @@ pub fn analyze_reachable(
     ) && allocator_provider == AllocatorProvider::Default
         && !byte_views.raw_byte_derefs
         && byte_views.elide_scale_scalar;
-    let mut skip_native_string =
-        typed_heap_enabled && (crate::lower::bstr::enabled() || opts.str_repr == StrRepr::Bytes);
+    let mut skip_native_string = !fat_str
+        && typed_heap_enabled
+        && (crate::lower::bstr::enabled() || opts.str_repr == StrRepr::Bytes);
     let mut skip_native_vec = typed_heap_enabled;
 
     loop {
-        let (plan, string_internally_accessed, vec_internally_accessed) = run_reachability(
-            table,
-            funcs,
-            native_bodies,
-            opts,
+        let mode = ReachMode {
             typed_heap_enabled,
             skip_native_string,
             skip_native_vec,
-        );
+            fat_str,
+        };
+        let (plan, string_internally_accessed, vec_internally_accessed) =
+            run_reachability(table, funcs, native_bodies, opts, mode);
         // When non-Rc/Arc user code directly calls raw `__rust_alloc` / `__rust_dealloc` /
         // `__rust_realloc` (e.g. `Box::into_raw` freed via `alloc::alloc::dealloc`), keep all
         // `Box` and `RawVec` allocations on the unified `_blocks`-registered heap so every
@@ -422,6 +443,7 @@ struct HeapReachState<'a> {
     typed_heap_enabled: bool,
     skip_native_string: bool,
     skip_native_vec: bool,
+    fat_str: bool,
     bfs: TwoColorBfs,
     raw_alloc_reachable: bool,
     non_rc_raw_alloc_reachable: bool,
@@ -494,13 +516,13 @@ impl<'a> HeapReachState<'a> {
         }
         // Traverse callees from JIR so we skip dead fallback bodies of intercepted
         // `StandardOperation::is_typed_heap()` / `is_native_string()` / `is_native_vec()` calls when enabled.
-        for callee in jir_callees(
-            func,
-            interns,
-            self.typed_heap_enabled,
-            self.skip_native_string,
-            self.skip_native_vec,
-        ) {
+        let mode = ReachMode {
+            typed_heap_enabled: self.typed_heap_enabled,
+            skip_native_string: self.skip_native_string,
+            skip_native_vec: self.skip_native_vec,
+            fat_str: self.fat_str,
+        };
+        for callee in jir_callees(func, interns, mode) {
             let target_entry = self.table.get_key_value(callee);
             let target_item = target_entry.map(|(_, v)| v);
             if self.skip_native_string && is_string_drop_glue(target_item) {
@@ -680,6 +702,7 @@ impl<'a> HeapReachState<'a> {
                 all_adts_boxed: self.boxed.all_adts_boxed,
                 smi_u32_fields: BTreeSet::new(),
                 packed_arr_vec_types,
+                fat_str: self.fat_str,
             },
             self.string_internally_accessed,
             self.vec_internally_accessed,
@@ -687,22 +710,29 @@ impl<'a> HeapReachState<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReachMode {
+    typed_heap_enabled: bool,
+    skip_native_string: bool,
+    skip_native_vec: bool,
+    fat_str: bool,
+}
+
 fn run_reachability(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
-    typed_heap_enabled: bool,
-    skip_native_string: bool,
-    skip_native_vec: bool,
+    mode: ReachMode,
 ) -> (HeapPlan, bool, bool) {
     let mut state = HeapReachState {
         table,
         funcs,
         native_bodies,
-        typed_heap_enabled,
-        skip_native_string,
-        skip_native_vec,
+        typed_heap_enabled: mode.typed_heap_enabled,
+        skip_native_string: mode.skip_native_string,
+        skip_native_vec: mode.skip_native_vec,
+        fat_str: mode.fat_str,
         bfs: TwoColorBfs::new(reach::root_seeds(table, &opts.roots, false)),
         raw_alloc_reachable: false,
         non_rc_raw_alloc_reachable: false,
@@ -1695,13 +1725,11 @@ fn vec_resize_is_ta(func: &Func, table: &TypeTable, args: &[ValueId]) -> bool {
         && native_vec_ta_kind(table, elem_ty).is_some()
 }
 
-fn jir_callees<'a>(
-    func: &Func,
-    interns: &'a Interns,
-    skip_typed_heap_hooks: bool,
-    skip_native_string: bool,
-    skip_native_vec: bool,
-) -> Vec<&'a str> {
+fn jir_callees<'a>(func: &Func, interns: &'a Interns, mode: ReachMode) -> Vec<&'a str> {
+    let skip_typed_heap_hooks = mode.typed_heap_enabled;
+    let skip_fast_str_hooks = mode.typed_heap_enabled && !mode.fat_str;
+    let skip_native_string = mode.skip_native_string;
+    let skip_native_vec = mode.skip_native_vec;
     let mut out = Vec::new();
     for block in &func.blocks {
         for op in &block.ops {
@@ -1712,13 +1740,12 @@ fn jir_callees<'a>(
                     semantic,
                     ..
                 } => {
-                    if skip_typed_heap_hooks
-                        && matches!(
-                            semantic,
-                            CallSemantic::Standard(op)
-                                if op.is_typed_heap() || op.is_fast_str_op()
-                        )
-                    {
+                    if matches!(
+                        semantic,
+                        CallSemantic::Standard(op)
+                            if (skip_typed_heap_hooks && op.is_typed_heap())
+                                || (skip_fast_str_hooks && op.is_fast_str_op())
+                    ) {
                         continue;
                     }
                     if skip_native_string
@@ -2897,6 +2924,7 @@ mod tests {
             all_adts_boxed: boxed.all_adts_boxed,
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
+            fat_str: false,
         };
         assert!(plan.needs_box_tracking(&interns.types, boxed_adt));
         assert!(!plan.needs_box_tracking(&interns.types, plain_adt));
@@ -3084,6 +3112,7 @@ mod tests {
             all_adts_boxed: boxed.all_adts_boxed,
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
+            fat_str: false,
         };
         assert!(
             !plan.needs_box_tracking(&interns.types, adt_ty),

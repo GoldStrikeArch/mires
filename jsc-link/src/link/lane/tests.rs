@@ -102,6 +102,7 @@ fn a_lowering_replaces_the_printed_text_and_the_map() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        false,
     )
     .expect("applied");
     assert_eq!(dcx.errors(), 0);
@@ -133,6 +134,7 @@ fn a_lowering_that_reaches_further_than_the_baseline_is_a_hard_error() {
         &defined(&["one$h1", "two$h2", "three$h3"]),
         // `three$h3` is defined but was never reached, so nothing will print it.
         &defined(&["one$h1", "two$h2"]),
+        false,
     );
     assert!(result.is_err());
     assert_eq!(dcx.errors(), 1);
@@ -152,7 +154,8 @@ fn a_lowering_that_misdeclares_its_own_refs_is_a_hard_error() {
         &mut one,
         lowered,
         &defined(&["one$h1", "two$h2"]),
-        &defined(&["one$h1", "two$h2"])
+        &defined(&["one$h1", "two$h2"]),
+        false,
     )
     .is_err());
     assert_eq!(dcx.errors(), 1);
@@ -172,6 +175,7 @@ fn a_lowering_may_reach_fewer_items_than_the_baseline() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2", "three$h3"]),
         &defined(&["one$h1", "two$h2", "three$h3"]),
+        false,
     )
     .expect("applied");
     assert_eq!(dcx.errors(), 0);
@@ -239,6 +243,7 @@ fn a_lowering_may_reach_an_item_the_walk_already_prepared() {
         lowering("one$h1", "__rt"),
         &defined(&["one$h1", "__rt"]),
         &defined(&["one$h1", "__rt"]),
+        false,
     )
     .expect("applied");
     assert_eq!(dcx.errors(), 0);
@@ -258,6 +263,7 @@ fn a_lowering_that_invents_a_namer_shaped_name_is_a_hard_error() {
         lowering("one$h1", "never$h0000000000000009"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        false,
     );
     assert!(result.is_err());
     assert_eq!(dcx.errors(), 1);
@@ -286,6 +292,7 @@ fn a_lowering_may_name_its_locals_its_own_way() {
         lowered,
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        false,
     )
     .expect("applied");
     assert_eq!(dcx.errors(), 0);
@@ -317,6 +324,7 @@ fn a_physicalized_local_is_not_a_namer_shaped_reference() {
         lowered,
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        false,
     )
     .expect("applied");
     assert_eq!(dcx.errors(), 0);
@@ -339,6 +347,7 @@ fn a_local_matching_an_unprepared_item_is_not_a_dependency() {
         lowered,
         &defined(&["one$h1", "two$h2", "log"]),
         &defined(&["one$h1", "two$h2"]),
+        false,
     )
     .expect("local is not an unprepared dependency");
     assert!(!one.refs.contains(&JsName::new("log".into())));
@@ -364,6 +373,7 @@ fn a_lowering_without_a_signature_keeps_the_baseline_one() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
+        false,
     )
     .expect("applied");
     assert_eq!(
@@ -1582,6 +1592,7 @@ fn o_group_prunes_invoke_after_inlining_noop_wrapper_and_in_post_repr_mode() {
         vtables: &vtables,
         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
         heap: &heap,
+        fat_str: false,
     };
     let names = vec![
         JsName::new("caller$h1".to_owned()),

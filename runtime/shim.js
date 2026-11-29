@@ -7012,6 +7012,17 @@ globalThis.__rt.bstr_str_in = (s) => {
   return globalThis.__rt.bstr_in(s);
 };
 
+// Fat-slice `&str` (`{ $b, $o, $l }`) host-boundary conversions (when selective
+// `&str` provenance analysis promotes `&str` to fat slices).
+globalThis.__rt.fstr_out = (s) => globalThis.__rt.bytes_str(s.$b, s.$o, s.$l);
+
+globalThis.__rt.fstr_str_in = (s) => {
+  if (typeof s !== "string") {
+    throw new TypeError(`expected a string for \`str\`, got ${typeof s}`);
+  }
+  return globalThis.__rt.str_bytes(s);
+};
+
 globalThis.__rt._bstr_has = Object.prototype.hasOwnProperty;
 
 globalThis.__rt._bstr_is_idx = (p) => {

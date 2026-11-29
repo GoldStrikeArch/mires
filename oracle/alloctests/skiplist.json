@@ -51,7 +51,6 @@
   "skipped_tests": {
     "slice::test_copy_from_slice_dst_longer": "0001-panic-without-formatting.patch strips core panic message formatting",
     "slice::test_copy_from_slice_dst_shorter": "0001-panic-without-formatting.patch strips core panic message formatting",
-    "str::const_str_ptr": "Const str pointer provenance assertion fails on JS target",
     "str::slice_index::assert_range_eq_can_fail_by_panic": "0001-panic-without-formatting.patch strips core panic message formatting",
     "str::slice_index::boundary::range_1::index_fail": "0001-panic-without-formatting.patch strips core panic message formatting",
     "str::slice_index::boundary::range_1::index_mut_fail": "0001-panic-without-formatting.patch strips core panic message formatting",

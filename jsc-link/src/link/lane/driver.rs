@@ -79,6 +79,7 @@ struct LaneIndexes<'a> {
     vtables: VtableIndex,
     byte_views: ByteViewPlan,
     heap: HeapPlan,
+    fat_str: bool,
 }
 
 impl<'a> LaneIndexes<'a> {
@@ -90,6 +91,7 @@ impl<'a> LaneIndexes<'a> {
             vtables: &self.vtables,
             byte_views: self.byte_views,
             heap: &self.heap,
+            fat_str: self.fat_str,
         }
     }
 
@@ -101,6 +103,7 @@ impl<'a> LaneIndexes<'a> {
             vtables: &self.vtables,
             byte_views: ByteViewPlan::default(),
             heap: default_heap,
+            fat_str: false,
         }
     }
 }
@@ -199,6 +202,7 @@ impl<'a> LaneDriver<'a> {
                 vtables,
                 byte_views: ByteViewPlan::default(),
                 heap: HeapPlan::default(),
+                fat_str: false,
             },
             original_names,
             names,
@@ -305,12 +309,20 @@ impl<'a> LaneDriver<'a> {
             }
         }
         let empty_native_bodies = BTreeMap::new();
+        let fat_str = crate::analysis::str_provenance::analyze_reachable(
+            self.table,
+            &pristine_funcs,
+            &empty_native_bodies,
+            &self.opts.roots,
+        );
+        self.indexes.fat_str = fat_str;
         let (byte_views, heap) = refresh_heap_analyses(
             self.table,
             &pristine_funcs,
             &empty_native_bodies,
             self.opts,
             &enum_plan,
+            fat_str,
         );
         self.indexes.byte_views = byte_views;
         self.indexes.heap = heap;
@@ -356,6 +368,7 @@ impl<'a> LaneDriver<'a> {
             &empty_native_bodies,
             self.opts,
             &stage_a.enum_plan,
+            self.indexes.fat_str,
         );
         self.indexes.byte_views = byte_views;
         self.indexes.heap = heap;
@@ -450,6 +463,7 @@ impl<'a> LaneDriver<'a> {
             &repr.bodies,
             self.opts,
             &stage_a.enum_plan,
+            self.indexes.fat_str,
         );
         if !repr.bodies.is_empty() {
             // `repr.bodies` were emitted against `pre_repr_native_string` / `pre_repr_native_vec`;
@@ -516,11 +530,12 @@ impl<'a> LaneDriver<'a> {
             })
             .collect();
         let mut plan = crate::profile::time("lane.B2.abi_flat", || {
-            crate::plan::abi_flat::plan_excluding(
+            crate::plan::abi_flat::plan_excluding_with_fat_str(
                 &stage_b1.planning_table,
                 &abi_funcs,
                 self.opts,
                 &abi_excluded,
+                self.indexes.fat_str,
             )
         });
         let abi_applied = self.opts.applies(OptimizerPass::Sroa);
@@ -605,7 +620,7 @@ impl<'a> LaneDriver<'a> {
             }
         }
         let mut bstr_const_items = Vec::new();
-        if crate::lower::bstr::enabled() {
+        if !self.indexes.fat_str && crate::lower::bstr::enabled() {
             for (name, item) in self.table.iter_mut() {
                 if item.kind == rcgjs_object::object::ItemKind::Const
                     && name.as_str().starts_with("loc$h")
@@ -819,6 +834,7 @@ impl<'a> LaneDriver<'a> {
             &stage_b1.repr.bodies,
             self.opts,
             &stage_a.enum_plan,
+            self.indexes.fat_str,
         );
         if !stage_b1.repr.bodies.is_empty() {
             heap.native_string_enabled &= stage_b1.pre_repr_native_string;
@@ -946,6 +962,7 @@ impl<'a> LaneDriver<'a> {
                 lowered,
                 &mut self.defined,
                 &mut self.live,
+                self.indexes.fat_str,
             );
             if let Some(names) = &synth.bigint_names {
                 for (item_name, result, _, _) in lowered.iter_mut() {
@@ -1081,7 +1098,14 @@ impl<'a> LaneDriver<'a> {
                     decline,
                     refs_equal: true,
                 },
-                Ok(lowered) => match apply(self.dcx, item, lowered, &self.defined, &self.live) {
+                Ok(lowered) => match apply(
+                    self.dcx,
+                    item,
+                    lowered,
+                    &self.defined,
+                    &self.live,
+                    self.indexes.fat_str,
+                ) {
                     Ok(applied) => {
                         if self.opts.applies(OptimizerPass::AstDce) {
                             host_args.final_emitted = stats.host_args.would_lower;
@@ -1175,6 +1199,7 @@ impl<'a> LaneDriver<'a> {
             added_items,
             byte_views: self.indexes.byte_views,
             native_vec_enabled: self.indexes.heap.native_vec_enabled,
+            fat_str: self.indexes.fat_str,
             heap: self.indexes.heap,
         }
     }
@@ -1261,11 +1286,18 @@ fn refresh_heap_analyses(
     native_bodies: &BTreeMap<JsName, NativeBody>,
     opts: &Opts,
     enum_plan: &EnumReprPlan,
+    fat_str: bool,
 ) -> (ByteViewPlan, HeapPlan) {
     let byte_views =
         crate::analysis::byte_views::analyze_reachable(table, funcs, native_bodies, &opts.roots);
-    let mut heap =
-        crate::analysis::heap::analyze_reachable(table, funcs, native_bodies, opts, byte_views);
+    let mut heap = crate::analysis::heap::analyze_reachable_with_fat_str(
+        table,
+        funcs,
+        native_bodies,
+        opts,
+        byte_views,
+        fat_str,
+    );
     heap.smi_u32_fields = if byte_views.raw_byte_derefs {
         BTreeSet::new()
     } else {
@@ -1286,6 +1318,7 @@ pub(super) struct Ctx<'a> {
     pub(super) vtables: &'a VtableIndex,
     pub(super) byte_views: ByteViewPlan,
     pub(super) heap: &'a HeapPlan,
+    pub(super) fat_str: bool,
 }
 
 /// The names the lane offers to the lowerer, sorted and deduplicated.
@@ -1366,6 +1399,7 @@ fn lower_input_with_retargets<'a>(
         byte_views: ctx.byte_views,
         heap: Some(ctx.heap),
         nested_clone: crate::lower::NestedClone::default(),
+        fat_str: ctx.fat_str,
     })
 }
 
@@ -1425,6 +1459,7 @@ impl<'a> PhysicalEvaluator<'a> {
             vtables: ctx.vtables,
             byte_views: ctx.byte_views,
             heap: ctx.heap,
+            fat_str: ctx.fat_str,
         }
     }
 
@@ -2029,7 +2064,7 @@ fn lower_all(
         bounds_facts: bounds_facts.as_ref(),
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = crate::lower::bstr::enabled()
+    let ascii = (!lcx.ctx.fat_str && crate::lower::bstr::enabled())
         .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
 
     let mut lowered = Vec::with_capacity(lcx.names.len());
@@ -2275,12 +2310,13 @@ pub(super) fn apply(
     mut lowered: LoweredItem,
     defined: &BTreeSet<JsName>,
     live: &BTreeSet<JsName>,
+    fat_str: bool,
 ) -> Result<Applied, Decline> {
     // `js-str=bytes`: the lowering spoke the hybrid's helpers; the installed item speaks the
     // byte-string ones (`lower/bstr.rs`).
     // A helper that became a property read (`str_len`) or nothing (`native_str_wf`) takes its
     // `__rt` mention with it, so the refs are the rewritten declaration's.
-    if crate::lower::bstr::enabled() {
+    if !fat_str && crate::lower::bstr::enabled() {
         crate::lower::bstr::rewrite(&mut lowered.decl);
         crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
         lowered.refs = refs_of(&lowered.decl, &item.name);

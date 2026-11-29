@@ -391,7 +391,7 @@ pub(super) fn closure_thunk_with(
     };
 
     let convert_params = || -> Res<Vec<Expr>> {
-        if !cx.bstr_enabled() || !convert_params_in {
+        if cx.str_host_mode().is_none() || !convert_params_in {
             return Ok(params.iter().cloned().map(jsast::id).collect());
         }
         params
@@ -408,7 +408,7 @@ pub(super) fn closure_thunk_with(
             .collect()
     };
     let convert_result = |call_expr: Expr| -> Res<Expr> {
-        if !cx.bstr_enabled() || !convert_result_out {
+        if cx.str_host_mode().is_none() || !convert_result_out {
             return Ok(call_expr);
         }
         match result_ty {
@@ -529,7 +529,7 @@ fn closure_item(
         .params
         .saturating_sub(usize::from(has_environment))
         .saturating_sub(usize::from(entry.caller_location));
-    if !cx.bstr_enabled() || (!convert_params_in && !convert_result_out) {
+    if cx.str_host_mode().is_none() || (!convert_params_in && !convert_result_out) {
         return Ok((entry.name.clone(), arity, Vec::new(), None, has_environment));
     }
     let mut result_ty = entry.result;
@@ -716,7 +716,7 @@ fn future_driver(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<
 /// UTF-8 encoded into its byte string, wherever it sits in the value (`bstr::host_convert`), or
 /// the lowering declines with the reason when it cannot be rebuilt exactly.
 fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
-    if cx.bstr_enabled() && crate::lower::bstr::reaches_str(cx.table, ty) {
+    if cx.str_host_mode().is_some() && crate::lower::bstr::reaches_str(cx.table, ty) {
         return crossing(cx, ty, value, crate::lower::bstr::Crossing::In);
     }
     Ok(match value::float_bits(cx.table, ty) {
@@ -725,11 +725,14 @@ fn boundary_value(cx: &JsCx<'_>, ty: TypeId, value: Expr) -> Res<Expr> {
     })
 }
 
-/// What the host is handed for the Rust value `arg`, spelled `value`. Under `js-str=bytes` every
-/// `str` it reaches — or a `String` the plan keeps as its host string — is decoded to the host
-/// text it encodes (`__rt.bstr_out`, `bstr::host_convert`); everything else crosses as it is.
+/// What the host is handed for the Rust value `arg`, spelled `value`. Under `js-str=bytes` or
+/// selective fat-slice `&str`, every `str` it reaches — or a `String` the plan keeps as its host
+/// string — is decoded to host UTF-16 text; everything else crosses as it is.
 fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
-    if !cx.bstr_enabled() || cx.is_known_ascii(arg) {
+    let Some(mode) = cx.str_host_mode() else {
+        return Ok(value);
+    };
+    if mode == crate::lower::bstr::StrHostMode::Bytes && cx.is_known_ascii(arg) {
         return Ok(value);
     }
     let carrier = cx
@@ -739,38 +742,44 @@ fn host_argument(cx: &JsCx<'_>, arg: ValueId, value: Expr) -> Res<Expr> {
         .map(|v| v.carrier)
         .unwrap_or(rcgjs_object::jir::repr::Carrier::Baseline);
     if carrier == rcgjs_object::jir::repr::Carrier::HostString {
-        return Ok(crate::lower::bstr::host_out(value));
+        return Ok(crate::lower::bstr::host_out_for(value, mode));
     }
     let ty = cx.ty_of(arg)?;
-    crate::lower::bstr::host_convert_carrier(
+    crate::lower::bstr::host_convert_carrier_for(
         cx.table,
         cx.interns,
         ty,
         carrier,
         value,
         crate::lower::bstr::Crossing::Out,
+        mode,
     )
     .map_err(|why| {
         decline(
             OpClass::Host,
-            format!("`js-str=bytes` cannot convert this value at the host boundary: {why}"),
+            format!("cannot convert `str` value at the host boundary: {why}"),
         )
     })
 }
 
-/// [`crate::lower::bstr::host_convert`] at a host crossing, its refusal a decline that names it.
+/// [`crate::lower::bstr::host_convert_for`] at a host crossing, its refusal a decline that names it.
 pub(super) fn crossing(
     cx: &JsCx<'_>,
     ty: TypeId,
     value: Expr,
     direction: crate::lower::bstr::Crossing,
 ) -> Res<Expr> {
-    crate::lower::bstr::host_convert(cx.table, cx.interns, ty, value, direction).map_err(|why| {
-        decline(
-            OpClass::Host,
-            format!("`js-str=bytes` cannot convert this value at the host boundary: {why}"),
-        )
-    })
+    let mode = cx
+        .str_host_mode()
+        .unwrap_or(crate::lower::bstr::StrHostMode::Bytes);
+    crate::lower::bstr::host_convert_for(cx.table, cx.interns, ty, value, direction, mode).map_err(
+        |why| {
+            decline(
+                OpClass::Host,
+                format!("cannot convert `str` value at the host boundary: {why}"),
+            )
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -803,9 +812,11 @@ fn js_block(cx: &JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr>
             jsast::call(jsast::arrow(params, jsast::raw_expr(block.text)), captures?)
         }
     };
-    // The block's value is host JavaScript: a `str` result is host text (`js-str=bytes`).
+    // The block's value is host JavaScript: a `str` result is host text (`js-str=bytes` / fat-str).
     match op.result {
-        Some(result) if cx.bstr_enabled() => boundary_value(cx, cx.ty_of(result)?, value),
+        Some(result) if cx.str_host_mode().is_some() => {
+            boundary_value(cx, cx.ty_of(result)?, value)
+        }
         _ => Ok(value),
     }
 }
@@ -1116,13 +1127,13 @@ fn map_marker(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Exp
         }
         let ty = cx.ty_of(*arg)?;
         map_key_class(cx, ty)?;
-        lowered.push(
-            if value::is_slot(cx.table, ty) && cx.unboxed_map_key_cell(*arg).is_none() {
-                ptr::slot_element(value)
-            } else {
-                value
-            },
-        );
+        lowered.push(if cx.fat_str && value::is_const_str_ptr(cx.table, ty) {
+            cx.bytes_to_str(value)
+        } else if value::is_slot(cx.table, ty) && cx.unboxed_map_key_cell(*arg).is_none() {
+            ptr::slot_element(value)
+        } else {
+            value
+        });
     }
     let mut iter = lowered.into_iter();
     Ok(match marker {
@@ -1150,7 +1161,18 @@ fn map_marker(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Exp
             let k = iter.next().unwrap();
             jsast::call(jsast::member(map, "delete"), vec![k])
         }
-        "keys" => jsast::rt_call("map_keys", vec![iter.next().unwrap()]),
+        "keys" => {
+            let call = jsast::rt_call("map_keys", vec![iter.next().unwrap()]);
+            if cx.fat_str {
+                if let Some(res_id) = op.result {
+                    let res_ty = cx.ty_of(res_id)?;
+                    if crate::lower::bstr::reaches_str(cx.table, res_ty) {
+                        return crossing(cx, res_ty, call, crate::lower::bstr::Crossing::In);
+                    }
+                }
+            }
+            call
+        }
         "values" => jsast::rt_call("map_values", vec![iter.next().unwrap()]),
         "try_get" | "try_getmut" => {
             let map = iter.next().unwrap();

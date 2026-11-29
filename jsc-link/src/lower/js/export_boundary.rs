@@ -58,6 +58,32 @@ pub struct BoundaryCx<'a> {
     pub interns: &'a Interns,
     pub heap: &'a HeapPlan,
     pub bstr: bool,
+    pub fat_str: bool,
+}
+
+impl BoundaryCx<'_> {
+    #[inline]
+    fn converts_str_refs(&self) -> bool {
+        self.bstr || self.fat_str
+    }
+
+    #[inline]
+    fn str_ref_in(&self, expr: Expr) -> Expr {
+        if self.fat_str {
+            jsast::rt_call("str_bytes", vec![expr])
+        } else {
+            jsast::rt_call("bstr_in", vec![expr])
+        }
+    }
+
+    #[inline]
+    fn str_ref_out(&self, expr: Expr) -> Expr {
+        if self.fat_str {
+            jsast::rt_call("fstr_out", vec![expr])
+        } else {
+            jsast::rt_call("bstr_out", vec![expr])
+        }
+    }
 }
 
 /// Cross-export pool of deduplicated, named JS↔Rust boundary marshaling helpers
@@ -104,7 +130,7 @@ impl MarshalPool {
         }
         let in_mode = ConvertMode {
             dir: Dir::JsToRust,
-            convert_str_refs: cx.bstr,
+            convert_str_refs: cx.converts_str_refs(),
         };
         for &arg_ty in &sig.arguments {
             self.record_type(cx, arg_ty, in_mode);
@@ -116,7 +142,7 @@ impl MarshalPool {
     pub fn record_return(&mut self, cx: &BoundaryCx<'_>, ret_ty: TypeId) {
         let out_mode = ConvertMode {
             dir: Dir::RustToJs,
-            convert_str_refs: cx.bstr,
+            convert_str_refs: cx.converts_str_refs(),
         };
         if let Some(res) = result_info(cx.table, cx.interns, ret_ty) {
             if !cx.table.is_zst(res.ok_ty) {
@@ -212,7 +238,7 @@ pub fn needs_js_export_wrapper(cx: &BoundaryCx<'_>, sig: &Signature) -> bool {
     if result_info(cx.table, cx.interns, sig.result).is_some() {
         return true;
     }
-    let convert_str_refs = cx.bstr;
+    let convert_str_refs = cx.converts_str_refs();
     let arg_needs = sig.arguments.iter().any(|&arg_ty| {
         needs_conversion(
             cx,
@@ -1572,7 +1598,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             cx,
             pool,
             next_id: 0,
-            convert_str_refs: cx.bstr,
+            convert_str_refs: cx.converts_str_refs(),
         }
     }
 
@@ -1581,7 +1607,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             cx,
             pool,
             next_id: 0,
-            convert_str_refs: cx.bstr,
+            convert_str_refs: cx.converts_str_refs(),
         }
     }
 
@@ -1758,9 +1784,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
                     }
                     expr
                 }
-                Some(PointerForm::Str) if self.convert_str_refs => {
-                    jsast::rt_call("bstr_in", vec![expr])
-                }
+                Some(PointerForm::Str) if self.convert_str_refs => self.cx.str_ref_in(expr),
                 Some(PointerForm::Thin) => self.js_to_rust(expr, *pointee),
                 _ => expr,
             },
@@ -1880,9 +1904,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
                     }
                     expr
                 }
-                Some(PointerForm::Str) if self.convert_str_refs => {
-                    jsast::rt_call("bstr_out", vec![expr])
-                }
+                Some(PointerForm::Str) if self.convert_str_refs => self.cx.str_ref_out(expr),
                 Some(PointerForm::Thin) => self.rust_to_js(expr, *pointee),
                 _ => expr,
             },
@@ -2603,8 +2625,9 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
 
     fn map_entries_js_to_rust(&mut self, expr: Expr, info: &MapEntriesInfo) -> Expr {
         let string_key = is_string_key_ty(self.cx.table, info.key_ty);
-        let key_is_bstr_str =
-            self.cx.bstr && !self.convert_str_refs && is_str_ref_ty(self.cx.table, info.key_ty);
+        let key_is_bstr_str = self.cx.converts_str_refs()
+            && !self.convert_str_refs
+            && is_str_ref_ty(self.cx.table, info.key_ty);
         let entries_expr = self.bind_once(expr, "m", |_, v| {
             let is_map = jsast::method_call(
                 jsast::member(jsast::id("Map"), "prototype"),
@@ -2629,7 +2652,9 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         let entries_expr = if key_is_bstr_str {
             let p_name = self.fresh("p");
             let p_id = jsast::id(p_name.clone());
-            let k_conv = jsast::rt_call("bstr_in", vec![jsast::index(p_id.clone(), jsast::num(0))]);
+            let k_conv = self
+                .cx
+                .str_ref_in(jsast::index(p_id.clone(), jsast::num(0)));
             let pair = jsast::array(vec![k_conv, jsast::index(p_id, jsast::num(1))]);
             jsast::method_call(entries_expr, "map", vec![jsast::arrow(vec![p_name], pair)])
         } else {
@@ -2671,7 +2696,8 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
 
     fn map_entries_rust_to_js(&mut self, expr: Expr, info: &MapEntriesInfo) -> Expr {
         let string_key = is_string_key_ty(self.cx.table, info.key_ty);
-        let key_is_bstr_str = self.cx.bstr && is_str_ref_ty(self.cx.table, info.key_ty);
+        let key_is_bstr_str =
+            self.cx.converts_str_refs() && is_str_ref_ty(self.cx.table, info.key_ty);
         let key_is_zst = self.cx.table.is_zst(info.key_ty);
         let val_is_zst = self.cx.table.is_zst(info.val_ty);
         let pair_is_zst = self.cx.table.is_zst(info.pair_ty);
@@ -2773,7 +2799,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         let js_key = if key_is_zst {
             jsast::undefined()
         } else if key_is_bstr_str {
-            jsast::rt_call("bstr_out", vec![raw_key])
+            self.cx.str_ref_out(raw_key)
         } else {
             self.rust_to_js(raw_key, info.key_ty)
         };
@@ -2805,8 +2831,9 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     fn set_entries_js_to_rust(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
-        let elem_is_bstr_str =
-            self.cx.bstr && !self.convert_str_refs && is_str_ref_ty(self.cx.table, info.elem_ty);
+        let elem_is_bstr_str = self.cx.converts_str_refs()
+            && !self.convert_str_refs
+            && is_str_ref_ty(self.cx.table, info.elem_ty);
         let items_expr = self.bind_once(expr, "s", |_, v| {
             let is_nullish = jsast::binary(BinOp::Eq, v.clone(), jsast::null());
             jsast::cond(
@@ -2821,10 +2848,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             jsast::method_call(
                 items_expr,
                 "map",
-                vec![jsast::arrow(
-                    vec![e_name],
-                    jsast::rt_call("bstr_in", vec![e_id]),
-                )],
+                vec![jsast::arrow(vec![e_name], self.cx.str_ref_in(e_id))],
             )
         } else {
             items_expr
@@ -2833,7 +2857,8 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     fn set_entries_rust_to_js(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
-        let elem_is_bstr_str = self.cx.bstr && is_str_ref_ty(self.cx.table, info.elem_ty);
+        let elem_is_bstr_str =
+            self.cx.converts_str_refs() && is_str_ref_ty(self.cx.table, info.elem_ty);
         let elem_is_zst = self.cx.table.is_zst(info.elem_ty);
         let native = self.cx.heap.native_vec_enabled && info.is_global;
 
@@ -2903,7 +2928,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         };
         let raw_elem = jsast::index(b_id, idx_expr);
         let js_elem = if elem_is_bstr_str {
-            jsast::rt_call("bstr_out", vec![raw_elem])
+            self.cx.str_ref_out(raw_elem)
         } else {
             self.rust_to_js(raw_elem, info.elem_ty)
         };
@@ -2924,7 +2949,8 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
 
     fn std_hashmap_rust_to_js(&mut self, expr: Expr, info: &StdHashMapInfo) -> Expr {
         let string_key = is_string_key_ty(self.cx.table, info.key_ty);
-        let key_is_bstr_str = self.cx.bstr && is_str_ref_ty(self.cx.table, info.key_ty);
+        let key_is_bstr_str =
+            self.cx.converts_str_refs() && is_str_ref_ty(self.cx.table, info.key_ty);
         let native = self.cx.heap.native_vec_enabled && info.slots_is_global;
 
         let m_name = self.fresh("hm");
@@ -3015,7 +3041,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
                 s_id,
             );
             let js_key = if key_is_bstr_str {
-                jsast::rt_call("bstr_out", vec![raw_key])
+                self.cx.str_ref_out(raw_key)
             } else {
                 self.rust_to_js(raw_key, info.key_ty)
             };
@@ -3052,7 +3078,8 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     fn std_hashset_rust_to_js(&mut self, expr: Expr, info: &StdHashSetInfo) -> Expr {
         let map = &info.map;
         let key_is_zst = self.cx.table.is_zst(map.key_ty);
-        let key_is_bstr_str = self.cx.bstr && is_str_ref_ty(self.cx.table, map.key_ty);
+        let key_is_bstr_str =
+            self.cx.converts_str_refs() && is_str_ref_ty(self.cx.table, map.key_ty);
         let native = self.cx.heap.native_vec_enabled && map.slots_is_global;
 
         let hs_name = self.fresh("hs");
@@ -3131,7 +3158,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             let js_key = if key_is_zst {
                 jsast::undefined()
             } else if key_is_bstr_str {
-                jsast::rt_call("bstr_out", vec![raw_key])
+                self.cx.str_ref_out(raw_key)
             } else {
                 self.rust_to_js(raw_key, map.key_ty)
             };
@@ -5282,6 +5309,7 @@ mod tests {
             interns: &tt.interns,
             heap: &heap,
             bstr: false,
+            fat_str: false,
         };
         for ty in [unit, b, i32_ty, js_val, str_ref, point] {
             assert!(!needs_js_to_rust(&cx, ty));
@@ -5320,6 +5348,7 @@ mod tests {
             interns: &tt.interns,
             heap: &heap,
             bstr: false,
+            fat_str: false,
         };
 
         // Tagged Option<i32>: JS undefined/null <-> { TAG: "None" }, 42 <-> { TAG: "Some", _0: 42 }
@@ -5400,6 +5429,7 @@ mod tests {
             interns: &tt.interns,
             heap: &heap,
             bstr: true,
+            fat_str: false,
         };
 
         let func = dummy_func(vec![bool_ty, str_ty], res_ty);
@@ -5495,6 +5525,7 @@ mod tests {
                 interns: &tt.interns,
                 heap: &heap,
                 bstr,
+                fat_str: false,
             };
             let func = dummy_func(vec![str_ty], str_ty);
             let mut body = vec![jsast::ret(jsast::id("s"))];
@@ -5516,6 +5547,7 @@ mod tests {
             interns: &tt.interns,
             heap: &raw_heap,
             bstr: false,
+            fat_str: false,
         };
         let f_drop = dummy_func(vec![str_ty], unit);
         let mut b_drop = vec![
@@ -5571,6 +5603,7 @@ mod tests {
                 interns: &tt.interns,
                 heap,
                 bstr,
+                fat_str: false,
             };
             let func = dummy_func(vec![ty], ty);
             let mut body = vec![jsast::ret(jsast::id("v"))];
@@ -5590,6 +5623,7 @@ mod tests {
             interns: &tt.interns,
             heap: &native_heap,
             bstr: false,
+            fat_str: false,
         };
         let f_slice = dummy_func(vec![slice_i32], i32_ty);
         let mut b_slice = vec![jsast::ret(jsast::binary(
@@ -5638,6 +5672,7 @@ mod tests {
             interns: &tt.interns,
             heap: &heap,
             bstr: false,
+            fat_str: false,
         };
         assert!(needs_js_to_rust(&cx, opts_struct));
         assert!(needs_rust_to_js(&cx, opts_struct));
@@ -5802,6 +5837,7 @@ mod tests {
             interns: &tt.interns,
             heap: &heap,
             bstr: true,
+            fat_str: false,
         };
 
         let f_struct_err = dummy_func(vec![bool_ty, err_struct], res_struct_err);
@@ -5931,6 +5967,7 @@ mod tests {
             interns: &tt.interns,
             heap: &heap,
             bstr: true,
+            fat_str: false,
         };
 
         // TypedPromise and raw *mut T are identity at the JS export boundary.
@@ -6027,12 +6064,14 @@ mod tests {
             interns: &tt.interns,
             heap: &native_heap,
             bstr: true,
+            fat_str: false,
         };
         let cx_raw = BoundaryCx {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &raw_heap,
             bstr: false,
+            fat_str: false,
         };
 
         assert!(needs_js_to_rust(&cx_native, entries_str_i32));
@@ -6327,6 +6366,7 @@ mod tests {
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
             final_lowering: true,
         };
         let lowered = crate::lower::lower_item(&input).expect("JsExportOut lowers cleanly");
@@ -6377,12 +6417,14 @@ mod tests {
             interns: &tt.interns,
             heap: &heap_default,
             bstr: false,
+            fat_str: false,
         };
         let cx_bstr = BoundaryCx {
             table: &tt.interns.types,
             interns: &tt.interns,
             heap: &heap_native,
             bstr: true,
+            fat_str: false,
         };
 
         // Identity-only signature under UTF-16 emits zero wrapper (None).
@@ -6599,6 +6641,7 @@ mod tests {
                 interns: &tt.interns,
                 heap: &heap,
                 bstr: typed_heap,
+                fat_str: false,
             };
             let mut pool = MarshalPool::new();
             pool.record_signature(&cx, &sig);
@@ -6714,6 +6757,7 @@ mod tests {
             interns: &tt.interns,
             heap: &heap_native,
             bstr: true,
+            fat_str: false,
         };
 
         let set_str_sig = Signature {
@@ -6825,6 +6869,7 @@ mod tests {
             interns: &tt.interns,
             heap: &heap,
             bstr: true,
+            fat_str: false,
         };
         let sig = Signature {
             arguments: vec![user],

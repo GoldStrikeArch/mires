@@ -446,7 +446,7 @@ impl Intrinsic<'_, '_> {
             // a mutable `&mut str` / `*mut str` is a `{ buf, off, len }` byte slice whose size is
             // `.len`.
             Some(TypeKind::Str) => Ok(Outcome::Value(if size {
-                if value::is_mut_str_ptr(table, self.arg_ty(0)?) {
+                if self.cx.is_fat_str_ptr(self.arg_ty(0)?) {
                     self.cx.slice_len(self.arg(0)?)
                 } else {
                     self.cx.str_len(self.arg(0)?)
@@ -2146,7 +2146,7 @@ impl Intrinsic<'_, '_> {
         }
         Ok(Outcome::Value(self.cx.build_fat(
             pointee,
-            value::is_mut_str_ptr(self.cx.table, pointer_ty),
+            self.cx.is_fat_str_ptr(pointer_ty),
             Some(self.arg_ty(0)?),
             self.arg(0)?,
             self.arg(1)?,
@@ -2440,15 +2440,7 @@ fn unwrap_safe_slot(expr: &Expr) -> Option<(Expr, Expr)> {
 
 /// Whether a type has no values at all, as far as this schema can tell.
 fn is_uninhabited(cx: &JsCx<'_>, ty: TypeId) -> bool {
-    match value::kind(cx.table, cx.table.peeled(ty)) {
-        Some(TypeKind::Never) => true,
-        Some(TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
-            ..
-        }) => variants.is_empty(),
-        _ => false,
-    }
+    value::is_uninhabited(cx.table, ty)
 }
 
 /// An integer type, reduced to what the arms above need to know about it.
@@ -2652,6 +2644,7 @@ mod tests {
             all_adts_boxed: false,
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
+            fat_str: false,
         };
 
         let lower = |func: &Func| -> String {
@@ -2717,6 +2710,7 @@ mod tests {
                 },
                 heap: Some(&heap),
                 nested_clone: NestedClone::default(),
+                fat_str: false,
             };
             jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
         };

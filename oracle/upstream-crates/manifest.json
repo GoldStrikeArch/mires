@@ -364,14 +364,7 @@
         "multiline"
       ],
       "notes": "Lib tests require proptest/doc-comment; expression_ast requires nom_language; overflow is 64-bit-only.",
-      "skippedTests": {
-        "json_whitespace": "Known &str subslice pointer subtraction limit (nom::Offset::offset computes sub.as_ptr() - base.as_ptr())."
-      },
-      "releaseSkippedTests": {
-        "test_escaped": "Release-mode compiler bug: &str constant/subslice pointer identity breaks under -C opt-level=3 (nom::Offset::offset panics 'failed to slice string').",
-        "json_array": "Release-mode compiler bug: &str constant/subslice pointer identity breaks under -C opt-level=3 (nom::Offset::offset panics 'failed to slice string').",
-        "json_object": "Release-mode compiler bug: &str constant/subslice pointer identity breaks under -C opt-level=3 (nom::Offset::offset panics 'failed to slice string')."
-      }
+      "skippedTests": {}
     },
     {
       "name": "num-bigint",
@@ -472,20 +465,6 @@
       "tests": ["calculator", "depth_limit", "json"],
       "skippedTests": {
         "iterators::pairs_builder::tests::tag_without_rule_panics": "Formatted #[should_panic(expected = \"before any rule\")] stripped by 0001-panic-without-formatting.patch."
-      },
-      "releaseSkippedTests": {
-        "error::tests::display_custom_span_": "Release-mode compiler bug: &str literal pointer identity (ptr::eq(start.input, end.input)) breaks under -C opt-level=3.",
-        "iterators::pairs_builder::tests::tokens_round_trip": "Release-mode compiler bug: &str literal pointer identity (ptr::eq(self.input, other.input)) breaks under -C opt-level=3.",
-        "iterators::tokens::tests::double_ended_iter_for_tokens": "Release-mode compiler bug: &str literal pointer identity (ptr::eq(self.input, other.input)) breaks under -C opt-level=3.",
-        "parser_state::test::call_limit_boundary": "Release-mode compiler bug: &str literal pointer identity breaks in Span::new under -C opt-level=3.",
-        "parser_state::test::call_limit_preserves_combinator_charges": "Release-mode compiler bug: &str literal pointer identity breaks in Span::new under -C opt-level=3.",
-        "position::tests::cmp": "Release-mode compiler bug: &str literal pointer identity (ptr::eq(self.input, other.input)) breaks in Position::cmp under -C opt-level=3.",
-        "span::tests::lines_ending_on_line_break": "Release-mode compiler bug: &str literal pointer identity breaks in Span::eq under -C opt-level=3.",
-        "span::tests::lines_of_empty_span": "Release-mode compiler bug: &str literal pointer identity breaks in Span::eq under -C opt-level=3.",
-        "span::tests::lines_span": "Release-mode compiler bug: &str literal pointer identity breaks in Span::eq under -C opt-level=3.",
-        "span::tests::merge_contiguous": "Release-mode compiler bug: &str literal pointer identity breaks in Span::merge under -C opt-level=3.",
-        "span::tests::merge_overlapping": "Release-mode compiler bug: &str literal pointer identity breaks in Span::merge under -C opt-level=3.",
-        "span::tests::split": "Release-mode compiler bug: &str literal pointer identity breaks in Span::split under -C opt-level=3."
       }
     },
     {
@@ -724,17 +703,28 @@
       "tier": "full",
       "lib": true,
       "tests": [],
-      "skippedTests": {
-        "compiler::test::test_mismatched_blocks": "Known &str subslice pointer subtraction limit (tinytemplate error::get_offset computes target.as_ptr() as isize - source.as_ptr() as isize)."
-      },
-      "releaseSkippedTests": {
-        "compiler::test::test_diallows_unknown_block_type": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
-        "compiler::test::test_disallows_invalid_keywords": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
-        "compiler::test::test_parse_error_line_column_num": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
-        "compiler::test::test_parse_error_on_unclosed_if": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
-        "compiler::test::test_unclosed_tags": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev).",
-        "template::test::test_unknown": "Release-mode compiler bug: &str subslice pointer offset (get_offset) breaks under -C opt-level=3 (passes in dev)."
-      }
+      "skippedTests": {}
+    },
+    {
+      "name": "toml",
+      "version": "1.2.3+spec-1.1.0",
+      "category": "parsing",
+      "tier": "full",
+      "lib": true,
+      "tests": [],
+      "dropDevDeps": [
+        "itertools",
+        "serde",
+        "serde-untagged",
+        "serde_json",
+        "snapbox",
+        "toml-test-data",
+        "toml-test-harness",
+        "walkdir"
+      ],
+      "dropOptDeps": ["anstream", "anstyle", "foldhash"],
+      "notes": "Upstream crates.io tarball excludes integration tests (snapbox/toml-test-harness); lib contains 8 pure-Rust unit tests (comprehensive serde/span/roundtrip coverage lives in oracle/crates/tests/toml.rs).",
+      "skippedTests": {}
     },
     {
       "name": "typenum",

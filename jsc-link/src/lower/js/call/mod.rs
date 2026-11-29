@@ -295,7 +295,7 @@ impl JsCx<'_> {
                     | StandardOperation::BstrEndsWith
                     | StandardOperation::BstrContains
             );
-        if operation.is_fast_str_op() && (release_speed || exact_str_pred) {
+        if !self.fat_str && operation.is_fast_str_op() && (release_speed || exact_str_pred) {
             if let Some(lowered) = self.lower_fast_str_call(op, *operation, args)? {
                 return Ok(Some(lowered));
             }
@@ -557,9 +557,9 @@ impl JsCx<'_> {
         // An `extern "C"` item is the host's (`__rt.<symbol>`): under `js-str=bytes` every `str`
         // an argument reaches is decoded to the host text it encodes and every `str` the result
         // reaches is encoded into the byte string Rust holds (`lower/bstr.rs`).
-        if self.bstr_enabled() {
+        if let Some(mode) = self.str_host_mode() {
             for (argument, arg) in arguments.iter_mut().zip(args.iter()) {
-                if self.is_known_ascii(*arg) {
+                if mode == crate::lower::bstr::StrHostMode::Bytes && self.is_known_ascii(*arg) {
                     continue;
                 }
                 *argument = host::crossing(
@@ -572,7 +572,7 @@ impl JsCx<'_> {
         }
         let call = jsast::rt_call(self.link_name(member)?, arguments);
         match op.result {
-            Some(result) if self.bstr_enabled() => Ok(Lowered::value(host::crossing(
+            Some(result) if self.str_host_mode().is_some() => Ok(Lowered::value(host::crossing(
                 self,
                 self.ty_of(result)?,
                 call,

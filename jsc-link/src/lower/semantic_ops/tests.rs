@@ -566,6 +566,8 @@ fn box_drop_preserves_pointee_glue_without_allocator_machinery() {
         interns: &interns,
         element_glue: None,
         native_string_enabled: false,
+        native_vec_enabled: false,
+        fat_str: false,
     };
     let plain_rewrite = rewrite(&plain, &[Carrier::NativeBox]).expect("plain Box drop lowers");
     assert_eq!(plain_rewrite.operation, StandardOperation::BoxDrop);
@@ -590,6 +592,8 @@ fn box_drop_preserves_pointee_glue_without_allocator_machinery() {
         interns: &interns,
         element_glue: Some(&glue),
         native_string_enabled: false,
+        native_vec_enabled: false,
+        fat_str: false,
     };
     let rewrite = rewrite(&droppy, &[Carrier::NativeBox]).expect("structural Box drop lowers");
     assert_eq!(
@@ -621,6 +625,8 @@ fn box_drop_requires_proven_structural_pointee_glue() {
         interns: &interns,
         element_glue: None,
         native_string_enabled: false,
+        native_vec_enabled: false,
+        fat_str: false,
     };
     assert_eq!(
         rewrite(&droppy, &[Carrier::NativeBox]).err(),
@@ -636,6 +642,8 @@ fn box_drop_requires_proven_structural_pointee_glue() {
         interns: &interns,
         element_glue: None,
         native_string_enabled: false,
+        native_vec_enabled: false,
+        fat_str: false,
     };
     assert_eq!(
         rewrite(&own, &[Carrier::NativeBox]).err(),
@@ -1363,6 +1371,7 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: Some(&heap),
             nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
         };
         let lowered = lower_func(&input, func)
             .unwrap_or_else(|d| panic!("universal fmt_kernel declined `{name}`: {d}"));

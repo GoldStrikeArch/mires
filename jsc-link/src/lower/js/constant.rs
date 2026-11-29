@@ -52,7 +52,25 @@ impl<'a> JsCx<'a> {
     /// Under `js-str=bytes` the literal is the byte string of `text` (`lower/bstr.rs`). The shared
     /// `const` the producer hoisted holds the UTF-16 text, which is the same string only when the
     /// text is ASCII, so a non-ASCII literal is spelled inline.
+    /// A deduplicated module-level `{ $b, $o, $l }` fat-slice `&'static str` constant used when
+    /// selective `&str` provenance analysis promotes `&str` to fat slices.
+    pub fn fat_str_literal(&self, text: &str) -> Expr {
+        let init = jsast::rt_call("str_bytes", vec![jsast::string(text)]);
+        if self.items.is_empty() {
+            return init;
+        }
+        let name = hoisted_name("$fs", text);
+        self.hoisted_consts
+            .borrow_mut()
+            .entry(rcgjs_object::item::JsName::new(name.clone()))
+            .or_insert(init);
+        jsast::id(name)
+    }
+
     pub fn string_literal(&self, text: &str) -> Expr {
+        if self.fat_str {
+            return self.fat_str_literal(text);
+        }
         let bytes = self.bstr_enabled();
         if text.len() >= HOIST_STRING_BYTES {
             let name = hoisted_name("s", text);
@@ -135,6 +153,19 @@ impl<'a> JsCx<'a> {
                         .map(|&b| jsast::num(b as f64))
                         .collect();
                     Ok(jsast::array(bytes))
+                } else if value::is_mutable_ptr(table, ty) {
+                    let bytes = text
+                        .as_bytes()
+                        .iter()
+                        .map(|&b| jsast::num(b as f64))
+                        .collect();
+                    Ok(ptr::fat_slice(
+                        jsast::array(bytes),
+                        jsast::num(0),
+                        jsast::num(text.len() as f64),
+                    ))
+                } else if self.fat_str {
+                    Ok(self.fat_str_literal(text))
                 } else if value::is_mut_str_ptr(table, ty) {
                     let bytes = text
                         .as_bytes()
@@ -600,7 +631,20 @@ impl<'a> JsCx<'a> {
         match inner {
             ConstTree::Str(id) if value::is_str(table, pointee) => {
                 let text = self.interns.str(*id).unwrap_or("");
-                if value::is_mut_str_ptr(table, ty) {
+                if value::is_mutable_ptr(table, ty) {
+                    let bytes = text
+                        .as_bytes()
+                        .iter()
+                        .map(|&b| jsast::num(b as f64))
+                        .collect();
+                    Ok(ptr::fat_slice(
+                        jsast::array(bytes),
+                        jsast::num(0),
+                        jsast::num(text.len() as f64),
+                    ))
+                } else if self.fat_str {
+                    Ok(self.fat_str_literal(text))
+                } else if value::is_mut_str_ptr(table, ty) {
                     let bytes = text
                         .as_bytes()
                         .iter()
@@ -634,7 +678,26 @@ impl<'a> JsCx<'a> {
             _ => {
                 let value = self.const_expr_at(inner, pointee, depth + 1)?;
                 if table.is_indirect(pointee) {
-                    let value = self.maybe_hoist_const_ref(inner, ty, value);
+                    let value = if let (
+                        ConstTree::Aggregate(elements),
+                        Some(TypeKind::Array { element, .. }),
+                    ) = (inner, value::kind(table, table.peeled(pointee)))
+                    {
+                        let is_immut = matches!(
+                            value::kind(table, table.peeled(ty)),
+                            Some(
+                                TypeKind::Reference { mutable: false, .. }
+                                    | TypeKind::RawPointer { mutable: false, .. }
+                            )
+                        );
+                        if is_immut && !elements.is_empty() && !table.is_indirect(*element) {
+                            self.maybe_hoist_memory_slot(elements, *element, value)
+                        } else {
+                            self.maybe_hoist_const_ref(inner, ty, value)
+                        }
+                    } else {
+                        self.maybe_hoist_const_ref(inner, ty, value)
+                    };
                     Ok(self.boxed_if_raw(ty, pointee, value))
                 } else {
                     // A reference to a primitive is a slot into a single-element array. Hoisting
@@ -1097,7 +1160,8 @@ impl<'a> JsCx<'a> {
         // (`mini_core`) holds UTF-16 text and only matches when ASCII.
         let bytes = self.bstr_enabled();
         let (file_key, file_is_mut_str, line_key, col_key) = self.location_field_keys()?;
-        if (!bytes || file_is_mut_str || file.is_ascii())
+        if (!self.fat_str || file_is_mut_str)
+            && (!bytes || file_is_mut_str || file.is_ascii())
             && self.summary.deps.iter().any(|dep| dep == &hoisted)
         {
             return Ok(jsast::id(hoisted));
@@ -1107,7 +1171,9 @@ impl<'a> JsCx<'a> {
         } else {
             file
         };
-        let file_expr = if file_is_mut_str {
+        let file_expr = if self.fat_str {
+            self.fat_str_literal(&file)
+        } else if file_is_mut_str {
             self.str_to_bytes(jsast::string(file))
         } else {
             jsast::string(file)

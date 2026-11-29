@@ -140,6 +140,9 @@ pub struct LowerInput<'a> {
     pub heap: Option<&'a crate::analysis::heap::HeapPlan>,
     /// Per-function nested native carrier clone guard (`value::clone_expr_with`).
     pub nested_clone: NestedClone,
+    /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
+    /// slices (`analysis::str_provenance`).
+    pub fat_str: bool,
 }
 
 /// One lowered item, as an AST plus what the printer needs around it.

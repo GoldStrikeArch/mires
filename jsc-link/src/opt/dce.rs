@@ -2283,20 +2283,9 @@ fn static_discriminant(table: &TypeTable, ty: TypeId) -> Option<i128> {
     )
 }
 
-/// Whether a type is uninhabited (`!` or an enum with no variants), shallowly.
+/// Whether a type is uninhabited (`!`, a 0-variant enum, or an aggregate containing one).
 fn uninhabited(table: &TypeTable, ty: TypeId) -> bool {
-    match table
-        .get(table.peeled(ty))
-        .map(|descriptor| &descriptor.kind)
-    {
-        Some(TypeKind::Never) => true,
-        Some(TypeKind::Adt {
-            form: NominalForm::Enum,
-            variants,
-            ..
-        }) => variants.is_empty(),
-        _ => false,
-    }
+    crate::lower::js::value::is_uninhabited(table, ty)
 }
 
 /// Discriminant jump-threading: a block that immediately switches on the discriminant of its own

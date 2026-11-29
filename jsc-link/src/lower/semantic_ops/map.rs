@@ -157,13 +157,40 @@ enum KeyLowering {
     Direct,
     /// Argument is a `{ buf, off }` slot reference to a primitive or `&str` (`$native1.buf[$native1.off]`).
     SlotDeref,
+    /// Argument is a fat-slice `&str` (`{ $b, $o, $l }`) decoded via `__rt.bytes_str`.
+    FatStrRef,
     /// Argument is a universal native `{ s, cap }` `String` or `&String` (`$native1.s`).
     NativeString,
+    /// Argument is a `String` wrapping a universal flat `NativeVec<u8>` (`$native1.<vec>.buf/len`).
+    NativeVecString(String),
     /// Argument is a baseline `Vec<u8>` `String` or `&String`.
     BaselineString(BaselineStringLayout),
 }
 
-fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<KeyKind> {
+fn native_vec_string_field(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<String> {
+    let desc = table.get(ty)?;
+    if desc.meta.candidate != RepresentationCandidate::String
+        || desc.meta.allocator != AllocatorIdentity::Global
+    {
+        return None;
+    }
+    let (vec_key, vec_ty) = single_real_field(table, interns, ty)?;
+    let vector = table.get(vec_ty)?;
+    let element_is_byte = match &vector.kind {
+        TypeKind::Adt { args, .. } => args.first().is_some_and(|e| table.byte_element(*e)),
+        _ => false,
+    };
+    if vector.meta.candidate == RepresentationCandidate::Vec
+        && vector.meta.allocator == AllocatorIdentity::Global
+        && element_is_byte
+    {
+        Some(vec_key)
+    } else {
+        None
+    }
+}
+
+fn classify_key(table: &TypeTable, desc: &TypeDescriptor, fat_str: bool) -> Option<KeyKind> {
     if !desc.layout.sized || desc.layout.zst {
         return None;
     }
@@ -173,9 +200,10 @@ fn classify_key(table: &TypeTable, desc: &TypeDescriptor) -> Option<KeyKind> {
         TypeKind::Reference {
             pointee,
             mutable: false,
-        } if table
-            .get(table.peeled(pointee))
-            .is_some_and(|p| p.kind == TypeKind::Str) =>
+        } if !fat_str
+            && table
+                .get(table.peeled(pointee))
+                .is_some_and(|p| p.kind == TypeKind::Str) =>
         {
             Some(KeyKind::StrRef)
         }
@@ -239,7 +267,7 @@ fn map_kv<'a>(
         return Err(SemanticDecline::UnknownElementLayout);
     };
     let k_desc = type_get(cx.table, cx.table.peeled(k_ty))?;
-    if classify_key(cx.table, k_desc).is_none() {
+    if classify_key(cx.table, k_desc, cx.fat_str).is_none() {
         return Err(SemanticDecline::WrongArgumentType(1));
     }
     let v_desc = type_get(cx.table, cx.table.peeled(v_ty))?;
@@ -265,11 +293,15 @@ fn owned_key_lowering(
     if arg_ty != k_desc.id {
         return Err(SemanticDecline::WrongArgumentType(1));
     }
-    match classify_key(cx.table, k_desc) {
+    match classify_key(cx.table, k_desc, cx.fat_str) {
         Some(KeyKind::Primitive | KeyKind::StrRef) => Ok(KeyLowering::Direct),
         Some(KeyKind::OwnedString) => {
             if cx.native_string_enabled {
                 Ok(KeyLowering::NativeString)
+            } else if cx.native_vec_enabled {
+                let vec_key = native_vec_string_field(cx.table, cx.interns, k_desc.id)
+                    .ok_or(SemanticDecline::UnknownLayout)?;
+                Ok(KeyLowering::NativeVecString(vec_key))
             } else {
                 let layout = BaselineStringLayout::of(cx.table, cx.interns, k_desc.id)
                     .ok_or(SemanticDecline::UnknownLayout)?;
@@ -296,7 +328,7 @@ fn lookup_key_lowering(
     };
     let q_ty = cx.table.peeled(pointee);
     let q_desc = type_get(cx.table, q_ty)?;
-    match classify_key(cx.table, k_desc) {
+    match classify_key(cx.table, k_desc, cx.fat_str) {
         Some(KeyKind::Primitive) => {
             if q_ty != k_desc.id {
                 return Err(SemanticDecline::WrongArgumentType(1));
@@ -318,10 +350,18 @@ fn lookup_key_lowering(
         }
         Some(KeyKind::OwnedString) => {
             if q_desc.kind == TypeKind::Str {
-                Ok(KeyLowering::Direct)
+                if cx.fat_str {
+                    Ok(KeyLowering::FatStrRef)
+                } else {
+                    Ok(KeyLowering::Direct)
+                }
             } else if q_ty == k_desc.id {
                 if cx.native_string_enabled {
                     Ok(KeyLowering::NativeString)
+                } else if cx.native_vec_enabled {
+                    let vec_key = native_vec_string_field(cx.table, cx.interns, k_desc.id)
+                        .ok_or(SemanticDecline::UnknownLayout)?;
+                    Ok(KeyLowering::NativeVecString(vec_key))
                 } else {
                     let layout = BaselineStringLayout::of(cx.table, cx.interns, k_desc.id)
                         .ok_or(SemanticDecline::UnknownLayout)?;
@@ -343,7 +383,30 @@ fn emit_key_expr(lowering: &KeyLowering, helpers: &mut BTreeSet<&'static str>) -
             jsast::member(arg.clone(), rcgjs_object::ptr::BUF),
             jsast::member(arg, rcgjs_object::ptr::OFF),
         ),
+        KeyLowering::FatStrRef => {
+            helpers.insert("bytes_str");
+            jsast::rt_call(
+                "bytes_str",
+                vec![
+                    jsast::member(arg.clone(), rcgjs_object::ptr::BUF),
+                    jsast::member(arg.clone(), rcgjs_object::ptr::OFF),
+                    jsast::member(arg, rcgjs_object::ptr::LEN),
+                ],
+            )
+        }
         KeyLowering::NativeString => jsast::member(arg, "s"),
+        KeyLowering::NativeVecString(vec_key) => {
+            helpers.insert("bytes_str");
+            let vec_expr = jsast::member(arg, vec_key.clone());
+            jsast::rt_call(
+                "bytes_str",
+                vec![
+                    jsast::member(vec_expr.clone(), "buf"),
+                    jsast::num(0),
+                    jsast::member(vec_expr, "len"),
+                ],
+            )
+        }
         KeyLowering::BaselineString(layout) => {
             helpers.insert("bytes_str");
             let ptr_expr = layout.member(arg.clone(), &layout.ptr);

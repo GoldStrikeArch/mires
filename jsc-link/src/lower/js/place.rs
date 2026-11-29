@@ -398,7 +398,7 @@ impl<'a> JsCx<'a> {
             Some(TypeKind::Str) => {
                 let str_kind = if value::is_mutable_ptr(table, state.ty) {
                     StrPlaceKind::FatMut
-                } else if value::is_mut_str_ptr(table, state.ty) {
+                } else if self.is_fat_str_ptr(state.ty) {
                     StrPlaceKind::FatConst
                 } else {
                     StrPlaceKind::None
@@ -1291,7 +1291,17 @@ impl<'a> JsCx<'a> {
                         live
                     }
                 }
-                (StrPlaceKind::FatConst | StrPlaceKind::FatMut, false) => self.bytes_to_str(value),
+                (StrPlaceKind::FatConst | StrPlaceKind::FatMut, false) => {
+                    if self.fat_str {
+                        if self.needs_byte_slice_ref() {
+                            jsast::rt_call("byte_slice_ref", vec![value])
+                        } else {
+                            value
+                        }
+                    } else {
+                        self.bytes_to_str(value)
+                    }
+                }
                 (StrPlaceKind::None, false) => value,
                 (StrPlaceKind::None, true) => self.str_to_bytes_mut(value),
             });
@@ -1548,7 +1558,7 @@ impl<'a> JsCx<'a> {
         match value::kind(table, pointee) {
             Some(TypeKind::Slice(_)) => Ok(self.slice_len(value)),
             Some(TypeKind::Dynamic { .. }) => Ok(jsast::member(value, META)),
-            Some(TypeKind::Str) => Ok(if value::is_mut_str_ptr(table, pointer_ty) {
+            Some(TypeKind::Str) => Ok(if self.is_fat_str_ptr(pointer_ty) {
                 self.slice_len(value)
             } else {
                 self.str_len(value)

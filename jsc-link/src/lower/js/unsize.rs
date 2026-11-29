@@ -895,7 +895,7 @@ impl JsCx<'_> {
                 (d, rcgjs_object::ptr::slot_len(p_id))
             }
             Some(TypeKind::Str) => {
-                let slice_id = if fat_is_ref && !value::is_mutable_ptr(table, fat_ty) {
+                let slice_id = if !self.is_fat_str_ptr(fat_ty) {
                     self.str_to_bytes(p_id)
                 } else {
                     p_id
@@ -963,8 +963,13 @@ impl JsCx<'_> {
                 rcgjs_object::ptr::fat_dyn(data, meta)
             }
             Some(TypeKind::Slice(_) | TypeKind::Str) => {
-                let fat =
-                    self.build_fat(pointee_peeled, to_is_mut, Some(pair.f0_ty), data, meta)?;
+                let fat = self.build_fat(
+                    pointee_peeled,
+                    self.is_fat_str_ptr(fat_ty) || to_is_mut,
+                    Some(pair.f0_ty),
+                    data,
+                    meta,
+                )?;
                 if to_is_ref
                     && matches!(value::kind(table, pointee_peeled), Some(TypeKind::Slice(_)))
                 {
@@ -2292,6 +2297,7 @@ mod type_id_tests {
             byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
             heap: None,
             nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
         };
         let lowered = function::lower(&input, func, &plan, region).expect("lowering failed");
         assert!(

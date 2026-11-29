@@ -321,6 +321,7 @@ impl InlineRoundState {
                         allow_std_post_repr: ocx.allow_std_post_repr,
                         profile: ocx.ctx.opts.profile,
                         call_retargets: None,
+                        fat_str: ocx.ctx.fat_str,
                     },
                 )
             });

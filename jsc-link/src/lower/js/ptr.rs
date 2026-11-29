@@ -41,10 +41,10 @@ enum StrPtrRepr {
 }
 
 impl StrPtrRepr {
-    fn from_ptr_ty(table: &TypeTable, ty: TypeId) -> Self {
+    fn from_ptr_ty(table: &TypeTable, ty: TypeId, fat_str: bool) -> Self {
         if value::is_mutable_ptr(table, ty) {
             Self::FatMut
-        } else if value::is_raw(table, ty) {
+        } else if value::is_raw(table, ty) || (fat_str && value::is_const_str_ptr(table, ty)) {
             Self::FatConst
         } else {
             Self::RefConst
@@ -620,7 +620,7 @@ impl<'a> JsCx<'a> {
         let helper = match value::pointee_of(self.table, pointer_ty) {
             Some(pointee)
                 if matches!(value::kind(self.table, pointee), Some(TypeKind::Slice(_)))
-                    || value::is_mut_str_ptr(self.table, pointer_ty) =>
+                    || self.is_fat_str_ptr(pointer_ty) =>
             {
                 "slice_ptr_eq"
             }
@@ -642,7 +642,7 @@ impl<'a> JsCx<'a> {
         let (helper, size) = match value::pointee_of(self.table, pointer_ty) {
             Some(pointee)
                 if matches!(value::kind(self.table, pointee), Some(TypeKind::Slice(_)))
-                    || value::is_mut_str_ptr(self.table, pointer_ty) =>
+                    || self.is_fat_str_ptr(pointer_ty) =>
             {
                 let elem_size = match value::kind(self.table, pointee) {
                     Some(TypeKind::Slice(elem)) => size_of(self.table, *elem).unwrap_or(1),
@@ -942,7 +942,7 @@ impl<'a> JsCx<'a> {
         meta: Expr,
     ) -> Res<Expr> {
         let table = self.table;
-        let data_is_mut_str = data_ty.is_some_and(|dt| value::is_mut_str_ptr(table, dt));
+        let data_is_mut_str = data_ty.is_some_and(|dt| self.is_fat_str_ptr(dt));
         let (from_pointee, data) = if data_is_mut_str {
             let (setup, s) = self.reread(data, &[BUF, OFF]);
             let u8_ty = table
@@ -1214,7 +1214,17 @@ impl<'a> JsCx<'a> {
             return Ok(jsast::rt_call("thin", vec![value, jsast::num(1.0)]));
         }
         match value::kind(table, from) {
-            Some(TypeKind::Str) => Ok(self.str_to_byte_ptr(value)),
+            Some(TypeKind::Str) => {
+                if self.fat_str {
+                    let (setup, sb) = self.reread(value, &[BUF, OFF]);
+                    Ok(sequenced(
+                        setup,
+                        ptr::slot(ptr::slot_buf(sb.clone()), ptr::slot_off(sb)),
+                    ))
+                } else {
+                    Ok(self.str_to_byte_ptr(value))
+                }
+            }
             Some(TypeKind::Slice(element)) => self.cast_to_byte_ptr(*element, value, depth + 1),
             Some(TypeKind::Array { element, length }) => {
                 let args = if *length > 0 {
@@ -1351,11 +1361,16 @@ impl<'a> JsCx<'a> {
         to_pointee: TypeId,
         value: Expr,
     ) -> Option<Res<Expr>> {
+        let default_repr = if self.fat_str {
+            StrPtrRepr::FatConst
+        } else {
+            StrPtrRepr::RefConst
+        };
         self.cast_str_as(
             from_pointee,
             to_pointee,
             value,
-            (StrPtrRepr::RefConst, StrPtrRepr::RefConst),
+            (default_repr, default_repr),
         )
     }
 
@@ -1484,8 +1499,8 @@ impl<'a> JsCx<'a> {
         }
         let from_pointee = value::pointee_of(self.table, from_ty)?;
         let to_pointee = value::pointee_of(self.table, to_ty)?;
-        let from_repr = StrPtrRepr::from_ptr_ty(self.table, from_ty);
-        let to_repr = StrPtrRepr::from_ptr_ty(self.table, to_ty);
+        let from_repr = StrPtrRepr::from_ptr_ty(self.table, from_ty, self.fat_str);
+        let to_repr = StrPtrRepr::from_ptr_ty(self.table, to_ty, self.fat_str);
         self.cast_str_as(from_pointee, to_pointee, value, (from_repr, to_repr))
     }
 

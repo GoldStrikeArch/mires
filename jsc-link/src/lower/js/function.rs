@@ -162,7 +162,8 @@ fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredIte
         table: input.table,
         interns: input.interns,
         heap: input.heap.unwrap_or(&default_heap),
-        bstr: crate::lower::bstr::enabled_for(input.opts),
+        bstr: !input.fat_str && crate::lower::bstr::enabled_for(input.opts),
+        fat_str: input.fat_str,
     };
     let param = "$p0".to_owned();
     let body = super::export_boundary::lower_export_out_body(&boundary, &param, value_ty);
@@ -209,6 +210,7 @@ fn build_js_cx<'a>(
             soa,
             nested_clone: input.nested_clone,
             ascii,
+            fat_str: input.fat_str,
         },
     )
 }
@@ -569,7 +571,9 @@ fn build_function_decl(
     let mut immutable_slices: HashSet<String> = HashSet::new();
     for &param in &func.params {
         let Ok(ty) = cx.ty_of(param) else { continue };
-        if input.table.pointer_form(ty) != Some(rcgjs_object::jir::types::PointerForm::FatSlice) {
+        if input.table.pointer_form(ty) != Some(rcgjs_object::jir::types::PointerForm::FatSlice)
+            && !(input.fat_str && value::is_const_str_ptr(input.table, ty))
+        {
             continue;
         }
         let Some(name) = cx.name_of(param) else {
@@ -730,6 +734,7 @@ pub fn lower_static(input: &LowerInput<'_>, plan: &Plan) -> Result<LoweredItem, 
             spills: input.spills,
             abi: input.abi,
             call_retargets: input.call_retargets,
+            fat_str: input.fat_str,
             ..ProgramPlans::default()
         },
     );

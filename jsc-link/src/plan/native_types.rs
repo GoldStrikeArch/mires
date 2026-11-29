@@ -914,6 +914,8 @@ fn plan_box_drops(
             interns,
             element_glue: None,
             native_string_enabled: cx.heap.native_string_enabled,
+            native_vec_enabled: cx.heap.native_vec_enabled,
+            fat_str: cx.heap.fat_str,
         };
         let pointee_drop = match semantic_ops::drop::required_box_pointee_drop(&probe_cx) {
             Ok(drop_ty) => drop_ty,
@@ -954,6 +956,8 @@ fn plan_box_drops(
             interns,
             element_glue: element_glue.as_ref(),
             native_string_enabled: cx.heap.native_string_enabled,
+            native_vec_enabled: cx.heap.native_vec_enabled,
+            fat_str: cx.heap.fat_str,
         };
         let rewrite = match semantic_ops::rewrite(&lcx, &[Carrier::NativeBox]) {
             Ok(rewrite) => rewrite,
@@ -1027,6 +1031,8 @@ fn validate_btree_map_items(
             interns,
             element_glue: None,
             native_string_enabled: cx.heap.native_string_enabled,
+            native_vec_enabled: cx.heap.native_vec_enabled,
+            fat_str: cx.heap.fat_str,
         };
         match semantic_ops::rewrite(&lcx, &[Carrier::NativeMap]) {
             Ok(rewrite) => {

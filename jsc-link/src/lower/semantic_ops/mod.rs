@@ -35,6 +35,11 @@ pub struct LowerCx<'a> {
     /// Whether universal native `{ s, cap }` `String` representation
     /// (`HeapPlan::native_string_enabled`) is active for this program.
     pub native_string_enabled: bool,
+    /// Whether universal flat `{ buf, len }` `Vec<T, Global>` representation
+    /// (`HeapPlan::native_vec_enabled`) is active for this program.
+    pub native_vec_enabled: bool,
+    /// Whether selective `&str` provenance promoted `&str` to `{ $b, $o, $l }` fat slices.
+    pub fat_str: bool,
 }
 
 /// One registry entry: the complete contract and lowering of one standard operation.
@@ -606,6 +611,8 @@ pub fn validate(cx: &LowerCx<'_>) -> Result<&'static SemanticOp, SemanticDecline
         interns: cx.interns,
         element_glue: cx.element_glue.or(Some(&proof_glue)),
         native_string_enabled: cx.native_string_enabled,
+        native_vec_enabled: cx.native_vec_enabled,
+        fat_str: cx.fat_str,
     };
     match slots.first() {
         None => {

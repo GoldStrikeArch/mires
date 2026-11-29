@@ -2900,7 +2900,7 @@ impl<'a> JsCx<'a> {
         } else {
             self.build_fat(
                 pointee,
-                value::is_mut_str_ptr(table, result_ty),
+                self.is_fat_str_ptr(result_ty),
                 Some(pointer_ty),
                 data,
                 len,
@@ -3614,15 +3614,17 @@ impl<'a> JsCx<'a> {
     /// for every pointer expression it repeats. Everything else — an argument, a field read, an
     /// operand of an operator — spells its operand once and keeps the call inline.
     fn reads_pointer_twice(&self, v: ValueId) -> Res<bool> {
+        let v_ty = self.ty_of(v)?;
         let repeatable = matches!(
-            self.table.pointer_form(self.ty_of(v)?),
+            self.table.pointer_form(v_ty),
             Some(
                 PointerForm::Slot
                     | PointerForm::FatSlice
                     | PointerForm::FatDyn
                     | PointerForm::FatTail
             )
-        ) || self.is_soa_ptr(v);
+        ) || self.is_fat_str_ptr(v_ty)
+            || self.is_soa_ptr(v);
         if !repeatable {
             return Ok(false);
         }

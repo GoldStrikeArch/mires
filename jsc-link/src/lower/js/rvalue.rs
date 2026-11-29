@@ -2646,15 +2646,7 @@ impl<'a> JsCx<'a> {
 
     /// Whether a type is uninhabited (`!` or an enum with no variants), shallowly.
     fn is_uninhabited(&self, ty: TypeId) -> bool {
-        match value::kind(self.table, ty) {
-            Some(TypeKind::Never) => true,
-            Some(TypeKind::Adt {
-                form: NominalForm::Enum,
-                variants,
-                ..
-            }) => variants.is_empty(),
-            _ => false,
-        }
+        value::is_uninhabited(self.table, ty)
     }
 
     /// `SetDiscriminant` (`base.rs::codegen_set_discriminant`): the statements that change the

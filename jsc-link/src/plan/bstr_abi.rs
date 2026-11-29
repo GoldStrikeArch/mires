@@ -50,6 +50,7 @@ pub(crate) struct BstrAugmentCx<'a> {
     pub excluded: &'a BTreeSet<ItemId>,
     pub ineligible: &'a BTreeSet<ItemId>,
     pub pinned_by_tracked_caller: &'a BTreeSet<ItemId>,
+    pub fat_str: bool,
 }
 
 type ParamSiteSet = BTreeSet<(ItemId, usize)>;
@@ -93,6 +94,7 @@ struct ConsistencySolution {
 /// `Profile::ReleaseSpeed` + `js-str=bytes`.
 pub(crate) fn augment_plan(cx: BstrAugmentCx<'_>, pool: &mut NamePool, plan: &mut AbiPlan) {
     if cx.opts.profile != Some(Profile::ReleaseSpeed)
+        || cx.fat_str
         || !crate::lower::bstr::enabled()
         || crate::link::is_chunked(cx.opts, cx.table)
     {
