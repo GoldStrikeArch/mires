@@ -1036,8 +1036,8 @@ globalThis.__rt.offset_from = (a, b) => {
     return w > 1 ? Math.trunc((ua.off - ub.off) / w) : ua.off - ub.off;
   }
   const home = (p, other) => {
-    if (!globalThis.__rt._boxed.has(p.$b) || !(Array.isArray(other.buf) || ArrayBuffer.isView(other.buf))) return -1;
-    return other.buf.indexOf(p.$b[p.$o]);
+    if (!globalThis.__rt._boxed.has(p.buf) || !(Array.isArray(other.buf) || ArrayBuffer.isView(other.buf))) return -1;
+    return other.buf.indexOf(p.buf[p.off]);
   };
   const inb = home(ua, ub);
   if (inb >= 0) return inb - ub.off;

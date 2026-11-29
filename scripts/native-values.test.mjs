@@ -982,9 +982,14 @@ test("TypedArray/NativeVec helpers, _element_view_of elision, ptr_eq same-buf fa
   mrt.dealloc(a, 16, 4);
   mrt.dealloc(b, 16, 4);
 
-  // 2. offset_from / copy / write_bytes on TypedArray buffers
+  // 2. offset_from / copy / write_bytes on TypedArray buffers & boxed aggregate elements
   const dstBuf = new Uint8Array([1, 1, 2, 2, 2, 9, 8, 5, 6]);
   assert.equal(rt.offset_from({ $b: dstBuf, $o: 5 }, { $b: dstBuf, $o: 2 }, 1), 3);
+  const aggItems = [{ k: 0 }, { k: 1 }, { k: 2 }, { k: 3 }];
+  const aggBase = { $b: aggItems, $o: 1 };
+  const aggBoxed = rt.box(aggItems[3]);
+  assert.equal(rt.offset_from(aggBoxed, aggBase), 2);
+  assert.equal(rt.offset_from(aggBase, aggBoxed), -2);
   const dst2 = new Uint8Array(4);
   rt.copy({ $b: dst2, $o: 0 }, { $b: dstBuf, $o: 5 }, 4);
   assert.deepEqual(Array.from(dst2), [9, 8, 5, 6]);
