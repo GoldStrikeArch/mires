@@ -29,6 +29,28 @@ impl JsString {
         JsValue::erase(value).read()
     }
 
+    /// Converts any JavaScript host value into a native JavaScript string via `String(value)`
+    /// without pulling Rust's `core::fmt` formatting machinery into the compiled bundle.
+    #[must_use]
+    pub fn from_js_value(value: JsValue) -> Self {
+        js_string_from_value(value)
+    }
+
+    /// Converts a Rust [`HostValue`] (such as `i32`, `u32`, `u64`, `usize`, `f64`, `bool`, or
+    /// `&str`) directly into a native JavaScript string via `String(value)` with zero `core::fmt`
+    /// overhead.
+    #[must_use]
+    pub fn from_host<T: HostValue>(value: T) -> Self {
+        js_string_from_value(JsValue::erase(value))
+    }
+
+    /// Converts a Rust Unicode scalar value (`char`) into a native JavaScript string via
+    /// `String.fromCodePoint(codePoint)` with zero `core::fmt` overhead.
+    #[must_use]
+    pub fn from_char(value: char) -> Self {
+        string_from_code_point(value as u32)
+    }
+
     /// Returns the number of UTF-16 code units.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -59,6 +81,12 @@ impl JsString {
         string_concat(*self, other)
     }
 
+    /// Returns the concatenation of this native string and a Rust `&str`.
+    #[must_use]
+    pub fn concat_str(&self, other: &str) -> Self {
+        self.concat(Self::new(other))
+    }
+
     /// Erases the string to an opaque host value.
     #[must_use]
     pub fn as_value(self) -> JsValue {
@@ -71,6 +99,40 @@ impl From<&str> for JsString {
         Self::new(value)
     }
 }
+
+impl From<&alloc::string::String> for JsString {
+    fn from(value: &alloc::string::String) -> Self {
+        Self::new(value.as_str())
+    }
+}
+
+impl From<alloc::string::String> for JsString {
+    fn from(value: alloc::string::String) -> Self {
+        Self::new(value.as_str())
+    }
+}
+
+impl From<char> for JsString {
+    fn from(value: char) -> Self {
+        Self::from_char(value)
+    }
+}
+
+macro_rules! impl_js_string_from_host {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for JsString {
+                fn from(value: $ty) -> Self {
+                    Self::from_host(value)
+                }
+            }
+        )*
+    };
+}
+
+impl_js_string_from_host!(
+    bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64
+);
 
 impl From<JsString> for JsValue {
     fn from(value: JsString) -> Self {
@@ -180,6 +242,12 @@ impl TryFrom<JsValue> for JsArray<JsValue> {
 }
 
 js_bindings! {
+    #[js(call = "String")]
+    fn js_string_from_value(value: JsValue) -> JsString;
+
+    #[js(call = "String.fromCodePoint")]
+    fn string_from_code_point(code_point: u32) -> JsString;
+
     #[js(get = "length")]
     fn string_len(value: JsString) -> usize;
 

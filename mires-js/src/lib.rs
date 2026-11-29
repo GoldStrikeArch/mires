@@ -219,6 +219,14 @@ mod export_crate_override_tests {
             let _ = f0.as_value();
             let _ = f1.call1(41);
             let _ = f2.try_call2(1, true);
+
+            let _ = crate::JsString::from(true);
+            let _ = crate::JsString::from(-42_i32);
+            let _ = crate::JsString::from(99_u64);
+            let _ = crate::JsString::from(3.5_f64);
+            let _ = crate::JsString::from('🦀');
+            let _ = crate::JsString::from(alloc::string::String::from("hi")).concat_str("!");
+            let _ = crate::JsString::from_js_value(crate::JsValue::null());
         }
         let _keep: fn() = check_callback_inference;
     }

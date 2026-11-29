@@ -10,7 +10,7 @@
 //!   dead-feature elisions, ending in `const __rt = { <direct>: $rt_<direct>, ... };` so a
 //!   self-contained module resolves `__rt.<name>` lexically with zero global mutation.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -390,7 +390,14 @@ fn emit_minimal_shim_from(
         .collect();
     let raw_source = render_shim(index, &names, &needed, direct, format);
     let source = if minify {
-        minify_shim_js(&raw_source)
+        let mangled = match format {
+            RuntimeFormat::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
+            RuntimeFormat::InlinePrelude => {
+                mangle_shim_js(&raw_source, MangleScope::InlinePrelude)
+            }
+            RuntimeFormat::Script => raw_source,
+        };
+        minify_shim_js(&mangled)
     } else {
         raw_source
     };
@@ -407,7 +414,14 @@ fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> Emitted
     };
     let raw_source = render_shim(index, &names, &needed, &needed, format);
     let source = if minify {
-        minify_shim_js(&raw_source)
+        let mangled = match format {
+            RuntimeFormat::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
+            RuntimeFormat::InlinePrelude => {
+                mangle_shim_js(&raw_source, MangleScope::InlinePrelude)
+            }
+            RuntimeFormat::Script => raw_source,
+        };
+        minify_shim_js(&mangled)
     } else {
         raw_source
     };
@@ -761,6 +775,715 @@ pub fn minify_shim_js(source: &str) -> String {
     let mut minifier = JsMinifier::new(source);
     minifier.run();
     minifier.finish()
+}
+
+/// Scope mode controlling how [`mangle_shim_js`] picks collision-free internal identifiers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MangleScope {
+    /// Standalone ES module (`shim.mjs`): isolated lexical scope allowing 1-2 character names and
+    /// a module-local `void 0` alias for repeated `undefined` literals.
+    Module,
+    /// Inline prelude sharing top-level scope with the compiled program: uses `$_`-prefixed names
+    /// that cannot collide with program-generated `$<base62>` top-level symbols or `__rt`.
+    InlinePrelude,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum LexTokKind {
+    Ident,
+    Other,
+    Punct,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DelimKind {
+    Brace,
+    ExportBrace,
+    Paren,
+    Bracket,
+}
+
+#[derive(Clone, Copy)]
+struct LexTok {
+    kind: LexTokKind,
+    start: usize,
+    end: usize,
+    brace_depth: usize,
+    enclosing_delim: Option<DelimKind>,
+}
+
+/// Mangles internal top-level runtime helper bindings (`$rt_*` and `_*`) in a lexical runtime
+/// shim while preserving every exported name in `export { ... as <name> }`, every `__rt` property
+/// key in `const __rt = { <name>: ... }`, and every string, template literal, regex, and property
+/// access.
+fn mangle_shim_js(source: &str, scope: MangleScope) -> String {
+    let tokens = tokenize_non_trivia(source);
+    if tokens.is_empty() {
+        return source.to_owned();
+    }
+
+    let mut all_idents: HashSet<&str> = HashSet::with_capacity(tokens.len() / 3);
+    let mut declared_top: BTreeSet<&str> = BTreeSet::new();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind != LexTokKind::Ident {
+            continue;
+        }
+        let word = &source[tok.start..tok.end];
+        all_idents.insert(word);
+
+        if tok.brace_depth == 0
+            && word != "__rt"
+            && (word.starts_with("$rt_") || word.starts_with('_'))
+            && idx > 0
+            && tokens[idx - 1].kind == LexTokKind::Ident
+            && matches!(
+                &source[tokens[idx - 1].start..tokens[idx - 1].end],
+                "let" | "const" | "var" | "function"
+            )
+        {
+            declared_top.insert(word);
+        }
+    }
+
+    if declared_top.is_empty() {
+        return source.to_owned();
+    }
+
+    // Count reference frequencies and exclude any candidate ever used as an object shorthand key.
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut unsafe_candidates: HashSet<&str> = HashSet::new();
+    let mut safe_undefined_positions: Vec<usize> = Vec::new();
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind != LexTokKind::Ident {
+            continue;
+        }
+        let word = &source[tok.start..tok.end];
+        let prev = idx.checked_sub(1).map(|i| &source[tokens[i].start..tokens[i].end]);
+        let next = tokens.get(idx + 1).map(|t| &source[t.start..t.end]);
+        let prev_is_dot = prev == Some(".");
+        let in_export_as = tok.enclosing_delim == Some(DelimKind::ExportBrace) && prev == Some("as");
+        let in_brace = tok.enclosing_delim == Some(DelimKind::Brace);
+        let is_obj_key =
+            in_brace && matches!(prev, Some("{" | ",")) && next == Some(":");
+        let is_obj_shorthand = in_brace
+            && matches!(prev, Some("{" | ","))
+            && matches!(next, Some("," | "}"));
+
+        if word == "undefined" && scope == MangleScope::Module {
+            let safe_undef = !prev_is_dot
+                && !in_export_as
+                && !is_obj_key
+                && !is_obj_shorthand
+                && !matches!(
+                    prev,
+                    Some("let" | "const" | "var" | "function" | "class" | "as" | "get" | "set")
+                )
+                && next != Some("=");
+            if safe_undef {
+                safe_undefined_positions.push(idx);
+            }
+            continue;
+        }
+
+        if !declared_top.contains(word) {
+            continue;
+        }
+        if prev_is_dot || in_export_as || is_obj_key {
+            continue;
+        }
+        if is_obj_shorthand {
+            unsafe_candidates.insert(word);
+            continue;
+        }
+        *counts.entry(word).or_insert(0) += 1;
+    }
+
+    for bad in unsafe_candidates {
+        counts.remove(bad);
+    }
+
+    let alias_undefined = scope == MangleScope::Module && safe_undefined_positions.len() >= 4;
+    if counts.is_empty() && !alias_undefined {
+        return source.to_owned();
+    }
+
+    let mut ranked: Vec<(&str, usize)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        let score_a = a.1 * a.0.len().saturating_sub(1);
+        let score_b = b.1 * b.0.len().saturating_sub(1);
+        score_b.cmp(&score_a).then_with(|| a.0.cmp(b.0))
+    });
+
+    let mut name_gen = ShortNameGen::new(scope, &all_idents);
+    let undef_alias: Option<String> = if alias_undefined {
+        Some(name_gen.next_name())
+    } else {
+        None
+    };
+
+    let mut rename_map: HashMap<&str, String> = HashMap::with_capacity(ranked.len());
+    for (orig, _count) in ranked {
+        let short = name_gen.next_name();
+        if short.len() < orig.len() {
+            rename_map.insert(orig, short);
+        }
+    }
+
+    if rename_map.is_empty() && undef_alias.is_none() {
+        return source.to_owned();
+    }
+
+    let undef_set: HashSet<usize> = if undef_alias.is_some() {
+        safe_undefined_positions.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut out = String::with_capacity(source.len());
+    if let Some(alias) = &undef_alias {
+        out.push_str("const ");
+        out.push_str(alias);
+        out.push_str("=void 0;\n");
+    }
+
+    let mut cursor = 0;
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.kind != LexTokKind::Ident {
+            continue;
+        }
+        let replacement: Option<&str> = if undef_set.contains(&idx) {
+            undef_alias.as_deref()
+        } else {
+            let word = &source[tok.start..tok.end];
+            if let Some(mangled) = rename_map.get(word) {
+                let prev = idx
+                    .checked_sub(1)
+                    .map(|i| &source[tokens[i].start..tokens[i].end]);
+                let next = tokens.get(idx + 1).map(|t| &source[t.start..t.end]);
+                let prev_is_dot = prev == Some(".");
+                let in_export_as =
+                    tok.enclosing_delim == Some(DelimKind::ExportBrace) && prev == Some("as");
+                let is_obj_key = tok.enclosing_delim == Some(DelimKind::Brace)
+                    && matches!(prev, Some("{" | ","))
+                    && next == Some(":");
+                if prev_is_dot || in_export_as || is_obj_key {
+                    None
+                } else {
+                    Some(mangled.as_str())
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(rep) = replacement {
+            out.push_str(&source[cursor..tok.start]);
+            out.push_str(rep);
+            cursor = tok.end;
+        }
+    }
+    out.push_str(&source[cursor..]);
+    out
+}
+
+struct ShortNameGen<'a> {
+    scope: MangleScope,
+    forbidden: &'a HashSet<&'a str>,
+    next_index: usize,
+}
+
+impl<'a> ShortNameGen<'a> {
+    fn new(scope: MangleScope, forbidden: &'a HashSet<&'a str>) -> Self {
+        Self {
+            scope,
+            forbidden,
+            next_index: 0,
+        }
+    }
+
+    fn next_name(&mut self) -> String {
+        loop {
+            let candidate = match self.scope {
+                MangleScope::Module => encode_short_ident(self.next_index),
+                MangleScope::InlinePrelude => format!("$_{}", encode_base62(self.next_index)),
+            };
+            self.next_index += 1;
+            if !is_reserved_js_name(&candidate) && !self.forbidden.contains(candidate.as_str()) {
+                return candidate;
+            }
+        }
+    }
+}
+
+fn encode_short_ident(mut n: usize) -> String {
+    const FIRST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$";
+    const REST: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$";
+    if n < FIRST.len() {
+        return (FIRST[n] as char).to_string();
+    }
+    n -= FIRST.len();
+    let mut out = String::new();
+    let mut rem = n;
+    let first_idx = rem % FIRST.len();
+    rem /= FIRST.len();
+    out.push(FIRST[first_idx] as char);
+    loop {
+        out.push(REST[rem % REST.len()] as char);
+        rem /= REST.len();
+        if rem == 0 {
+            break;
+        }
+        rem -= 1;
+    }
+    out
+}
+
+fn encode_base62(mut n: usize) -> String {
+    const DIGITS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut chars = Vec::new();
+    loop {
+        chars.push(DIGITS[n % DIGITS.len()] as char);
+        n /= DIGITS.len();
+        if n == 0 {
+            break;
+        }
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn is_reserved_js_name(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "eval"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "from"
+            | "function"
+            | "get"
+            | "if"
+            | "implements"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "interface"
+            | "let"
+            | "new"
+            | "null"
+            | "of"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "set"
+            | "static"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "undefined"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "NaN"
+            | "Infinity"
+            | "arguments"
+            | "__rt"
+    )
+}
+
+fn scan_quoted_end(bytes: &[u8], mut i: usize, quote: u8) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+        } else if bytes[i] == quote {
+            i += 1;
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn scan_regex_end(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+        } else if bytes[i] == b'[' {
+            in_class = true;
+            i += 1;
+        } else if bytes[i] == b']' && in_class {
+            in_class = false;
+            i += 1;
+        } else if bytes[i] == b'/' && !in_class {
+            i += 1;
+            break;
+        } else {
+            i += 1;
+        }
+    }
+    while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+        i += 1;
+    }
+    i
+}
+
+fn scan_number_end(bytes: &[u8], mut i: usize) -> usize {
+    if bytes[i] == b'0'
+        && i + 1 < bytes.len()
+        && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
+    {
+        i += 2;
+        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b'_') {
+            i += 1;
+        }
+    } else {
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+        }
+        if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+            i += 1;
+            if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                i += 1;
+            }
+            while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                i += 1;
+            }
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'n' {
+        i += 1;
+    }
+    i
+}
+
+fn skip_trivia_at(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() || b == 0x0c || b == 0x0b {
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn scan_template_tail(
+    source: &str,
+    i: &mut usize,
+    brace_depth: &mut usize,
+    template_braces: &mut Vec<usize>,
+    prev: &mut PrevToken,
+) {
+    let bytes = source.as_bytes();
+    while *i < bytes.len() {
+        let b = bytes[*i];
+        if b == b'\\' && *i + 1 < bytes.len() {
+            *i += 1;
+            let ch = source[*i..].chars().next().expect("non-empty");
+            *i += ch.len_utf8();
+        } else if b == b'`' {
+            *i += 1;
+            *prev = PrevToken::StringOrRe;
+            return;
+        } else if b == b'$' && *i + 1 < bytes.len() && bytes[*i + 1] == b'{' {
+            *i += 2;
+            template_braces.push(*brace_depth);
+            *brace_depth += 1;
+            *prev = PrevToken::Start;
+            return;
+        } else {
+            let ch = source[*i..].chars().next().expect("non-empty");
+            *i += ch.len_utf8();
+        }
+    }
+    *prev = PrevToken::StringOrRe;
+}
+
+/// Tokenizes JavaScript source into non-trivia tokens with brace depth and delimiter stack
+/// context, accurately skipping comments, strings, regex literals, and static template text
+/// while descending into `${ ... }` template interpolations.
+fn tokenize_non_trivia(source: &str) -> Vec<LexTok> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut tokens: Vec<LexTok> = Vec::with_capacity(source.len() / 6);
+    let mut prev = PrevToken::Start;
+    let mut brace_depth = 0usize;
+    let mut template_braces: Vec<usize> = Vec::new();
+    let mut delim_stack: Vec<DelimKind> = Vec::new();
+
+    while i < bytes.len() {
+        i = skip_trivia_at(bytes, i);
+        if i >= bytes.len() {
+            break;
+        }
+
+        let b = bytes[i];
+        let start = i;
+        let enclosing_delim = delim_stack.last().copied();
+        match b {
+            b'\'' | b'"' => {
+                i = scan_quoted_end(bytes, i, b);
+                tokens.push(LexTok {
+                    kind: LexTokKind::Other,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::StringOrRe;
+            }
+            b'`' => {
+                i += 1;
+                scan_template_tail(source, &mut i, &mut brace_depth, &mut template_braces, &mut prev);
+                tokens.push(LexTok {
+                    kind: LexTokKind::Other,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+            }
+            b'/' if prev.allows_regex() => {
+                i = scan_regex_end(bytes, i);
+                tokens.push(LexTok {
+                    kind: LexTokKind::Other,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::StringOrRe;
+            }
+            b'0'..=b'9' => {
+                i = scan_number_end(bytes, i);
+                tokens.push(LexTok {
+                    kind: LexTokKind::Other,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::IdentOrNum;
+            }
+            _ if is_js_ident_start(b) => {
+                while i < bytes.len() && is_js_ident_continue(bytes[i]) {
+                    let ch = source[i..].chars().next().expect("non-empty");
+                    i += ch.len_utf8();
+                }
+                let word = &source[start..i];
+                tokens.push(LexTok {
+                    kind: LexTokKind::Ident,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = if is_regex_preceding_keyword(word) {
+                    PrevToken::RegexKeyword
+                } else {
+                    PrevToken::IdentOrNum
+                };
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if template_braces.last() == Some(&brace_depth) {
+                    template_braces.pop();
+                    i += 1;
+                    tokens.push(LexTok {
+                        kind: LexTokKind::Punct,
+                        start,
+                        end: i,
+                        brace_depth,
+                        enclosing_delim,
+                    });
+                    scan_template_tail(source, &mut i, &mut brace_depth, &mut template_braces, &mut prev);
+                } else {
+                    if matches!(
+                        delim_stack.last(),
+                        Some(DelimKind::Brace | DelimKind::ExportBrace)
+                    ) {
+                        delim_stack.pop();
+                    }
+                    i += 1;
+                    tokens.push(LexTok {
+                        kind: LexTokKind::Punct,
+                        start,
+                        end: i,
+                        brace_depth,
+                        enclosing_delim,
+                    });
+                    prev = PrevToken::CloseBrace;
+                }
+            }
+            b'{' => {
+                let is_export = tokens
+                    .last()
+                    .is_some_and(|t| t.kind == LexTokKind::Ident && &source[t.start..t.end] == "export");
+                let depth_before = brace_depth;
+                brace_depth += 1;
+                delim_stack.push(if is_export {
+                    DelimKind::ExportBrace
+                } else {
+                    DelimKind::Brace
+                });
+                i += 1;
+                tokens.push(LexTok {
+                    kind: LexTokKind::Punct,
+                    start,
+                    end: i,
+                    brace_depth: depth_before,
+                    enclosing_delim,
+                });
+                prev = PrevToken::Start;
+            }
+            b'(' => {
+                delim_stack.push(DelimKind::Paren);
+                i += 1;
+                tokens.push(LexTok {
+                    kind: LexTokKind::Punct,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::Start;
+            }
+            b')' => {
+                if delim_stack.last() == Some(&DelimKind::Paren) {
+                    delim_stack.pop();
+                }
+                i += 1;
+                tokens.push(LexTok {
+                    kind: LexTokKind::Punct,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::CloseDelim;
+            }
+            b'[' => {
+                delim_stack.push(DelimKind::Bracket);
+                i += 1;
+                tokens.push(LexTok {
+                    kind: LexTokKind::Punct,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::Start;
+            }
+            b']' => {
+                if delim_stack.last() == Some(&DelimKind::Bracket) {
+                    delim_stack.pop();
+                }
+                i += 1;
+                tokens.push(LexTok {
+                    kind: LexTokKind::Punct,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::CloseDelim;
+            }
+            b'=' => {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'=' && bytes[i + 2] == b'=' {
+                    i += 3;
+                } else if i + 1 < bytes.len() && matches!(bytes[i + 1], b'=' | b'>') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                tokens.push(LexTok {
+                    kind: LexTokKind::Punct,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::Start;
+            }
+            b'+' | b'-' if i + 1 < bytes.len() && bytes[i + 1] == b => {
+                i += 2;
+                tokens.push(LexTok {
+                    kind: LexTokKind::Punct,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = PrevToken::IncDec;
+            }
+            _ => {
+                let ch = source[i..].chars().next().expect("non-empty");
+                i += ch.len_utf8();
+                tokens.push(LexTok {
+                    kind: LexTokKind::Punct,
+                    start,
+                    end: i,
+                    brace_depth,
+                    enclosing_delim,
+                });
+                prev = match b {
+                    b'+' => PrevToken::Plus,
+                    b'-' => PrevToken::Minus,
+                    b'/' => PrevToken::Slash,
+                    _ => PrevToken::Start,
+                };
+            }
+        }
+    }
+
+    tokens
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1529,10 +2252,18 @@ export { demo as demo, a as a, b as b, };
         let min_script = emit_full_shim_from(cost::shim(), false, true);
 
         assert!(
-            min_esm.source.len() < full_esm.source.len() * 3 / 4,
-            "expected minified ESM shim to shrink by >25%: raw={} min={}",
+            min_esm.source.len() < full_esm.source.len() * 3 / 5,
+            "expected minified+mangled ESM shim to shrink by >40%: raw={} min={}",
             full_esm.source.len(),
             min_esm.source.len()
+        );
+        assert!(
+            !min_esm.source.contains("$rt__element_view_of"),
+            "internal $rt_* identifiers should be mangled in release ESM shim"
+        );
+        assert!(
+            !min_esm.source.contains("_bstr_sub_propagate"),
+            "internal _* top-level helper names should be mangled in release ESM shim"
         );
         assert_eq!(min_esm.names, full_esm.names);
 
@@ -1647,6 +2378,46 @@ export { demo as demo, a as a, b as b, };
         reloaded
             .verify(&dir)
             .expect("verify manifest with minified shim");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mangled_inline_prelude_and_esm_helpers_execute_in_node() {
+        let dir = temp_dir("mangled-exec");
+        let direct = set(&["alloc", "dealloc", "bstr_in", "bstr_out", "bstr_bytes", "box"]);
+        let inline = emit_minimal_shim_with_minify(&direct, RuntimeFormat::InlinePrelude, true)
+            .expect("emit minified inline prelude");
+        assert!(
+            !inline.contains("$rt_alloc"),
+            "expected InlinePrelude internal $rt_* bindings to be mangled: {inline}"
+        );
+        assert!(
+            inline.contains("const __rt={"),
+            "expected InlinePrelude __rt binding object: {inline}"
+        );
+
+        let check_inline = format!(
+            "{inline}\n\
+             const bs = __rt.bstr_in('héllo mires 🌍');\n\
+             const roundtrip = __rt.bstr_out(bs);\n\
+             if (roundtrip !== 'héllo mires 🌍') throw new Error('bstr roundtrip failed: ' + roundtrip);\n\
+             const bytes = __rt.bstr_bytes(bs);\n\
+             if (bytes.$l !== 17) throw new Error('bstr_bytes len failed: ' + bytes.$l);\n\
+             const ptr = __rt.alloc(16, 4);\n\
+             __rt.dealloc(ptr, 16, 4);\n\
+             const obj = {{ x: 42 }};\n\
+             const b = __rt.box(obj);\n\
+             if (b.$b[b.$o] !== obj) throw new Error('box failed');\n"
+        );
+        let inline_path = dir.join("inline.mjs");
+        fs::write(&inline_path, check_inline).expect("write inline.mjs");
+
+        let status = std::process::Command::new("node")
+            .arg(&inline_path)
+            .status()
+            .expect("spawn node for inline prelude check");
+        assert!(status.success(), "mangled inline prelude failed in node");
 
         let _ = fs::remove_dir_all(&dir);
     }

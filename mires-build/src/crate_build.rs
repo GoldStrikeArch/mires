@@ -471,7 +471,31 @@ impl Crate {
             artifacts.rust_module = Some(module_path);
         }
 
+        let stamp_path = self.published_stamp_path(&out_dir);
+        let published = collect_published_relative_paths(&out_dir, &artifacts);
+        reconcile_published_outputs(&out_dir, &stamp_path, &published)?;
+
         Ok(artifacts)
+    }
+
+    /// Deterministic stamp file inside `out_dir` recording every relative output path emitted by
+    /// this build invocation so stale chunks/maps/declarations are pruned on subsequent rebuilds
+    /// without ever touching unrelated files in `OUT_DIR`.
+    fn published_stamp_path(&self, out_dir: &Path) -> PathBuf {
+        let mut hasher = Sha256::new();
+        if let Some(module) = &self.rust_module {
+            hasher.update(b"rust_module:");
+            hasher.update(module.as_bytes());
+        } else {
+            hasher.update(b"manifest:");
+            hasher.update(self.manifest_path.to_string_lossy().as_bytes());
+            if let Some(pkg) = &self.package {
+                hasher.update(b":package:");
+                hasher.update(pkg.as_bytes());
+            }
+        }
+        let digest = format!("{:x}", hasher.finalize());
+        out_dir.join(format!(".mires-published-{}.txt", &digest[..16]))
     }
 
     fn resolved_runtime(&self) -> RuntimeMode {
@@ -812,6 +836,121 @@ fn validate_relative_module_path(file_name: &str) -> Result<()> {
             path: file_name.to_owned(),
         });
     }
+    Ok(())
+}
+
+fn is_safe_relative_path(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    path.components().next().is_some()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn collect_published_relative_paths(
+    out_dir: &Path,
+    artifacts: &CrateArtifacts,
+) -> BTreeSet<String> {
+    let mut published = BTreeSet::new();
+    let mut record = |path: &Path| {
+        if let Ok(rel) = path.strip_prefix(out_dir) {
+            let rel_str = to_forward_slash(rel);
+            if is_safe_relative_path(&rel_str) {
+                published.insert(rel_str);
+            }
+        }
+    };
+
+    record(&artifacts.program);
+    if let Some(path) = &artifacts.source_map {
+        record(path);
+    }
+    if let Some(path) = &artifacts.dts {
+        record(path);
+    }
+    if let Some(path) = &artifacts.runtime {
+        record(path);
+    }
+    if let Some(path) = &artifacts.package_json {
+        record(path);
+    }
+    if let Some(path) = &artifacts.manifest_path {
+        record(path);
+    }
+    if let Some(path) = &artifacts.rust_module {
+        record(path);
+    }
+    for chunk in &artifacts.chunks {
+        record(&chunk.path);
+        if let Some(path) = &chunk.source_map {
+            record(path);
+        }
+        if let Some(path) = &chunk.dts {
+            record(path);
+        }
+    }
+
+    published
+}
+
+fn reconcile_published_outputs(
+    out_dir: &Path,
+    stamp_path: &Path,
+    current: &BTreeSet<String>,
+) -> Result<()> {
+    if stamp_path.is_file() {
+        let previous = fs::read_to_string(stamp_path).map_err(|source| BuildError::Io {
+            path: stamp_path.to_path_buf(),
+            source,
+        })?;
+        for line in previous.lines() {
+            let rel = line.trim();
+            if rel.is_empty() || current.contains(rel) || !is_safe_relative_path(rel) {
+                continue;
+            }
+            let stale_path = out_dir.join(rel);
+            if stale_path.is_file() {
+                if let Err(err) = fs::remove_file(&stale_path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        return Err(BuildError::Io {
+                            path: stale_path,
+                            source: err,
+                        });
+                    }
+                }
+                let mut parent = stale_path.parent();
+                while let Some(dir) = parent {
+                    if dir == out_dir {
+                        break;
+                    }
+                    if fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    parent = dir.parent();
+                }
+            }
+        }
+    }
+
+    let mut content = String::new();
+    for rel in current {
+        content.push_str(rel);
+        content.push('\n');
+    }
+    if let Some(parent) = stamp_path.parent() {
+        fs::create_dir_all(parent).map_err(|source| BuildError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    fs::write(stamp_path, content.as_bytes()).map_err(|source| BuildError::Io {
+        path: stamp_path.to_path_buf(),
+        source,
+    })?;
     Ok(())
 }
 
@@ -1911,5 +2050,67 @@ mod tests {
         assert!(validate_relative_module_path("/abs/path.rs").is_err());
         assert!(validate_relative_module_path("client_assets.rs").is_ok());
         assert!(validate_relative_module_path("gen/client_assets.rs").is_ok());
+    }
+
+    #[test]
+    fn reconcile_published_outputs_prunes_stale_chunks_and_preserves_unrelated_files() {
+        let dir = TempDir::new("reconcile-stale");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(out_dir.join("nested")).unwrap();
+
+        let outside = dir.path().join("outside.mjs");
+        fs::write(&outside, "// keep outside").unwrap();
+
+        let unrelated = out_dir.join("user_custom.mjs");
+        fs::write(&unrelated, "// unrelated build.rs file").unwrap();
+
+        let stamp_path = out_dir.join(".mires-published-test.txt");
+
+        // First build emits counter + filter (plus nested chunk file).
+        for rel in [
+            "counter.mjs",
+            "filter.mjs",
+            "filter.d.mts",
+            "filter.mjs.map",
+            "nested/old.mjs",
+        ] {
+            fs::write(out_dir.join(rel), "// build 1").unwrap();
+        }
+        let build1: BTreeSet<String> = [
+            "counter.mjs",
+            "filter.mjs",
+            "filter.d.mts",
+            "filter.mjs.map",
+            "nested/old.mjs",
+            "../outside.mjs", // tampered entry must be ignored
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        reconcile_published_outputs(&out_dir, &stamp_path, &build1).unwrap();
+
+        // Second build renames filter -> order and drops nested/old.mjs.
+        for rel in ["counter.mjs", "order.mjs", "order.d.mts"] {
+            fs::write(out_dir.join(rel), "// build 2").unwrap();
+        }
+        let build2: BTreeSet<String> = ["counter.mjs", "order.mjs", "order.d.mts"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        reconcile_published_outputs(&out_dir, &stamp_path, &build2).unwrap();
+
+        // Stale outputs and empty nested dir are removed.
+        assert!(!out_dir.join("filter.mjs").exists());
+        assert!(!out_dir.join("filter.d.mts").exists());
+        assert!(!out_dir.join("filter.mjs.map").exists());
+        assert!(!out_dir.join("nested/old.mjs").exists());
+        assert!(!out_dir.join("nested").exists());
+
+        // Current outputs, unrelated OUT_DIR files, and outside files remain intact.
+        assert!(out_dir.join("counter.mjs").is_file());
+        assert!(out_dir.join("order.mjs").is_file());
+        assert!(out_dir.join("order.d.mts").is_file());
+        assert!(unrelated.is_file());
+        assert!(outside.is_file());
     }
 }
