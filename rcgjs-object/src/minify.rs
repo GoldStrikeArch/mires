@@ -125,6 +125,11 @@ const GLOBALS: &[&str] = &[
 /// is the DOM runtime's ABI and not this backend's business.
 const IMPORT_PREFIX: &str = "_$";
 
+/// The prefix `jsc-link`'s minified inline runtime prelude claims for its module-scope helpers
+/// (`$_a`, `$_b`, ...). Reserving it keeps large programs (>4,000 minified items) from colliding
+/// with inline runtime declarations prepended after item minification.
+const RUNTIME_INLINE_PREFIX: &str = "$_";
+
 /// Characters that may start a generated *local* name. js_of_ocaml's 54, minus `$`.
 const LOCAL_FIRST: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
 /// Characters that may continue any generated name. js_of_ocaml's 64.
@@ -198,6 +203,7 @@ impl<'a> Names<'a> {
             self.next += 1;
             if jsast::is_reserved(&name)
                 || name.starts_with(IMPORT_PREFIX)
+                || name.starts_with(RUNTIME_INLINE_PREFIX)
                 || self.excluded.contains(&name)
             {
                 continue;
@@ -1243,6 +1249,19 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
                 "function f$h0(a) {\n  return a;\n}\n"
             );
             assert_eq!(on[0].names, [("a".to_owned(), "payload".to_owned())]);
+        }
+    }
+
+    #[test]
+    fn item_names_never_collide_with_inline_runtime_prefix() {
+        let excluded = BTreeSet::new();
+        let mut gen = Names::items(&excluded);
+        for _ in 0..5_000 {
+            let name = gen.take();
+            assert!(
+                !name.starts_with(RUNTIME_INLINE_PREFIX),
+                "generated item name `{name}` collides with inline runtime prefix `{RUNTIME_INLINE_PREFIX}`"
+            );
         }
     }
 }
