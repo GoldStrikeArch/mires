@@ -39,7 +39,8 @@ mod tests;
 /// | 20 | Phase 5 native `{ s, cap }` `String` hooks (`NativeStr*`). |
 /// | 21 | v4 Phase 3 typed `Rc<[T]>`/`Arc<[T]>` slice allocation hooks (`RcAllocSlice`, `ArcAllocSlice`). |
 /// | 25 | Seam 5: `CastKind::DynUpcast { slot }` for explicit `dyn` supertrait upcasting and `SourceFactId::{FORWARD, NOT_TRACKED}` explicit caller-location sentinels on `Call::track_caller`. |
-pub const JIR_SCHEMA: u16 = 25;
+/// | 26 | Root 3: canonical `BoundaryKind` in `TypeMeta` unifying `.d.mts` synthesis and JS↔Rust boundary marshaling (`Box<T>`, `HashSet`, `BTreeSet`, `JsSetEntries`, `JsBTreeSetEntries`, and all host/std boundary types). |
+pub const JIR_SCHEMA: u16 = 26;
 
 use serde::{Deserialize, Serialize};
 
@@ -61,5 +62,5 @@ pub use semantic::{Body, BodyKind, Call, Callee, DefinitionId, DirectItemRef, It
 pub use summary::{
     Availability, ItemClass, ItemSummary, PhysicalSummary, PhysicalSummaryValidation, SemanticKey,
 };
-pub use types::{SigDescriptor, SigTable, TypeDescriptor, TypeTable};
+pub use types::{BoundaryKind, SigDescriptor, SigTable, TypeDescriptor, TypeTable};
 pub use verify::{VerifyError, VerifyErrorKind};

@@ -11,10 +11,14 @@ import {
   asyncVoidOk,
   bigIntArith,
   bigIntsParity,
+  boxPrimitivesAndRecord,
   btreemapI32InParity,
   btreemapI32ReturnParity,
   btreemapStrInParity,
   btreemapStrReturnParity,
+  btreesetI32Parity,
+  btreesetStrParity,
+  buildTagBag,
   bumpModuleState,
   bytesSliceParity,
   bytesVecParity,
@@ -22,12 +26,16 @@ import {
   checkedJsError,
   checkedStructuredError,
   clearDropLog,
+  consumeTrackedBox,
   echoHostHandle,
   echoJsValue,
+  evalAndRoundtripExpr,
   floatParity,
   hashmapI32Parity,
   hashmapStrParity,
   hashmapStructParity,
+  hashsetI32Parity,
+  hashsetStrParity,
   invokeCallbacks,
   jsUint8ArrayTransform,
   Ledger,
@@ -37,6 +45,7 @@ import {
   rawAddU32,
   resetModuleState,
   roundtripEnvelope,
+  roundtripTree,
   roundtripUser,
   runGuardedCallback,
   runTryCallback,
@@ -56,13 +65,17 @@ import type {
   AsyncReport,
   BigInts,
   CallbackSummary,
+  ExprTree,
   FloatReport,
   HandleEnvelope,
   Priority,
   SessionHandle,
   SmallInts,
   StringReport,
+  TagBag,
   TokenHandle,
+  TrackedNode,
+  TreeNode,
   UserRecord,
   ValidationError,
   WorkflowAction,
@@ -232,8 +245,51 @@ cwDisp[Symbol.dispose]();
 cw.free();
 const rpcP: Promise<string> = rpcFetchSummary("ts");
 
+// 8. Recursive Box<T> ADTs & transparent unboxing
+const expr: ExprTree = {
+  TAG: "Let",
+  name: "x",
+  val: { TAG: "Lit", _0: 5 },
+  body: {
+    TAG: "Add",
+    _0: { TAG: "Neg", _0: { TAG: "Var", _0: "x" } },
+    _1: { TAG: "Lit", _0: 1 },
+  },
+};
+const [exprVal, exprOut]: [bigint, ExprTree] = evalAndRoundtripExpr(expr);
+const tree: TreeNode = {
+  label: "r",
+  next: { label: "n", children: [] },
+  children: [{ label: "c", children: [] }],
+};
+const [treeCount, treeOut]: [number, TreeNode] = roundtripTree(tree);
+const tracked: TrackedNode = { tag: "a", child: { tag: "b" } };
+const trackedCount: number = consumeTrackedBox(tracked);
+const [bxN, bxS, bxRec]: [number, string, UserRecord] = boxPrimitivesAndRecord(1, "s", user);
+
+// 9. HashSet<T>, BTreeSet<T>, and nested TagBag
+const hsStrOut: Set<string> = hashsetStrParity(new Set(["a"]), "b");
+const hsI32Out: Set<number> = hashsetI32Parity(new Set([1, 2]));
+const btSetStrOut: Set<string> = btreesetStrParity(new Set(["a"]), "b");
+const btSetI32Out: Set<number> = btreesetI32Parity(new Set([1, 2]));
+const tagBag: TagBag = buildTagBag("ada", ["rust"]);
+const tagBagTags: Set<string> = tagBag.tags;
+
 void [
   userOut,
+  exprVal,
+  exprOut,
+  treeCount,
+  treeOut,
+  trackedCount,
+  bxN,
+  bxS,
+  bxRec,
+  hsStrOut,
+  hsI32Out,
+  btSetStrOut,
+  btSetI32Out,
+  tagBagTags,
   nextBucket,
   divRes,
   jsErrRes,

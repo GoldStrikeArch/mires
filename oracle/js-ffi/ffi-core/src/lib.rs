@@ -8,7 +8,7 @@
 //! and `async`/`Promise` interop with concurrent tasks and drop guards across `.await`.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use mires::prelude::*;
 use mires::{HostHandle, JsUint8Array};
@@ -939,4 +939,177 @@ pub fn hashmap_struct_parity(
         },
     );
     map
+}
+
+// ============================================================================
+// 7. Recursive Box<T> ADTs, Drop Verification, and HashSet / BTreeSet Parity
+// ============================================================================
+
+/// Recursive expression AST backed by `Box<ExprTree>` (exercises arbitrary nesting beyond 16).
+#[js_export(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExprTree {
+    Lit(i32),
+    Var(String),
+    Neg(Box<ExprTree>),
+    Add(Box<ExprTree>, Box<ExprTree>),
+    Let {
+        name: String,
+        val: Box<ExprTree>,
+        body: Box<ExprTree>,
+    },
+}
+
+fn eval_expr_env(expr: &ExprTree, env: &mut HashMap<String, i64>) -> i64 {
+    match expr {
+        ExprTree::Lit(n) => i64::from(*n),
+        ExprTree::Var(name) => env.get(name).copied().unwrap_or(0),
+        ExprTree::Neg(inner) => eval_expr_env(inner, env).wrapping_neg(),
+        ExprTree::Add(lhs, rhs) => eval_expr_env(lhs, env).wrapping_add(eval_expr_env(rhs, env)),
+        ExprTree::Let { name, val, body } => {
+            let bound = eval_expr_env(val, env);
+            let prev = env.insert(name.clone(), bound);
+            let out = eval_expr_env(body, env);
+            if let Some(old) = prev {
+                env.insert(name.clone(), old);
+            } else {
+                env.remove(name);
+            }
+            out
+        }
+    }
+}
+
+/// Evaluates a recursive `ExprTree` of arbitrary depth and round-trips it back to JS.
+#[js_export(rename_all = "camelCase")]
+pub fn eval_and_roundtrip_expr(expr: ExprTree) -> (i64, ExprTree) {
+    let mut env = HashMap::new();
+    let result = eval_expr_env(&expr, &mut env);
+    (result, expr)
+}
+
+/// Recursive tree struct combining `Option<Box<TreeNode>>` and `Vec<TreeNode>`.
+#[js_export(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeNode {
+    pub label: String,
+    pub next: Option<Box<TreeNode>>,
+    pub children: Vec<TreeNode>,
+}
+
+fn transform_tree_node(mut node: TreeNode) -> (u32, TreeNode) {
+    let mut count = 1u32;
+    node.label = format!("v:{}", node.label);
+    if let Some(next_box) = node.next.take() {
+        let (sub_count, next_val) = transform_tree_node(*next_box);
+        count += sub_count;
+        node.next = Some(Box::new(next_val));
+    }
+    let mut new_children = Vec::with_capacity(node.children.len());
+    for child in node.children {
+        let (sub_count, child_val) = transform_tree_node(child);
+        count += sub_count;
+        new_children.push(child_val);
+    }
+    node.children = new_children;
+    (count, node)
+}
+
+/// Walks a recursive `TreeNode` graph, counts all nodes, prefixes labels, and round-trips it.
+#[js_export(rename_all = "camelCase")]
+pub fn roundtrip_tree(node: TreeNode) -> (u32, TreeNode) {
+    transform_tree_node(node)
+}
+
+/// Recursive boxed node with an observable `Drop` impl to verify JS-constructed `Box<T>` cleanup.
+#[js_export(rename_all = "camelCase")]
+pub struct TrackedNode {
+    pub tag: String,
+    pub child: Option<Box<TrackedNode>>,
+}
+
+impl Drop for TrackedNode {
+    fn drop(&mut self) {
+        push_drop(&format!("TrackedNode:{}", self.tag));
+    }
+}
+
+/// Counts nodes in a JS-constructed `Box<TrackedNode>` chain and drops every boxed node on exit.
+#[allow(clippy::boxed_local)]
+#[js_export(rename_all = "camelCase")]
+pub fn consume_tracked_box(node: Box<TrackedNode>) -> u32 {
+    let mut count = 0u32;
+    let mut cur: Option<&TrackedNode> = Some(&node);
+    while let Some(n) = cur {
+        count += 1;
+        cur = n.child.as_deref();
+    }
+    count
+}
+
+/// Direct `Box<i32>`, `Box<String>`, and `Box<UserRecord>` round-trip (transparently unboxed in JS/TS).
+#[allow(clippy::boxed_local)]
+#[js_export(rename_all = "camelCase")]
+pub fn box_primitives_and_record(
+    n: Box<i32>,
+    s: Box<String>,
+    rec: Box<UserRecord>,
+) -> (Box<i32>, Box<String>, Box<UserRecord>) {
+    (
+        Box::new((*n).wrapping_add(100)),
+        Box::new(format!("{}:boxed", *s)),
+        Box::new(roundtrip_user(*rec)),
+    )
+}
+
+/// Round-trips `HashSet<String>` (JS `Set<string>`), inserting `extra`.
+#[js_export(rename_all = "camelCase")]
+pub fn hashset_str_parity(mut set: HashSet<String>, extra: String) -> HashSet<String> {
+    set.insert(extra);
+    set
+}
+
+/// Transforms `HashSet<i32>` (JS `Set<number>`).
+#[js_export(rename_all = "camelCase")]
+pub fn hashset_i32_parity(set: HashSet<i32>) -> HashSet<i32> {
+    set.into_iter().map(|x| x.wrapping_mul(2).wrapping_add(1)).collect()
+}
+
+/// Round-trips `BTreeSet<String>` inside `Result` (guaranteed sorted JS `Set<string>`, throws on empty).
+#[js_export(rename_all = "camelCase")]
+pub fn btreeset_str_parity(
+    mut set: BTreeSet<String>,
+    extra: String,
+) -> Result<BTreeSet<String>, String> {
+    if set.is_empty() {
+        return Err("empty-btreeset".to_owned());
+    }
+    set.insert(extra);
+    Ok(set)
+}
+
+/// Transforms `BTreeSet<i32>` directly as a sorted JS `Set<number>`.
+#[js_export(rename_all = "camelCase")]
+pub fn btreeset_i32_parity(set: BTreeSet<i32>) -> BTreeSet<i32> {
+    set.into_iter().map(|x| x.wrapping_add(100)).collect()
+}
+
+/// Struct containing a nested `HashSet<String>` field (verifies native Rust->JS set marshaling inside ADTs).
+#[js_export(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagBag {
+    pub owner: String,
+    pub tags: HashSet<String>,
+}
+
+/// Builds a `TagBag` containing `"core"`, `"__proto__"`, and all `extra_tags`.
+#[js_export(rename_all = "camelCase")]
+pub fn build_tag_bag(owner: String, extra_tags: Vec<String>) -> TagBag {
+    let mut tags = HashSet::new();
+    tags.insert("core".to_owned());
+    tags.insert("__proto__".to_owned());
+    for t in extra_tags {
+        tags.insert(t);
+    }
+    TagBag { owner, tags }
 }

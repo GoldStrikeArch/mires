@@ -109,7 +109,7 @@ mod promise;
 pub use executor::*;
 pub use host::*;
 pub use host_value::*;
-pub use map_entries::{JsBTreeMapEntries, JsMapEntries};
+pub use map_entries::{JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetEntries};
 pub use promise::*;
 pub use web::*;
 
@@ -121,7 +121,9 @@ pub mod __export {
     pub use crate::class_handle;
     pub use crate::host::sealed::Sealed as HostSealed;
     pub use crate::host::{HostValue, JsValue};
-    pub use crate::map_entries::{JsBTreeMapEntries, JsMapEntries};
+    pub use crate::map_entries::{
+        JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetEntries,
+    };
     pub use crate::promise::TypedPromise;
     pub use crate::HostHandle;
 }

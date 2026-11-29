@@ -273,7 +273,7 @@ pub struct LayoutFacts {
 }
 
 /// The facts v1's `representation_plan.rs` keyed native representation analysis on
-/// (`TypeMetadata` in schema 11).
+/// (`TypeMetadata` in schema 11), plus canonical JS↔Rust boundary classification (schema 26).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TypeMeta {
     pub candidate: RepresentationCandidate,
@@ -281,6 +281,7 @@ pub struct TypeMeta {
     pub boundary: PinnedBoundary,
     pub allocator: AllocatorIdentity,
     pub iterator: IteratorIdentity,
+    pub boundary_kind: BoundaryKind,
 }
 
 impl Default for TypeMeta {
@@ -291,8 +292,67 @@ impl Default for TypeMeta {
             boundary: PinnedBoundary::None,
             allocator: AllocatorIdentity::NotApplicable,
             iterator: IteratorIdentity::None,
+            boundary_kind: BoundaryKind::None,
         }
     }
+}
+
+/// Canonical JS↔Rust FFI boundary classification computed once from `rustc` (`TyCtxt`)
+/// and shared by `.d.mts` synthesis (`backend/src/dts.rs`) and link-time boundary marshaling
+/// (`jsc-link/src/lower/js/export_boundary.rs`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum BoundaryKind {
+    /// Append-only: postcard serializes this enum by index.
+    ///
+    /// Ordinary Rust type with no special boundary container or host handle identity.
+    #[default]
+    None,
+    /// `alloc::string::String` (`std::string::String`).
+    String,
+    /// `alloc::vec::Vec<T, A>` (`std::vec::Vec`).
+    Vec,
+    /// `core::option::Option<T>` (`std::option::Option`).
+    Option,
+    /// `core::result::Result<T, E>` (`std::result::Result`).
+    Result,
+    /// `alloc::boxed::Box<T, A>` (`std::boxed::Box`).
+    Box,
+    /// `std::collections::HashMap<K, V, S>` or `mires_std::collections::HashMap<K, V, S>`.
+    StdHashMap,
+    /// `mires_js::collections::HashMap<K, V>` (host `Map`-backed map).
+    HostHashMap,
+    /// `alloc::collections::BTreeMap<K, V, A>` (`std::collections::BTreeMap`).
+    BTreeMap,
+    /// `std::collections::HashSet<T, S>` or `mires_std::collections::HashSet<T, S>`.
+    StdHashSet,
+    /// `mires_js::collections::HashSet<T>` (host `Map`-backed set).
+    HostHashSet,
+    /// `alloc::collections::BTreeSet<T, A>` (`std::collections::BTreeSet`).
+    BTreeSet,
+    /// `mires_js::JsMapEntries<K, V>` transparent adapter (`Vec<(K, V)>`).
+    JsMapEntries,
+    /// `mires_js::JsBTreeMapEntries<K, V>` transparent adapter (`Vec<(K, V)>`).
+    JsBTreeMapEntries,
+    /// `mires_js::JsSetEntries<T>` transparent adapter (`Vec<T>`).
+    JsSetEntries,
+    /// `mires_js::JsBTreeSetEntries<T>` transparent adapter (`Vec<T>`).
+    JsBTreeSetEntries,
+    /// `mires_js::JsValue` or `mires_js::HostHandle` (TS `unknown`, runtime identity).
+    HostAny,
+    /// `mires_js::JsString` (TS `string`, runtime identity).
+    JsString,
+    /// `mires_js::JsArray<T>` (TS `T[]`, runtime identity).
+    JsArray,
+    /// `mires_js::JsUint8Array` (TS `Uint8Array`, runtime identity).
+    JsUint8Array,
+    /// `mires_js::JsFn<Args, Ret>` (TS `(...args) => Ret`, runtime identity).
+    JsFn,
+    /// `mires_js::Promise` (TS `Promise<unknown>`, runtime identity).
+    Promise,
+    /// `mires_js::TypedPromise<R>` (TS `Promise<R>`, runtime identity).
+    TypedPromise,
+    /// User/framework `#[js_opaque]` or `#[js_opaque(ts = "...")]` handle (runtime identity).
+    Opaque,
 }
 
 /// Exact standard-library iterator identity supplied by rustc diagnostic items.
@@ -1206,6 +1266,61 @@ impl TypeTable {
             return Err(VerifyError::new(
                 "late-IR primitive enum fact contradicts its enum representation",
             ));
+        }
+        match descriptor.meta.boundary_kind {
+            BoundaryKind::None => {}
+            BoundaryKind::Option | BoundaryKind::Result => {
+                if !matches!(
+                    descriptor.kind,
+                    TypeKind::Adt {
+                        form: NominalForm::Enum,
+                        ..
+                    }
+                ) {
+                    return Err(VerifyError::new(
+                        "late-IR enum boundary kind attached to a non-enum type",
+                    ));
+                }
+            }
+            BoundaryKind::String
+            | BoundaryKind::Vec
+            | BoundaryKind::Box
+            | BoundaryKind::StdHashMap
+            | BoundaryKind::HostHashMap
+            | BoundaryKind::BTreeMap
+            | BoundaryKind::StdHashSet
+            | BoundaryKind::HostHashSet
+            | BoundaryKind::BTreeSet
+            | BoundaryKind::JsMapEntries
+            | BoundaryKind::JsBTreeMapEntries
+            | BoundaryKind::JsSetEntries
+            | BoundaryKind::JsBTreeSetEntries => {
+                if !matches!(
+                    descriptor.kind,
+                    TypeKind::Adt {
+                        form: NominalForm::Struct,
+                        ..
+                    }
+                ) {
+                    return Err(VerifyError::new(
+                        "late-IR struct boundary kind attached to a non-struct type",
+                    ));
+                }
+            }
+            BoundaryKind::HostAny
+            | BoundaryKind::JsString
+            | BoundaryKind::JsArray
+            | BoundaryKind::JsUint8Array
+            | BoundaryKind::JsFn
+            | BoundaryKind::Promise
+            | BoundaryKind::TypedPromise
+            | BoundaryKind::Opaque => {
+                if !matches!(descriptor.kind, TypeKind::Adt { .. }) {
+                    return Err(VerifyError::new(
+                        "late-IR host/opaque boundary kind attached to a non-ADT type",
+                    ));
+                }
+            }
         }
         Ok(())
     }

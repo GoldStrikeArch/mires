@@ -2424,6 +2424,7 @@ mod tests {
                 boundary: PinnedBoundary::None,
                 allocator: AllocatorIdentity::Global,
                 iterator: IteratorIdentity::None,
+                ..TypeMeta::default()
             },
             js: base_facts(t_vec),
         };

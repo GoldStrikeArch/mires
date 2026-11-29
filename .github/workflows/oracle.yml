@@ -85,9 +85,20 @@ jobs:
           node-version: 24
           cache: npm
 
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: denoland/setup-deno@v2
+
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: mires-oracle
+
+      - name: Print toolchain and JS engine versions
+        run: |
+          rustc --version --verbose
+          node --version
+          bun --version
+          deno --version
 
       - name: Install Node devDependencies (TypeScript for .d.mts verification)
         run: npm ci --ignore-scripts
@@ -98,20 +109,25 @@ jobs:
           bash scripts/build.sh --locked
           cargo build --release --locked -p cargo-mires
 
-      - name: Run JS-Rust FFI, multi-chunk ESM & TypeScript differential suite
+      - name: Run JS-Rust FFI, multi-chunk ESM & TypeScript differential suite (Node + Bun + Deno)
         run: |
           unset CARGO_INCREMENTAL
-          node oracle/run-js-ffi.mjs --tier "${{ inputs.tier || 'full' }}" --require-tsc
+          node oracle/run-js-ffi.mjs --tier "${{ inputs.tier || 'full' }}" --engines node,bun,deno --require-tsc
 
       - name: Run unmodified upstream crates.io differential oracle
         run: |
           unset CARGO_INCREMENTAL
           node oracle/run-upstream-crates.mjs --tier "${{ inputs.tier || 'full' }}"
 
+      - name: Run upstream crates.io release-speed differential oracle (fast tier)
+        run: |
+          unset CARGO_INCREMENTAL
+          node oracle/run-upstream-crates.mjs --tier fast --profiles release-speed --out-dir build/oracle/upstream-release-speed
+
       - name: Publish JS-FFI and upstream crates scorecards to job summary
         if: always()
         run: |
-          for card in build/oracle/js-ffi-scorecard.md build/oracle/upstream-crates-scorecard.md; do
+          for card in build/oracle/js-ffi-scorecard.md build/oracle/upstream-crates-scorecard.md build/oracle/upstream-release-speed/upstream-crates-scorecard.md; do
             if [ -f "$card" ]; then
               cat "$card" >> "$GITHUB_STEP_SUMMARY"
             fi
@@ -127,5 +143,7 @@ jobs:
             build/oracle/js-ffi-receipt.json
             build/oracle/upstream-crates-scorecard.md
             build/oracle/upstream-crates-receipt.json
+            build/oracle/upstream-release-speed/upstream-crates-scorecard.md
+            build/oracle/upstream-release-speed/upstream-crates-receipt.json
           if-no-files-found: warn
           retention-days: 30

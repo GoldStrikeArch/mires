@@ -7,20 +7,23 @@
 //! and prints a canonical JSON digest to stdout for differential comparison against Mires ESM
 //! outputs across all profiles and JS engines.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use ffi_chunks::{
     alpha_push, alpha_reset, beta_bump, beta_summary, beta_take_drops, ChunkCounter,
 };
 use ffi_core::{
-    array_and_tuple_parity, big_int_arith, big_ints_parity, btreemap_i32_in_parity,
-    btreemap_i32_return_parity, btreemap_str_in_parity, btreemap_str_return_parity,
-    bytes_slice_parity, bytes_vec_parity, checked_divide,
-    checked_js_error, checked_structured_error, clear_drop_log, float_parity, hashmap_i32_parity,
-    hashmap_str_parity, optional_tail_echo, process_action, raw_add_u32, roundtrip_user,
+    array_and_tuple_parity, big_int_arith, big_ints_parity, box_primitives_and_record,
+    btreemap_i32_in_parity, btreemap_i32_return_parity, btreemap_str_in_parity,
+    btreemap_str_return_parity, btreeset_i32_parity, btreeset_str_parity, build_tag_bag,
+    bytes_slice_parity, bytes_vec_parity, checked_divide, checked_js_error,
+    checked_structured_error, clear_drop_log, consume_tracked_box, eval_and_roundtrip_expr,
+    float_parity, hashmap_i32_parity, hashmap_str_parity, hashset_i32_parity, hashset_str_parity,
+    optional_tail_echo, process_action, raw_add_u32, roundtrip_tree, roundtrip_user,
     small_ints_parity, str_ref_parity, string_parity, take_drop_log, vec_nested_parity, Address,
-    BigInts, HttpBucket, Ledger, Priority, SmallInts, StringReport, UserRecord, WorkflowAction,
+    BigInts, ExprTree, HttpBucket, Ledger, Priority, SmallInts, StringReport, TrackedNode,
+    TreeNode, UserRecord, WorkflowAction,
 };
 
 fn j_str(s: &str) -> String {
@@ -128,6 +131,34 @@ fn j_string_report(r: &StringReport) -> String {
         ("echoed", j_str(&r.echoed)),
         ("reversedChars", j_str(&r.reversed_chars)),
         ("utf8Hex", j_str(&r.utf8_hex)),
+    ])
+}
+
+fn j_expr_tree(e: &ExprTree) -> String {
+    match e {
+        ExprTree::Lit(n) => j_obj(&[("TAG", j_str("Lit")), ("_0", n.to_string())]),
+        ExprTree::Var(name) => j_obj(&[("TAG", j_str("Var")), ("_0", j_str(name))]),
+        ExprTree::Neg(inner) => j_obj(&[("TAG", j_str("Neg")), ("_0", j_expr_tree(inner))]),
+        ExprTree::Add(lhs, rhs) => j_obj(&[
+            ("TAG", j_str("Add")),
+            ("_0", j_expr_tree(lhs)),
+            ("_1", j_expr_tree(rhs)),
+        ]),
+        ExprTree::Let { name, val, body } => j_obj(&[
+            ("TAG", j_str("Let")),
+            ("body", j_expr_tree(body)),
+            ("name", j_str(name)),
+            ("val", j_expr_tree(val)),
+        ]),
+    }
+}
+
+fn j_tree_node(n: &TreeNode) -> String {
+    let children: Vec<String> = n.children.iter().map(j_tree_node).collect();
+    j_obj(&[
+        ("children", j_arr(&children)),
+        ("label", j_str(&n.label)),
+        ("next", j_opt(&n.next, |b| j_tree_node(b))),
     ])
 }
 
@@ -611,6 +642,143 @@ fn main() {
             ("s2ItemCount", s2.item_count.to_string()),
             ("s2Items", j_arr(&s2.items.iter().map(|s| j_str(s)).collect::<Vec<_>>())),
             ("step", j_arr(&[step.0.to_string(), step.1.to_string()])),
+        ]),
+    ));
+
+    // 8. Recursive Box<T> ADTs, Drop verification, and direct Box round-trips
+    let mut deep_expr = ExprTree::Add(
+        Box::new(ExprTree::Var("x".to_owned())),
+        Box::new(ExprTree::Lit(7)),
+    );
+    for i in 0..25 {
+        deep_expr = if i % 3 == 0 {
+            ExprTree::Neg(Box::new(deep_expr))
+        } else {
+            ExprTree::Add(Box::new(ExprTree::Lit(i + 1)), Box::new(deep_expr))
+        };
+    }
+    let deep_expr = ExprTree::Let {
+        name: "x".to_owned(),
+        val: Box::new(ExprTree::Lit(5)),
+        body: Box::new(deep_expr),
+    };
+    let (expr_val, expr_echo) = eval_and_roundtrip_expr(deep_expr);
+
+    let sample_tree = TreeNode {
+        label: "root".to_owned(),
+        next: Some(Box::new(TreeNode {
+            label: "next-1".to_owned(),
+            next: Some(Box::new(TreeNode {
+                label: "next-2".to_owned(),
+                next: None,
+                children: Vec::new(),
+            })),
+            children: vec![TreeNode {
+                label: "next-1-child".to_owned(),
+                next: None,
+                children: Vec::new(),
+            }],
+        })),
+        children: vec![
+            TreeNode {
+                label: "c0".to_owned(),
+                next: None,
+                children: vec![TreeNode {
+                    label: "c0-0".to_owned(),
+                    next: None,
+                    children: Vec::new(),
+                }],
+            },
+            TreeNode {
+                label: "c1".to_owned(),
+                next: None,
+                children: Vec::new(),
+            },
+        ],
+    };
+    let (tree_count, tree_echo) = roundtrip_tree(sample_tree);
+
+    clear_drop_log();
+    let tracked = Box::new(TrackedNode {
+        tag: "root".to_owned(),
+        child: Some(Box::new(TrackedNode {
+            tag: "l1".to_owned(),
+            child: Some(Box::new(TrackedNode {
+                tag: "l2".to_owned(),
+                child: Some(Box::new(TrackedNode {
+                    tag: "l3".to_owned(),
+                    child: Some(Box::new(TrackedNode {
+                        tag: "leaf".to_owned(),
+                        child: None,
+                    })),
+                })),
+            })),
+        })),
+    });
+    let tracked_count = consume_tracked_box(tracked);
+    let tracked_drops: Vec<String> = take_drop_log().into_iter().map(|s| j_str(&s)).collect();
+
+    let (bx_n, bx_s, bx_rec) = box_primitives_and_record(
+        Box::new(-17),
+        Box::new("hi".to_owned()),
+        Box::new(sample_user(true)),
+    );
+    cases.push((
+        "recursive_box_adts",
+        j_obj(&[
+            ("boxDirectN", bx_n.to_string()),
+            ("boxDirectRec", j_user(&bx_rec)),
+            ("boxDirectS", j_str(&bx_s)),
+            ("exprEcho", j_expr_tree(&expr_echo)),
+            ("exprVal", j_str(&expr_val.to_string())),
+            ("trackedCount", tracked_count.to_string()),
+            ("trackedDrops", j_arr(&tracked_drops)),
+            ("treeCount", tree_count.to_string()),
+            ("treeEcho", j_tree_node(&tree_echo)),
+        ]),
+    ));
+
+    // 9. HashSet<T>, BTreeSet<T>, and nested struct HashSet<String> parity
+    let mut hs_str_in = HashSet::new();
+    for s in ["__proto__", "constructor", "rust🦀", ""] {
+        hs_str_in.insert(s.to_owned());
+    }
+    let mut hs_str_out: Vec<String> = hashset_str_parity(hs_str_in, "extra".to_owned())
+        .into_iter()
+        .collect();
+    hs_str_out.sort();
+
+    let hs_i32_in: HashSet<i32> = [-10, 0, 7, 42].into_iter().collect();
+    let mut hs_i32_out: Vec<i32> = hashset_i32_parity(hs_i32_in).into_iter().collect();
+    hs_i32_out.sort();
+
+    let mut bt_set_str_in = BTreeSet::new();
+    for s in ["zeta", "__proto__", "alpha", "🦀"] {
+        bt_set_str_in.insert(s.to_owned());
+    }
+    let bt_set_str_out: Vec<String> = btreeset_str_parity(bt_set_str_in, "beta".to_owned())
+        .expect("non-empty btreeset")
+        .into_iter()
+        .collect();
+    let bt_set_str_empty_err = btreeset_str_parity(BTreeSet::new(), "x".to_owned()).unwrap_err();
+
+    let bt_set_i32_in: BTreeSet<i32> = [50, -5, 0, 12].into_iter().collect();
+    let bt_set_i32_out: Vec<i32> = btreeset_i32_parity(bt_set_i32_in).into_iter().collect();
+
+    let bag = build_tag_bag("ada".to_owned(), vec!["ts".to_owned(), "🦀".to_owned()]);
+    let mut bag_tags: Vec<String> = bag.tags.into_iter().collect();
+    bag_tags.sort();
+
+    cases.push((
+        "sets",
+        j_obj(&[
+            ("btI32", j_arr(&bt_set_i32_out.iter().map(|x| x.to_string()).collect::<Vec<_>>())),
+            ("btStr", j_arr(&bt_set_str_out.iter().map(|s| j_str(s)).collect::<Vec<_>>())),
+            ("btStrEmptyErr", j_str(&bt_set_str_empty_err)),
+            ("hsI32", j_arr(&hs_i32_out.iter().map(|x| x.to_string()).collect::<Vec<_>>())),
+            ("hsStr", j_arr(&hs_str_out.iter().map(|s| j_str(s)).collect::<Vec<_>>())),
+            ("tagBagOwner", j_str(&bag.owner)),
+            ("tagBagTags", j_arr(&bag_tags.iter().map(|s| j_str(s)).collect::<Vec<_>>())),
         ]),
     ));
 

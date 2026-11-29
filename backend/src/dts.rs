@@ -41,13 +41,16 @@ use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 
+use rcgjs_object::jir::types::BoundaryKind;
+
+use crate::jir::classify::classify_boundary;
 use crate::value::{enum_repr, EnumRepr, TAG};
 
 pub(crate) use rcgjs_object::dts::Dts;
 
-/// How deep a type is followed before it is called opaque. A type that nests further than this is
-/// not one an island entry point takes.
-const MAX_DEPTH: u32 = 8;
+/// Safety depth ceiling for non-nominal structural recursion; nominal structs and enums break
+/// cycles immediately via `DtsState::resolved_names` before checking this ceiling.
+const MAX_DEPTH: u32 = 32;
 
 /// TypeScript spelling discovered from a `#[js_opaque]` associated constant (`__MIRES_TS_TYPE`).
 enum OpaqueTs {
@@ -246,56 +249,12 @@ fn ts_array_type(inner: String) -> String {
     }
 }
 
-/// Whether `did` is `alloc::string::String` (`std::string::String`).
-fn is_string_def(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> bool {
-    tcx.lang_items().string() == Some(did)
-        || tcx
-            .get_diagnostic_name(did)
-            .is_some_and(|name| name.as_str() == "String")
-        || matches!(
-            tcx.def_path_str(did).as_str(),
-            "alloc::string::String" | "std::string::String"
-        )
-}
-
-/// Whether `did` is `alloc::vec::Vec` (`std::vec::Vec`).
-fn is_vec_def(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> bool {
-    tcx.get_diagnostic_name(did)
-        .is_some_and(|name| name.as_str() == "Vec")
-        || matches!(
-            tcx.def_path_str(did).as_str(),
-            "alloc::vec::Vec" | "std::vec::Vec"
-        )
-}
-
-/// Whether `did` is `core::option::Option` (`std::option::Option`).
-fn is_option_def(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> bool {
-    tcx.lang_items().option_type() == Some(did)
-        || tcx
-            .get_diagnostic_name(did)
-            .is_some_and(|name| name.as_str() == "Option")
-        || matches!(
-            tcx.def_path_str(did).as_str(),
-            "core::option::Option" | "std::option::Option"
-        )
-}
-
-/// Whether `did` is `core::result::Result` (`std::result::Result`).
-fn is_result_def(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> bool {
-    tcx.get_diagnostic_name(did)
-        .is_some_and(|name| name.as_str() == "Result")
-        || matches!(
-            tcx.def_path_str(did).as_str(),
-            "core::result::Result" | "std::result::Result"
-        )
-}
-
 /// If `ty` is `Option<T>`, returns `Some(T)`.
 fn option_inner_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     let ty::Adt(def, args) = ty.kind() else {
         return None;
     };
-    if !is_option_def(tcx, def.did()) {
+    if classify_boundary(tcx, def.did()) != BoundaryKind::Option {
         return None;
     }
     args.types().next()
@@ -306,7 +265,7 @@ fn result_type_args<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
     let ty::Adt(def, args) = ty.kind() else {
         return None;
     };
-    if !is_result_def(tcx, def.did()) {
+    if classify_boundary(tcx, def.did()) != BoundaryKind::Result {
         return None;
     }
     let mut types = args.types();
@@ -323,68 +282,15 @@ fn type_key(name: &str, is_js_export: bool) -> String {
     }
 }
 
-/// Whether `did` names a known `mires_js` item.
-fn is_mires_js_type(
-    tcx: TyCtxt<'_>,
-    did: rustc_hir::def_id::DefId,
-    expected_item: &str,
-    expected_suffix: &str,
-) -> bool {
-    let crate_name = tcx.crate_name(did.krate);
-    let item_name = tcx.item_name(did);
-    if crate_name.as_str() == "mires_js" && item_name.as_str() == expected_item {
-        return true;
-    }
-    let path = tcx.def_path_str(did);
-    path == expected_suffix || path.ends_with(&format!("::{expected_suffix}"))
-}
-
 /// If `ty` is `mires_js::promise::TypedPromise<R>`, returns `Some(R)`.
 fn typed_promise_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     let ty::Adt(def, args) = ty.kind() else {
         return None;
     };
-    if !is_mires_js_type(
-        tcx,
-        def.did(),
-        "TypedPromise",
-        "mires_js::promise::TypedPromise",
-    ) {
+    if classify_boundary(tcx, def.did()) != BoundaryKind::TypedPromise {
         return None;
     }
     args.types().next()
-}
-
-/// Whether `did` is `std::collections::HashMap`, `mires_std::collections::HashMap`, or
-/// `alloc::collections::BTreeMap` (`std::collections::BTreeMap`).
-fn is_std_map_def(tcx: TyCtxt<'_>, did: rustc_hir::def_id::DefId) -> bool {
-    if tcx
-        .get_diagnostic_name(did)
-        .is_some_and(|name| matches!(name.as_str(), "HashMap" | "BTreeMap"))
-    {
-        return true;
-    }
-    let crate_name = tcx.crate_name(did.krate);
-    let item_name = tcx.item_name(did);
-    if matches!(crate_name.as_str(), "std" | "mires_std") && item_name.as_str() == "HashMap" {
-        return true;
-    }
-    if matches!(crate_name.as_str(), "alloc" | "std" | "mires_std")
-        && item_name.as_str() == "BTreeMap"
-    {
-        return true;
-    }
-    matches!(
-        tcx.def_path_str(did).as_str(),
-        "std::collections::HashMap"
-            | "std::collections::hash_map::HashMap"
-            | "std::collections::hash::map::HashMap"
-            | "mires_std::collections::HashMap"
-            | "mires_std::collections::hash_map::HashMap"
-            | "alloc::collections::BTreeMap"
-            | "alloc::collections::btree::map::BTreeMap"
-            | "std::collections::BTreeMap"
-    )
 }
 
 /// Whether map key type `ty` is a string key (`String`, `&str`, or `str`), which marshals to
@@ -393,9 +299,28 @@ fn is_string_key_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     match ty.kind() {
         ty::Str => true,
         ty::Ref(_, pointee, mutbl) if !mutbl.is_mut() => pointee.is_str(),
-        ty::Adt(def, _) => is_string_def(tcx, def.did()),
+        ty::Adt(def, _) => classify_boundary(tcx, def.did()) == BoundaryKind::String,
         _ => false,
     }
+}
+
+/// Whether generic allocator argument `alloc_arg` of `Box`/`Vec` is a custom (non-`Global`)
+/// allocator.
+fn has_custom_allocator<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    alloc_arg: usize,
+) -> bool {
+    let Some(allocator) = args.types().nth(alloc_arg) else {
+        return false;
+    };
+    let Some(global) = tcx.lang_items().global_alloc_ty() else {
+        return false;
+    };
+    !matches!(
+        allocator.kind(),
+        ty::Adt(def, alloc_args) if def.did() == global && alloc_args.is_empty()
+    )
 }
 
 /// Formats a map-like `(K, V)` generic type as `Record<string, V>` or `Map<K, V>`.
@@ -420,92 +345,148 @@ fn ts_map_type<'tcx>(
     }
 }
 
-/// Recognized `mires_js` host handle and boundary adapter types for `#[js_export]` `.d.ts` output.
-fn mires_js_host_type<'tcx>(
+/// Formats a set-like `T` generic type as `Set<T>`.
+fn ts_set_type<'tcx>(
     state: &mut DtsState<'tcx>,
-    did: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+    depth: u32,
+) -> String {
+    let elem_ts = args
+        .types()
+        .next()
+        .map(|elem_ty| ts_type(state, elem_ty, depth + 1, true))
+        .unwrap_or_else(|| "unknown".to_owned());
+    format!("Set<{elem_ts}>")
+}
+
+/// Formats a canonical [`BoundaryKind`] ADT for `#[js_export]` `.d.ts` output.
+///
+/// Returns `None` for ordinary user ADTs (`BoundaryKind::None`) and opaque handles
+/// (`BoundaryKind::Opaque`, handled uniformly for both exported and raw signatures).
+fn boundary_adt_ts<'tcx>(
+    state: &mut DtsState<'tcx>,
+    kind: BoundaryKind,
     args: ty::GenericArgsRef<'tcx>,
     depth: u32,
 ) -> Option<String> {
     let tcx = state.tcx;
-    if is_mires_js_type(tcx, did, "JsValue", "mires_js::host::JsValue")
-        || is_mires_js_type(tcx, did, "HostHandle", "mires_js::HostHandle")
-    {
-        return Some("unknown".to_owned());
-    }
-    if is_mires_js_type(tcx, did, "JsUint8Array", "mires_js::web::JsUint8Array") {
-        return Some("Uint8Array".to_owned());
-    }
-    if is_mires_js_type(tcx, did, "JsString", "mires_js::host_value::JsString") {
-        return Some("string".to_owned());
-    }
-    if is_mires_js_type(tcx, did, "JsArray", "mires_js::host_value::JsArray") {
-        let elem = args
-            .types()
-            .next()
-            .map(|inner| ts_type(state, inner, depth + 1, true))
-            .unwrap_or_else(|| "unknown".to_owned());
-        return Some(ts_array_type(elem));
-    }
-    if is_mires_js_type(tcx, did, "Promise", "mires_js::promise::Promise") {
-        return Some("Promise<unknown>".to_owned());
-    }
-    if is_mires_js_type(tcx, did, "TypedPromise", "mires_js::promise::TypedPromise") {
-        let Some(inner_ty) = args.types().next() else {
-            return Some("Promise<unknown>".to_owned());
-        };
-        if let Some((ok_ty, _)) = result_type_args(tcx, inner_ty) {
-            let ok_ts = if ok_ty.is_unit() {
-                "void".to_owned()
-            } else {
-                ts_type(state, ok_ty, depth + 1, true)
+    match kind {
+        BoundaryKind::None | BoundaryKind::Opaque => None,
+        BoundaryKind::HostAny => Some("unknown".to_owned()),
+        BoundaryKind::JsUint8Array => Some("Uint8Array".to_owned()),
+        BoundaryKind::JsString | BoundaryKind::String => Some("string".to_owned()),
+        BoundaryKind::JsArray => {
+            let elem = args
+                .types()
+                .next()
+                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .unwrap_or_else(|| "unknown".to_owned());
+            Some(ts_array_type(elem))
+        }
+        BoundaryKind::Vec => {
+            if has_custom_allocator(tcx, args, 1) {
+                return None;
+            }
+            let elem = args
+                .types()
+                .next()
+                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .unwrap_or_else(|| "unknown".to_owned());
+            Some(ts_array_type(elem))
+        }
+        BoundaryKind::Box => {
+            if has_custom_allocator(tcx, args, 1) {
+                return Some("unknown".to_owned());
+            }
+            let Some(inner) = args.types().next() else {
+                return Some("unknown".to_owned());
             };
-            return Some(format!("Promise<{ok_ts}>"));
+            if !inner.is_sized(tcx, crate::value::typing_env()) {
+                return Some("unknown".to_owned());
+            }
+            Some(ts_type(state, inner, depth + 1, true))
         }
-        if inner_ty.is_unit() {
-            return Some("Promise<void>".to_owned());
+        BoundaryKind::Promise => Some("Promise<unknown>".to_owned()),
+        BoundaryKind::TypedPromise => {
+            let Some(inner_ty) = args.types().next() else {
+                return Some("Promise<unknown>".to_owned());
+            };
+            if let Some((ok_ty, _)) = result_type_args(tcx, inner_ty) {
+                let ok_ts = if ok_ty.is_unit() {
+                    "void".to_owned()
+                } else {
+                    ts_type(state, ok_ty, depth + 1, true)
+                };
+                return Some(format!("Promise<{ok_ts}>"));
+            }
+            if inner_ty.is_unit() {
+                return Some("Promise<void>".to_owned());
+            }
+            Some(format!(
+                "Promise<{}>",
+                ts_type(state, inner_ty, depth + 1, true)
+            ))
         }
-        return Some(format!(
-            "Promise<{}>",
-            ts_type(state, inner_ty, depth + 1, true)
-        ));
+        BoundaryKind::JsFn => {
+            let mut type_args = args.types();
+            let params_ts = match type_args.next() {
+                Some(args_ty) => match args_ty.kind() {
+                    ty::Tuple(elems) => elems
+                        .iter()
+                        .enumerate()
+                        .map(|(i, elem)| {
+                            format!("arg{i}: {}", ts_type(state, elem, depth + 1, true))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => format!("arg0: {}", ts_type(state, args_ty, depth + 1, true)),
+                },
+                None => String::new(),
+            };
+            let ret_ts = match type_args.next() {
+                Some(ret_ty) if ret_ty.is_unit() => "void".to_owned(),
+                Some(ret_ty) => ts_type(state, ret_ty, depth + 1, true),
+                None => "void".to_owned(),
+            };
+            Some(format!("({params_ts}) => {ret_ts}"))
+        }
+        BoundaryKind::StdHashMap
+        | BoundaryKind::HostHashMap
+        | BoundaryKind::BTreeMap
+        | BoundaryKind::JsMapEntries
+        | BoundaryKind::JsBTreeMapEntries => Some(ts_map_type(state, args, depth)),
+        BoundaryKind::StdHashSet
+        | BoundaryKind::HostHashSet
+        | BoundaryKind::BTreeSet
+        | BoundaryKind::JsSetEntries
+        | BoundaryKind::JsBTreeSetEntries => Some(ts_set_type(state, args, depth)),
+        BoundaryKind::Option => {
+            let inner = args
+                .types()
+                .next()
+                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .unwrap_or_else(|| "unknown".to_owned());
+            Some(if inner.contains(" => ") {
+                format!("({inner}) | undefined")
+            } else {
+                format!("{inner} | undefined")
+            })
+        }
+        BoundaryKind::Result => {
+            let mut type_args = args.types();
+            let ok_ts = type_args
+                .next()
+                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .unwrap_or_else(|| "unknown".to_owned());
+            let err_ts = type_args
+                .next()
+                .map(|inner| ts_type(state, inner, depth + 1, true))
+                .unwrap_or_else(|| "unknown".to_owned());
+            Some(format!(
+                "{{ {TAG}: \"Ok\"; _0: {ok_ts} }} | {{ {TAG}: \"Err\"; _0: {err_ts} }}"
+            ))
+        }
     }
-    if is_mires_js_type(tcx, did, "JsFn", "mires_js::host::JsFn") {
-        let mut type_args = args.types();
-        let params_ts = match type_args.next() {
-            Some(args_ty) => match args_ty.kind() {
-                ty::Tuple(elems) => elems
-                    .iter()
-                    .enumerate()
-                    .map(|(i, elem)| format!("arg{i}: {}", ts_type(state, elem, depth + 1, true)))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                _ => format!("arg0: {}", ts_type(state, args_ty, depth + 1, true)),
-            },
-            None => String::new(),
-        };
-        let ret_ts = match type_args.next() {
-            Some(ret_ty) if ret_ty.is_unit() => "void".to_owned(),
-            Some(ret_ty) => ts_type(state, ret_ty, depth + 1, true),
-            None => "void".to_owned(),
-        };
-        return Some(format!("({params_ts}) => {ret_ts}"));
-    }
-    if is_mires_js_type(
-        tcx,
-        did,
-        "JsMapEntries",
-        "mires_js::map_entries::JsMapEntries",
-    ) || is_mires_js_type(
-        tcx,
-        did,
-        "JsBTreeMapEntries",
-        "mires_js::map_entries::JsBTreeMapEntries",
-    ) || is_mires_js_type(tcx, did, "HashMap", "mires_js::collections::map::HashMap")
-    {
-        return Some(ts_map_type(state, args, depth));
-    }
-    None
 }
 
 /// The TypeScript for `ty`, registering any named types it needs in `state`.
@@ -515,6 +496,9 @@ fn ts_type<'tcx>(
     depth: u32,
     is_js_export: bool,
 ) -> String {
+    if let Some(existing) = state.resolved_names.get(&ty) {
+        return existing.clone();
+    }
     if depth > MAX_DEPTH {
         return "unknown".to_owned();
     }
@@ -566,70 +550,35 @@ fn ts_type<'tcx>(
             }
         }
         ty::Adt(def, args) => {
+            let boundary_kind = classify_boundary(tcx, def.did());
             if is_js_export {
-                if let Some(host_ts) = mires_js_host_type(state, def.did(), args, depth) {
-                    return host_ts;
-                }
-                if is_string_def(tcx, def.did()) {
-                    return "string".to_owned();
-                }
-                if is_vec_def(tcx, def.did()) {
-                    let elem = args
-                        .types()
-                        .next()
-                        .map(|inner| ts_type(state, inner, depth + 1, true))
-                        .unwrap_or_else(|| "unknown".to_owned());
-                    return ts_array_type(elem);
-                }
-                if is_std_map_def(tcx, def.did()) {
-                    return ts_map_type(state, args, depth);
-                }
-                if is_option_def(tcx, def.did()) {
-                    let inner = args
-                        .types()
-                        .next()
-                        .map(|inner| ts_type(state, inner, depth + 1, true))
-                        .unwrap_or_else(|| "unknown".to_owned());
-                    return if inner.contains(" => ") {
-                        format!("({inner}) | undefined")
-                    } else {
-                        format!("{inner} | undefined")
-                    };
-                }
-                if is_result_def(tcx, def.did()) {
-                    let mut type_args = args.types();
-                    let ok_ts = type_args
-                        .next()
-                        .map(|inner| ts_type(state, inner, depth + 1, true))
-                        .unwrap_or_else(|| "unknown".to_owned());
-                    let err_ts = type_args
-                        .next()
-                        .map(|inner| ts_type(state, inner, depth + 1, true))
-                        .unwrap_or_else(|| "unknown".to_owned());
-                    return format!(
-                        "{{ {TAG}: \"Ok\"; _0: {ok_ts} }} | {{ {TAG}: \"Err\"; _0: {err_ts} }}"
-                    );
+                if let Some(ts) = boundary_adt_ts(state, boundary_kind, args, depth) {
+                    return ts;
                 }
             }
-            if let Some(opaque) = opaque_handle(tcx, def.did()) {
-                return match opaque {
-                    OpaqueTs::Explicit(ts) => ts,
-                    OpaqueTs::Branded(preferred) => {
-                        let existing_same_def = state.name_owners.get(&preferred).is_some_and(
-                            |owner| matches!(owner.kind(), ty::Adt(d, _) if d.did() == def.did()),
-                        );
-                        let name = if existing_same_def {
-                            preferred
-                        } else {
-                            state.claim_name(ty, preferred)
-                        };
-                        state.types.insert(
-                            type_key(&name, is_js_export),
-                            format!("{{ readonly __{name}: unique symbol }}"),
-                        );
-                        name
-                    }
-                };
+            if boundary_kind == BoundaryKind::Opaque {
+                if let Some(opaque) = opaque_handle(tcx, def.did()) {
+                    return match opaque {
+                        OpaqueTs::Explicit(ts) => ts,
+                        OpaqueTs::Branded(preferred) => {
+                            let existing_same_def = state.name_owners.get(&preferred).is_some_and(
+                                |owner| {
+                                    matches!(owner.kind(), ty::Adt(d, _) if d.did() == def.did())
+                                },
+                            );
+                            let name = if existing_same_def {
+                                preferred
+                            } else {
+                                state.claim_name(ty, preferred)
+                            };
+                            state.types.insert(
+                                type_key(&name, is_js_export),
+                                format!("{{ readonly __{name}: unique symbol }}"),
+                            );
+                            name
+                        }
+                    };
+                }
             }
             match def.is_enum() {
                 true => ts_enum(state, ty, *def, args, depth, is_js_export),

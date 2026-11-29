@@ -5,8 +5,13 @@
 import {
   arrayAndTupleParity,
   bigIntArith,
+  boxPrimitivesAndRecord,
   btreemapI32ReturnParity,
   btreemapStrReturnParity,
+  btreesetI32Parity,
+  btreesetStrParity,
+  evalAndRoundtripExpr,
+  hashsetStrParity,
   invokeCallbacks,
   jsUint8ArrayTransform,
   Ledger,
@@ -18,8 +23,11 @@ import {
 } from "./ffi_core/ffi_core.mjs";
 import type {
   Address,
+  ExprTree,
   SessionHandle,
+  TagBag,
   TokenHandle,
+  TreeNode,
   UserRecord,
   WorkflowAction,
 } from "./ffi_core/ffi_core.mjs";
@@ -134,4 +142,37 @@ const _wrongBtreeStr: Map<string, number> = btreemapStrReturnParity({ a: 1 }, "b
 // @ts-expect-error BTreeMap<i32, String> returns Map<number, string>, not Record
 const _wrongBtreeI32: Record<string, string> = btreemapI32ReturnParity(new Map([[1, "a"]]));
 
-void [_wrongAlphaImport, _wrongBetaImport, _forbiddenShared, _wrongBtreeStr, _wrongBtreeI32];
+// 10. Recursive Box<T> ADTs & transparent unboxing type errors.
+// @ts-expect-error ExprTree Add variant requires _1: ExprTree, not string
+const _badExpr: ExprTree = { TAG: "Add", _0: { TAG: "Lit", _0: 1 }, _1: "not-an-expr" };
+void evalAndRoundtripExpr(_badExpr);
+
+const _badTree: TreeNode = {
+  label: "r",
+  // @ts-expect-error TreeNode.next expects TreeNode | undefined, not number
+  next: 42,
+  children: [],
+};
+void _badTree;
+
+// @ts-expect-error Box<i32> unboxes to number, not string
+boxPrimitivesAndRecord("not-a-number", "s", {} as UserRecord);
+
+// 11. HashSet<T> & BTreeSet<T> enforce Set<T> (rejecting Array, Map, and wrong element types).
+// @ts-expect-error HashSet<String> requires Set<string>, not string[]
+hashsetStrParity(["a", "b"], "c");
+// @ts-expect-error BTreeSet<String> requires Set<string>, not Map<string, number>
+btreesetStrParity(new Map([["a", 1]]), "b");
+// @ts-expect-error BTreeSet<i32> requires Set<number>, not Set<string>
+btreesetI32Parity(new Set(["not-a-number"]));
+// @ts-expect-error TagBag.tags is Set<string>, not string[]
+const _badBag: TagBag = { owner: "ada", tags: ["rust"] };
+
+void [
+  _wrongAlphaImport,
+  _wrongBetaImport,
+  _forbiddenShared,
+  _wrongBtreeStr,
+  _wrongBtreeI32,
+  _badBag,
+];

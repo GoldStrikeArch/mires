@@ -92,6 +92,46 @@ function normalizeAction(a) {
   }
 }
 
+function normalizeExprTree(e) {
+  switch (e.TAG) {
+    case "Lit":
+      return { TAG: "Lit", _0: e._0 };
+    case "Var":
+      return { TAG: "Var", _0: e._0 };
+    case "Neg":
+      return { TAG: "Neg", _0: normalizeExprTree(e._0) };
+    case "Add":
+      return { TAG: "Add", _0: normalizeExprTree(e._0), _1: normalizeExprTree(e._1) };
+    case "Let":
+      return {
+        TAG: "Let",
+        body: normalizeExprTree(e.body),
+        name: e.name,
+        val: normalizeExprTree(e.val),
+      };
+    default:
+      throw new Error(`Unexpected ExprTree TAG: ${JSON.stringify(e)}`);
+  }
+}
+
+function normalizeTreeNode(n) {
+  return {
+    children: n.children.map(normalizeTreeNode),
+    label: n.label,
+    next: n.next === undefined ? null : normalizeTreeNode(n.next),
+  };
+}
+
+function cmpCodePoints(a, b) {
+  const ca = Array.from(a, (ch) => ch.codePointAt(0));
+  const cb = Array.from(b, (ch) => ch.codePointAt(0));
+  const len = Math.min(ca.length, cb.length);
+  for (let i = 0; i < len; i++) {
+    if (ca[i] !== cb[i]) return ca[i] - cb[i];
+  }
+  return ca.length - cb.length;
+}
+
 function sampleUser(okScore) {
   return {
     userId: 41,
@@ -1021,6 +1061,150 @@ await runCase("chunks_shared_state_and_isolation", "chunks", async () => {
     opaqueIdentity: true,
     exportsKeys: Object.keys(pkgJson.exports).sort(),
     npmSubpaths: npmRes,
+  };
+});
+
+// ---------------------------------------------------------------------------
+// 8. Recursive Box<T> ADTs (depth 27 > MAX_DEPTH=16), Drop verification, direct Box
+// ---------------------------------------------------------------------------
+await runCase("recursive_box_adts_and_drop", "box_recursive", () => {
+  let deepExpr = {
+    TAG: "Add",
+    _0: { TAG: "Var", _0: "x" },
+    _1: { TAG: "Lit", _0: 7 },
+  };
+  for (let i = 0; i < 25; i++) {
+    deepExpr =
+      i % 3 === 0
+        ? { TAG: "Neg", _0: deepExpr }
+        : { TAG: "Add", _0: { TAG: "Lit", _0: i + 1 }, _1: deepExpr };
+  }
+  deepExpr = {
+    TAG: "Let",
+    name: "x",
+    val: { TAG: "Lit", _0: 5 },
+    body: deepExpr,
+  };
+  const [exprVal, exprEcho] = core.evalAndRoundtripExpr(deepExpr);
+  assert.equal(typeof exprVal, "bigint");
+  assert.deepEqual(normalizeExprTree(exprEcho), normalizeExprTree(deepExpr));
+
+  const sampleTree = {
+    label: "root",
+    next: {
+      label: "next-1",
+      next: {
+        label: "next-2",
+        children: [],
+      },
+      children: [{ label: "next-1-child", children: [] }],
+    },
+    children: [
+      { label: "c0", children: [{ label: "c0-0", children: [] }] },
+      { label: "c1", children: [] },
+    ],
+  };
+  const [treeCount, treeEcho] = core.roundtripTree(sampleTree);
+  assert.equal(treeCount, 7);
+  assert.equal(treeEcho.label, "v:root");
+  assert.equal(treeEcho.next?.next?.label, "v:next-2");
+
+  // Verify Rust Drop runs on EVERY JS-constructed Box<TrackedNode> with zero leaks/double-frees.
+  core.clearDropLog();
+  const trackedIn = {
+    tag: "root",
+    child: {
+      tag: "l1",
+      child: {
+        tag: "l2",
+        child: {
+          tag: "l3",
+          child: { tag: "leaf" },
+        },
+      },
+    },
+  };
+  const trackedCount = core.consumeTrackedBox(trackedIn);
+  const trackedDrops = core.takeDropLog();
+  assert.equal(trackedCount, 5);
+  assert.deepEqual(trackedDrops, [
+    "TrackedNode:root",
+    "TrackedNode:l1",
+    "TrackedNode:l2",
+    "TrackedNode:l3",
+    "TrackedNode:leaf",
+  ]);
+
+  const [bxN, bxS, bxRec] = core.boxPrimitivesAndRecord(-17, "hi", sampleUser(true));
+  assert.equal(bxN, 83);
+  assert.equal(bxS, "hi:boxed");
+  assert.equal(bxRec.userId, 42);
+
+  parityDigest.recursive_box_adts = {
+    boxDirectN: bxN,
+    boxDirectRec: normalizeUser(bxRec),
+    boxDirectS: bxS,
+    exprEcho: normalizeExprTree(exprEcho),
+    exprVal: exprVal.toString(),
+    trackedCount,
+    trackedDrops,
+    treeCount,
+    treeEcho: normalizeTreeNode(treeEcho),
+  };
+});
+
+// ---------------------------------------------------------------------------
+// 9. HashSet<T>, BTreeSet<T>, and nested struct HashSet<String> parity
+// ---------------------------------------------------------------------------
+await runCase("sets_parity", "marshaling", () => {
+  const hsStrOut = core.hashsetStrParity(new Set(["__proto__", "constructor", "rust🦀", ""]), "extra");
+  assert.ok(hsStrOut instanceof Set, "HashSet<String> must return JS Set");
+  assert.equal(hsStrOut.has("__proto__"), true);
+  assert.equal(hsStrOut.has("constructor"), true);
+  assert.equal(hsStrOut.has("rust🦀"), true);
+  assert.equal(hsStrOut.has(""), true);
+  assert.equal(hsStrOut.has("extra"), true);
+  const hsStr = Array.from(hsStrOut).sort(cmpCodePoints);
+
+  const hsI32Out = core.hashsetI32Parity(new Set([-10, 0, 7, 42]));
+  assert.ok(hsI32Out instanceof Set, "HashSet<i32> must return JS Set");
+  const hsI32 = Array.from(hsI32Out).sort((a, b) => a - b);
+
+  const btStrOut = core.btreesetStrParity(new Set(["zeta", "__proto__", "alpha", "🦀"]), "beta");
+  assert.ok(btStrOut instanceof Set, "BTreeSet<String> must return JS Set");
+  // Do NOT re-sort: verify JS Set preserves BTreeSet's exact sorted order!
+  const btStr = Array.from(btStrOut);
+  assert.deepEqual(btStr, ["__proto__", "alpha", "beta", "zeta", "🦀"]);
+
+  let btStrEmptyErr = null;
+  try {
+    core.btreesetStrParity(new Set(), "x");
+  } catch (e) {
+    assert.ok(e instanceof Error);
+    btStrEmptyErr = e.message;
+  }
+  assert.equal(btStrEmptyErr, "empty-btreeset");
+
+  const btI32Out = core.btreesetI32Parity(new Set([50, -5, 0, 12]));
+  assert.ok(btI32Out instanceof Set, "BTreeSet<i32> must return JS Set");
+  // Exact sorted order from BTreeSet<i32>:
+  const btI32 = Array.from(btI32Out);
+  assert.deepEqual(btI32, [95, 100, 112, 150]);
+
+  const bag = core.buildTagBag("ada", ["ts", "🦀"]);
+  assert.equal(bag.owner, "ada");
+  assert.ok(bag.tags instanceof Set, "Nested struct HashSet<String> field must return JS Set");
+  assert.equal(bag.tags.has("__proto__"), true);
+  const tagBagTags = Array.from(bag.tags).sort(cmpCodePoints);
+
+  parityDigest.sets = {
+    btI32,
+    btStr,
+    btStrEmptyErr,
+    hsI32,
+    hsStr,
+    tagBagOwner: bag.owner,
+    tagBagTags,
   };
 });
 

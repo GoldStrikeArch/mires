@@ -886,14 +886,15 @@ fn js_export_facades(
     use crate::jir::semantic::BodySemantic;
     use crate::lower::bstr;
     use crate::lower::js::export_boundary::{
-        build_js_export_wrapper, needs_js_export_wrapper, BoundaryCx,
+        build_js_export_wrapper_with_pool, needs_js_export_wrapper, BoundaryCx, MarshalPool,
     };
 
     let bstr_enabled = bstr::enabled();
-    let mut loc_ctx: Option<(BTreeSet<crate::jir::DefinitionId>, BTreeSet<u64>)> = None;
-    let mut facades = Vec::new();
-    let mut reserved_inners: BTreeSet<JsName> = BTreeSet::new();
+    let mut pool = MarshalPool::with_reserved(table.keys().map(|k| k.as_str().to_owned()));
+    let mut eligible = Vec::new();
 
+    // Pass 1: scan every eligible `#[js_export]` signature into the shared marshaling pool so
+    // cyclic ADTs and types shared across multiple exports hoist once into `$m_in_N` / `$m_out_N`.
     for name in reachable.iter() {
         let Some(item) = table.get(name) else {
             continue;
@@ -923,6 +924,33 @@ fn js_export_facades(
         if !needs_js_export_wrapper(&boundary, signature) {
             continue;
         }
+        pool.record_signature(&boundary, signature);
+        eligible.push(name.clone());
+    }
+
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+
+    // Pass 2: build export facades against the shared pool.
+    let mut loc_ctx: Option<(BTreeSet<crate::jir::DefinitionId>, BTreeSet<u64>)> = None;
+    let mut facades = Vec::new();
+    let mut reserved_inners: BTreeSet<JsName> = BTreeSet::new();
+
+    for name in &eligible {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
+            continue;
+        };
+        let signature = &body.signature;
+        let boundary = BoundaryCx {
+            table: &interns.types,
+            interns,
+            heap,
+            bstr: bstr_enabled,
+        };
         let mut inner = JsName::new(format!("{}$rs", name.as_str()));
         if table.contains_key(&inner) || reserved_inners.contains(&inner) {
             let mut suffix = 0u32;
@@ -1016,14 +1044,64 @@ fn js_export_facades(
         } else {
             None
         };
-        if let Some(decl) =
-            build_js_export_wrapper(&boundary, name.as_str(), inner.as_str(), signature, loc_arg)
-        {
+        if let Some(decl) = build_js_export_wrapper_with_pool(
+            &boundary,
+            name.as_str(),
+            inner.as_str(),
+            signature,
+            loc_arg,
+            &mut pool,
+        ) {
             reserved_inners.insert(inner.clone());
             facades.push((name.clone(), inner, decl));
         }
     }
-    install_export_facades(table, reachable, facades, "js_export wrapper")
+    let moved = install_export_facades(table, reachable, facades, "js_export wrapper");
+
+    let helpers = pool.take_helpers();
+    if !helpers.is_empty() {
+        let minify_enabled = crate::opts::get().minify.is_enabled();
+        let style = match minify_enabled {
+            true => jsast::Style::Compact,
+            false => jsast::Style::Readable,
+        };
+        for (helper_name, mut decl) in helpers {
+            if minify_enabled {
+                crate::minify::shorten_locals_for_measurement(&mut decl);
+            }
+            let mut refs: BTreeSet<JsName> = BTreeSet::new();
+            jsast::visit_free_idents(&decl, &mut |ident| {
+                if ident != helper_name.as_str() {
+                    refs.insert(JsName::new(ident.to_owned()));
+                }
+            });
+            let js_name = JsName::new(helper_name.clone());
+            let helper_item = LinkItem {
+                name: js_name.clone(),
+                kind: ItemKind::Fn,
+                js: jsast::program_to_string_styled_for_target(
+                    std::slice::from_ref(&decl),
+                    style,
+                    crate::opts::get().ecma_target,
+                ),
+                refs,
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: format!("{helper_name} (js_export marshal helper)"),
+                crate_name: "generated".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            };
+            table.insert(js_name.clone(), helper_item);
+            reachable.push(js_name);
+        }
+    }
+
+    moved
 }
 
 fn byte_string_facades(
