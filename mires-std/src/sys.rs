@@ -62,6 +62,49 @@ pub(crate) fn epoch_ms() -> f64 {
     unsafe { js_epoch_ms() }
 }
 
+mod rt_alloc {
+    unsafe extern "C-unwind" {
+        pub(super) fn alloc(size: usize, align: usize) -> *mut u8;
+        pub(super) fn alloc_zeroed(size: usize, align: usize) -> *mut u8;
+        pub(super) fn dealloc(ptr: *mut u8, size: usize, align: usize);
+        pub(super) fn realloc(
+            ptr: *mut u8,
+            old_size: usize,
+            align: usize,
+            new_size: usize,
+        ) -> *mut u8;
+    }
+}
+
+#[inline]
+pub(crate) unsafe fn rt_alloc(size: usize, align: usize) -> *mut u8 {
+    // SAFETY: Caller guarantees non-zero `size` and valid power-of-two `align`.
+    unsafe { rt_alloc::alloc(size, align) }
+}
+
+#[inline]
+pub(crate) unsafe fn rt_alloc_zeroed(size: usize, align: usize) -> *mut u8 {
+    // SAFETY: Caller guarantees non-zero `size` and valid power-of-two `align`.
+    unsafe { rt_alloc::alloc_zeroed(size, align) }
+}
+
+#[inline]
+pub(crate) unsafe fn rt_dealloc(ptr: *mut u8, size: usize, align: usize) {
+    // SAFETY: Caller guarantees `ptr` came from `rt_alloc`/`rt_alloc_zeroed`/`rt_realloc`.
+    unsafe { rt_alloc::dealloc(ptr, size, align) }
+}
+
+#[inline]
+pub(crate) unsafe fn rt_realloc(
+    ptr: *mut u8,
+    old_size: usize,
+    align: usize,
+    new_size: usize,
+) -> *mut u8 {
+    // SAFETY: Caller guarantees `ptr` is live and `new_size` is non-zero.
+    unsafe { rt_alloc::realloc(ptr, old_size, align, new_size) }
+}
+
 #[inline]
 pub(crate) fn catch_unwind_raw(
     f: extern "C-unwind" fn(*mut u8) -> i32,

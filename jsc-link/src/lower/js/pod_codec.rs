@@ -1401,6 +1401,17 @@ impl<'a> PodByteDagBuilder<'a> {
                 self.has_byte_leaf = true;
                 self.push_node(peeled, jsast::num(if *signed { 1 } else { 0 }))
             }
+            TypeKind::Adt {
+                form: NominalForm::Enum,
+                ..
+            } if total_size == 1 && !self.table.is_indirect(peeled) => {
+                if let Some(EnumRepr::Number { signed, bits: 8 }) = self.table.enum_repr(peeled) {
+                    self.has_byte_leaf = true;
+                    self.push_node(peeled, jsast::num(if signed { 1 } else { 0 }))
+                } else {
+                    None
+                }
+            }
             TypeKind::RawPointer { pointee, .. }
                 if total_size == 4 && self.table.byte_element(self.table.peeled(*pointee)) =>
             {
@@ -1550,6 +1561,335 @@ pub(crate) fn classify_pod_byte_dag(
         PodByteKind::HomogeneousBytes
     };
     Some((kind, total_size, jsast::array(builder.nodes)))
+}
+
+/// Compact deduplicated DAG descriptor for homogeneous-element zero-padding aggregates
+/// (e.g. `generic_array::GenericArray<i32, U4>` <-> `[i32; 4]` / `&[i32]`).
+///
+/// Offsets and sizes inside this DAG are counted in **units of `elem_ty`** (not bytes), so
+/// `pod_elem_view` / `pod_unelem_view` read and write whole `elem_ty` JS values directly without
+/// byte splitting. Leaf codes tell `_dag_init` how to materialize a skeleton element:
+/// - `0`: JS number scalar (`i16`/`u16`/`i32`/`u32`/`f32`/`f64`/`char`/`EnumRepr::Number`)
+/// - `3`: BigInt scalar (`i64`/`u64`/`i128`/`u128`)
+/// - `4`: `bool`
+/// - `5`: any other leaf `T` (initializes skeleton slot to `undefined`)
+struct PodElemDagBuilder<'a> {
+    table: &'a TypeTable,
+    interns: &'a Interns,
+    elem_ty: TypeId,
+    elem_size: u64,
+    leaf_code: u8,
+    require_array_like: bool,
+    nodes: Vec<Expr>,
+    memo: BTreeMap<TypeId, usize>,
+    has_leaf: bool,
+}
+
+impl<'a> PodElemDagBuilder<'a> {
+    fn new(
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        elem_ty: TypeId,
+        elem_size: u64,
+        require_array_like: bool,
+    ) -> Self {
+        let leaf_code = match value::kind(table, elem_ty) {
+            Some(TypeKind::Integer { bits, .. }) if *bits > 32 => 3,
+            Some(TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Char) => 0,
+            Some(TypeKind::Bool) => 4,
+            Some(TypeKind::Adt {
+                form: NominalForm::Enum,
+                ..
+            }) if matches!(table.enum_repr(elem_ty), Some(EnumRepr::Number { .. })) => 0,
+            _ => 5,
+        };
+        Self {
+            table,
+            interns,
+            elem_ty,
+            elem_size,
+            leaf_code,
+            require_array_like,
+            nodes: Vec::new(),
+            memo: BTreeMap::new(),
+            has_leaf: false,
+        }
+    }
+
+    fn push_node(&mut self, ty: TypeId, expr: Expr) -> Option<usize> {
+        if self.nodes.len() >= MAX_POD_BYTE_DAG_NODES {
+            return None;
+        }
+        let id = self.nodes.len();
+        self.nodes.push(expr);
+        self.memo.insert(ty, id);
+        Some(id)
+    }
+
+    fn build(&mut self, ty: TypeId, depth: usize) -> Option<usize> {
+        if depth >= MAX_POD_DEPTH {
+            return None;
+        }
+        let peeled = self.table.peeled(ty);
+        if let Some(&id) = self.memo.get(&peeled) {
+            return Some(id);
+        }
+        if peeled == self.elem_ty {
+            self.has_leaf = true;
+            return self.push_node(peeled, jsast::num(f64::from(self.leaf_code)));
+        }
+        let desc = self.table.get(peeled)?;
+        if !desc.layout.sized || desc.layout.zst {
+            return None;
+        }
+        if desc.meta.candidate != RepresentationCandidate::None {
+            return None;
+        }
+        let total_size = desc.layout.size?;
+        if total_size == 0 || !total_size.is_multiple_of(self.elem_size) {
+            return None;
+        }
+        match &desc.kind {
+            TypeKind::Array { element, length } => {
+                let child_size = value::size_of(self.table, *element)?;
+                if child_size == 0
+                    || !child_size.is_multiple_of(self.elem_size)
+                    || child_size.checked_mul(*length) != Some(total_size)
+                {
+                    return None;
+                }
+                let child_count = child_size / self.elem_size;
+                let elem_id = self.build(*element, depth + 1)?;
+                let node = jsast::array(vec![
+                    jsast::string("a"),
+                    jsast::num(elem_id as f64),
+                    jsast::num(child_count as f64),
+                    jsast::num(*length as f64),
+                ]);
+                self.push_node(peeled, node)
+            }
+            TypeKind::Tuple(elems) => {
+                if elems.is_empty() || desc.js.fields.len() != elems.len() {
+                    return None;
+                }
+                let mut live: Vec<(u64, u32, TypeId, u64)> = Vec::new();
+                for (i, fdesc) in desc.js.fields.iter().enumerate() {
+                    if self.table.is_zst(fdesc.ty) {
+                        continue;
+                    }
+                    let fsize = value::size_of(self.table, fdesc.ty)?;
+                    let idx = match fdesc.key {
+                        FieldKey::Index(idx) => idx,
+                        _ => i as u32,
+                    };
+                    live.push((fdesc.offset, idx, fdesc.ty, fsize));
+                }
+                live.sort_by_key(|f| f.0);
+                if self.require_array_like {
+                    let peeled_tys: Vec<TypeId> = live
+                        .iter()
+                        .map(|(_, _, fty, _)| self.table.peeled(*fty))
+                        .collect();
+                    let all_same = peeled_tys
+                        .first()
+                        .is_some_and(|first| peeled_tys.iter().all(|t| t == first));
+                    let is_odd_split = peeled_tys.len() == 3
+                        && ((peeled_tys[0] == peeled_tys[1] && peeled_tys[2] == self.elem_ty)
+                            || (peeled_tys[1] == peeled_tys[2] && peeled_tys[0] == self.elem_ty)
+                            || (peeled_tys[0] == peeled_tys[2] && peeled_tys[1] == self.elem_ty));
+                    if !all_same && !is_odd_split {
+                        return None;
+                    }
+                }
+                let mut cursor = 0u64;
+                let mut entries = vec![jsast::string("t"), jsast::num(elems.len() as f64)];
+                for (off, idx, fty, fsize) in live {
+                    if off != cursor || !fsize.is_multiple_of(self.elem_size) {
+                        return None;
+                    }
+                    cursor = cursor.checked_add(fsize)?;
+                    let child_id = self.build(fty, depth + 1)?;
+                    entries.push(jsast::array(vec![
+                        jsast::num((off / self.elem_size) as f64),
+                        jsast::num(f64::from(idx)),
+                        jsast::num(child_id as f64),
+                        jsast::num((fsize / self.elem_size) as f64),
+                    ]));
+                }
+                if cursor != total_size {
+                    return None;
+                }
+                self.push_node(peeled, jsast::array(entries))
+            }
+            TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } => {
+                let [variant] = variants.as_slice() else {
+                    return None;
+                };
+                let mut zst_keys = Vec::new();
+                let mut live: Vec<(u64, String, TypeId, u64)> = Vec::new();
+                for fdesc in &variant.fields {
+                    let key = value::key_name(self.interns, fdesc.key)?;
+                    if key == "__proto__" {
+                        return None;
+                    }
+                    if self.table.is_zst(fdesc.ty) {
+                        zst_keys.push(jsast::string(key));
+                        continue;
+                    }
+                    let fsize = value::size_of(self.table, fdesc.ty)?;
+                    live.push((fdesc.offset, key, fdesc.ty, fsize));
+                }
+                live.sort_by_key(|f| f.0);
+                if self.require_array_like {
+                    let peeled_tys: Vec<TypeId> = live
+                        .iter()
+                        .map(|(_, _, fty, _)| self.table.peeled(*fty))
+                        .collect();
+                    let all_same = peeled_tys
+                        .first()
+                        .is_some_and(|first| peeled_tys.iter().all(|t| t == first));
+                    let is_odd_split = peeled_tys.len() == 3
+                        && ((peeled_tys[0] == peeled_tys[1] && peeled_tys[2] == self.elem_ty)
+                            || (peeled_tys[1] == peeled_tys[2] && peeled_tys[0] == self.elem_ty)
+                            || (peeled_tys[0] == peeled_tys[2] && peeled_tys[1] == self.elem_ty));
+                    if !all_same && !is_odd_split {
+                        return None;
+                    }
+                }
+                let mut cursor = 0u64;
+                let mut entries = vec![jsast::string("s"), jsast::array(zst_keys)];
+                for (off, key, fty, fsize) in live {
+                    if off != cursor || !fsize.is_multiple_of(self.elem_size) {
+                        return None;
+                    }
+                    cursor = cursor.checked_add(fsize)?;
+                    let child_id = self.build(fty, depth + 1)?;
+                    entries.push(jsast::array(vec![
+                        jsast::num((off / self.elem_size) as f64),
+                        jsast::string(key),
+                        jsast::num(child_id as f64),
+                        jsast::num((fsize / self.elem_size) as f64),
+                    ]));
+                }
+                if cursor != total_size {
+                    return None;
+                }
+                self.push_node(peeled, jsast::array(entries))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Classifies an indirect aggregate (`Struct` or `Tuple`) into an element-indexed DAG when it has
+/// zero padding and every non-ZST leaf has exact peeled type `elem_ty` (with `elem_size > 0`).
+///
+/// When `require_array_like` is true, each struct node must have either uniform non-ZST field
+/// types (`GenericArrayImplEven`, `Vec3`, `Quad`) or an odd-split triple `(U, U, elem_ty)`
+/// (`GenericArrayImplOdd`), so asymmetric structs like `Outer { inner: Inner, tag: u32 }` stay on
+/// nested offset-0 `__rt.prefix` projection for `*const Outer -> *const u32`.
+pub(crate) fn classify_pod_elem_dag(
+    table: &TypeTable,
+    interns: &Interns,
+    agg_ty: TypeId,
+    elem_ty: TypeId,
+    require_array_like: bool,
+) -> Option<(u64, Expr)> {
+    let agg = table.peeled(agg_ty);
+    let elem = table.peeled(elem_ty);
+    if agg == elem {
+        return None;
+    }
+    let desc = table.get(agg)?;
+    if !desc.layout.sized || desc.layout.zst || !table.is_indirect(agg) {
+        return None;
+    }
+    if desc.meta.candidate != RepresentationCandidate::None {
+        return None;
+    }
+    if !matches!(
+        desc.kind,
+        TypeKind::Adt {
+            form: NominalForm::Struct,
+            ..
+        } | TypeKind::Tuple(_)
+    ) {
+        return None;
+    }
+    let total_size = desc.layout.size?;
+    let elem_size = value::size_of(table, elem)?;
+    if total_size == 0 || elem_size == 0 || !total_size.is_multiple_of(elem_size) {
+        return None;
+    }
+    let mut builder = PodElemDagBuilder::new(table, interns, elem, elem_size, require_array_like);
+    let root = builder.build(agg, 0)?;
+    if root + 1 != builder.nodes.len() || !builder.has_leaf {
+        return None;
+    }
+    Some((total_size / elem_size, jsast::array(builder.nodes)))
+}
+
+/// Finds the unique non-ZST direct leaf scalar type of a zero-padding homogeneous aggregate
+/// (`Struct` or `Tuple`) and returns `(leaf_ty, count, dag)`.
+pub(crate) fn classify_pod_elem_dag_auto(
+    table: &TypeTable,
+    interns: &Interns,
+    agg_ty: TypeId,
+) -> Option<(TypeId, u64, Expr)> {
+    let agg = table.peeled(agg_ty);
+    let mut cur = agg;
+    for _ in 0..MAX_POD_DEPTH {
+        let desc = table.get(cur)?;
+        if !desc.layout.sized || desc.layout.zst {
+            return None;
+        }
+        if desc.meta.candidate != RepresentationCandidate::None {
+            return None;
+        }
+        if !table.is_indirect(cur) {
+            let elem_size = desc.layout.size?;
+            if elem_size <= 1 {
+                return None;
+            }
+            let (count, dag) = classify_pod_elem_dag(table, interns, agg, cur, true)?;
+            return Some((cur, count, dag));
+        }
+        match &desc.kind {
+            TypeKind::Array { element, length } if *length > 0 => {
+                cur = table.peeled(*element);
+            }
+            TypeKind::Tuple(_) => {
+                let first = desc
+                    .js
+                    .fields
+                    .iter()
+                    .filter(|f| !table.is_zst(f.ty))
+                    .min_by_key(|f| f.offset)?;
+                cur = table.peeled(first.ty);
+            }
+            TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } => {
+                let [variant] = variants.as_slice() else {
+                    return None;
+                };
+                let first = variant
+                    .fields
+                    .iter()
+                    .filter(|f| !table.is_zst(f.ty))
+                    .min_by_key(|f| f.offset)?;
+                cur = table.peeled(first.ty);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1970,5 +2310,202 @@ mod tests {
         // Must stay fail-closed for Pair { a: u32, b: u32 } and structs with padding holes.
         assert!(classify_pod_byte_dag(&interns.types, &interns, pair_u32_ty).is_none());
         assert!(classify_pod_byte_dag(&interns.types, &interns, padded_ty).is_none());
+    }
+
+    #[test]
+    fn classify_pod_byte_dag_accepts_one_byte_numeric_enum_and_elem_dag_handles_homogeneous_scalars(
+    ) {
+        use rcgjs_object::jir::semantic::DefinitionId;
+        use rcgjs_object::jir::types::{FieldDescriptor, VariantDescriptor};
+        use rcgjs_object::jsast::Style;
+
+        let mut interns = Interns::default();
+        let i32_ty = TypeId(1);
+        let u32_ty = TypeId(2);
+        let u8_enum_ty = TypeId(3);
+        let u16_enum_ty = TypeId(4);
+        let two_enum_ty = TypeId(5);
+        let wide_enum_struct_ty = TypeId(6);
+        let pair_i32_ty = TypeId(7);
+        let quad_i32_ty = TypeId(8);
+        let triple_odd_ty = TypeId(9);
+        let inner_u32_ty = TypeId(10);
+        let outer_hetero_ty = TypeId(11);
+
+        interns.intern_type(mk_int(1, true, 32));
+        interns.intern_type(mk_int(2, false, 32));
+
+        let mut e8 = mk_base(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 3,
+                },
+                args: vec![],
+                form: NominalForm::Enum,
+                variants: vec![],
+                niche: None,
+            },
+            1,
+        );
+        e8.js.enum_repr = Some(EnumRepr::Number {
+            bits: 8,
+            signed: false,
+        });
+        interns.intern_type(e8);
+
+        let mut e16 = mk_base(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 3,
+                    local_hash: 4,
+                },
+                args: vec![],
+                form: NominalForm::Enum,
+                variants: vec![],
+                niche: None,
+            },
+            2,
+        );
+        e16.js.enum_repr = Some(EnumRepr::Number {
+            bits: 16,
+            signed: false,
+        });
+        interns.intern_type(e16);
+
+        let mk_struct = |interns: &mut Interns,
+                         id: u128,
+                         name: &str,
+                         fields: Vec<(&str, TypeId, u64)>,
+                         size: u64| {
+            let sname = interns.intern_str(name);
+            let fds: Vec<FieldDescriptor> = fields
+                .into_iter()
+                .map(|(k, ty, offset)| FieldDescriptor {
+                    key: FieldKey::Name(interns.intern_str(k)),
+                    ty,
+                    offset,
+                })
+                .collect();
+            let mut d = mk_base(
+                id,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: id as u64,
+                    },
+                    args: vec![],
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: sname,
+                        fields: fds,
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: vec![],
+                    }],
+                    niche: None,
+                },
+                size,
+            );
+            d.js.is_indirect = true;
+            interns.intern_type(d);
+        };
+
+        mk_struct(
+            &mut interns,
+            5,
+            "TwoByteEnum",
+            vec![("lead", u8_enum_ty, 0), ("trail", u8_enum_ty, 1)],
+            2,
+        );
+        mk_struct(
+            &mut interns,
+            6,
+            "WideEnumPair",
+            vec![("a", u16_enum_ty, 0), ("b", u16_enum_ty, 2)],
+            4,
+        );
+        mk_struct(
+            &mut interns,
+            7,
+            "PairI32",
+            vec![("a", i32_ty, 0), ("b", i32_ty, 4)],
+            8,
+        );
+        mk_struct(
+            &mut interns,
+            8,
+            "QuadI32",
+            vec![("lo", pair_i32_ty, 0), ("hi", pair_i32_ty, 8)],
+            16,
+        );
+        mk_struct(
+            &mut interns,
+            9,
+            "OddFiveI32",
+            vec![
+                ("lo", pair_i32_ty, 0),
+                ("hi", pair_i32_ty, 8),
+                ("tail", i32_ty, 16),
+            ],
+            20,
+        );
+        mk_struct(
+            &mut interns,
+            10,
+            "InnerU32",
+            vec![("val", u32_ty, 0), ("extra", u32_ty, 4)],
+            8,
+        );
+        mk_struct(
+            &mut interns,
+            11,
+            "OuterHetero",
+            vec![("inner", inner_u32_ty, 0), ("tag", u32_ty, 8)],
+            12,
+        );
+
+        // 1-byte numeric enum struct is a HomogeneousBytes POD byte DAG (`utf_types` / `tinystr`),
+        // while 2-byte numeric enum structs stay rejected by `classify_pod_byte_dag`.
+        let (kind, sz, _) = classify_pod_byte_dag(&interns.types, &interns, two_enum_ty)
+            .expect("TwoByteEnum homogeneous bytes");
+        assert_eq!(kind, PodByteKind::HomogeneousBytes);
+        assert_eq!(sz, 2);
+        assert!(classify_pod_byte_dag(&interns.types, &interns, wide_enum_struct_ty).is_none());
+
+        // `GenericArray<i32, U4>`-like even & odd-split trees classify under both modes.
+        let (q_count, q_dag) =
+            classify_pod_elem_dag(&interns.types, &interns, quad_i32_ty, i32_ty, true)
+                .expect("QuadI32 array-like elem DAG");
+        assert_eq!(q_count, 4);
+        let q_js =
+            jsast::expr_to_string_styled_for_target(&q_dag, Style::Compact, EcmaTarget::Es2018);
+        assert!(q_js.contains("\"lo\"") && q_js.contains("\"hi\""), "{q_js}");
+
+        let (odd_count, _) =
+            classify_pod_elem_dag(&interns.types, &interns, triple_odd_ty, i32_ty, true)
+                .expect("OddFiveI32 odd-split elem DAG");
+        assert_eq!(odd_count, 5);
+
+        let (auto_elem, auto_count, _) =
+            classify_pod_elem_dag_auto(&interns.types, &interns, quad_i32_ty)
+                .expect("QuadI32 auto elem DAG");
+        assert_eq!(auto_elem, i32_ty);
+        assert_eq!(auto_count, 4);
+
+        // Non-array-like heterogeneous field nesting (`Outer { inner: Inner { u32, u32 }, tag: u32 }`)
+        // is excluded when `require_array_like = true` (preserving `prefix` chains), but still
+        // accepted for explicit array/slice reinterpretations (`require_array_like = false`).
+        assert!(
+            classify_pod_elem_dag(&interns.types, &interns, outer_hetero_ty, u32_ty, true)
+                .is_none()
+        );
+        let (h_count, _) =
+            classify_pod_elem_dag(&interns.types, &interns, outer_hetero_ty, u32_ty, false)
+                .expect("OuterHetero allowed when require_array_like=false");
+        assert_eq!(h_count, 3);
     }
 }

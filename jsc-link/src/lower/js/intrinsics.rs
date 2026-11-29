@@ -1653,7 +1653,14 @@ impl Intrinsic<'_, '_> {
             "slice_get_unchecked" => self.slice_get_unchecked()?,
             "transmute" | "transmute_unchecked" => {
                 let (from_ty, ret_ty, arg) = (self.arg_ty(0)?, self.ret_ty()?, self.arg(0)?);
-                if let Some(converted) = cx.try_transmute_byte_struct_ptr(from_ty, ret_ty, &arg) {
+                if cx.table.peeled(from_ty) == cx.table.peeled(ret_ty)
+                    && value::pointee_of(cx.table, from_ty).is_none()
+                    && value::pointee_of(cx.table, ret_ty).is_none()
+                {
+                    Outcome::Value(arg)
+                } else if let Some(converted) =
+                    cx.try_transmute_byte_struct_ptr(from_ty, ret_ty, &arg)
+                {
                     Outcome::Value(converted)
                 } else {
                     Outcome::Value(cx.transmute(from_ty, ret_ty, arg)?)
