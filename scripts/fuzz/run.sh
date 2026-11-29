@@ -7,10 +7,10 @@
 #   scripts/fuzz/run.sh --ci-smoke [options]
 #
 # Examples:
-#   scripts/fuzz/run.sh 200                             # seeds 0..199, all 8 families
-#   scripts/fuzz/run.sh 24 --all-profiles -j 4          # 3 seeds/family across all release profiles
-#   scripts/fuzz/run.sh 24 --all-profiles --mir-inline -j 4
-#   scripts/fuzz/run.sh --ci-smoke -j 4                 # 24 seeds (3/family) across dev, release-balanced, release-speed
+#   scripts/fuzz/run.sh 200                             # seeds 0..199, all 9 families
+#   scripts/fuzz/run.sh 27 --all-profiles -j 4          # 3 seeds/family across all release profiles
+#   scripts/fuzz/run.sh 27 --all-profiles --mir-inline -j 4
+#   scripts/fuzz/run.sh --ci-smoke -j 4                 # 27 seeds (3/family) across dev, release-balanced, release-speed
 #   scripts/fuzz/run.sh 20 --seed 1000 --family d       # heap/alloc family starting at seed 1000
 #   scripts/fuzz/run.sh 10 --profile release-speed      # single profile mode
 #   scripts/fuzz/run.sh 50 --lane jir --opt on          # legacy lane/opt spelling
@@ -48,11 +48,11 @@ usage: run.sh [<count>] [options]
 
 Options:
   --seed <first>           First seed index (default: 0)
-  --family <a|b|c|d|e|f|g|h> Restrict generation to one family (default: seed % 8)
+  --family <a|b|c|d|e|f|g|h|i> Restrict generation to one family (default: seed % 9)
   --profile <name>           Profile: dev | release-size | release-balanced | release-speed
   --all-profiles             Compare LLVM wasm32 vs dev, release-size, release-balanced, release-speed
   --mir-inline               Also compare release-speed with JSC_RUST_MIR_INLINE=on
-  --ci-smoke                 Preset: 24 seeds (3/family) across dev, release-balanced, release-speed
+  --ci-smoke                 Preset: 27 seeds (3/family) across dev, release-balanced, release-speed
   -j, --jobs <N>           Parallel worker count (default: 1)
   --keep                   Keep build/fuzz/<seed>/ for passing seeds too
   --include-large-enums    Also generate 10-variant enums in family b
@@ -220,7 +220,7 @@ run_seed_worker() {
 	fi
 
 	local family
-	family=$(sed -n '1s/.*family \([a-h]\).*/\1/p' "$dir/prog.rs")
+	family=$(sed -n '1s/.*family \([a-i]\).*/\1/p' "$dir/prog.rs")
 	: "${family:=?}"
 
 	# Compile & run LLVM wasm32 ONCE per seed (shared oracle across all JS profiles).
@@ -355,13 +355,13 @@ while [ "$#" -gt 0 ]; do
 		;;
 	--family)
 		if [ "$#" -lt 2 ]; then
-			echo "run.sh: --family requires a family letter (a|b|c|d|e|f|g|h)" >&2
+			echo "run.sh: --family requires a family letter (a|b|c|d|e|f|g|h|i)" >&2
 			exit 2
 		fi
 		case "$2" in
-		a | b | c | d | e | f | g | h) family_opt=$2 ;;
+		a | b | c | d | e | f | g | h | i) family_opt=$2 ;;
 		*)
-			echo "run.sh: --family must be a, b, c, d, e, f, g or h, got: $2" >&2
+			echo "run.sh: --family must be a, b, c, d, e, f, g, h or i, got: $2" >&2
 			exit 2
 			;;
 		esac
@@ -455,7 +455,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ "$ci_smoke" -eq 1 ] && [ -z "$count" ]; then
-	count=24
+	count=27
 fi
 
 if [ -z "$count" ] || ! [ "$count" -ge 1 ] 2>/dev/null; then
