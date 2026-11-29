@@ -2471,3 +2471,83 @@ fn algebraic_post_opts_i32_cond_array_index_neg_bool_and_self_assign() {
         "expected self-assign removed and empty-then `if` inverted: {printed}"
     );
 }
+
+#[test]
+fn post_opt_rewrites_align_offset_addr_locals_to_ptr_align_mask() {
+    // 1. Classic `core::ptr::align_offset(4)` shape:
+    //    `let a, t; a = __rt.addr(p, 1) >>> 0; t = (a + 3 >>> 0) & 4294967292 >>> 0; return (t - a) >>> 0;`
+    let mut decl = Stmt::FunctionDecl {
+        name: "align_off_4".to_owned(),
+        params: vec!["p".to_owned()],
+        body: vec![
+            jsast::lets(vec![("a".to_owned(), None), ("t".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("a"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::rt_call("addr", vec![jsast::id("p"), jsast::num(1.0)]),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::BitAnd,
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("a"), jsast::num(3.0)),
+                            jsast::num(0.0),
+                        ),
+                        jsast::num(4_294_967_292.0),
+                    ),
+                    jsast::num(0.0),
+                ),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::UShr,
+                jsast::binary(BinOp::Sub, jsast::id("t"), jsast::id("a")),
+                jsast::num(0.0),
+            ))),
+        ],
+    };
+    run_speed_post_opts(&mut decl);
+    let printed = jsast::stmt_to_string(&decl);
+    assert!(
+        printed.contains("__rt.ptr_align_mask(p, 1, 3)") && !printed.contains("__rt.addr("),
+        "expected align_offset(4) to rewrite to ptr_align_mask(p, 1, 3): {printed}"
+    );
+
+    // 2. Escaping `a` (e.g. returned directly) must NOT rewrite to `ptr_align_mask`.
+    let mut escaping = Stmt::FunctionDecl {
+        name: "escape_addr".to_owned(),
+        params: vec!["p".to_owned()],
+        body: vec![
+            jsast::lets(vec![("a".to_owned(), None), ("r".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("a"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::rt_call("addr", vec![jsast::id("p"), jsast::num(1.0)]),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::id("r"),
+                jsast::binary(BinOp::BitAnd, jsast::id("a"), jsast::num(3.0)),
+            ),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::Add,
+                jsast::id("a"),
+                jsast::id("r"),
+            ))),
+        ],
+    };
+    run_speed_post_opts(&mut escaping);
+    let printed_esc = jsast::stmt_to_string(&escaping);
+    assert!(
+        printed_esc.contains("__rt.addr(") && !printed_esc.contains("__rt.ptr_align_mask("),
+        "escaping addr local must stay __rt.addr: {printed_esc}"
+    );
+}

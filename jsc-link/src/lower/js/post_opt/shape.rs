@@ -8,12 +8,13 @@ use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, TryVisit, UnOp, VisitMut};
 
 use super::super::ast_util::{
     collect_written_idents_stmts, count_ident_reads_expr, count_ident_reads_stmts, exact_i32,
-    expr_has_side_effect, is_panic_callee, stmt_may_exit_non_throw, stmts_definitely_diverge,
-    tally_ident_reads_stmt, visit_local_blocks_mut,
+    exact_u32, expr_has_side_effect, is_panic_callee, is_zero_num, rt_member,
+    stmt_may_exit_non_throw, stmts_definitely_diverge, tally_ident_reads_stmt,
+    visit_local_blocks_mut,
 };
 use super::super::i64_pair;
 use super::dce_copy::{scan_const_usage_stmts, LocalConstUsage};
-use super::fold::{exact_f64_lit, is_pos_zero};
+use super::fold::{exact_f64_lit, is_pos_zero, to_i32_bits};
 use super::{alloc_fresh_local, tally_ident_reads};
 
 // =============================================================================================
@@ -903,4 +904,682 @@ pub(super) fn fold_to_int32_diamonds(body: &mut [Stmt], local_names: &HashSet<St
         in_try: false,
     };
     folder.fold_slice(body);
+}
+
+// =============================================================================================
+// Zero-mint `ptr_align_mask` rewriting for `addr` locals (`align_offset`, `is_aligned`, `& mask`)
+// =============================================================================================
+
+fn strip_u32_or_i32(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Binary(BinOp::UShr | BinOp::BitOr, l, r) if is_zero_num(r) => {
+                expr = l.as_ref();
+            }
+            _ => return expr,
+        }
+    }
+}
+
+fn is_wrapped_u32_or_i32(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Binary(BinOp::UShr | BinOp::BitOr, l, r) if is_zero_num(r) => Some(l.as_ref()),
+        _ => None,
+    }
+}
+
+/// Extracts `(ptr, size, is_unsigned)` from `__rt.addr(ptr, size)` (optionally `>>> 0` or `| 0`).
+fn match_addr_call_rhs(expr: &Expr) -> Option<(Expr, Expr, bool)> {
+    let (inner, unsigned) = match expr {
+        Expr::Binary(BinOp::UShr, l, r) if is_zero_num(r) => (l.as_ref(), true),
+        Expr::Binary(BinOp::BitOr, l, r) if is_zero_num(r) => (l.as_ref(), false),
+        other => (other, false),
+    };
+    let Expr::Call(callee, args) = inner else {
+        return None;
+    };
+    if args.len() == 2 && rt_member(callee) == Some("addr") && jsast::is_droppable(&args[1]) {
+        Some((args[0].clone(), args[1].clone(), unsigned))
+    } else {
+        None
+    }
+}
+
+/// Matches `((a + m) & neg_align)` (with optional `>>> 0` / `| 0` wrappers) where `m` is in
+/// `{1, 3, 7, 15}` and `neg_align` has 32-bit bits `-(m + 1)`. Returns `(a_name, m)`.
+fn match_align_round_up(expr: &Expr) -> Option<(&str, u32)> {
+    let Expr::Binary(BinOp::BitAnd, lhs, rhs) = strip_u32_or_i32(expr) else {
+        return None;
+    };
+    let (sum_expr, neg_bits) = if let Some(b) = to_i32_bits(rhs) {
+        (lhs.as_ref(), b)
+    } else {
+        let b = to_i32_bits(lhs)?;
+        (rhs.as_ref(), b)
+    };
+    let Expr::Binary(BinOp::Add, add_l, add_r) = strip_u32_or_i32(sum_expr) else {
+        return None;
+    };
+    let (ident_expr, m) = if let Some(c) = exact_u32(add_r) {
+        (add_l.as_ref(), c)
+    } else {
+        let c = exact_u32(add_l)?;
+        (add_r.as_ref(), c)
+    };
+    if !matches!(m, 1 | 3 | 7 | 15) || neg_bits != -(m as i32 + 1) {
+        return None;
+    }
+    let Expr::Ident(name) = strip_u32_or_i32(ident_expr) else {
+        return None;
+    };
+    Some((name.as_str(), m))
+}
+
+fn mask_covering_u32(c: u32) -> Option<u32> {
+    match c {
+        0 | 1 => Some(1),
+        2 | 3 => Some(3),
+        4..=7 => Some(7),
+        8..=15 => Some(15),
+        _ => None,
+    }
+}
+
+struct InlineAddrMaskRewriter;
+
+impl VisitMut for InlineAddrMaskRewriter {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+            jsast::walk_stmt_mut(self, stmt);
+        }
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        jsast::walk_expr_mut(self, expr);
+        match expr {
+            Expr::Binary(BinOp::BitAnd, l, r) => {
+                if let Some(m) = exact_u32(r) {
+                    if let Some(call) = super::super::ptr::simplify_addr_align_mask(l, m) {
+                        *expr = call;
+                        return;
+                    }
+                }
+                if let Some(m) = exact_u32(l) {
+                    if let Some(call) = super::super::ptr::simplify_addr_align_mask(r, m) {
+                        *expr = call;
+                    }
+                }
+            }
+            Expr::Binary(BinOp::Rem, l, r) => {
+                if matches!(l.as_ref(), Expr::Binary(BinOp::UShr, _, z) if is_zero_num(z)) {
+                    if let Some(c) = exact_u32(r) {
+                        if matches!(c, 2 | 4 | 8 | 16) {
+                            if let Some(call) =
+                                super::super::ptr::simplify_addr_align_mask(l, c - 1)
+                            {
+                                *expr = call;
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct AddrLocalWrites {
+    writes: HashMap<String, usize>,
+    escaped: HashSet<String>,
+    has_raw: bool,
+    /// Candidate single-assign locals initialized to `__rt.addr(ptr, size)`.
+    addr_defs: HashMap<String, (Expr, Expr, bool)>,
+    /// Candidate single-assign temps `t = (a + m) & ~m`.
+    align_temps: HashMap<String, (String, u32)>,
+}
+
+impl AddrLocalWrites {
+    fn scan_stmts(&mut self, stmts: &[Stmt], in_closure: bool) {
+        for stmt in stmts {
+            self.scan_stmt(stmt, in_closure);
+        }
+    }
+
+    fn record_write(&mut self, name: &str, rhs: Option<&Expr>, in_closure: bool) {
+        if in_closure {
+            self.escaped.insert(name.to_owned());
+            return;
+        }
+        let count = self.writes.entry(name.to_owned()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            self.addr_defs.remove(name);
+            self.align_temps.remove(name);
+            return;
+        }
+        if let Some(rhs_expr) = rhs {
+            if let Some(info) = match_addr_call_rhs(rhs_expr) {
+                self.addr_defs.insert(name.to_owned(), info);
+            } else if let Some((a, m)) = match_align_round_up(rhs_expr) {
+                if a != name {
+                    self.align_temps.insert(name.to_owned(), (a.to_owned(), m));
+                }
+            }
+        }
+    }
+
+    fn scan_stmt(&mut self, stmt: &Stmt, in_closure: bool) {
+        match stmt {
+            Stmt::Let(name, init) => {
+                if let Some(e) = init {
+                    self.scan_expr(e, in_closure);
+                    self.record_write(name, Some(e), in_closure);
+                }
+            }
+            Stmt::Const(name, init) => {
+                self.scan_expr(init, in_closure);
+                self.record_write(name, Some(init), in_closure);
+            }
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if let Some(e) = init {
+                        self.scan_expr(e, in_closure);
+                        self.record_write(name, Some(e), in_closure);
+                    }
+                }
+            }
+            Stmt::ExprStmt(e) | Stmt::Return(Some(e)) | Stmt::Throw(e) => {
+                self.scan_expr(e, in_closure);
+            }
+            Stmt::Return(None)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::FunctionDecl { .. }
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Loc(_) => {}
+            Stmt::Raw(_) => {
+                self.has_raw = true;
+            }
+            Stmt::Block(b) | Stmt::LoopForever(_, b) => self.scan_stmts(b, in_closure),
+            Stmt::Labeled(_, inner) => self.scan_stmt(inner, in_closure),
+            Stmt::If(cond, then_branch, else_branch) => {
+                self.scan_expr(cond, in_closure);
+                self.scan_stmts(then_branch, in_closure);
+                if let Some(eb) = else_branch {
+                    self.scan_stmts(eb, in_closure);
+                }
+            }
+            Stmt::While(cond, body) => {
+                self.scan_expr(cond, in_closure);
+                self.scan_stmts(body, in_closure);
+            }
+            Stmt::Switch(discriminant, cases) => {
+                self.scan_expr(discriminant, in_closure);
+                for case in cases {
+                    for test in &case.tests {
+                        self.scan_expr(test, in_closure);
+                    }
+                    self.scan_stmts(&case.body, in_closure);
+                }
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                self.scan_stmts(body, in_closure);
+                self.record_write(binding, None, in_closure);
+                self.scan_stmts(handler, in_closure);
+            }
+        }
+    }
+
+    fn scan_expr(&mut self, expr: &Expr, in_closure: bool) {
+        match expr {
+            Expr::Ident(name) => {
+                if in_closure {
+                    self.escaped.insert(name.clone());
+                }
+            }
+            Expr::Assign(lhs, rhs) => {
+                self.scan_expr(rhs, in_closure);
+                if let Expr::Ident(name) = lhs.as_ref() {
+                    self.record_write(name, Some(rhs), in_closure);
+                } else {
+                    self.scan_expr(lhs, in_closure);
+                }
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                self.scan_expr(rhs, in_closure);
+                if let Expr::Ident(name) = lhs.as_ref() {
+                    self.record_write(name, None, in_closure);
+                } else {
+                    self.scan_expr(lhs, in_closure);
+                }
+            }
+            Expr::Arrow(_, body) => match body {
+                jsast::ArrowBody::Expr(e) => self.scan_expr(e, true),
+                jsast::ArrowBody::Block(b) => self.scan_stmts(b, true),
+            },
+            Expr::Unary(_, inner) | Expr::Member(inner, _) => {
+                self.scan_expr(inner, in_closure);
+            }
+            Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+                self.scan_expr(l, in_closure);
+                self.scan_expr(r, in_closure);
+            }
+            Expr::Cond(c, t, e) => {
+                self.scan_expr(c, in_closure);
+                self.scan_expr(t, in_closure);
+                self.scan_expr(e, in_closure);
+            }
+            Expr::Call(callee, args) | Expr::New(callee, args) => {
+                self.scan_expr(callee, in_closure);
+                for arg in args {
+                    self.scan_expr(arg, in_closure);
+                }
+            }
+            Expr::Array(items) | Expr::Seq(items) => {
+                for item in items {
+                    self.scan_expr(item, in_closure);
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, val) in entries {
+                    self.scan_expr(val, in_closure);
+                }
+            }
+            Expr::Raw(_) => {
+                self.has_raw = true;
+            }
+            Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined => {}
+        }
+    }
+}
+
+struct AddrReadChecker<'a> {
+    addr_defs: &'a HashMap<String, (Expr, Expr, bool)>,
+    align_temps: &'a HashMap<String, (String, u32)>,
+    /// Mask required for each candidate local (0 = no reads seen yet).
+    req_mask: HashMap<String, u32>,
+    invalid: HashSet<String>,
+}
+
+impl AddrReadChecker<'_> {
+    fn note_mask(&mut self, name: &str, m: u32) {
+        let entry = self.req_mask.entry(name.to_owned()).or_insert(0);
+        if m > *entry {
+            *entry = m;
+        }
+    }
+
+    fn invalidate(&mut self, name: &str) {
+        self.invalid.insert(name.to_owned());
+    }
+
+    fn check_stmts(&mut self, stmts: &[Stmt]) {
+        // Track aligned temps defined earlier in this exact straight-line statement slice
+        // so `t = (a + m) & ~m; ... (t - a) >>> 0` cannot span a loop back-edge.
+        let mut active_temps: HashSet<&str> = HashSet::new();
+        for stmt in stmts {
+            self.check_stmt(stmt, &mut active_temps);
+        }
+    }
+
+    fn clear_temps_for_addr(&self, addr_name: &str, active_temps: &mut HashSet<&str>) {
+        active_temps.retain(|t| {
+            self.align_temps
+                .get(*t)
+                .is_none_or(|(ta, _)| ta != addr_name)
+        });
+    }
+
+    fn check_stmt<'b>(&mut self, stmt: &'b Stmt, active_temps: &mut HashSet<&'b str>) {
+        match stmt {
+            Stmt::Let(name, Some(e)) | Stmt::Const(name, e) => {
+                if let Some((a, m)) = self.align_temps.get(name.as_str()) {
+                    self.note_mask(a, *m);
+                    active_temps.insert(name.as_str());
+                    return;
+                }
+                if self.addr_defs.contains_key(name.as_str()) {
+                    self.clear_temps_for_addr(name.as_str(), active_temps);
+                }
+                self.check_expr(e, active_temps);
+            }
+            Stmt::Let(_, None) => {}
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if let Some(e) = init {
+                        if let Some((a, m)) = self.align_temps.get(name.as_str()) {
+                            self.note_mask(a, *m);
+                            active_temps.insert(name.as_str());
+                            continue;
+                        }
+                        if self.addr_defs.contains_key(name.as_str()) {
+                            self.clear_temps_for_addr(name.as_str(), active_temps);
+                        }
+                        self.check_expr(e, active_temps);
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                if let Expr::Ident(name) = lhs.as_ref() {
+                    if let Some((a, m)) = self.align_temps.get(name.as_str()) {
+                        self.note_mask(a, *m);
+                        active_temps.insert(name.as_str());
+                        return;
+                    }
+                    if self.addr_defs.contains_key(name.as_str()) {
+                        self.clear_temps_for_addr(name.as_str(), active_temps);
+                    }
+                    self.check_expr(rhs, active_temps);
+                    return;
+                }
+                self.check_expr(lhs, active_temps);
+                self.check_expr(rhs, active_temps);
+            }
+            Stmt::ExprStmt(e) | Stmt::Return(Some(e)) | Stmt::Throw(e) => {
+                self.check_expr(e, active_temps);
+            }
+            Stmt::Return(None)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::FunctionDecl { .. }
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Raw(_)
+            | Stmt::Loc(_) => {}
+            Stmt::Block(b) | Stmt::LoopForever(_, b) => self.check_stmts(b),
+            Stmt::Labeled(_, inner) => {
+                let mut nested = HashSet::new();
+                self.check_stmt(inner, &mut nested);
+            }
+            Stmt::If(cond, then_branch, else_branch) => {
+                self.check_expr(cond, active_temps);
+                self.check_stmts(then_branch);
+                if let Some(eb) = else_branch {
+                    self.check_stmts(eb);
+                }
+            }
+            Stmt::While(cond, body) => {
+                let empty = HashSet::new();
+                self.check_expr(cond, &empty);
+                self.check_stmts(body);
+            }
+            Stmt::Switch(discriminant, cases) => {
+                self.check_expr(discriminant, active_temps);
+                for case in cases {
+                    for test in &case.tests {
+                        self.check_expr(test, active_temps);
+                    }
+                    self.check_stmts(&case.body);
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                self.check_stmts(body);
+                self.check_stmts(handler);
+            }
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr, active_temps: &HashSet<&str>) {
+        // 1. Wrapped `align_offset` difference: `(aligned - a) >>> 0` or `(aligned - a) | 0`.
+        if let Some(Expr::Binary(BinOp::Sub, lhs, rhs)) = is_wrapped_u32_or_i32(expr) {
+            if let Expr::Ident(a) = strip_u32_or_i32(rhs) {
+                if self.addr_defs.contains_key(a.as_str()) {
+                    if let Expr::Ident(t) = strip_u32_or_i32(lhs) {
+                        if active_temps.contains(t.as_str()) {
+                            if let Some((ta, m)) = self.align_temps.get(t.as_str()) {
+                                if ta == a {
+                                    self.note_mask(a, *m);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((ta, m)) = match_align_round_up(lhs) {
+                        if ta == a {
+                            self.note_mask(a, m);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Masked low-bit read: `a & k` or `k & a` with `k <= 15`.
+        if let Expr::Binary(BinOp::BitAnd, lhs, rhs) = expr {
+            if let (Expr::Ident(a), Some(c)) = (strip_u32_or_i32(lhs), exact_u32(rhs)) {
+                if self.addr_defs.contains_key(a.as_str()) {
+                    if let Some(m) = mask_covering_u32(c) {
+                        self.note_mask(a, m);
+                        return;
+                    }
+                }
+            }
+            if let (Some(c), Expr::Ident(a)) = (exact_u32(lhs), strip_u32_or_i32(rhs)) {
+                if self.addr_defs.contains_key(a.as_str()) {
+                    if let Some(m) = mask_covering_u32(c) {
+                        self.note_mask(a, m);
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 3. Unsigned remainder mod 2/4/8/16: `a % c` where `a` was defined with `>>> 0`.
+        if let Expr::Binary(BinOp::Rem, lhs, rhs) = expr {
+            if let (Expr::Ident(a), Some(c)) = (strip_u32_or_i32(lhs), exact_u32(rhs)) {
+                if matches!(c, 2 | 4 | 8 | 16)
+                    && self
+                        .addr_defs
+                        .get(a.as_str())
+                        .is_some_and(|(_, _, unsigned)| *unsigned)
+                {
+                    self.note_mask(a, c - 1);
+                    return;
+                }
+            }
+        }
+
+        // Default recursion: any other read of a candidate or aligned temp invalidates it.
+        match expr {
+            Expr::Ident(name) => {
+                if self.addr_defs.contains_key(name.as_str()) {
+                    self.invalidate(name);
+                }
+                if let Some((a, _)) = self.align_temps.get(name.as_str()) {
+                    self.invalidate(a);
+                }
+            }
+            Expr::Assign(lhs, rhs) => {
+                if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+                    self.check_expr(lhs, active_temps);
+                }
+                self.check_expr(rhs, active_temps);
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                self.check_expr(lhs, active_temps);
+                self.check_expr(rhs, active_temps);
+            }
+            Expr::Unary(_, inner) | Expr::Member(inner, _) => {
+                self.check_expr(inner, active_temps);
+            }
+            Expr::Binary(_, l, r) | Expr::Index(l, r) => {
+                self.check_expr(l, active_temps);
+                self.check_expr(r, active_temps);
+            }
+            Expr::Cond(c, t, e) => {
+                self.check_expr(c, active_temps);
+                self.check_expr(t, active_temps);
+                self.check_expr(e, active_temps);
+            }
+            Expr::Call(callee, args) | Expr::New(callee, args) => {
+                self.check_expr(callee, active_temps);
+                for arg in args {
+                    self.check_expr(arg, active_temps);
+                }
+            }
+            Expr::Array(items) | Expr::Seq(items) => {
+                for item in items {
+                    self.check_expr(item, active_temps);
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, val) in entries {
+                    self.check_expr(val, active_temps);
+                }
+            }
+            Expr::Arrow(_, body) => match body {
+                jsast::ArrowBody::Expr(e) => {
+                    let empty = HashSet::new();
+                    self.check_expr(e, &empty);
+                }
+                jsast::ArrowBody::Block(b) => self.check_stmts(b),
+            },
+            Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::Undefined
+            | Expr::Raw(_) => {}
+        }
+    }
+}
+
+struct AddrLocalRewriter<'a> {
+    replacements: &'a HashMap<String, Expr>,
+}
+
+impl VisitMut for AddrLocalRewriter<'_> {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::Let(name, Some(expr)) | Stmt::Const(name, expr) => {
+                if let Some(repl) = self.replacements.get(name.as_str()) {
+                    *expr = repl.clone();
+                } else {
+                    self.visit_expr_mut(expr);
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if let Some(expr) = init {
+                        if let Some(repl) = self.replacements.get(name.as_str()) {
+                            *expr = repl.clone();
+                        } else {
+                            self.visit_expr_mut(expr);
+                        }
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                if let Expr::Ident(name) = lhs.as_ref() {
+                    if let Some(repl) = self.replacements.get(name.as_str()) {
+                        **rhs = repl.clone();
+                        return;
+                    }
+                }
+                jsast::walk_stmt_mut(self, stmt);
+            }
+            _ => jsast::walk_stmt_mut(self, stmt),
+        }
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if let Expr::Assign(lhs, rhs) = expr {
+            if let Expr::Ident(name) = lhs.as_ref() {
+                if let Some(repl) = self.replacements.get(name.as_str()) {
+                    **rhs = repl.clone();
+                    return;
+                }
+            }
+        }
+        jsast::walk_expr_mut(self, expr);
+    }
+}
+
+/// Rewrites single-assignment `__rt.addr(ptr, size)` locals whose reads only observe the low
+/// `<= 4` alignment bits (such as `core::ptr::align_offset(2|4|8|16)`, `is_aligned`, and `& mask`)
+/// to zero-mint `__rt.ptr_align_mask(ptr, size, mask)`.
+pub(super) fn lower_addr_align_mask_locals(
+    body: &mut [Stmt],
+    params: &[String],
+    local_names: &HashSet<String>,
+) {
+    let mut inline = InlineAddrMaskRewriter;
+    for stmt in body.iter_mut() {
+        inline.visit_stmt_mut(stmt);
+    }
+
+    let mut writes = AddrLocalWrites::default();
+    writes.scan_stmts(body, false);
+    if writes.has_raw {
+        return;
+    }
+    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+    writes.addr_defs.retain(|name, _| {
+        local_names.contains(name)
+            && !param_set.contains(name.as_str())
+            && !writes.escaped.contains(name)
+            && writes.writes.get(name).copied() == Some(1)
+    });
+    if writes.addr_defs.is_empty() {
+        return;
+    }
+    writes.align_temps.retain(|name, (a, _)| {
+        local_names.contains(name)
+            && !param_set.contains(name.as_str())
+            && !writes.escaped.contains(name)
+            && writes.writes.get(name).copied() == Some(1)
+            && writes.addr_defs.contains_key(a.as_str())
+    });
+
+    let mut checker = AddrReadChecker {
+        addr_defs: &writes.addr_defs,
+        align_temps: &writes.align_temps,
+        req_mask: HashMap::new(),
+        invalid: HashSet::new(),
+    };
+    checker.check_stmts(body);
+
+    let mut replacements: HashMap<String, Expr> = HashMap::new();
+    for (name, (ptr, size, _)) in &writes.addr_defs {
+        if checker.invalid.contains(name) {
+            continue;
+        }
+        let Some(&mask) = checker.req_mask.get(name) else {
+            continue;
+        };
+        if !matches!(mask, 1 | 3 | 7 | 15) {
+            continue;
+        }
+        replacements.insert(
+            name.clone(),
+            jsast::rt_call(
+                "ptr_align_mask",
+                vec![ptr.clone(), size.clone(), jsast::num(f64::from(mask))],
+            ),
+        );
+    }
+    if replacements.is_empty() {
+        return;
+    }
+    let mut rewriter = AddrLocalRewriter {
+        replacements: &replacements,
+    };
+    for stmt in body.iter_mut() {
+        rewriter.visit_stmt_mut(stmt);
+    }
 }

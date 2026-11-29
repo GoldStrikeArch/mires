@@ -175,6 +175,13 @@ pub(super) fn run_speed_post_opts_with_mode(
         shape::fuse_i64_div_rem(body, &mut local_names, &mut extra_decls);
     });
 
+    // 9. Rewrite single-assignment `__rt.addr(p, size)` locals whose reads only observe low
+    //    alignment bits (`align_offset(2|4|8|16)`, `is_aligned`, `& mask`) to zero-mint
+    //    `__rt.ptr_align_mask(p, size, mask)`.
+    crate::profile::time("post_opt.addr_align_mask", || {
+        shape::lower_addr_align_mask_locals(body, params, &local_names);
+    });
+
     if !extra_decls.is_empty() {
         prepend_decls(body, extra_decls);
     }
