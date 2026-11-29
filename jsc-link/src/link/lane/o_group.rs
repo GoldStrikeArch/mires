@@ -320,6 +320,7 @@ impl InlineRoundState {
                         sizes: &self.cached_sizes,
                         allow_std_post_repr: ocx.allow_std_post_repr,
                         profile: ocx.ctx.opts.profile,
+                        str_repr: ocx.ctx.opts.str_repr,
                         call_retargets: None,
                         fat_str: ocx.ctx.fat_str,
                     },
@@ -420,7 +421,7 @@ fn run_post_inline_passes(
     };
     let pruned_post_inline = if ocx.run_dce && round_inline_applied > 0 {
         let pruned = crate::profile::time("o.post_prune_invoke", || {
-            crate::opt::prune_invoke::run_checked(table, funcs, ocx.live)
+            crate::opt::prune_invoke::run_checked(table, funcs, ocx.live, &ocx.ctx.opts.roots)
         });
         group.witnesses_recorded += pruned.witnesses_recorded;
         group.witnesses_failed += pruned.witnesses_failed;
@@ -580,7 +581,7 @@ pub(super) fn o_group_with_cache(
             BTreeMap::new()
         };
         let pruned = crate::profile::time("o.prune_invoke_pre", || {
-            crate::opt::prune_invoke::run_checked(table, funcs, live)
+            crate::opt::prune_invoke::run_checked(table, funcs, live, &ctx.opts.roots)
         });
         group.witnesses_recorded += pruned.witnesses_recorded;
         group.witnesses_failed += pruned.witnesses_failed;

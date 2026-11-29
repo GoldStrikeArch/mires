@@ -278,6 +278,7 @@ pub(crate) struct InlineConfig<'a> {
     pub profile: Option<crate::opts::Profile>,
     pub call_retargets: Option<&'a BTreeMap<JsName, crate::lower::CallRetargets>>,
     pub fat_str: bool,
+    pub str_repr: crate::opts::StrRepr,
 }
 
 /// Runs the inliner over every `Ok` func in place using `config`.
@@ -2164,7 +2165,7 @@ impl<'a> InlineCx<'a> {
                             | crate::jir::semantic::StandardOperation::SliceSortCmp
                     )
                     && !(!self.config.fat_str
-                        && crate::lower::bstr::enabled()
+                        && self.config.str_repr == crate::opts::StrRepr::Bytes
                         && matches!(
                             std_op,
                             crate::jir::semantic::StandardOperation::StringAsStr
@@ -2237,7 +2238,7 @@ impl<'a> InlineCx<'a> {
                 .and_then(|pt| callee_interns.types.get(pt))
                 .is_some_and(|d| {
                     (!self.config.fat_str
-                        && crate::lower::bstr::enabled()
+                        && self.config.str_repr == crate::opts::StrRepr::Bytes
                         && d.meta.candidate
                             == rcgjs_object::jir::types::RepresentationCandidate::String)
                         || (d.meta.candidate
@@ -2264,7 +2265,7 @@ impl<'a> InlineCx<'a> {
                         || op.is_native_vec()
                         || (!self.config.fat_str && op.is_fast_str_op())
                         || (!self.config.fat_str
-                            && crate::lower::bstr::enabled()
+                            && self.config.str_repr == crate::opts::StrRepr::Bytes
                             && matches!(
                                 op,
                                 crate::jir::semantic::StandardOperation::StrToLowercase
@@ -3804,6 +3805,7 @@ mod tests {
                     profile: None,
                     call_retargets: None,
                     fat_str: false,
+                    str_repr: crate::opts::StrRepr::default(),
                 },
             )
         }
@@ -4292,6 +4294,7 @@ mod tests {
                     profile: None,
                     call_retargets: None,
                     fat_str: false,
+                    str_repr: crate::opts::StrRepr::default(),
                 },
             );
             assert_eq!(funcs[&g_name].as_ref().unwrap(), &g);
@@ -4521,6 +4524,7 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -4959,6 +4963,7 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(stats.applied, 1, "sole-caller net <= 0 lifts 2x entry cap");
@@ -5259,6 +5264,7 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -5522,6 +5528,7 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -5630,6 +5637,7 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(stats.applied, 1);
@@ -6086,6 +6094,7 @@ mod tests {
                     profile: None,
                     call_retargets: None,
                     fat_str: false,
+                    str_repr: crate::opts::StrRepr::default(),
                 },
             );
             assert_eq!(
@@ -6190,6 +6199,7 @@ mod tests {
                     profile: None,
                     call_retargets: None,
                     fat_str: false,
+                    str_repr: crate::opts::StrRepr::default(),
                 },
             );
             assert_eq!(
@@ -6275,6 +6285,7 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -6376,6 +6387,7 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -6555,6 +6567,7 @@ mod tests {
                 profile: None,
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -6853,6 +6866,7 @@ mod tests {
                 profile: Some(crate::opts::Profile::ReleaseSpeed),
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -7399,6 +7413,7 @@ mod tests {
                 profile: Some(crate::opts::Profile::ReleaseSpeed),
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -7577,6 +7592,7 @@ mod tests {
                 profile: Some(crate::opts::Profile::ReleaseSpeed),
                 call_retargets: None,
                 fat_str: false,
+                str_repr: crate::opts::StrRepr::default(),
             },
         );
         assert_eq!(
@@ -7720,6 +7736,7 @@ mod tests {
         profile: Some(crate::opts::Profile::ReleaseSpeed),
         call_retargets: None,
         fat_str: false,
+                    str_repr: crate::opts::StrRepr::default(),
     },
         );
         assert_eq!(

@@ -10,7 +10,7 @@ use crate::jsast::{
     self, try_walk_expr, try_walk_stmt, walk_expr, walk_expr_mut, walk_stmt, ArrowBody, BinOp,
     Expr, Stmt, SwitchCase, TryVisit, UnOp, Visit, VisitMut,
 };
-use crate::opts::{OptimizerMode, OptimizerPass};
+use crate::opts::OptimizerMode;
 
 pub struct Analysis {
     pub decl: Stmt,
@@ -19,11 +19,7 @@ pub struct Analysis {
 }
 /// Simplifies `decl` when optimization is enabled and reports whether the optimized form differs.
 pub fn analyze(decl: Stmt, mode: OptimizerMode) -> Analysis {
-    if mode == OptimizerMode::Off
-        || !crate::opts::get()
-            .optimizer_passes
-            .contains(OptimizerPass::AstDce)
-    {
+    if mode == OptimizerMode::Off {
         return Analysis {
             decl,
             changed: false,

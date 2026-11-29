@@ -1316,9 +1316,13 @@ impl<'a> JsCx<'a> {
                 Ok(Vec::new())
             }
             RTerm::Throw(Some(v)) => Ok(vec![jsast::throw(self.expr_of(*v)?)]),
-            RTerm::Throw(None) if self.plan.exception_name.is_some() => Ok(vec![jsast::throw(
-                jsast::id(self.plan.exception_name.as_ref().unwrap()),
-            )]),
+            RTerm::Throw(None) => {
+                if let Some(name) = self.plan.exception_name.as_ref() {
+                    Ok(vec![jsast::throw(jsast::id(name))])
+                } else {
+                    Ok(Vec::new())
+                }
+            }
             _ => Ok(Vec::new()),
         }
     }
@@ -2078,8 +2082,10 @@ impl<'a> JsCx<'a> {
                 v,
                 ..
             } if self.byte_view(*v).is_some() => Ok(Some(self.byte_view_len_expr(*v)?)),
-            OpKind::Deref(ptr) if self.byte_view(*ptr).is_some() => {
-                let bv = self.byte_view(*ptr).unwrap();
+            OpKind::Deref(ptr) => {
+                let Some(bv) = self.byte_view(*ptr) else {
+                    return Ok(None);
+                };
                 Ok(Some(self.byte_view_deref_expr(bv, *ptr)?))
             }
             OpKind::Binary {
@@ -2159,11 +2165,14 @@ impl<'a> JsCx<'a> {
             "ptr_metadata" if args.first().is_some_and(|v| self.byte_view(*v).is_some()) => {
                 Ok(Some(self.byte_view_len_expr(args[0])?))
             }
-            "read_via_copy" | "volatile_load" | "unaligned_volatile_load"
-                if args.first().is_some_and(|v| self.byte_view(*v).is_some()) =>
-            {
-                let bv = self.byte_view(args[0]).unwrap();
-                Ok(Some(self.byte_view_deref_expr(bv, args[0])?))
+            "read_via_copy" | "volatile_load" | "unaligned_volatile_load" => {
+                let Some((&ptr, bv)) = args
+                    .first()
+                    .and_then(|v| self.byte_view(*v).map(|bv| (v, bv)))
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(self.byte_view_deref_expr(bv, ptr)?))
             }
             "ptr_offset_from" | "ptr_offset_from_unsigned"
                 if args.len() == 2
@@ -2297,28 +2306,30 @@ impl<'a> JsCx<'a> {
         result: ValueId,
     ) -> Res<Option<Expr>> {
         let expr = match &op.kind {
-            OpKind::Const(tree)
-                if super::byte_view_analysis::const_u8_slice_str(tree).is_some() =>
-            {
-                Self::byte_view_const_expr(tree, res_bv.mode).unwrap()
+            OpKind::Const(tree) => {
+                let Some(expr) = Self::byte_view_const_expr(tree, res_bv.mode) else {
+                    return self.byte_view_adt_or_field_expr(op, res_bv, result);
+                };
+                expr
             }
             OpKind::Cast {
                 kind: rcgjs_object::jir::semantic::CastKind::PointerCoercion,
                 v: src,
                 ..
-            } if self.byte_view(*src).is_none()
-                && self.def_of(*src).is_some_and(|def| {
-                    matches!(
-                        &def.kind,
-                        OpKind::Const(tree)
-                            if super::byte_view_analysis::const_u8_slice_str(tree).is_some()
-                    )
-                }) =>
-            {
-                let OpKind::Const(tree) = &self.def_of(*src).unwrap().kind else {
-                    unreachable!()
-                };
-                Self::byte_view_const_expr(tree, res_bv.mode).unwrap()
+            } => {
+                if let Some(const_expr) = self
+                    .byte_view(*src)
+                    .is_none()
+                    .then(|| self.def_of(*src))
+                    .flatten()
+                    .and_then(|def| match &def.kind {
+                        OpKind::Const(tree) => Self::byte_view_const_expr(tree, res_bv.mode),
+                        _ => None,
+                    })
+                {
+                    return Ok(Some(const_expr));
+                }
+                self.byte_view_cast_or_alias(*src, res_bv, result)?
             }
             OpKind::Cast { v, .. } | OpKind::Copy(v) | OpKind::Move(v) => {
                 self.byte_view_cast_or_alias(*v, res_bv, result)?
@@ -2469,15 +2480,47 @@ impl<'a> JsCx<'a> {
             OpKind::Aggregate {
                 ty,
                 variant,
+                active_field,
                 fields,
                 ..
-            } if super::byte_view_analysis::null_niche_byte_payload(self.table, *ty).is_some() => {
-                let (none_v, some_v, fidx, _, _) =
-                    super::byte_view_analysis::null_niche_byte_payload(self.table, *ty).unwrap();
-                if *variant == none_v {
-                    jsast::null()
-                } else if *variant == some_v {
-                    let Some(&src) = fields.get(fidx as usize) else {
+            } => {
+                if let Some((none_v, some_v, fidx, _, _)) =
+                    super::byte_view_analysis::null_niche_byte_payload(self.table, *ty)
+                {
+                    if *variant == none_v {
+                        jsast::null()
+                    } else if *variant == some_v {
+                        let Some(&src) = fields.get(fidx as usize) else {
+                            return Ok(None);
+                        };
+                        self.byte_view_cast_or_alias(src, res_bv, result)?
+                    } else {
+                        return Ok(None);
+                    }
+                } else if fields.len() == 2
+                    && matches!(
+                        self.table.get(*ty).map(|d| &d.kind),
+                        Some(TypeKind::RawPointer { .. })
+                    )
+                {
+                    self.byte_view_slice_view_expr(fields[0], fields[1], res_bv, result)?
+                } else if let Some((d, inner)) = self
+                    .table
+                    .get(*ty)
+                    .and_then(|d| d.js.transparent.map(|inner| (d, inner)))
+                {
+                    let is_union = matches!(
+                        d.kind,
+                        TypeKind::Adt {
+                            form: rcgjs_object::jir::types::NominalForm::Union,
+                            ..
+                        }
+                    );
+                    if is_union && active_field.is_some_and(|a| a != inner.field) {
+                        return Ok(None);
+                    }
+                    let idx = if is_union { 0 } else { inner.field as usize };
+                    let Some(&src) = fields.get(idx) else {
                         return Ok(None);
                     };
                     self.byte_view_cast_or_alias(src, res_bv, result)?
@@ -2496,39 +2539,6 @@ impl<'a> JsCx<'a> {
             }) =>
             {
                 self.byte_view_cast_or_alias(*base, res_bv, result)?
-            }
-            OpKind::Aggregate { ty, fields, .. }
-                if fields.len() == 2
-                    && matches!(
-                        self.table.get(*ty).map(|d| &d.kind),
-                        Some(TypeKind::RawPointer { .. })
-                    ) =>
-            {
-                self.byte_view_slice_view_expr(fields[0], fields[1], res_bv, result)?
-            }
-            OpKind::Aggregate {
-                ty,
-                active_field,
-                fields,
-                ..
-            } if self.table.get(*ty).and_then(|d| d.js.transparent).is_some() => {
-                let d = self.table.get(*ty).unwrap();
-                let inner = d.js.transparent.unwrap();
-                let is_union = matches!(
-                    d.kind,
-                    TypeKind::Adt {
-                        form: rcgjs_object::jir::types::NominalForm::Union,
-                        ..
-                    }
-                );
-                if is_union && active_field.is_some_and(|a| a != inner.field) {
-                    return Ok(None);
-                }
-                let idx = if is_union { 0 } else { inner.field as usize };
-                let Some(&src) = fields.get(idx) else {
-                    return Ok(None);
-                };
-                self.byte_view_cast_or_alias(src, res_bv, result)?
             }
             OpKind::Field { base, field, .. }
                 if self

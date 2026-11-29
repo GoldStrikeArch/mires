@@ -21,11 +21,6 @@ pub struct Block<S, C> {
     pub stmts: S,
     /// How the block leaves.
     pub term: Term<C>,
-    /// The handler an unwinding call inside this block transfers to.
-    ///
-    /// Reserved for a later try/catch pass. The algorithm ignores it: it is
-    /// neither an edge of the graph nor a constraint on block placement.
-    pub unwind: Option<BlockId>,
 }
 
 /// How a block transfers control.

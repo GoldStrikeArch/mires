@@ -1,15 +1,12 @@
 //! Mires toolchain resolution and cached sysroot management (100% pure Rust, zero `bash`).
 
 use std::env;
-use std::fs::{self, File};
-use std::io;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use sha2::{Digest, Sha256};
-
 use crate::cli::{PanicMode, Profile, SysrootCliOptions};
-use crate::error::{io_err, MiresError, Result};
+use crate::error::{MiresError, Result};
 use crate::metadata;
 use crate::sysroot_build::{self, SysrootBuildRequest};
 use crate::toolchain::{
@@ -294,56 +291,19 @@ pub fn read_pinned_channel(mires_root: &Path) -> String {
 
 /// Parse the `channel = "..."` field out of a `rust-toolchain.toml` body.
 pub fn parse_pinned_channel(toml_text: &str) -> String {
-    for line in toml_text.lines() {
-        let line = line.split('#').next().unwrap_or_default().trim();
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() == "channel" {
-            let trimmed = value.trim().trim_matches('"').trim_matches('\'');
-            if !trimmed.is_empty() {
-                return trimmed.to_owned();
-            }
-        }
-    }
-    DEFAULT_PINNED_CHANNEL.to_owned()
+    mires_config::parse_toolchain_channel(toml_text)
+        .unwrap_or_else(|| DEFAULT_PINNED_CHANNEL.to_owned())
 }
 
 /// Compute lowercase hex SHA-256 of a file on disk.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = File::open(path).map_err(|err| {
-        io_err(
-            format!("failed to open `{}` for hashing", path.display()),
-            err,
-        )
-    })?;
-    let mut hasher = Sha256::new();
-    io::copy(&mut file, &mut hasher).map_err(|err| {
-        io_err(
-            format!("failed to read `{}` for hashing", path.display()),
-            err,
-        )
-    })?;
-    Ok(format!("{:x}", hasher.finalize()))
+    mires_config::sha256_file(path).map_err(MiresError::Toolchain)
 }
 
 /// Remove Cargo/rustc/wrapper environment variables that would interfere with nested tool runs.
 pub fn scrub_cargo_env(cmd: &mut Command) {
-    for (key, _) in env::vars_os() {
-        let name = key.to_string_lossy();
-        if name.starts_with("CARGO")
-            || name.starts_with("MIRES_WRAPPER_")
-            || name == "MIRES_RUSTC_WRAPPER"
-            || name == "MIRES_LINK_WRAPPER"
-            || name == "RUSTC"
-            || name == "RUSTC_WRAPPER"
-            || name == "RUSTC_WORKSPACE_WRAPPER"
-            || name == "RUSTUP_TOOLCHAIN"
-            || name == "RUSTFLAGS"
-        {
-            cmd.env_remove(&key);
-        }
-    }
+    mires_config::scrub_cargo_env(cmd);
+    cmd.env_remove(crate::wrapper::ENV_LINK_WRAPPER);
 }
 
 #[cfg(test)]

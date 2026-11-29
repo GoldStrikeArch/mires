@@ -14,10 +14,11 @@ name = "cargo-mires"
 path = "src/main.rs"
 
 [dependencies]
-flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = { workspace = true }
-sha2 = { workspace = true }
+flate2.workspace = true
+mires-config = { path = "../mires-config", features = ["serde", "sysroot"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 
 [package.metadata.binstall]
 pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }{ archive-suffix }"

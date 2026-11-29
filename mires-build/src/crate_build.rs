@@ -8,12 +8,13 @@ use std::{
     process::{Command, Stdio},
 };
 
+use mires_config::check_cfg_expr;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::{
-    checkout_root, dylib_filename, module_format_str, scrub, BuildError, DiscoverChunks,
-    ModuleFormat, PanicMode, Profile, Result, RuntimeMode, AUTO_INSTALL_ENV, TOOLCHAIN_ROOT_ENV,
+    checkout_root, dylib_filename, scrub, BuildError, DiscoverChunks, ModuleFormat, PanicMode,
+    Profile, Result, RuntimeMode, AUTO_INSTALL_ENV, TOOLCHAIN_ROOT_ENV,
 };
 
 /// Default nested Cargo target directory inside `out_dir`, isolated from any outer
@@ -588,7 +589,7 @@ impl Crate {
         }
 
         args.push(OsString::from("--format"));
-        args.push(OsString::from(module_format_str(self.format)));
+        args.push(OsString::from(self.format.as_str()));
 
         args.push(OsString::from("--runtime"));
         args.push(OsString::from(self.resolved_runtime().as_str()));
@@ -1198,25 +1199,6 @@ fn rust_str_lit(value: &str) -> String {
     out
 }
 
-fn is_valid_cfg_ident(ident: &str) -> bool {
-    let mut chars = ident.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn check_cfg_expr(spec: &str) -> Option<String> {
-    let trimmed = spec.trim();
-    if let Some((key, _)) = trimmed.split_once('=') {
-        let key = key.trim();
-        is_valid_cfg_ident(key).then(|| format!("cfg({key},values(any()))"))
-    } else {
-        is_valid_cfg_ident(trimmed).then(|| format!("cfg({trimmed})"))
-    }
-}
-
 fn resolve_manifest_and_dir(path: &Path) -> (PathBuf, PathBuf) {
     let is_manifest_file = path.file_name() == Some(OsStr::new("Cargo.toml")) || path.is_file();
     if is_manifest_file {
@@ -1687,10 +1669,7 @@ impl SingleFile {
             .and_then(OsStr::to_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("app");
-        let ext = match self.format {
-            ModuleFormat::Esm => "mjs",
-            ModuleFormat::Script => "js",
-        };
+        let ext = self.format.extension();
         out_dir.join(format!("{stem}.{ext}"))
     }
 
@@ -1769,7 +1748,7 @@ impl SingleFile {
         }
 
         args.push(OsString::from("--format"));
-        args.push(OsString::from(module_format_str(self.format)));
+        args.push(OsString::from(self.format.as_str()));
 
         args.push(OsString::from("--runtime"));
         args.push(OsString::from(self.runtime.as_str()));

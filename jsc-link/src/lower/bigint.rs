@@ -91,6 +91,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::item::{item_map, ItemKind, JsItem, JsName, LinkItem, Linkage};
 use crate::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp};
+use crate::opts::Opts;
 
 /// The spelling every candidate prefix starts from.
 const BASE: &str = "$BI";
@@ -162,7 +163,7 @@ impl BigIntNames {
     /// The module-level binding of `digits`: `const <name>=<ok>&&BigInt("<digits>")`, which calls
     /// `BigInt` only on an engine that has it. `None` for digits [`BigIntNames::name`] leaves
     /// inline.
-    pub fn item(&self, digits: &str) -> Option<LinkItem> {
+    pub fn item(&self, digits: &str, opts: &Opts) -> Option<LinkItem> {
         let name = self.name(digits)?;
         let init = jsast::binary(
             BinOp::And,
@@ -175,12 +176,13 @@ impl BigIntNames {
             jsast::const_(name.as_str(), init),
             [self.ok()],
             format!("BigInt constant {digits}"),
+            opts,
         ))
     }
 
     /// The two items every program with a constant needs besides the constants: the
     /// [`BigIntNames::ok`] binding and the [`BigIntNames::no`] function.
-    pub fn support(&self) -> [LinkItem; 2] {
+    pub fn support(&self, opts: &Opts) -> [LinkItem; 2] {
         let ok = self.ok();
         let no = self.no();
         let has_bigint = jsast::binary(
@@ -196,6 +198,7 @@ impl BigIntNames {
                 jsast::const_(ok.as_str(), has_bigint),
                 [],
                 "whether the engine has BigInt".to_owned(),
+                opts,
             ),
             link_item(
                 &no,
@@ -203,6 +206,7 @@ impl BigIntNames {
                 jsast::function(no.as_str(), Vec::new(), throws),
                 [],
                 "a BigInt constant on an engine without BigInt".to_owned(),
+                opts,
             ),
         ]
     }
@@ -216,6 +220,7 @@ fn link_item<const N: usize>(
     decl: Stmt,
     refs: [String; N],
     debug_path: String,
+    opts: &Opts,
 ) -> LinkItem {
     let name = JsName::new(name.to_owned());
     let refs: BTreeSet<JsName> = refs.into_iter().map(JsName::new).collect();
@@ -235,7 +240,7 @@ fn link_item<const N: usize>(
         allocator_provider: Default::default(),
         jir: Default::default(),
     };
-    let (js, mappings) = printed.to_js_mapped(crate::opts::get().comments);
+    let (js, mappings) = printed.to_js_mapped(opts.comments, opts);
     LinkItem {
         name,
         kind,
@@ -461,7 +466,9 @@ mod tests {
     }
 
     fn item(name: &str, js: &str, refs: &[&str]) -> (JsName, LinkItem) {
-        let mut item = names().item("1").expect("a canonical literal");
+        let mut item = names()
+            .item("1", &Opts::default())
+            .expect("a canonical literal");
         item.name = JsName::new(name.to_owned());
         item.js = js.to_owned();
         item.refs = refs
@@ -674,14 +681,15 @@ mod tests {
     #[test]
     fn the_bindings_and_the_guard_never_call_bigint_on_an_engine_without_it() {
         let names = names();
-        let item = names.item("33").expect("a canonical literal");
+        let opts = Opts::default();
+        let item = names.item("33", &opts).expect("a canonical literal");
         // The unit tests print for `js-ecma-target=latest`, where the literal is `33n`.
         assert_eq!(item.js.trim(), "const $BI_33 = $BI_ok && 33n;");
         assert_eq!(
             item.refs,
             BTreeSet::from([JsName::new("$BI_ok".to_owned())])
         );
-        let [ok, no] = names.support();
+        let [ok, no] = names.support(&opts);
         assert_eq!(
             ok.js.trim(),
             "const $BI_ok = typeof BigInt === \"function\";"

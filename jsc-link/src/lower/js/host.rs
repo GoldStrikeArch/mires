@@ -176,7 +176,7 @@ pub fn lower_host(cx: &JsCx<'_>, op: &Op) -> Res<Expr> {
         if let Some(result) = op.result {
             cx.record_allocation_origin(result, &empty);
         }
-        *arguments.last_mut().unwrap() = empty;
+        *arguments.last_mut().ok_or_else(invalid)? = empty;
     }
     operation
         .lower_array(arguments)
@@ -1104,14 +1104,17 @@ fn map_marker(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Exp
             ),
         ));
     };
-    if args.len() != arity {
-        return Err(decline(
+    let wrong_arity = || {
+        decline(
             OpClass::Host,
             format!(
                 "`{MAP_PREFIX}{marker}` expects {arity} arguments, got {}",
                 args.len()
             ),
-        ));
+        )
+    };
+    if args.len() != arity {
+        return Err(wrong_arity());
     }
     let key = map_key_argument(marker);
     let mut lowered = Vec::with_capacity(args.len());
@@ -1131,34 +1134,35 @@ fn map_marker(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Exp
             value
         });
     }
-    let mut iter = lowered.into_iter();
     Ok(match marker {
         "new" => jsast::new(jsast::id("Map"), Vec::new()),
-        "len" => jsast::member(iter.next().unwrap(), "size"),
-        "clear" => jsast::call(jsast::member(iter.next().unwrap(), "clear"), Vec::new()),
+        "len" => {
+            let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
+            jsast::member(map, "size")
+        }
+        "clear" => {
+            let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
+            jsast::call(jsast::member(map, "clear"), Vec::new())
+        }
         "has" => {
-            let map = iter.next().unwrap();
-            let k = iter.next().unwrap();
+            let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "has"), vec![k])
         }
         "get" | "getmut" => {
-            let map = iter.next().unwrap();
-            let k = iter.next().unwrap();
+            let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "get"), vec![k])
         }
         "set" => {
-            let map = iter.next().unwrap();
-            let k = iter.next().unwrap();
-            let v = iter.next().unwrap();
+            let [map, k, v] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "set"), vec![k, v])
         }
         "del" => {
-            let map = iter.next().unwrap();
-            let k = iter.next().unwrap();
+            let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             jsast::call(jsast::member(map, "delete"), vec![k])
         }
         "keys" => {
-            let call = jsast::rt_call("map_keys", vec![iter.next().unwrap()]);
+            let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
+            let call = jsast::rt_call("map_keys", vec![map]);
             if cx.fat_str {
                 if let Some(res_id) = op.result {
                     let res_ty = cx.ty_of(res_id)?;
@@ -1169,10 +1173,12 @@ fn map_marker(cx: &JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Exp
             }
             call
         }
-        "values" => jsast::rt_call("map_values", vec![iter.next().unwrap()]),
+        "values" => {
+            let [map] = lowered.try_into().map_err(|_| wrong_arity())?;
+            jsast::rt_call("map_values", vec![map])
+        }
         "try_get" | "try_getmut" => {
-            let map = iter.next().unwrap();
-            let k = iter.next().unwrap();
+            let [map, k] = lowered.try_into().map_err(|_| wrong_arity())?;
             let res_id = op.result.ok_or_else(|| {
                 decline(
                     OpClass::Host,

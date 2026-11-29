@@ -1,8 +1,10 @@
 use std::{
-    env, fmt,
+    env,
     path::{Path, PathBuf},
     process::Command,
 };
+
+pub use mires_config::{DiscoverChunks, Modules as ModuleFormat, PanicMode, Profile, RuntimeMode};
 
 use crate::{BuildError, Result};
 
@@ -16,218 +18,16 @@ pub const PANIC_ENV: &str = "JSC_PANIC";
 /// Environment variable enabling automatic toolchain download in `cargo-mires`.
 pub const AUTO_INSTALL_ENV: &str = "MIRES_AUTO_INSTALL";
 
-#[cfg(feature = "single-file")]
-pub use rcgjs_object::opts::{Modules as ModuleFormat, Profile, RuntimeMode};
-
-/// A named bundle of compiler option settings.
-#[cfg(not(feature = "single-file"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Profile {
-    /// Fastest compile with optimizer disabled.
-    Dev,
-    /// Speed-oriented release policy (default for Cargo release builds).
-    ReleaseSpeed,
-    /// Compiler-side size policy.
-    ReleaseSize,
-}
-
-#[cfg(not(feature = "single-file"))]
-impl Profile {
-    /// The CLI spelling of this profile (`"dev"`, `"release-speed"`, or `"release-size"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dev => "dev",
-            Self::ReleaseSpeed => "release-speed",
-            Self::ReleaseSize => "release-size",
-        }
-    }
-
-    /// The `-Cllvm-args` spelling of this profile (`"js-profile=..."`).
-    #[must_use]
-    pub const fn backend_arg(self) -> &'static str {
-        match self {
-            Self::Dev => "js-profile=dev",
-            Self::ReleaseSpeed => "js-profile=release-speed",
-            Self::ReleaseSize => "js-profile=release-size",
-        }
-    }
-
-    /// Parse a profile from its CLI spelling.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "dev" => Some(Self::Dev),
-            "release" | "release-speed" | "release-balanced" => Some(Self::ReleaseSpeed),
-            "release-size" => Some(Self::ReleaseSize),
-            _ => None,
-        }
-    }
-
-    /// Whether this profile enables release optimizations and minification.
-    #[must_use]
-    pub const fn is_release(self) -> bool {
-        matches!(self, Self::ReleaseSpeed | Self::ReleaseSize)
-    }
-}
-
-/// What kind of JavaScript file the compiled program is.
-#[cfg(not(feature = "single-file"))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ModuleFormat {
-    /// An ES module: imports the runtime (unless inlined) and exports items with `export`.
-    Esm,
-    /// A plain script: expects global `__rt` (unless inlined) and exposes global bindings.
-    Script,
-}
-
-/// How the runtime shim is supplied to the linked JavaScript program (`js-runtime`).
-#[cfg(not(feature = "single-file"))]
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum RuntimeMode {
-    /// Import `__rt` from an external shim module in ESM output, or expect global `__rt` in script output.
-    #[default]
-    External,
-    /// Inline the minimal transitive runtime closure as a lexical prelude inside each emitted unit.
-    Inline,
-    /// Emit neither a runtime import nor an inline prelude; the host supplies `__rt`.
-    None,
-}
-
-#[cfg(not(feature = "single-file"))]
-impl RuntimeMode {
-    /// The CLI spelling of this runtime mode (`"external"`, `"inline"`, or `"none"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::External => "external",
-            Self::Inline => "inline",
-            Self::None => "none",
-        }
-    }
-
-    /// Parse a runtime mode from its CLI spelling.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "external" => Some(Self::External),
-            "inline" => Some(Self::Inline),
-            "none" => Some(Self::None),
-            _ => None,
-        }
-    }
-}
-
-/// Automatic chunk discovery mode (`js-discover-chunks=<auto|on|off>`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum DiscoverChunks {
-    /// Discover chunks from `#[js_export(chunk = ...)]` when no explicit chunks override them.
-    #[default]
-    Auto,
-    /// Always enable automatic chunk discovery.
-    On,
-    /// Disable automatic chunk discovery.
-    Off,
-}
-
-impl DiscoverChunks {
-    /// The CLI spelling of this mode (`"auto"`, `"on"`, or `"off"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::On => "on",
-            Self::Off => "off",
-        }
-    }
-
-    /// Parse a chunk discovery mode from its CLI spelling.
-    #[must_use]
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "auto" => Some(Self::Auto),
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for DiscoverChunks {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// The build mode [`PANIC_ENV`] selects.
+/// Read the [`PanicMode`] selected by [`PANIC_ENV`] in this process's environment.
 ///
-/// The checkout's scripts read the same variable, and the toolchain passes it to every script it
-/// runs, so a client crate, its sysroot and the scripts can never disagree about the target.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PanicMode {
-    /// `-Cpanic=abort` on `wasm32-unknown-unknown`: explicit opt-in override.
-    Abort,
-    /// `-Cpanic=unwind` on `targets/mires32-unwind.json`: rustc's unwind edges carry
-    /// host-exception cleanup (the default).
-    Unwind,
-}
-
-impl PanicMode {
-    /// The mode a [`PANIC_ENV`] value names, or `None` for a value that names none.
-    #[must_use]
-    pub fn parse(value: Option<&str>) -> Option<Self> {
-        match value {
-            None | Some("" | "unwind") => Some(Self::Unwind),
-            Some("abort") => Some(Self::Abort),
-            Some(_) => None,
-        }
-    }
-
-    /// The mode in this process's environment.
-    ///
-    /// # Errors
-    ///
-    /// Returns `Err` when [`PANIC_ENV`] is set to anything but `abort` or `unwind`.
-    pub fn from_env() -> Result<Self> {
-        let value = env::var(PANIC_ENV).ok();
-        Self::parse(value.as_deref()).ok_or_else(|| BuildError::PanicMode {
-            value: value.unwrap_or_default(),
-        })
-    }
-
-    /// The target's name: what the sysroot's `lib/rustlib/<name>/lib` is called.
-    #[must_use]
-    pub fn target_name(self) -> &'static str {
-        match self {
-            Self::Abort => "wasm32-unknown-unknown",
-            Self::Unwind => "mires32-unwind",
-        }
-    }
-
-    /// The CLI spelling of this panic mode (`"unwind"` or `"abort"`).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unwind => "unwind",
-            Self::Abort => "abort",
-        }
-    }
-
-    /// What [`PANIC_ENV`] is set to for a child process; `None` removes an inherited value.
-    #[cfg(feature = "single-file")]
-    pub(crate) fn env_value(self) -> Option<&'static str> {
-        match self {
-            Self::Unwind => None,
-            Self::Abort => Some("abort"),
-        }
-    }
-}
-
-pub(crate) fn module_format_str(format: ModuleFormat) -> &'static str {
-    match format {
-        ModuleFormat::Esm => "esm",
-        ModuleFormat::Script => "script",
-    }
+/// # Errors
+///
+/// Returns `Err` when [`PANIC_ENV`] is set to anything but `abort` or `unwind`.
+pub fn panic_mode_from_env() -> Result<PanicMode> {
+    let value = env::var(PANIC_ENV).ok();
+    PanicMode::parse_env(value.as_deref()).ok_or_else(|| BuildError::PanicMode {
+        value: value.unwrap_or_default(),
+    })
 }
 
 /// The parent directory of this package's manifest, which is the Mires checkout
@@ -237,15 +37,9 @@ pub(crate) fn checkout_root() -> PathBuf {
     manifest_dir.parent().unwrap_or(manifest_dir).to_path_buf()
 }
 
-/// The codegen backend dylib's file name on supported Unix platforms.
+/// The codegen backend dylib's file name on supported platforms.
 pub(crate) fn dylib_filename() -> Option<&'static str> {
-    if cfg!(target_os = "windows") {
-        None
-    } else if cfg!(target_os = "macos") {
-        Some("librustc_codegen_mires.dylib")
-    } else {
-        Some("librustc_codegen_mires.so")
-    }
+    mires_config::dylib_filename_for_os(env::consts::OS)
 }
 
 /// Drop the environment Cargo set for this build script.
@@ -255,18 +49,7 @@ pub(crate) fn dylib_filename() -> Option<&'static str> {
 /// rustc variables are cleared so they never shift nested fingerprints or
 /// leak host settings into the client build.
 pub(crate) fn scrub(command: &mut Command) {
-    for (key, _) in env::vars_os() {
-        let name = key.to_string_lossy();
-        if name.starts_with("CARGO")
-            || name == "RUSTC"
-            || name == "RUSTC_WRAPPER"
-            || name == "RUSTC_WORKSPACE_WRAPPER"
-            || name == "RUSTUP_TOOLCHAIN"
-            || name == "RUSTFLAGS"
-        {
-            command.env_remove(&key);
-        }
-    }
+    mires_config::scrub_cargo_env(command);
 }
 
 #[cfg(test)]
@@ -314,17 +97,23 @@ mod tests {
             assert_eq!(RuntimeMode::parse(name), Some(mode));
         }
         assert_eq!(RuntimeMode::parse("invalid"), None);
-        assert_eq!(module_format_str(ModuleFormat::Esm), "esm");
-        assert_eq!(module_format_str(ModuleFormat::Script), "script");
+        assert_eq!(ModuleFormat::Esm.as_str(), "esm");
+        assert_eq!(ModuleFormat::Script.as_str(), "script");
     }
 
     #[test]
     fn panic_mode_names_the_two_build_modes() {
-        assert_eq!(PanicMode::parse(None), Some(PanicMode::Unwind));
-        assert_eq!(PanicMode::parse(Some("")), Some(PanicMode::Unwind));
-        assert_eq!(PanicMode::parse(Some("unwind")), Some(PanicMode::Unwind));
-        assert_eq!(PanicMode::parse(Some("abort")), Some(PanicMode::Abort));
-        assert_eq!(PanicMode::parse(Some("Unwind")), None);
+        assert_eq!(PanicMode::parse_env(None), Some(PanicMode::Unwind));
+        assert_eq!(PanicMode::parse_env(Some("")), Some(PanicMode::Unwind));
+        assert_eq!(
+            PanicMode::parse_env(Some("unwind")),
+            Some(PanicMode::Unwind)
+        );
+        assert_eq!(PanicMode::parse_env(Some("abort")), Some(PanicMode::Abort));
+        assert_eq!(PanicMode::parse_env(Some("Unwind")), None);
+        assert_eq!(PanicMode::parse("unwind"), Some(PanicMode::Unwind));
+        assert_eq!(PanicMode::parse("abort"), Some(PanicMode::Abort));
+        assert_eq!(PanicMode::parse(""), None);
         assert_eq!(PanicMode::Unwind.as_str(), "unwind");
         assert_eq!(PanicMode::Abort.as_str(), "abort");
         assert_eq!(PanicMode::Abort.target_name(), "wasm32-unknown-unknown");

@@ -1646,6 +1646,7 @@ pub(crate) fn check_invoke_pruning(
     table: &BTreeMap<JsName, LinkItem>,
     pre_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     live: &BTreeSet<JsName>,
+    extra_roots: &[String],
 ) -> Result<(), WitnessError> {
     if let Some(fault) = current_witness_fault() {
         if fault
@@ -1659,7 +1660,7 @@ pub(crate) fn check_invoke_pruning(
         return Err(WitnessError::InvokePruneNoSites);
     }
 
-    let mut cx = InvokeCheckCx::new(table, pre_funcs, live);
+    let mut cx = InvokeCheckCx::new(table, pre_funcs, live, extra_roots);
     for site in sites {
         let block = pre_func
             .blocks
@@ -1710,6 +1711,7 @@ struct InvokeCheckCx<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     pre_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
     live: &'a BTreeSet<JsName>,
+    extra_roots: &'a [String],
     has_custom_allocator: bool,
     vtable_scope: Option<Result<WitnessVtableScope, String>>,
     indirect_scope: Option<Result<WitnessIndirectScope, String>>,
@@ -1731,6 +1733,7 @@ impl<'a> InvokeCheckCx<'a> {
         table: &'a BTreeMap<JsName, LinkItem>,
         pre_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
         live: &'a BTreeSet<JsName>,
+        extra_roots: &'a [String],
     ) -> Self {
         let has_custom_allocator = table.values().any(|item| {
             matches!(
@@ -1742,6 +1745,7 @@ impl<'a> InvokeCheckCx<'a> {
             table,
             pre_funcs,
             live,
+            extra_roots,
             has_custom_allocator,
             vtable_scope: None,
             indirect_scope: None,
@@ -1764,6 +1768,7 @@ impl<'a> InvokeCheckCx<'a> {
                 self.table,
                 self.pre_funcs,
                 self.live,
+                self.extra_roots,
             ));
         }
         match self.indirect_scope.as_ref().expect("initialized above") {
@@ -1820,8 +1825,8 @@ fn build_witness_indirect_scope(
     table: &BTreeMap<JsName, LinkItem>,
     pre_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     live: &BTreeSet<JsName>,
+    extra_roots: &[String],
 ) -> Result<WitnessIndirectScope, String> {
-    let extra_roots = &crate::opts::get().roots;
     let mut static_fn_refs = Vec::new();
     for name in live {
         let Some(item) = table.get(name) else {
@@ -2584,6 +2589,7 @@ mod tests {
             &empty_table,
             &empty_funcs,
             &empty_live,
+            &[],
         )
         .expect("witness must accept sound branching cleanup DAG");
 
@@ -2597,6 +2603,7 @@ mod tests {
             &empty_table,
             &empty_funcs,
             &empty_live,
+            &[],
         )
         .expect_err("witness must reject cycle in cleanup DAG");
         assert!(err.to_string().contains("cycle"), "unexpected error: {err}");
@@ -2656,6 +2663,7 @@ mod tests {
             &empty_table,
             &empty_funcs,
             &empty_live,
+            &[],
         )
         .expect_err("witness must reject escaped cell store");
         assert!(
@@ -2701,6 +2709,7 @@ mod tests {
             &empty_table,
             &empty_funcs,
             &empty_live,
+            &[],
         )
         .expect_err("witness must reject 65-block cleanup DAG");
         assert!(

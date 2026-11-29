@@ -194,17 +194,14 @@ mod tests {
                 Block {
                     stmts: (),
                     term: Term::Goto(BlockId(1)),
-                    unwind: None,
                 },
                 Block {
                     stmts: (),
                     term: Term::Return,
-                    unwind: None,
                 },
                 Block {
                     stmts: (),
                     term: Term::Return,
-                    unwind: None,
                 },
             ],
         };
@@ -232,22 +229,18 @@ mod tests {
                         cases: vec![(1, BlockId(1)), (1, BlockId(2))],
                         default: BlockId(3),
                     },
-                    unwind: None,
                 },
                 Block {
                     stmts: (),
                     term: Term::Return,
-                    unwind: None,
                 },
                 Block {
                     stmts: (),
                     term: Term::Return,
-                    unwind: None,
                 },
                 Block {
                     stmts: (),
                     term: Term::Return,
-                    unwind: None,
                 },
             ],
         };
@@ -266,12 +259,10 @@ mod tests {
                         cases: vec![(1, BlockId(1)), (1, BlockId(99))],
                         default: BlockId(1),
                     },
-                    unwind: None,
                 },
                 Block {
                     stmts: (),
                     term: Term::Return,
-                    unwind: None,
                 },
             ],
         };

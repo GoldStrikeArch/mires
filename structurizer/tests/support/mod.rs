@@ -58,7 +58,6 @@ pub fn cfg(blocks: Vec<Term<S>>) -> Cfg<S, S> {
             .map(|(i, term)| Block {
                 stmts: names[i],
                 term,
-                unwind: None,
             })
             .collect(),
     }
@@ -70,11 +69,7 @@ pub fn cfg_with(blocks: Vec<(S, Term<S>)>) -> Cfg<S, S> {
         entry: b(0),
         blocks: blocks
             .into_iter()
-            .map(|(stmts, term)| Block {
-                stmts,
-                term,
-                unwind: None,
-            })
+            .map(|(stmts, term)| Block { stmts, term })
             .collect(),
     }
 }

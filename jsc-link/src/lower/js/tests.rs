@@ -5818,6 +5818,7 @@ fn fuse_local_bytes_str_eliminates_roundtrip_local() {
     let body = body_of(BodyKind::Function, func.sig.clone());
     let opts = Opts {
         optimizer: OptimizerMode::On,
+        str_repr: crate::opts::StrRepr::Utf16,
         ..Opts::default()
     };
     let name = JsName::new("sb_len".to_owned());

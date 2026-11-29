@@ -351,112 +351,34 @@ pub trait IntoJsCallback<Args, R>: sealed::SealedCallback<Args, R> + 'static {
     fn into_js_callback(self) -> JsValue;
 }
 
-impl<F, R> sealed::SealedCallback<(), R> for F
-where
-    F: Fn() -> R + 'static,
-    R: HostReturn,
-{
+macro_rules! impl_into_js_callback {
+    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<F, $($ty,)* R> sealed::SealedCallback<($($ty,)*), R> for F
+        where
+            F: Fn($($ty),*) -> R + 'static,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+        }
+
+        impl<F, $($ty,)* R> IntoJsCallback<($($ty,)*), R> for F
+        where
+            F: Fn($($ty),*) -> R + 'static,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+            fn into_js_callback(self) -> JsValue {
+                $cb(move |$($arg),*| self($($arg.read()),*).into_js_value())
+            }
+        }
+    };
 }
 
-impl<F, R> IntoJsCallback<(), R> for F
-where
-    F: Fn() -> R + 'static,
-    R: HostReturn,
-{
-    fn into_js_callback(self) -> JsValue {
-        callback0(move || self().into_js_value())
-    }
-}
-
-impl<F, A0, R> sealed::SealedCallback<(A0,), R> for F
-where
-    F: Fn(A0) -> R + 'static,
-    A0: HostValue,
-    R: HostReturn,
-{
-}
-
-impl<F, A0, R> IntoJsCallback<(A0,), R> for F
-where
-    F: Fn(A0) -> R + 'static,
-    A0: HostValue,
-    R: HostReturn,
-{
-    fn into_js_callback(self) -> JsValue {
-        callback1(move |a0| self(a0.read()).into_js_value())
-    }
-}
-
-impl<F, A0, A1, R> sealed::SealedCallback<(A0, A1), R> for F
-where
-    F: Fn(A0, A1) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    R: HostReturn,
-{
-}
-
-impl<F, A0, A1, R> IntoJsCallback<(A0, A1), R> for F
-where
-    F: Fn(A0, A1) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    R: HostReturn,
-{
-    fn into_js_callback(self) -> JsValue {
-        callback2(move |a0, a1| self(a0.read(), a1.read()).into_js_value())
-    }
-}
-
-impl<F, A0, A1, A2, R> sealed::SealedCallback<(A0, A1, A2), R> for F
-where
-    F: Fn(A0, A1, A2) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    A2: HostValue,
-    R: HostReturn,
-{
-}
-
-impl<F, A0, A1, A2, R> IntoJsCallback<(A0, A1, A2), R> for F
-where
-    F: Fn(A0, A1, A2) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    A2: HostValue,
-    R: HostReturn,
-{
-    fn into_js_callback(self) -> JsValue {
-        callback3(move |a0, a1, a2| self(a0.read(), a1.read(), a2.read()).into_js_value())
-    }
-}
-
-impl<F, A0, A1, A2, A3, R> sealed::SealedCallback<(A0, A1, A2, A3), R> for F
-where
-    F: Fn(A0, A1, A2, A3) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    A2: HostValue,
-    A3: HostValue,
-    R: HostReturn,
-{
-}
-
-impl<F, A0, A1, A2, A3, R> IntoJsCallback<(A0, A1, A2, A3), R> for F
-where
-    F: Fn(A0, A1, A2, A3) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    A2: HostValue,
-    A3: HostValue,
-    R: HostReturn,
-{
-    fn into_js_callback(self) -> JsValue {
-        callback4(move |a0, a1, a2, a3| {
-            self(a0.read(), a1.read(), a2.read(), a3.read()).into_js_value()
-        })
-    }
-}
+impl_into_js_callback!(callback0);
+impl_into_js_callback!(callback1, a0: A0);
+impl_into_js_callback!(callback2, a0: A0, a1: A1);
+impl_into_js_callback!(callback3, a0: A0, a1: A1, a2: A2);
+impl_into_js_callback!(callback4, a0: A0, a1: A1, a2: A2, a3: A3);
 
 /// Converts a typed Rust closure taking 0 to 4 [`HostValue`] arguments into a JavaScript callback.
 ///
@@ -485,119 +407,35 @@ pub trait IntoJsMutCallback<Args, R>: sealed::SealedMutCallback<Args, R> {
     fn into_js_mut_callback(self) -> JsValue;
 }
 
-impl<F, R> sealed::SealedMutCallback<(), R> for F
-where
-    F: FnMut() -> R + 'static,
-    R: HostReturn,
-{
+macro_rules! impl_into_js_mut_callback {
+    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<F, $($ty,)* R> sealed::SealedMutCallback<($($ty,)*), R> for F
+        where
+            F: FnMut($($ty),*) -> R + 'static,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+        }
+
+        impl<F, $($ty,)* R> IntoJsMutCallback<($($ty,)*), R> for F
+        where
+            F: FnMut($($ty),*) -> R + 'static,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+            fn into_js_mut_callback(self) -> JsValue {
+                let cell = core::cell::RefCell::new(self);
+                $cb(move |$($arg),*| (cell.borrow_mut())($($arg.read()),*).into_js_value())
+            }
+        }
+    };
 }
 
-impl<F, R> IntoJsMutCallback<(), R> for F
-where
-    F: FnMut() -> R + 'static,
-    R: HostReturn,
-{
-    fn into_js_mut_callback(self) -> JsValue {
-        let cell = core::cell::RefCell::new(self);
-        callback0(move || (cell.borrow_mut())().into_js_value())
-    }
-}
-
-impl<F, A0, R> sealed::SealedMutCallback<(A0,), R> for F
-where
-    F: FnMut(A0) -> R + 'static,
-    A0: HostValue,
-    R: HostReturn,
-{
-}
-
-impl<F, A0, R> IntoJsMutCallback<(A0,), R> for F
-where
-    F: FnMut(A0) -> R + 'static,
-    A0: HostValue,
-    R: HostReturn,
-{
-    fn into_js_mut_callback(self) -> JsValue {
-        let cell = core::cell::RefCell::new(self);
-        callback1(move |a0| (cell.borrow_mut())(a0.read()).into_js_value())
-    }
-}
-
-impl<F, A0, A1, R> sealed::SealedMutCallback<(A0, A1), R> for F
-where
-    F: FnMut(A0, A1) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    R: HostReturn,
-{
-}
-
-impl<F, A0, A1, R> IntoJsMutCallback<(A0, A1), R> for F
-where
-    F: FnMut(A0, A1) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    R: HostReturn,
-{
-    fn into_js_mut_callback(self) -> JsValue {
-        let cell = core::cell::RefCell::new(self);
-        callback2(move |a0, a1| (cell.borrow_mut())(a0.read(), a1.read()).into_js_value())
-    }
-}
-
-impl<F, A0, A1, A2, R> sealed::SealedMutCallback<(A0, A1, A2), R> for F
-where
-    F: FnMut(A0, A1, A2) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    A2: HostValue,
-    R: HostReturn,
-{
-}
-
-impl<F, A0, A1, A2, R> IntoJsMutCallback<(A0, A1, A2), R> for F
-where
-    F: FnMut(A0, A1, A2) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    A2: HostValue,
-    R: HostReturn,
-{
-    fn into_js_mut_callback(self) -> JsValue {
-        let cell = core::cell::RefCell::new(self);
-        callback3(move |a0, a1, a2| {
-            (cell.borrow_mut())(a0.read(), a1.read(), a2.read()).into_js_value()
-        })
-    }
-}
-
-impl<F, A0, A1, A2, A3, R> sealed::SealedMutCallback<(A0, A1, A2, A3), R> for F
-where
-    F: FnMut(A0, A1, A2, A3) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    A2: HostValue,
-    A3: HostValue,
-    R: HostReturn,
-{
-}
-
-impl<F, A0, A1, A2, A3, R> IntoJsMutCallback<(A0, A1, A2, A3), R> for F
-where
-    F: FnMut(A0, A1, A2, A3) -> R + 'static,
-    A0: HostValue,
-    A1: HostValue,
-    A2: HostValue,
-    A3: HostValue,
-    R: HostReturn,
-{
-    fn into_js_mut_callback(self) -> JsValue {
-        let cell = core::cell::RefCell::new(self);
-        callback4(move |a0, a1, a2, a3| {
-            (cell.borrow_mut())(a0.read(), a1.read(), a2.read(), a3.read()).into_js_value()
-        })
-    }
-}
+impl_into_js_mut_callback!(callback0);
+impl_into_js_mut_callback!(callback1, a0: A0);
+impl_into_js_mut_callback!(callback2, a0: A0, a1: A1);
+impl_into_js_mut_callback!(callback3, a0: A0, a1: A1, a2: A2);
+impl_into_js_mut_callback!(callback4, a0: A0, a1: A1, a2: A2, a3: A3);
 
 /// Converts a mutable Rust closure (`FnMut`) taking 0 to 4 [`HostValue`] arguments into a
 /// JavaScript callback, guarding mutable captures with [`core::cell::RefCell`] against re-entrant
@@ -640,64 +478,23 @@ pub trait JsFnArgs: sealed::SealedArgs + Copy {
     fn invoke_raw(self, func: JsValue) -> JsValue;
 }
 
-impl sealed::SealedArgs for () {}
-impl JsFnArgs for () {
-    fn invoke_raw(self, func: JsValue) -> JsValue {
-        invoke(func, JsValue::undefined(), &[])
-    }
+macro_rules! impl_js_fn_args {
+    ($($idx:tt: $ty:ident),* $(,)?) => {
+        impl<$($ty: HostValue),*> sealed::SealedArgs for ($($ty,)*) {}
+
+        impl<$($ty: HostValue),*> JsFnArgs for ($($ty,)*) {
+            fn invoke_raw(self, func: JsValue) -> JsValue {
+                invoke(func, JsValue::undefined(), &[$(JsValue::erase(self.$idx)),*])
+            }
+        }
+    };
 }
 
-impl<A0: HostValue> sealed::SealedArgs for (A0,) {}
-impl<A0: HostValue> JsFnArgs for (A0,) {
-    fn invoke_raw(self, func: JsValue) -> JsValue {
-        invoke(func, JsValue::undefined(), &[JsValue::erase(self.0)])
-    }
-}
-
-impl<A0: HostValue, A1: HostValue> sealed::SealedArgs for (A0, A1) {}
-impl<A0: HostValue, A1: HostValue> JsFnArgs for (A0, A1) {
-    fn invoke_raw(self, func: JsValue) -> JsValue {
-        invoke(
-            func,
-            JsValue::undefined(),
-            &[JsValue::erase(self.0), JsValue::erase(self.1)],
-        )
-    }
-}
-
-impl<A0: HostValue, A1: HostValue, A2: HostValue> sealed::SealedArgs for (A0, A1, A2) {}
-impl<A0: HostValue, A1: HostValue, A2: HostValue> JsFnArgs for (A0, A1, A2) {
-    fn invoke_raw(self, func: JsValue) -> JsValue {
-        invoke(
-            func,
-            JsValue::undefined(),
-            &[
-                JsValue::erase(self.0),
-                JsValue::erase(self.1),
-                JsValue::erase(self.2),
-            ],
-        )
-    }
-}
-
-impl<A0: HostValue, A1: HostValue, A2: HostValue, A3: HostValue> sealed::SealedArgs
-    for (A0, A1, A2, A3)
-{
-}
-impl<A0: HostValue, A1: HostValue, A2: HostValue, A3: HostValue> JsFnArgs for (A0, A1, A2, A3) {
-    fn invoke_raw(self, func: JsValue) -> JsValue {
-        invoke(
-            func,
-            JsValue::undefined(),
-            &[
-                JsValue::erase(self.0),
-                JsValue::erase(self.1),
-                JsValue::erase(self.2),
-                JsValue::erase(self.3),
-            ],
-        )
-    }
-}
+impl_js_fn_args!();
+impl_js_fn_args!(0: A0);
+impl_js_fn_args!(0: A0, 1: A1);
+impl_js_fn_args!(0: A0, 1: A1, 2: A2);
+impl_js_fn_args!(0: A0, 1: A1, 2: A2, 3: A3);
 
 /// A typed JavaScript function handle taking argument tuple `Args` and returning `Ret`.
 ///
@@ -808,67 +605,31 @@ impl<Args, Ret> JsFn<Args, Ret> {
     }
 }
 
-impl<Ret: HostCallReturn> JsFn<(), Ret> {
-    /// Invokes a zero-argument JavaScript function.
-    pub fn call0(self) -> Ret {
-        self.call(())
-    }
+macro_rules! impl_js_fn_call {
+    ($call:ident, $try_call:ident, $arity:literal $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<$($ty: HostValue,)* Ret: HostCallReturn> JsFn<($($ty,)*), Ret> {
+            #[doc = concat!("Invokes a ", $arity, "-argument JavaScript function.")]
+            pub fn $call(self $(, $arg: $ty)*) -> Ret {
+                self.call(($($arg,)*))
+            }
 
-    /// Invokes a zero-argument JavaScript function, catching synchronous JS exceptions.
-    pub fn try_call0(self) -> Result<Ret, JsValue> {
-        self.try_call(())
-    }
+            #[doc = concat!(
+                "Invokes a ",
+                $arity,
+                "-argument JavaScript function, catching synchronous JS exceptions."
+            )]
+            pub fn $try_call(self $(, $arg: $ty)*) -> Result<Ret, JsValue> {
+                self.try_call(($($arg,)*))
+            }
+        }
+    };
 }
 
-impl<A0: HostValue, Ret: HostCallReturn> JsFn<(A0,), Ret> {
-    /// Invokes a one-argument JavaScript function.
-    pub fn call1(self, a0: A0) -> Ret {
-        self.call((a0,))
-    }
-
-    /// Invokes a one-argument JavaScript function, catching synchronous JS exceptions.
-    pub fn try_call1(self, a0: A0) -> Result<Ret, JsValue> {
-        self.try_call((a0,))
-    }
-}
-
-impl<A0: HostValue, A1: HostValue, Ret: HostCallReturn> JsFn<(A0, A1), Ret> {
-    /// Invokes a two-argument JavaScript function.
-    pub fn call2(self, a0: A0, a1: A1) -> Ret {
-        self.call((a0, a1))
-    }
-
-    /// Invokes a two-argument JavaScript function, catching synchronous JS exceptions.
-    pub fn try_call2(self, a0: A0, a1: A1) -> Result<Ret, JsValue> {
-        self.try_call((a0, a1))
-    }
-}
-
-impl<A0: HostValue, A1: HostValue, A2: HostValue, Ret: HostCallReturn> JsFn<(A0, A1, A2), Ret> {
-    /// Invokes a three-argument JavaScript function.
-    pub fn call3(self, a0: A0, a1: A1, a2: A2) -> Ret {
-        self.call((a0, a1, a2))
-    }
-
-    /// Invokes a three-argument JavaScript function, catching synchronous JS exceptions.
-    pub fn try_call3(self, a0: A0, a1: A1, a2: A2) -> Result<Ret, JsValue> {
-        self.try_call((a0, a1, a2))
-    }
-}
-
-impl<A0: HostValue, A1: HostValue, A2: HostValue, A3: HostValue, Ret: HostCallReturn>
-    JsFn<(A0, A1, A2, A3), Ret>
-{
-    /// Invokes a four-argument JavaScript function.
-    pub fn call4(self, a0: A0, a1: A1, a2: A2, a3: A3) -> Ret {
-        self.call((a0, a1, a2, a3))
-    }
-
-    /// Invokes a four-argument JavaScript function, catching synchronous JS exceptions.
-    pub fn try_call4(self, a0: A0, a1: A1, a2: A2, a3: A3) -> Result<Ret, JsValue> {
-        self.try_call((a0, a1, a2, a3))
-    }
-}
+impl_js_fn_call!(call0, try_call0, "zero");
+impl_js_fn_call!(call1, try_call1, "one", a0: A0);
+impl_js_fn_call!(call2, try_call2, "two", a0: A0, a1: A1);
+impl_js_fn_call!(call3, try_call3, "three", a0: A0, a1: A1, a2: A2);
+impl_js_fn_call!(call4, try_call4, "four", a0: A0, a1: A1, a2: A2, a3: A3);
 
 impl<Args, Ret> From<JsFn<Args, Ret>> for JsValue {
     fn from(value: JsFn<Args, Ret>) -> Self {
@@ -1003,7 +764,7 @@ pub fn abort(message: &str) -> ! {
 }
 
 macro_rules! marker {
-    ($name:ident($($arg:ident: $ty:ty),* $(,)?) -> $result:ty, $section:literal, $body:block) => {
+    ($vis:vis $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $result:ty)?, $section:literal) => {
         #[cfg_attr(
             mires,
             allow(
@@ -1013,210 +774,57 @@ macro_rules! marker {
         )]
         #[cfg_attr(mires, unsafe(link_section = $section))]
         #[inline(never)]
-        fn $name($($arg: $ty),*) -> $result $body
+        $vis fn $name($($arg: $ty),*) $(-> $result)? {
+            $(let _ = $arg;)*
+            unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+        }
     };
 }
 
-marker!(host_undefined() -> JsValue, "rcgjs.host.undefined", {
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-});
-marker!(host_null() -> JsValue, "rcgjs.host.null", {
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-});
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.base64url"))]
-#[inline(never)]
-pub(crate) fn host_base64_url(value: crate::JsUint8Array) -> crate::JsString {
-    let _ = value;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.base64urlnative"))]
-#[inline(never)]
-pub(crate) fn host_base64_url_native(value: crate::JsUint8Array) -> crate::JsString {
-    let _ = value;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.base64urlsupported"))]
-#[inline(never)]
-pub(crate) fn host_base64_url_supported() -> bool {
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.u8arrayfrombytes"))]
-#[inline(never)]
-pub(crate) fn host_u8array_from_bytes(bytes: &[u8]) -> crate::JsUint8Array {
-    let _ = bytes;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.u8arraylength"))]
-#[inline(never)]
-pub(crate) fn host_u8array_length(value: crate::JsUint8Array) -> usize {
-    let _ = value;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.u8arrayintobytes"))]
-#[inline(never)]
-pub(crate) fn host_u8array_into_bytes(source: crate::JsUint8Array, destination: &mut [u8]) {
-    let _ = (source, destination);
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-}
+marker!(host_undefined() -> JsValue, "rcgjs.host.undefined");
+marker!(host_null() -> JsValue, "rcgjs.host.null");
 marker!(
-    host_is_undefined(value: JsValue) -> bool,
-    "rcgjs.host.isundefined",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
-);
-marker!(host_is_null(value: JsValue) -> bool, "rcgjs.host.isnull", {
-    let _ = value;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-});
-marker!(
-    host_is_truthy(value: JsValue) -> bool,
-    "rcgjs.host.truthy",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
+    pub(crate) host_base64_url(value: crate::JsUint8Array) -> crate::JsString,
+    "rcgjs.host.base64url"
 );
 marker!(
-    host_add(value: JsValue, other: JsValue) -> JsValue,
-    "rcgjs.host.add",
-    {
-        let _ = (value, other);
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
+    pub(crate) host_base64_url_native(value: crate::JsUint8Array) -> crate::JsString,
+    "rcgjs.host.base64urlnative"
 );
 marker!(
-    host_strictly_equals(value: JsValue, other: JsValue) -> bool,
-    "rcgjs.host.stricteq",
-    {
-        let _ = (value, other);
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
+    pub(crate) host_base64_url_supported() -> bool,
+    "rcgjs.host.base64urlsupported"
 );
 marker!(
-    host_is_boolean(value: JsValue) -> bool,
-    "rcgjs.host.isboolean",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
+    pub(crate) host_u8array_from_bytes(bytes: &[u8]) -> crate::JsUint8Array,
+    "rcgjs.host.u8arrayfrombytes"
 );
 marker!(
-    host_is_number(value: JsValue) -> bool,
-    "rcgjs.host.isnumber",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
+    pub(crate) host_u8array_length(value: crate::JsUint8Array) -> usize,
+    "rcgjs.host.u8arraylength"
 );
 marker!(
-    host_is_string(value: JsValue) -> bool,
-    "rcgjs.host.isstring",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
+    pub(crate) host_u8array_into_bytes(source: crate::JsUint8Array, destination: &mut [u8]),
+    "rcgjs.host.u8arrayintobytes"
 );
-marker!(
-    host_is_function(value: JsValue) -> bool,
-    "rcgjs.host.isfunction",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
-);
-marker!(
-    host_is_object(value: JsValue) -> bool,
-    "rcgjs.host.isobject",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
-);
-marker!(
-    host_is_error(value: JsValue) -> bool,
-    "rcgjs.host.iserror",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
-);
-marker!(
-    host_is_bigint(value: JsValue) -> bool,
-    "rcgjs.host.isbigint",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
-);
-marker!(
-    host_is_integer(value: JsValue) -> bool,
-    "rcgjs.host.isinteger",
-    {
-        let _ = value;
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
-);
+marker!(host_is_undefined(value: JsValue) -> bool, "rcgjs.host.isundefined");
+marker!(host_is_null(value: JsValue) -> bool, "rcgjs.host.isnull");
+marker!(host_is_truthy(value: JsValue) -> bool, "rcgjs.host.truthy");
+marker!(host_add(value: JsValue, other: JsValue) -> JsValue, "rcgjs.host.add");
+marker!(host_strictly_equals(value: JsValue, other: JsValue) -> bool, "rcgjs.host.stricteq");
+marker!(host_is_boolean(value: JsValue) -> bool, "rcgjs.host.isboolean");
+marker!(host_is_number(value: JsValue) -> bool, "rcgjs.host.isnumber");
+marker!(host_is_string(value: JsValue) -> bool, "rcgjs.host.isstring");
+marker!(host_is_function(value: JsValue) -> bool, "rcgjs.host.isfunction");
+marker!(host_is_object(value: JsValue) -> bool, "rcgjs.host.isobject");
+marker!(host_is_error(value: JsValue) -> bool, "rcgjs.host.iserror");
+marker!(host_is_bigint(value: JsValue) -> bool, "rcgjs.host.isbigint");
+marker!(host_is_integer(value: JsValue) -> bool, "rcgjs.host.isinteger");
 marker!(
     host_bigint_range(value: JsValue, min: JsValue, max: JsValue) -> bool,
-    "rcgjs.host.bigintrange",
-    {
-        let _ = (value, min, max);
-        unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-    }
+    "rcgjs.host.bigintrange"
 );
-marker!(host_bad_read() -> !, "rcgjs.host.badread", {
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-});
+marker!(host_bad_read() -> !, "rcgjs.host.badread");
 
 #[cfg_attr(
     mires,
@@ -1246,132 +854,60 @@ fn host_read<T: HostValue>(value: JsValue) -> T {
     unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
 }
 
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callback0"))]
-#[inline(never)]
-fn host_callback0<F>(f: F) -> JsValue
-where
-    F: Fn() -> JsValue,
-{
-    let result = f();
-    core::mem::forget(f);
-    result
+macro_rules! host_callback_marker {
+    ($name:ident, $section:literal $(, $arg_ty:ty => $dummy:expr)* $(,)?) => {
+        #[cfg_attr(
+            mires,
+            allow(
+                unsafe_code,
+                reason = "host marker link_section lowered by rustc_codegen_js"
+            )
+        )]
+        #[cfg_attr(mires, unsafe(link_section = $section))]
+        #[inline(never)]
+        fn $name<F>(f: F) -> JsValue
+        where
+            F: Fn($($arg_ty),*) -> JsValue,
+        {
+            let result = f($($dummy),*);
+            core::mem::forget(f);
+            result
+        }
+    };
 }
 
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callback1"))]
-#[inline(never)]
-fn host_callback1<F>(f: F) -> JsValue
-where
-    F: Fn(JsValue) -> JsValue,
-{
-    let result = f(JsValue::undefined());
-    core::mem::forget(f);
-    result
-}
+host_callback_marker!(host_callback0, "rcgjs.host.callback0");
+host_callback_marker!(host_callback1, "rcgjs.host.callback1", JsValue => JsValue::undefined());
+host_callback_marker!(
+    host_callback2,
+    "rcgjs.host.callback2",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_marker!(
+    host_callback3,
+    "rcgjs.host.callback3",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_marker!(
+    host_callback4,
+    "rcgjs.host.callback4",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
 
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callback2"))]
-#[inline(never)]
-fn host_callback2<F>(f: F) -> JsValue
-where
-    F: Fn(JsValue, JsValue) -> JsValue,
-{
-    let result = f(JsValue::undefined(), JsValue::undefined());
-    core::mem::forget(f);
-    result
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callback3"))]
-#[inline(never)]
-fn host_callback3<F>(f: F) -> JsValue
-where
-    F: Fn(JsValue, JsValue, JsValue) -> JsValue,
-{
-    let result = f(
-        JsValue::undefined(),
-        JsValue::undefined(),
-        JsValue::undefined(),
-    );
-    core::mem::forget(f);
-    result
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callback4"))]
-#[inline(never)]
-fn host_callback4<F>(f: F) -> JsValue
-where
-    F: Fn(JsValue, JsValue, JsValue, JsValue) -> JsValue,
-{
-    let result = f(
-        JsValue::undefined(),
-        JsValue::undefined(),
-        JsValue::undefined(),
-        JsValue::undefined(),
-    );
-    core::mem::forget(f);
-    result
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.invoke"))]
-#[inline(never)]
-fn host_invoke(function: JsValue, this: JsValue, arguments: &[JsValue]) -> JsValue {
-    let _ = (function, this, arguments);
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-}
-
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host marker link_section lowered by rustc_codegen_js"
-    )
-)]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.construct"))]
-#[inline(never)]
-fn host_construct(constructor: JsValue, arguments: &[JsValue]) -> JsValue {
-    let _ = (constructor, arguments);
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-}
+marker!(
+    host_invoke(function: JsValue, this: JsValue, arguments: &[JsValue]) -> JsValue,
+    "rcgjs.host.invoke"
+);
+marker!(
+    host_construct(constructor: JsValue, arguments: &[JsValue]) -> JsValue,
+    "rcgjs.host.construct"
+);
 
 #[cfg_attr(
     mires,
@@ -1389,15 +925,8 @@ where
     Ok(f())
 }
 
-marker!(host_throw(value: JsValue) -> !, "rcgjs.host.throw", {
-    let _ = value;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-});
-
-marker!(host_abort(message: &str) -> !, "rcgjs.host.abort", {
-    let _ = message;
-    unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
-});
+marker!(host_throw(value: JsValue) -> !, "rcgjs.host.throw");
+marker!(host_abort(message: &str) -> !, "rcgjs.host.abort");
 
 /// Creates the executor's callback-backed local waker.
 pub(crate) fn local_waker<F>(f: F) -> Waker

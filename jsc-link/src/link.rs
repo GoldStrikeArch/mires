@@ -72,7 +72,7 @@ const SHIM_NAMESPACE: &str = "__rt";
 pub fn run(manifest: &Manifest) -> u32 {
     let total_scope = crate::profile::scope("link.total");
     let dcx = Sink::new();
-    crate::opts::set(manifest.opts.clone());
+    let opts = &manifest.opts;
     let read_scope = crate::profile::scope("link.read");
 
     let mut items = Read {
@@ -102,18 +102,18 @@ pub fn run(manifest: &Manifest) -> u32 {
 
     match &manifest.mode {
         Mode::Program { output: Some(path) } => {
-            let program = emit(&dcx, &sources, items.items, Some(path.as_path()));
+            let program = emit(&dcx, opts, &sources, items.items, Some(path.as_path()));
             if let Err(err) = fs::write(path, program.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", path.display()));
             }
         }
         // Nothing to hang a `.map` off: a program on stdout has no path to name one after.
         Mode::Program { output: None } => {
-            let program = emit(&dcx, &sources, items.items, None);
+            let program = emit(&dcx, opts, &sources, items.items, None);
             print!("{program}");
         }
         Mode::Prune { first, rest } => {
-            let program = emit(&dcx, &sources, items.items, Some(first.as_path()));
+            let program = emit(&dcx, opts, &sources, items.items, Some(first.as_path()));
             if let Err(err) = fs::write(first, program.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", first.display()));
             }
@@ -129,11 +129,12 @@ pub fn run(manifest: &Manifest) -> u32 {
 
 fn emit(
     dcx: &Sink,
+    opts: &Opts,
     sources: &BTreeMap<String, String>,
     items: Vec<LinkItem>,
     path: Option<&Path>,
 ) -> String {
-    resolve(dcx, sources, items, "program", path)
+    resolve(dcx, opts, sources, items, "program", path)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -400,14 +401,14 @@ fn resolve_effective_opts(
 /// each item landed on.
 fn resolve(
     dcx: &Sink,
+    opts: &Opts,
     sources: &BTreeMap<String, String>,
     mut items: Vec<LinkItem>,
     label: &str,
     path: Option<&Path>,
 ) -> String {
-    let opts = crate::opts::get();
     if opts.modules == Modules::Esm && opts.runtime == RuntimeMode::External {
-        items.push(shim_import());
+        items.push(shim_import(opts));
     }
 
     let mut conflicts: Vec<ConflictRecord> = Vec::new();
@@ -447,7 +448,16 @@ fn resolve(
     let mut deployment =
         build_deployment_manifest(&effective_opts, &unit, &printed, label, path, split);
 
-    write_reports_and_sidecars(dcx, label, path, &table, &analysis, printed.first(), split);
+    write_reports_and_sidecars(
+        dcx,
+        &effective_opts,
+        label,
+        path,
+        &table,
+        &analysis,
+        printed.first(),
+        split,
+    );
 
     if split {
         match path {
@@ -514,9 +524,9 @@ fn analyze_reachable_graph(
     opts: &Opts,
 ) -> LinkAnalysis {
     let split = !opts.chunks.is_empty();
-    let (mut reachable, mut parents) = reach(dcx, table);
+    let (mut reachable, mut parents) = reach(dcx, table, opts);
     let initial_count = reachable.len();
-    decode_reachable_bodies(dcx, table, &mut reachable, true);
+    decode_reachable_bodies(dcx, table, &mut reachable, true, opts);
     let mut lane_run = lane::run(dcx, table, &reachable, opts);
     if table.values().any(|item| {
         item.jir
@@ -524,28 +534,28 @@ fn analyze_reachable_graph(
             .as_ref()
             .is_some_and(|body| body.blocks.iter().any(|block| block.cleanup))
     }) {
-        let (live, _) = reach(dcx, table);
+        let (live, _) = reach(dcx, table, opts);
         reject_cleanup_fallbacks(dcx, table, &live, Some(&lane_run));
     }
     let pre_changed =
         initial_count != reachable.len() || lane_run.added_items() || lane_run.references_changed();
     if pre_changed {
-        (reachable, parents) = reach(dcx, table);
+        (reachable, parents) = reach(dcx, table, opts);
     }
     let fat_str = lane_run.fat_str();
-    let js_export_moved = js_export_facades(table, &mut reachable, lane_run.heap(), fat_str);
+    let js_export_moved = js_export_facades(table, &mut reachable, lane_run.heap(), opts, fat_str);
     for (name, body) in &js_export_moved {
         lane_run.rename(name, body);
     }
     let str_host_mode = if fat_str {
         Some(crate::lower::bstr::StrHostMode::FatSlice)
-    } else if crate::lower::bstr::enabled() {
+    } else if crate::lower::bstr::enabled_for(opts) {
         Some(crate::lower::bstr::StrHostMode::Bytes)
     } else {
         None
     };
     let facades_changed = if let Some(mode) = str_host_mode {
-        let facades = byte_string_facades(dcx, table, &mut reachable, mode);
+        let facades = byte_string_facades(dcx, table, &mut reachable, mode, opts);
         for (name, body) in &facades {
             lane_run.rename(name, body);
         }
@@ -556,27 +566,34 @@ fn analyze_reachable_graph(
             &mut reachable,
             native_vec_enabled,
             mode,
+            opts,
         );
         !js_export_moved.is_empty() || !facades.is_empty() || reachable.len() != pre_synth
     } else {
-        let facades = track_caller_location_facades(table, &mut reachable);
+        let facades = track_caller_location_facades(table, &mut reachable, opts);
         for (name, body) in &facades {
             lane_run.rename(name, body);
         }
         pre_changed || !js_export_moved.is_empty() || !facades.is_empty()
     };
     let mut dedup = crate::profile::time("link.dedup", || {
-        crate::link_dedup::merge_duplicates(table, &reachable, &BTreeSet::new(), &mut conflicts)
+        crate::link_dedup::merge_duplicates(
+            table,
+            &reachable,
+            &BTreeSet::new(),
+            opts,
+            &mut conflicts,
+        )
     });
     if facades_changed || dedup.references_changed() {
-        (reachable, parents) = reach(dcx, table);
+        (reachable, parents) = reach(dcx, table, opts);
     }
-    if !fat_str && crate::lower::bstr::enabled() {
+    if !fat_str && crate::lower::bstr::enabled_for(opts) {
         refuse_hybrid_strings(dcx, table, &reachable);
     }
     dedup.retain_reachable(&reachable);
     lane_run.retain_reachable(&reachable);
-    crate::report::warn_misses(dcx, table, &reachable);
+    crate::report::warn_misses(dcx, table, &reachable, opts);
     // With chunks the same zombie would otherwise be reported twice, once here and once for the
     // chunk that reaches it. The per-chunk report is the more useful of the two: its chain names
     // the entry point that pulled the item in.
@@ -642,8 +659,13 @@ fn build_deployment_manifest(
     deployment
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "gathers link reporting inputs at the end of resolve"
+)]
 fn write_reports_and_sidecars(
     dcx: &Sink,
+    opts: &Opts,
     label: &str,
     path: Option<&Path>,
     table: &BTreeMap<JsName, LinkItem>,
@@ -651,11 +673,11 @@ fn write_reports_and_sidecars(
     program: Option<&PrintedUnit>,
     split: bool,
 ) {
-    let opts = crate::opts::get();
     if !split {
         if let (Some(report_path), Some(program)) = (&opts.optimization_report, program) {
             crate::report::write(&crate::report::ReportInput {
                 dcx,
+                opts,
                 path: Path::new(report_path),
                 label,
                 program_bytes: program.text.len(),
@@ -897,6 +919,7 @@ fn js_export_facades(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
     heap: &crate::analysis::heap::HeapPlan,
+    opts: &Opts,
     fat_str: bool,
 ) -> Vec<(JsName, JsName)> {
     use crate::jir::semantic::BodySemantic;
@@ -905,7 +928,7 @@ fn js_export_facades(
         build_js_export_wrapper_with_pool, needs_js_export_wrapper, BoundaryCx, MarshalPool,
     };
 
-    let bstr_enabled = !fat_str && bstr::enabled();
+    let bstr_enabled = !fat_str && bstr::enabled_for(opts);
     let mut pool = MarshalPool::with_reserved(table.keys().map(|k| k.as_str().to_owned()));
     let mut eligible = Vec::new();
 
@@ -997,9 +1020,9 @@ fn js_export_facades(
             let file_is_fat_str = file_is_mut_str || fat_str;
             let default_file = if bstr_enabled {
                 if file_is_mut_str {
-                    jsast::rt_call("bstr_bytes", vec![bstr::literal("<host>")])
+                    jsast::rt_call("bstr_bytes", vec![bstr::literal_for("<host>", true)])
                 } else {
-                    bstr::literal("<host>")
+                    bstr::literal_for("<host>", true)
                 }
             } else if file_is_fat_str {
                 jsast::rt_call("str_bytes", vec![jsast::string("<host>")])
@@ -1075,11 +1098,11 @@ fn js_export_facades(
             facades.push((name.clone(), inner, decl));
         }
     }
-    let moved = install_export_facades(table, reachable, facades, "js_export wrapper");
+    let moved = install_export_facades(table, reachable, facades, "js_export wrapper", opts);
 
     let helpers = pool.take_helpers();
     if !helpers.is_empty() {
-        let minify_enabled = crate::opts::get().minify.is_enabled();
+        let minify_enabled = opts.minify.is_enabled();
         let style = match minify_enabled {
             true => jsast::Style::Compact,
             false => jsast::Style::Readable,
@@ -1098,10 +1121,11 @@ fn js_export_facades(
             let helper_item = LinkItem {
                 name: js_name.clone(),
                 kind: ItemKind::Fn,
-                js: jsast::program_to_string_styled_for_target(
+                js: jsast::program_to_string_with_str_repr(
                     std::slice::from_ref(&decl),
                     style,
-                    crate::opts::get().ecma_target,
+                    opts.ecma_target,
+                    opts.str_repr,
                 ),
                 refs,
                 zombies: Vec::new(),
@@ -1128,6 +1152,7 @@ fn byte_string_facades(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
     mode: crate::lower::bstr::StrHostMode,
+    opts: &Opts,
 ) -> Vec<(JsName, JsName)> {
     use crate::lower::bstr::{self, Crossing, StrHostMode};
     let is_fat = mode == StrHostMode::FatSlice;
@@ -1215,9 +1240,9 @@ fn byte_string_facades(
             let default_file = if is_fat {
                 jsast::rt_call("str_bytes", vec![jsast::string("<host>")])
             } else if file_is_mut_str {
-                jsast::rt_call("bstr_bytes", vec![bstr::literal("<host>")])
+                jsast::rt_call("bstr_bytes", vec![bstr::literal_for("<host>", true)])
             } else {
-                bstr::literal("<host>")
+                bstr::literal_for("<host>", true)
             };
             let default_loc = jsast::object(vec![
                 (file_key.clone(), default_file),
@@ -1306,6 +1331,7 @@ fn byte_string_facades(
         } else {
             "js-str=bytes facade"
         },
+        opts,
     )
 }
 
@@ -1317,6 +1343,7 @@ fn byte_string_facades(
 fn track_caller_location_facades(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
+    opts: &Opts,
 ) -> Vec<(JsName, JsName)> {
     let (global_loc_defs, core_crate_ids) = collect_panic_location_context(table);
     let mut facades = Vec::new();
@@ -1394,7 +1421,7 @@ fn track_caller_location_facades(
         let decl = jsast::function(name.as_str().to_owned(), params, vec![jsast::ret(call)]);
         facades.push((name.clone(), inner, decl));
     }
-    install_export_facades(table, reachable, facades, "track_caller facade")
+    install_export_facades(table, reachable, facades, "track_caller facade", opts)
 }
 
 fn install_export_facades(
@@ -1402,6 +1429,7 @@ fn install_export_facades(
     reachable: &mut Vec<JsName>,
     facades: Vec<(JsName, JsName, jsast::Stmt)>,
     label: &str,
+    opts: &Opts,
 ) -> Vec<(JsName, JsName)> {
     if facades.is_empty() {
         return Vec::new();
@@ -1431,7 +1459,7 @@ fn install_export_facades(
             })
             .collect();
     }
-    let minify_enabled = crate::opts::get().minify.is_enabled();
+    let minify_enabled = opts.minify.is_enabled();
     let style = match minify_enabled {
         true => jsast::Style::Compact,
         false => jsast::Style::Readable,
@@ -1454,10 +1482,11 @@ fn install_export_facades(
         let facade = LinkItem {
             name: name.clone(),
             kind: ItemKind::Fn,
-            js: jsast::program_to_string_styled_for_target(
+            js: jsast::program_to_string_with_str_repr(
                 std::slice::from_ref(&decl),
                 style,
-                crate::opts::get().ecma_target,
+                opts.ecma_target,
+                opts.str_repr,
             ),
             refs,
             zombies: Vec::new(),
@@ -1654,7 +1683,7 @@ fn print_units_with_opts(
         text.push_str(&chunk_registration(opts, unit, &renames));
 
         if opts.runtime == RuntimeMode::Inline {
-            apply_inline_runtime(dcx, &mut text, &mut starts);
+            apply_inline_runtime(dcx, opts, &mut text, &mut starts);
         }
 
         if let (true, Some(path)) = (opts.source_map, &unit.path) {
@@ -1692,7 +1721,7 @@ fn print_units_with_opts(
     printed
 }
 
-fn apply_inline_runtime(dcx: &Sink, text: &mut String, starts: &mut [u32]) {
+fn apply_inline_runtime(dcx: &Sink, opts: &Opts, text: &mut String, starts: &mut [u32]) {
     let members = crate::plan::cost::runtime_members(text);
     if members.is_empty() {
         return;
@@ -1712,7 +1741,7 @@ fn apply_inline_runtime(dcx: &Sink, text: &mut String, starts: &mut [u32]) {
     if direct.is_empty() {
         return;
     }
-    let minify_runtime = crate::opts::get().minify != crate::opts::MinifyMode::Off;
+    let minify_runtime = opts.minify != crate::opts::MinifyMode::Off;
     match crate::runtime_emit::emit_minimal_shim_with_minify(
         &direct,
         crate::runtime_emit::RuntimeFormat::InlinePrelude,
@@ -1853,20 +1882,21 @@ fn artifact_records(
 /// the program — [`crate::jsast::visit_idents`] walks the object of a member expression — so the
 /// reachability pass keeps this item exactly when something uses the shim, and drops it when
 /// nothing does.
-fn shim_import() -> LinkItem {
-    let source = crate::opts::get().shim_module.clone();
+fn shim_import(opts: &Opts) -> LinkItem {
+    let source = opts.shim_module.clone();
     let decl = jsast::import_namespace(SHIM_NAMESPACE, source.clone());
-    let style = match crate::opts::get().minify.is_enabled() {
+    let style = match opts.minify.is_enabled() {
         true => jsast::Style::Compact,
         false => jsast::Style::Readable,
     };
     LinkItem {
         name: JsName::new(SHIM_NAMESPACE.to_owned()),
         kind: ItemKind::Import,
-        js: jsast::program_to_string_styled_for_target(
+        js: jsast::program_to_string_with_str_repr(
             std::slice::from_ref(&decl),
             style,
-            crate::opts::get().ecma_target,
+            opts.ecma_target,
+            opts.str_repr,
         ),
         refs: Default::default(),
         zombies: Vec::new(),
@@ -2292,6 +2322,7 @@ fn decode_reachable_bodies(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
     semantic: bool,
+    opts: &Opts,
 ) {
     let mut decoded = 0usize;
     let mut with_body = 0usize;
@@ -2306,7 +2337,7 @@ fn decode_reachable_bodies(
         if item.jir.has_body() {
             with_body += 1;
         }
-        match item.jir.decode() {
+        match item.jir.decode_for(opts.str_repr) {
             Ok(true) => decoded += 1,
             Ok(false) => {}
             Err(err) => {
@@ -2640,8 +2671,12 @@ fn report_collision(dcx: &Sink, existing: &LinkItem, item: &LinkItem) {
 
 /// Breadth-first search from the roots. Returns the reachable names and, for each, the item that
 /// first reached it.
-fn reach(dcx: &Sink, table: &BTreeMap<JsName, LinkItem>) -> (Vec<JsName>, HashMap<JsName, JsName>) {
-    let extra_roots = &crate::opts::get().roots;
+fn reach(
+    dcx: &Sink,
+    table: &BTreeMap<JsName, LinkItem>,
+    opts: &Opts,
+) -> (Vec<JsName>, HashMap<JsName, JsName>) {
+    let extra_roots = &opts.roots;
     for root in extra_roots {
         if !table.contains_key(root.as_str()) {
             dcx.warn(format!(
@@ -2898,7 +2933,7 @@ fn write_chunks(
         .iter()
         .map(|from| {
             from.iter()
-                .map(|(at, names)| cross_chunk_import(label(*at), chunk_ext, names))
+                .map(|(at, names)| cross_chunk_import(label(*at), chunk_ext, names, opts))
                 .collect()
         })
         .collect();
@@ -3001,24 +3036,25 @@ fn entry_item<'a>(table: &'a BTreeMap<JsName, LinkItem>, entry: &str) -> Option<
 ///
 /// The names are the items' own long ones. The item rename is a text pass that runs over this
 /// declaration like any other, so both ends of the import come out spelled the same way.
-fn cross_chunk_import(chunk: &str, ext: &str, names: &BTreeSet<&str>) -> LinkItem {
+fn cross_chunk_import(chunk: &str, ext: &str, names: &BTreeSet<&str>, opts: &Opts) -> LinkItem {
     let source = format!("./{chunk}.{ext}");
     let named: Vec<(String, String)> = names
         .iter()
         .map(|name| ((*name).to_owned(), (*name).to_owned()))
         .collect();
     let decl = jsast::import_named(named, source.clone());
-    let style = match crate::opts::get().minify.is_enabled() {
+    let style = match opts.minify.is_enabled() {
         true => jsast::Style::Compact,
         false => jsast::Style::Readable,
     };
     LinkItem {
         name: JsName::new(format!("$chunk${chunk}")),
         kind: ItemKind::Import,
-        js: jsast::program_to_string_styled_for_target(
+        js: jsast::program_to_string_with_str_repr(
             std::slice::from_ref(&decl),
             style,
-            crate::opts::get().ecma_target,
+            opts.ecma_target,
+            opts.str_repr,
         ),
         refs: Default::default(),
         zombies: Vec::new(),
@@ -3363,7 +3399,7 @@ mod tests {
             let mut table = original.clone();
             assert!(table.values().all(|item| item.jir.body.is_none()));
             let (mut prepared, _) = reach_from(&table, &roots);
-            decode_reachable_bodies(&dcx, &mut table, &mut prepared, semantic);
+            decode_reachable_bodies(&dcx, &mut table, &mut prepared, semantic, &Opts::default());
             assert_eq!(dcx.errors(), 0);
             let expected = if semantic {
                 vec!["entry", "__rt", "cleanup", "support"]
@@ -3886,6 +3922,7 @@ mod tests {
             &mut table,
             &mut reachable,
             crate::lower::bstr::StrHostMode::Bytes,
+            &Opts::default(),
         );
         assert_eq!(dcx.errors(), 0);
         assert_eq!(
@@ -4141,6 +4178,7 @@ mod tests {
             &mut table,
             &mut reachable,
             crate::lower::bstr::StrHostMode::Bytes,
+            &Opts::default(),
         );
         assert_eq!(dcx.errors(), 0);
         assert_eq!(moved.len(), 1);

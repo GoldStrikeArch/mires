@@ -94,19 +94,20 @@ pub fn measure_inline_item(
     crate::profile::bump(crate::profile::Counter::LowerInline);
     let measured = lower_item(input, func).ok()?;
     let bytes = crate::profile::time("cost.compact_rename", || {
-        let compact = compact_decl(&measured.lowered.decl);
+        let compact = compact_decl(&measured.lowered.decl, input.opts);
         crate::minify::apply_renames(&compact, renames).len() as u64
     });
     Some((bytes, measured.lowered.refs))
 }
 
-fn compact_decl(decl: &jsast::Stmt) -> String {
+fn compact_decl(decl: &jsast::Stmt, opts: &Opts) -> String {
     let mut measured = decl.clone();
     crate::minify::shorten_locals_for_measurement(&mut measured);
-    jsast::program_to_string_styled_for_target(
+    jsast::program_to_string_with_str_repr(
         std::slice::from_ref(&measured),
         jsast::Style::Compact,
-        crate::opts::get().ecma_target,
+        opts.ecma_target,
+        opts.str_repr,
     )
 }
 
@@ -148,7 +149,7 @@ mod tests {
         let raw =
             jsast::program_to_string_styled(std::slice::from_ref(&decl), jsast::Style::Compact)
                 .len() as u64;
-        let measured = compact_decl(&decl).len() as u64;
+        let measured = compact_decl(&decl, &Opts::default()).len() as u64;
         assert!(measured < raw, "{measured} vs {raw}");
         // Measured on a clone: the declaration itself keeps its names.
         assert!(

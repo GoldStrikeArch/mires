@@ -22,6 +22,7 @@ name = "cargo-mires"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "mires-config",
  "serde",
  "serde_json",
  "sha2",
@@ -211,6 +212,7 @@ dependencies = [
 name = "mires-build"
 version = "0.1.0"
 dependencies = [
+ "mires-config",
  "rcgjs-object",
  "serde",
  "serde_json",
@@ -287,6 +289,7 @@ name = "rcgjs-object"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide 0.8.9",
+ "mires-config",
  "mires-marker-abi",
  "postcard",
  "serde",

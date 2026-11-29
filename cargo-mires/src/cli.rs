@@ -4,154 +4,12 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+pub use mires_config::{
+    check_cfg_expr, is_valid_cfg_ident, DiscoverChunks, Modules as OutputFormat, PanicMode,
+    Profile, RuntimeMode,
+};
 
 use crate::error::{MiresError, Result};
-
-/// Compiler optimization and output profile (`js-profile=<name>`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Profile {
-    Dev,
-    ReleaseSpeed,
-    ReleaseSize,
-}
-
-impl Profile {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dev => "dev",
-            Self::ReleaseSpeed => "release-speed",
-            Self::ReleaseSize => "release-size",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "dev" => Some(Self::Dev),
-            "release" | "release-speed" | "release-balanced" => Some(Self::ReleaseSpeed),
-            "release-size" => Some(Self::ReleaseSize),
-            _ => None,
-        }
-    }
-
-    pub const fn is_release(self) -> bool {
-        matches!(self, Self::ReleaseSpeed | Self::ReleaseSize)
-    }
-}
-
-impl fmt::Display for Profile {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Output JavaScript format (`js-modules=<esm|script>`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum OutputFormat {
-    Esm,
-    Script,
-}
-
-impl OutputFormat {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Esm => "esm",
-            Self::Script => "script",
-        }
-    }
-
-    pub const fn extension(self) -> &'static str {
-        match self {
-            Self::Esm => "mjs",
-            Self::Script => "js",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "esm" => Some(Self::Esm),
-            "script" => Some(Self::Script),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for OutputFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Runtime shim delivery strategy (`js-runtime=<inline|external|none>`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RuntimeMode {
-    Inline,
-    External,
-    None,
-}
-
-impl RuntimeMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Inline => "inline",
-            Self::External => "external",
-            Self::None => "none",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "inline" => Some(Self::Inline),
-            "external" => Some(Self::External),
-            "none" => Some(Self::None),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for RuntimeMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Target panic strategy.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PanicMode {
-    Unwind,
-    Abort,
-}
-
-impl PanicMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unwind => "unwind",
-            Self::Abort => "abort",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "unwind" => Some(Self::Unwind),
-            "abort" => Some(Self::Abort),
-            _ => None,
-        }
-    }
-
-    pub const fn target_name(self) -> &'static str {
-        match self {
-            Self::Unwind => "mires32-unwind",
-            Self::Abort => "wasm32-unknown-unknown",
-        }
-    }
-}
-
-impl fmt::Display for PanicMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
 
 /// Output message format for `cargo mires build`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -179,40 +37,6 @@ impl MessageFormat {
 }
 
 impl fmt::Display for MessageFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Automatic chunk discovery mode (`js-discover-chunks=<auto|on|off>`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum DiscoverChunks {
-    #[default]
-    Auto,
-    On,
-    Off,
-}
-
-impl DiscoverChunks {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::On => "on",
-            Self::Off => "off",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "auto" => Some(Self::Auto),
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for DiscoverChunks {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -249,16 +73,6 @@ impl fmt::Display for Edition {
     }
 }
 
-/// Returns true when `ident` is a valid ASCII Rust `cfg` identifier.
-pub fn is_valid_cfg_ident(ident: &str) -> bool {
-    let mut chars = ident.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
 /// Validate and normalize a `--cfg <SPEC>` value (e.g. `topcoat_client` or `foo="bar"`).
 pub fn normalize_cfg_spec(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
@@ -287,18 +101,6 @@ pub fn normalize_cfg_spec(raw: &str) -> Result<String> {
         Err(MiresError::Cli(format!(
             "invalid value `{raw}` for `--cfg` (expected `<ident>` or `<ident>=\"<value>\"`)"
         )))
-    }
-}
-
-/// Derive a `rustc --check-cfg=<expr>` expression for a cfg specification so crates using
-/// `#[cfg(...)]` emit zero `unexpected_cfgs` warnings.
-pub fn check_cfg_expr(spec: &str) -> Option<String> {
-    let trimmed = spec.trim();
-    if let Some((key, _)) = trimmed.split_once('=') {
-        let key = key.trim();
-        is_valid_cfg_ident(key).then(|| format!("cfg({key},values(any()))"))
-    } else {
-        is_valid_cfg_ident(trimmed).then(|| format!("cfg({trimmed})"))
     }
 }
 

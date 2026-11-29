@@ -98,32 +98,6 @@ fn repeated_case_values_keep_the_first() {
 }
 
 #[test]
-fn an_unwind_edge_is_not_an_edge() {
-    // Block 1 is only named by an unwind field, so it is not reachable.
-    let cfg = Cfg {
-        entry: BlockId(0),
-        blocks: vec![
-            Block {
-                stmts: "b0",
-                term: Term::Return,
-                unwind: Some(BlockId(1)),
-            },
-            Block {
-                stmts: "b1",
-                term: Term::Throw,
-                unwind: None,
-            },
-        ],
-    };
-    let out = run_cfg(cfg);
-    expect![[r#"
-        b0;
-        return;
-    "#]]
-    .assert_eq(&out);
-}
-
-#[test]
 fn a_branch_to_nowhere_is_an_error() {
     let cfg = cfg(vec![goto(7), ret()]);
     let err = structure(cfg, &Options::default()).unwrap_err();
@@ -171,23 +145,19 @@ fn diamond_chain(n: u32) -> Cfg<S, S> {
                 then_: BlockId(base + 1),
                 else_: BlockId(base + 2),
             },
-            unwind: None,
         });
         blocks.push(Block {
             stmts: "s",
             term: Term::Goto(BlockId(base + 3)),
-            unwind: None,
         });
         blocks.push(Block {
             stmts: "s",
             term: Term::Goto(BlockId(base + 3)),
-            unwind: None,
         });
     }
     blocks.push(Block {
         stmts: "s",
         term: Term::Return,
-        unwind: None,
     });
     Cfg {
         entry: BlockId(0),

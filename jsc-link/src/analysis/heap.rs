@@ -39,7 +39,7 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::reach::{self, ReachPolicy};
 use crate::item::{JsName, LinkItem};
 use crate::lower::js::value;
-use crate::opts::{Opts, StrRepr};
+use crate::opts::Opts;
 use crate::plan::native_types::NativeBody;
 
 /// Shallow, lifetime-independent structural key for elements of non-ADT indirect aggregates
@@ -361,9 +361,8 @@ pub fn analyze_reachable_with_fat_str(
         && allocator_provider == AllocatorProvider::Default
         && !byte_views.raw_byte_derefs
         && byte_views.elide_scale_scalar;
-    let mut skip_native_string = !fat_str
-        && typed_heap_enabled
-        && (crate::lower::bstr::enabled() || opts.str_repr == StrRepr::Bytes);
+    let mut skip_native_string =
+        !fat_str && typed_heap_enabled && crate::lower::bstr::enabled_for(opts);
     let mut skip_native_vec = typed_heap_enabled;
 
     loop {

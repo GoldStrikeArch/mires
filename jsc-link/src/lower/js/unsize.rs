@@ -460,118 +460,118 @@ impl JsCx<'_> {
             }
             // A thin pointer and a pointer-sized scalar array (`*const () <-> [u8; 4]`, reached
             // when MIR folds `ptr.addr().to_ne_bytes()` in `core::any::TypeId::as_u128`).
-            (ReprClass::Pointer(true), ReprClass::Other)
-                if scalar_array_info(table, to).is_some_and(|info| {
-                    info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS)
-                }) =>
-            {
-                let info = scalar_array_info(table, to).unwrap();
-                let addr = jsast::u32_wrap(self.thin_ptr_addr(from, value));
-                int_to_array(
-                    Repr {
-                        repr: IntRepr::Number,
-                        signed: false,
-                        bits: POINTER_BITS,
-                    },
-                    info,
-                    addr,
-                )
+            (ReprClass::Pointer(true), ReprClass::Other) => {
+                if let Some(info) = scalar_array_info(table, to)
+                    .filter(|info| info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS))
+                {
+                    let addr = jsast::u32_wrap(self.thin_ptr_addr(from, value));
+                    int_to_array(
+                        Repr {
+                            repr: IntRepr::Number,
+                            signed: false,
+                            bits: POINTER_BITS,
+                        },
+                        info,
+                        addr,
+                    )
+                } else {
+                    return self.try_transmute_fallback(from, to, value, depth);
+                }
             }
-            (ReprClass::Other, ReprClass::Pointer(true))
-                if scalar_array_info(table, from).is_some_and(|info| {
-                    info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS)
-                }) =>
-            {
-                let info = scalar_array_info(table, from).unwrap();
-                self.array_to_int(
-                    info,
-                    Repr {
-                        repr: IntRepr::Number,
-                        signed: false,
-                        bits: POINTER_BITS,
-                    },
-                    value,
-                )
+            (ReprClass::Other, ReprClass::Pointer(true)) => {
+                if let Some(info) = scalar_array_info(table, from)
+                    .filter(|info| info.count.checked_mul(info.elem_bits) == Some(POINTER_BITS))
+                {
+                    self.array_to_int(
+                        info,
+                        Repr {
+                            repr: IntRepr::Number,
+                            signed: false,
+                            bits: POINTER_BITS,
+                        },
+                        value,
+                    )
+                } else if direct_tag(table, from) == Some((POINTER_BITS, false)) {
+                    // A fieldless enum with an integer `repr` seen as a *pointer*
+                    // (`NonNull::dangling()` transmutes an `Alignment` straight to a pointer).
+                    value
+                } else {
+                    return self.try_transmute_fallback(from, to, value, depth);
+                }
             }
-            // `[E; N]` and `uN`/`iN`, little endian (e.g. `[u8; 8] <-> u64`, `[i32; 4] <-> u128`,
-            // `[*const (); 4] <-> u128` for `core::any::TypeId`).
-            (ReprClass::Other, ReprClass::Int(b))
-                if matches!(b.bits, 16 | 32 | 64 | 128)
-                    && scalar_array_info(table, from).is_some_and(|info| {
-                        info.count.checked_mul(info.elem_bits) == Some(b.bits)
-                    }) =>
-            {
-                let info = scalar_array_info(table, from).unwrap();
-                self.array_to_int(info, b, value)
+            // `[E; N]` (little endian, e.g. `[u8; 8] <-> u64`, `[*const (); 4] <-> u128`) or a
+            // fieldless enum with an integer `repr`, and an integer of matching width.
+            (ReprClass::Other, ReprClass::Int(b)) => {
+                if let Some(info) = scalar_array_info(table, from).filter(|info| {
+                    matches!(b.bits, 16 | 32 | 64 | 128)
+                        && info.count.checked_mul(info.elem_bits) == Some(b.bits)
+                }) {
+                    self.array_to_int(info, b, value)
+                } else if let Some((_, from_signed)) =
+                    direct_tag(table, from).filter(|&(bits, _)| bits == b.bits)
+                {
+                    if from_signed == b.signed {
+                        value
+                    } else {
+                        value::mask(b.repr, b.signed, b.bits, value)
+                    }
+                } else {
+                    return self.try_transmute_fallback(from, to, value, depth);
+                }
             }
-            (ReprClass::Int(a), ReprClass::Other)
-                if matches!(a.bits, 16 | 32 | 64 | 128)
-                    && scalar_array_info(table, to).is_some_and(|info| {
-                        info.count.checked_mul(info.elem_bits) == Some(a.bits)
-                    }) =>
-            {
-                let info = scalar_array_info(table, to).unwrap();
-                int_to_array(a, info, value)
+            (ReprClass::Int(a), ReprClass::Other) => {
+                if let Some(info) = scalar_array_info(table, to).filter(|info| {
+                    matches!(a.bits, 16 | 32 | 64 | 128)
+                        && info.count.checked_mul(info.elem_bits) == Some(a.bits)
+                }) {
+                    int_to_array(a, info, value)
+                } else if let Some((_, to_signed)) =
+                    direct_tag(table, to).filter(|&(bits, _)| bits == a.bits)
+                {
+                    if a.signed == to_signed {
+                        value
+                    } else {
+                        value::mask(a.repr, to_signed, a.bits, value)
+                    }
+                } else {
+                    return self.try_transmute_fallback(from, to, value, depth);
+                }
             }
             // Same-length 32-bit scalar/thin-pointer arrays (e.g. `TypeId`'s `[*const (); 4]`
             // <-> `[u32; 4]` / `[usize; 4]` / `[i32; 4]`), or a 128-bit scalar/thin-pointer array
             // <-> `(u64, u64)` / `(i64, i64)`.
-            (ReprClass::Other, ReprClass::Other)
-                if self.transmute_scalar_composites(from, to, &value).is_some() =>
-            {
-                self.transmute_scalar_composites(from, to, &value)
-                    .expect("checked Some above")
-            }
-            // A fieldless enum with an integer `repr` and an integer of its own width: such a
-            // value *is* its discriminant, so moving between the two moves nothing at all when the
-            // signedness matches and masks to the destination's signedness when they differ.
-            (ReprClass::Other, ReprClass::Int(b))
-                if direct_tag(table, from).is_some_and(|(bits, _)| bits == b.bits) =>
-            {
-                let (_, from_signed) = direct_tag(table, from).unwrap();
-                if from_signed == b.signed {
-                    value
+            (ReprClass::Other, ReprClass::Other) => {
+                if let Some(expr) = self.transmute_scalar_composites(from, to, &value) {
+                    expr
                 } else {
-                    value::mask(b.repr, b.signed, b.bits, value)
+                    return self.try_transmute_fallback(from, to, value, depth);
                 }
             }
-            (ReprClass::Int(a), ReprClass::Other)
-                if direct_tag(table, to).is_some_and(|(bits, _)| bits == a.bits) =>
-            {
-                let (_, to_signed) = direct_tag(table, to).unwrap();
-                if a.signed == to_signed {
-                    value
-                } else {
-                    value::mask(a.repr, to_signed, a.bits, value)
-                }
-            }
-            // The same value seen as a *pointer* rather than as an integer
-            // (`NonNull::dangling()` is a transmute of an `Alignment` straight to a pointer).
-            (ReprClass::Other, ReprClass::Pointer(true))
-                if direct_tag(table, from) == Some((POINTER_BITS, false)) =>
-            {
-                value
-            }
-            _ => {
-                if let Some(decoded) = self.niche_from_scalar(from, to, value.clone(), depth)? {
-                    return Ok(Some(decoded));
-                }
-                if let Some(encoded) = self.niche_to_scalar(from, to, value.clone(), depth)? {
-                    return Ok(Some(encoded));
-                }
-                if let Some(mapped) =
-                    self.transmute_structural_aggregate(from, to, value.clone(), depth)?
-                {
-                    return Ok(Some(mapped));
-                }
-                if let Some(fat) =
-                    self.transmute_fat_ptr_aggregate(from, to, value.clone(), depth)?
-                {
-                    return Ok(Some(fat));
-                }
-                return Ok(super::pod_codec::pod_transmute(self, from, to, value));
-            }
+            _ => return self.try_transmute_fallback(from, to, value, depth),
         }))
+    }
+
+    /// Fallback transmute strategies when no direct scalar/array/pointer rule matched.
+    fn try_transmute_fallback(
+        &self,
+        from: TypeId,
+        to: TypeId,
+        value: Expr,
+        depth: usize,
+    ) -> Res<Option<Expr>> {
+        if let Some(decoded) = self.niche_from_scalar(from, to, value.clone(), depth)? {
+            return Ok(Some(decoded));
+        }
+        if let Some(encoded) = self.niche_to_scalar(from, to, value.clone(), depth)? {
+            return Ok(Some(encoded));
+        }
+        if let Some(mapped) = self.transmute_structural_aggregate(from, to, value.clone(), depth)? {
+            return Ok(Some(mapped));
+        }
+        if let Some(fat) = self.transmute_fat_ptr_aggregate(from, to, value.clone(), depth)? {
+            return Ok(Some(fat));
+        }
+        Ok(super::pod_codec::pod_transmute(self, from, to, value))
     }
 
     /// Structural field-aligned transmute for equal-size non-native structs, tuples, and

@@ -65,25 +65,20 @@ impl ToolchainSource {
 }
 
 /// Platform-appropriate codegen backend dylib filename for the current host OS.
-pub const fn current_dylib_filename() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "librustc_codegen_mires.dylib"
-    } else if cfg!(target_os = "windows") {
-        "rustc_codegen_mires.dll"
-    } else {
-        "librustc_codegen_mires.so"
-    }
+pub fn current_dylib_filename() -> &'static str {
+    mires_config::current_dylib_filename().unwrap_or("librustc_codegen_mires.so")
 }
 
 /// Platform-appropriate codegen backend dylib filename for a given host target triple.
 pub fn dylib_filename_for_host(host: &str) -> &'static str {
-    if host.contains("apple-darwin") {
-        "librustc_codegen_mires.dylib"
+    let os = if host.contains("apple-darwin") {
+        "macos"
     } else if host.contains("windows") {
-        "rustc_codegen_mires.dll"
+        "windows"
     } else {
-        "librustc_codegen_mires.so"
-    }
+        "linux"
+    };
+    mires_config::dylib_filename_for_os(os).unwrap_or("librustc_codegen_mires.so")
 }
 
 /// Platform-appropriate `jsc-link` executable filename for the current host OS.

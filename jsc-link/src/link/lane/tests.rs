@@ -84,7 +84,7 @@ fn an_item_without_a_body_is_never_offered() {
     let one = item("one$h1", &[]);
     table.insert(one.name.clone(), one);
     let reachable = vec![JsName::new("one$h1".to_owned())];
-    let run = run(&dcx, &mut table, &reachable, crate::opts::get());
+    let run = run(&dcx, &mut table, &reachable, &crate::opts::Opts::default());
     assert_eq!(run.fallback_count(), 0);
     assert!(run.outcome(&JsName::new("one$h1".to_owned())).is_none());
     assert_eq!(dcx.errors(), 0);
@@ -101,7 +101,7 @@ fn a_lowering_replaces_the_printed_text_and_the_map() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     )
     .expect("applied");
@@ -172,7 +172,7 @@ fn a_lowering_that_reaches_further_than_the_baseline_is_a_hard_error() {
         &defined(&["one$h1", "two$h2", "three$h3"]),
         // `three$h3` is defined but was never reached, so nothing will print it.
         &defined(&["one$h1", "two$h2"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     );
     assert!(result.is_err());
@@ -194,7 +194,7 @@ fn a_lowering_that_misdeclares_its_own_refs_is_a_hard_error() {
         lowered,
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     )
     .is_err());
@@ -215,7 +215,7 @@ fn a_lowering_may_reach_fewer_items_than_the_baseline() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2", "three$h3"]),
         &defined(&["one$h1", "two$h2", "three$h3"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     )
     .expect("applied");
@@ -284,7 +284,7 @@ fn a_lowering_may_reach_an_item_the_walk_already_prepared() {
         lowering("one$h1", "__rt"),
         &defined(&["one$h1", "__rt"]),
         &defined(&["one$h1", "__rt"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     )
     .expect("applied");
@@ -305,7 +305,7 @@ fn a_lowering_that_invents_a_namer_shaped_name_is_a_hard_error() {
         lowering("one$h1", "never$h0000000000000009"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     );
     assert!(result.is_err());
@@ -335,7 +335,7 @@ fn a_lowering_may_name_its_locals_its_own_way() {
         lowered,
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     )
     .expect("applied");
@@ -368,7 +368,7 @@ fn a_physicalized_local_is_not_a_namer_shaped_reference() {
         lowered,
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     )
     .expect("applied");
@@ -392,7 +392,7 @@ fn a_local_matching_an_unprepared_item_is_not_a_dependency() {
         lowered,
         &defined(&["one$h1", "two$h2", "log"]),
         &defined(&["one$h1", "two$h2"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     )
     .expect("local is not an unprepared dependency");
@@ -424,7 +424,7 @@ fn a_lowering_without_a_signature_keeps_the_baseline_one() {
         lowering("one$h1", "two$h2"),
         &defined(&["one$h1", "two$h2"]),
         &defined(&["one$h1", "two$h2"]),
-        crate::opts::get(),
+        &crate::opts::Opts::default(),
         false,
     )
     .expect("applied");

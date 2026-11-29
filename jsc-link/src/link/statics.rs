@@ -83,6 +83,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::diag::Sink;
 use crate::item::{ItemKind, ItemMap, JsName, LinkItem};
+use crate::jslex::{self, TokenKind};
 
 /// One step of the print order: a binding or item on its own, or a cycle of bindings that has to
 /// be initialized as a whole.
@@ -604,114 +605,41 @@ impl<'a> Declaration<'a> {
     }
 }
 
-enum LiteralToken<'a> {
-    String(&'a str),
-    Ident(&'a str),
+fn non_trivia_tokens(text: &str) -> impl Iterator<Item = jslex::Token> + '_ {
+    jslex::Lexer::new(text).filter(|tok| !tok.is_trivia())
 }
 
-struct LiteralTokenCtx<'a> {
-    token: LiteralToken<'a>,
-    before_previous: u8,
-    previous: u8,
-    next: Option<u8>,
-    next_after_one: Option<u8>,
+fn punct_text(tok: Option<jslex::Token>, text: &str) -> Option<&str> {
+    tok.filter(|t| t.kind == TokenKind::Punct)
+        .map(|t| t.text(text))
 }
 
-impl LiteralTokenCtx<'_> {
-    fn is_object_key(&self) -> bool {
-        matches!(self.previous, b'{' | b',') && self.next == Some(b':')
-    }
+fn is_punct(tok: Option<jslex::Token>, text: &str, expected: &str) -> bool {
+    punct_text(tok, text) == Some(expected)
+}
 
-    fn is_computed_proto_key(&self) -> bool {
-        matches!(self.token, LiteralToken::String("\"__proto__\""))
-            && self.previous == b'['
-            && matches!(self.before_previous, b'{' | b',')
-            && self.next == Some(b']')
-            && self.next_after_one == Some(b':')
+fn closing_delim(open: &str) -> Option<&'static str> {
+    match open {
+        "{" => Some("}"),
+        "[" => Some("]"),
+        "(" => Some(")"),
+        _ => None,
     }
 }
 
-/// Scans double-quoted strings and identifiers in `text` (a literal [`literal_len`] accepted),
-/// invoking `predicate` with each token and its immediately surrounding non-whitespace bytes.
-/// Returns `true` on the first token for which `predicate` returns `true`.
-fn any_literal_token(text: &str, mut predicate: impl FnMut(LiteralTokenCtx<'_>) -> bool) -> bool {
-    let bytes = text.as_bytes();
-    let next_significant_pair = |mut at: usize| {
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        let first = bytes.get(at).copied();
-        let second = if first.is_some() {
-            at += 1;
-            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-                at += 1;
-            }
-            bytes.get(at).copied()
-        } else {
-            None
-        };
-        (first, second)
-    };
-    let mut before_previous = 0u8;
-    let mut previous = 0u8;
-    let mut at = 0;
-    while at < bytes.len() {
-        let start = at;
-        match bytes[at] {
-            b'"' => {
-                at += 1;
-                while at < bytes.len() {
-                    match bytes[at] {
-                        b'\\' => at += 2,
-                        b'"' => {
-                            at += 1;
-                            break;
-                        }
-                        _ => at += 1,
-                    }
-                }
-                at = at.min(bytes.len());
-                let (next, next_after_one) = next_significant_pair(at);
-                if predicate(LiteralTokenCtx {
-                    token: LiteralToken::String(&text[start..at]),
-                    before_previous,
-                    previous,
-                    next,
-                    next_after_one,
-                }) {
-                    return true;
-                }
-                before_previous = previous;
-                previous = b'"';
-            }
-            byte if byte.is_ascii_alphabetic() || byte == b'_' || byte == b'$' => {
-                while at < bytes.len()
-                    && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'$'))
-                {
-                    at += 1;
-                }
-                let (next, next_after_one) = next_significant_pair(at);
-                if predicate(LiteralTokenCtx {
-                    token: LiteralToken::Ident(&text[start..at]),
-                    before_previous,
-                    previous,
-                    next,
-                    next_after_one,
-                }) {
-                    return true;
-                }
-                before_previous = previous;
-                previous = bytes[at - 1];
-            }
-            byte if byte.is_ascii_whitespace() => at += 1,
-            byte => {
-                before_previous = previous;
-                previous = byte;
-                at += 1;
-            }
-        }
+/// Returns whether a [`TokenKind::String`] slice produced by [`jslex::Lexer`] is a properly
+/// terminated double-quoted string literal (`"..."`).
+fn is_closed_double_quoted_string(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return false;
     }
-    false
+    let backslashes = bytes[1..bytes.len() - 1]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == b'\\')
+        .count();
+    backslashes.is_multiple_of(2)
 }
 
 /// Whether `text`, a literal [`literal_len`] accepted, has a `__proto__` key anywhere: the bare
@@ -721,14 +649,34 @@ fn any_literal_token(text: &str, mut predicate: impl FnMut(LiteralTokenCtx<'_>) 
 /// `Object.assign` copies own properties via `[[Set]]`, which invokes `Object.prototype`'s
 /// `__proto__` setter on an empty `{}` target instead of creating an own data property.
 fn has_proto_key(text: &str) -> bool {
-    any_literal_token(text, |tok| {
-        tok.is_computed_proto_key()
-            || (tok.is_object_key()
-                && matches!(
-                    tok.token,
-                    LiteralToken::String("\"__proto__\"") | LiteralToken::Ident("__proto__")
-                ))
-    })
+    let mut tokens = non_trivia_tokens(text);
+    let mut prev2: Option<jslex::Token> = None;
+    let mut prev1: Option<jslex::Token> = None;
+    let mut curr = tokens.next();
+    let mut next1 = tokens.next();
+    let mut next2 = tokens.next();
+    while let Some(tok) = curr {
+        let slice = tok.text(text);
+        let is_direct_proto_key = matches!(punct_text(prev1, text), Some("{" | ","))
+            && is_punct(next1, text, ":")
+            && ((tok.kind == TokenKind::Ident && slice == "__proto__")
+                || (tok.kind == TokenKind::String && slice == "\"__proto__\""));
+        let is_computed_proto_key = tok.kind == TokenKind::String
+            && slice == "\"__proto__\""
+            && is_punct(prev1, text, "[")
+            && matches!(punct_text(prev2, text), Some("{" | ","))
+            && is_punct(next1, text, "]")
+            && is_punct(next2, text, ":");
+        if is_direct_proto_key || is_computed_proto_key {
+            return true;
+        }
+        prev2 = prev1;
+        prev1 = Some(tok);
+        curr = next1;
+        next1 = next2;
+        next2 = tokens.next();
+    }
+    false
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -804,33 +752,23 @@ fn write_quoted_js_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn skip_ws(bytes: &[u8], mut at: usize) -> usize {
-    while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-        at += 1;
-    }
-    at
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
-}
-
-fn is_ident_cont(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
-}
-
-/// Parses a JS double-quoted string literal starting at `bytes[start] == b'"'`, returning the
-/// unescaped string value and the byte index right after the closing quote.
-fn parse_js_string(text: &str, start: usize) -> Result<(String, usize), ()> {
-    let bytes = text.as_bytes();
-    if bytes.get(start) != Some(&b'"') {
+/// Unescapes a double-quoted JS string token produced by [`jslex::Lexer`].
+fn unescape_js_string(token_text: &str) -> Result<String, ()> {
+    let bytes = token_text.as_bytes();
+    if bytes.first() != Some(&b'"') {
         return Err(());
     }
     let mut out = String::new();
-    let mut at = start + 1;
+    let mut at = 1;
     while at < bytes.len() {
         match bytes[at] {
-            b'"' => return Ok((out, at + 1)),
+            b'"' => {
+                return if at + 1 == bytes.len() {
+                    Ok(out)
+                } else {
+                    Err(())
+                };
+            }
             b'\\' => {
                 at += 1;
                 if at >= bytes.len() {
@@ -862,20 +800,14 @@ fn parse_js_string(text: &str, start: usize) -> Result<(String, usize), ()> {
                         at += 1;
                     }
                     b'u' => {
-                        if at + 5 > bytes.len() {
-                            return Err(());
-                        }
-                        let hex = &text[at + 1..at + 5];
+                        let hex = token_text.get(at + 1..at + 5).ok_or(())?;
                         let code = u32::from_str_radix(hex, 16).map_err(|_| ())?;
                         let ch = char::from_u32(code).ok_or(())?;
                         out.push(ch);
                         at += 5;
                     }
                     b'x' => {
-                        if at + 3 > bytes.len() {
-                            return Err(());
-                        }
-                        let hex = &text[at + 1..at + 3];
+                        let hex = token_text.get(at + 1..at + 3).ok_or(())?;
                         let code = u32::from_str_radix(hex, 16).map_err(|_| ())?;
                         let ch = char::from_u32(code).ok_or(())?;
                         out.push(ch);
@@ -885,7 +817,7 @@ fn parse_js_string(text: &str, start: usize) -> Result<(String, usize), ()> {
                 }
             }
             _ => {
-                let ch = text[at..].chars().next().ok_or(())?;
+                let ch = token_text[at..].chars().next().ok_or(())?;
                 out.push(ch);
                 at += ch.len_utf8();
             }
@@ -901,253 +833,232 @@ fn collect_cycle_projections(
     text: &str,
     cycle_names: &HashSet<&str>,
 ) -> Result<BTreeMap<String, BTreeSet<Vec<PathStep>>>, ()> {
-    let bytes = text.as_bytes();
     let mut out: BTreeMap<String, BTreeSet<Vec<PathStep>>> = BTreeMap::new();
-    let mut previous = 0u8;
-    let mut at = 0;
-    while at < bytes.len() {
-        match bytes[at] {
-            b'"' => {
-                at += 1;
-                while at < bytes.len() {
-                    match bytes[at] {
-                        b'\\' => at += 2,
-                        b'"' => {
-                            at += 1;
-                            break;
-                        }
-                        _ => at += 1,
-                    }
-                }
-                at = at.min(bytes.len());
-                previous = b'"';
-            }
-            byte if is_ident_start(byte) => {
-                let start = at;
-                while at < bytes.len() && is_ident_cont(bytes[at]) {
-                    at += 1;
-                }
-                let ident = &text[start..at];
-                let next_idx = skip_ws(bytes, at);
-                let next = bytes.get(next_idx).copied();
-                let is_key = matches!(previous, b'{' | b',') && next == Some(b':');
-                if previous != b'.'
-                    && !is_key
-                    && cycle_names.contains(ident)
-                    && matches!(next, Some(b'.' | b'['))
+    let mut tokens = non_trivia_tokens(text).peekable();
+    let mut prev: Option<jslex::Token> = None;
+
+    while let Some(tok) = tokens.next() {
+        if tok.kind == TokenKind::Ident {
+            let ident = tok.text(text);
+            let prev_punct = punct_text(prev, text);
+            let next_tok = tokens.peek().copied();
+            let next_punct = punct_text(next_tok, text);
+            let is_key = matches!(prev_punct, Some("{" | ",")) && next_punct == Some(":");
+            let is_member_read = matches!(prev_punct, Some("." | "?."));
+            if !is_member_read && !is_key && cycle_names.contains(ident) {
+                if next_tok
+                    .is_some_and(|t| t.kind == TokenKind::Number && t.text(text).starts_with('.'))
                 {
+                    return Err(());
+                }
+                if matches!(next_punct, Some("." | "[")) {
                     let mut steps = Vec::new();
-                    let mut cur = next_idx;
-                    while let Some(&ch) = bytes.get(cur) {
-                        match ch {
-                            b'.' => {
-                                cur = skip_ws(bytes, cur + 1);
-                                let pstart = cur;
-                                if cur >= bytes.len() || !is_ident_start(bytes[cur]) {
+                    let mut last_tok = tok;
+                    while let Some(op) = punct_text(tokens.peek().copied(), text) {
+                        match op {
+                            "." => {
+                                tokens.next();
+                                let prop = tokens.next().ok_or(())?;
+                                if prop.kind != TokenKind::Ident {
                                     return Err(());
                                 }
-                                while cur < bytes.len() && is_ident_cont(bytes[cur]) {
-                                    cur += 1;
-                                }
-                                steps.push(PathStep::Prop(text[pstart..cur].to_owned()));
-                                cur = skip_ws(bytes, cur);
+                                steps.push(PathStep::Prop(prop.text(text).to_owned()));
+                                last_tok = prop;
                             }
-                            b'[' => {
-                                cur = skip_ws(bytes, cur + 1);
-                                if cur >= bytes.len() {
+                            "[" => {
+                                tokens.next();
+                                let idx_tok = tokens.next().ok_or(())?;
+                                let step = match idx_tok.kind {
+                                    TokenKind::String => {
+                                        PathStep::Prop(unescape_js_string(idx_tok.text(text))?)
+                                    }
+                                    TokenKind::Number => {
+                                        let num = idx_tok.text(text);
+                                        if !num.bytes().all(|b| b.is_ascii_digit()) {
+                                            return Err(());
+                                        }
+                                        PathStep::Index(num.parse().map_err(|_| ())?)
+                                    }
+                                    _ => return Err(()),
+                                };
+                                let close = tokens.next().ok_or(())?;
+                                if close.kind != TokenKind::Punct || close.text(text) != "]" {
                                     return Err(());
                                 }
-                                if bytes[cur] == b'"' {
-                                    let (key, after) = parse_js_string(text, cur)?;
-                                    cur = skip_ws(bytes, after);
-                                    if bytes.get(cur) != Some(&b']') {
-                                        return Err(());
-                                    }
-                                    cur = skip_ws(bytes, cur + 1);
-                                    steps.push(PathStep::Prop(key));
-                                } else if bytes[cur].is_ascii_digit() {
-                                    let dstart = cur;
-                                    while cur < bytes.len() && bytes[cur].is_ascii_digit() {
-                                        cur += 1;
-                                    }
-                                    let index: usize = text[dstart..cur].parse().map_err(|_| ())?;
-                                    cur = skip_ws(bytes, cur);
-                                    if bytes.get(cur) != Some(&b']') {
-                                        return Err(());
-                                    }
-                                    cur = skip_ws(bytes, cur + 1);
-                                    steps.push(PathStep::Index(index));
-                                } else {
-                                    return Err(());
-                                }
+                                steps.push(step);
+                                last_tok = close;
                             }
                             _ => break,
                         }
                     }
-                    if steps.is_empty() {
+                    if steps.is_empty()
+                        || tokens.peek().is_some_and(|t| {
+                            t.kind == TokenKind::Number && t.text(text).starts_with('.')
+                        })
+                    {
                         return Err(());
                     }
                     let entry = out.entry(ident.to_owned()).or_default();
                     for len in 1..=steps.len() {
                         entry.insert(steps[..len].to_vec());
                     }
-                    at = cur;
-                    previous = b']';
-                } else {
-                    previous = bytes[at - 1];
+                    prev = Some(last_tok);
+                    continue;
                 }
             }
-            byte if byte.is_ascii_whitespace() => at += 1,
-            byte => {
-                previous = byte;
-                at += 1;
-            }
         }
+        prev = Some(tok);
     }
     Ok(out)
 }
 
-/// Scans a single top-level expression inside an object or array literal starting at `start` up
-/// to the matching delimiter (`','`, `'}'`, or `']'`) at depth 0, returning the trimmed value span
-/// and the byte index of the delimiter.
-fn scan_value_span(text: &str, start: usize, close: u8) -> Result<(Span, usize), ()> {
-    let bytes = text.as_bytes();
-    let vstart = skip_ws(bytes, start);
-    let mut at = vstart;
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    while at < bytes.len() {
-        let b = bytes[at];
-        if in_string {
-            match (escaped, b) {
-                (true, _) => escaped = false,
-                (false, b'\\') => escaped = true,
-                (false, b'"') => in_string = false,
-                _ => {}
-            }
-            at += 1;
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' => {
-                if depth == 0 {
-                    if b == close {
-                        break;
-                    }
+/// Consumes a single top-level expression inside an object or array literal up to (without
+/// consuming) `","` or `close` (`"}"` or `"]"`) at nesting depth 0, returning its trimmed byte
+/// span relative to `text`.
+fn scan_value_span(
+    text: &str,
+    tokens: &mut std::iter::Peekable<impl Iterator<Item = jslex::Token>>,
+    close: &str,
+) -> Result<Span, ()> {
+    let mut stack: Vec<&'static str> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut end: usize = 0;
+
+    while let Some(&tok) = tokens.peek() {
+        match tok.kind {
+            TokenKind::Punct => {
+                let s = tok.text(text);
+                if stack.is_empty() && (s == "," || s == close) {
+                    break;
+                }
+                if let Some(expected_close) = closing_delim(s) {
+                    stack.push(expected_close);
+                } else if matches!(s, "}" | "]" | ")") && stack.pop() != Some(s) {
                     return Err(());
                 }
-                depth -= 1;
             }
-            b',' if depth == 0 => break,
+            TokenKind::String if !is_closed_double_quoted_string(tok.text(text)) => {
+                return Err(());
+            }
+            TokenKind::TemplateNoSub
+            | TokenKind::TemplateHead
+            | TokenKind::TemplateMiddle
+            | TokenKind::TemplateTail => return Err(()),
             _ => {}
         }
-        at += 1;
+        tokens.next();
+        if start.is_none() {
+            start = Some(tok.start);
+        }
+        end = tok.end;
     }
-    if in_string || depth != 0 || at >= bytes.len() {
+
+    if !stack.is_empty() || tokens.peek().is_none() {
         return Err(());
     }
-    let mut vend = at;
-    while vend > vstart && bytes[vend - 1].is_ascii_whitespace() {
-        vend -= 1;
-    }
-    if vend == vstart {
-        return Err(());
-    }
-    Ok((
-        Span {
-            start: vstart,
-            end: vend,
-        },
-        at,
-    ))
+    let start = start.ok_or(())?;
+    Ok(Span { start, end })
 }
 
 fn parse_object_entries(text: &str, span: Span) -> Result<Vec<(String, Span)>, ()> {
-    let bytes = text.as_bytes();
-    if bytes.get(span.start) != Some(&b'{')
-        || bytes.get(span.end.checked_sub(1).ok_or(())?) != Some(&b'}')
-    {
+    let slice = text.get(span.start..span.end).ok_or(())?;
+    if !slice.starts_with('{') || !slice.ends_with('}') {
+        return Err(());
+    }
+    let mut tokens = non_trivia_tokens(slice).peekable();
+    let open = tokens.next().ok_or(())?;
+    if open.kind != TokenKind::Punct || open.text(slice) != "{" {
         return Err(());
     }
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
-    let mut at = skip_ws(bytes, span.start + 1);
-    let end = span.end - 1;
-    while at < end {
-        let (key, after_key) = match bytes[at] {
-            b'"' => parse_js_string(text, at)?,
-            b'[' => {
-                let inner = skip_ws(bytes, at + 1);
-                let (key, after_str) = parse_js_string(text, inner)?;
-                let close = skip_ws(bytes, after_str);
-                if bytes.get(close) != Some(&b']') {
+    while !is_punct(tokens.peek().copied(), slice, "}") {
+        let key_tok = tokens.next().ok_or(())?;
+        let key = match key_tok.kind {
+            TokenKind::String => unescape_js_string(key_tok.text(slice))?,
+            TokenKind::Punct if key_tok.text(slice) == "[" => {
+                let inner = tokens.next().ok_or(())?;
+                if inner.kind != TokenKind::String {
                     return Err(());
                 }
-                (key, close + 1)
-            }
-            b if is_ident_start(b) => {
-                let kstart = at;
-                let mut kend = at + 1;
-                while kend < end && is_ident_cont(bytes[kend]) {
-                    kend += 1;
+                let key = unescape_js_string(inner.text(slice))?;
+                let close = tokens.next().ok_or(())?;
+                if close.kind != TokenKind::Punct || close.text(slice) != "]" {
+                    return Err(());
                 }
-                (text[kstart..kend].to_owned(), kend)
+                key
             }
-            b if b.is_ascii_digit() => {
-                let kstart = at;
-                let mut kend = at + 1;
-                while kend < end && bytes[kend].is_ascii_digit() {
-                    kend += 1;
+            TokenKind::Ident => key_tok.text(slice).to_owned(),
+            TokenKind::Number => {
+                let num = key_tok.text(slice);
+                if !num.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(());
                 }
-                (text[kstart..kend].to_owned(), kend)
+                num.to_owned()
             }
             _ => return Err(()),
         };
         if !seen.insert(key.clone()) {
             return Err(());
         }
-        let colon = skip_ws(bytes, after_key);
-        if bytes.get(colon) != Some(&b':') {
+        let colon = tokens.next().ok_or(())?;
+        if colon.kind != TokenKind::Punct || colon.text(slice) != ":" {
             return Err(());
         }
-        let (val_span, delim) = scan_value_span(text, colon + 1, b'}')?;
-        if delim > end {
-            return Err(());
+        let rel_span = scan_value_span(slice, &mut tokens, "}")?;
+        entries.push((
+            key,
+            Span {
+                start: span.start + rel_span.start,
+                end: span.start + rel_span.end,
+            },
+        ));
+        match punct_text(tokens.peek().copied(), slice) {
+            Some(",") => {
+                tokens.next();
+            }
+            Some("}") => break,
+            _ => return Err(()),
         }
-        entries.push((key, val_span));
-        if bytes[delim] == b',' {
-            at = skip_ws(bytes, delim + 1);
-        } else {
-            at = delim;
-        }
+    }
+    let close = tokens.next().ok_or(())?;
+    if close.kind != TokenKind::Punct || close.text(slice) != "}" || tokens.next().is_some() {
+        return Err(());
     }
     Ok(entries)
 }
 
 fn parse_array_elements(text: &str, span: Span) -> Result<Vec<Span>, ()> {
-    let bytes = text.as_bytes();
-    if bytes.get(span.start) != Some(&b'[')
-        || bytes.get(span.end.checked_sub(1).ok_or(())?) != Some(&b']')
-    {
+    let slice = text.get(span.start..span.end).ok_or(())?;
+    if !slice.starts_with('[') || !slice.ends_with(']') {
+        return Err(());
+    }
+    let mut tokens = non_trivia_tokens(slice).peekable();
+    let open = tokens.next().ok_or(())?;
+    if open.kind != TokenKind::Punct || open.text(slice) != "[" {
         return Err(());
     }
     let mut elems = Vec::new();
-    let mut at = skip_ws(bytes, span.start + 1);
-    let end = span.end - 1;
-    while at < end {
-        let (val_span, delim) = scan_value_span(text, at, b']')?;
-        if delim > end || text[val_span.start..val_span.end].starts_with("...") {
+    while !is_punct(tokens.peek().copied(), slice, "]") {
+        if is_punct(tokens.peek().copied(), slice, "...") {
             return Err(());
         }
-        elems.push(val_span);
-        if bytes[delim] == b',' {
-            at = skip_ws(bytes, delim + 1);
-        } else {
-            at = delim;
+        let rel_span = scan_value_span(slice, &mut tokens, "]")?;
+        elems.push(Span {
+            start: span.start + rel_span.start,
+            end: span.start + rel_span.end,
+        });
+        match punct_text(tokens.peek().copied(), slice) {
+            Some(",") => {
+                tokens.next();
+            }
+            Some("]") => break,
+            _ => return Err(()),
         }
+    }
+    let close = tokens.next().ok_or(())?;
+    if close.kind != TokenKind::Punct || close.text(slice) != "]" || tokens.next().is_some() {
+        return Err(());
     }
     Ok(elems)
 }
@@ -1222,29 +1133,32 @@ fn rewrite_container_literal(
 
 /// The byte length of the object or array literal `text` starts with, or `None` if it is not
 /// closed or holds a token this printer never puts in a `static` (a single quoted string or a
-/// template). Strings are skipped, so a bracket inside one is not counted.
+/// template). Strings and comments are lexed by [`jslex::Lexer`], so a bracket inside one is not
+/// counted.
 fn literal_len(text: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (at, byte) in text.bytes().enumerate() {
-        if in_string {
-            match (escaped, byte) {
-                (true, _) => escaped = false,
-                (false, b'\\') => escaped = true,
-                (false, b'"') => in_string = false,
-                _ => {}
+    let mut stack: Vec<&'static str> = Vec::new();
+    for tok in jslex::Lexer::new(text) {
+        match tok.kind {
+            TokenKind::String => {
+                if !is_closed_double_quoted_string(tok.text(text)) {
+                    return None;
+                }
             }
-            continue;
-        }
-        match byte {
-            b'"' => in_string = true,
-            b'\'' | b'`' => return None,
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(at + 1);
+            TokenKind::TemplateNoSub
+            | TokenKind::TemplateHead
+            | TokenKind::TemplateMiddle
+            | TokenKind::TemplateTail => return None,
+            TokenKind::Punct => {
+                let s = tok.text(text);
+                if let Some(close) = closing_delim(s) {
+                    stack.push(close);
+                } else if matches!(s, "}" | "]" | ")") {
+                    if stack.pop() != Some(s) {
+                        return None;
+                    }
+                    if stack.is_empty() {
+                        return Some(tok.end);
+                    }
                 }
             }
             _ => {}

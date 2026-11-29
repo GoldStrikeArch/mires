@@ -12,8 +12,12 @@ use crate::lane_report::push_string as json_string;
 mod operations;
 
 /// Warns once for every reachable rejected workspace candidate.
-pub(crate) fn warn_misses(dcx: &Sink, table: &BTreeMap<JsName, LinkItem>, reachable: &[JsName]) {
-    let opts = crate::opts::get();
+pub(crate) fn warn_misses(
+    dcx: &Sink,
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+    opts: &crate::opts::Opts,
+) {
     if !opts.is_optimized() || !opts.optimization_warnings {
         return;
     }
@@ -28,7 +32,7 @@ pub(crate) fn warn_misses(dcx: &Sink, table: &BTreeMap<JsName, LinkItem>, reacha
             else {
                 continue;
             };
-            if !crate::opts::is_workspace_source(source) {
+            if !crate::opts::is_workspace_source(opts, source) {
                 continue;
             }
             misses
@@ -53,6 +57,7 @@ pub(crate) fn warn_misses(dcx: &Sink, table: &BTreeMap<JsName, LinkItem>, reacha
 /// Immutable inputs for writing a whole-program optimization report.
 pub(crate) struct ReportInput<'a> {
     pub(crate) dcx: &'a Sink,
+    pub(crate) opts: &'a crate::opts::Opts,
     pub(crate) path: &'a Path,
     pub(crate) label: &'a str,
     pub(crate) program_bytes: usize,
@@ -69,6 +74,7 @@ pub(crate) struct ReportInput<'a> {
 pub(crate) fn write(input: &ReportInput<'_>) {
     let ReportInput {
         dcx,
+        opts,
         path,
         label,
         program_bytes,
@@ -101,7 +107,6 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     let dropped_bytes: usize = dropped.iter().map(|item| item.js.len()).sum();
 
     let mut out = String::new();
-    let opts = crate::opts::get();
     out.push_str("{\n  \"version\": 6,\n  \"optimizer\": ");
     json_string(&mut out, opts.optimizer.as_str());
     out.push_str(",\n  \"javascript_target\": {\"syntax_ceiling\": ");
@@ -126,13 +131,13 @@ pub(crate) fn write(input: &ReportInput<'_>) {
     out.push_str(", \"applied\": ");
     write_passes(
         &mut out,
-        actually_applied_passes(table, reachable, dedup).into_iter(),
+        actually_applied_passes(table, reachable, dedup, opts).into_iter(),
     );
     out.push('}');
     out.push_str(",\n  \"jir_census_schema\": 1,\n  \"jir_census_scope\": ");
     json_string(&mut out, "Captured JIR-S of final reachable items. Captured calls may have been inlined or removed; link_dependencies describe the emitted item graph. Identity loss before JIR capture is not measured. Native signature validation is not a representation commit or a complete ownership proof.");
     out.push_str(",\n  \"standard_operation_registry\": ");
-    operations::write_registry(&mut out);
+    operations::write_registry(&mut out, opts);
     out.push_str(",\n  \"jir_lane\": ");
     match lane {
         Some(lane) => out.push_str(&lane.render()),
@@ -189,7 +194,7 @@ pub(crate) fn write(input: &ReportInput<'_>) {
         out.push_str(",\n      \"selections\": ");
         write_selections(&mut out, &item.optimization.selections);
         out.push_str(",\n      \"misses\": ");
-        write_misses(&mut out, &item.optimization.misses);
+        write_misses(&mut out, &item.optimization.misses, opts);
         out.push_str(",\n      \"link_dependencies\": ");
         write_strings(
             &mut out,
@@ -286,7 +291,7 @@ fn write_selections(out: &mut String, selections: &[OptimizationSelection]) {
     out.push(']');
 }
 
-fn write_misses(out: &mut String, misses: &[OptimizationMiss]) {
+fn write_misses(out: &mut String, misses: &[OptimizationMiss], opts: &crate::opts::Opts) {
     let mut misses: Vec<&OptimizationMiss> = misses.iter().collect();
     misses.sort_by(|a, b| {
         (&a.pass, &a.source, &a.location, &a.reason).cmp(&(
@@ -313,7 +318,7 @@ fn write_misses(out: &mut String, misses: &[OptimizationMiss]) {
         let workspace = miss
             .source
             .as_deref()
-            .is_some_and(crate::opts::is_workspace_source);
+            .is_some_and(|source| crate::opts::is_workspace_source(opts, source));
         out.push_str(&format!(", \"workspace\": {workspace}}}"));
     }
     out.push(']');
@@ -346,10 +351,10 @@ fn actually_applied_passes(
     table: &BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     dedup: &crate::link_dedup::DedupSummary,
+    opts: &crate::opts::Opts,
 ) -> Vec<crate::opts::OptimizerPass> {
     use crate::opts::OptimizerPass;
 
-    let opts = crate::opts::get();
     let applied = |pass: &str| {
         reachable.iter().any(|name| {
             table

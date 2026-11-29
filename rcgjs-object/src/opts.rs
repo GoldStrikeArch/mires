@@ -44,7 +44,7 @@
 //! -Cllvm-args=js-jir-flat-abi=on    on|off          plan the JIR lane's flat direct-call ABI
 //! -Cllvm-args=js-jir-typed-storage=off on|off       accepted compatibility no-op
 //! -Cllvm-args=js-jir-ready-futures=off on|off       accepted compatibility no-op
-//! -Cllvm-args=js-str=utf16        utf16|bytes        how a Rust `str` is held at run time (release profiles default to `bytes`)
+//! -Cllvm-args=js-str=bytes        utf16|bytes        how a Rust `str` is held at run time (defaults to `bytes` across `dev` and release)
 //! -Cllvm-args=js-opt-weight-alloc=24 an integer     the representation cost model's bytes per
 //!                                                   allocation site (Phase 4)
 //! -Cllvm-args=js-jir-dump-conflicts=PATH a file path where a dedup conflict autopsy is written
@@ -72,18 +72,14 @@
 //! rule — an item left out of the program would be a `ReferenceError` at run time rather than a
 //! tidier golden file, and every emit fixture is also run under node. Keeping the flag here is
 //! what puts the skip list in the compile command a golden was baselined with.
-//!
-//! The parsed options live in a process global: the backend dylib is loaded once and rustc
-//! compiles exactly one crate per process, so there is nothing to key them by. The producer's
-//! `init` fills it from `CodegenBackend::init`, and [`get`] hands out the result (defaults if
-//! `init` never ran, which only happens in unit tests).
 
 use serde::{Deserialize, Serialize};
 
 use std::path::{Component, Path, PathBuf};
 
 use crate::jir::summary::ItemClass;
-use std::sync::OnceLock;
+
+pub use mires_config::{ChunkExt, DiscoverChunks, Modules, Profile, RuntimeMode};
 
 /// Whether whole-program optimizer analyses and rewrites are enabled.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -152,15 +148,15 @@ impl MinifyMode {
 /// the Rust length and a byte offset is an index. Host text is UTF-8 encoded where it becomes a
 /// Rust `str` and decoded where Rust text reaches the host.
 ///
-/// The release profiles select `Bytes` by default; `dev` and unprofiled invocations default to
-/// `Utf16`.
+/// `Bytes` is the universal default across `dev`, release, and unprofiled invocations;
+/// `js-str=utf16` remains parseable as an explicit override.
 ///
 /// Link-only: every `str` operation the lowering emits is chosen at link time on the JIR lane,
 /// and nothing an object file carries depends on it, so it never joins the sysroot key.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub enum StrRepr {
-    #[default]
     Utf16,
+    #[default]
     Bytes,
 }
 
@@ -173,84 +169,21 @@ impl StrRepr {
     }
 }
 
-/// A named bundle of option settings, applied before the individual options are read.
-///
-/// A profile exists so that the flags a build actually wants together have one spelling that
-/// cannot drift: `js-profile=release-speed` is the whole of what a release build passes, and the
-/// day a phase changes what that means, it changes here rather than in every build script.
-/// Resolution order is what makes it an alias rather than an override — the profile is expanded
-/// first and any explicitly spelled option then wins, so `js-profile=release-speed js-minify=off`
-/// is a release build without minification.
-///
-/// Release profiles run the promoted JIR optimizer. The profile is also the policy input for
-/// exact physical-ABI and representation-carrier economics; `dev` keeps optimization and
-/// minification disabled.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum Profile {
-    /// `js-opt=off js-minify=off js-ecma-target=latest js-str=utf16`: the fastest compile.
-    Dev,
-    /// `js-opt=on js-ecma-target=2018 js-minify=on js-str=bytes`: release profile.
-    ReleaseSpeed,
-    /// `js-opt=on js-ecma-target=2018 js-minify=on js-str=bytes`: release-size profile.
-    ReleaseSize,
-}
-
-impl Profile {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Dev => "dev",
-            Self::ReleaseSpeed => "release-speed",
-            Self::ReleaseSize => "release-size",
+/// Writes `profile`'s settings into `opts`, before any explicit option is read.
+fn apply_profile(profile: Profile, opts: &mut Opts) {
+    opts.profile = Some(profile);
+    match profile {
+        Profile::Dev => {
+            opts.optimizer = OptimizerMode::Off;
+            opts.minify = MinifyMode::Off;
+            opts.ecma_target = EcmaTarget::Latest;
+            opts.str_repr = StrRepr::Bytes;
         }
-    }
-
-    pub const fn backend_arg(self) -> &'static str {
-        match self {
-            Self::Dev => "js-profile=dev",
-            Self::ReleaseSpeed => "js-profile=release-speed",
-            Self::ReleaseSize => "js-profile=release-size",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "dev" => Some(Self::Dev),
-            "release" | "release-speed" | "release-balanced" => Some(Self::ReleaseSpeed),
-            "release-size" => Some(Self::ReleaseSize),
-            _ => None,
-        }
-    }
-
-    pub const fn is_release(self) -> bool {
-        matches!(self, Self::ReleaseSpeed | Self::ReleaseSize)
-    }
-
-    /// The emit-affecting half of this alias, in application order.
-    ///
-    /// Keep this in lockstep with `scripts/sysroot-cache.sh`'s `jsc_profile_emit_args`. None of
-    /// the profile flags affect JIR-S object contents.
-    pub const fn emit_args(self) -> &'static [&'static str] {
-        match self {
-            Self::Dev | Self::ReleaseSpeed | Self::ReleaseSize => &[],
-        }
-    }
-
-    /// Writes this profile's settings into `opts`, before any explicit option is read.
-    fn apply(self, opts: &mut Opts) {
-        opts.profile = Some(self);
-        match self {
-            Self::Dev => {
-                opts.optimizer = OptimizerMode::Off;
-                opts.minify = MinifyMode::Off;
-                opts.ecma_target = EcmaTarget::Latest;
-                opts.str_repr = StrRepr::Utf16;
-            }
-            Self::ReleaseSpeed | Self::ReleaseSize => {
-                opts.optimizer = OptimizerMode::On;
-                opts.ecma_target = EcmaTarget::Es2018;
-                opts.minify = MinifyMode::All;
-                opts.str_repr = StrRepr::Bytes;
-            }
+        Profile::ReleaseSpeed | Profile::ReleaseSize => {
+            opts.optimizer = OptimizerMode::On;
+            opts.ecma_target = EcmaTarget::Es2018;
+            opts.minify = MinifyMode::All;
+            opts.str_repr = StrRepr::Bytes;
         }
     }
 }
@@ -415,126 +348,6 @@ impl EcmaTarget {
     }
 }
 
-/// What kind of JavaScript file the program is.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub enum Modules {
-    /// An ES module: the runtime shim arrives through an `import`, and the exported items are
-    /// named by a trailing `export` clause.
-    Esm,
-    /// A plain script: `__rt` is a global the host defines before the program runs, and an
-    /// exported item is a global the host calls afterwards.
-    Script,
-}
-
-/// How the runtime shim is supplied to the linked JavaScript program (`js-runtime`).
-///
-/// Link-only: object files emit `__rt.<name>` calls identically in every mode, so this never joins
-/// [`crate::item::normalized_emit_args`] or the sysroot cache key.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum RuntimeMode {
-    /// Import `__rt` from `js-shim-module` in ESM output, or expect global `__rt` in script output.
-    #[default]
-    External,
-    /// Inline the minimal transitive runtime closure as a lexical prelude inside each emitted unit.
-    Inline,
-    /// Emit neither a runtime import nor an inline prelude; the host supplies `__rt`.
-    None,
-}
-
-impl RuntimeMode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::External => "external",
-            Self::Inline => "inline",
-            Self::None => "none",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "external" => Some(Self::External),
-            "inline" => Some(Self::Inline),
-            "none" => Some(Self::None),
-            _ => None,
-        }
-    }
-}
-
-/// Whether the linker auto-discovers code-split chunks from `#[js_export(chunk = "...")]` items
-/// (`js-discover-chunks`).
-///
-/// Link-only: object files always carry any attribute-declared chunk target metadata, so this
-/// option never joins [`crate::item::normalized_emit_args`] or the sysroot cache key.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum DiscoverChunks {
-    /// Automatically discover attribute-declared chunks when `js-modules=esm`; ignore them in
-    /// plain script builds.
-    #[default]
-    Auto,
-    /// Require attribute-discovered chunk splitting (requires `js-modules=esm`).
-    On,
-    /// Disable attribute chunk discovery; split only on explicit `-Cllvm-args=js-chunk=...`.
-    Off,
-}
-
-impl DiscoverChunks {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::On => "on",
-            Self::Off => "off",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "auto" => Some(Self::Auto),
-            "on" => Some(Self::On),
-            "off" => Some(Self::Off),
-            _ => None,
-        }
-    }
-}
-
-/// File extension used for code-split chunks (`js-chunk-ext`).
-///
-/// Link-only: determines chunk filenames (`<name>.js` + `<name>.d.ts` vs `<name>.mjs` +
-/// `<name>.d.mts`) and cross-chunk import specifiers (`./shared.js` vs `./shared.mjs`).
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-pub enum ChunkExt {
-    #[default]
-    Js,
-    Mjs,
-}
-
-impl ChunkExt {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Js => "js",
-            Self::Mjs => "mjs",
-        }
-    }
-
-    pub const fn js_ext(self) -> &'static str {
-        self.as_str()
-    }
-
-    pub const fn dts_ext(self) -> &'static str {
-        match self {
-            Self::Js => "d.ts",
-            Self::Mjs => "d.mts",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "js" => Some(Self::Js),
-            "mjs" => Some(Self::Mjs),
-            _ => None,
-        }
-    }
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Opts {
     pub names: NameStyle,
@@ -687,7 +500,7 @@ impl Default for Opts {
             weight_alloc: 24,
             lane_only: Vec::new(),
             jir_dump_conflicts: None,
-            str_repr: StrRepr::Utf16,
+            str_repr: StrRepr::Bytes,
             profile: None,
         }
     }
@@ -697,6 +510,14 @@ impl Opts {
     /// Whether whole-program optimization is enabled.
     pub const fn is_optimized(&self) -> bool {
         matches!(self.optimizer, OptimizerMode::On)
+    }
+
+    /// Whether a rendered source file is inside the configured workspace.
+    pub fn is_workspace_source(&self, file: &str) -> bool {
+        let Some(root) = &self.workspace_root else {
+            return false;
+        };
+        is_source_within(root, Path::new(file))
     }
 
     /// Whether per-item lane telemetry should be collected and written.
@@ -737,30 +558,12 @@ impl Opts {
     }
 }
 
-static OPTS: OnceLock<Opts> = OnceLock::new();
-
-/// Installs the options this compilation runs with. The first call wins; later ones are ignored.
-///
-/// The backend parses them out of `-Cllvm-args`; `jsc-link` reads them back off the manifest the
-/// backend wrote, which is what keeps one parse per compilation rather than two.
-pub fn set(opts: Opts) {
-    let _ = OPTS.set(opts);
+/// Whether a rendered source file is inside `opts.workspace_root`.
+pub fn is_workspace_source(opts: &Opts, file: &str) -> bool {
+    opts.is_workspace_source(file)
 }
 
-/// The options this compilation runs with.
-pub fn get() -> &'static Opts {
-    OPTS.get_or_init(Opts::default)
-}
-
-/// Whether a rendered source file is inside the configured workspace.
-pub fn is_workspace_source(file: &str) -> bool {
-    let Some(root) = &get().workspace_root else {
-        return false;
-    };
-    is_source_within(root, Path::new(file))
-}
-
-fn is_source_within(root: &Path, file: &Path) -> bool {
+pub fn is_source_within(root: &Path, file: &Path) -> bool {
     let root = lexical_path(root);
     let file = lexical_path(file);
     if root.as_os_str().is_empty() {
@@ -836,7 +639,7 @@ fn apply_profiles(args: &[String], opts: &mut Opts, dcx: &dyn Diagnostics) {
             continue;
         }
         match value.and_then(Profile::parse) {
-            Some(profile) => profile.apply(opts),
+            Some(profile) => apply_profile(profile, opts),
             None => bad_value(
                 dcx,
                 key,
@@ -1236,6 +1039,9 @@ mod tests {
     fn default_options_match_the_cleaned_contract() {
         let opts = opts_of("");
 
+        assert_eq!(StrRepr::default(), StrRepr::Bytes);
+        assert_eq!(Opts::default().str_repr, StrRepr::Bytes);
+        assert_eq!(opts.str_repr, StrRepr::Bytes);
         assert_eq!(opts.ecma_target, EcmaTarget::Latest);
         assert_eq!(opts.optimizer, OptimizerMode::Off);
         assert!(!opts.is_optimized());
@@ -1353,7 +1159,7 @@ mod tests {
         assert_eq!(dev.optimizer, OptimizerMode::Off);
         assert!(!dev.is_optimized());
         assert_eq!(dev.ecma_target, EcmaTarget::Latest);
-        assert_eq!(dev.str_repr, StrRepr::Utf16);
+        assert_eq!(dev.str_repr, StrRepr::Bytes);
         assert_eq!(dev.minify, MinifyMode::Off);
 
         // `release` and legacy `release-balanced` both alias `ReleaseSpeed`.
@@ -1394,11 +1200,14 @@ mod tests {
     }
 
     #[test]
-    fn release_profiles_default_to_byte_strings_while_overrides_keep_utf16() {
-        assert_eq!(opts_of("").str_repr, StrRepr::Utf16);
-        assert_eq!(opts_of("js-lane=jir").str_repr, StrRepr::Utf16);
+    fn all_profiles_default_to_byte_strings_while_overrides_keep_utf16() {
+        assert_eq!(opts_of("").str_repr, StrRepr::Bytes);
+        assert_eq!(opts_of("js-lane=jir").str_repr, StrRepr::Bytes);
+        assert_eq!(opts_of("js-str=utf16").str_repr, StrRepr::Utf16);
+        assert_eq!(opts_of("js-str=bytes").str_repr, StrRepr::Bytes);
 
         for profile in [
+            "dev",
             "release",
             "release-speed",
             "release-balanced",
@@ -1500,7 +1309,7 @@ mod tests {
         assert_eq!(opts.optimizer, OptimizerMode::Off);
         assert_eq!(opts.minify, MinifyMode::Off);
         assert_eq!(opts.ecma_target, EcmaTarget::Latest);
-        assert_eq!(opts.str_repr, StrRepr::Utf16);
+        assert_eq!(opts.str_repr, StrRepr::Bytes);
     }
 
     #[test]
@@ -1587,6 +1396,18 @@ mod tests {
     #[test]
     fn workspace_sources_are_compared_after_lexical_normalization() {
         let root = Path::new("examples/optimizer-tests/workspace");
+        let opts = Opts {
+            workspace_root: Some(root.to_path_buf()),
+            ..Opts::default()
+        };
+
+        assert!(opts.is_workspace_source("./examples/optimizer-tests/workspace/diagnostics.rs"));
+        assert!(is_workspace_source(
+            &opts,
+            "examples/optimizer-tests/workspace/nested/../diagnostics.rs"
+        ));
+        assert!(!opts.is_workspace_source("examples/optimizer-tests/workspace/../dependency.rs"));
+        assert!(!Opts::default().is_workspace_source("examples/optimizer-tests/workspace/a.rs"));
 
         assert!(is_source_within(
             root,

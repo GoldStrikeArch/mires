@@ -1,8 +1,8 @@
 //! A small JavaScript AST and pretty printer.
 //!
-//! The module uses only `std` plus the backend's small [`crate::opts::EcmaTarget`] value. Build an
-//! [`Expr`]/[`Stmt`] tree with the convenience constructors in this module and render it with
-//! [`program_to_string`].
+//! The module uses only `std` plus the backend's small [`crate::opts::EcmaTarget`] and
+//! [`crate::opts::StrRepr`] values. Build an [`Expr`]/[`Stmt`] tree with the convenience
+//! constructors in this module and render it with [`program_to_string`].
 //!
 //! The printer indents with two spaces and puts every statement on its own line, because the
 //! spike output is read by humans. Parenthesization is driven by a precedence table and errs

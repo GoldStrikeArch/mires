@@ -406,12 +406,13 @@ pub(crate) fn run(
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     live: &BTreeSet<JsName>,
 ) -> usize {
-    run_checked(table, funcs, live).modified
+    run_checked(table, funcs, live, &[]).modified
 }
 
 /// Whole-program scope and monotone throw-reachability solver for `prune_invoke`.
 struct ThrowAnalysis<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
+    extra_roots: &'a [String],
     interns_map: BTreeMap<JsName, &'a Interns>,
     ok_funcs: BTreeSet<JsName>,
     by_item: BTreeMap<ItemId, BTreeSet<JsName>>,
@@ -432,6 +433,7 @@ impl<'a> ThrowAnalysis<'a> {
         table: &'a BTreeMap<JsName, LinkItem>,
         funcs: &BTreeMap<JsName, Result<Func, Decline>>,
         live: &BTreeSet<JsName>,
+        extra_roots: &'a [String],
     ) -> Self {
         let interns_map: BTreeMap<JsName, &'a Interns> = table
             .iter()
@@ -447,7 +449,6 @@ impl<'a> ThrowAnalysis<'a> {
         let mut by_item: BTreeMap<ItemId, BTreeSet<JsName>> = BTreeMap::new();
         let mut scan = RefScan::default();
         let mut external_fn_ptr = false;
-        let extra_roots = &crate::opts::get().roots;
 
         for (name, res) in funcs.iter() {
             let Ok(func) = res else { continue };
@@ -589,6 +590,7 @@ impl<'a> ThrowAnalysis<'a> {
 
         Self {
             table,
+            extra_roots,
             interns_map,
             ok_funcs,
             by_item,
@@ -983,6 +985,7 @@ impl<'a> ThrowAnalysis<'a> {
                             self.table,
                             funcs,
                             live,
+                            self.extra_roots,
                         )
                         .is_ok()
                 },
@@ -1013,8 +1016,9 @@ pub(crate) fn run_checked(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
     live: &BTreeSet<JsName>,
+    extra_roots: &[String],
 ) -> PruneInvokeStats {
-    let analysis = ThrowAnalysis::collect_program_scope(table, funcs, live);
+    let analysis = ThrowAnalysis::collect_program_scope(table, funcs, live, extra_roots);
     let may_throw = analysis.solve_may_throw(funcs);
     analysis.commit_verified_prunes(funcs, live, &may_throw)
 }
@@ -2546,7 +2550,7 @@ mod tests {
         funcs.insert(JsName::new("caller".to_owned()), Ok(caller));
 
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
-        let stats = run_checked(&table, &mut funcs, &live);
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(stats.modified, 0);
         assert!(funcs[&JsName::new("caller".to_owned())]
             .as_ref()
@@ -2588,7 +2592,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             assert_eq!(
                 stats.modified, 0,
                 "non-sysroot Callee::Runtime `{sym}` must not be pruned"
@@ -2634,7 +2638,7 @@ mod tests {
         funcs.insert(JsName::new("caller".to_owned()), Ok(caller));
 
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
-        let stats = run_checked(&table, &mut funcs, &live);
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(stats.modified, 0);
         assert!(funcs[&JsName::new("caller".to_owned())]
             .as_ref()
@@ -2716,7 +2720,7 @@ mod tests {
         funcs.insert(JsName::new("caller".to_owned()), Ok(caller));
 
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
-        let stats = run_checked(&table, &mut funcs, &live);
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(stats.modified, 0);
         assert!(funcs[&JsName::new("caller".to_owned())]
             .as_ref()
@@ -2808,6 +2812,7 @@ mod tests {
                     &table,
                     &funcs,
                     &live,
+                    &[],
                 )
                 .is_err(),
                 "false ProtectedOpCannotThrow for user_rust_begin_unwind must fail"
@@ -2825,6 +2830,7 @@ mod tests {
                     &table,
                     &funcs,
                     &live,
+                    &[],
                 )
                 .is_err(),
                 "false NoopUnwindChain with real DropGlue::Direct must fail"
@@ -2876,6 +2882,7 @@ mod tests {
                     &table,
                     &funcs,
                     &live,
+                    &[],
                 )
                 .is_err(),
                 "false ProtectedOpCannotThrow for non-sysroot clone must fail"
@@ -2955,7 +2962,7 @@ mod tests {
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
 
             let _fault = witness::ScopedWitnessFault::new("prune-invoke");
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             assert_eq!(stats.modified, 0, "fault injection must roll back");
             assert!(stats.witnesses_failed > 0);
             assert_eq!(stats.witnesses_recorded, 0);
@@ -3051,7 +3058,7 @@ mod tests {
         funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
-        let stats = run_checked(&table, &mut funcs, &live);
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(stats.modified, 0, "RawParts must not bypass callee check");
         assert!(funcs[&JsName::new("caller".to_owned())]
             .as_ref()
@@ -3068,6 +3075,7 @@ mod tests {
                 &table,
                 &funcs,
                 &live,
+                &[],
             )
             .is_err(),
             "witness must reject RawParts with non-sysroot callee"
@@ -3291,7 +3299,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             assert_eq!(
                 stats.modified, 0,
                 "ConstTree::Global::Function must block indirect prune"
@@ -3307,6 +3315,7 @@ mod tests {
                     &table,
                     &funcs,
                     &live,
+                    &[],
                 )
                 .is_err(),
                 "witness must reject indirect prune when scan.named throws"
@@ -3431,7 +3440,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             assert_eq!(
                 stats.modified, 0,
                 "external fn ptr from non-sysroot runtime must block indirect prune"
@@ -3447,6 +3456,7 @@ mod tests {
                     &table,
                     &funcs,
                     &live,
+                    &[],
                 )
                 .is_err(),
                 "witness must reject indirect prune when external runtime fn returns fn ptr"
@@ -3646,7 +3656,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             assert_eq!(stats.modified, 0);
             for bb in [b0, b1, b2] {
                 assert!(
@@ -3660,6 +3670,7 @@ mod tests {
                         &table,
                         &funcs,
                         &live,
+                        &[],
                     )
                     .is_err(),
                     "witness must reject throwing intrinsic/marker at bb{}",
@@ -3766,7 +3777,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             assert_eq!(stats.modified, 1);
             assert_eq!(stats.witnesses_recorded, 1);
             assert_eq!(stats.witnesses_failed, 0);
@@ -3878,7 +3889,7 @@ mod tests {
                 funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
                 let live: BTreeSet<JsName> = table.keys().cloned().collect();
-                let stats = run_checked(&table, &mut funcs, &live);
+                let stats = run_checked(&table, &mut funcs, &live, &[]);
                 let updated = funcs[&JsName::new("caller".to_owned())].as_ref().unwrap();
                 if provider == AllocatorProvider::Default {
                     assert_eq!(
@@ -3909,6 +3920,7 @@ mod tests {
                             &table,
                             &funcs,
                             &live,
+                            &[],
                         )
                         .is_err(),
                         "forged ProtectedOpCannotThrow with {provider:?} must fail witness check"
@@ -4020,7 +4032,7 @@ mod tests {
         funcs.insert(JsName::new("caller".to_owned()), Ok(caller));
 
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
-        let stats = run_checked(&table, &mut funcs, &live);
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(stats.modified, 1);
         assert_eq!(stats.witnesses_recorded, 1);
         assert_eq!(stats.witnesses_failed, 0);
@@ -4121,7 +4133,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             let updated = funcs[&JsName::new("caller".to_owned())].as_ref().unwrap();
             if should_prune {
                 assert_eq!(stats.modified, 1, "map marker `{marker}` must prune");
@@ -4144,6 +4156,7 @@ mod tests {
                     &table,
                     &funcs,
                     &live,
+                    &[],
                 )
                 .is_err());
             }
@@ -4229,7 +4242,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             let updated = funcs[&JsName::new("caller".to_owned())].as_ref().unwrap();
             if should_prune {
                 assert_eq!(
@@ -4255,6 +4268,7 @@ mod tests {
                     &table,
                     &funcs,
                     &live,
+                    &[],
                 )
                 .is_err());
             }
@@ -4597,7 +4611,7 @@ mod tests {
         funcs.insert(JsName::new("caller".to_owned()), Ok(caller));
 
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
-        let stats = run_checked(&table, &mut funcs, &live);
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(stats.modified, 1, "branching pure cleanup DAG must prune");
         assert_eq!(stats.witnesses_failed, 0, "witness must accept pruned DAG");
         assert!(!funcs[&JsName::new("caller".to_owned())]
@@ -4866,7 +4880,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             assert_eq!(
                 stats.modified, 0,
                 "unsafe cleanup DAG {case:?} must NOT prune"
@@ -4888,6 +4902,7 @@ mod tests {
                     &table,
                     &funcs,
                     &live,
+                    &[],
                 )
                 .is_err(),
                 "witness must reject forged NoopUnwindChain for {case:?}"
@@ -4956,7 +4971,7 @@ mod tests {
             funcs.insert(JsName::new("caller".to_owned()), Ok(caller));
 
             let live: BTreeSet<JsName> = table.keys().cloned().collect();
-            let stats = run_checked(&table, &mut funcs, &live);
+            let stats = run_checked(&table, &mut funcs, &live, &[]);
             assert_eq!(
                 stats.modified, 1,
                 "monomorphic TypedArray helper `{sym}` must prune"
@@ -5035,7 +5050,7 @@ mod tests {
         funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
 
         let live: BTreeSet<JsName> = table.keys().cloned().collect();
-        let stats = run_checked(&table, &mut funcs, &live);
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
         assert_eq!(
             stats.modified, 0,
             "PanicImpl reaching js_panic_error throws a catchable Rust panic and must not prune"
@@ -5054,6 +5069,7 @@ mod tests {
                 &table,
                 &funcs,
                 &live,
+                &[],
             )
             .is_err(),
             "forged prune over catchable PanicImpl must fail witness check"

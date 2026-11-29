@@ -6,12 +6,12 @@ use std::{
 
 use rcgjs_object::{
     artifact::{self, ArtifactManifest, EntryRole},
-    opts::{Modules as ModuleFormat, OptimizerMode, OptimizerPass, Profile, RuntimeMode},
+    opts::{OptimizerMode, OptimizerPass},
 };
 
 use crate::{
-    shimcheck::SHIM_MODULE_ARG, BuildError, Chunk, Chunking, CompileOptions, Rerun, Result,
-    Toolchain,
+    shimcheck::SHIM_MODULE_ARG, BuildError, Chunk, Chunking, CompileOptions, ModuleFormat, Profile,
+    Rerun, Result, RuntimeMode, Toolchain,
 };
 
 /// File name of the default [`output_name`](BuildConfig::output_name) inside

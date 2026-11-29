@@ -241,7 +241,7 @@ fn codegen_jir_fn<'tcx>(cx: &CguCx<'tcx>, instance: rustc_middle::ty::Instance<'
     let decl = jsast::function(name.as_str(), Vec::new(), Vec::new());
     JsItem::new(name, ItemKind::Fn, decl, zombies, linkage, debug_path)
         .with_extra_refs(refs)
-        .with_source(loc, names)
+        .with_source(loc, names, crate::opts::get().source_map)
         .with_dts(dts)
         .with_jir(jir)
 }
@@ -267,7 +267,7 @@ fn codegen_jir_static<'tcx>(cx: &CguCx<'tcx>, def_id: rustc_hir::def_id::DefId) 
     let decl = jsast::let_(name.as_str(), jsast::undefined());
     JsItem::new(name, ItemKind::Static, decl, zombies, linkage, debug_path)
         .with_extra_refs(refs)
-        .with_source(loc, names)
+        .with_source(loc, names, crate::opts::get().source_map)
         .with_jir(jir)
 }
 

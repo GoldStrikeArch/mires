@@ -145,7 +145,6 @@ fn build_cfg(
                                 edge: Some((block.id, target)),
                             },
                             term: Term::Goto(BlockId(target.0)),
-                            unwind: None,
                         });
                         split_of.insert(target, id);
                         id
@@ -199,7 +198,6 @@ fn build_cfg(
                                 edge: Some((block.id, *target)),
                             },
                             term: Term::Goto(BlockId(target.0)),
-                            unwind: None,
                         });
                         targets.push(id);
                     } else {
@@ -226,7 +224,6 @@ fn build_cfg(
                 edge,
             },
             term,
-            unwind: None,
         });
     }
     blocks.extend(splits);

@@ -100,7 +100,8 @@ impl Pinned {
     /// is taken from the first line that carries its key. Anything after a `#`
     /// is a comment.
     fn parse(manifest: &str) -> Self {
-        let mut channel = None;
+        let channel = mires_config::parse_toolchain_channel(manifest)
+            .unwrap_or_else(|| DEFAULT_CHANNEL.to_owned());
         let mut profile = None;
         let mut components = Vec::new();
         // Set while a `components` array is still open, so the entries of a
@@ -119,7 +120,6 @@ impl Pinned {
             };
             let value = value.trim();
             match key.trim() {
-                "channel" => channel = channel.or_else(|| unquote(value)),
                 "profile" => profile = profile.or_else(|| unquote(value)),
                 "components" if components.is_empty() => {
                     open = !value.contains(']');
@@ -130,7 +130,7 @@ impl Pinned {
         }
 
         Self {
-            channel: channel.unwrap_or_else(|| DEFAULT_CHANNEL.to_owned()),
+            channel,
             components,
             profile,
         }

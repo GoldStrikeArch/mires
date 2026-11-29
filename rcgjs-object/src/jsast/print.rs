@@ -9,7 +9,7 @@ use super::ast::{
     PREC_ASSIGN, PREC_CALL, PREC_COND, PREC_UNARY,
 };
 use super::build::{is_plain_ident, lower_logical_assignment};
-use crate::opts::EcmaTarget;
+use crate::opts::{EcmaTarget, StrRepr};
 
 /// How much whitespace the printer spends.
 ///
@@ -50,8 +50,18 @@ pub fn program_to_string_styled_for_target(
     style: Style,
     target: EcmaTarget,
 ) -> String {
-    let mut printer = Printer::new(style, target);
-    print_program(&mut printer, items);
+    program_to_string_with_str_repr(items, style, target, StrRepr::Bytes)
+}
+
+/// Renders a program in the requested style, JavaScript syntax target, and string representation.
+pub fn program_to_string_with_str_repr(
+    stmts: &[Stmt],
+    style: Style,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+) -> String {
+    let mut printer = Printer::new(style, target, str_repr);
+    print_program(&mut printer, stmts);
     printer.out
 }
 
@@ -94,7 +104,31 @@ pub fn program_to_string_mapped_styled_for_target(
     style: Style,
     target: EcmaTarget,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, style, target)
+    render_mapped(items, names, at, style, target, StrRepr::Bytes)
+}
+
+/// Renders a mapped program in the requested style, JavaScript syntax target, and string
+/// representation.
+pub fn program_to_string_mapped_with_str_repr(
+    stmts: &[Stmt],
+    style: Style,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+) -> (String, Vec<Mapping>) {
+    render_mapped(stmts, BTreeMap::new(), None, style, target, str_repr)
+}
+
+/// Renders a mapped program with explicit source-map names, starting location, style, syntax target,
+/// and string representation.
+pub fn program_to_string_mapped_for(
+    items: &[Stmt],
+    names: BTreeMap<String, String>,
+    at: Option<Loc>,
+    style: Style,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+) -> (String, Vec<Mapping>) {
+    render_mapped(items, names, at, style, target, str_repr)
 }
 
 /// Renders a mapped program from statement references without cloning the statements.
@@ -105,7 +139,20 @@ pub fn program_refs_to_string_mapped_styled_for_target(
     style: Style,
     target: EcmaTarget,
 ) -> (String, Vec<Mapping>) {
-    render_mapped(items, names, at, style, target)
+    render_mapped(items, names, at, style, target, StrRepr::Bytes)
+}
+
+/// Renders a mapped program from statement references with explicit style, syntax target, and
+/// string representation without cloning the statements.
+pub fn program_refs_to_string_mapped_for(
+    items: &[&Stmt],
+    names: BTreeMap<String, String>,
+    at: Option<Loc>,
+    style: Style,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+) -> (String, Vec<Mapping>) {
+    render_mapped(items, names, at, style, target, str_repr)
 }
 
 fn render_mapped<S: Borrow<Stmt>>(
@@ -114,8 +161,9 @@ fn render_mapped<S: Borrow<Stmt>>(
     at: Option<Loc>,
     style: Style,
     target: EcmaTarget,
+    str_repr: StrRepr,
 ) -> (String, Vec<Mapping>) {
-    let mut printer = Printer::new(style, target);
+    let mut printer = Printer::new(style, target, str_repr);
     printer.maps = Some(MapState {
         names,
         pending: at,
@@ -177,7 +225,7 @@ pub fn stmt_to_string_styled(stmt: &Stmt, style: Style) -> String {
 
 /// Renders a statement in the requested style and JavaScript syntax target.
 pub fn stmt_to_string_styled_for_target(stmt: &Stmt, style: Style, target: EcmaTarget) -> String {
-    let mut printer = Printer::new(style, target);
+    let mut printer = Printer::new(style, target, StrRepr::Bytes);
     printer.stmt(stmt);
     printer.out
 }
@@ -194,7 +242,7 @@ pub fn expr_to_string_styled(expr: &Expr, style: Style) -> String {
 
 /// Renders an expression in the requested style and JavaScript syntax target.
 pub fn expr_to_string_styled_for_target(expr: &Expr, style: Style, target: EcmaTarget) -> String {
-    let mut printer = Printer::new(style, target);
+    let mut printer = Printer::new(style, target, StrRepr::Bytes);
     printer.expr(expr, 0);
     printer.out
 }
@@ -227,16 +275,18 @@ struct Printer {
     maps: Option<MapState>,
     style: Style,
     target: EcmaTarget,
+    str_repr: StrRepr,
 }
 
 impl Printer {
-    fn new(style: Style, target: EcmaTarget) -> Self {
+    fn new(style: Style, target: EcmaTarget, str_repr: StrRepr) -> Self {
         Printer {
             out: String::new(),
             indent: 0,
             maps: None,
             style,
             target,
+            str_repr,
         }
     }
 
@@ -392,7 +442,7 @@ impl Printer {
             Expr::Num(n) => write_number(&mut self.out, *n),
             Expr::RawNum(s) => self.out.push_str(s),
             Expr::BigInt(digits) => self.bigint_expr(digits),
-            Expr::Str(s) => write_js_string(&mut self.out, s),
+            Expr::Str(s) => write_js_string(&mut self.out, s, self.str_repr),
             // `!0`/`!1` are the shortest spellings of the booleans, and `void 0` of `undefined`,
             // which is also how this backend spells unit and every zero sized type.
             Expr::Bool(b) => self.out.push_str(match (self.compact(), b) {
@@ -448,7 +498,7 @@ impl Printer {
     fn bigint_expr(&mut self, digits: &str) {
         if self.target == EcmaTarget::Es2018 {
             self.out.push_str("BigInt(");
-            write_js_string(&mut self.out, digits);
+            write_js_string(&mut self.out, digits, self.str_repr);
             self.out.push(')');
         } else {
             self.out.push_str(digits);
@@ -463,7 +513,7 @@ impl Printer {
             self.out.push_str(name);
         } else {
             self.out.push('[');
-            write_js_string(&mut self.out, name);
+            write_js_string(&mut self.out, name, self.str_repr);
             self.out.push(']');
         }
     }
@@ -543,7 +593,7 @@ impl Printer {
             } else if is_plain_ident(key) {
                 self.out.push_str(key);
             } else {
-                write_js_string(&mut self.out, key);
+                write_js_string(&mut self.out, key, self.str_repr);
             }
             self.spaced(":");
             self.expr(value, PREC_ASSIGN);
@@ -919,7 +969,7 @@ impl Printer {
         if !self.compact() {
             self.out.push(' ');
         }
-        write_js_string(&mut self.out, source);
+        write_js_string(&mut self.out, source, self.str_repr);
         self.end_stmt();
     }
 
@@ -1158,11 +1208,11 @@ fn write_number(out: &mut String, n: f64) {
 }
 
 /// Writes a string as a double quoted JavaScript literal.
-fn write_js_string(out: &mut String, s: &str) {
+fn write_js_string(out: &mut String, s: &str, str_repr: StrRepr) {
     // Under `js-str=bytes` a Rust `str` literal is a byte string, every unit below U+0100; its
     // non-ASCII units are written `\xNN`, which is the same JavaScript value as the raw
     // character, so the escape is harmless for every other string the program spells.
-    let bytes = crate::opts::get().str_repr == crate::opts::StrRepr::Bytes;
+    let bytes = str_repr == StrRepr::Bytes;
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -1193,4 +1243,49 @@ fn write_js_string(out: &mut String, s: &str) {
 
 fn hex_digit(value: u32) -> char {
     char::from_digit(value, 16).unwrap_or('0')
+}
+
+#[cfg(test)]
+mod str_repr_tests {
+    use super::*;
+    use crate::jsast;
+
+    #[test]
+    fn explicit_str_repr_controls_latin1_escaping() {
+        let stmts = [jsast::let_("s", jsast::string("caf\u{e9} \u{1f600}"))];
+        assert_eq!(
+            program_to_string_with_str_repr(
+                &stmts,
+                Style::Readable,
+                EcmaTarget::Latest,
+                StrRepr::Bytes,
+            ),
+            "let s = \"caf\\xe9 \u{1f600}\";\n"
+        );
+        assert_eq!(
+            program_to_string_with_str_repr(
+                &stmts,
+                Style::Readable,
+                EcmaTarget::Latest,
+                StrRepr::Utf16,
+            ),
+            "let s = \"caf\u{e9} \u{1f600}\";\n"
+        );
+
+        let (mapped_bytes, _) = program_to_string_mapped_with_str_repr(
+            &stmts,
+            Style::Compact,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+        );
+        assert_eq!(mapped_bytes, "let s=\"caf\\xe9 \u{1f600}\";\n");
+
+        let (mapped_utf16, _) = program_to_string_mapped_with_str_repr(
+            &stmts,
+            Style::Compact,
+            EcmaTarget::Es2018,
+            StrRepr::Utf16,
+        );
+        assert_eq!(mapped_utf16, "let s=\"caf\u{e9} \u{1f600}\";\n");
+    }
 }

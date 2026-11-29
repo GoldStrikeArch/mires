@@ -240,45 +240,34 @@ fn try_lower_ascii_switch_to_lut(
             }
         }
     }
-    if !pending_tests.is_empty() || arms.is_empty() || arms.len() > 2 {
+    if !pending_tests.is_empty() {
         return None;
     }
 
-    let (match_tests, mut match_body, mut default_body) = match arms.len() {
-        1 => {
-            let (is_def, tests, body) = arms.pop().unwrap();
-            if is_def {
-                return None;
-            }
-            (tests, body, Vec::new())
-        }
-        2 => {
-            let arm1 = arms.pop().unwrap();
-            let arm0 = arms.pop().unwrap();
-            match (arm0.0, arm1.0) {
-                (false, true) => {
-                    // Matching arm comes before `default:`: ensure it CANNOT fall through!
-                    let exits = matches!(arm0.2.last(), Some(Stmt::Break(None)))
-                        || stmts_definitely_exit(&arm0.2);
-                    if !exits {
-                        return None;
-                    }
-                    (arm0.1, arm0.2, arm1.2)
+    let mut arms_iter = arms.into_iter();
+    let (match_tests, mut match_body, mut default_body) =
+        match (arms_iter.next(), arms_iter.next(), arms_iter.next()) {
+            (Some((false, tests, body)), None, None) => (tests, body, Vec::new()),
+            (Some((false, tests, body)), Some((true, _, def_body)), None) => {
+                // Matching arm comes before `default:`: ensure it CANNOT fall through!
+                let exits =
+                    matches!(body.last(), Some(Stmt::Break(None))) || stmts_definitely_exit(&body);
+                if !exits {
+                    return None;
                 }
-                (true, false) => {
-                    // `default:` comes before matching arm: ensure `default:` CANNOT fall through!
-                    let exits = matches!(arm0.2.last(), Some(Stmt::Break(None)))
-                        || stmts_definitely_exit(&arm0.2);
-                    if !exits {
-                        return None;
-                    }
-                    (arm1.1, arm1.2, arm0.2)
-                }
-                _ => return None,
+                (tests, body, def_body)
             }
-        }
-        _ => return None,
-    };
+            (Some((true, _, def_body)), Some((false, tests, body)), None) => {
+                // `default:` comes before matching arm: ensure `default:` CANNOT fall through!
+                let exits = matches!(def_body.last(), Some(Stmt::Break(None)))
+                    || stmts_definitely_exit(&def_body);
+                if !exits {
+                    return None;
+                }
+                (tests, body, def_body)
+            }
+            _ => return None,
+        };
 
     // Every case label must be an exact byte in `0..=255`, with `>= 6` distinct bytes.
     let mut bytes: Vec<u8> = Vec::with_capacity(match_tests.len());
@@ -418,13 +407,7 @@ fn lower_lut_stmts(stmts: &mut [Stmt], env: &mut NumEnv) {
                 let mut written = HashSet::new();
                 collect_written_idents_stmt(inner, &mut written);
                 let mut ie = env.clone();
-                let mut tmp = vec![inner.as_ref().clone()];
-                lower_lut_stmts(&mut tmp, &mut ie);
-                if tmp.len() == 1 {
-                    *inner.as_mut() = tmp.pop().unwrap();
-                } else {
-                    *inner.as_mut() = Stmt::Block(tmp);
-                }
+                lower_lut_stmts(std::slice::from_mut(inner.as_mut()), &mut ie);
                 for w in written {
                     env.invalidate(&w);
                 }
@@ -718,11 +701,10 @@ impl VisitMut for ChainedSwitchLowerer {
             // Handle `lbl: if (x === "A") ...` directly while preserving the label `lbl:`.
             let mut tmp = vec![inner.as_ref().clone()];
             self.visit_block_mut(&mut tmp);
-            if tmp.len() == 1 {
-                *inner.as_mut() = tmp.pop().unwrap();
-            } else {
-                *inner.as_mut() = Stmt::Block(tmp);
-            }
+            *inner.as_mut() = match <[Stmt; 1]>::try_from(tmp) {
+                Ok([single]) => single,
+                Err(stmts) => Stmt::Block(stmts),
+            };
             return;
         }
         jsast::walk_stmt_mut(self, stmt);

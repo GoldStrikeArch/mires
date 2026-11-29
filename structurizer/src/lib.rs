@@ -14,12 +14,10 @@
 //!         Block {
 //!             stmts: "x = 1;",
 //!             term: Term::Goto(BlockId(1)),
-//!             unwind: None,
 //!         },
 //!         Block {
 //!             stmts: "y = 2;",
 //!             term: Term::Return,
-//!             unwind: None,
 //!         },
 //!     ],
 //! };
@@ -37,10 +35,6 @@
 //! Blocks not reachable from the entry are dropped. The two payload types are
 //! moved into the result untouched, except that statement payloads are asked
 //! for a [`Payload::cost`] to decide how much code is worth duplicating.
-//!
-//! [`Block::unwind`] is reserved for a later pass that turns unwind edges into
-//! `try`/`catch`. It takes no part here: it is not an edge of the graph and it
-//! does not constrain where a block is placed.
 //!
 //! # Output
 //!

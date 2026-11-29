@@ -126,8 +126,18 @@ fn strings_escape_quotes_backslashes_and_control_characters() {
     assert_eq!(p(string("\u{7f}")), "\"\\x7f\"");
     assert_eq!(p(string("\u{8}\u{b}\u{c}")), "\"\\b\\v\\f\"");
     assert_eq!(p(string("a\u{2028}b\u{2029}c")), "\"a\\u2028b\\u2029c\"");
-    // Printable non-ASCII stays as is, the output is UTF-8.
-    assert_eq!(p(string("caf\u{e9} \u{1f600}")), "\"caf\u{e9} \u{1f600}\"");
+    // Under default `StrRepr::Bytes`, Latin-1 bytes (>= 0x80..=0xFF) escape as `\xNN`, while
+    // non-Latin-1 printable Unicode stays UTF-8; under `StrRepr::Utf16`, both stay UTF-8.
+    assert_eq!(p(string("caf\u{e9} \u{1f600}")), "\"caf\\xe9 \u{1f600}\"");
+    assert_eq!(
+        program_to_string_with_str_repr(
+            &[expr_stmt(string("caf\u{e9} \u{1f600}"))],
+            Style::Readable,
+            crate::opts::EcmaTarget::Latest,
+            crate::opts::StrRepr::Utf16,
+        ),
+        "\"caf\u{e9} \u{1f600}\";\n"
+    );
 }
 
 #[test]
@@ -1125,7 +1135,14 @@ fn generated_columns_are_counted_in_utf16_units() {
         ]),
     ];
     let names = BTreeMap::from([("b".to_string(), "beta".to_string())]);
-    let (text, mappings) = program_to_string_mapped(&program, names, None);
+    let (text, mappings) = program_to_string_mapped_for(
+        &program,
+        names,
+        None,
+        Style::Readable,
+        crate::opts::EcmaTarget::Latest,
+        crate::opts::StrRepr::Utf16,
+    );
     assert_eq!(text, "let a = \"caf\u{e9}\u{1f600}\", b;\n");
 
     // `b` is the 19th UTF-16 unit of the line: the astral emoji before it counts as two, and

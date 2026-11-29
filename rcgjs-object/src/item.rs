@@ -41,6 +41,7 @@ use crate::jir::hash::HashAlgorithm;
 use serde::{Deserialize, Serialize};
 
 use crate::jsast::{self, Loc, Mapping, Stmt};
+use crate::opts::{EcmaTarget, MinifyMode, Opts, StrRepr};
 
 pub use crate::jir::hash::Hash128;
 pub use crate::jir::interns::Interns;
@@ -417,7 +418,12 @@ impl JsItem {
     }
 
     /// Attaches what the source map needs: where the item was declared and what its names mean.
-    pub fn with_source(mut self, loc: Option<Loc>, names: Vec<(String, String)>) -> JsItem {
+    pub fn with_source(
+        mut self,
+        loc: Option<Loc>,
+        names: Vec<(String, String)>,
+        source_map: bool,
+    ) -> JsItem {
         if let Some(loc) = &loc {
             let location = format!("{}:{}:{}", loc.file, loc.line, loc.col + 1);
             for miss in &mut self.optimization.misses {
@@ -426,7 +432,7 @@ impl JsItem {
                 }
             }
         }
-        if crate::opts::get().source_map {
+        if source_map {
             self.loc = loc;
             self.names = names;
         }
@@ -449,33 +455,57 @@ impl JsItem {
     /// value spelled again (`caller location file.rs:19:15` above `{ file: "file.rs", line: 19,
     /// column: 15 }`), so the comment would be pure duplication of the one thing this milestone
     /// exists to stop repeating. `emit-test.sh`'s filter already handles an item with no comment.
-    pub fn to_js_mapped(&self, comments: bool) -> (String, Vec<Mapping>) {
+    pub fn to_js_mapped_for(
+        &self,
+        comments: bool,
+        minify: MinifyMode,
+        target: EcmaTarget,
+        str_repr: StrRepr,
+    ) -> (String, Vec<Mapping>) {
         let comments = comments && self.kind != ItemKind::Const;
         let names: std::collections::BTreeMap<String, String> =
             self.names.iter().cloned().collect();
-        let style = match crate::opts::get().minify.is_enabled() {
+        let style = match minify.is_enabled() {
             true => jsast::Style::Compact,
             false => jsast::Style::Readable,
         };
-        let target = crate::opts::get().ecma_target;
         if comments {
             let header = jsast::comment(self.debug_path.clone());
-            jsast::program_refs_to_string_mapped_styled_for_target(
+            jsast::program_refs_to_string_mapped_for(
                 &[&header, &self.decl],
                 names,
                 self.loc.clone(),
                 style,
                 target,
+                str_repr,
             )
         } else {
-            jsast::program_to_string_mapped_styled_for_target(
+            jsast::program_to_string_mapped_for(
                 std::slice::from_ref(&self.decl),
                 names,
                 self.loc.clone(),
                 style,
                 target,
+                str_repr,
             )
         }
+    }
+
+    /// The item's JavaScript and source map entries, rendered using `opts`.
+    pub fn to_js_mapped(&self, comments: bool, opts: &Opts) -> (String, Vec<Mapping>) {
+        self.to_js_mapped_for(comments, opts.minify, opts.ecma_target, opts.str_repr)
+    }
+
+    /// The item's JavaScript, rendered with readable defaults (`MinifyMode::Off`,
+    /// `EcmaTarget::Latest`, `StrRepr::Bytes`).
+    pub fn to_js(&self, comments: bool) -> String {
+        self.to_js_mapped_for(
+            comments,
+            MinifyMode::Off,
+            EcmaTarget::Latest,
+            StrRepr::Bytes,
+        )
+        .0
     }
 }
 
@@ -546,47 +576,7 @@ pub struct ObjectIdentity {
 /// to agree, because this string is what the link step will hold every object in a program to and
 /// that script is what decides which sysroot a set of options builds against.
 pub fn normalized_emit_args(args: &[String]) -> String {
-    const EMIT_AFFECTING: [&str; 1] = ["js-names"];
-    let mut by_key: BTreeMap<&str, &str> = BTreeMap::new();
-
-    // Profiles are aliases, not independent emit options. Apply every profile first, exactly as
-    // the option parser does, so an explicit option wins wherever it appeared in the argument
-    // list. Unknown profiles remain in the key rather than sharing the default sysroot.
-    for arg in args {
-        let Some(value) = arg.strip_prefix("js-profile=") else {
-            continue;
-        };
-        match crate::opts::Profile::parse(value) {
-            Some(profile) => {
-                for expanded in profile.emit_args() {
-                    let (key, value) = expanded
-                        .split_once('=')
-                        .expect("profile emit arguments are key=value pairs");
-                    by_key.insert(key, value);
-                }
-            }
-            None => {
-                by_key.insert("js-profile", value);
-            }
-        }
-    }
-    for arg in args {
-        let (key, value) = match arg.split_once('=') {
-            Some((key, value)) => (key, value),
-            None => (arg.as_str(), ""),
-        };
-        if EMIT_AFFECTING.contains(&key) {
-            by_key.insert(key, value);
-        }
-    }
-    by_key
-        .into_iter()
-        .map(|(key, value)| match value.is_empty() {
-            true => key.to_owned(),
-            false => format!("{key}={value}"),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    mires_config::normalized_emit_args(args)
 }
 
 /// An item read back out of an object file: the same shape as a [`JsItem`], with the declaration
@@ -680,9 +670,9 @@ impl LinkJir {
         self.linked_interns = Some(interns);
     }
 
-    /// Inflates, decodes and verifies the body and origins. Returns whether a body was decoded:
-    /// `Ok(false)` for an item that has none. Idempotent.
-    pub fn decode(&mut self) -> Result<bool, String> {
+    /// Inflates, decodes and verifies the body and origins for `str_repr`. Returns whether a body
+    /// was decoded: `Ok(false)` for an item that has none. Idempotent.
+    pub fn decode_for(&mut self, str_repr: StrRepr) -> Result<bool, String> {
         if self.body.is_some() {
             return Ok(true);
         }
@@ -691,7 +681,7 @@ impl LinkJir {
         };
         match object.decode_verified(summary) {
             Ok(Some((mut body, origins))) => {
-                if crate::opts::get().str_repr != crate::opts::StrRepr::Bytes {
+                if str_repr != StrRepr::Bytes {
                     body.forget_str_calls();
                 }
                 self.body = Some(body);
@@ -701,6 +691,12 @@ impl LinkJir {
             Ok(None) => Ok(false),
             Err(err) => Err(err.to_string()),
         }
+    }
+
+    /// Inflates, decodes and verifies the body and origins using [`StrRepr::Bytes`]. Returns
+    /// whether a body was decoded: `Ok(false)` for an item that has none. Idempotent.
+    pub fn decode(&mut self) -> Result<bool, String> {
+        self.decode_for(StrRepr::Bytes)
     }
 }
 
@@ -836,7 +832,12 @@ pub fn write_object(
     let mut writer = Writer::new(header, prologue, interns);
     let mut baseline = Vec::with_capacity(items.len());
     for item in items {
-        let (js, mappings) = item.to_js_mapped(comments);
+        let (js, mappings) = item.to_js_mapped_for(
+            comments,
+            MinifyMode::Off,
+            EcmaTarget::Latest,
+            StrRepr::Bytes,
+        );
         let deps: Vec<String> = item.refs.iter().map(|r| r.as_str().to_owned()).collect();
         debug_assert!(deps.windows(2).all(|pair| pair[0] < pair[1]));
         let availability = item.jir.availability();
@@ -1299,13 +1300,16 @@ mod tests {
             Linkage::internal(),
             "crate::f".to_owned(),
         );
-        let (with_comment, _) = item.to_js_mapped(true);
+        let opts = Opts::default();
+        let (with_comment, _) = item.to_js_mapped(true, &opts);
         assert_eq!(
             with_comment,
             "// crate::f\nfunction f() {\n  return 1;\n}\n"
         );
-        let (without_comment, _) = item.to_js_mapped(false);
+        let (without_comment, _) = item.to_js_mapped(false, &opts);
         assert_eq!(without_comment, "function f() {\n  return 1;\n}\n");
+        assert_eq!(item.to_js(true), with_comment);
+        assert_eq!(item.to_js(false), without_comment);
     }
 
     #[test]

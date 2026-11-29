@@ -78,6 +78,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::item::{ItemMap, JsItem, LinkItem};
 use crate::jsast::{self, Expr, Stmt};
 use crate::jslex;
+use crate::opts::MinifyMode;
 
 /// Globals the emitted JavaScript reads. A generated name is never one of these.
 ///
@@ -210,9 +211,9 @@ impl<'a> Names<'a> {
 // Pass 1: locals, at codegen time
 // -------------------------------------------------------------------------------------------
 
-/// Renames the locals of every item in a codegen unit. A no-op unless `js-minify` is on.
-pub fn shorten_locals(items: &mut [JsItem]) {
-    if !crate::opts::get().minify.is_enabled() {
+/// Renames the locals of every item in a codegen unit. A no-op unless `minify` is enabled.
+pub fn shorten_locals(items: &mut [JsItem], minify: MinifyMode) {
+    if !minify.is_enabled() {
         return;
     }
     for item in items {
@@ -1188,5 +1189,43 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
             text.contains("let d = 0;\n  let b = 0;\n  let c = 0;"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn shorten_locals_respects_explicit_minify_mode() {
+        let make_item = || {
+            let mut item = JsItem::new(
+                crate::item::JsName::new("f$h0".to_owned()),
+                crate::item::ItemKind::Fn,
+                jsast::function(
+                    "f$h0",
+                    vec!["payload".into()],
+                    vec![jsast::ret(jsast::id("payload"))],
+                ),
+                Vec::new(),
+                crate::item::Linkage::internal(),
+                "crate::f".to_owned(),
+            );
+            item.names = vec![("payload".to_owned(), "payload".to_owned())];
+            item
+        };
+
+        let mut off = [make_item()];
+        shorten_locals(&mut off, MinifyMode::Off);
+        assert_eq!(
+            jsast::stmt_to_string(&off[0].decl),
+            "function f$h0(payload) {\n  return payload;\n}\n"
+        );
+        assert_eq!(off[0].names, [("payload".to_owned(), "payload".to_owned())]);
+
+        for mode in [MinifyMode::Locals, MinifyMode::All] {
+            let mut on = [make_item()];
+            shorten_locals(&mut on, mode);
+            assert_eq!(
+                jsast::stmt_to_string(&on[0].decl),
+                "function f$h0(a) {\n  return a;\n}\n"
+            );
+            assert_eq!(on[0].names, [("a".to_owned(), "payload".to_owned())]);
+        }
     }
 }

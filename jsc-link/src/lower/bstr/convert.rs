@@ -15,6 +15,7 @@ use crate::jir::types::{
     TypeDescriptor, TypeId, TypeKind, TypeTable, VariantDescriptor,
 };
 use crate::jsast::{self, Expr, Stmt};
+use crate::opts::Opts;
 
 use super::super::js::value;
 use super::{host_in_for, host_out_for, is_str_pointer, StrHostMode};
@@ -1645,7 +1646,12 @@ pub fn host_convert_carrier_for(
     }
 }
 
+#[cfg(test)]
 pub(super) fn make_link_item(name: JsName, decl: Stmt) -> LinkItem {
+    make_link_item_for(name, decl, &Opts::default())
+}
+
+fn make_link_item_for(name: JsName, decl: Stmt, opts: &Opts) -> LinkItem {
     let mut refs = BTreeSet::new();
     jsast::visit_free_idents(&decl, &mut |ident| {
         if ident != name.as_str() {
@@ -1668,8 +1674,8 @@ pub(super) fn make_link_item(name: JsName, decl: Stmt) -> LinkItem {
         allocator_provider: Default::default(),
         jir: Default::default(),
     };
-    crate::minify::shorten_locals(std::slice::from_mut(&mut js_item));
-    let (js, mappings) = js_item.to_js_mapped(crate::opts::get().comments);
+    crate::minify::shorten_locals(std::slice::from_mut(&mut js_item), opts.minify);
+    let (js, mappings) = js_item.to_js_mapped(opts.comments, opts);
     LinkItem {
         name,
         kind: ItemKind::Fn,
@@ -1696,6 +1702,7 @@ pub fn synthesize_converters_for(
     reachable: &mut Vec<JsName>,
     native_vec: bool,
     mode: StrHostMode,
+    opts: &Opts,
 ) {
     let prefix = match mode {
         StrHostMode::Bytes => "$bstr$",
@@ -1771,7 +1778,7 @@ pub fn synthesize_converters_for(
                         continue;
                     }
                     if let Ok(decl) = cx.build_decl(&cur_name, cur_target, cur_dir) {
-                        let item = make_link_item(cur_name.clone(), decl);
+                        let item = make_link_item_for(cur_name.clone(), decl, opts);
                         synthesized.push((cur_name, item));
                     }
                 }

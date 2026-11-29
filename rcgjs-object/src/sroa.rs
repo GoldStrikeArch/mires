@@ -18,7 +18,7 @@
 //! path, a direct alias of a dominating SSA definition can read that stable compiler slot directly.
 //!
 //! The pass runs on the item's finished declaration, like [`crate::optimizer`], and only when
-//! [`OptimizerPass::Sroa`] is selected.
+//! optimization is enabled.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,25 +26,26 @@ use crate::jsast::{
     self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, ArrowBody, BinOp, Expr, Stmt, Visit,
     VisitMut,
 };
-use crate::opts::{OptimizerMode, OptimizerPass};
+use crate::opts::{EcmaTarget, OptimizerMode, StrRepr};
 
 pub struct Analysis {
     pub decl: Stmt,
     pub changed: bool,
 }
 
-/// Runs the finished-AST rewrite for a JIR-lowered declaration.
+/// Runs the finished-AST rewrite for a JIR-lowered declaration using explicit printing policy.
 ///
 /// JIR structuring can expose a product one layer at a time: splitting an iterator wrapper makes
 /// its inner iterator a new local aggregate. The sysroot producer deliberately keeps the
 /// historical one-round policy; the linker may peel up to eight layers and may
 /// forward compiler-local aliases whose source value is never replaced.
-pub fn analyze_jir(decl: Stmt, mode: OptimizerMode) -> Analysis {
-    if mode == OptimizerMode::Off
-        || !crate::opts::get()
-            .optimizer_passes
-            .contains(OptimizerPass::Sroa)
-    {
+pub fn analyze_jir_for(
+    decl: Stmt,
+    mode: OptimizerMode,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+) -> Analysis {
+    if mode == OptimizerMode::Off {
         return Analysis {
             decl,
             changed: false,
@@ -53,15 +54,18 @@ pub fn analyze_jir(decl: Stmt, mode: OptimizerMode) -> Analysis {
 
     let original = decl;
     let mut rewritten = rewrite_stmt(original.clone());
-    let start_cost = sroa_cost(&rewritten);
+    let start_cost = sroa_cost(&rewritten, target, str_repr);
     let mut best = rewritten.clone();
     let mut best_cost = start_cost;
     for _ in 0..8 {
-        let next = split_locals(forward_stable_aliases(rewritten.clone()), true);
+        let next = split_locals(
+            forward_stable_aliases_for(rewritten.clone(), target, str_repr),
+            true,
+        );
         if next == rewritten {
             break;
         }
-        let next_cost = sroa_cost(&next);
+        let next_cost = sroa_cost(&next, target, str_repr);
         if next_cost.compact < best_cost.compact
             || (next_cost.in_loop == 0
                 && start_cost.in_loop > 0
@@ -81,6 +85,12 @@ pub fn analyze_jir(decl: Stmt, mode: OptimizerMode) -> Analysis {
     }
 }
 
+/// Runs the finished-AST rewrite for a JIR-lowered declaration using default release printing
+/// policy (`EcmaTarget::Es2018`, `StrRepr::Bytes`).
+pub fn analyze_jir(decl: Stmt, mode: OptimizerMode) -> Analysis {
+    analyze_jir_for(decl, mode, EcmaTarget::Es2018, StrRepr::Bytes)
+}
+
 /// Compact size and hot allocation sites for one hypothetical split round.
 ///
 /// The extended JIR splitter can exchange one object literal for several lane writes. Doing that
@@ -93,13 +103,14 @@ struct SroaCost {
     in_loop: u64,
 }
 
-fn sroa_cost(decl: &Stmt) -> SroaCost {
+fn sroa_cost(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> SroaCost {
     let mut measured = decl.clone();
     crate::minify::shorten_locals_for_measurement(&mut measured);
-    let bytes = jsast::program_to_string_styled_for_target(
+    let bytes = jsast::program_to_string_with_str_repr(
         std::slice::from_ref(&measured),
         jsast::Style::Compact,
-        crate::opts::get().ecma_target,
+        target,
+        str_repr,
     )
     .len() as u64;
     SroaCost {
@@ -369,7 +380,12 @@ struct AliasFacts {
 /// its root must be a private literal with only field uses, and its field must never be replaced.
 /// Unknown calls, computed writes, and escaping aliases can mutate fields without a named store
 /// in this body. Nested paths need a separate proof for each intermediate object.
+#[cfg(test)]
 fn forward_stable_aliases(decl: Stmt) -> Stmt {
+    forward_stable_aliases_for(decl, EcmaTarget::Es2018, StrRepr::Bytes)
+}
+
+fn forward_stable_aliases_for(decl: Stmt, target: EcmaTarget, str_repr: StrRepr) -> Stmt {
     const COPY_COMPONENT_MIN_COMPACT_SAVING: u64 = 32;
 
     let Stmt::FunctionDecl { name, params, body } = decl else {
@@ -464,8 +480,9 @@ fn forward_stable_aliases(decl: Stmt) -> Stmt {
     let direct = forwarded.clone();
     forward_copy_components(&locals, &facts, &stable_values, &mut forwarded);
     if forwarded.len() != direct.len() {
-        let direct_cost = alias_compact_cost(&name, &params, &body, &direct);
-        let component_cost = alias_compact_cost(&name, &params, &body, &forwarded);
+        let direct_cost = alias_compact_cost(&name, &params, &body, &direct, target, str_repr);
+        let component_cost =
+            alias_compact_cost(&name, &params, &body, &forwarded, target, str_repr);
         // Small raw substitutions can grow once the complete artifact is compressed.
         if direct_cost < component_cost.saturating_add(COPY_COMPONENT_MIN_COMPACT_SAVING) {
             forwarded = direct;
@@ -487,12 +504,18 @@ fn alias_compact_cost(
     params: &[String],
     body: &[Stmt],
     aliases: &BTreeMap<String, FixedPath>,
+    target: EcmaTarget,
+    str_repr: StrRepr,
 ) -> u64 {
-    sroa_cost(&Stmt::FunctionDecl {
-        name: name.to_owned(),
-        params: params.to_vec(),
-        body: rewrite_alias_stmts(body.to_vec(), aliases),
-    })
+    sroa_cost(
+        &Stmt::FunctionDecl {
+            name: name.to_owned(),
+            params: params.to_vec(),
+            body: rewrite_alias_stmts(body.to_vec(), aliases),
+        },
+        target,
+        str_repr,
+    )
     .compact
 }
 

@@ -105,16 +105,16 @@ pub(crate) fn merge_duplicates(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
     pinned: &BTreeSet<JsName>,
+    opts: &crate::opts::Opts,
     conflicts: &mut Vec<ConflictRecord>,
 ) -> DedupSummary {
-    let opts = crate::opts::get();
     let mut summary = DedupSummary::default();
     if !opts.applies(OptimizerPass::LinkDedup) {
         return summary;
     }
 
     let mut live: BTreeSet<JsName> = reachable.iter().cloned().collect();
-    let mut groups = duplicate_groups(table, &live, pinned);
+    let mut groups = duplicate_groups(table, &live, pinned, &opts.roots);
     if groups.is_empty() {
         return summary;
     }
@@ -148,7 +148,7 @@ pub(crate) fn merge_duplicates(
 
     for _ in 0..MAX_ROUNDS {
         commit(table, &groups, &mut live, &mut summary, conflicts);
-        groups = duplicate_groups(table, &live, pinned);
+        groups = duplicate_groups(table, &live, pinned, &opts.roots);
         if groups.is_empty() {
             break;
         }
@@ -343,6 +343,7 @@ fn duplicate_groups(
     table: &BTreeMap<JsName, LinkItem>,
     live: &BTreeSet<JsName>,
     pinned: &BTreeSet<JsName>,
+    extra_roots: &[String],
 ) -> Vec<Group> {
     let mut buckets: BTreeMap<Vec<&str>, Vec<&JsName>> = BTreeMap::new();
     for name in live {
@@ -370,7 +371,7 @@ fn duplicate_groups(
             .filter(|name| {
                 table
                     .get(**name)
-                    .is_some_and(|item| is_mergeable(item, name, pinned))
+                    .is_some_and(|item| is_mergeable(item, name, pinned, extra_roots))
             })
             .map(|name| (*name).clone())
             .collect();
@@ -402,17 +403,19 @@ fn body(item: &LinkItem) -> Vec<&str> {
 }
 
 /// Whether an item may lose its name to an identical one.
-fn is_mergeable(item: &LinkItem, name: &JsName, pinned: &BTreeSet<JsName>) -> bool {
+fn is_mergeable(
+    item: &LinkItem,
+    name: &JsName,
+    pinned: &BTreeSet<JsName>,
+    extra_roots: &[String],
+) -> bool {
     item.linkage.fixed_name.is_none()
         && !item.linkage.root
         && !item.linkage.exported
         // A declaration whose position is part of what it means cannot be moved onto another one.
         && item.order.is_none()
         && !pinned.contains(name)
-        && !crate::opts::get()
-            .roots
-            .iter()
-            .any(|root| root == name.as_str())
+        && !extra_roots.iter().any(|root| root == name.as_str())
 }
 
 #[cfg(test)]
@@ -511,7 +514,7 @@ mod tests {
             ),
         ]);
         let live = live(&table);
-        let groups = duplicate_groups(&table, &live, &BTreeSet::new());
+        let groups = duplicate_groups(&table, &live, &BTreeSet::new(), &[]);
         assert_eq!(
             merged(&groups),
             [("a_dup$h1".to_owned(), vec!["z_dup$h2".to_owned()])]
@@ -568,7 +571,7 @@ mod tests {
             ),
         ]);
         let mut live = live(&table);
-        let groups = duplicate_groups(&table, &live, &BTreeSet::new());
+        let groups = duplicate_groups(&table, &live, &BTreeSet::new(), &[]);
         assert_eq!(
             merged(&groups),
             [("down_a$h1".to_owned(), vec!["down_b$h2".to_owned()])]
@@ -600,7 +603,7 @@ mod tests {
                 "function hop$h2(n) { return n ? leaf$h1(n - 1) : 0; }\n",
             ),
         ]);
-        assert!(duplicate_groups(&table, &live(&table), &BTreeSet::new()).is_empty());
+        assert!(duplicate_groups(&table, &live(&table), &BTreeSet::new(), &[]).is_empty());
     }
 
     /// Mutual recursion keeps the callee's name in the text, so two such pairs never compare equal.
@@ -624,7 +627,7 @@ mod tests {
                 "function odd_b$h4(n) { return even_b$h3(n); }\n",
             ),
         ]);
-        assert!(duplicate_groups(&table, &live(&table), &BTreeSet::new()).is_empty());
+        assert!(duplicate_groups(&table, &live(&table), &BTreeSet::new(), &[]).is_empty());
     }
 
     /// Merging a callee makes two callers that differed only in which twin they named identical,
@@ -649,7 +652,7 @@ mod tests {
         ]);
         let mut live = live(&table);
         let mut summary = DedupSummary::default();
-        let mut groups = duplicate_groups(&table, &live, &BTreeSet::new());
+        let mut groups = duplicate_groups(&table, &live, &BTreeSet::new(), &[]);
         let mut rounds = 0;
         while !groups.is_empty() && rounds < MAX_ROUNDS {
             commit(
@@ -659,7 +662,7 @@ mod tests {
                 &mut summary,
                 &mut Vec::new(),
             );
-            groups = duplicate_groups(&table, &live, &BTreeSet::new());
+            groups = duplicate_groups(&table, &live, &BTreeSet::new(), &[]);
             rounds += 1;
         }
 
@@ -691,14 +694,14 @@ mod tests {
         ]);
 
         // The smallest name wins, and neither named item may be merged away.
-        let groups = duplicate_groups(&table, &live(&table), &BTreeSet::new());
+        let groups = duplicate_groups(&table, &live(&table), &BTreeSet::new(), &[]);
         assert!(groups.is_empty());
 
         // With a mergeable member the group forms, and the named ones still stay.
         let mut with_plain = table;
         let plain = item("dup_b$h4", "function dup_b$h4(x) { return x; }\n");
         with_plain.insert(plain.name.clone(), plain);
-        let groups = duplicate_groups(&with_plain, &live(&with_plain), &BTreeSet::new());
+        let groups = duplicate_groups(&with_plain, &live(&with_plain), &BTreeSet::new(), &[]);
         assert_eq!(
             merged(&groups),
             [("dup_a$h1".to_owned(), vec!["dup_b$h4".to_owned()])]
@@ -712,7 +715,7 @@ mod tests {
             item("dup_b$h2", "function dup_b$h2(x) { return x; }\n"),
         ]);
         let pinned = BTreeSet::from([JsName::new("dup_b$h2".to_owned())]);
-        assert!(duplicate_groups(&table, &live(&table), &pinned).is_empty());
+        assert!(duplicate_groups(&table, &live(&table), &pinned, &[]).is_empty());
     }
 
     #[test]
@@ -726,7 +729,7 @@ mod tests {
             ),
         ]);
         let mut live = live(&table);
-        let groups = duplicate_groups(&table, &live, &BTreeSet::new());
+        let groups = duplicate_groups(&table, &live, &BTreeSet::new(), &[]);
         commit(
             &mut table,
             &groups,

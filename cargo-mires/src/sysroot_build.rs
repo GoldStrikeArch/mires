@@ -4,23 +4,18 @@
 //! pure Rust so `cargo-mires` builds and caches sysroots identically on macOS,
 //! Linux, and Windows with zero `bash`, `rsync`, or external `patch` tools.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use sha2::{Digest, Sha256};
-
-use crate::cli::{PanicMode, Profile};
+use crate::cli::PanicMode;
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::patch;
 use crate::sysroot::{scrub_cargo_env, sha256_file};
 use crate::toolchain;
-
-/// Emit-affecting backend option keys that change what object files contain.
-const EMIT_KEYS: &[&str] = &["js-names"];
 
 /// Inputs needed to compute a sysroot cache key (matching `scripts/sysroot-cache.sh`).
 #[derive(Clone, Debug)]
@@ -56,46 +51,7 @@ pub struct SysrootBuildRequest<'a> {
 
 /// Normalize emit-affecting backend options identically to `scripts/sysroot-cache.sh`.
 pub fn normalize_sysroot_emit_args(raw: &str, _panic: PanicMode) -> String {
-    let mut profile_expanded: Vec<String> = Vec::new();
-    let mut emit_explicit: Vec<String> = Vec::new();
-
-    for token in raw.split_whitespace() {
-        if let Some(name) = token.strip_prefix("js-profile=") {
-            match expand_profile_emit_args(name) {
-                Some(expanded) => {
-                    profile_expanded.extend(expanded.iter().map(|arg| (*arg).to_owned()));
-                }
-                None => profile_expanded.push(token.to_owned()),
-            }
-            continue;
-        }
-        let is_emit = token
-            .split_once('=')
-            .is_some_and(|(key, _)| EMIT_KEYS.contains(&key));
-        if is_emit {
-            emit_explicit.push(token.to_owned());
-        }
-    }
-
-    let mut by_key: BTreeMap<String, String> = BTreeMap::new();
-    for token in profile_expanded.into_iter().chain(emit_explicit) {
-        let key = token
-            .split_once('=')
-            .map_or(token.as_str(), |(k, _)| k)
-            .to_owned();
-        by_key.insert(key, token);
-    }
-
-    let mut sorted: Vec<String> = by_key.into_values().collect();
-    sorted.sort();
-    sorted.join(" ")
-}
-
-fn expand_profile_emit_args(name: &str) -> Option<&'static [&'static str]> {
-    match Profile::parse(name) {
-        Some(Profile::Dev | Profile::ReleaseSpeed | Profile::ReleaseSize) => Some(&[]),
-        None => None,
-    }
+    mires_config::normalized_emit_args_str(raw)
 }
 
 /// Compute the 64-character SHA-256 sysroot cache key matching `scripts/sysroot-cache.sh` byte-for-byte.
@@ -126,9 +82,12 @@ pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<String> {
     };
 
     let backend_hash = sha256_file(input.dylib_path)?;
-    let patches_hash = patches_digest(&input.sources_root.join("patches"))?;
-    let mires_std_hash = mires_crate_digest(input.sources_root, "mires-std")?;
-    let mires_test_hash = mires_crate_digest(input.sources_root, "mires-test")?;
+    let patches_hash = mires_config::patches_digest(&input.sources_root.join("patches"))
+        .map_err(MiresError::Toolchain)?;
+    let mires_std_hash = mires_config::mires_crate_digest(input.sources_root, "mires-std")
+        .map_err(MiresError::Toolchain)?;
+    let mires_test_hash = mires_config::mires_crate_digest(input.sources_root, "mires-test")
+        .map_err(MiresError::Toolchain)?;
     let rustc_identity = query_rustc_identity(input.channel)?;
     let target = input.panic.target_name();
     let rust_opt = input.rust_opt_level.unwrap_or("default");
@@ -149,13 +108,14 @@ pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<String> {
     if let Some(spec) = spec_path {
         let spec_hash = sha256_file(&spec)?;
         let unwind_patches_hash =
-            patches_digest(&input.sources_root.join("patches").join("unwind"))?;
+            mires_config::patches_digest(&input.sources_root.join("patches").join("unwind"))
+                .map_err(MiresError::Toolchain)?;
         let _ = writeln!(material, "panic=unwind");
         let _ = writeln!(material, "target-spec={spec_hash}");
         let _ = writeln!(material, "unwind-patches={unwind_patches_hash}");
     }
 
-    Ok(sha256_bytes(material.as_bytes()))
+    Ok(mires_config::sha256_bytes(material.as_bytes()))
 }
 
 /// Check whether a sysroot directory has all expected core libraries (`core`,
@@ -832,11 +792,13 @@ fn apply_all_patches(
     panic: PanicMode,
     verbose: bool,
 ) -> Result<()> {
-    let mut patch_files = collect_sorted_patches(&sources_root.join("patches"))?;
+    let mut patch_files = mires_config::collect_sorted_patches(&sources_root.join("patches"))
+        .map_err(MiresError::Toolchain)?;
     if panic == PanicMode::Unwind {
-        patch_files.extend(collect_sorted_patches(
-            &sources_root.join("patches").join("unwind"),
-        )?);
+        patch_files.extend(
+            mires_config::collect_sorted_patches(&sources_root.join("patches").join("unwind"))
+                .map_err(MiresError::Toolchain)?,
+        );
     }
 
     for patch_path in patch_files {
@@ -861,96 +823,6 @@ fn apply_all_patches(
     Ok(())
 }
 
-fn collect_sorted_patches(dir: &Path) -> Result<Vec<PathBuf>> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
-    }
-    let mut patches: Vec<(String, PathBuf)> = Vec::new();
-    let entries = fs::read_dir(dir).map_err(|err| {
-        io_err(
-            format!("failed to read patches directory `{}`", dir.display()),
-            err,
-        )
-    })?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !name.ends_with(".patch") {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_file() {
-            patches.push((name, path));
-        }
-    }
-    patches.sort_by(|(a, _), (b, _)| a.cmp(b));
-    Ok(patches.into_iter().map(|(_, p)| p).collect())
-}
-
-fn patches_digest(dir: &Path) -> Result<String> {
-    let patches = collect_sorted_patches(dir)?;
-    if patches.is_empty() {
-        return Ok(sha256_bytes(b"none\n"));
-    }
-    let mut material = String::new();
-    for path in patches {
-        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-            MiresError::Toolchain(format!("non-UTF-8 patch filename `{}`", path.display()))
-        })?;
-        let digest = sha256_file(&path)?;
-        let _ = writeln!(material, "{name} {digest}");
-    }
-    Ok(sha256_bytes(material.as_bytes()))
-}
-
-fn mires_crate_digest(sources_root: &Path, dir_name: &str) -> Result<String> {
-    let dir = sources_root.join(dir_name);
-    let mut material = String::new();
-    let mut found = false;
-
-    let manifest = dir.join("Cargo.toml");
-    if manifest.is_file() {
-        found = true;
-        let digest = sha256_file(&manifest)?;
-        let _ = writeln!(material, "Cargo.toml {digest}");
-    }
-
-    let src_dir = dir.join("src");
-    if src_dir.is_dir() {
-        let mut sources = Vec::new();
-        collect_rs_files("src", &src_dir, &mut sources)?;
-        sources.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (rel, path) in sources {
-            found = true;
-            let digest = sha256_file(&path)?;
-            let _ = writeln!(material, "{rel} {digest}");
-        }
-    }
-
-    if !found {
-        material.push_str("none\n");
-    }
-    Ok(sha256_bytes(material.as_bytes()))
-}
-
-fn collect_rs_files(prefix: &str, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
-    let entries = fs::read_dir(dir)
-        .map_err(|err| io_err(format!("failed to read `{}`", dir.display()), err))?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = format!("{prefix}/{name}");
-        if file_type.is_dir() {
-            collect_rs_files(&rel, &path, out)?;
-        } else if file_type.is_file() && name.ends_with(".rs") {
-            out.push((rel, path));
-        }
-    }
-    Ok(())
-}
-
 fn query_rustc_identity(channel: &str) -> Result<String> {
     let mut cmd = Command::new("rustc");
     cmd.arg(format!("+{channel}"))
@@ -970,12 +842,6 @@ fn query_rustc_identity(channel: &str) -> Result<String> {
     }
     let raw = String::from_utf8_lossy(&output.stdout).replace("\r\n", "\n");
     Ok(raw.trim_end_matches('\n').to_owned())
-}
-
-fn sha256_bytes(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
 }
 
 fn stdio_for_verbose(verbose: bool) -> Stdio {

@@ -40,7 +40,7 @@ fn the_rewrite_swaps_helpers_and_folds_lengths() {
         ),
         rt("str_len", vec![rt("native_str_wf", vec![jsast::id("s")])]),
     ));
-    rewrite(&mut stmt);
+    rewrite(&mut stmt, &crate::opts::Opts::default());
     let printed = jsast::program_to_string(std::slice::from_ref(&stmt));
     assert!(
         printed.contains("__rt.bstr_of(b, 0, 2).length"),
@@ -561,7 +561,7 @@ fn rewrites_str_case_helpers_and_catches_leftovers() {
         rt("str_to_lowercase", vec![jsast::id("a")]),
         rt("str_to_uppercase", vec![jsast::id("b")]),
     ));
-    rewrite(&mut stmt);
+    rewrite(&mut stmt, &crate::opts::Opts::default());
     let printed = jsast::program_to_string(std::slice::from_ref(&stmt));
     assert!(printed.contains("__rt.bstr_to_lowercase(a)"), "{printed}");
     assert!(printed.contains("__rt.bstr_to_uppercase(b)"), "{printed}");
@@ -596,7 +596,7 @@ fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
             ],
         ),
     ]));
-    rewrite(&mut roundtrip);
+    rewrite(&mut roundtrip, &crate::opts::Opts::default());
     let printed = jsast::program_to_string(std::slice::from_ref(&roundtrip));
     assert!(printed.contains("s.slice(0, b)"), "{printed}");
     assert!(!printed.contains("bstr_bytes"), "{printed}");
@@ -622,7 +622,7 @@ fn folds_bstr_slice_roundtrip_and_elides_readonly_bstr_bytes() {
 }
 
 fn run_speed_passes(stmt: &mut Stmt) {
-    rewrite(stmt);
+    rewrite(stmt, &crate::opts::Opts::default());
     if let Stmt::FunctionDecl { body, .. } = stmt {
         elide_readonly_bstr_bytes(body);
         elide_ascii_only_bstr_in(body);

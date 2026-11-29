@@ -675,4 +675,395 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             "`_byte_store` unexpectedly pulled `_byte_load`: {byte_store:?}"
         );
     }
+
+    #[test]
+    fn shim_lexical_helpers_have_no_cross_model_leaks() {
+        let shim = shim();
+        let assert_no_leaks = |seed: &str, forbidden: &[&str]| {
+            assert!(
+                shim.members.contains_key(seed),
+                "audited shim member `{seed}` is missing from runtime/shim.js"
+            );
+            let closure = shim.closure(&BTreeSet::from([seed.to_owned()]));
+            for &name in forbidden {
+                assert!(
+                    !closure.contains(name),
+                    "`{seed}` closure unexpectedly pulled `{name}`: {closure:?}"
+                );
+            }
+            closure
+        };
+
+        const UTF16_HELPERS: &[&str] = &[
+            "str_bytes",
+            "str_bytes_mut",
+            "bytes_str",
+            "str_len",
+            "_ASCII_CHUNK",
+            "_str_memo",
+            "_str_memo_clear",
+        ];
+        const BYTE_VIEW_HELPERS: &[&str] = &[
+            "_bv_enable",
+            "_byte_view",
+            "_byte_load",
+            "_byte_store",
+            "_prep_copy",
+            "_unwrap_view",
+        ];
+        const GENERAL_HEAP_HELPERS: &[&str] = &["alloc", "dealloc", "realloc", "_blocks", "_addrs"];
+        const BSTR_CODECS: &[&str] = &[
+            "bstr_in",
+            "bstr_out",
+            "bstr_bytes",
+            "_bstr_memo",
+            "_bstr_sub_reset",
+            "_encoder",
+            "_decoder",
+        ];
+
+        // 1) Byte-string (`js-str=bytes`) helpers must never pull UTF-16, byte-view,
+        //    general heap, NativeVec, or Tier-A machinery, nor leak unrelated sibling codecs.
+        let units = assert_no_leaks("_bstr_units", UTF16_HELPERS);
+        assert_eq!(units, BTreeSet::from(["_bstr_units".to_owned()]));
+        assert!(
+            !helper_program(&BTreeSet::from(["_bstr_units".to_owned()]))
+                .contains("_bstr_utf8_to_latin1"),
+            "`_bstr_units` must not carry `bstr_in`'s `_bstr_utf8_to_latin1` lexical helper"
+        );
+
+        for seed in [
+            "_bstr_units",
+            "bstr_in",
+            "bstr_out",
+            "bstr_of",
+            "bstr_bytes",
+            "bstr_utf8_bytes",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
+            assert_no_leaks(seed, &["_nv_et", "_nv_ea", "t_alloc_arr"]);
+        }
+        assert_no_leaks(
+            "bstr_in",
+            &[
+                "_decoder",
+                "_bstr_memo",
+                "_bstr_sub_reset",
+                "bstr_out",
+                "bstr_bytes",
+            ],
+        );
+        assert_no_leaks(
+            "bstr_out",
+            &[
+                "_encoder",
+                "_bstr_memo",
+                "_bstr_sub_reset",
+                "bstr_in",
+                "bytes_is_ascii",
+                "_bstr_units",
+            ],
+        );
+        assert_no_leaks(
+            "bstr_of",
+            &["_encoder", "_decoder", "bstr_in", "bstr_out", "bstr_bytes"],
+        );
+        assert!(
+            !helper_program(&BTreeSet::from(["bstr_of".to_owned()])).contains("_bstr_buf_from"),
+            "`bstr_of` must not carry `bstr_bytes`'s `_bstr_buf_from` lexical helper"
+        );
+        assert_no_leaks(
+            "bstr_utf8_bytes",
+            &["_decoder", "_bstr_sub_reset", "bstr_bytes"],
+        );
+
+        // 2) `_byte_store` must stay completely self-contained (separate `_fbuf_w` scratch).
+        let byte_store = assert_no_leaks("_byte_store", UTF16_HELPERS);
+        assert_eq!(byte_store, BTreeSet::from(["_byte_store".to_owned()]));
+
+        // 3) Flat NativeVec (`nv_*`) helpers must stay isolated from UTF-16, byte-string,
+        //    byte-view, general WeakMap heap, and sibling TypedArray element widths.
+        for seed in [
+            "nv_with_cap_u32",
+            "nv_zeroed_u32",
+            "nv_grow_u32",
+            "nv_reserve_u32",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
+            assert_no_leaks(
+                seed,
+                &[
+                    "_boxes",
+                    "nv_with_cap_u8",
+                    "nv_with_cap_f64",
+                    "nv_grow_u8",
+                    "nv_reserve_f64",
+                ],
+            );
+        }
+
+        // 4) Native `{ s, cap }` String (`nstr_*`) helpers must stay isolated from UTF-16,
+        //    byte-string codecs/memos, byte-views, and the general heap.
+        for seed in [
+            "nstr_with_cap",
+            "nstr_reserve",
+            "nstr_into_vec",
+            "nstr_into_nvec",
+            "nstr_ascii_lower",
+            "nstr_ascii_upper",
+            "nstr_repeat",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
+            assert_no_leaks(seed, &["_boxes"]);
+        }
+
+        // 5) Tier-A typed heap (`t_*`) helpers must stay isolated from string models,
+        //    byte-views, and the slow-path general WeakMap heap.
+        for seed in [
+            "t_alloc_arr",
+            "t_alloc_z",
+            "t_box_new_tracked",
+            "t_realloc_ta",
+            "t_realloc_arr",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
+        }
+    }
+
+    fn has_non_abort_throw(source: &str) -> bool {
+        let mut tokens: Vec<(TokenKind, &str)> = Vec::new();
+        jslex::for_each_non_trivia_token(source, |tok, text| {
+            tokens.push((tok.kind, text));
+        });
+        for (i, &(kind, text)) in tokens.iter().enumerate() {
+            if kind != TokenKind::Ident || text != "throw" {
+                continue;
+            }
+            if i > 0 && tokens[i - 1] == (TokenKind::Punct, ".") {
+                continue;
+            }
+            if tokens.get(i + 1) == Some(&(TokenKind::Punct, ":")) {
+                continue;
+            }
+            let rest = &tokens[i + 1..];
+            let is_short_abort = matches!(
+                rest.get(..4),
+                Some([
+                    (TokenKind::Ident, "__rt"),
+                    (TokenKind::Punct, "."),
+                    (TokenKind::Ident, "abort_error"),
+                    (TokenKind::Punct, "("),
+                ])
+            );
+            let is_global_abort = matches!(
+                rest.get(..6),
+                Some([
+                    (TokenKind::Ident, "globalThis"),
+                    (TokenKind::Punct, "."),
+                    (TokenKind::Ident, "__rt"),
+                    (TokenKind::Punct, "."),
+                    (TokenKind::Ident, "abort_error"),
+                    (TokenKind::Punct, "("),
+                ])
+            );
+            if !is_short_abort && !is_global_abort {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn prune_invoke_non_throwing_allowlist_matches_real_shim_members() {
+        let shim = shim();
+
+        // 1) Zero duplicate member definitions in `runtime/shim.js`.
+        let lines: Vec<&str> = SHIM.lines().collect();
+        let open = lines
+            .iter()
+            .position(|line| line.starts_with("globalThis.__rt = {"))
+            .expect("opening literal");
+        let close = lines[open..]
+            .iter()
+            .position(|line| *line == "};")
+            .map(|offset| open + offset)
+            .expect("closing brace");
+        let mut seen = BTreeSet::new();
+        for line in &lines[open + 1..close] {
+            if let Some((name, _)) = literal_entry(line) {
+                assert!(
+                    seen.insert(name.clone()),
+                    "duplicate opening-literal member `{name}` in runtime/shim.js"
+                );
+            }
+        }
+        for line in &lines[close + 1..] {
+            if let Some(name) = assignment_name(line) {
+                assert!(
+                    seen.insert(name.clone()),
+                    "duplicate top-level member `{name}` in runtime/shim.js"
+                );
+            }
+        }
+        assert_eq!(seen.len(), shim.order.len());
+        assert_eq!(seen.len(), shim.members.len());
+
+        // 2) Every `__rt.<name>` referenced inside `runtime/shim.js` exists in `shim.members`
+        //    (except compiler-elided virtual `native_str_wf`, only used by legacy UTF-16
+        //    `str_to_lowercase` / `str_to_uppercase`).
+        for (owner, statement) in &shim.members {
+            for target in referenced_members(statement) {
+                if shim.members.contains_key(&target) {
+                    continue;
+                }
+                assert!(
+                    target == "native_str_wf"
+                        && matches!(owner.as_str(), "str_to_lowercase" | "str_to_uppercase"),
+                    "shim member `{owner}` references undefined `__rt.{target}`"
+                );
+            }
+        }
+
+        // 3) Sanity-check the non-abort throw scanner against known throwing helpers.
+        for throwing in [
+            "bstr_utf8_bytes",
+            "bstr_str_in",
+            "fstr_str_in",
+            "js_panic_error",
+            "js_throw_error",
+            "u8array_length",
+        ] {
+            let src = shim
+                .members
+                .get(throwing)
+                .unwrap_or_else(|| panic!("expected throwing member `{throwing}` in shim.js"));
+            assert!(
+                has_non_abort_throw(src),
+                "throw scanner must detect bare throw in `{throwing}`"
+            );
+        }
+
+        // 4) Deliberately excluded throwing / callback / Proxy helpers must exist in shim.js
+        //    and MUST NOT be accepted by `prune_invoke::is_non_throwing_sysroot_shim_member`.
+        const EXCLUDED_THROWING: &[&str] = &[
+            "bstr_utf8_bytes",
+            "bstr_str_in",
+            "fstr_str_in",
+            "bstr_ref",
+            "bstr_ref_in",
+            "bstr_sub",
+            "bstr_sub_from",
+            "bstr_sub_to",
+            "js_panic_error",
+            "js_throw_error",
+            "js_catch_unwind",
+            "u8array_length",
+            "u8array_into_bytes",
+            "host_add",
+            "host_spawn",
+        ];
+        for &excluded in EXCLUDED_THROWING {
+            assert!(
+                shim.members.contains_key(excluded),
+                "excluded throwing member `{excluded}` is missing from runtime/shim.js"
+            );
+            assert!(
+                !crate::opt::prune_invoke::is_non_throwing_sysroot_shim_member(excluded),
+                "throwing/callback/Proxy helper `{excluded}` must never enter prune_invoke allowlist"
+            );
+        }
+
+        // 5) Representative core shim members across every allowlisted family must exist in
+        //    `shim.members` and remain accepted by `is_non_throwing_sysroot_shim_member`.
+        for expected in [
+            "alloc",
+            "dealloc",
+            "realloc",
+            "alloc_zeroed",
+            "alloc_error",
+            "js_abort",
+            "abort_error",
+            "copy",
+            "copy_nonoverlapping",
+            "write_bytes",
+            "compare_bytes",
+            "overwrite",
+            "_put",
+            "box",
+            "slice_from_parts",
+            "sfp",
+            "str_bytes",
+            "bytes_str",
+            "bstr_in",
+            "bstr_out",
+            "bstr_of",
+            "bstr_bytes",
+            "bstr_get",
+            "bstr_trim",
+            "nstr_into_vec",
+            "nstr_ascii_lower",
+            "nstr_ascii_upper",
+            "t_box_new_tracked",
+            "t_alloc_arr",
+            "t_alloc_z",
+            "t_realloc_ta",
+            "t_realloc_arr",
+            "t_dealloc_maybe",
+            "nv_with_cap_u32",
+            "nv_zeroed_u32",
+            "nv_grow_u32",
+            "nv_reserve_u32",
+            "nv_zeroed_arr_p",
+        ] {
+            assert!(
+                shim.members.contains_key(expected),
+                "allowlisted shim member `{expected}` was removed or renamed in runtime/shim.js"
+            );
+            assert!(
+                crate::opt::prune_invoke::is_non_throwing_sysroot_shim_member(expected),
+                "expected `{expected}` to remain in prune_invoke allowlist"
+            );
+        }
+
+        // 6) Every real shim member accepted by `is_non_throwing_sysroot_shim_member` must
+        //    have a transitive closure free of bare non-abort throws and excluded helpers.
+        let allowlisted_real: Vec<&str> = shim
+            .members
+            .keys()
+            .map(String::as_str)
+            .filter(|name| crate::opt::prune_invoke::is_non_throwing_sysroot_shim_member(name))
+            .collect();
+        assert!(
+            allowlisted_real.len() >= 150,
+            "expected at least 150 allowlisted real shim members, found {}",
+            allowlisted_real.len()
+        );
+        for name in allowlisted_real {
+            let closure = shim.closure(&BTreeSet::from([name.to_owned()]));
+            for dep in &closure {
+                assert!(
+                    !EXCLUDED_THROWING.contains(&dep.as_str()),
+                    "allowlisted non-throwing member `{name}` transitively reaches excluded `{dep}`"
+                );
+                if let Some(src) = shim.members.get(dep) {
+                    assert!(
+                        !has_non_abort_throw(src),
+                        "allowlisted non-throwing member `{name}` transitively reaches non-abort \
+                         `throw` in `{dep}`"
+                    );
+                }
+            }
+        }
+    }
 }

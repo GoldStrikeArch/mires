@@ -1056,7 +1056,7 @@ fn phase2c_known_ascii_str_and_fast_str_lowerings() {
     assert!(!js.contains("bstr_rfind_char"), "{js}");
     assert!(!js.contains("bstr_find_str"), "{js}");
     assert!(js.contains(".indexOf(\"\\n\""), "{js}");
-    assert!(js.contains(".lastIndexOf(\"Ã©\""), "{js}");
+    assert!(js.contains(".lastIndexOf(\"\\xc3\\xa9\""), "{js}");
     assert!(js.contains(".indexOf(\"ab\""), "{js}");
 }
 

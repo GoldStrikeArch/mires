@@ -538,7 +538,7 @@ impl<'a> LaneDriver<'a> {
             }
         }
         let mut bstr_const_items = Vec::new();
-        if !self.indexes.fat_str && crate::lower::bstr::enabled() {
+        if !self.indexes.fat_str && crate::lower::bstr::enabled_for(self.opts) {
             for (name, item) in self.table.iter_mut() {
                 if item.kind == rcgjs_object::object::ItemKind::Const
                     && name.as_str().starts_with("loc$h")
@@ -917,14 +917,14 @@ impl<'a> LaneDriver<'a> {
             .collect();
         let mut added_bigints = false;
         let support = match &synth.bigint_names {
-            Some(names) if !constants.is_empty() => names.support().to_vec(),
+            Some(names) if !constants.is_empty() => names.support(self.opts).to_vec(),
             _ => Vec::new(),
         };
         let hoisted = constants.into_iter().filter_map(|digits| {
             synth
                 .bigint_names
                 .as_ref()
-                .and_then(|names| names.item(digits))
+                .and_then(|names| names.item(digits, self.opts))
         });
         for constant in support.into_iter().chain(hoisted) {
             self.defined.insert(constant.name.clone());
@@ -1328,10 +1328,7 @@ struct LocalLowering {
 }
 
 impl LocalLowering {
-    fn from_measured(
-        measured: crate::plan::cost::MeasuredItem,
-        ecma_target: crate::opts::EcmaTarget,
-    ) -> Self {
+    fn from_measured(measured: crate::plan::cost::MeasuredItem, opts: &Opts) -> Self {
         let sites = crate::analysis::js_alloc::JsAllocSites::of(&measured.lowered.decl);
         let to_names = |callees: &BTreeSet<String>| {
             callees
@@ -1341,10 +1338,11 @@ impl LocalLowering {
         };
         let mut decl = measured.lowered.decl;
         crate::minify::shorten_locals_for_measurement(&mut decl);
-        let bytes = jsast::program_to_string_styled_for_target(
+        let bytes = jsast::program_to_string_with_str_repr(
             std::slice::from_ref(&decl),
             jsast::Style::Compact,
-            ecma_target,
+            opts.ecma_target,
+            opts.str_repr,
         )
         .len() as u64;
         Self {
@@ -1461,7 +1459,7 @@ impl<'a> LocalAbiScreener<'a> {
                     crate::profile::bump(crate::profile::Counter::LowerPhysical);
                     crate::plan::cost::lower_item(&input, func)
                         .ok()
-                        .map(|m| LocalLowering::from_measured(m, self.ctx.opts.ecma_target))
+                        .map(|m| LocalLowering::from_measured(m, self.ctx.opts))
                 });
             self.baseline_cache.insert(name.clone(), lowered);
         }
@@ -1525,7 +1523,7 @@ impl<'a> LocalAbiScreener<'a> {
                 Ok(measured) => {
                     after_lowerings.insert(
                         name.clone(),
-                        LocalLowering::from_measured(measured, self.ctx.opts.ecma_target),
+                        LocalLowering::from_measured(measured, self.ctx.opts),
                     );
                 }
                 Err(_) if abi.touches(name) => return None,
@@ -1806,8 +1804,10 @@ fn lower_all(
         bounds_facts: bounds_facts.as_ref(),
     };
     let mut prepared_meta: BTreeMap<JsName, (OptStats, Option<String>)> = BTreeMap::new();
-    let ascii = (!lcx.ctx.fat_str && crate::lower::bstr::enabled())
-        .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
+    let ascii = (lcx.ctx.opts.is_optimized()
+        && !lcx.ctx.fat_str
+        && crate::lower::bstr::enabled_for(lcx.ctx.opts))
+    .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
 
     let mut lowered = Vec::with_capacity(lcx.names.len());
     let mut retry = false;
@@ -2055,12 +2055,23 @@ pub(super) fn apply(
     opts: &Opts,
     fat_str: bool,
 ) -> Result<Applied, Decline> {
+    // Validate that the lowerer's declared `refs` match its emitted declaration BEFORE `bstr::rewrite`
+    // rewrites `__rt.*` calls and updates `lowered.refs` accordingly.
+    let pre_rewrite_refs = refs_of(&lowered.decl, &item.name);
+    if lowered.refs != pre_rewrite_refs {
+        let message = format!(
+            "internal error: `{}` lowered with inconsistent refs (declared {:?}, actual {:?})",
+            item.name, lowered.refs, pre_rewrite_refs
+        );
+        dcx.err(message);
+        return Err(refs_disagreement("lowered refs disagree with declaration"));
+    }
     // `js-str=bytes`: the lowering spoke the hybrid's helpers; the installed item speaks the
     // byte-string ones (`lower/bstr.rs`).
     // A helper that became a property read (`str_len`) or nothing (`native_str_wf`) takes its
     // `__rt` mention with it, so the refs are the rewritten declaration's.
-    if !fat_str && crate::lower::bstr::enabled() {
-        crate::lower::bstr::rewrite(&mut lowered.decl);
+    if !fat_str && crate::lower::bstr::enabled_for(opts) {
+        crate::lower::bstr::rewrite(&mut lowered.decl, opts);
         crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
         lowered.refs = refs_of(&lowered.decl, &item.name);
     }
@@ -2093,22 +2104,23 @@ pub(super) fn apply(
         allocator_provider: Default::default(),
         jir: crate::item::JsItemJir::Synthesized,
     };
-    crate::minify::shorten_locals(std::slice::from_mut(&mut printed));
+    crate::minify::shorten_locals(std::slice::from_mut(&mut printed), opts.minify);
     // What the item costs minified, measured only when lane telemetry is requested so ordinary
     // links skip cloning, local-shortening, and compact-printing every item a second time.
     let bytes_min = if opts.needs_lane_telemetry() {
         let mut measured = printed.decl.clone();
         crate::minify::shorten_locals_for_measurement(&mut measured);
-        jsast::program_to_string_styled_for_target(
+        jsast::program_to_string_with_str_repr(
             std::slice::from_ref(&measured),
             jsast::Style::Compact,
             opts.ecma_target,
+            opts.str_repr,
         )
         .len()
     } else {
         0
     };
-    let (js, mappings) = printed.to_js_mapped(opts.comments);
+    let (js, mappings) = printed.to_js_mapped(opts.comments, opts);
 
     // The item now references what ITS body references, which is what `stub_missing`, the chunk
     // walk and any later `reach` read. Taken before `shorten_locals` for the reason the backend

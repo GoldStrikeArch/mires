@@ -2,9 +2,8 @@
 //!
 //! Under `-Cllvm-args=js-str=bytes` a Rust `str` is a JavaScript string whose code unit `i` is
 //! byte `i` of its UTF-8 text, so every unit is below 256 and `length` is the Rust length (the
-//! way js_of_ocaml holds an OCaml string). The default, `utf16`, is CONTRACT.md's hybrid, and
-//! nothing in this module runs under it: every entry point here is reached only behind
-//! [`enabled`], which is what keeps the default output byte-identical.
+//! way js_of_ocaml holds an OCaml string). Every entry point here is gated behind
+//! [`enabled_for`], keeping `js-str=utf16` output byte-identical.
 //!
 //! The lowering is written once, against the hybrid's runtime helpers (`__rt.str_bytes`,
 //! `__rt.bytes_str`, `__rt.str_len`, the native `String` helpers), and so are all the peepholes
@@ -92,11 +91,6 @@ pub fn enabled_for(opts: &crate::opts::Opts) -> bool {
     opts.str_repr == StrRepr::Bytes
 }
 
-/// Whether this link step holds a `str` as a byte string.
-pub fn enabled() -> bool {
-    enabled_for(crate::opts::get())
-}
-
 /// The byte string of `text`: one `char` per UTF-8 byte, each below U+0100.
 pub fn byte_string(text: &str) -> String {
     text.bytes().map(char::from).collect()
@@ -111,9 +105,9 @@ pub fn literal_len_for(literal: &str, bytes: bool) -> usize {
     }
 }
 
-/// The Rust length of a `str` literal the lowering printed as `literal`.
+/// The Rust length of a `str` literal printed under the default `js-str=bytes` representation.
 pub fn literal_len(literal: &str) -> usize {
-    literal_len_for(literal, enabled())
+    literal_len_for(literal, true)
 }
 
 /// A Rust `str` literal under `bytes` mode: the text itself, or its byte string.
@@ -123,11 +117,6 @@ pub fn literal_for(text: &str, bytes: bool) -> Expr {
     } else {
         jsast::string(text)
     }
-}
-
-/// A Rust `str` literal: the text itself, or its byte string.
-pub fn literal(text: &str) -> Expr {
-    literal_for(text, enabled())
 }
 
 /// The Rust text of one `char` code point under `bytes` mode: UTF-16 or UTF-8 byte string.

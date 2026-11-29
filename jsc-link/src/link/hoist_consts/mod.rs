@@ -375,6 +375,16 @@ pub(super) fn build_synthesized_link_item(
     decl: Stmt,
     debug_path: &str,
 ) -> LinkItem {
+    build_synthesized_link_item_for(name, kind, decl, debug_path, &Opts::default())
+}
+
+pub(super) fn build_synthesized_link_item_for(
+    name: JsName,
+    kind: ItemKind,
+    decl: Stmt,
+    debug_path: &str,
+    opts: &Opts,
+) -> LinkItem {
     let refs = super::lane::refs_of(&decl, &name);
     let mut js_item = JsItem {
         name: name.clone(),
@@ -392,8 +402,8 @@ pub(super) fn build_synthesized_link_item(
         allocator_provider: Default::default(),
         jir: Default::default(),
     };
-    crate::minify::shorten_locals(std::slice::from_mut(&mut js_item));
-    let (js, mappings) = js_item.to_js_mapped(crate::opts::get().comments);
+    crate::minify::shorten_locals(std::slice::from_mut(&mut js_item), opts.minify);
+    let (js, mappings) = js_item.to_js_mapped(opts.comments, opts);
     LinkItem {
         name,
         kind,
@@ -521,11 +531,12 @@ pub(crate) fn run(
                     let new_name = fresh_item_name("$hc", &mut counter, table, defined);
                     defined.insert(new_name.clone());
                     live.insert(new_name.clone());
-                    let item = build_synthesized_link_item(
+                    let item = build_synthesized_link_item_for(
                         new_name.clone(),
                         ItemKind::Const,
                         jsast::const_(new_name.as_str(), arr_expr),
                         "hoisted constant table",
+                        opts,
                     );
                     synthesized.push(item);
                     table_dedup.insert(key, new_name.clone());
@@ -554,7 +565,7 @@ pub(crate) fn run(
     // Pass 2: Expression constants (`Location` objects, inline `[...][i]`, inline `new Uint8Array([...])[i]`
     // LUTs, capture-free `() => <const>`) and shared unreachable-abort outlining. ES2018 BigInt
     // constants are hoisted afterwards by `lower::bigint::hoist` with load-safe `$BI_ok` / `$BI_no()` guards.
-    let bstr_strings = !fat_str && crate::lower::bstr::enabled();
+    let bstr_strings = !fat_str && crate::lower::bstr::enabled_for(opts);
     let mut collector = HoistCollector {
         allow_bigint,
         bstr_strings,
@@ -606,13 +617,14 @@ pub(crate) fn run(
             live.insert(new_name.clone());
             let mut decl = jsast::const_(new_name.as_str(), init_expr);
             if bstr_strings {
-                crate::lower::bstr::rewrite(&mut decl);
+                crate::lower::bstr::rewrite(&mut decl, opts);
             }
-            let item = build_synthesized_link_item(
+            let item = build_synthesized_link_item_for(
                 new_name.clone(),
                 ItemKind::Const,
                 decl,
                 "hoisted constant",
+                opts,
             );
             synthesized.push(item);
             table_dedup.insert(dedup_key, new_name.clone());
@@ -643,11 +655,12 @@ pub(crate) fn run(
             Vec::new(),
             vec![Stmt::Return(Some(abort_expr))],
         );
-        let item = build_synthesized_link_item(
+        let item = build_synthesized_link_item_for(
             ur_name.clone(),
             ItemKind::Fn,
             decl,
             "shared unreachable error helper",
+            opts,
         );
         synthesized.push(item);
         added_any = true;

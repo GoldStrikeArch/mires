@@ -61,17 +61,22 @@ pub fn leftover_helper(js: &str) -> Option<&'static str> {
 }
 
 /// Rewrites one installed declaration from the hybrid helpers to the byte-string ones.
-pub fn rewrite(stmt: &mut Stmt) {
-    Rewriter.visit_stmt_mut(stmt);
+pub fn rewrite(stmt: &mut Stmt, opts: &crate::opts::Opts) {
+    Rewriter {
+        is_optimized: opts.is_optimized(),
+    }
+    .visit_stmt_mut(stmt);
 }
 
-struct Rewriter;
+struct Rewriter {
+    is_optimized: bool,
+}
 
 impl VisitMut for Rewriter {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         if let Stmt::FunctionDecl { body, .. } = stmt {
             self.visit_stmts_mut(body);
-            if crate::opts::get().is_optimized() {
+            if self.is_optimized {
                 elide_bytes::elide_readonly_bstr_bytes(body);
                 elide_ascii_in::elide_ascii_only_bstr_in(body);
                 let known_ascii = elide_ascii_out::elide_known_ascii_bstr_out(body);

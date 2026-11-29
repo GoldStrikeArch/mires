@@ -259,7 +259,6 @@ mod tests {
                 Block {
                     stmts: "b0",
                     term: Term::Goto(BlockId(1)),
-                    unwind: None,
                 },
                 Block {
                     stmts: "b1",
@@ -268,17 +267,14 @@ mod tests {
                         then_: BlockId(2),
                         else_: BlockId(3),
                     },
-                    unwind: None,
                 },
                 Block {
                     stmts: "b2",
                     term: Term::Goto(BlockId(1)),
-                    unwind: None,
                 },
                 Block {
                     stmts: cont,
                     term: Term::Return,
-                    unwind: None,
                 },
             ],
         }

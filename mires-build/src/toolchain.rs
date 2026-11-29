@@ -7,11 +7,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-use rcgjs_object::{artifact::sha256, opts::Profile};
-
 use crate::{
-    checkout_root, dylib_filename, scrub, BuildError, Fix, PanicMode, Pinned, Result, RustOptLevel,
-    Step, Unmet, PANIC_ENV, TOOLCHAIN_ROOT_ENV,
+    checkout_root, dylib_filename, panic_mode_from_env, scrub, BuildError, Fix, PanicMode, Pinned,
+    Result, RustOptLevel, Step, Unmet, PANIC_ENV, TOOLCHAIN_ROOT_ENV,
 };
 
 /// Environment variable the checkout's scripts read the backend's emit options
@@ -78,7 +76,7 @@ impl Toolchain {
             root,
             dylib,
             linker,
-            panic: PanicMode::from_env()?,
+            panic: panic_mode_from_env()?,
         })
     }
 
@@ -193,13 +191,20 @@ impl Toolchain {
         let pinned = self.pinned();
         let channel = pinned.channel();
         let rustc = rustc_identity(channel, &script)?;
-        let backend_hash = sha256_file(&self.dylib)?;
-        let patches_hash = patches_digest(&self.root.join("patches"))?;
-        let mires_std_hash = mires_crate_digest(&self.root, "mires-std")?;
-        let mires_test_hash = mires_crate_digest(&self.root, "mires-test")?;
+        let sysroot_err = |detail| BuildError::SysrootKey {
+            script: script.clone(),
+            detail,
+        };
+        let backend_hash = mires_config::sha256_file(&self.dylib).map_err(&sysroot_err)?;
+        let patches_hash =
+            mires_config::patches_digest(&self.root.join("patches")).map_err(&sysroot_err)?;
+        let mires_std_hash =
+            mires_config::mires_crate_digest(&self.root, "mires-std").map_err(&sysroot_err)?;
+        let mires_test_hash =
+            mires_config::mires_crate_digest(&self.root, "mires-test").map_err(&sysroot_err)?;
         let target = self.panic.target_name();
         let rust_opt = key.opt_level.map_or("default", RustOptLevel::as_str);
-        let args = normalize_sysroot_emit_args(key.emit_args, self.panic);
+        let args = mires_config::normalized_emit_args_str(key.emit_args);
 
         let mut material = String::new();
         let _ = writeln!(material, "cache-format=1");
@@ -213,13 +218,15 @@ impl Toolchain {
         let _ = writeln!(material, "rust-opt={rust_opt}");
         let _ = writeln!(material, "js-args={args}");
         if self.panic == PanicMode::Unwind {
-            let spec_hash = sha256_file(&spec)?;
-            let unwind_patches_hash = patches_digest(&self.root.join("patches").join("unwind"))?;
+            let spec_hash = mires_config::sha256_file(&spec).map_err(&sysroot_err)?;
+            let unwind_patches_hash =
+                mires_config::patches_digest(&self.root.join("patches").join("unwind"))
+                    .map_err(&sysroot_err)?;
             let _ = writeln!(material, "panic=unwind");
             let _ = writeln!(material, "target-spec={spec_hash}");
             let _ = writeln!(material, "unwind-patches={unwind_patches_hash}");
         }
-        Ok(sha256(material.as_bytes()))
+        Ok(mires_config::sha256_bytes(material.as_bytes()))
     }
 
     /// The immutable sysroot directory computed in pure Rust for `emit_args` and `opt_level`.
@@ -445,7 +452,7 @@ impl Toolchain {
                 ));
             }
         };
-        let wanted_args = normalize_sysroot_emit_args(key.emit_args, self.panic);
+        let wanted_args = mires_config::normalized_emit_args_str(key.emit_args);
         let found = fs::read_to_string(sysroot.join(".js-args")).unwrap_or_default();
         let found_opt = fs::read_to_string(sysroot.join(".rust-opt-level")).unwrap_or_default();
         let found_key = fs::read_to_string(sysroot.join(".cache-key")).unwrap_or_default();
@@ -779,14 +786,6 @@ impl Toolchain {
     }
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let bytes = fs::read(path).map_err(|source| BuildError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    Ok(sha256(&bytes))
-}
-
 fn rustc_identity(channel: &str, script: &Path) -> Result<String> {
     let mut command = Command::new("rustc");
     command
@@ -809,122 +808,6 @@ fn rustc_identity(channel: &str, script: &Path) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout)
         .trim_end_matches('\n')
         .to_owned())
-}
-
-/// Digest of every non-hidden `*.patch` regular file directly inside `dir`, matching
-/// `jsc_patches_digest` in `scripts/sysroot-cache.sh`.
-fn patches_digest(dir: &Path) -> Result<String> {
-    if !dir.is_dir() {
-        return Ok(sha256(b"none\n"));
-    }
-    let mut patches = Vec::new();
-    let entries = fs::read_dir(dir).map_err(|source| BuildError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') || !name.ends_with(".patch") {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_file() {
-            patches.push((name, path));
-        }
-    }
-    if patches.is_empty() {
-        return Ok(sha256(b"none\n"));
-    }
-    patches.sort_by(|(left, _), (right, _)| left.cmp(right));
-    let mut material = String::new();
-    for (name, path) in patches {
-        let digest = sha256_file(&path)?;
-        let _ = writeln!(material, "{name} {digest}");
-    }
-    Ok(sha256(material.as_bytes()))
-}
-
-/// Digest of `<dir_name>/Cargo.toml` and every `.rs` file under `<dir_name>/src/`, matching
-/// `jsc_mires_std_digest` / `jsc_mires_test_digest` in `scripts/sysroot-cache.sh`.
-fn mires_crate_digest(root: &Path, dir_name: &str) -> Result<String> {
-    let dir = root.join(dir_name);
-    let mut material = String::new();
-    let mut found = false;
-
-    let manifest = dir.join("Cargo.toml");
-    if manifest.is_file() {
-        found = true;
-        let digest = sha256_file(&manifest)?;
-        let _ = writeln!(material, "Cargo.toml {digest}");
-    }
-
-    let src_dir = dir.join("src");
-    if src_dir.is_dir() {
-        let mut sources = Vec::new();
-        collect_rs_files("src", &src_dir, &mut sources)?;
-        sources.sort_by(|(left, _), (right, _)| left.cmp(right));
-        for (rel, path) in sources {
-            found = true;
-            let digest = sha256_file(&path)?;
-            let _ = writeln!(material, "{rel} {digest}");
-        }
-    }
-
-    if !found {
-        material.push_str("none\n");
-    }
-    Ok(sha256(material.as_bytes()))
-}
-
-#[cfg(test)]
-fn mires_std_digest(root: &Path) -> Result<String> {
-    mires_crate_digest(root, "mires-std")
-}
-
-fn collect_rs_files(prefix: &str, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result {
-    let entries = fs::read_dir(dir).map_err(|source| BuildError::Io {
-        path: dir.to_path_buf(),
-        source,
-    })?;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let rel = format!("{prefix}/{name}");
-        if file_type.is_dir() {
-            collect_rs_files(&rel, &path, out)?;
-        } else if file_type.is_file() && name.ends_with(".rs") {
-            out.push((rel, path));
-        }
-    }
-    Ok(())
-}
-
-/// Normalize emit-affecting backend arguments for a sysroot cache key, matching
-/// `jsc_normalize_emit_args` in `scripts/sysroot-cache.sh`.
-fn normalize_sysroot_emit_args(raw: &str, _panic: PanicMode) -> String {
-    const EMIT_KEYS: &[&str] = &["js-names"];
-
-    let mut by_key: BTreeMap<&str, &str> = BTreeMap::new();
-    for token in raw.split_whitespace() {
-        if let Some(name) = token.strip_prefix("js-profile=") {
-            if Profile::parse(name).is_none() {
-                by_key.insert("js-profile", token);
-            }
-            continue;
-        }
-        if let Some((key, _)) = token.split_once('=') {
-            if EMIT_KEYS.contains(&key) {
-                by_key.insert(key, token);
-            }
-        }
-    }
-
-    let mut sorted: Vec<&str> = by_key.into_values().collect();
-    sorted.sort_unstable();
-    sorted.join(" ")
 }
 
 /// A path as a command argument. A path that is not valid UTF-8 is passed on
@@ -1081,25 +964,22 @@ mod tests {
             "js-profile=release-size",
             "js-profile=release-balanced",
         ] {
-            assert_eq!(normalize_sysroot_emit_args(profile, PanicMode::Unwind), "");
-            assert_eq!(normalize_sysroot_emit_args(profile, PanicMode::Abort), "");
+            assert_eq!(mires_config::normalized_emit_args_str(profile), "");
         }
         assert_eq!(
-            normalize_sysroot_emit_args(
-                "js-opt=on js-minify=on js-cleanup=off js-modules=esm",
-                PanicMode::Unwind
+            mires_config::normalized_emit_args_str(
+                "js-opt=on js-minify=on js-cleanup=off js-modules=esm"
             ),
             ""
         );
         assert_eq!(
-            normalize_sysroot_emit_args(
-                "js-profile=release-speed js-names=mangled js-opt=on",
-                PanicMode::Unwind
+            mires_config::normalized_emit_args_str(
+                "js-profile=release-speed js-names=mangled js-opt=on"
             ),
             "js-names=mangled"
         );
         assert_eq!(
-            normalize_sysroot_emit_args("js-profile=report", PanicMode::Unwind),
+            mires_config::normalized_emit_args_str("js-profile=report"),
             "js-profile=report"
         );
     }
@@ -1390,8 +1270,8 @@ mod tests {
     #[test]
     fn mires_std_digest_hashes_cargo_toml_and_sorted_rs_files() {
         let dir = TempDir::new("mires-std-digest");
-        let empty = mires_std_digest(dir.path()).unwrap();
-        assert_eq!(empty, sha256(b"none\n"));
+        let empty = mires_config::mires_crate_digest(dir.path(), "mires-std").unwrap();
+        assert_eq!(empty, mires_config::sha256_bytes(b"none\n"));
 
         fs::create_dir_all(dir.path().join("mires-std/src/nested")).unwrap();
         fs::write(dir.path().join("mires-std/Cargo.toml"), "[package]\n").unwrap();
@@ -1403,12 +1283,15 @@ mod tests {
         .unwrap();
         fs::write(dir.path().join("mires-std/src/README.md"), "ignored\n").unwrap();
 
-        let first = mires_std_digest(dir.path()).unwrap();
+        let first = mires_config::mires_crate_digest(dir.path(), "mires-std").unwrap();
         assert_ne!(first, empty);
 
         // Non-.rs files inside mires-std/src do not affect the digest.
         fs::write(dir.path().join("mires-std/src/README.md"), "changed\n").unwrap();
-        assert_eq!(mires_std_digest(dir.path()).unwrap(), first);
+        assert_eq!(
+            mires_config::mires_crate_digest(dir.path(), "mires-std").unwrap(),
+            first
+        );
 
         // Editing a Rust source inside mires-std/src changes the digest.
         fs::write(
@@ -1416,7 +1299,10 @@ mod tests {
             "pub fn b() { let _ = 1; }\n",
         )
         .unwrap();
-        assert_ne!(mires_std_digest(dir.path()).unwrap(), first);
+        assert_ne!(
+            mires_config::mires_crate_digest(dir.path(), "mires-std").unwrap(),
+            first
+        );
     }
 
     #[test]

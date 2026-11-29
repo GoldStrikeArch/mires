@@ -835,8 +835,22 @@ fn finish(
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
-    let decl = rcgjs_object::sroa::analyze_jir(decl, input.opts.optimizer).decl;
-    let mut decl = rcgjs_object::optimizer::analyze(decl, input.opts.optimizer).decl;
+    let decl = if input.opts.applies(OptimizerPass::Sroa) {
+        rcgjs_object::sroa::analyze_jir_for(
+            decl,
+            input.opts.optimizer,
+            input.opts.ecma_target,
+            input.opts.str_repr,
+        )
+        .decl
+    } else {
+        decl
+    };
+    let mut decl = if input.opts.applies(OptimizerPass::AstDce) {
+        rcgjs_object::optimizer::analyze(decl, input.opts.optimizer).decl
+    } else {
+        decl
+    };
     if input.opts.applies(OptimizerPass::AstDce) {
         if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
             fn_opt::run_post_sroa_passes(params, body);

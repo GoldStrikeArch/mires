@@ -122,7 +122,6 @@ impl Spec {
                 .map(|(i, t)| Block {
                     stmts: Stmts(i as u32),
                     term: clone_term(t),
-                    unwind: None,
                 })
                 .collect(),
         }

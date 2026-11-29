@@ -95,7 +95,7 @@ struct ConsistencySolution {
 pub(crate) fn augment_plan(cx: BstrAugmentCx<'_>, pool: &mut NamePool, plan: &mut AbiPlan) {
     if !cx.opts.is_optimized()
         || cx.fat_str
-        || !crate::lower::bstr::enabled()
+        || !crate::lower::bstr::enabled_for(cx.opts)
         || crate::link::is_chunked(cx.opts, cx.table)
     {
         return;
