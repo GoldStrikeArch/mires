@@ -171,6 +171,7 @@ pub struct ProgramPlans<'a> {
     pub soa: Option<&'a crate::plan::soa_vec::SoaPlan>,
     pub nested_clone: crate::lower::NestedClone,
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
+    pub fat_str: bool,
 }
 
 impl Default for ProgramPlans<'_> {
@@ -190,6 +191,7 @@ impl Default for ProgramPlans<'_> {
             soa: None,
             nested_clone: crate::lower::NestedClone::default(),
             ascii: None,
+            fat_str: false,
         }
     }
 }
@@ -242,6 +244,9 @@ pub struct JsCx<'a> {
     pub nested_clone: crate::lower::NestedClone,
     /// Whole-program ASCII provenance facts for this function (`js-str=bytes`).
     ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
+    /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
+    /// slices (`analysis::str_provenance`).
+    pub fat_str: bool,
     /// The inline expression of every value the plan inlined, once its op has been lowered.
     exprs: RefCell<BTreeMap<ValueId, Expr>>,
     /// Normalized signed-`Int32` `(lo, hi)` pair expressions for 64-bit integer (`i64`/`u64`)
@@ -365,6 +370,7 @@ impl<'a> JsCx<'a> {
             soa_bool_refs: RefCell::new(BTreeMap::new()),
             nested_clone,
             ascii: plans.ascii,
+            fat_str: plans.fat_str,
             exprs: RefCell::new(BTreeMap::new()),
             pair_exprs: RefCell::new(BTreeMap::new()),
             carried_i64_overflow: RefCell::new(BTreeMap::new()),
@@ -419,8 +425,29 @@ impl<'a> JsCx<'a> {
     }
 
     /// Whether this lowering holds a `str` as a byte string (`js-str=bytes`).
+    /// Forced `false` when selective `&str` provenance promotes `&str` to `{ $b, $o, $l }`.
     pub(super) fn bstr_enabled(&self) -> bool {
-        crate::lower::bstr::enabled_for(self.opts)
+        !self.fat_str && crate::lower::bstr::enabled_for(self.opts)
+    }
+
+    /// Whether a pointer to `str` (`ty`) is held as a `{ $b, $o, $l }` UTF-8 fat slice: always
+    /// true for `&mut str` / `*const str` / `*mut str` / `NonNull<str>` / `Unique<str>` /
+    /// `Box<str>`, and also true for shared `&str` when `self.fat_str` is active.
+    pub(super) fn is_fat_str_ptr(&self, ty: TypeId) -> bool {
+        value::is_mut_str_ptr(self.table, ty)
+            || (self.fat_str && value::is_const_str_ptr(self.table, ty))
+    }
+
+    /// Host-boundary conversion mode for `&str` values crossing between Rust and JavaScript, or
+    /// `None` when `&str` is already a plain UTF-16 JavaScript string.
+    pub(super) fn str_host_mode(&self) -> Option<crate::lower::bstr::StrHostMode> {
+        if self.fat_str {
+            Some(crate::lower::bstr::StrHostMode::FatSlice)
+        } else if self.bstr_enabled() {
+            Some(crate::lower::bstr::StrHostMode::Bytes)
+        } else {
+            None
+        }
     }
 
     pub fn is_smi_u32_field(&self, struct_ty: TypeId, field: u32) -> bool {

@@ -95,7 +95,13 @@ pub(crate) fn lower_float_from_str(
     let param_expr = jsast::id(param_name);
     let parsed_expr = jsast::id(parsed_name);
 
-    let err_payload = build_parse_float_error(table, interns, err_var.fields[0].ty, &param_expr)?;
+    let err_payload = build_parse_float_error(
+        table,
+        interns,
+        err_var.fields[0].ty,
+        &param_expr,
+        input.fat_str,
+    )?;
 
     let ok_val = value::enum_value(
         table,
@@ -113,8 +119,20 @@ pub(crate) fn lower_float_from_str(
     )?;
 
     let helper = if is_f32 { "parse_f32" } else { "parse_f64" };
+    let parse_arg = if input.fat_str {
+        jsast::rt_call(
+            "bytes_str",
+            vec![
+                jsast::member(param_expr.clone(), rcgjs_object::ptr::BUF),
+                jsast::member(param_expr.clone(), rcgjs_object::ptr::OFF),
+                jsast::member(param_expr, rcgjs_object::ptr::LEN),
+            ],
+        )
+    } else {
+        param_expr
+    };
     let stmts = vec![
-        jsast::const_(parsed_name, jsast::rt_call(helper, vec![param_expr])),
+        jsast::const_(parsed_name, jsast::rt_call(helper, vec![parse_arg])),
         jsast::ret(jsast::cond(
             jsast::binary(BinOp::StrictEq, parsed_expr, jsast::undefined()),
             err_val,
@@ -159,6 +177,7 @@ fn build_parse_float_error(
     interns: &Interns,
     err_ty: TypeId,
     src: &Expr,
+    fat_str: bool,
 ) -> Option<Expr> {
     let err_desc = table.get(err_ty)?;
     let TypeKind::Adt {
@@ -200,10 +219,15 @@ fn build_parse_float_error(
     }
     let empty_val = value::enum_value(table, interns, kind_ty, empty_idx?, Vec::new())?;
     let invalid_val = value::enum_value(table, interns, kind_ty, invalid_idx?, Vec::new())?;
+    let len_prop = if fat_str {
+        rcgjs_object::ptr::LEN
+    } else {
+        "length"
+    };
     let kind_expr = jsast::cond(
         jsast::binary(
             BinOp::StrictEq,
-            jsast::member(src.clone(), "length"),
+            jsast::member(src.clone(), len_prop),
             jsast::num(0),
         ),
         empty_val,

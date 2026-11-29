@@ -606,7 +606,8 @@ fn is_skipped_stdlib_hook(
     }
     if let Some(body) = item.jir.body.as_ref() {
         if let BodySemantic::Standard(op) = body.semantic {
-            if (heap.typed_heap_enabled && (op.is_typed_heap() || op.is_fast_str_op()))
+            if (heap.typed_heap_enabled
+                && (op.is_typed_heap() || (!heap.fat_str && op.is_fast_str_op())))
                 || (heap.native_string_enabled && op.is_native_string())
                 || (heap.native_vec_enabled && op.is_native_vec())
             {

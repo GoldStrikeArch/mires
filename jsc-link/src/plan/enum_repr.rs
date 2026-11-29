@@ -149,6 +149,7 @@ pub(crate) fn is_representation_opaque_runtime(callee: &Callee, interns: &Intern
             | "nstr_repeat"
             | "bstr_in"
             | "bstr_out"
+            | "fstr_out"
             | "bstr_bytes"
             | "bstr_bytes_mut"
             | "bstr_of"
@@ -1370,14 +1371,47 @@ fn is_zst_global(ty: TypeId, global: &BTreeMap<TypeId, TypeDescriptor>) -> bool 
 }
 
 fn is_uninhabited_global(ty: TypeId, global: &BTreeMap<TypeId, TypeDescriptor>) -> bool {
+    is_uninhabited_global_at(ty, global, 0)
+}
+
+fn is_uninhabited_global_at(
+    ty: TypeId,
+    global: &BTreeMap<TypeId, TypeDescriptor>,
+    depth: usize,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
     let peeled = peel_global(ty, global);
     match global.get(&peeled).map(|d| &d.kind) {
         Some(TypeKind::Never) => true,
+        Some(TypeKind::Pattern(base)) => is_uninhabited_global_at(*base, global, depth + 1),
+        Some(TypeKind::Tuple(elements)) => elements
+            .iter()
+            .any(|e| is_uninhabited_global_at(*e, global, depth + 1)),
+        Some(TypeKind::Array { element, length }) => {
+            *length > 0 && is_uninhabited_global_at(*element, global, depth + 1)
+        }
+        Some(TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        }) => variants.first().is_some_and(|variant| {
+            variant
+                .fields
+                .iter()
+                .any(|f| is_uninhabited_global_at(f.ty, global, depth + 1))
+        }),
         Some(TypeKind::Adt {
             form: NominalForm::Enum,
             variants,
             ..
-        }) => variants.is_empty(),
+        }) => variants.iter().all(|variant| {
+            variant
+                .fields
+                .iter()
+                .any(|f| is_uninhabited_global_at(f.ty, global, depth + 1))
+        }),
         _ => false,
     }
 }

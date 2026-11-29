@@ -532,18 +532,31 @@ fn analyze_reachable_graph(
     if pre_changed {
         (reachable, parents) = reach(dcx, table);
     }
-    let js_export_moved = js_export_facades(table, &mut reachable, lane_run.heap());
+    let fat_str = lane_run.fat_str();
+    let js_export_moved = js_export_facades(table, &mut reachable, lane_run.heap(), fat_str);
     for (name, body) in &js_export_moved {
         lane_run.rename(name, body);
     }
-    let facades_changed = if crate::lower::bstr::enabled() {
-        let facades = byte_string_facades(dcx, table, &mut reachable);
+    let str_host_mode = if fat_str {
+        Some(crate::lower::bstr::StrHostMode::FatSlice)
+    } else if crate::lower::bstr::enabled() {
+        Some(crate::lower::bstr::StrHostMode::Bytes)
+    } else {
+        None
+    };
+    let facades_changed = if let Some(mode) = str_host_mode {
+        let facades = byte_string_facades(dcx, table, &mut reachable, mode);
         for (name, body) in &facades {
             lane_run.rename(name, body);
         }
         let pre_synth = reachable.len();
         let native_vec_enabled = lane_run.native_vec_enabled();
-        crate::lower::bstr::synthesize_converters(table, &mut reachable, native_vec_enabled);
+        crate::lower::bstr::synthesize_converters_for(
+            table,
+            &mut reachable,
+            native_vec_enabled,
+            mode,
+        );
         !js_export_moved.is_empty() || !facades.is_empty() || reachable.len() != pre_synth
     } else {
         let facades = track_caller_location_facades(table, &mut reachable);
@@ -558,7 +571,7 @@ fn analyze_reachable_graph(
     if facades_changed || dedup.references_changed() {
         (reachable, parents) = reach(dcx, table);
     }
-    if crate::lower::bstr::enabled() {
+    if !fat_str && crate::lower::bstr::enabled() {
         refuse_hybrid_strings(dcx, table, &reachable);
     }
     dedup.retain_reachable(&reachable);
@@ -882,6 +895,7 @@ fn js_export_facades(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
     heap: &crate::analysis::heap::HeapPlan,
+    fat_str: bool,
 ) -> Vec<(JsName, JsName)> {
     use crate::jir::semantic::BodySemantic;
     use crate::lower::bstr;
@@ -889,7 +903,7 @@ fn js_export_facades(
         build_js_export_wrapper_with_pool, needs_js_export_wrapper, BoundaryCx, MarshalPool,
     };
 
-    let bstr_enabled = bstr::enabled();
+    let bstr_enabled = !fat_str && bstr::enabled();
     let mut pool = MarshalPool::with_reserved(table.keys().map(|k| k.as_str().to_owned()));
     let mut eligible = Vec::new();
 
@@ -920,6 +934,7 @@ fn js_export_facades(
             interns,
             heap,
             bstr: bstr_enabled,
+            fat_str,
         };
         if !needs_js_export_wrapper(&boundary, signature) {
             continue;
@@ -950,6 +965,7 @@ fn js_export_facades(
             interns,
             heap,
             bstr: bstr_enabled,
+            fat_str,
         };
         let mut inner = JsName::new(format!("{}$rs", name.as_str()));
         if table.contains_key(&inner) || reserved_inners.contains(&inner) {
@@ -976,13 +992,14 @@ fn js_export_facades(
             let loc_param = "a_loc".to_owned();
             let loc_id = jsast::id(loc_param.clone());
             let file_member = jsast::member(loc_id.clone(), file_key.clone());
+            let file_is_fat_str = file_is_mut_str || fat_str;
             let default_file = if bstr_enabled {
                 if file_is_mut_str {
                     jsast::rt_call("bstr_bytes", vec![bstr::literal("<host>")])
                 } else {
                     bstr::literal("<host>")
                 }
-            } else if file_is_mut_str {
+            } else if file_is_fat_str {
                 jsast::rt_call("str_bytes", vec![jsast::string("<host>")])
             } else {
                 jsast::string("<host>")
@@ -1018,7 +1035,7 @@ fn js_export_facades(
                     ]);
                     jsast::rt_call("bstr_ref_in", vec![loc_id.clone(), loc_spec])
                 }
-            } else if file_is_mut_str {
+            } else if file_is_fat_str {
                 jsast::cond(
                     jsast::binary(
                         jsast::BinOp::StrictEq,
@@ -1108,8 +1125,10 @@ fn byte_string_facades(
     dcx: &Sink,
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
+    mode: crate::lower::bstr::StrHostMode,
 ) -> Vec<(JsName, JsName)> {
-    use crate::lower::bstr::{self, Crossing};
+    use crate::lower::bstr::{self, Crossing, StrHostMode};
+    let is_fat = mode == StrHostMode::FatSlice;
     let (global_loc_defs, core_crate_ids) = collect_panic_location_context(table);
     let mut facades = Vec::new();
     for name in reachable.iter() {
@@ -1137,8 +1156,7 @@ fn byte_string_facades(
         }
         let refuse = |why: &str| {
             dcx.err(format!(
-                "rustc_codegen_js: `js-str=bytes` cannot give the exported `{}` a byte-string \
-                 facade: {why}",
+                "rustc_codegen_js: cannot give the exported `{}` a string boundary facade: {why}",
                 name.as_str()
             ))
         };
@@ -1149,7 +1167,11 @@ fn byte_string_facades(
             refuse("its JavaScript parameters are not one per Rust argument");
             continue;
         }
-        let inner = JsName::new(format!("{}$bstr", name.as_str()));
+        let inner = JsName::new(format!(
+            "{}${}",
+            name.as_str(),
+            if is_fat { "fstr" } else { "bstr" }
+        ));
         if table.contains_key(&inner) {
             refuse("its body's private name is taken");
             continue;
@@ -1162,7 +1184,14 @@ fn byte_string_facades(
             .iter()
             .zip(&params)
             .map(|(ty, param)| {
-                bstr::host_convert(types, interns, *ty, jsast::id(param.clone()), Crossing::In)
+                bstr::host_convert_for(
+                    types,
+                    interns,
+                    *ty,
+                    jsast::id(param.clone()),
+                    Crossing::In,
+                    mode,
+                )
             })
             .collect();
         let mut arguments = match arguments {
@@ -1181,7 +1210,9 @@ fn byte_string_facades(
                 &global_loc_defs,
                 &core_crate_ids,
             );
-            let default_file = if file_is_mut_str {
+            let default_file = if is_fat {
+                jsast::rt_call("str_bytes", vec![jsast::string("<host>")])
+            } else if file_is_mut_str {
                 jsast::rt_call("bstr_bytes", vec![bstr::literal("<host>")])
             } else {
                 bstr::literal("<host>")
@@ -1191,7 +1222,23 @@ fn byte_string_facades(
                 (line_key.clone(), jsast::num(0)),
                 (col_key.clone(), jsast::num(1)),
             ]);
-            let wrapped_loc = if file_is_mut_str {
+            let wrapped_loc = if is_fat {
+                let loc_id = jsast::id(loc_param.clone());
+                let file_member = jsast::member(loc_id.clone(), file_key.clone());
+                jsast::cond(
+                    jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::unary(jsast::UnOp::TypeOf, file_member.clone()),
+                        jsast::string("string"),
+                    ),
+                    jsast::object(vec![
+                        (file_key, jsast::rt_call("str_bytes", vec![file_member])),
+                        (line_key.clone(), jsast::member(loc_id.clone(), line_key)),
+                        (col_key.clone(), jsast::member(loc_id.clone(), col_key)),
+                    ]),
+                    loc_id,
+                )
+            } else if file_is_mut_str {
                 let loc_id = jsast::id(loc_param.clone());
                 let file_member = jsast::member(loc_id.clone(), file_key.clone());
                 let converted_file = jsast::rt_call(
@@ -1231,8 +1278,14 @@ fn byte_string_facades(
             arguments.push(loc_expr);
         }
         let call = jsast::call(jsast::id(inner.as_str().to_owned()), arguments);
-        let result = match bstr::host_convert(types, interns, signature.result, call, Crossing::Out)
-        {
+        let result = match bstr::host_convert_for(
+            types,
+            interns,
+            signature.result,
+            call,
+            Crossing::Out,
+            mode,
+        ) {
             Ok(result) => result,
             Err(why) => {
                 refuse(&why);
@@ -1242,7 +1295,16 @@ fn byte_string_facades(
         let decl = jsast::function(name.as_str().to_owned(), params, vec![jsast::ret(result)]);
         facades.push((name.clone(), inner, decl));
     }
-    install_export_facades(table, reachable, facades, "js-str=bytes facade")
+    install_export_facades(
+        table,
+        reachable,
+        facades,
+        if is_fat {
+            "fat-str facade"
+        } else {
+            "js-str=bytes facade"
+        },
+    )
 }
 
 /// Under default UTF-16 `str` mode, exported `#[track_caller]` functions whose `Location` stores
@@ -3716,7 +3778,12 @@ mod tests {
         let mut table = BTreeMap::from([(JsName::new("tc_exported".to_owned()), tc_item)]);
         let mut reachable = vec![JsName::new("tc_exported".to_owned())];
         let dcx = Sink::new();
-        let moved = byte_string_facades(&dcx, &mut table, &mut reachable);
+        let moved = byte_string_facades(
+            &dcx,
+            &mut table,
+            &mut reachable,
+            crate::lower::bstr::StrHostMode::Bytes,
+        );
         assert_eq!(dcx.errors(), 0);
         assert_eq!(
             moved,
@@ -3966,7 +4033,12 @@ mod tests {
         let mut table = BTreeMap::from([(JsName::new("tc_ambig".to_owned()), tc_item)]);
         let mut reachable = vec![JsName::new("tc_ambig".to_owned())];
         let dcx = Sink::new();
-        let moved = byte_string_facades(&dcx, &mut table, &mut reachable);
+        let moved = byte_string_facades(
+            &dcx,
+            &mut table,
+            &mut reachable,
+            crate::lower::bstr::StrHostMode::Bytes,
+        );
         assert_eq!(dcx.errors(), 0);
         assert_eq!(moved.len(), 1);
         let facade_js = &table[&JsName::new("tc_ambig".to_owned())].js;

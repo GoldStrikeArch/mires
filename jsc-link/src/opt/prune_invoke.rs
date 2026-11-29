@@ -128,6 +128,7 @@ pub(crate) fn is_non_throwing_sysroot_shim_member(sym: &str) -> bool {
             | "str_len"
             | "bstr_in"
             | "bstr_out"
+            | "fstr_out"
             | "bstr_char"
             | "bstr_bytes"
             | "bstr_bytes_mut"

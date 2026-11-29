@@ -350,6 +350,7 @@ fn check_emission(
                         byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
                         heap: None,
                         nested_clone: crate::lower::NestedClone::default(),
+                        fat_str: false,
                     };
                     let lowered = function::lower(&input, func, &plan, structured.region).unwrap();
                     let mut decl =

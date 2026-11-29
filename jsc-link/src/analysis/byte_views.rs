@@ -151,7 +151,7 @@ pub fn analyze_reachable(
 }
 
 /// Collects the unforgeable `DefinitionId::crate_id` values belonging to `core` and `alloc`.
-fn collect_std_crate_ids(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<u64> {
+pub(crate) fn collect_std_crate_ids(table: &BTreeMap<JsName, LinkItem>) -> BTreeSet<u64> {
     let mut ids = BTreeSet::new();
     for item in table.values() {
         let Some(body) = item.jir.body.as_ref() else {
@@ -406,7 +406,7 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
     }
 }
 
-fn collect_reachable_items(
+pub(crate) fn collect_reachable_items(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     native_bodies: &BTreeMap<JsName, NativeBody>,
@@ -427,7 +427,7 @@ fn collect_reachable_items(
 /// Only folds `UnaryOp::Not` on `bool` and comparison ops on `bool` / unsigned integers so
 /// integer bitwise `!`, signed integer comparisons, and floating-point comparisons are never
 /// mis-folded.
-fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RBlockId> {
+pub(crate) fn reachable_blocks(func: &Func, ty_table: &TypeTable) -> BTreeSet<RBlockId> {
     let mut consts: Vec<Option<u128>> = vec![None; func.values.len()];
     for block in &func.blocks {
         for op in &block.ops {

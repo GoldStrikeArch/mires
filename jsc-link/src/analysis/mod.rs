@@ -15,3 +15,4 @@ pub mod js_alloc;
 pub mod param_use;
 pub(crate) mod reach;
 pub mod refs;
+pub mod str_provenance;

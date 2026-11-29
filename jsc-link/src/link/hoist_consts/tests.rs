@@ -52,7 +52,14 @@ fn test_run(opts: Opts, items: Vec<(&str, Stmt)>) -> TestRunOutput {
             None,
         ));
     }
-    let added = run_with_opts(&mut table, &mut lowered, &mut defined, &mut live, &opts);
+    let added = run_with_opts(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
     (table, lowered, defined, live, added)
 }
 
@@ -387,7 +394,14 @@ fn splits_internal_bigint_struct_properties_including_materialized_temps() {
         ecma_target: EcmaTarget::Es2018,
         ..Opts::default()
     };
-    let _ = run_with_opts(&mut table, &mut lowered, &mut defined, &mut live, &opts);
+    let _ = run_with_opts(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
 
     let make_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
     let read_js = jsast::stmt_to_string(&lowered[1].1.as_ref().unwrap().decl);
@@ -500,7 +514,14 @@ fn encodes_internal_enum_tags_as_dense_ints_while_respecting_exclusions() {
         optimizer: OptimizerMode::On,
         ..Opts::default()
     };
-    let _ = run_with_opts(&mut table, &mut lowered, &mut defined, &mut live, &opts);
+    let _ = run_with_opts(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
     let rendered = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
     assert!(rendered.contains("{ TAG: 0 }"), "{rendered}");
     assert!(rendered.contains("v.TAG = 1;"), "{rendered}");

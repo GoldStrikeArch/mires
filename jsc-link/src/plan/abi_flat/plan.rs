@@ -1039,11 +1039,24 @@ struct ProgramCallScan {
 }
 
 /// Plans the flat ABI while retaining the baseline signature of `excluded` items.
+#[cfg(test)]
 pub fn plan_excluding(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     opts: &Opts,
     excluded: &BTreeSet<ItemId>,
+) -> AbiPlan {
+    plan_excluding_with_fat_str(table, funcs, opts, excluded, false)
+}
+
+/// Plans the flat ABI while retaining the baseline signature of `excluded` items and respecting
+/// selective fat-slice `&str` promotion (`fat_str`).
+pub fn plan_excluding_with_fat_str(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    opts: &Opts,
+    excluded: &BTreeSet<ItemId>,
+    fat_str: bool,
 ) -> AbiPlan {
     let mut plan = AbiPlan::default();
     if !opts.flat_abi || !opts.analyzes(crate::opts::OptimizerPass::Sroa) {
@@ -1095,6 +1108,7 @@ pub fn plan_excluding(
             excluded,
             ineligible: &call_scan.ineligible,
             pinned_by_tracked_caller: &call_scan.pinned_by_tracked_caller,
+            fat_str,
         },
         &mut pool,
         &mut plan,

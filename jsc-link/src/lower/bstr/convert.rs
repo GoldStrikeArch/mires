@@ -17,7 +17,7 @@ use crate::jir::types::{
 use crate::jsast::{self, Expr, Stmt};
 
 use super::super::js::value;
-use super::{host_in, host_out, is_str_pointer};
+use super::{host_in_for, host_out_for, is_str_pointer, StrHostMode};
 
 const MAX_DEPTH: usize = 64;
 
@@ -1021,10 +1021,10 @@ fn is_ref_target(table: &TypeTable, interns: &Interns, target: ConvTarget) -> bo
     }
 }
 
-fn wrap_leaf(leaf: LeafKind, value: Expr, dir: Crossing) -> Expr {
+fn wrap_leaf(leaf: LeafKind, value: Expr, dir: Crossing, mode: StrHostMode) -> Expr {
     let conv = match dir {
-        Crossing::Out => host_out(value.clone()),
-        Crossing::In => host_in(value.clone()),
+        Crossing::Out => host_out_for(value.clone(), mode),
+        Crossing::In => host_in_for(value.clone(), mode),
     };
     match leaf {
         LeafKind::Str => conv,
@@ -1032,8 +1032,8 @@ fn wrap_leaf(leaf: LeafKind, value: Expr, dir: Crossing) -> Expr {
             let param = "$u0".to_owned();
             let id = jsast::id(param.clone());
             let body = match dir {
-                Crossing::Out => host_out(id.clone()),
-                Crossing::In => host_in(id.clone()),
+                Crossing::Out => host_out_for(id.clone(), mode),
+                Crossing::In => host_in_for(id.clone(), mode),
             };
             jsast::call(
                 jsast::arrow(
@@ -1072,18 +1072,38 @@ pub(super) struct ConvCx<'a> {
     table: &'a TypeTable,
     interns: &'a Interns,
     native_vec: bool,
+    mode: StrHostMode,
     cache: BTreeMap<(ConvTarget, Crossing), Result<Option<JsName>, ConvError>>,
     pending: Vec<(ConvTarget, Crossing)>,
 }
 
 impl<'a> ConvCx<'a> {
-    pub(super) fn new(table: &'a TypeTable, interns: &'a Interns, native_vec: bool) -> Self {
+    pub(super) fn new(
+        table: &'a TypeTable,
+        interns: &'a Interns,
+        native_vec: bool,
+        mode: StrHostMode,
+    ) -> Self {
         Self {
             table,
             interns,
             native_vec,
+            mode,
             cache: BTreeMap::new(),
             pending: Vec::new(),
+        }
+    }
+
+    fn leaf_spec_expr(&self, leaf: LeafKind) -> Expr {
+        match self.mode {
+            StrHostMode::Bytes => jsast::string(match leaf {
+                LeafKind::Str => "s",
+                LeafKind::MaybeUninitStr => "u",
+            }),
+            StrHostMode::FatSlice => jsast::array(vec![
+                jsast::member(jsast::id("__rt"), "fstr_out"),
+                jsast::member(jsast::id("__rt"), "fstr_str_in"),
+            ]),
         }
     }
 
@@ -1109,11 +1129,19 @@ impl<'a> ConvCx<'a> {
             }
             let mut hasher = TargetHasher::new(self.table, self.interns, dir);
             hasher.hash_target(target, 0)?;
-            let prefix = match (dir, is_ref_target(self.table, self.interns, target)) {
-                (Crossing::Out, false) => "$bstr$out$",
-                (Crossing::In, false) => "$bstr$in$",
-                (Crossing::Out, true) => "$bstr$out$r$",
-                (Crossing::In, true) => "$bstr$in$r$",
+            let prefix = match (
+                self.mode,
+                dir,
+                is_ref_target(self.table, self.interns, target),
+            ) {
+                (StrHostMode::Bytes, Crossing::Out, false) => "$bstr$out$",
+                (StrHostMode::Bytes, Crossing::In, false) => "$bstr$in$",
+                (StrHostMode::Bytes, Crossing::Out, true) => "$bstr$out$r$",
+                (StrHostMode::Bytes, Crossing::In, true) => "$bstr$in$r$",
+                (StrHostMode::FatSlice, Crossing::Out, false) => "$fstr$out$",
+                (StrHostMode::FatSlice, Crossing::In, false) => "$fstr$in$",
+                (StrHostMode::FatSlice, Crossing::Out, true) => "$fstr$out$r$",
+                (StrHostMode::FatSlice, Crossing::In, true) => "$fstr$in$r$",
             };
             Ok(Some(JsName::new(format!(
                 "{prefix}{:016x}",
@@ -1129,10 +1157,7 @@ impl<'a> ConvCx<'a> {
             return Ok(None);
         }
         if let Some(leaf) = leaf_kind(self.table, self.interns, ty) {
-            return Ok(Some(jsast::string(match leaf {
-                LeafKind::Str => "s",
-                LeafKind::MaybeUninitStr => "u",
-            })));
+            return Ok(Some(self.leaf_spec_expr(leaf)));
         }
         self.target_pair_expr(ConvTarget::Type(ty, Mode::Ref))
     }
@@ -1159,10 +1184,10 @@ impl<'a> ConvCx<'a> {
         if let Some(leaf) = leaf_kind(self.table, self.interns, ty) {
             return Ok(match leaf {
                 LeafKind::Str => match dir {
-                    Crossing::Out => host_out(read),
-                    Crossing::In => host_in(read),
+                    Crossing::Out => host_out_for(read, self.mode),
+                    Crossing::In => host_in_for(read, self.mode),
                 },
-                LeafKind::MaybeUninitStr => wrap_leaf(leaf, read, dir),
+                LeafKind::MaybeUninitStr => wrap_leaf(leaf, read, dir, self.mode),
             });
         }
         let target = ConvTarget::Type(ty, Mode::Val);
@@ -1186,14 +1211,14 @@ impl<'a> ConvCx<'a> {
             ConvTarget::ArrayBuf(elem) => {
                 let elem_spec = self
                     .child_spec_expr(elem)?
-                    .unwrap_or_else(|| jsast::string("s"));
+                    .unwrap_or_else(|| self.leaf_spec_expr(LeafKind::Str));
                 let spec = jsast::object_of(vec![("k", jsast::string("a")), ("c", elem_spec)]);
                 body.push(ref_ret(dir, spec));
             }
             ConvTarget::RawVecPtr(elem) => {
                 let elem_spec = self
                     .child_spec_expr(elem)?
-                    .unwrap_or_else(|| jsast::string("s"));
+                    .unwrap_or_else(|| self.leaf_spec_expr(LeafKind::Str));
                 let spec = jsast::object_of(vec![("k", jsast::string("slice")), ("c", elem_spec)]);
                 body.push(ref_ret(dir, spec));
             }
@@ -1557,6 +1582,7 @@ impl<'a> ConvCx<'a> {
 /// `value`, a JavaScript value of Rust type `ty`, as it must cross the host boundary in
 /// `direction`: every `str` it reaches converted, everything else exactly as it was, so the host
 /// sees what it sees under `js-str=utf16` and Rust holds what it would have held.
+#[cfg(test)]
 pub fn host_convert(
     table: &TypeTable,
     interns: &Interns,
@@ -1564,28 +1590,49 @@ pub fn host_convert(
     value: Expr,
     direction: Crossing,
 ) -> Result<Expr, String> {
-    host_convert_carrier(table, interns, ty, Carrier::Baseline, value, direction)
+    host_convert_for(table, interns, ty, value, direction, StrHostMode::Bytes)
 }
 
-/// Like [`host_convert`], accounting for an explicit non-baseline value [`Carrier`] at the host
+/// Like [`host_convert`], parameterized by [`StrHostMode`].
+pub fn host_convert_for(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    value: Expr,
+    direction: Crossing,
+    mode: StrHostMode,
+) -> Result<Expr, String> {
+    host_convert_carrier_for(
+        table,
+        interns,
+        ty,
+        Carrier::Baseline,
+        value,
+        direction,
+        mode,
+    )
+}
+
+/// Like [`host_convert_for`], accounting for an explicit non-baseline value [`Carrier`] at the host
 /// boundary (`Carrier::NativeVec` / `Carrier::SliceView`).
-pub fn host_convert_carrier(
+pub fn host_convert_carrier_for(
     table: &TypeTable,
     interns: &Interns,
     ty: TypeId,
     carrier: Carrier,
     value: Expr,
     direction: Crossing,
+    mode: StrHostMode,
 ) -> Result<Expr, String> {
     if !reaches_str(table, ty) || table.is_zst(ty) {
         return Ok(value);
     }
     if let Some(leaf) = leaf_kind(table, interns, ty) {
-        return Ok(wrap_leaf(leaf, value, direction));
+        return Ok(wrap_leaf(leaf, value, direction, mode));
     }
     let _ = carrier;
     let target = ConvTarget::Type(ty, Mode::Val);
-    let mut cx = ConvCx::new(table, interns, false);
+    let mut cx = ConvCx::new(table, interns, false, mode);
     match cx
         .target_name(target, direction)
         .map_err(|e| e.to_string())?
@@ -1643,18 +1690,24 @@ pub(super) fn make_link_item(name: JsName, decl: Stmt) -> LinkItem {
 
 /// Synthesizes deduplicated `$bstr$out$...` and `$bstr$in$...` converter [`LinkItem`]s into
 /// `table` (and appends them to `reachable`) for every `$bstr$` helper called by reachable items.
-pub fn synthesize_converters(
+/// Synthesizes deduplicated `$bstr$` or `$fstr$` converter [`LinkItem`]s for `mode`.
+pub fn synthesize_converters_for(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &mut Vec<JsName>,
     native_vec: bool,
+    mode: StrHostMode,
 ) {
+    let prefix = match mode {
+        StrHostMode::Bytes => "$bstr$",
+        StrHostMode::FatSlice => "$fstr$",
+    };
     let mut needed: BTreeSet<JsName> = BTreeSet::new();
     for name in reachable.iter() {
         let Some(item) = table.get(name) else {
             continue;
         };
         for r in &item.refs {
-            if r.as_str().starts_with("$bstr$") && !table.contains_key(r) {
+            if r.as_str().starts_with(prefix) && !table.contains_key(r) {
                 needed.insert(r.clone());
             }
         }
@@ -1679,7 +1732,7 @@ pub fn synthesize_converters(
         };
         let interns: Interns = interns_ref.clone();
         let types = &interns.types;
-        let mut cx = ConvCx::new(types, &interns, native_vec);
+        let mut cx = ConvCx::new(types, &interns, native_vec, mode);
         let mut expanded: BTreeSet<(ConvTarget, Crossing)> = BTreeSet::new();
 
         for desc in types.descriptors() {

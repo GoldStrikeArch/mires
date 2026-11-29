@@ -97,6 +97,7 @@ const ALL_CRATES = [
   "sha2",
   "smallvec",
   "tinytemplate",
+  "toml",
   "toml_edit",
   "unicode_ident",
   "url",

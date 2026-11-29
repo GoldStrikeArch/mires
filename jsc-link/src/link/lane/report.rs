@@ -368,6 +368,8 @@ pub(crate) struct LaneRun {
     pub(super) heap: crate::analysis::heap::HeapPlan,
     /// Whether universal flat `Vec<T, Global>` representation was active.
     pub(super) native_vec_enabled: bool,
+    /// Whether selective `&str` pointer/offset provenance promoted `&str` to `{ $b, $o, $l }`.
+    pub(super) fat_str: bool,
 }
 
 impl LaneRun {
@@ -379,6 +381,11 @@ impl LaneRun {
     /// Whether universal flat `Vec<T, Global>` representation was active.
     pub(crate) fn native_vec_enabled(&self) -> bool {
         self.native_vec_enabled
+    }
+
+    /// Whether selective `&str` pointer/offset provenance promoted `&str` to `{ $b, $o, $l }`.
+    pub(crate) fn fat_str(&self) -> bool {
+        self.fat_str
     }
 
     /// The items the lowerer declined. The exit gate's number.

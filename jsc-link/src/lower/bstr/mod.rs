@@ -36,10 +36,39 @@ use crate::opts::StrRepr;
 
 use super::js::value;
 
+#[cfg(test)]
+pub use convert::host_convert;
 pub use convert::{
-    host_convert, host_convert_carrier, reaches_str, synthesize_converters, Crossing,
+    host_convert_carrier_for, host_convert_for, reaches_str, synthesize_converters_for, Crossing,
 };
 pub use opt::{leftover_helper, rewrite};
+
+/// How Rust `&str` values cross between Rust and the JavaScript host when `&str` is NOT a plain
+/// UTF-16 JavaScript string.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum StrHostMode {
+    /// `js-str=bytes`: `&str` is a Latin-1 byte string (`bstr_in` / `bstr_out`).
+    Bytes,
+    /// Selective `&str` provenance: `&str` is a `{ $b, $o, $l }` UTF-8 byte slice
+    /// (`str_bytes` / `fstr_out`).
+    FatSlice,
+}
+
+/// Host text becoming a Rust `&str` under `mode`.
+pub fn host_in_for(value: Expr, mode: StrHostMode) -> Expr {
+    match mode {
+        StrHostMode::Bytes => host_in(value),
+        StrHostMode::FatSlice => jsast::rt_call("str_bytes", vec![value]),
+    }
+}
+
+/// Rust `&str` becoming host UTF-16 text under `mode`.
+pub fn host_out_for(value: Expr, mode: StrHostMode) -> Expr {
+    match mode {
+        StrHostMode::Bytes => host_out(value),
+        StrHostMode::FatSlice => jsast::rt_call("fstr_out", vec![value]),
+    }
+}
 
 /// `__rt.bstr_in(value)`: host text as the Rust `str` it becomes.
 pub fn host_in(value: Expr) -> Expr {

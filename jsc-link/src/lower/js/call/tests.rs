@@ -136,6 +136,7 @@ fn lower_func(interns: &Interns, func: &Func, heap: &HeapPlan) -> String {
         },
         heap: Some(heap),
         nested_clone: NestedClone::default(),
+        fat_str: false,
     };
     jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
 }
@@ -306,6 +307,7 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         all_adts_boxed: false,
         smi_u32_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::from([vec_obj]),
+        fat_str: false,
     };
 
     let std_call = |res, op, args, name| Op {
@@ -652,6 +654,7 @@ fn lower_func_bstr(
         byte_views,
         heap: Some(heap),
         nested_clone: NestedClone::default(),
+        fat_str: false,
     };
     let func_ascii = ascii.map(|a| a.for_item(&js_name));
     jsast::stmt_to_string(

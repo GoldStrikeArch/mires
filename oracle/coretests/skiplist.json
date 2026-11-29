@@ -131,7 +131,6 @@
   },
   "release_skipped_modules": {},
   "skipped_tests": {
-    "char::test_encode_utf8": "dev js-str=hybrid reborrow of &mut str -> &str allocates fresh buffer on as_ptr() (passes in release)",
     "macros::cfg_select_no_duplication_on_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
     "mem::align_of_32": "32-bit-only test (#[cfg(target_pointer_width = \"32\")]); omitted on 64-bit native host",
     "mem::align_of_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
@@ -170,7 +169,5 @@
     "slice::test_flatten_mut_size_overflow": "0001-panic-without-formatting.patch strips formatted slice::as_flattened_mut overflow message",
     "slice::test_flatten_size_overflow": "0001-panic-without-formatting.patch strips formatted slice::as_flattened overflow message"
   },
-  "release_skipped_tests": {
-    "option::test_get_str": "Under release-balanced/release-speed native_string, String::as_ptr() allocates a temporary byte view per call rather than sharing a linear heap address (passes in dev)"
-  }
+  "release_skipped_tests": {}
 }

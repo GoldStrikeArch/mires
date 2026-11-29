@@ -459,8 +459,9 @@ pub(crate) fn run(
     lowered: &mut [LoweredRow],
     defined: &mut BTreeSet<JsName>,
     live: &mut BTreeSet<JsName>,
+    fat_str: bool,
 ) -> bool {
-    run_with_opts(table, lowered, defined, live, crate::opts::get())
+    run_with_opts(table, lowered, defined, live, crate::opts::get(), fat_str)
 }
 
 fn run_with_opts(
@@ -469,6 +470,7 @@ fn run_with_opts(
     defined: &mut BTreeSet<JsName>,
     live: &mut BTreeSet<JsName>,
     opts: &Opts,
+    fat_str: bool,
 ) -> bool {
     if opts.optimizer != OptimizerMode::On {
         return false;
@@ -565,7 +567,7 @@ fn run_with_opts(
     // Pass 2: Expression constants (`Location` objects, inline `[...][i]`, inline `new Uint8Array([...])[i]`
     // LUTs, capture-free `() => <const>`) and shared unreachable-abort outlining. ES2018 BigInt
     // constants are hoisted afterwards by `lower::bigint::hoist` with load-safe `$BI_ok` / `$BI_no()` guards.
-    let bstr_strings = crate::lower::bstr::enabled();
+    let bstr_strings = !fat_str && crate::lower::bstr::enabled();
     let mut collector = HoistCollector {
         allow_bigint,
         bstr_strings,

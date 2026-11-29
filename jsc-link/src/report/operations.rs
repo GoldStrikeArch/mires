@@ -102,6 +102,8 @@ pub(super) fn write_item(out: &mut String, jir: &LinkJir) {
         interns,
         element_glue: None,
         native_string_enabled: false,
+        native_vec_enabled: false,
+        fat_str: false,
     };
     match semantic_ops::validate(&cx) {
         Ok(op) => {
