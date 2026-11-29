@@ -408,7 +408,7 @@ store_json=$("$cargo_mires" build \
 	--target-dir "$tmp/mires-target")
 
 echo "==> 5. Node.js runtime + JSON manifest + per-chunk .d.mts + package.json subpath verification"
-JSON_OUT="$json_out" STORE_JSON="$store_json" node --input-type=module -e '
+JSON_OUT="$json_out" STORE_JSON="$store_json" node --input-type=module <<'EOF'
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -559,7 +559,7 @@ assert.ok(!storeDts.includes("rustOnlySecret") && !storeDts.includes("rust_only_
 assert.ok(storeDts.includes("Increments the store counter"), "method JSDoc missing:\n" + storeDts);
 
 console.log("FRAMEWORK_SDK_E2E_NODE_OK");
-'
+EOF
 
 if [ -n "$tsc_bin" ]; then
 	echo "==> 6. TypeScript strict nodenext verification (main + per-chunk .d.mts) ($tsc_bin)"

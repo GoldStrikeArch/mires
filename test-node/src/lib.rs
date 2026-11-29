@@ -743,11 +743,14 @@ console.log([1, 'two', { three: [3n] }], new Map([[1, 2]]));
 
     #[test]
     fn a_recursion_too_deep_for_node_is_too_deep_here() {
-        // Node's main thread runs out of stack at about 10000 of these frames.
-        for depth in [9000, 10500] {
+        // Node's main-thread call-stack budget varies across platforms and V8 builds (roughly
+        // 10k-15k frames for this trivial recursive function): check both a comfortably safe
+        // depth and one that overflows V8's default stack on every platform, and that the pooled
+        // worker matches standalone `node` on both.
+        for (depth, should_succeed) in [(5_000, true), (50_000, false)] {
             let program = format!("let d = 0; function f() {{ if (++d < {depth}) f(); }} f();");
             let (pooled, _) = same(Node::Stdin(&program));
-            assert_eq!(pooled.status.success(), depth < 10000, "{program}");
+            assert_eq!(pooled.status.success(), should_succeed, "{program}");
         }
     }
 
