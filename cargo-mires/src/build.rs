@@ -281,6 +281,72 @@ fn build_target_rustflags(
     parts.join(" ")
 }
 
+/// Environment variables that alter `jsc-link`'s linked output or link-time checks.
+///
+/// Included in `link_fp` (and `cargo mires test`'s build fingerprint) so changing any of
+/// these triggers a relink without invalidating cached dependency `.rlib`s.
+const LINK_ENV_VARS: [&str; 6] = [
+    "JSC_STR_PROVENANCE",
+    "RCGJS_JIR_PASSES",
+    "RCGJS_WITNESS_CHECK",
+    "RCGJS_WITNESS_FAULT",
+    "JSC_JIR_SELFCHECK",
+    "JSC_JIR_ABI_FAULT",
+];
+
+/// Collect currently set link-affecting environment overrides in deterministic order.
+pub(crate) fn collect_link_env_overrides() -> Vec<(String, String)> {
+    LINK_ENV_VARS
+        .iter()
+        .filter_map(|&key| {
+            env::var_os(key).map(|val| (key.to_owned(), val.to_string_lossy().into_owned()))
+        })
+        .collect()
+}
+
+/// Compute Cargo's dependency-wide build fingerprint (`--cfg mires_build_fp="..."`).
+///
+/// Intentionally hashes `dylib_sha256` (not `jsc_link_sha256`) so rebuilding `jsc-link`
+/// or `runtime/shim.js` preserves cached dependency `.rlib`s and only relinks the program.
+pub(crate) fn compute_build_fp(
+    toolchain: &ToolchainInfo,
+    panic: PanicMode,
+    emit_args: &[String],
+    cfgs: &[String],
+) -> String {
+    let sysroot = toolchain.sysroot_dir.to_string_lossy();
+    let emit_joined = emit_args.join("\n");
+    let cfgs_joined = cfgs.join("\n");
+    fingerprint(&[
+        &toolchain.dylib_sha256,
+        sysroot.as_ref(),
+        panic.as_str(),
+        &emit_joined,
+        &cfgs_joined,
+    ])
+}
+
+/// Compute Cargo's program-only link fingerprint (`--cfg mires_link_fp="..."`).
+///
+/// Hashes `jsc_link_sha256` (which embeds `runtime/shim.js`), all linker args, and any
+/// link-affecting environment overrides so Cargo never reuses stale `.artifacts.json` /
+/// `.mjs` / `.d.mts` outputs when `jsc-link` or the runtime shim changes.
+pub(crate) fn compute_link_fp(
+    toolchain: &ToolchainInfo,
+    link_args: &[String],
+    link_env_overrides: &[(String, String)],
+) -> String {
+    let link_joined = link_args.join("\n");
+    let mut parts: Vec<String> = Vec::with_capacity(2 + link_env_overrides.len());
+    parts.push(toolchain.jsc_link_sha256.clone());
+    parts.push(link_joined);
+    for (key, value) in link_env_overrides {
+        parts.push(format!("{key}={value}"));
+    }
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    fingerprint(&refs)
+}
+
 fn run_cargo_rustc(
     opts: &BuildCliOptions,
     ctx: &PackageContext,
@@ -293,14 +359,9 @@ fn run_cargo_rustc(
         .map_err(|err| format!("failed to locate current `cargo-mires` executable: {err}"))?;
 
     let cfgs_joined = ctx.config.cfgs.join("\n");
-    let build_fp = fingerprint(&[
-        &toolchain.dylib_sha256,
-        &toolchain.sysroot_dir.to_string_lossy(),
-        ctx.config.panic.as_str(),
-        &emit_args.join("\n"),
-        &cfgs_joined,
-    ]);
-    let link_fp = fingerprint(&[&link_args.join("\n")]);
+    let link_env_overrides = collect_link_env_overrides();
+    let build_fp = compute_build_fp(toolchain, ctx.config.panic, emit_args, &ctx.config.cfgs);
+    let link_fp = compute_link_fp(toolchain, link_args, &link_env_overrides);
 
     let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
     let existing_rustflags = env::var(&rustflags_env).ok();
@@ -1459,6 +1520,7 @@ export function add(a, b) { return a + b; }
             dylib_path: PathBuf::new(),
             dylib_sha256: String::new(),
             jsc_link_path: PathBuf::from("/nonexistent/jsc-link"),
+            jsc_link_sha256: String::new(),
             sysroot_dir: PathBuf::new(),
             target_arg: "mires32-unwind".to_owned(),
             target_name: "mires32-unwind".to_owned(),
@@ -1506,5 +1568,111 @@ export function add(a, b) { return a + b; }
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn sample_toolchain(dylib_sha: &str, jsc_link_sha: &str) -> ToolchainInfo {
+        ToolchainInfo {
+            channel: "nightly".to_owned(),
+            dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
+            dylib_sha256: dylib_sha.to_owned(),
+            jsc_link_path: PathBuf::from("/mires/target/release/jsc-link"),
+            jsc_link_sha256: jsc_link_sha.to_owned(),
+            sysroot_dir: PathBuf::from("/mires/build/sysroots/abc"),
+            target_arg: "mires32-unwind".to_owned(),
+            target_name: "mires32-unwind".to_owned(),
+            is_json_target: true,
+        }
+    }
+
+    #[test]
+    fn link_fp_invalidates_on_jsc_link_hash_without_changing_build_fp() {
+        let tc1 = sample_toolchain("dylib-hash-1", "jsc-link-hash-1");
+        let tc2 = sample_toolchain("dylib-hash-1", "jsc-link-hash-2");
+        let emit_args = vec!["js-profile=dev".to_owned(), "js-cleanup=off".to_owned()];
+        let link_args = vec![
+            "js-modules=esm".to_owned(),
+            "js-runtime=external".to_owned(),
+            "js-shim-module=./shim.mjs".to_owned(),
+        ];
+        let cfgs = vec!["client".to_owned()];
+
+        let build1 = compute_build_fp(&tc1, PanicMode::Unwind, &emit_args, &cfgs);
+        let build2 = compute_build_fp(&tc2, PanicMode::Unwind, &emit_args, &cfgs);
+        assert_eq!(
+            build1, build2,
+            "changing only jsc-link must preserve build_fp so Cargo keeps dep rlibs cached"
+        );
+
+        let link1 = compute_link_fp(&tc1, &link_args, &[]);
+        let link2 = compute_link_fp(&tc2, &link_args, &[]);
+        assert_ne!(
+            link1, link2,
+            "changing jsc-link (or embedded runtime/shim.js) must invalidate link_fp"
+        );
+    }
+
+    #[test]
+    fn link_fp_invalidates_on_link_env_overrides_without_changing_build_fp() {
+        let tc = sample_toolchain("dylib-hash-1", "jsc-link-hash-1");
+        let emit_args = vec!["js-profile=release-balanced".to_owned()];
+        let link_args = vec!["js-modules=esm".to_owned(), "js-runtime=inline".to_owned()];
+
+        let base_build = compute_build_fp(&tc, PanicMode::Unwind, &emit_args, &[]);
+        let base_link = compute_link_fp(&tc, &link_args, &[]);
+
+        let fat_str_env = vec![("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())];
+        let off_str_env = vec![("JSC_STR_PROVENANCE".to_owned(), "off".to_owned())];
+        let witness_env = vec![("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())];
+        let passes_env = vec![("RCGJS_JIR_PASSES".to_owned(), "constprop,dce".to_owned())];
+
+        let fat_link = compute_link_fp(&tc, &link_args, &fat_str_env);
+        let off_link = compute_link_fp(&tc, &link_args, &off_str_env);
+        let witness_link = compute_link_fp(&tc, &link_args, &witness_env);
+        let passes_link = compute_link_fp(&tc, &link_args, &passes_env);
+
+        assert_ne!(base_link, fat_link);
+        assert_ne!(base_link, off_link);
+        assert_ne!(fat_link, off_link);
+        assert_ne!(base_link, witness_link);
+        assert_ne!(base_link, passes_link);
+        assert_eq!(
+            base_build,
+            compute_build_fp(&tc, PanicMode::Unwind, &emit_args, &[])
+        );
+    }
+
+    #[test]
+    fn build_fp_invalidates_on_dylib_sysroot_panic_emit_and_cfgs() {
+        let tc = sample_toolchain("dylib-1", "jsc-link-1");
+        let emit = vec!["js-profile=dev".to_owned()];
+        let base = compute_build_fp(&tc, PanicMode::Unwind, &emit, &[]);
+
+        let tc_dylib = sample_toolchain("dylib-2", "jsc-link-1");
+        assert_ne!(
+            base,
+            compute_build_fp(&tc_dylib, PanicMode::Unwind, &emit, &[])
+        );
+
+        let mut tc_sysroot = tc.clone();
+        tc_sysroot.sysroot_dir = PathBuf::from("/mires/build/sysroots/xyz");
+        assert_ne!(
+            base,
+            compute_build_fp(&tc_sysroot, PanicMode::Unwind, &emit, &[])
+        );
+
+        assert_ne!(base, compute_build_fp(&tc, PanicMode::Abort, &emit, &[]));
+        assert_ne!(
+            base,
+            compute_build_fp(
+                &tc,
+                PanicMode::Unwind,
+                &["js-profile=release-speed".to_owned()],
+                &[],
+            )
+        );
+        assert_ne!(
+            base,
+            compute_build_fp(&tc, PanicMode::Unwind, &emit, &["custom_cfg".to_owned()])
+        );
     }
 }

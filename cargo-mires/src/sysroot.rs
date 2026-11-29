@@ -23,6 +23,7 @@ pub struct ToolchainInfo {
     pub dylib_path: PathBuf,
     pub dylib_sha256: String,
     pub jsc_link_path: PathBuf,
+    pub jsc_link_sha256: String,
     pub sysroot_dir: PathBuf,
     pub target_arg: String,
     pub target_name: String,
@@ -102,6 +103,7 @@ fn ensure_from_source_checkout(
     let (dylib_path, jsc_link_path) =
         ensure_checkout_backend_built(checkout_root, &channel, req.verbose)?;
     let dylib_sha256 = sha256_file(&dylib_path)?;
+    let jsc_link_sha256 = sha256_file(&jsc_link_path)?;
     let spec_path = checkout_root.join("targets/mires32-unwind.json");
     let (target_arg, target_name, is_json_target) = resolve_target(&spec_path, req.panic)?;
 
@@ -133,6 +135,7 @@ fn ensure_from_source_checkout(
         dylib_path,
         dylib_sha256,
         jsc_link_path,
+        jsc_link_sha256,
         sysroot_dir,
         target_arg,
         target_name,
@@ -168,6 +171,7 @@ fn ensure_from_installed_bundle(
     }
 
     let dylib_sha256 = sha256_file(&dylib_path)?;
+    let jsc_link_sha256 = sha256_file(&jsc_link_path)?;
     let spec_path = bundle_root.join(&manifest.target_spec);
     let (target_arg, target_name, is_json_target) = resolve_target(&spec_path, req.panic)?;
 
@@ -188,6 +192,7 @@ fn ensure_from_installed_bundle(
                     dylib_path,
                     dylib_sha256,
                     jsc_link_path,
+                    jsc_link_sha256,
                     sysroot_dir: candidate,
                     target_arg,
                     target_name,
@@ -236,6 +241,7 @@ fn ensure_from_installed_bundle(
         dylib_path,
         dylib_sha256,
         jsc_link_path,
+        jsc_link_sha256,
         sysroot_dir,
         target_arg,
         target_name,
@@ -333,6 +339,8 @@ pub fn scrub_cargo_env(cmd: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn parses_pinned_channel_ignoring_comments() {
@@ -351,5 +359,77 @@ profile = \"minimal\"
         let root = locate_mires_root(None).unwrap();
         assert!(root.join("rust-toolchain.toml").is_file());
         assert!(root.join("patches").is_dir());
+    }
+
+    #[test]
+    fn installed_bundle_hashes_jsc_link_separately_from_dylib() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "cargo-mires-sysroot-bundle-{}-{nanos}",
+            std::process::id()
+        ));
+        let lib_dir = root.join("lib");
+        let bin_dir = root.join("bin");
+        let targets_dir = root.join("targets");
+        let prebuilt_libs = root.join("sysroots/dev-unwind/lib/rustlib/mires32-unwind/lib");
+        fs::create_dir_all(&lib_dir).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&targets_dir).unwrap();
+        fs::create_dir_all(&prebuilt_libs).unwrap();
+
+        let dylib_path = lib_dir.join("librustc_codegen_mires.dylib");
+        let jsc_link_path = bin_dir.join("jsc-link");
+        fs::write(&dylib_path, b"fake-backend-dylib-v1").unwrap();
+        fs::write(&jsc_link_path, b"fake-jsc-link-v1-with-shim-a").unwrap();
+        fs::write(targets_dir.join("mires32-unwind.json"), b"{}").unwrap();
+        for lib in [
+            "libcore-1111.rlib",
+            "libcompiler_builtins-2222.rlib",
+            "liballoc-3333.rlib",
+            "libstd-4444.rlib",
+            "libtest-5555.rlib",
+        ] {
+            fs::write(prebuilt_libs.join(lib), b"rlib").unwrap();
+        }
+
+        let checkout_root = locate_mires_root(None).unwrap();
+        let channel = read_pinned_channel(&checkout_root);
+        let mut prebuilt = BTreeMap::new();
+        prebuilt.insert("dev:unwind".to_owned(), "sysroots/dev-unwind".to_owned());
+        let manifest = ToolchainManifest {
+            schema: 1,
+            version: "0.0.0-test".to_owned(),
+            host: "test-host".to_owned(),
+            channel,
+            dylib: "lib/librustc_codegen_mires.dylib".to_owned(),
+            dylib_sha256: sha256_file(&dylib_path).unwrap(),
+            jsc_link: "bin/jsc-link".to_owned(),
+            target_spec: "targets/mires32-unwind.json".to_owned(),
+            prebuilt_sysroots: prebuilt,
+            has_sysroot_sources: false,
+        };
+        let req = SysrootRequest {
+            mires_root_override: Some(&root),
+            profile: Profile::Dev,
+            panic: PanicMode::Unwind,
+            clean: false,
+            verbose: false,
+        };
+
+        let first = ensure_from_installed_bundle(&root, &manifest, &req).unwrap();
+        assert_eq!(first.dylib_sha256, sha256_file(&dylib_path).unwrap());
+        assert_eq!(first.jsc_link_sha256, sha256_file(&jsc_link_path).unwrap());
+
+        // Simulate rebuilding `jsc-link` / `runtime/shim.js` without changing backend dylib.
+        fs::write(&jsc_link_path, b"fake-jsc-link-v2-with-shim-b").unwrap();
+        let second = ensure_from_installed_bundle(&root, &manifest, &req).unwrap();
+        assert_eq!(second.dylib_sha256, first.dylib_sha256);
+        assert_ne!(second.jsc_link_sha256, first.jsc_link_sha256);
+        assert_eq!(second.jsc_link_sha256, sha256_file(&jsc_link_path).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

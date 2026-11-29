@@ -194,7 +194,7 @@ In Mires v5, unwind mode is the sole build mode. Every crate and the sysroot com
 
 Key unwind-mode guarantees:
 
-* **Rust panics still abort.** The `#[panic_handler]` runs and every cleanup handler rethrows registered compiler aborts without running destructors (`__rt.is_abort`); only host exceptions unwind. `catch_unwind` remains unsupported (its intrinsic lowers to a zombie).
+* **Rust panics, `catch_unwind`, and compiler aborts.** Under `mires-std`, Rust and `core` panics throw a cross-realm-registered catchable panic error (`__rt.js_panic_error`), unwind through live `Drop` cleanup handlers (including `Terminator::Assert` bounds and overflow checks), and are caught by `std::panic::catch_unwind` via `__rt.js_catch_unwind`. Fail-closed compiler runtime safety aborts (`__rt.js_abort` / `__rt.is_abort`) — as well as custom `#![no_std]` `#[panic_handler]` aborts — bypass cleanup handlers and rethrow through `js_catch_unwind` uncaught.
 * **Foreign calls that can propagate a host exception must keep unwind edges or be refused.** Rustc strips unwind edges from calls whose callee ABI cannot unwind (`"C"`, `"system"`, `"cdecl"`, `"unadjusted"`, and all non-`-unwind` foreign ABIs). Whenever a function holds a live value with drop glue across such a call (used after return, or live across a diverging call), the backend refuses it at compile time and points to `extern "C-unwind"`:
   * foreign imports (`examples/unwind-tests/290_extern_c_import_rejected.rs`, `296_cdecl_import_rejected.rs`);
   * function pointers or `dyn` methods with a non-unwinding ABI (`295_extern_c_fn_pointer_and_dyn.rs`, `297_extern_c_import_through_pointer.rs`);
@@ -327,13 +327,15 @@ The rule is about the *handler*, not about formatting: `write!` into a `fmt::Wri
 
 ### Not supported (each is a zombie, reported only if reachable)
 
-Mutating a `&mut str` · unsizing a struct with more than one field · `simd_*` intrinsics ·
-`f16`/`f128` · `global_asm!`.
+`ptr_mask` · `return_address` · `Rc::<str>::from_raw` and custom non-slice/`str`/`dyn` unsized
+tails · `simd_*` intrinsics · `f16`/`f128` · `global_asm!` · non-POD or mismatched-layout
+aggregate byte-punning casts.
 
-Reinterpreting a buffer at another element size — `align_to`, and the chunked reads built on it —
-is **not** a zombie but a run time refusal (`__rt.scale`/`__rt.unscale`/`__rt.chunk_slice`). It has
-to be: the unreachable-at-run-time fast path of `str::count::do_count_chars` is on the static call
-graph of every `Display for str`, so a zombie there would reject `write!` itself.
+Note that `&mut str` (live `{ buf, off, len }` UTF-8 byte slices), multi-field structs with
+slice/`str`/`dyn` unsized tails, POD `slice::as_chunks` (zero-copy `TypedArray.subarray` / window /
+nested POD views), and `core::slice::align_to`/`align_to_mut` (`pod_stride_view`) are supported.
+Reinterpreting non-POD or misaligned buffers at another element size remains a fail-closed run time
+refusal (`__rt.scale`/`__rt.unscale`/`__rt.chunk_slice`/`__rt.thin`).
 
 ### Names
 
@@ -624,7 +626,7 @@ Two rules about boxing that are easy to get wrong, and both are miscompilations 
 | fat slice, fat dyn | the record; the projections that follow read `buf`/`off`/`len` or `ptr` | as for the pointee it names |
 | fat tail | the record at `p.ptr`; `p.meta` is kept for the projection that reads the tail | as for the record it names |
 | zero sized pointee | `undefined` | nothing is stored, but the value is still evaluated |
-| `&str` | the string | a zombie: `&mut str` has no mutable JS form |
+| `&str` / `&mut str` | the string (or `{ buf, off, len }` fat slice when `&str` provenance is demanded) | live `{ buf, off, len }` UTF-8 byte slice aliasing backing storage (see "`str` is a hybrid") |
 | scaled slot, address | a run time error | a run time error |
 
 `&*p` where `*p` is unsized stays the identity: the fat pointer already carries everything a place
@@ -687,11 +689,11 @@ Three projections read the shape, and they have to agree:
 
 * a `Deref` names the record at `p.ptr` and keeps `p.meta` for later;
 * the projection that reads the **tail field** is what turns the two halves back into a fat
-  pointer: the field holds the elements and the metadata counts them, so the tail is
-  `{ buf: p.ptr.data, off: 0, len: p.meta }`. Only a **slice** tail is built this way, because
-  `[T; N] -> [T]` is the only coercion that makes a record with a tail out of a sized one. The
-  steps that can sit between the two -- a transparent field, a downcast, a cast that changes
-  nothing -- produce no JavaScript and carry the metadata along;
+  pointer: for a slice or `str` tail, the field holds the elements and the metadata counts them
+  (`{ buf: p.ptr.data, off: 0, len: p.meta }`), while for a `dyn` tail the field carries the value
+  and `p.meta` carries the vtable (`{ ptr: ..., meta: p.meta }`). The steps that can sit between
+  the two -- a transparent field, a downcast, a cast that changes nothing -- produce no JavaScript
+  and carry the metadata along;
 * `PtrMetadata` is `p.meta`, and `size_of_val` is the sized prefix plus `meta` elements of the
   tail.
 
@@ -729,11 +731,13 @@ the same reason the zero element factory is one: only the compiler knows what th
 `examples/core-tests/29_rc.rs` is the fixture: the sized surface first, as the pin, and the tail
 after it.
 
-Only a **slice** tail is built. A `str` or a `dyn` tail is a run of nothing a JavaScript array can
-hold, and it is refused with the type named
-(`examples/core-tests/guard_rc_str.rs`); `Rc::into_raw`/`Rc::from_raw` are refused with it, because
-`byte_sub(data_offset)` steps backwards across the header boundary and this model has no offset
-that crosses from a tail element to the record in front of it.
+Slice, `str`, and `dyn` unsized tails are all supported (`Rc<[T]>`, `Arc<[T]>`, `Rc<str>`,
+`Arc<str>`, `Rc<dyn Trait>`, `Arc<dyn Trait>`, and `Arc::from(Box<dyn Trait>)`). `RcInner<str>` /
+`ArcInner<str>` share the `[header, b0, b1, ...]` byte-tail layout with `RcInner<[u8]>` (making
+`RcInner<[u8]> -> RcInner<str>` a zero-cost identity cast), and sized `Rc::from_raw` /
+`Arc::from_raw` recover the enclosing header via `__rt.field_ptr` / `__rt.unproject_field_or`.
+Custom non-slice/`str`/`dyn` unsized tails and `Rc::<str>::from_raw` (where a bare `*const str`
+carries no enclosing `RcInner` block) remain refused with the type named.
 
 ### Casts
 
@@ -856,8 +860,18 @@ The custom sysroot deliberately keeps forward `memchr` scalar rather than routin
 
 `[u8; N]` and `uN` still convert little endian **as values** in the transmute lowering rather than
 through a pointer view. That is the form `u32::from_le_bytes` and `fmt`'s
-`cast_array().read()` actually reach. A *pointer* cast to the scalar uses the aliasing accessor
-above; a pointer cast to an array at another element width remains unsupported.
+`cast_array().read()` actually reach. A *pointer* cast to a scalar uses the aliasing accessor
+above; flat POD types (scalars, arrays, tuples, POD structs, and 1-byte `EnumRepr::Number` enums)
+are also supported by layout-driven `pod_codec.rs`, zero-copy `slice::as_chunks`
+(`TypedArray.subarray` / window / nested POD views), and `core::slice::align_to` / `align_to_mut`
+(`pod_stride_view`), while arbitrary user casts between distinct non-POD aggregate layouts remain
+fail-closed.
+
+**Lazy live-address recovery (`__rt._live_addrs`).** Programs that cast heap pointers to `usize`
+and recover them after integer arithmetic or low-bit pointer tagging (such as `bytes::Bytes`
+`KIND_VEC = 1` tagging) resolve back to their owning buffer slot via `__rt.resolve_addr` and the
+lazy `_live_addrs` reverse index (`_addr_release` unregisters freed blocks). When no heap address
+is exposed, `_live_addrs` stays `null` with zero per-operation overhead.
 
 A union with a single non zero sized field (`MaybeUninit<T>`) is **transparent**: it is represented
 as that field, and `uninit()` is `undefined`. So is a **`repr(transparent)` struct**, which the
@@ -1083,6 +1097,15 @@ not become initialized values.
     target (`*mut str`, `&mut str`, `*mut [u8]`, `&mut [u8]`, `*mut u8`) passes through
     `__rt.detach_str_memo`: live heap/stack buffers pass through unchanged while memoized `&str`
     views detach into a fresh copy so writes never corrupt `_str_memo` / `_bstr_memo`.
+- **Selective fat-slice `&str` pointer/offset provenance (`fat_str`, `analysis/str_provenance.rs`).**
+  By default, shared `&str` stays a primitive JS string (`utf16` or `ByteStr`) with zero overhead.
+  When whole-program demand analysis detects non-stdlib code observing `&str` pointer/offset
+  provenance (such as `str::as_ptr() as usize - base.as_ptr() as usize`, `offset_from`, or
+  `ptr::eq` across `&str` subslices — used by parsers like `toml`, `pest`, `nom`, and
+  `tinytemplate`; overridable via `JSC_STR_PROVENANCE=auto|fat|off`), `jsc-link` selectively
+  promotes `&str` to `{ $b, $o, $l }` fat slices (`PointerForm::FatSlice`) unified with `&mut str`
+  / `Box<str>`, deduplicating string literals into `$fs$h...` constants and converting at JS host
+  and `#[js_export]` boundaries via `StrHostMode::{Bytes, FatSlice}`.
 
 `ptr::cast_str` owns the whole matrix — `str` to `[u8]`, `str` to `u8`, a slice of one byte elements
 to `str`, `str` to `str`, and a zombie for anything else with a `str` on one side — and every
@@ -1199,80 +1222,41 @@ asks. `ptr_metadata` of a thin pointer is `undefined`.
 
 ### Still not supported
 
-Each is a zombie, reported only if reachable: `ptr_mask` ·
-byte punning into an aggregate or a semantic scalar other than the supported integer, float and
-`char` byte views · `raw_eq` on an
-aggregate other than an array of scalars, and `write_bytes` on any aggregate · writing through a
-`&mut str` · reprojecting a pointer from a scalar to a wrapper around it, unless the wrapper is a
-[layout-identical newtype](#casts) · reinterpreting an array at another element width (`[u16; 8]`
-to `[u8; 16]`) · a `transmute` between an integer and a fieldless enum with **no** integer `repr`,
-whose value is a variant name and so carries no discriminant to observe (see "Enums") ·
-a struct with a **`str` or `dyn` tail** (`Rc<str>`, `Arc<dyn Trait>`), where a slice tail is
-[supported](#the-heap-half) because only a run of elements can be laid out after the header ·
-`Rc::into_raw` and `Rc::from_raw`, whose `byte_sub(data_offset)` steps backwards across that
-header · `TypeId` equality · SIMD · `f16`/`f128` · threads.
+Each is a zombie, reported only if reachable: `ptr_mask` · `return_address` · byte punning into a
+non-POD aggregate or a semantic scalar outside the layout-driven POD codec (`pod_codec.rs`) ·
+`raw_eq` on a non-POD aggregate, and non-zero `write_bytes` on a non-POD aggregate · reprojecting a
+pointer from a scalar to a wrapper around it, unless the wrapper is a
+[layout-identical newtype](#casts) · a `transmute` between an integer and a fieldless enum with
+**no** integer `repr`, whose value is a variant name and so carries no discriminant to observe (see
+"Enums") · `Rc::<str>::from_raw` and a struct with a custom non-slice/`str`/`dyn` unsized tail ·
+SIMD (`simd_*`) · `f16`/`f128` · `global_asm!` · OS/filesystem/network/multi-threaded host APIs
+(atomics lower to single-threaded operations).
 
-What is **no longer** on that list, and was: `&s[a..b]` on a `str`, `contains`, `find` with a `&str`
-pattern, `Display` and `LowerExp` for `f32`/`f64`, `{:?}` on a `char`, `escape_ascii` and
-`escape_debug`, `str::parse::<f64>()`, `read_unaligned`/`write_unaligned`, and
-`byte_offset`/`byte_add`/`byte_sub`. `Debug` as a whole is still out — `{:?}` on a `char` works
-because it is reached as a concrete impl, while `#[derive(Debug)]` and `Result::unwrap` coerce to a
-`&dyn Debug` and drag every `Debug` impl in the program into reachability.
+What is **no longer** on that list, and was: `&s[a..b]` on a `str`, `&mut str` mutation and
+`Box<str>`, selective fat-slice `&str` pointer/offset provenance (`fat_str`), `Rc<str>` /
+`Arc<str>` / `Rc<dyn Trait>` / `Arc<dyn Trait>` / sized `Rc::from_raw` / `Arc::from_raw`,
+`dyn` supertrait upcasting (`CastKind::DynUpcast`), `std::panic::catch_unwind` under `mires-std`,
+`hashbrown` / `RawTable` split-region heap allocations, POD `slice::as_chunks` and
+`core::slice::align_to`/`align_to_mut`, `TypeId` equality and `#[derive(Debug)]`, lazy
+`_live_addrs` bit-tagged pointer recovery, `contains`, `find` with a `&str` pattern, `Display` and
+`LowerExp` for `f32`/`f64`, `{:?}` on a `char`, `escape_ascii` and `escape_debug`,
+`str::parse::<f64>()`, `read_unaligned`/`write_unaligned`, and `byte_offset`/`byte_add`/`byte_sub`.
 
-#### The zombie census in `core` and `alloc`
-
-The count is measured off the rlibs the sysroot was built from, which is where a zombie is
-recorded: each object carries a `//# rcgjs:` footer, and the recorded messages are read back out of
-it. **Seven** survive in `core`, in six groups, and every one is on this page. The census was
-re-measured after the enum representation changed, after the unsized-tail reference form landed and
-after its heap half did. `core` has not moved at any of the three: the "no integer `repr`" transmute
-row above is reached by nothing in `core` or `alloc`, and neither half of the tail representation is
-reached from `core` at all.
-
-| count | zombie | why it stays |
-|---|---|---|
-| 2 | `[u16; 8]` -> `[u8; 16]` (`Ipv6Addr`) | reinterpreting an array at another element width |
-| 1 | `[u8; 16]` -> `[u16; 8]` (the way back) | the same |
-| 1 | `[u8; 16]` -> `u128` (`TypeId`) | `TypeId` has no stable byte representation here |
-| 1 | `*const ()` -> `[u8; 4]` | byte punning a pointer |
-| 1 | `NonZeroCharInner` -> `char` | reached only from that type's `Debug` |
-| 1 | `*const str` -> `*const ()` | a `str` is a JavaScript string, whose only byte view is the one `as_bytes` produces |
-
-`alloc` adds **twenty**, in five groups, and none of them is reachable from `Box`, `Vec`, `String`,
-`format!` or `Rc` -- which is what the core suite demonstrates:
-
-| count | zombie | why it stays |
-|---|---|---|
-| 6 | `core::ffi::CStr` (size, metadata, rebuilding one from a thin pointer) | an unsized pointee whose metadata this model has no form for |
-| 5 | `core::wtf8::Wtf8` | the same |
-| 4 | pointer constants of type `*const ()` | a pointer in a constant with no provenance behind it |
-| 3 | `RcInner<Wtf8>` / `ArcInner<Wtf8>` | a struct whose tail is neither sized nor a slice, so it has no run of elements to lay out |
-| 2 | `*const str` -> `*const ()` | as in `core` |
-
-The fourth row is what is left of the Rc group, and it is the boundary rather than the whole
-feature: a heap block **is** reshaped into a header plus a slice tail now
-([above](#the-heap-half)), so `Rc<[T]>` and `Arc<[T]>` work and the five casts that used to sit
-here are down to the three whose tail is a `Wtf8`. `Rc<str>` is the same row from a program's side
-and `examples/core-tests/guard_rc_str.rs` pins it.
-
-None of them is reachable from string handling, formatting or slices, which is what the earlier
-counts were dominated by. In particular there are **no** `u8 as char` zombies: that arm has been
-answered in `rvalue.rs` and `intrinsics.rs` for some time, and any note claiming otherwise is stale.
+#### Run time refusals and remaining boundaries
 
 Some failures are deliberately left to run time rather than reported as zombies, because the
-program is only wrong if it reaches them: rebuilding a slice at another element granularity —
-`align_to`, `as_chunks`, `array_chunks`, `chunks_exact` — which would need elements the buffer does
-not have, and which has to be a run time refusal rather than a zombie because `align_to` is on the
-static call graph of `Display for str` through `do_count_chars`, so rejecting it would reject
-`write!` itself (`examples/core-tests/guard_as_chunks.rs` pins the abort, and the same guard is
-what reverse `str::rfind(char)` reaches through `memrchr`); dereferencing a scaled slot or an address; `__rt.unscale`
-on an offset that is not a multiple of the element size; a `copy` or a `compare_bytes` between two
-pointers whose scales disagree, or a byte count that is not a whole number of elements; a run that
-reaches past the end of its buffer, which is undefined behaviour in Rust and here is the shape a
-byte count over a buffer that does not hold bytes would take; `write_bytes` of a non-zero pattern
-over a pointee wider than a byte; and an `addr`, `ptr_eq` or `ptr_cmp` on a record the *strict*
-offset built from an address, which is the one silent wrongness the model has and is why those
-three ask.
+program is only wrong if it reaches them: mixed-width heap-block packing (`ThinBox` packing a 4B
+vtable header and a differently-sized payload in one heap block); overaligned allocations (`> 16B`
+alignment guarantees beyond the 16B synthetic address granule); linear struct-field address offset
+assumptions; misaligned raw pointer offsets (`__rt.thin` on an offset that is not a multiple of the
+element size); rebuilding a non-POD buffer at another element granularity (`align_to`/`as_chunks`
+on non-POD or misaligned buffers); dereferencing a scaled slot or an address; a `copy` or a
+`compare_bytes` between two pointers whose scales disagree, or a byte count that is not a whole
+number of elements; a run that reaches past the end of its buffer; `write_bytes` of a non-zero
+pattern over a non-scalar pointee wider than a byte; and an `addr`, `ptr_eq` or `ptr_cmp` on a
+record the *strict* offset built from an address. See
+[`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) for the live boundary ledger across
+`coretests`, `alloctests`, and 64 upstream `crates.io` crates.
 
 ### A reference to a fixed size array
 
@@ -1587,7 +1571,7 @@ copy. The new length is in elements at whatever size the block currently holds.
 ### Run time refusals
 
 Each of these is an exception naming the mistake, not a zombie and not a wrong number, for the same
-reason `align_to` is (see "Not supported"): whether a given pointer is a fresh block is a fact about
+reason non-POD `align_to` is (see "Not supported"): whether a given pointer is a fresh block is a fact about
 the value, not about the type, so it cannot be answered when the item is lowered.
 
 - **retyping a block that is no longer fresh** at a different element size
@@ -1634,9 +1618,12 @@ select `NativeBox` only when allocation is compiler-owned, pointer/address ident
 unobserved, and exact pointee drop glue is available. Default drop and structural field drop are
 semantic operations; a user-defined destructor on the boxed pointee, custom or unknown
 allocators, raw pointers, and missing structural glue pin the region to the baseline carrier.
-Exact drop glue for fields of a structurally dropped pointee remains legal. Exported Box slots
-also remain baseline until the linker has a verified canonical wrapper. Fixtures 89 and 90
-protect the native drop cases.
+Exact drop glue for fields of a structurally dropped pointee remains legal. At the `#[js_export]`
+FFI boundary, sized global `Box<T>` values marshal transparently across both typed-heap and
+raw-alloc modes via `BoundaryKind::Box` and `MarshalPool` (`jsc-link/src/lower/js/export_boundary.rs`),
+emitting deduplicated named `$m_in_N` / `$m_out_N` helpers with no recursion depth ceiling (replacing
+the former `MAX_DEPTH` cap) to support recursive/cyclic ADTs alongside `HashSet`/`BTreeSet` ↔ JS
+`Set<T>` and `HashMap`/`BTreeMap` marshaling. Fixtures 89 and 90 protect the native drop cases.
 
 ### `String` is `Vec<u8>`
 
@@ -1666,19 +1653,21 @@ unsafe extern "C" {
 JavaScript string is a value, owned by nobody. `examples/core-tests/prelude.rs` wraps the four in
 `JsStr`, and `23_format.rs` is the golden.
 
-### Host collections
+### Collections (`std::collections`, `hashbrown`, and host collections)
 
-`std`'s `HashMap` is `hashbrown`, and `hashbrown` cannot be compiled by this backend. Its group scan
-reads sixteen control bytes as one wide integer and punnes the result back to a bitmask, and its one
-allocation holds control bytes and table entries at **two element granularities**. A heap block here
-is a JavaScript array of one element type and is retyped exactly once, so both are run time refusals
-rather than slow paths (see "Retyping" and "Run time refusals" above). No amount of work on the
-allocation model changes that: it is the same reinterpretation `guard_heap_retype.rs` pins.
+Three hash-collection tiers are available depending on whether a crate wants pure Rust or zero-copy
+JS `Map`/`Set` interop:
 
-The host already has a hash table. `mires-js` exposes it to Rust as
-`mires_js::collections::{HashMap, HashSet}`, and `examples/core-tests/30_hashmap.rs` tests it.
+- **`std::collections::{HashMap, HashSet}` (`mires-std`)**: pure safe-Rust open-addressing hash
+  tables with SipHash-1-3 (`DefaultHasher`) and the full `Entry`/iterator API, supporting arbitrary
+  `Hash + Eq` key types.
+- **Upstream `hashbrown` / `indexmap`**: pure-Rust `hashbrown` 0.15/0.17 (and crates built on it,
+  such as `indexmap` and `hashlink`) compiles and runs natively via split-region `(typed prefix +
+  trailing byte metadata)` `RawTable` heap allocations and POD byte views.
+- **Host collections (`mires_js::collections::{HashMap, HashSet}`)**: `mires-js` also exposes the
+  JavaScript host's built-in `Map` directly to Rust (`examples/core-tests/30_hashmap.rs`).
 
-**A `HashMap<K, V>` is a host `Map`.** Declared `#[repr(transparent)]` over a one-word handle, the JavaScript value held in a local of that type is the `Map` object itself. There is no handle table, side allocation, or `Drop`: the JS garbage collector reclaims it, and moving a map into a struct, closure, or callee preserves identity at zero cost. `HashSet<T>` wraps `HashMap<T, ()>` in the same way.
+**A `mires_js::collections::HashMap<K, V>` is a host `Map`.** Declared `#[repr(transparent)]` over a one-word handle, the JavaScript value held in a local of that type is the `Map` object itself. There is no handle table, side allocation, or `Drop`: the JS garbage collector reclaims it, and moving a map into a struct, closure, or callee preserves identity at zero cost. `HashSet<T>` wraps `HashMap<T, ()>` in the same way.
 
 **A key is a JavaScript value a `Map` compares by value.** A `Map` compares with SameValueZero,
 which is by value for a number, a BigInt, a boolean and a string, and object *identity* for

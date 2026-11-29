@@ -36,8 +36,8 @@ Normalization applies seven rules:
 2. **Collapse borrowck-only edges.** `Terminator::FalseEdge { real, .. }` and `Terminator::FalseUnwind { real, .. }` become `Goto(real)`.
 3. **Renumber blocks in reverse postorder** from the entry block using the successor edges left after step 2. Unreachable blocks are dropped, so a CGU that left a dead block behind matches one that removed it.
 4. **Renumber locals.** The return local and parameters keep declaration order (matching the JS ABI); remaining locals are numbered in first-mention order during the step 3 walk, and unused locals are dropped.
-5. **Exclude origins.** Source spans live in `OriginTable`, outside `Body`. The one semantically visible location, `Call::track_caller`, stays in the body as a `Location` value.
-6. **Re-intern strings, byte blobs, and source facts by content** in first-mention order so crate-local intern IDs compare equal across CGUs.
+5. **Exclude origins.** Source spans live in `OriginTable`, outside `Body`. Semantically visible `#[track_caller]` locations (`Call::track_caller` and `Terminator::Assert::track_caller`) stay in the body as `Option<SourceFactId>` values.
+6. **Re-intern strings, byte blobs, and source facts by content** in first-mention order so crate-local intern IDs compare equal across CGUs; `SourceFactId::{FORWARD, NOT_TRACKED}` ABI sentinels are preserved verbatim rather than re-interned.
 7. **Keep `TypeId`s as-is.** Every `TypeId` is already a global stable hash.
 
 Because the normalized form is still a valid `Body`, diagnostic tools can walk two normal forms side by side and report the exact first field where they diverge.
@@ -45,7 +45,16 @@ Because the normalized form is still a valid `Body`, diagnostic tools can walk t
 `ItemSummary` stores two hashes for different jobs:
 
 - `body_hash` — hash of the raw postcard bytes for blob addressing and integrity verification in object section S3.
-- `semantic_hash` — hash of the normalized body, stored in the eagerly read S2 summary index so duplicate resolution never needs to inflate bodies just to compare them.
+- `semantic_hash` — hash of the normalized body (including `JIR_SCHEMA`), stored in the eagerly read S2 summary index so duplicate resolution never needs to inflate bodies just to compare them.
+
+## Current schema (`JIR_SCHEMA = 26`)
+
+`JIR_SCHEMA` (defined in [`rcgjs-object/src/jir/mod.rs`](rcgjs-object/src/jir/mod.rs)) versions every postcard-serialized JIR-S structure and is checked during object header merging (`merge_headers`) as well as hashed into `semantic_hash`. Key schema structures shared between the `rustc` encoder (`backend/src/jir/`) and the `rustc`-independent linker (`jsc-link/`):
+
+- **`TypeMeta::boundary_kind: BoundaryKind`** (schema 26, [`rcgjs-object/src/jir/types.rs`](rcgjs-object/src/jir/types.rs), classified once from `TyCtxt` in [`backend/src/jir/classify.rs`](backend/src/jir/classify.rs)): canonical JS↔Rust FFI boundary classification (`None`, `String`, `Vec`, `Option`, `Result`, `Box`, `StdHashMap`, `HostHashMap`, `BTreeMap`, `StdHashSet`, `HostHashSet`, `BTreeSet`, `JsMapEntries`, `JsBTreeMapEntries`, `JsSetEntries`, `JsBTreeSetEntries`, `HostAny`, `JsString`, `JsArray`, `JsUint8Array`, `JsFn`, `Promise`, `TypedPromise`, `Opaque`). Verified by `TypeTable::verify` and consumed identically by both `.d.mts` synthesis (`backend/src/dts.rs`) and link-time `#[js_export]` marshaling (`jsc-link/src/lower/js/export_boundary.rs`), eliminating classifier drift between TypeScript declarations and runtime wrappers.
+- **`CastKind::DynUpcast { slot: Option<u32> }`** (schema 25, [`rcgjs-object/src/jir/semantic.rs`](rcgjs-object/src/jir/semantic.rs)): explicit `dyn Sub -> dyn Super` trait-object pointer upcasting coercion encoded in `backend/src/jir/encode/mir.rs`. `slot = Some(i)` selects `meta[i]` in the vtable array for a non-primary supertrait; `slot = None` represents a primary-supertrait or auto-trait-only identity upcast.
+- **`SourceFactId` & caller-location sentinels** (schema 25, [`rcgjs-object/src/jir/origin.rs`](rcgjs-object/src/jir/origin.rs)): indexes interned `SourceFact` (`file`, `line`, `col`) entries in `Interns::source_facts` for `#[track_caller]` calls and `Terminator::Assert` panics. Two reserved sentinels make caller-location ABI forwarding self-contained in JIR without consulting `ItemIndex`: `SourceFactId::FORWARD` (`u32::MAX`) forwards an enclosing `#[track_caller]` body's `$loc`, and `SourceFactId::NOT_TRACKED` (`u32::MAX - 1`) marks a non-`#[track_caller]` callee inside a tracked caller.
+- **Unsized struct tails (`JsFacts::unsized_tail` & `PointerForm::FatTail`)** ([`rcgjs-object/src/jir/types.rs`](rcgjs-object/src/jir/types.rs), encoded in [`backend/src/jir/types.rs`](backend/src/jir/types.rs)): records the trailing unsized field index and type (`Option<TransparentField>`) alongside `LayoutFacts::unsized_prefix` for structs with a slice, `str`, or `dyn` tail (such as `PolymorphicIter<[T]>`, `RcInner<[T]>`, `RcInner<str>`, `ArcInner<str>`, and `ArcInner<dyn Trait>`), enabling `size_of_val`, unsizing coercions, and tail projections directly from JIR metadata.
 
 ## Inspecting conflicts
 

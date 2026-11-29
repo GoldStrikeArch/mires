@@ -177,6 +177,31 @@ fn resolve_test_profile_and_panic(opts: &TestCliOptions) -> (Profile, PanicMode)
     (profile, panic)
 }
 
+fn compute_test_build_fp(
+    toolchain: &ToolchainInfo,
+    panic: PanicMode,
+    emit_args: &[String],
+    link_args: &[&str],
+    link_env_overrides: &[(String, String)],
+) -> String {
+    let sysroot = toolchain.sysroot_dir.to_string_lossy();
+    let emit_joined = emit_args.join("\n");
+    let link_joined = link_args.join("\n");
+    let mut parts: Vec<String> = Vec::with_capacity(7 + link_env_overrides.len());
+    parts.push(toolchain.dylib_sha256.clone());
+    parts.push(toolchain.jsc_link_sha256.clone());
+    parts.push(sysroot.into_owned());
+    parts.push(panic.as_str().to_owned());
+    parts.push(emit_joined);
+    parts.push(link_joined);
+    for (key, value) in link_env_overrides {
+        parts.push(format!("{key}={value}"));
+    }
+    parts.push("mode=test".to_owned());
+    let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+    fingerprint(&refs)
+}
+
 fn compile_mires_tests(
     opts: &TestCliOptions,
     toolchain: &ToolchainInfo,
@@ -197,13 +222,14 @@ fn compile_mires_tests(
         "js-source-map=off",
     ];
 
-    let build_fp = fingerprint(&[
-        &toolchain.dylib_sha256,
-        &toolchain.sysroot_dir.to_string_lossy(),
-        panic.as_str(),
-        &emit_args.join("\n"),
-        "mode=test",
-    ]);
+    let link_env_overrides = crate::build::collect_link_env_overrides();
+    let build_fp = compute_test_build_fp(
+        toolchain,
+        panic,
+        &emit_args,
+        &link_args,
+        &link_env_overrides,
+    );
 
     let rustflags_env = target_rustflags_env_name(&toolchain.target_name);
     let mut target_rustflags = env::var(&rustflags_env).unwrap_or_default();
@@ -792,5 +818,70 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             TestOutcome::Failed,
         );
         assert!(verify_differential_parity(&native, true, &broken, false).is_err());
+    }
+
+    #[test]
+    fn test_build_fp_invalidates_on_jsc_link_hash_and_link_env_overrides() {
+        let make_tc = |dylib_sha: &str, jsc_link_sha: &str| ToolchainInfo {
+            channel: "nightly".to_owned(),
+            dylib_path: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
+            dylib_sha256: dylib_sha.to_owned(),
+            jsc_link_path: PathBuf::from("/mires/target/release/jsc-link"),
+            jsc_link_sha256: jsc_link_sha.to_owned(),
+            sysroot_dir: PathBuf::from("/mires/build/sysroots/abc"),
+            target_arg: "mires32-unwind".to_owned(),
+            target_name: "mires32-unwind".to_owned(),
+            is_json_target: true,
+        };
+
+        let emit_args = vec!["js-profile=dev".to_owned(), "js-cleanup=off".to_owned()];
+        let link_args = [
+            "js-modules=esm",
+            "js-runtime=inline",
+            "js-dts=off",
+            "js-source-map=off",
+        ];
+
+        let base = compute_test_build_fp(
+            &make_tc("dylib-1", "jsc-link-1"),
+            PanicMode::Unwind,
+            &emit_args,
+            &link_args,
+            &[],
+        );
+        let new_linker = compute_test_build_fp(
+            &make_tc("dylib-1", "jsc-link-2"),
+            PanicMode::Unwind,
+            &emit_args,
+            &link_args,
+            &[],
+        );
+        let new_dylib = compute_test_build_fp(
+            &make_tc("dylib-2", "jsc-link-1"),
+            PanicMode::Unwind,
+            &emit_args,
+            &link_args,
+            &[],
+        );
+        let with_str_prov = compute_test_build_fp(
+            &make_tc("dylib-1", "jsc-link-1"),
+            PanicMode::Unwind,
+            &emit_args,
+            &link_args,
+            &[("JSC_STR_PROVENANCE".to_owned(), "fat".to_owned())],
+        );
+        let with_witness = compute_test_build_fp(
+            &make_tc("dylib-1", "jsc-link-1"),
+            PanicMode::Unwind,
+            &emit_args,
+            &link_args,
+            &[("RCGJS_WITNESS_CHECK".to_owned(), "1".to_owned())],
+        );
+
+        assert_ne!(base, new_linker);
+        assert_ne!(base, new_dylib);
+        assert_ne!(base, with_str_prov);
+        assert_ne!(base, with_witness);
+        assert_ne!(with_str_prov, with_witness);
     }
 }
