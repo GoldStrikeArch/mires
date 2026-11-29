@@ -8,8 +8,8 @@ use rustc_span::{sym, Symbol};
 
 use rcgjs_object::jir::semantic::StandardOperation;
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, IteratorIdentity, NominalAbi, PinnedBoundary, RepresentationCandidate,
-    TypeMeta,
+    AllocatorIdentity, BoundaryKind, IteratorIdentity, NominalAbi, PinnedBoundary,
+    RepresentationCandidate, TypeMeta,
 };
 
 use crate::value::typing_env;
@@ -888,8 +888,171 @@ fn standard_owner(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<RepresentationCandidate
     }
 }
 
+/// Canonical JS↔Rust boundary classification for nominal ADT definition `did`.
+///
+/// Shared by both JIR type-metadata encoding ([`type_meta`]) and `.d.mts` synthesis
+/// (`crate::dts`) so TypeScript declarations and link-time boundary marshaling operate from one
+/// single source of truth.
+pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
+    let crate_name = tcx.crate_name(did.krate);
+    let crate_str = crate_name.as_str();
+    let item_name = tcx.item_name(did);
+    let item_str = item_name.as_str();
+
+    // 1. Canonical `mires_js` host handle and boundary adapter types.
+    if crate_str == "mires_js" {
+        match item_str {
+            "JsValue" | "HostHandle" => return BoundaryKind::HostAny,
+            "JsUint8Array" => return BoundaryKind::JsUint8Array,
+            "JsString" => return BoundaryKind::JsString,
+            "JsArray" => return BoundaryKind::JsArray,
+            "Promise" => return BoundaryKind::Promise,
+            "TypedPromise" => return BoundaryKind::TypedPromise,
+            "JsFn" => return BoundaryKind::JsFn,
+            "JsMapEntries" => return BoundaryKind::JsMapEntries,
+            "JsBTreeMapEntries" => return BoundaryKind::JsBTreeMapEntries,
+            "JsSetEntries" => return BoundaryKind::JsSetEntries,
+            "JsBTreeSetEntries" => return BoundaryKind::JsBTreeSetEntries,
+            "HashMap" => return BoundaryKind::HostHashMap,
+            "HashSet" => return BoundaryKind::HostHashSet,
+            _ => {}
+        }
+    }
+
+    // 2. Canonical Rust lang items and diagnostic items.
+    let lang = tcx.lang_items();
+    if lang.owned_box() == Some(did) {
+        return BoundaryKind::Box;
+    }
+    if lang.string() == Some(did) {
+        return BoundaryKind::String;
+    }
+    if lang.option_type() == Some(did) {
+        return BoundaryKind::Option;
+    }
+    if let Some(diag) = tcx.get_diagnostic_name(did) {
+        match diag.as_str() {
+            "String" => return BoundaryKind::String,
+            "Vec" => return BoundaryKind::Vec,
+            "Option" => return BoundaryKind::Option,
+            "Result" => return BoundaryKind::Result,
+            "HashMap" => return BoundaryKind::StdHashMap,
+            "BTreeMap" => return BoundaryKind::BTreeMap,
+            "HashSet" => return BoundaryKind::StdHashSet,
+            "BTreeSet" => return BoundaryKind::BTreeSet,
+            _ => {}
+        }
+    }
+
+    // 3. `std`/`mires_std`/`alloc`/`core` fallbacks (including `mires_std`'s HashMap/HashSet,
+    // which do not carry rustc diagnostic attributes).
+    if matches!(crate_str, "core" | "alloc" | "std" | "mires_std") {
+        if matches!(crate_str, "std" | "mires_std") && item_str == "HashMap" {
+            return BoundaryKind::StdHashMap;
+        }
+        if matches!(crate_str, "std" | "mires_std") && item_str == "HashSet" {
+            return BoundaryKind::StdHashSet;
+        }
+        if matches!(crate_str, "alloc" | "std" | "mires_std") && item_str == "BTreeMap" {
+            return BoundaryKind::BTreeMap;
+        }
+        if matches!(crate_str, "alloc" | "std" | "mires_std") && item_str == "BTreeSet" {
+            return BoundaryKind::BTreeSet;
+        }
+        return match tcx.def_path_str(did).as_str() {
+            "alloc::string::String" | "std::string::String" => BoundaryKind::String,
+            "alloc::vec::Vec" | "std::vec::Vec" => BoundaryKind::Vec,
+            "core::option::Option" | "std::option::Option" => BoundaryKind::Option,
+            "core::result::Result" | "std::result::Result" => BoundaryKind::Result,
+            "alloc::boxed::Box" | "std::boxed::Box" => BoundaryKind::Box,
+            "std::collections::HashMap"
+            | "std::collections::hash_map::HashMap"
+            | "std::collections::hash::map::HashMap"
+            | "mires_std::collections::HashMap"
+            | "mires_std::collections::hash_map::HashMap" => BoundaryKind::StdHashMap,
+            "alloc::collections::BTreeMap"
+            | "alloc::collections::btree::map::BTreeMap"
+            | "std::collections::BTreeMap" => BoundaryKind::BTreeMap,
+            "std::collections::HashSet"
+            | "std::collections::hash_set::HashSet"
+            | "std::collections::hash::set::HashSet"
+            | "mires_std::collections::HashSet"
+            | "mires_std::collections::hash_set::HashSet" => BoundaryKind::StdHashSet,
+            "alloc::collections::BTreeSet"
+            | "alloc::collections::btree::set::BTreeSet"
+            | "std::collections::BTreeSet" => BoundaryKind::BTreeSet,
+            _ => BoundaryKind::None,
+        };
+    }
+
+    // 4. Re-exported `mires_js` path suffix fallback.
+    let path = tcx.def_path_str(did);
+    if let Some(kind) = classify_mires_js_path(&path) {
+        return kind;
+    }
+
+    // 5. User/framework `#[js_opaque]` / `#[js_opaque(ts = "...")]` handles.
+    if crate::naming::eval_str_const(tcx, did, mires_marker_abi::export::OPAQUE_TS_CONST_NAME)
+        .is_some()
+    {
+        return BoundaryKind::Opaque;
+    }
+
+    BoundaryKind::None
+}
+
+fn classify_mires_js_path(path: &str) -> Option<BoundaryKind> {
+    const TABLE: &[(&str, BoundaryKind)] = &[
+        ("mires_js::host::JsValue", BoundaryKind::HostAny),
+        ("mires_js::HostHandle", BoundaryKind::HostAny),
+        ("mires_js::web::JsUint8Array", BoundaryKind::JsUint8Array),
+        ("mires_js::host_value::JsString", BoundaryKind::JsString),
+        ("mires_js::host_value::JsArray", BoundaryKind::JsArray),
+        ("mires_js::promise::Promise", BoundaryKind::Promise),
+        (
+            "mires_js::promise::TypedPromise",
+            BoundaryKind::TypedPromise,
+        ),
+        ("mires_js::host::JsFn", BoundaryKind::JsFn),
+        (
+            "mires_js::map_entries::JsMapEntries",
+            BoundaryKind::JsMapEntries,
+        ),
+        (
+            "mires_js::map_entries::JsBTreeMapEntries",
+            BoundaryKind::JsBTreeMapEntries,
+        ),
+        (
+            "mires_js::map_entries::JsSetEntries",
+            BoundaryKind::JsSetEntries,
+        ),
+        (
+            "mires_js::map_entries::JsBTreeSetEntries",
+            BoundaryKind::JsBTreeSetEntries,
+        ),
+        (
+            "mires_js::collections::map::HashMap",
+            BoundaryKind::HostHashMap,
+        ),
+        (
+            "mires_js::collections::set::HashSet",
+            BoundaryKind::HostHashSet,
+        ),
+    ];
+    for &(suffix, kind) in TABLE {
+        if path == suffix
+            || path
+                .strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with("::"))
+        {
+            return Some(kind);
+        }
+    }
+    None
+}
+
 pub(crate) fn type_meta<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> TypeMeta {
-    let (candidate, abi, boundary, allocator) = match ty.kind() {
+    let (candidate, abi, boundary, allocator, boundary_kind) = match ty.kind() {
         ty::Adt(definition, arguments) => {
             let did = definition.did();
             let candidate = if definition.is_box() {
@@ -923,13 +1086,15 @@ pub(crate) fn type_meta<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> TypeMeta {
                 candidate,
                 allocator_matches_global(tcx, arguments, alloc_arg),
             );
-            (candidate, abi, boundary, allocator)
+            let boundary_kind = classify_boundary(tcx, did);
+            (candidate, abi, boundary, allocator, boundary_kind)
         }
         _ => (
             RepresentationCandidate::None,
             NominalAbi::Rust,
             PinnedBoundary::None,
             AllocatorIdentity::NotApplicable,
+            BoundaryKind::None,
         ),
     };
     TypeMeta {
@@ -938,6 +1103,7 @@ pub(crate) fn type_meta<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> TypeMeta {
         boundary,
         allocator,
         iterator: iterator_identity(tcx, ty),
+        boundary_kind,
     }
 }
 

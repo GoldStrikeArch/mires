@@ -35,8 +35,9 @@ pub use mires_js::{
     abort, await_promise, callback, callback0, callback1, callback2, callback3, callback4,
     class_handle, collections, construct, future_to_promise, invoke, js_bindings, js_export,
     js_extern, js_opaque, spawn_local, throw_value, try_host, web, yield_task, HostCallReturn,
-    HostHandle, HostReturn, HostValue, IntoJsCallback, JsArray, JsBTreeMapEntries, JsFn, JsFnArgs,
-    JsMapEntries, JsString, JsUint8Array, JsValue, Promise, PromiseFuture, TypedPromise, YieldTask,
+    HostHandle, HostReturn, HostValue, IntoJsCallback, JsArray, JsBTreeMapEntries,
+    JsBTreeSetEntries, JsFn, JsFnArgs, JsMapEntries, JsSetEntries, JsString, JsUint8Array, JsValue,
+    Promise, PromiseFuture, TypedPromise, YieldTask,
 };
 
 /// Internal runtime support items referenced by `#[js_export]` and `#[js_opaque]` macro expansions.

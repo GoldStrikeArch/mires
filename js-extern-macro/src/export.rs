@@ -652,6 +652,13 @@ enum MapKind {
     BTreeMap,
 }
 
+/// Set collection kinds recognized syntactically on top-level exported parameters.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetKind {
+    HashSet,
+    BTreeSet,
+}
+
 /// Conversion mode when building wrapper parameter lists.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParamMode {
@@ -697,11 +704,38 @@ fn classify_map_param(ty: &Type) -> Option<(MapKind, &Type, &Type)> {
     Some((kind, key_ty, val_ty))
 }
 
+/// Matches top-level `HashSet<T>` or `BTreeSet<T>` by last path segment and 1 type arg.
+fn classify_set_param(ty: &Type) -> Option<(SetKind, &Type)> {
+    let Type::Path(type_path) = unwrap_type_group(ty) else {
+        return None;
+    };
+    if type_path.qself.is_some() {
+        return None;
+    }
+    let last = type_path.path.segments.last()?;
+    let kind = match last.ident.to_string().as_str() {
+        "HashSet" => SetKind::HashSet,
+        "BTreeSet" => SetKind::BTreeSet,
+        _ => return None,
+    };
+    let PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    if args.args.len() != 1 {
+        return None;
+    }
+    let Some(GenericArgument::Type(elem_ty)) = args.args.first() else {
+        return None;
+    };
+    Some((kind, elem_ty))
+}
+
 /// Prepared return type and value-conversion expression for `#[js_export]` wrappers.
 ///
-/// Rewrites `BTreeMap<K, V>`, `Option<BTreeMap<K, V>>`, and `Result<BTreeMap<K, V>, E>` returns
-/// into `JsBTreeMapEntries<K, V>` so `export_boundary.rs` marshals them to JS `Record`/`Map`
-/// without coupling to `alloc::collections::BTreeMap`'s internal node layout.
+/// Rewrites `BTreeMap<K, V>` and `BTreeSet<T>` (direct, `Option<...>`, and `Result<..., E>`)
+/// returns into `JsBTreeMapEntries<K, V>` / `JsBTreeSetEntries<T>` so `export_boundary.rs`
+/// marshals them to JS `Record`/`Map`/`Set` without coupling to `alloc::collections`'s internal
+/// B-tree node layout.
 struct PreparedReturn {
     wrapper_ret_ty: Type,
     wrapper_output: ReturnType,
@@ -728,6 +762,26 @@ fn wrap_btree_result(expr: TokenStream, rt: &TokenStream) -> TokenStream {
     quote! {
         ::core::result::Result::map(#expr, |__mires_m| {
             #rt::JsBTreeMapEntries(::core::iter::FromIterator::from_iter(__mires_m))
+        })
+    }
+}
+
+fn wrap_btree_set_direct(expr: TokenStream, rt: &TokenStream) -> TokenStream {
+    quote! { #rt::JsBTreeSetEntries(::core::iter::FromIterator::from_iter(#expr)) }
+}
+
+fn wrap_btree_set_option(expr: TokenStream, rt: &TokenStream) -> TokenStream {
+    quote! {
+        ::core::option::Option::map(#expr, |__mires_s| {
+            #rt::JsBTreeSetEntries(::core::iter::FromIterator::from_iter(__mires_s))
+        })
+    }
+}
+
+fn wrap_btree_set_result(expr: TokenStream, rt: &TokenStream) -> TokenStream {
+    quote! {
+        ::core::result::Result::map(#expr, |__mires_s| {
+            #rt::JsBTreeSetEntries(::core::iter::FromIterator::from_iter(__mires_s))
         })
     }
 }
@@ -767,6 +821,14 @@ fn prepare_wrapper_return(
             wrap_expr: wrap_btree_direct,
         };
     }
+    if let Some((SetKind::BTreeSet, elem)) = classify_set_param(&raw_ty) {
+        let mapped_ty: Type = syn::parse_quote!(#rt::JsBTreeSetEntries<#elem>);
+        return PreparedReturn {
+            wrapper_output: syn::parse_quote!(-> #mapped_ty),
+            wrapper_ret_ty: mapped_ty,
+            wrap_expr: wrap_btree_set_direct,
+        };
+    }
     if let Type::Path(type_path) = unwrap_type_group(&raw_ty) {
         if type_path.qself.is_none() {
             if let Some(last) = type_path.path.segments.last() {
@@ -782,6 +844,16 @@ fn prepare_wrapper_return(
                                     wrapper_output: syn::parse_quote!(-> #mapped_ty),
                                     wrapper_ret_ty: mapped_ty,
                                     wrap_expr: wrap_btree_option,
+                                };
+                            }
+                            if let Some((SetKind::BTreeSet, elem)) = classify_set_param(inner) {
+                                let mapped_ty: Type = syn::parse_quote!(
+                                    ::core::option::Option<#rt::JsBTreeSetEntries<#elem>>
+                                );
+                                return PreparedReturn {
+                                    wrapper_output: syn::parse_quote!(-> #mapped_ty),
+                                    wrapper_ret_ty: mapped_ty,
+                                    wrap_expr: wrap_btree_set_option,
                                 };
                             }
                         }
@@ -800,6 +872,16 @@ fn prepare_wrapper_return(
                                     wrapper_output: syn::parse_quote!(-> #mapped_ty),
                                     wrapper_ret_ty: mapped_ty,
                                     wrap_expr: wrap_btree_result,
+                                };
+                            }
+                            if let Some((SetKind::BTreeSet, elem)) = classify_set_param(ok_ty) {
+                                let mapped_ty: Type = syn::parse_quote!(
+                                    ::core::result::Result<#rt::JsBTreeSetEntries<#elem>, #err_ty>
+                                );
+                                return PreparedReturn {
+                                    wrapper_output: syn::parse_quote!(-> #mapped_ty),
+                                    wrapper_ret_ty: mapped_ty,
+                                    wrap_expr: wrap_btree_set_result,
                                 };
                             }
                         }
@@ -876,6 +958,15 @@ fn prepare_wrapper_params<'a>(
                 let carrier = match kind {
                     MapKind::HashMap => quote! { #rt::JsMapEntries<#key_ty, #val_ty> },
                     MapKind::BTreeMap => quote! { #rt::JsBTreeMapEntries<#key_ty, #val_ty> },
+                };
+                wrapper_params.push(quote! { #param_ident: #carrier });
+                call_args.push(quote! { ::core::iter::FromIterator::from_iter(#param_ident.0) });
+                continue;
+            }
+            if let Some((kind, elem_ty)) = classify_set_param(&param_ty) {
+                let carrier = match kind {
+                    SetKind::HashSet => quote! { #rt::JsSetEntries<#elem_ty> },
+                    SetKind::BTreeSet => quote! { #rt::JsBTreeSetEntries<#elem_ty> },
                 };
                 wrapper_params.push(quote! { #param_ident: #carrier });
                 call_args.push(quote! { ::core::iter::FromIterator::from_iter(#param_ident.0) });
@@ -2526,6 +2617,65 @@ mod tests {
         assert!(
             !chunked_cls.contains(r#"unsafe (link_section = "rcgjs.export.v1")"#),
             "every class helper must inherit the chunk section:\n{chunked_cls}"
+        );
+    }
+
+    #[test]
+    fn hashset_and_btreeset_params_and_returns_use_set_entry_carriers() {
+        let hs = expand_str(
+            "",
+            r#"
+            pub fn echo_hs(tags: HashSet<String>) -> HashSet<String> {
+                tags
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(
+            hs.contains("tags : :: mires :: __export :: JsSetEntries < String >"),
+            "{hs}"
+        );
+        assert!(
+            hs.contains(":: core :: iter :: FromIterator :: from_iter (tags . 0)"),
+            "{hs}"
+        );
+        assert!(hs.contains("-> HashSet < String >"), "{hs}");
+
+        let bts = expand_str(
+            "",
+            r#"
+            pub fn checked_bts(items: BTreeSet<i32>) -> Result<BTreeSet<i32>, String> {
+                Ok(items)
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(
+            bts.contains("items : :: mires :: __export :: JsBTreeSetEntries < i32 >"),
+            "{bts}"
+        );
+        assert!(
+            bts.contains(
+                "-> :: core :: result :: Result < :: mires :: __export :: JsBTreeSetEntries < i32 > , String >"
+            ),
+            "{bts}"
+        );
+        assert!(bts.contains("JsBTreeSetEntries"), "{bts}");
+
+        let opt_bts = expand_str(
+            "",
+            r#"
+            pub fn maybe_bts(items: BTreeSet<String>) -> Option<BTreeSet<String>> {
+                Some(items)
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(
+            opt_bts.contains(
+                "-> :: core :: option :: Option < :: mires :: __export :: JsBTreeSetEntries < String > >"
+            ),
+            "{opt_bts}"
         );
     }
 }

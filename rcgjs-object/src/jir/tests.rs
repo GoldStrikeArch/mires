@@ -758,7 +758,9 @@ fn interns_dedup_and_keep_ids_stable() {
 
 #[test]
 fn schema_v25_track_caller_sentinels_and_dyn_upcast_verify_and_normalize() {
-    assert_eq!(super::JIR_SCHEMA, 25);
+    const {
+        assert!(super::JIR_SCHEMA >= 25);
+    }
     assert!(SourceFactId::FORWARD.is_sentinel());
     assert!(SourceFactId::FORWARD.is_forward());
     assert!(!SourceFactId::FORWARD.is_not_tracked());
@@ -889,6 +891,94 @@ fn schema_v25_track_caller_sentinels_and_dyn_upcast_verify_and_normalize() {
         Terminator::Call(call) => assert_eq!(call.track_caller, Some(SourceFactId::FORWARD)),
         other => panic!("expected call, got {other:?}"),
     }
+}
+
+#[test]
+fn schema_v26_boundary_kind_verifies_and_roundtrips() {
+    assert_eq!(super::JIR_SCHEMA, 26);
+
+    let mut table = TypeTable::new();
+    let i32_desc = scalar(
+        1,
+        TypeKind::Integer {
+            signed: true,
+            bits: 32,
+        },
+        4,
+    );
+    table.insert(i32_desc.clone());
+
+    let mut box_desc = TypeDescriptor {
+        id: TypeId(2),
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 1,
+            },
+            args: vec![TypeId(1)],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: super::interns::StrId(0),
+                fields: Vec::new(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta {
+            candidate: RepresentationCandidate::Box,
+            allocator: AllocatorIdentity::Global,
+            boundary_kind: BoundaryKind::Box,
+            ..TypeMeta::default()
+        },
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: TypeId(2),
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    table.insert(box_desc.clone());
+    table.verify().expect("valid Box boundary_kind verifies");
+
+    let encoded = postcard::to_allocvec(&table).expect("encode v26 type table");
+    let decoded: TypeTable = postcard::from_bytes(&encoded).expect("decode v26 type table");
+    assert_eq!(decoded, table);
+    assert_eq!(
+        decoded.get(TypeId(2)).map(|d| d.meta.boundary_kind),
+        Some(BoundaryKind::Box)
+    );
+
+    // Enum boundary kind on a struct must be rejected by TypeTable::verify.
+    box_desc.meta.boundary_kind = BoundaryKind::Option;
+    let mut bad_enum = TypeTable::new();
+    bad_enum.insert(i32_desc.clone());
+    bad_enum.insert(box_desc);
+    assert!(bad_enum.verify().is_err());
+
+    // Struct boundary kind on a primitive must be rejected by TypeTable::verify.
+    let mut bad_prim = i32_desc;
+    bad_prim.meta.boundary_kind = BoundaryKind::StdHashSet;
+    let mut bad_prim_table = TypeTable::new();
+    bad_prim_table.insert(bad_prim);
+    assert!(bad_prim_table.verify().is_err());
 }
 
 impl Interns {
