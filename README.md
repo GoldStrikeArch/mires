@@ -130,7 +130,7 @@ See the complete runnable examples:
 Compilation splits cleanly across two executables so `rustc` handles front-end analysis, borrow checking, monomorphization, and per-crate MIR encoding, while `jsc-link` sees the entire program at once for dead-code elimination, representation planning, optimization, and JavaScript emission.
 
 ```text
-  Rust sources (#![no_std] + core + alloc + deps)
+  Rust sources (std via mires-std, or #![no_std] + core + alloc + deps)
                          |
                          v
   +-------------------------------------------------------------------+
@@ -224,7 +224,7 @@ Because `jsc-link` has no dependency on `rustc` internals (it reads self-contain
   &mut x (primitive local)       Slot { buf: [val], off: 0 }  ->  p.buf[p.off]
   &[T] / &mut [T]                Slice { buf, off, len } (subslice shares buf)
   &dyn Trait                     Fat pointer { ptr, meta: vtable_array }
-  &str                           JS String (dev) or ByteStr (release profiles)
+  &str                           JS String (dev), ByteStr (release), or fat slice (on provenance demand)
   Vec<T> / String                Heap array block or native JS Array (NativeVec)
   ZST / ()                       undefined
 ```
@@ -233,8 +233,8 @@ Key design choices:
 
 - **Element-indexed pointer slots (`{ buf, off }`).** A pointer to an element inside an array or boxed local stores the backing JS container and an element index (`p.buf[p.off]`). Pointer arithmetic produces a new slot, and dereferencing is an ordinary assignable JS place.
 - **Typed heap blocks.** `__rt.alloc` creates a JS array block that specializes on its first `*mut u8 -> *mut T` cast. `dealloc` clears and poisons freed blocks so use-after-free casts fail loudly.
-- **Whole-program specialization.** When `js-opt=on` is active, `jsc-link` replaces baseline representations wherever escape and alias analyses prove it safe: `Vec<T>` becomes a plain JS array (`NativeVec`) or parallel arrays (`SoA`), `&str`/`String` operates on UTF-8 byte views (`js-str=bytes`), `Option<&T>` uses a null niche, and private functions flatten struct arguments and return values across direct calls.
-- **Unwind cleanup vs. Rust panics.** Every build compiles for `targets/mires32-unwind.json` with `-Cpanic=unwind`, so `rustc` keeps unwind edges in MIR. When a JavaScript host function throws an exception, lowered `try`/`catch` handlers run live Rust destructors (`Drop`) and rethrow the original JS exception unchanged. Rust panics still call `#[panic_handler]` and abort immediately via `__rt.js_abort` without running cleanup handlers.
+- **Whole-program specialization.** When `js-opt=on` is active, `jsc-link` replaces baseline representations wherever escape and alias analyses prove it safe: `Vec<T>` becomes a plain JS array (`NativeVec`) or parallel arrays (`SoA`), `&str`/`String` operates on UTF-8 byte views (`js-str=bytes`, or selective `{ $b, $o, $l }` fat slices when non-stdlib `&str` pointer/offset provenance is demanded), `Option<&T>` uses a null niche, and private functions flatten struct arguments and return values across direct calls.
+- **Unwind cleanup & `catch_unwind`.** Every build compiles for `targets/mires32-unwind.json` with `-Cpanic=unwind`, so `rustc` keeps unwind edges in MIR. When a JavaScript host function throws an exception — or when a Rust/`core` panic fires under `mires-std` (`__rt.js_panic_error`) — lowered `try`/`catch` handlers run live Rust destructors (`Drop`) and propagate the value (catchable via `std::panic::catch_unwind`). Compiler safety aborts (`__rt.js_abort`, and custom `#![no_std]` `#[panic_handler]` aborts) bypass cleanup and rethrow uncaught.
 
 ## Quick start
 
@@ -323,23 +323,27 @@ Pass `-Cllvm-args=js-profile=<name>` (or `--profile <name>` to `scripts/mires.mj
 
 ## Supported Rust and known boundaries
 
-- **Supported:** `#![no_std]` crates with real `core` and `alloc`; generics, traits, `&dyn Trait` vtables, closures (`Fn`/`FnMut`/`FnOnce`), `Drop` and unwind cleanup on host throws, `Box`, `Vec`, `String`, `Rc<[T]>`, `Arc<[T]>`, `core::fmt` / `Display` (including floats), `async`/coroutines, cyclic statics, source maps, and ES module code splitting (`js-chunk=`).
-- **Out of scope by design:** reinterpreting a buffer at a different element granularity (`as_chunks`, `align_to`, `hashbrown`'s dual-granularity layout — use `mires_js::collections::HashMap`), non-slice unsized heap tails (`Rc<str>`, `Arc<dyn Trait>`), writing through `&mut str`, `ptr_mask`, `catch_unwind`, `f16`/`f128`, `simd_*`, and multi-threaded atomics (atomics lower to single-threaded operations).
+- **Supported:** full `std` via `mires-std` (`HashMap`/`HashSet`/`BTreeMap`/`BTreeSet`, `io`, `path`, `fmt`, IEEE-754 float math, `panic::catch_unwind` across Rust and `core` panics) as well as `#![no_std]` crates with real `core` and `alloc`; generics, traits, `&dyn Trait` vtables and supertrait upcasting, closures (`Fn`/`FnMut`/`FnOnce`), `Drop` and unwind cleanup on Rust panics and host throws, `Box`, `Vec`, `String`, `Rc<T>`/`Arc<T>`/`Rc<str>`/`Arc<str>`/`Rc<[T]>`/`Arc<[T]>`, `&mut str`, POD byte views and zero-copy `slice::as_chunks`/`align_to` (`hashbrown`, `encoding_rs`, `yaml-rust2`, `generic-array`, `tinystr`), lazy live-address recovery for integer bit-tagged pointers (`bytes`), selective fat-slice `&str` pointer/offset provenance (`toml`, `pest`, `nom`, `tinytemplate`), `#[js_export]` zero-macro FFI with unified `BoundaryKind` and recursive `MarshalPool` (`Box<T>` cyclic ADTs, `HashSet`/`BTreeSet` ↔ JS `Set<T>`, `HashMap`/`BTreeMap`, `JsFn`, ES6 classes + `Symbol.dispose`, `async`/`Promise`), cyclic statics, source maps, and ES module code splitting (`js-chunk=`).
+- **Out of scope by design / documented boundaries:** mixed-width heap-block retype packing (`ThinBox` header+payload in one allocation), `Rc::<str>::from_raw` and custom non-slice/`str`/`dyn` unsized heap tails, misaligned raw pointer offsets (`__rt.thin`), `> 16B` alignment guarantees, linear struct-field address offsets, `ptr_mask`, `f16`/`f128`, `simd_*`, and OS/filesystem/network/multi-threaded host APIs (atomics lower to single-threaded operations).
 - **Fail-closed diagnostics:** any unsupported construct that stays reachable after dead-code elimination fails the link with an error naming the construct and its reachability chain from the entry point.
 
 ## Repository layout
 
 | Directory | Purpose |
 | --- | --- |
-| [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files |
-| [`rcgjs-object/`](rcgjs-object/README.md) | `rustc`-independent object format, JIR schemas, JS AST, printer, minifier, source maps, and options |
-| [`jsc-link/`](jsc-link/README.md) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, and JS emission |
+| [`cargo-mires/`](cargo-mires/) | Cargo subcommand (`cargo mires build/check/test/watch/setup/toolchain`), `RUSTC_WRAPPER`, and cached sysroot manager |
+| [`backend/`](backend/) | `rustc_codegen_mires`: `rustc` codegen backend that encodes MIR into JIR object files and synthesizes `.d.mts` declarations |
+| [`rcgjs-object/`](rcgjs-object/README.md) | `rustc`-independent object format, JIR schemas (`JIR_SCHEMA = 26`), JS AST, printer, minifier, source maps, and options |
+| [`jsc-link/`](jsc-link/README.md) | Whole-program linker, SSA builder, analyses, optimizer passes, ABI/layout planners, boundary marshaling, and JS emission |
 | [`structurizer/`](structurizer/) | Converts control-flow graphs into structured JavaScript control flow |
-| [`mires-build/`](mires-build/) | Stable Rust `build.rs` wrapper around `rustc` and `jsc-link` |
+| [`mires/`](mires/) | Ergonomic facade crate (`#[js_export]`, `#[js_opaque]`, `JsFn`, `Promise`, `prelude`) |
+| [`mires-std/`](mires-std/) | Pure-Rust `std` sysroot crate (`HashMap`/`HashSet`, `io`, `path`, `fmt`, IEEE-754 float math, `panic::catch_unwind`) |
+| [`mires-build/`](mires-build/) | Stable Rust `build.rs` wrapper around `cargo-mires` (and optional `single-file` driver) |
 | [`mires-js/`](mires-js/) | Host value wrappers (`JsValue`, `JsString`, `JsArray`, `JsUint8Array`), bindings, collections, and Promise interop |
-| `js-extern-macro/`, `js-macro/` | Proc macros for `#[js_extern]` bindings and inline `js!{}` blocks |
+| `js-extern-macro/`, `js-macro/` | Proc macros for `#[js_export]`, `#[js_opaque]`, `#[js_extern]` bindings, and inline `js!{}` blocks |
 | `runtime/` | Canonical runtime shim (`runtime/shim.js`), trimmed per build |
-| `patches/` | Small `core`/`alloc` patches (scalar `memchr`, non-formatting panic stubs, native string/vec markers, unwind personality) |
+| `patches/` | Small `core`/`alloc` patches (scalar `memchr`/`memrchr`, non-formatting panic stubs, native string/vec/rc markers, unwind personality) |
+| [`oracle/`](oracle/README.md) | Continuous differential oracle (`coretests`, `alloctests`, `rustc-ui`, 59 `crates.io` suites, 64 unmodified upstream crate suites, and multi-engine JS↔Rust FFI) |
 | `scripts/`, `examples/` | Build drivers, test suites, differential fuzzer, and standalone examples |
 | [`experiments/`](experiments/README.md) | OSS benchmarks, 9-compiler library matrix, and comparator ports |
 | `experiments-pro/` | Local-only private benchmarks (ignored by Git) |
@@ -351,15 +355,21 @@ bash scripts/check.sh
 SKIP_BUILD=1 JS_EXTRA_ARGS='js-lane=jir js-opt=on' bash scripts/test.sh --require-core
 npm run test:standalone
 SKIP_BUILD=1 npm run test:cleanup
+
+# Continuous differential oracle (native rustc vs mires, RCGJS_WITNESS_CHECK=1)
+node oracle/run-oracle.mjs --tier fast
+node oracle/run-upstream-crates.mjs --tier fast
+node oracle/run-js-ffi.mjs --tier fast --require-tsc
 ```
 
-`scripts/check.sh` runs formatting checks, Clippy (`-D warnings`), workspace unit and property tests with `RCGJS_WITNESS_CHECK=1`, runtime shim tests, sysroot cache-key checks, landing-pad pruning tests, and multi-chunk linking tests.
+`scripts/check.sh` runs formatting checks, Clippy (`-D warnings`), workspace unit and property tests with `RCGJS_WITNESS_CHECK=1`, runtime shim tests, sysroot cache-key checks, landing-pad pruning tests, and multi-chunk linking tests. See [`oracle/README.md`](oracle/README.md) for the full differential oracle suites (**8,247** 3-profile `coretests`/`alloctests`/`rustc-ui`/59-crate differential tests, **15,254** unmodified upstream crate tests across 64 crates with 0 release skips, and **207** multi-engine Node/Bun/Deno JS↔Rust FFI runs + strict `tsc`).
 
 ## Documentation
 
 - [`CONTRACT.md`](CONTRACT.md) — JavaScript value representation, pointers, allocation, modules, chunks, coroutines, callbacks, and FFI contracts
-- [`JIR.md`](JIR.md) — JIR body normalization and duplicate/alias merging
-- [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, profiles, and sidecar reports
+- [`JIR.md`](JIR.md) — JIR schema (`JIR_SCHEMA = 26`), body normalization, and duplicate/alias merging
+- [`OPTIMIZER.md`](OPTIMIZER.md) — Link-time optimizer passes, analyses, profiles, and sidecar reports
+- [`oracle/README.md`](oracle/README.md) & [`oracle/CRATES-FINDINGS.md`](oracle/CRATES-FINDINGS.md) — Differential oracle suites, coverage ledger, and documented boundaries
 - [`jsc-link/README.md`](jsc-link/README.md) — Linker phases, manifest format, and crate structure
 - [`rcgjs-object/README.md`](rcgjs-object/README.md) — Object file sections, JIR schemas, and baseline carrier model
 - [`contract/JS-EXTERN.md`](contract/JS-EXTERN.md) — `#[js_extern]` call shapes and descriptor grammar

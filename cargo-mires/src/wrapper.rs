@@ -1346,4 +1346,39 @@ Manifest {\n\
             .args
             .contains(&"--check-cfg=cfg(mode,values(any()))".to_owned()));
     }
+
+    #[test]
+    fn synthetic_link_and_build_fingerprint_cfgs_are_stripped_in_both_forms() {
+        let cfg = sample_config(WrapperMode::Build);
+        let args = strs(&[
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "cdylib",
+            "--target",
+            "/mires/targets/mires32-unwind.json",
+            "--cfg",
+            "mires_build_fp=\"1111222233334444\"",
+            "--cfg=mires_build_fp=\"5555666677778888\"",
+            "--cfg",
+            "mires_link_fp=\"aaaabbbbccccdddd\"",
+            "--cfg=mires_link_fp=\"eeeeffff00001111\"",
+            "--cfg",
+            "user_feature",
+            "src/lib.rs",
+        ]);
+        let res = rewrite_args(&args, &cfg);
+        assert_eq!(res.kind, InvocationKind::Target { is_program: true });
+        assert!(
+            !res.args
+                .iter()
+                .any(|arg| arg.contains("mires_build_fp") || arg.contains("mires_link_fp")),
+            "synthetic fingerprint cfgs must be stripped before invoking rustc: {:?}",
+            res.args
+        );
+        assert!(res
+            .args
+            .windows(2)
+            .any(|window| window == ["--cfg", "user_feature"]));
+    }
 }
