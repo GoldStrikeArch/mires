@@ -489,13 +489,14 @@ pub fn ensure_rustup_channel(channel: &str, needs_rust_src: bool, verbose: bool)
     Ok(())
 }
 
-fn rustc_channel_is_installed(channel: &str) -> bool {
+pub(crate) fn rustc_channel_is_installed(channel: &str) -> bool {
     let mut cmd = Command::new("rustc");
     cmd.arg(format!("+{channel}"))
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     scrub_cargo_env(&mut cmd);
+    cmd.env("RUSTUP_AUTO_INSTALL", "0");
     cmd.status().is_ok_and(|s| s.success())
 }
 
@@ -506,6 +507,7 @@ fn rust_src_is_installed(channel: &str) -> bool {
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     scrub_cargo_env(&mut cmd);
+    cmd.env("RUSTUP_AUTO_INSTALL", "0");
     let Ok(output) = cmd.output() else {
         return false;
     };

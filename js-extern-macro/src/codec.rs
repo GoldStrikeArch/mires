@@ -175,7 +175,10 @@ fn parse_container_opts(attrs: &[Attribute]) -> syn::Result<ContainerOpts> {
                 }
                 "tag" => {
                     if opts.tag.is_some() {
-                        return Err(syn::Error::new(key.span(), "duplicate `tag` in `#[js(..)]`"));
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "duplicate `tag` in `#[js(..)]`",
+                        ));
                     }
                     let tag = val.value();
                     if tag.is_empty() {
@@ -950,7 +953,10 @@ mod tests {
         assert!(from_js.contains("\"itemName\""), "{from_js}");
         assert!(from_js.contains("\"qty\""), "{from_js}");
         assert!(from_js.contains("has_own (\"promoCode\")"), "{from_js}");
-        assert!(from_js.contains("local_cache : :: core :: default :: Default :: default ()"), "{from_js}");
+        assert!(
+            from_js.contains("local_cache : :: core :: default :: Default :: default ()"),
+            "{from_js}"
+        );
     }
 
     #[test]
@@ -994,12 +1000,16 @@ mod tests {
 
     #[test]
     fn rejects_invalid_tag_and_union_forms() {
-        assert!(derive_both(r#"#[js(tag = "type")] pub struct NotEnum { a: i32 }"#)
-            .unwrap_err()
-            .contains("only supported on enums"));
-        assert!(derive_both(r#"#[js(tag = "type")] pub enum Bad { Tuple(i32) }"#)
-            .unwrap_err()
-            .contains("unit and struct variants"));
+        assert!(
+            derive_both(r#"#[js(tag = "type")] pub struct NotEnum { a: i32 }"#)
+                .unwrap_err()
+                .contains("only supported on enums")
+        );
+        assert!(
+            derive_both(r#"#[js(tag = "type")] pub enum Bad { Tuple(i32) }"#)
+                .unwrap_err()
+                .contains("unit and struct variants")
+        );
         assert!(derive_both(r#"pub union Raw { a: u32, b: f32 }"#)
             .unwrap_err()
             .contains("not supported on unions"));

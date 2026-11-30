@@ -2,13 +2,13 @@
 //!
 //! Covers the core browser surfaces needed by frameworks and interactive web apps:
 //! - [`dom`] — `Document`, `Node`, `Text`, `Comment`, `Element`, form controls, `classList`, `style`, `DOMRect`
-//! - [`events`] — `Event`, `MouseEvent`, `PointerEvent`, `KeyboardEvent`, `InputEvent`, removable [`EventListener`](events::EventListener)
-//! - [`fetch`] — `fetch`, `fetch_with`, `RequestInit`, `Response`, `Headers`, plus zero-`serde` `get_json` / `post_json` / `put_json` / `delete_json`
+//! - [`events`] — `Event`, `MouseEvent`, `PointerEvent`, `KeyboardEvent`, `InputEvent`, removable [`EventListener`]
+//! - [`fetch`](mod@fetch) — `fetch`, `fetch_with`, `RequestInit`, `Response`, `Headers`, plus zero-`serde` `get_json` / `post_json` / `put_json` / `delete_json`
 //! - [`storage`] — `localStorage` and `sessionStorage` with typed zero-`serde` JSON helpers
 //! - [`timers`] — `set_timeout`, `set_interval`, `request_animation_frame`, `sleep`, `queue_microtask`, `performance_now`
-//! - [`history`] — `History`, `push_state_typed`, `replace_state_typed`, `state_as`, `on_popstate`
+//! - [`history`](mod@history) — `History`, `push_state_typed`, `replace_state_typed`, `state_as`, `on_popstate`
 //! - [`canvas`] — `HtmlCanvasElement`, `CanvasRenderingContext2D`, `ImageData`
-//! - [`window`] — `Window`, `Location`, viewport & scroll helpers
+//! - [`window`](mod@window) — `Window`, `Location`, viewport & scroll helpers
 //! - [`console`] — `log`, `info`, `warn`, `error`, `debug`
 //!
 //! Because every binding is an independent `js_bindings!` marker function, `jsc-link`

@@ -296,7 +296,13 @@ impl CanvasRenderingContext2D {
     /// # Errors
     ///
     /// Returns [`JsError`] if the canvas is tainted or dimensions are invalid.
-    pub fn get_image_data(self, x: f64, y: f64, width: f64, height: f64) -> Result<ImageData, JsError> {
+    pub fn get_image_data(
+        self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> Result<ImageData, JsError> {
         ctx_get_image_data(self, x, y, width, height).map_err(canvas_err)
     }
 

@@ -291,8 +291,8 @@ pub fn to_json_string<T: ToJs + ?Sized>(value: &T) -> Result<String, JsDecodeErr
 ///
 /// Returns [`JsDecodeError`] if `json` is invalid JSON or does not match `T`'s expected shape.
 pub fn from_json_str<T: FromJs>(json: &str) -> Result<T, JsDecodeError> {
-    let parsed =
-        json_parse(json).map_err(|err| JsDecodeError::from_js_exception("JSON.parse failed", err))?;
+    let parsed = json_parse(json)
+        .map_err(|err| JsDecodeError::from_js_exception("JSON.parse failed", err))?;
     T::from_js(parsed)
 }
 
@@ -489,10 +489,7 @@ impl FromJs for i64 {
         let n = value
             .try_read::<f64>()
             .map_err(|_| JsDecodeError::new("expected number or bigint for i64"))?;
-        if !n.is_finite()
-            || n < (i64::MIN as f64)
-            || n > (i64::MAX as f64)
-            || n != js_math_trunc(n)
+        if !n.is_finite() || n < (i64::MIN as f64) || n > (i64::MAX as f64) || n != js_math_trunc(n)
         {
             return Err(JsDecodeError::new("expected integer for i64"));
         }
@@ -581,8 +578,8 @@ impl<T: FromJs> FromJs for Vec<T> {
         let len = arr.len();
         let mut out = Vec::with_capacity(len);
         for idx in 0..len {
-            let item = T::from_js(arr.get(idx))
-                .map_err(|err| JsDecodeError::with_index(idx, err))?;
+            let item =
+                T::from_js(arr.get(idx)).map_err(|err| JsDecodeError::with_index(idx, err))?;
             out.push(item);
         }
         Ok(out)

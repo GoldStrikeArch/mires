@@ -366,7 +366,15 @@ profile = \"minimal\"
         }
 
         let checkout_root = locate_mires_root(None).unwrap();
-        let channel = read_pinned_channel(&checkout_root);
+        let channel = [
+            env::var("RUSTUP_TOOLCHAIN").ok(),
+            Some(read_pinned_channel(&checkout_root)),
+            Some("stable".to_owned()),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|cand| !cand.is_empty() && toolchain::rustc_channel_is_installed(cand))
+        .unwrap_or_else(|| read_pinned_channel(&checkout_root));
         let mut prebuilt = BTreeMap::new();
         prebuilt.insert("dev:unwind".to_owned(), "sysroots/dev-unwind".to_owned());
         let manifest = ToolchainManifest {

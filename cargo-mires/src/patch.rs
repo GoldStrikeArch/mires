@@ -753,6 +753,7 @@ Another prose line.
         let mut cmd = std::process::Command::new("rustc");
         cmd.arg(format!("+{channel}")).args(["--print", "sysroot"]);
         crate::sysroot::scrub_cargo_env(&mut cmd);
+        cmd.env("RUSTUP_AUTO_INSTALL", "0");
         let Ok(output) = cmd.output() else {
             return;
         };

@@ -120,7 +120,7 @@ pub fn js_opaque(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Derives zero-`serde` [`ToJs`](mires::ToJs) encoding into native JavaScript values (`Object`,
+/// Derives zero-`serde` `mires::ToJs` encoding into native JavaScript values (`Object`,
 /// `Array`, `string`, `number`, `boolean`, `null`).
 ///
 /// Supported `#[js(..)]` attributes:
@@ -135,7 +135,7 @@ pub fn derive_to_js(item: TokenStream) -> TokenStream {
     }
 }
 
-/// Derives zero-`serde` [`FromJs`](mires::FromJs) decoding from native JavaScript values.
+/// Derives zero-`serde` `mires::FromJs` decoding from native JavaScript values.
 ///
 /// Supported `#[js(..)]` attributes:
 /// - Container: `rename_all = "camelCase" | "snake_case" | "PascalCase" | "kebab-case" | "SCREAMING_SNAKE_CASE"`, `tag = "<field>"` (enums), `crate = <path>`.
