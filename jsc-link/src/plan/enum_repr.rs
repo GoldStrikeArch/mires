@@ -14,7 +14,11 @@
 //!   exclusion because `jsc-link/src/lower/js/host.rs` emits them through `value::enum_value`
 //!   and `mires-js::HashMap` stores indirect `MapEntry<V>` cells. If a legacy prebuilt crate
 //!   ever stores an enum directly inside a host `Map` (without `MapEntry`), that inner stored
-//!   enum is excluded so its `PointerForm::Thin` assumption stays intact.
+//!   enum is excluded so its `PointerForm::Thin` assumption stays intact. When a
+//!   `BoundaryKind::HostHashMap` (`mires_js::collections::HashMap<K, V>`) itself crosses a
+//!   boundary (e.g. `#[js_export]`), `MapEntry<V>`'s `Option<V>` is excluded across all CGUs so
+//!   cross-CGU JS→Rust boundary marshaling fallback (`{ TAG: "Some", _0: v }`) stays sound while
+//!   internal non-exported host maps keep full niche/`IntTag` optimization.
 //! - `EnumRepr::NullNiche` (`None => null`, `Some(x) => x`) is selected bottom-up ONLY when:
 //!   1. The enum has 2 inhabited variants: one all-ZST-field `none_variant` and one single-field
 //!      non-ZST `some_variant` with payload `T`.
@@ -36,8 +40,8 @@ use rcgjs_object::jir::semantic::{
     Statement, StatementKind, Terminator, TypeId, Unwind,
 };
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldDescriptor, NominalAbi, NominalForm, PinnedBoundary, PointerForm,
-    TypeDescriptor, TypeKind, TypeTable,
+    BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, NominalAbi, NominalForm, PinnedBoundary,
+    PointerForm, TypeDescriptor, TypeKind, TypeTable,
 };
 use rcgjs_object::object::ItemKind;
 
@@ -364,6 +368,7 @@ pub fn specialize_table(
             EnumBoundaryScanner::new(table, offered, extra_excluded, &global_types, opts);
         let live_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
         scanner.scan_live_items(&live_set);
+        scanner.exclude_boundary_host_hashmap_entry_options();
         let smi_u32_fields = scanner.smi.select(&global_types, &scanner.excluded_enums);
         (
             scanner.excluded_enums,
@@ -503,6 +508,98 @@ impl<'a> EnumBoundaryScanner<'a> {
                 continue;
             }
             self.scan_item(item);
+        }
+    }
+
+    /// Excludes `MapEntry<V>`'s `Option<V>` across all CGUs whenever a
+    /// `BoundaryKind::HostHashMap` (`mires_js::collections::HashMap<K, V>`) crossed a boundary
+    /// walk (`visited_excl`), keeping cross-CGU export marshaling fallback (`{ TAG: "Some", _0 }`)
+    /// sound while leaving internal non-exported `HostHashMap`s eligible for niche/`IntTag`
+    /// specialization.
+    fn exclude_boundary_host_hashmap_entry_options(&mut self) {
+        let mut val_tys: BTreeSet<TypeId> = BTreeSet::new();
+        for &ty in &self.visited_excl {
+            let Some(desc) = self.global_types.get(&ty) else {
+                continue;
+            };
+            if desc.meta.boundary_kind != BoundaryKind::HostHashMap {
+                continue;
+            }
+            if let TypeKind::Adt { args, .. } = &desc.kind {
+                if let Some(&val_ty) = args.get(1) {
+                    val_tys.insert(val_ty);
+                }
+            }
+        }
+        if val_tys.is_empty() {
+            return;
+        }
+
+        // 1. Exclude `Option<V>` inside any `mires_js::collections::map::MapEntry<V>` across all
+        //    CGUs (resolving `StrId`s against each descriptor's own `Interns`).
+        let mut seen_interns: BTreeSet<usize> = BTreeSet::new();
+        for item in self.table.values() {
+            let Some(interns) = item.jir.interns() else {
+                continue;
+            };
+            let ptr = interns as *const Interns as usize;
+            if !seen_interns.insert(ptr) {
+                continue;
+            }
+            for desc in interns.types.descriptors() {
+                if desc.meta.boundary != PinnedBoundary::Host {
+                    continue;
+                }
+                let TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    args,
+                    variants,
+                    ..
+                } = &desc.kind
+                else {
+                    continue;
+                };
+                let [variant] = variants.as_slice() else {
+                    continue;
+                };
+                if interns.str(variant.name) != Some("MapEntry")
+                    || !args.first().is_some_and(|t| val_tys.contains(t))
+                {
+                    continue;
+                }
+                if let Some(field) = variant.fields.iter().find(
+                    |f| matches!(f.key, FieldKey::Name(id) if interns.str(id) == Some("value")),
+                ) {
+                    let opt_ty = peel_global(field.ty, self.global_types);
+                    self.excluded_enums.insert(opt_ty);
+                }
+            }
+        }
+
+        // 2. Also exclude any `BoundaryKind::Option` descriptor in `global_types` matching `V`
+        //    (covers CGUs where `Option<V>` exists even when `MapEntry<V>` is not present in the
+        //    same descriptor table).
+        for (&id, desc) in self.global_types {
+            if desc.meta.boundary_kind != BoundaryKind::Option {
+                continue;
+            }
+            let TypeKind::Adt {
+                form: NominalForm::Enum,
+                args,
+                variants,
+                ..
+            } = &desc.kind
+            else {
+                continue;
+            };
+            let matches_val = args.first().is_some_and(|t| val_tys.contains(t))
+                || variants
+                    .iter()
+                    .any(|v| v.fields.len() == 1 && val_tys.contains(&v.fields[0].ty));
+            if matches_val {
+                self.excluded_enums
+                    .insert(peel_global(id, self.global_types));
+            }
         }
     }
 
@@ -2047,8 +2144,8 @@ mod tests {
         Signature, Terminator,
     };
     use rcgjs_object::jir::types::{
-        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalDiscriminant,
-        TypeMeta, VariantDescriptor,
+        FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalDiscriminant,
+        TransparentField, TypeMeta, VariantDescriptor,
     };
 
     fn base_facts(id: TypeId) -> JsFacts {
@@ -3337,5 +3434,377 @@ mod tests {
         );
         assert!(plan_discovered.sentinel_none.is_none());
         assert!(plan_discovered.sentinel_items().is_empty());
+    }
+
+    #[test]
+    fn exported_host_hashmap_excludes_map_entry_option_across_cgus_but_internal_does_not() {
+        let mk_struct = |id: TypeId, def_hash: u64, name: StrId, fields: Vec<FieldDescriptor>| {
+            let mut js = base_facts(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.fields = fields.clone();
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: def_hash,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name,
+                        fields,
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(8),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js,
+            }
+        };
+        let mk_host_hm = |id: TypeId,
+                          def_hash: u64,
+                          key_ty: TypeId,
+                          val_ty: TypeId,
+                          raw_ty: TypeId,
+                          hm_name: StrId,
+                          raw_field: StrId| {
+            let field = FieldDescriptor {
+                key: FieldKey::Name(raw_field),
+                ty: raw_ty,
+                offset: 0,
+            };
+            let mut js = base_facts(id);
+            js.transparent = Some(TransparentField {
+                field: 0,
+                ty: raw_ty,
+            });
+            js.peeled = raw_ty;
+            js.fields = vec![field.clone()];
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: def_hash,
+                    },
+                    args: vec![key_ty, val_ty],
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: hm_name,
+                        fields: vec![field],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(4),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta {
+                    abi: NominalAbi::Transparent,
+                    boundary: PinnedBoundary::Host,
+                    boundary_kind: BoundaryKind::HostHashMap,
+                    ..Default::default()
+                },
+                js,
+            }
+        };
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_raw = TypeId(3);
+        let t_exp_val = TypeId(10);
+        let t_nested_val = TypeId(11);
+        let t_int_val = TypeId(12);
+        let t_exp_hm = TypeId(20);
+        let t_nested_hm = TypeId(21);
+        let t_exp_zst_hm = TypeId(22);
+        let t_int_hm = TypeId(23);
+        let t_config = TypeId(24);
+        let t_opt_exp_val = TypeId(30);
+        let t_cell_exp_val = TypeId(31);
+        let t_entry_exp_val = TypeId(32);
+        let t_opt_nested_val = TypeId(33);
+        let t_opt_zst = TypeId(34);
+        let t_opt_int_val = TypeId(35);
+        let t_cell_int_val = TypeId(36);
+        let t_entry_int_val = TypeId(37);
+
+        // CGU 1 (exported items): has `HostHashMap<u32, ExportedVal>`, `Config { map: HostHashMap<u32, NestedVal> }`,
+        // and `HostHashMap<u32, ()>`, with NO `MapEntry` or `Option` descriptors locally.
+        let mut cgu1 = Interns::default();
+        let c1_hm = cgu1.intern_str("HashMap");
+        let c1_raw = cgu1.intern_str("raw");
+        let c1_x = cgu1.intern_str("x");
+        let c1_ev = cgu1.intern_str("ExportedVal");
+        let c1_nv = cgu1.intern_str("NestedVal");
+        let c1_cfg = cgu1.intern_str("Config");
+        let c1_map = cgu1.intern_str("map");
+        for desc in [
+            unit_desc(t_unit),
+            u32_desc(t_u32),
+            js_value_desc(t_raw),
+            mk_struct(
+                t_exp_val,
+                701,
+                c1_ev,
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(c1_x),
+                    ty: t_u32,
+                    offset: 0,
+                }],
+            ),
+            mk_struct(
+                t_nested_val,
+                702,
+                c1_nv,
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(c1_x),
+                    ty: t_u32,
+                    offset: 0,
+                }],
+            ),
+            mk_host_hm(t_exp_hm, 710, t_u32, t_exp_val, t_raw, c1_hm, c1_raw),
+            mk_host_hm(t_nested_hm, 711, t_u32, t_nested_val, t_raw, c1_hm, c1_raw),
+            mk_host_hm(t_exp_zst_hm, 712, t_u32, t_unit, t_raw, c1_hm, c1_raw),
+            mk_struct(
+                t_config,
+                720,
+                c1_cfg,
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(c1_map),
+                    ty: t_nested_hm,
+                    offset: 0,
+                }],
+            ),
+        ] {
+            cgu1.types.insert(desc);
+        }
+
+        // CGU 2 (internal map operations): different StrId layout, holds `MapEntry<ExportedVal>`,
+        // `Option<NestedVal>`, `Option<()>`, and an internal-only `HostHashMap<u32, InternalVal>`
+        // with its `MapEntry<InternalVal>` / `Option<InternalVal>`.
+        let mut cgu2 = Interns::default();
+        let _pad1 = cgu2.intern_str("decoy_str_0");
+        let _pad2 = cgu2.intern_str("decoy_str_1");
+        let c2_none = cgu2.intern_str("None");
+        let c2_some = cgu2.intern_str("Some");
+        let c2_f0 = cgu2.intern_str("_0");
+        let c2_hm = cgu2.intern_str("HashMap");
+        let c2_raw = cgu2.intern_str("raw");
+        let c2_entry = cgu2.intern_str("MapEntry");
+        let c2_value = cgu2.intern_str("value");
+        let c2_cell = cgu2.intern_str("Cell");
+        let c2_iv = cgu2.intern_str("InternalVal");
+        let c2_x = cgu2.intern_str("x");
+
+        let mk_cell = |id: TypeId, def_hash: u64, inner: TypeId| {
+            let field = FieldDescriptor {
+                key: FieldKey::Transparent,
+                ty: inner,
+                offset: 0,
+            };
+            let mut js = base_facts(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.transparent = Some(TransparentField {
+                field: 0,
+                ty: inner,
+            });
+            js.peeled = inner;
+            js.fields = vec![field.clone()];
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 3,
+                        local_hash: def_hash,
+                    },
+                    args: vec![inner],
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: c2_cell,
+                        fields: vec![field],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(8),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta {
+                    abi: NominalAbi::Transparent,
+                    ..Default::default()
+                },
+                js,
+            }
+        };
+        let mk_map_entry = |id: TypeId, def_hash: u64, val_ty: TypeId, cell_ty: TypeId| {
+            let field = FieldDescriptor {
+                key: FieldKey::Name(c2_value),
+                ty: cell_ty,
+                offset: 0,
+            };
+            let mut js = base_facts(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.fields = vec![field.clone()];
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: def_hash,
+                    },
+                    args: vec![val_ty],
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: c2_entry,
+                        fields: vec![field],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(8),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta {
+                    boundary: PinnedBoundary::Host,
+                    ..Default::default()
+                },
+                js,
+            }
+        };
+
+        // `t_opt_exp_val` omits `BoundaryKind::Option` to verify `MapEntry` field peeling alone excludes it.
+        let opt_exp = option_desc(t_opt_exp_val, t_exp_val, c2_none, c2_some, c2_f0);
+        // `t_opt_nested_val` has `BoundaryKind::Option` with no `MapEntry` descriptor.
+        let mut opt_nested = option_desc(t_opt_nested_val, t_nested_val, c2_none, c2_some, c2_f0);
+        opt_nested.meta.boundary_kind = BoundaryKind::Option;
+        // `t_opt_zst` would become `IntTag { fieldless: true }` if not excluded.
+        let mut opt_zst = option_desc(t_opt_zst, t_unit, c2_none, c2_some, c2_f0);
+        opt_zst.meta.boundary_kind = BoundaryKind::Option;
+        // `t_opt_int_val` belongs only to an internal non-exported `HostHashMap`.
+        let mut opt_int = option_desc(t_opt_int_val, t_int_val, c2_none, c2_some, c2_f0);
+        opt_int.meta.boundary_kind = BoundaryKind::Option;
+
+        for desc in [
+            unit_desc(t_unit),
+            u32_desc(t_u32),
+            js_value_desc(t_raw),
+            mk_struct(
+                t_int_val,
+                703,
+                c2_iv,
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(c2_x),
+                    ty: t_u32,
+                    offset: 0,
+                }],
+            ),
+            mk_host_hm(t_int_hm, 713, t_u32, t_int_val, t_raw, c2_hm, c2_raw),
+            opt_exp,
+            mk_cell(t_cell_exp_val, 730, t_opt_exp_val),
+            mk_map_entry(t_entry_exp_val, 731, t_exp_val, t_cell_exp_val),
+            opt_nested,
+            opt_zst,
+            opt_int,
+            mk_cell(t_cell_int_val, 732, t_opt_int_val),
+            mk_map_entry(t_entry_int_val, 733, t_int_val, t_cell_int_val),
+        ] {
+            cgu2.types.insert(desc);
+        }
+
+        let shared_cgu1 = Arc::new(cgu1);
+        let shared_cgu2 = Arc::new(cgu2);
+
+        let f_exp_direct = JsName::new("exported_direct".to_owned());
+        let f_exp_nested = JsName::new("exported_nested".to_owned());
+        let f_internal = JsName::new("internal_map_fn".to_owned());
+
+        let mut exp_nested_item =
+            dummy_item("exported_nested", shared_cgu1.clone(), t_config, true);
+        exp_nested_item.jir.body.as_mut().unwrap().signature.result = t_exp_zst_hm;
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            f_exp_direct.clone(),
+            dummy_item("exported_direct", shared_cgu1, t_exp_hm, true),
+        );
+        table.insert(f_exp_nested.clone(), exp_nested_item);
+        table.insert(
+            f_internal.clone(),
+            dummy_item("internal_map_fn", shared_cgu2, t_int_hm, false),
+        );
+        let reachable = vec![f_exp_direct, f_exp_nested, f_internal.clone()];
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+
+        assert!(
+            !plan.decisions.contains_key(&t_opt_exp_val),
+            "exported HostHashMap must exclude MapEntry<ExportedVal>'s Option<ExportedVal> across CGUs"
+        );
+        assert!(
+            !plan.decisions.contains_key(&t_opt_nested_val),
+            "HostHashMap nested in an exported struct must exclude Option<NestedVal>"
+        );
+        assert!(
+            !plan.decisions.contains_key(&t_opt_zst),
+            "exported HostHashMap<K, ()> must exclude Option<()> from IntTag specialization"
+        );
+        assert_eq!(
+            plan.decisions.get(&t_opt_int_val),
+            Some(&EnumRepr::NullNiche {
+                none_variant: 0,
+                some_variant: 1,
+            }),
+            "internal non-exported HostHashMap must keep full NullNiche optimization on Option<InternalVal>"
+        );
+        let updated_cgu2 = &table[&f_internal].jir.interns().unwrap().types;
+        assert_eq!(
+            updated_cgu2.enum_repr(t_opt_exp_val),
+            Some(EnumRepr::Tag { fieldless: false })
+        );
+        assert_eq!(
+            updated_cgu2.enum_repr(t_opt_zst),
+            Some(EnumRepr::Tag { fieldless: false })
+        );
     }
 }

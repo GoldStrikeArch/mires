@@ -837,18 +837,21 @@ fn finish(
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
     let decl = if input.opts.applies(OptimizerPass::Sroa) {
-        rcgjs_object::sroa::analyze_jir_for(
-            decl,
-            input.opts.optimizer,
-            input.opts.ecma_target,
-            input.opts.str_repr,
-        )
-        .decl
+        crate::profile::time("finish.sroa", || {
+            rcgjs_object::sroa::optimize_jir_for(
+                decl,
+                input.opts.optimizer,
+                input.opts.ecma_target,
+                input.opts.str_repr,
+            )
+        })
     } else {
         decl
     };
     let mut decl = if input.opts.applies(OptimizerPass::AstDce) {
-        rcgjs_object::optimizer::analyze(decl, input.opts.optimizer).decl
+        crate::profile::time("finish.ast_opt", || {
+            rcgjs_object::optimizer::optimize(decl, input.opts.optimizer)
+        })
     } else {
         decl
     };

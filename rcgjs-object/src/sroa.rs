@@ -33,12 +33,8 @@ pub struct Analysis {
     pub changed: bool,
 }
 
-/// Runs the finished-AST rewrite for a JIR-lowered declaration using explicit printing policy.
-///
-/// JIR structuring can expose a product one layer at a time: splitting an iterator wrapper makes
-/// its inner iterator a new local aggregate. The sysroot producer deliberately keeps the
-/// historical one-round policy; the linker may peel up to eight layers and may
-/// forward compiler-local aliases whose source value is never replaced.
+/// Runs the finished-AST rewrite for a JIR-lowered declaration using explicit printing policy
+/// and reports whether the declaration changed.
 pub fn analyze_jir_for(
     decl: Stmt,
     mode: OptimizerMode,
@@ -52,36 +48,71 @@ pub fn analyze_jir_for(
         };
     }
 
-    let original = decl;
-    let mut rewritten = rewrite_stmt(original.clone());
-    let start_cost = sroa_cost(&rewritten, target, str_repr);
-    let mut best = rewritten.clone();
-    let mut best_cost = start_cost;
+    let original = decl.clone();
+    let decl = optimize_jir_for(decl, mode, target, str_repr);
+    let changed = decl != original;
+    Analysis { decl, changed }
+}
+
+/// Runs the finished-AST rewrite for a JIR-lowered declaration using explicit printing policy.
+///
+/// JIR structuring can expose a product one layer at a time: splitting an iterator wrapper makes
+/// its inner iterator a new local aggregate. The sysroot producer deliberately keeps the
+/// historical one-round policy; the linker may peel up to eight layers and may
+/// forward compiler-local aliases whose source value is never replaced.
+pub fn optimize_jir_for(
+    decl: Stmt,
+    mode: OptimizerMode,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+) -> Stmt {
+    if mode == OptimizerMode::Off {
+        return decl;
+    }
+
+    let mut rewritten = rewrite_stmt(decl);
+    let mut start_cost: Option<SroaCost> = None;
+    let mut best: Option<(Stmt, SroaCost)> = None;
     for _ in 0..8 {
-        let next = split_locals(
-            forward_stable_aliases_for(rewritten.clone(), target, str_repr),
-            true,
+        let capture_snapshot = best.is_none();
+        let mut snapshot: Option<Stmt> = None;
+        let alias_changed = forward_stable_aliases_in_place(
+            &mut rewritten,
+            target,
+            str_repr,
+            capture_snapshot.then_some(&mut snapshot),
         );
-        if next == rewritten {
+        let split_changed = split_locals_in_place(
+            &mut rewritten,
+            true,
+            (capture_snapshot && snapshot.is_none()).then_some(&mut snapshot),
+        );
+        if !alias_changed && !split_changed {
             break;
         }
-        let next_cost = sroa_cost(&next, target, str_repr);
+        let sc = *start_cost.get_or_insert_with(|| {
+            let initial = snapshot
+                .take()
+                .expect("initial snapshot captured before first SROA rewrite");
+            let cost = sroa_cost(&initial, target, str_repr);
+            best = Some((initial, cost));
+            cost
+        });
+        let (best_decl, best_cost) = best.as_mut().expect("best initialized with start_cost");
+        let next_cost = sroa_cost(&rewritten, target, str_repr);
         if next_cost.compact < best_cost.compact
             || (next_cost.in_loop == 0
-                && start_cost.in_loop > 0
-                && next_cost.compact <= start_cost.compact.saturating_add(256)
+                && sc.in_loop > 0
+                && next_cost.compact <= sc.compact.saturating_add(256)
                 && best_cost.in_loop > 0)
         {
-            best = next.clone();
-            best_cost = next_cost;
+            *best_decl = rewritten.clone();
+            *best_cost = next_cost;
         }
-        rewritten = next;
     }
-    rewritten = best;
-    let changed = rewritten != original;
-    Analysis {
-        decl: rewritten,
-        changed,
+    match best {
+        Some((decl, _)) => decl,
+        None => rewritten,
     }
 }
 
@@ -103,18 +134,20 @@ struct SroaCost {
     in_loop: u64,
 }
 
-fn sroa_cost(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> SroaCost {
-    let mut measured = decl.clone();
-    crate::minify::shorten_locals_for_measurement(&mut measured);
-    let bytes = jsast::program_to_string_with_str_repr(
-        std::slice::from_ref(&measured),
+fn sroa_compact_len_owned(mut decl: Stmt, target: EcmaTarget, str_repr: StrRepr) -> u64 {
+    crate::minify::shorten_locals_for_measurement(&mut decl);
+    jsast::program_to_string_with_str_repr(
+        std::slice::from_ref(&decl),
         jsast::Style::Compact,
         target,
         str_repr,
     )
-    .len() as u64;
+    .len() as u64
+}
+
+fn sroa_cost(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> SroaCost {
     SroaCost {
-        compact: bytes,
+        compact: sroa_compact_len_owned(decl.clone(), target, str_repr),
         in_loop: FreshAllocations::of(decl).in_loop,
     }
 }
@@ -381,28 +414,46 @@ struct AliasFacts {
 /// Unknown calls, computed writes, and escaping aliases can mutate fields without a named store
 /// in this body. Nested paths need a separate proof for each intermediate object.
 #[cfg(test)]
-fn forward_stable_aliases(decl: Stmt) -> Stmt {
-    forward_stable_aliases_for(decl, EcmaTarget::Es2018, StrRepr::Bytes)
+fn forward_stable_aliases(mut decl: Stmt) -> Stmt {
+    forward_stable_aliases_in_place(&mut decl, EcmaTarget::Es2018, StrRepr::Bytes, None);
+    decl
 }
 
-fn forward_stable_aliases_for(decl: Stmt, target: EcmaTarget, str_repr: StrRepr) -> Stmt {
+fn forward_stable_aliases_in_place(
+    decl: &mut Stmt,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+    snapshot: Option<&mut Option<Stmt>>,
+) -> bool {
     const COPY_COMPONENT_MIN_COMPACT_SAVING: u64 = 32;
 
     let Stmt::FunctionDecl { name, params, body } = decl else {
-        return decl;
+        return false;
     };
-    let locals = declared_locals(&body);
-    let mut facts = AliasFacts::default();
-    collect_alias_stmts(&body, &mut facts);
-    if facts.opaque {
-        return Stmt::FunctionDecl { name, params, body };
+    let locals = declared_locals(body);
+    if locals.is_empty() {
+        return false;
     }
-    let mut uses: BTreeMap<String, LocalUse> = locals
-        .iter()
-        .map(|local| (local.clone(), LocalUse::default()))
-        .collect();
-    collect_stmts(&body, &mut uses);
-    let private_shapes = split_shapes(&uses, true);
+    let mut facts = AliasFacts::default();
+    collect_alias_stmts(body, &mut facts);
+    if facts.opaque || facts.aliases.is_empty() {
+        return false;
+    }
+    let needs_field_shapes = facts
+        .aliases
+        .values()
+        .any(|sources| sources.iter().any(|s| !s.fields.is_empty()));
+    let (uses, private_shapes) = if needs_field_shapes {
+        let mut uses: BTreeMap<String, LocalUse> = locals
+            .iter()
+            .map(|local| (local.clone(), LocalUse::default()))
+            .collect();
+        collect_stmts(body, &mut uses);
+        let private_shapes = split_shapes(&uses, true);
+        (uses, private_shapes)
+    } else {
+        (BTreeMap::new(), BTreeMap::new())
+    };
 
     let stable_roots: BTreeSet<String> = locals
         .iter()
@@ -480,22 +531,26 @@ fn forward_stable_aliases_for(decl: Stmt, target: EcmaTarget, str_repr: StrRepr)
     let direct = forwarded.clone();
     forward_copy_components(&locals, &facts, &stable_values, &mut forwarded);
     if forwarded.len() != direct.len() {
-        let direct_cost = alias_compact_cost(&name, &params, &body, &direct, target, str_repr);
-        let component_cost =
-            alias_compact_cost(&name, &params, &body, &forwarded, target, str_repr);
+        let direct_cost = alias_compact_cost(name, params, body, &direct, target, str_repr);
+        let component_cost = alias_compact_cost(name, params, body, &forwarded, target, str_repr);
         // Small raw substitutions can grow once the complete artifact is compressed.
         if direct_cost < component_cost.saturating_add(COPY_COMPONENT_MIN_COMPACT_SAVING) {
             forwarded = direct;
         }
     }
     if forwarded.is_empty() {
-        return Stmt::FunctionDecl { name, params, body };
+        return false;
     }
-    Stmt::FunctionDecl {
-        name,
-        params,
-        body: rewrite_alias_stmts(body, &forwarded),
+    if let Some(slot) = snapshot {
+        if slot.is_none() {
+            *slot = Some(Stmt::FunctionDecl {
+                name: name.clone(),
+                params: params.clone(),
+                body: body.clone(),
+            });
+        }
     }
+    rewrite_alias_stmts_in_place(body, &forwarded)
 }
 
 /// Compact function bytes after substituting one alias set.
@@ -507,16 +562,17 @@ fn alias_compact_cost(
     target: EcmaTarget,
     str_repr: StrRepr,
 ) -> u64 {
-    sroa_cost(
-        &Stmt::FunctionDecl {
+    let mut rewritten = body.to_vec();
+    rewrite_alias_stmts_in_place(&mut rewritten, aliases);
+    sroa_compact_len_owned(
+        Stmt::FunctionDecl {
             name: name.to_owned(),
             params: params.to_vec(),
-            body: rewrite_alias_stmts(body.to_vec(), aliases),
+            body: rewritten,
         },
         target,
         str_repr,
     )
-    .compact
 }
 
 /// Adds locals whose every write copies one value from a single stable source.
@@ -718,12 +774,19 @@ fn path_expr(path: &FixedPath) -> Expr {
         })
 }
 
-struct AliasRewriter<'a>(&'a BTreeMap<String, FixedPath>);
+struct AliasRewriter<'a> {
+    aliases: &'a BTreeMap<String, FixedPath>,
+    changed: bool,
+}
 
 impl VisitMut for AliasRewriter<'_> {
     fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
         self.visit_stmts_mut(stmts);
+        let before = stmts.len();
         stmts.retain(|stmt| !matches!(stmt, Stmt::ExprStmt(Expr::Undefined)));
+        if stmts.len() != before {
+            self.changed = true;
+        }
     }
 
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
@@ -735,19 +798,27 @@ impl VisitMut for AliasRewriter<'_> {
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
         match expr {
             Expr::Ident(name) => {
-                if let Some(path) = self.0.get(name) {
+                if let Some(path) = self.aliases.get(name) {
+                    if !path.fields.is_empty() || path.root != *name {
+                        self.changed = true;
+                    }
                     *expr = path_expr(path);
                 }
             }
-            Expr::Assign(target, _) if matches!(target.as_ref(), Expr::Ident(name) if self.0.contains_key(name)) =>
+            Expr::Assign(target, _) if matches!(target.as_ref(), Expr::Ident(name) if self.aliases.contains_key(name)) =>
             {
+                self.changed = true;
                 *expr = Expr::Undefined;
             }
             Expr::Seq(items) => {
                 for item in items.iter_mut() {
                     self.visit_expr_mut(item);
                 }
+                let before = items.len();
                 items.retain(|item| !matches!(item, Expr::Undefined));
+                if items.len() != before || items.len() <= 1 {
+                    self.changed = true;
+                }
                 match items.len() {
                     0 => *expr = Expr::Undefined,
                     1 => *expr = items.pop().expect("the sequence has one item"),
@@ -759,9 +830,16 @@ impl VisitMut for AliasRewriter<'_> {
     }
 }
 
-fn rewrite_alias_stmts(mut stmts: Vec<Stmt>, aliases: &BTreeMap<String, FixedPath>) -> Vec<Stmt> {
-    AliasRewriter(aliases).visit_block_mut(&mut stmts);
-    stmts
+fn rewrite_alias_stmts_in_place(
+    stmts: &mut Vec<Stmt>,
+    aliases: &BTreeMap<String, FixedPath>,
+) -> bool {
+    let mut rewriter = AliasRewriter {
+        aliases,
+        changed: false,
+    };
+    rewriter.visit_block_mut(stmts);
+    rewriter.changed
 }
 
 /// What one function-scoped local is used for, as far as splitting it is concerned.
@@ -802,26 +880,38 @@ struct LocalUse {
 /// previous value's fields, and separate assignments would already have overwritten some of them.
 /// Only locals declared directly in the function body are considered, so a split never moves a
 /// binding out of the block it belongs to.
-fn split_locals(decl: Stmt, allow_extended: bool) -> Stmt {
+#[cfg(test)]
+fn split_locals(mut decl: Stmt, allow_extended: bool) -> Stmt {
+    split_locals_in_place(&mut decl, allow_extended, None);
+    decl
+}
+
+fn split_locals_in_place(
+    decl: &mut Stmt,
+    allow_extended: bool,
+    snapshot: Option<&mut Option<Stmt>>,
+) -> bool {
     let Stmt::FunctionDecl { name, params, body } = decl else {
-        return decl;
+        return false;
     };
-    let mut uses: BTreeMap<String, LocalUse> = declared_locals(&body)
+    let mut uses: BTreeMap<String, LocalUse> = declared_locals(body)
         .into_iter()
         .filter(|local| !params.contains(local))
         .map(|local| (local, LocalUse::default()))
         .collect();
     if uses.is_empty() {
-        return Stmt::FunctionDecl { name, params, body };
+        return false;
     }
-    for stmt in &body {
+    for stmt in body.iter() {
         collect_stmt(stmt, &mut uses);
     }
 
-    let taken: BTreeSet<String> = identifiers(&body);
     let shapes = split_shapes(&uses, allow_extended);
+    if shapes.values().all(Vec::is_empty) {
+        return false;
+    }
+    let mut allocated = identifiers(body);
     let mut split: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut allocated = taken;
     for (local, fields) in shapes {
         if fields.is_empty() {
             continue;
@@ -840,14 +930,20 @@ fn split_locals(decl: Stmt, allow_extended: bool) -> Stmt {
         split.insert(local, names);
     }
     if split.is_empty() {
-        return Stmt::FunctionDecl { name, params, body };
+        return false;
+    }
+    if let Some(slot) = snapshot {
+        if slot.is_none() {
+            *slot = Some(Stmt::FunctionDecl {
+                name: name.clone(),
+                params: params.clone(),
+                body: body.clone(),
+            });
+        }
     }
 
-    let body = body
-        .into_iter()
-        .map(|stmt| apply_stmt(stmt, &split))
-        .collect();
-    Stmt::FunctionDecl { name, params, body }
+    SplitApplier(&split).visit_stmts_mut(body);
+    true
 }
 
 /// The lane fields of every splittable local.
@@ -867,6 +963,9 @@ fn split_shapes(
     uses: &BTreeMap<String, LocalUse>,
     allow_extended: bool,
 ) -> BTreeMap<String, Vec<String>> {
+    if !uses.values().any(|u| !u.opaque && !u.written.is_empty()) {
+        return BTreeMap::new();
+    }
     let aliased: BTreeSet<&String> = uses
         .iter()
         .flat_map(|(name, use_)| {
@@ -1344,11 +1443,6 @@ impl VisitMut for SplitApplier<'_> {
             _ => walk_expr_mut(self, expr),
         }
     }
-}
-
-fn apply_stmt(mut stmt: Stmt, split: &Split) -> Stmt {
-    SplitApplier(split).visit_stmt_mut(&mut stmt);
-    stmt
 }
 
 fn apply_expr(mut expr: Expr, split: &Split) -> Expr {
@@ -2300,5 +2394,64 @@ mod tests {
             vec![Stmt::Return(Some(jsast::member(jsast::id("v"), "high")))],
         );
         assert!(printed.contains("return v.high;"), "{printed}");
+    }
+
+    #[test]
+    fn optimize_jir_for_matches_analyze_jir_for_across_noop_alias_and_split() {
+        let noop = jsast::function(
+            "noop",
+            vec!["x".to_owned()],
+            vec![jsast::ret(jsast::binary(
+                BinOp::Add,
+                jsast::id("x"),
+                jsast::num(1.0),
+            ))],
+        );
+        let noop_opt = optimize_jir_for(
+            noop.clone(),
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+        );
+        let noop_ana = analyze_jir_for(noop, OptimizerMode::On, EcmaTarget::Es2018, StrRepr::Bytes);
+        assert_eq!(noop_opt, noop_ana.decl);
+        assert!(!noop_ana.changed);
+
+        let split_case = jsast::function(
+            "split_case",
+            vec!["a".to_owned(), "b".to_owned()],
+            vec![
+                Stmt::Lets(vec![("pair".to_owned(), None), ("alias".to_owned(), None)]),
+                jsast::assign_stmt(
+                    jsast::id("pair"),
+                    jsast::object(vec![
+                        ("x".to_owned(), jsast::id("a")),
+                        ("y".to_owned(), jsast::id("b")),
+                    ]),
+                ),
+                jsast::assign_stmt(jsast::id("alias"), jsast::id("pair")),
+                jsast::ret(jsast::binary(
+                    BinOp::Add,
+                    jsast::member(jsast::id("alias"), "x"),
+                    jsast::member(jsast::id("alias"), "y"),
+                )),
+            ],
+        );
+        let split_opt = optimize_jir_for(
+            split_case.clone(),
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+        );
+        let split_ana = analyze_jir_for(
+            split_case,
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+        );
+        assert_eq!(split_opt, split_ana.decl);
+        assert!(split_ana.changed);
+        let printed = split_opt.to_string();
+        assert!(!printed.contains("{ x:"), "{printed}");
     }
 }

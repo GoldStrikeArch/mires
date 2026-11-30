@@ -12,8 +12,8 @@
 //   8. ffi-core        (#[js_export] FFI throughput: structs, Box<T> tree, Map, Set, JsFn)
 //
 // For each workload, measures:
-//   - Bundle sizes (raw, gzip-9, brotli-11) across Mires release-size / release-balanced /
-//     release-speed (plus `fat_str` flag) and LLVM wasm32 (`opt-level=3`).
+//   - Bundle sizes (raw, gzip-9, brotli-11) across Mires release profiles (default:
+//     release-speed; plus `fat_str` flag) and LLVM wasm32 (`opt-level=3`).
 //   - Execution time (median & p95 ms/iter, ops/sec) across Mires (Node/V8, Bun/JSC, Deno/V8),
 //     LLVM wasm32 (WebAssembly.instantiate in Node), and Native `rustc -O`.
 //   - Strict output checksum parity across Native, LLVM wasm32, and every Mires profile/engine.
@@ -37,7 +37,8 @@ const BENCH_MANIFEST = path.join(__dirname, "bench", "Cargo.toml");
 const FFI_MANIFEST = path.join(__dirname, "js-ffi", "Cargo.toml");
 const WORK_DIR = path.join(REPO_ROOT, "target", "oracle-work", "bench");
 
-const ALL_PROFILES = ["release-size", "release-balanced", "release-speed"];
+const DEFAULT_PROFILES = ["release-speed"];
+const ALL_PROFILES = ["release-speed", "release-size", "release-balanced"];
 const VALID_ENGINES = ["node", "bun", "deno"];
 
 const WORKLOADS = [
@@ -186,7 +187,7 @@ function parseArgs(argv) {
 
 Options:
   --only <csv>               Subset of workloads: ${WORKLOADS.map((w) => w.name).join(",")}
-  --profiles <csv>           Mires profiles (default: ${ALL_PROFILES.join(",")})
+  --profiles <csv>           Mires profiles (default: ${DEFAULT_PROFILES.join(",")}; supported: ${ALL_PROFILES.join(",")})
   --engines <auto|csv>       JS engines: auto (default) or subset of ${VALID_ENGINES.join(",")}
   --iters <N>                Override batch iterations per measured sample
   --samples <N>              Measured samples per run (default: 9)
@@ -194,7 +195,7 @@ Options:
   --json <path>              Receipt JSON output path (default: build/oracle/bench-receipt.json)
   --cargo-mires <path>       Path to cargo-mires binary
   --witness <0|1>            RCGJS_WITNESS_CHECK value during build (default: 1)
-  --time-all-profiles        Also execute release-size bundles (default: time release-balanced & release-speed)
+  --time-all-profiles        Also execute release-size bundles when included in --profiles
   --no-wasm                  Skip LLVM wasm32 build & execution
   --no-native                Skip native rustc -O reference build & execution
   -v, --verbose              Print build logs
@@ -205,7 +206,7 @@ Options:
     }
   }
 
-  const selectedProfiles = profiles ?? [...ALL_PROFILES];
+  const selectedProfiles = profiles ?? [...DEFAULT_PROFILES];
   for (const p of selectedProfiles) {
     if (!ALL_PROFILES.includes(p)) {
       throw new Error(`Unsupported profile '${p}'; expected one of: ${ALL_PROFILES.join(", ")}`);
@@ -793,25 +794,33 @@ function renderScorecard(receipt) {
   lines.push(`- **Parity**: ${receipt.parityPassed ? "PASS (100% checksum match across Native, LLVM wasm32, and all Mires profiles/engines)" : "FAIL"}`);
   lines.push("");
 
+  const profiles = receipt.profiles?.length ? receipt.profiles : DEFAULT_PROFILES;
+  const timedProfiles = receipt.timedProfiles?.length ? receipt.timedProfiles : profiles;
+
   lines.push("## 1. Bundle Sizes (Raw / Gzip-9 / Brotli-11)");
   lines.push("");
-  lines.push(
-    "| Workload | `fat_str` | `release-size` (raw / gz / br) | `release-balanced` (raw / gz / br) | `release-speed` (raw / gz / br) | LLVM `wasm32` (raw / gz / br) |",
-  );
-  lines.push("| :--- | :---: | :---: | :---: | :---: | :---: |");
+  const sizeHeaders = [
+    "Workload",
+    "`fat_str`",
+    ...profiles.map((p) => `\`${p}\` (raw / gz / br)`),
+    "LLVM `wasm32` (raw / gz / br)",
+  ];
+  lines.push(`| ${sizeHeaders.join(" | ")} |`);
+  lines.push(`| ${sizeHeaders.map((_, idx) => (idx === 0 ? ":---" : ":---:")).join(" | ")} |`);
   for (const w of receipt.results) {
     const fmtTriple = (s) =>
       s ? `${fmtKB(s.raw)} / ${fmtKB(s.gzip9)} / ${fmtKB(s.brotli11)}` : "—";
-    const sSize = w.mires["release-size"]?.sizes;
-    const sBal = w.mires["release-balanced"]?.sizes;
-    const sSpd = w.mires["release-speed"]?.sizes;
     const sWasm = w.wasm32?.sizes;
-    const fatStrVal =
-      w.mires["release-balanced"]?.fatStr ??
-      w.mires["release-speed"]?.fatStr ??
-      w.mires["release-size"]?.fatStr;
+    let fatStrVal;
+    for (const p of profiles) {
+      if (w.mires[p]?.fatStr !== undefined) {
+        fatStrVal = w.mires[p].fatStr;
+        break;
+      }
+    }
+    const profileCells = profiles.map((p) => fmtTriple(w.mires[p]?.sizes));
     lines.push(
-      `| \`${w.name}\` | \`${fatStrVal}\` | ${fmtTriple(sSize)} | ${fmtTriple(sBal)} | ${fmtTriple(sSpd)} | ${w.isFfi ? "n/a (JS FFI)" : fmtTriple(sWasm)} |`,
+      `| \`${w.name}\` | \`${fatStrVal}\` | ${profileCells.join(" | ")} | ${w.isFfi ? "n/a (JS FFI)" : fmtTriple(sWasm)} |`,
     );
   }
   lines.push("");
@@ -819,13 +828,18 @@ function renderScorecard(receipt) {
   lines.push("## 2. Execution Time — Median (p95) per Iteration");
   lines.push("");
   const engineCols = receipt.engines.map((e) => e.name);
+  const shortProfileLabel = (p) => p.replace(/^release-/, "");
+  const primaryProfile = timedProfiles.includes("release-speed")
+    ? "release-speed"
+    : timedProfiles[0];
   const headerCols = [
     "Workload",
     "Native `rustc -O`",
     "LLVM `wasm32` (Node)",
-    ...engineCols.map((e) => `Mires balanced (${e})`),
-    ...engineCols.map((e) => `Mires speed (${e})`),
-    "Speed (Node) / wasm32",
+    ...timedProfiles.flatMap((p) =>
+      engineCols.map((e) => `Mires ${shortProfileLabel(p)} (${e})`),
+    ),
+    `${shortProfileLabel(primaryProfile)} (Node) / wasm32`,
   ];
   lines.push(`| ${headerCols.join(" | ")} |`);
   lines.push(`| ${headerCols.map((_, idx) => (idx === 0 ? ":---" : "---:")).join(" | ")} |`);
@@ -834,12 +848,13 @@ function renderScorecard(receipt) {
     const fmtCell = (r) => (r ? `${fmtMs(r.median_ms)} (${fmtMs(r.p95_ms)})` : "—");
     const nat = w.native;
     const wasm = w.wasm32?.timing;
-    const balCells = engineCols.map((e) => fmtCell(w.mires["release-balanced"]?.timings?.[e]));
-    const spdCells = engineCols.map((e) => fmtCell(w.mires["release-speed"]?.timings?.[e]));
-    const nodeSpd = w.mires["release-speed"]?.timings?.node?.median_ms;
-    const ratio = w.isFfi ? "n/a" : fmtRatio(nodeSpd, wasm?.median_ms);
+    const miresCells = timedProfiles.flatMap((p) =>
+      engineCols.map((e) => fmtCell(w.mires[p]?.timings?.[e])),
+    );
+    const nodePrimary = w.mires[primaryProfile]?.timings?.node?.median_ms;
+    const ratio = w.isFfi ? "n/a" : fmtRatio(nodePrimary, wasm?.median_ms);
     lines.push(
-      `| \`${w.name}\` | ${fmtCell(nat)} | ${w.isFfi ? "n/a (JS FFI)" : fmtCell(wasm)} | ${balCells.join(" | ")} | ${spdCells.join(" | ")} | ${ratio} |`,
+      `| \`${w.name}\` | ${fmtCell(nat)} | ${w.isFfi ? "n/a (JS FFI)" : fmtCell(wasm)} | ${miresCells.join(" | ")} | ${ratio} |`,
     );
   }
   lines.push("");

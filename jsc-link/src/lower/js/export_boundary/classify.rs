@@ -47,7 +47,8 @@ pub(super) enum ReturnPlan {
 /// [`ConvertMode`].
 pub(super) enum MarshalPlan<'a> {
     /// Passes across the boundary unchanged (primitives, ZST, host handles, fieldless enums,
-    /// identity aggregates, `&str` in UTF-16 mode, or Rust→JS-only maps/sets in JS→Rust mode).
+    /// identity aggregates, `&str` in UTF-16 mode, or Rust→JS-only `mires-std` maps/sets in
+    /// JS→Rust mode).
     Identity,
     /// `&str` (`PointerForm::Str`) when `convert_str_refs` is active.
     StrRef,
@@ -73,9 +74,9 @@ pub(super) enum MarshalPlan<'a> {
     StdHashMap(StdHashMapInfo),
     /// `mires-std` `HashSet<T, S>` (Rust→JS only).
     StdHashSet(StdHashSetInfo),
-    /// `mires_js::collections::HashMap<K, V>` (Rust→JS only).
+    /// `mires_js::collections::HashMap<K, V>` (JS object / `Map` ↔ host `Map<K, MapEntry<V>>`).
     HostHashMap(MiresJsHashMapInfo),
-    /// `mires_js::collections::HashSet<T>` (Rust→JS only).
+    /// `mires_js::collections::HashSet<T>` (JS `Set` / iterable ↔ host `Map<T, true>`).
     HostHashSet(MiresJsHashSetInfo),
     /// Tuple `(T0, T1, ...)` with at least one converting element.
     Tuple(&'a [TypeId]),
@@ -143,7 +144,10 @@ impl MarshalPlan<'_> {
                 Dir::RustToJs => vec![info.key_ty, info.val_ty],
             },
             Self::SetEntries(info) => vec![info.elem_ty],
-            Self::HostHashMap(info) => vec![info.val_ty],
+            Self::HostHashMap(info) => (!cx.table.is_zst(info.val_ty))
+                .then_some(info.val_ty)
+                .into_iter()
+                .collect(),
             Self::StdHashMap(info) => vec![info.key_ty, info.val_ty],
             Self::StdHashSet(info) => vec![info.map.key_ty],
             Self::Box(info) => (!info.is_zst)
@@ -410,20 +414,12 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
                 .map_or(MarshalPlan::Identity, MarshalPlan::SetEntries);
         }
         BoundaryKind::HostHashMap => {
-            if mode.dir == Dir::RustToJs {
-                if let Some(info) = mires_js_hashmap_info(cx.table, key_ty) {
-                    return MarshalPlan::HostHashMap(info);
-                }
-            }
-            return MarshalPlan::Identity;
+            return mires_js_hashmap_info(cx.table, key_ty)
+                .map_or(MarshalPlan::Identity, MarshalPlan::HostHashMap);
         }
         BoundaryKind::HostHashSet => {
-            if mode.dir == Dir::RustToJs {
-                if let Some(info) = mires_js_hashset_info(cx.table, key_ty) {
-                    return MarshalPlan::HostHashSet(info);
-                }
-            }
-            return MarshalPlan::Identity;
+            return mires_js_hashset_info(cx.table, key_ty)
+                .map_or(MarshalPlan::Identity, MarshalPlan::HostHashSet);
         }
         BoundaryKind::StdHashMap => {
             if mode.dir == Dir::RustToJs {
@@ -866,7 +862,6 @@ pub(super) fn find_map_entry_option(
     interns: &Interns,
     val_ty: TypeId,
 ) -> Option<OptionInfo> {
-    let peeled_val = table.peeled(val_ty);
     for desc in table.descriptors() {
         if desc.meta.boundary != PinnedBoundary::Host {
             continue;
@@ -883,9 +878,7 @@ pub(super) fn find_map_entry_option(
         let [variant] = variants.as_slice() else {
             continue;
         };
-        if interns.str(variant.name) == Some("MapEntry")
-            && args.first().copied().map(|t| table.peeled(t)) == Some(peeled_val)
-        {
+        if interns.str(variant.name) == Some("MapEntry") && args.first().copied() == Some(val_ty) {
             if let Some(field) = variant
                 .fields
                 .iter()
@@ -899,7 +892,7 @@ pub(super) fn find_map_entry_option(
     }
     for desc in table.descriptors() {
         if let Some(opt) = option_info(table, interns, desc.id) {
-            if opt.inner_ty == val_ty || table.peeled(opt.inner_ty) == peeled_val {
+            if opt.inner_ty == val_ty {
                 return Some(opt);
             }
         }

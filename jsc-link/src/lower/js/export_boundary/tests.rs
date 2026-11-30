@@ -1425,6 +1425,114 @@ impl TestTypes {
             },
         })
     }
+
+    fn mires_js_map_entry(&mut self, val_ty: TypeId, opt_ty: TypeId) -> TypeId {
+        let cell_id = self.id();
+        let cell_def = self.def();
+        let s_cell = self.interns.intern_str("Cell");
+        let cell_field = FieldDescriptor {
+            key: FieldKey::Transparent,
+            ty: opt_ty,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id: cell_id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: cell_def,
+                args: vec![opt_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_cell,
+                    fields: vec![cell_field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: opt_ty,
+                }),
+                peeled: opt_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![cell_field],
+            },
+        });
+
+        let entry_id = self.id();
+        let entry_def = self.def();
+        let s_entry = self.interns.intern_str("MapEntry");
+        let s_value = self.interns.intern_str("value");
+        let entry_field = FieldDescriptor {
+            key: FieldKey::Name(s_value),
+            ty: cell_id,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id: entry_id,
+            name: None,
+            kind: TypeKind::Adt {
+                def: entry_def,
+                args: vec![val_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_entry,
+                    fields: vec![entry_field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                boundary: PinnedBoundary::Host,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: entry_id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![entry_field],
+            },
+        })
+    }
 }
 
 fn dummy_func(args: Vec<TypeId>, result: TypeId) -> Func {
@@ -3158,6 +3266,7 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
         EnumRepr::Tag { fieldless: false },
     );
     let host_hm = tt.mires_js_hash_map(str_ty, i32_ty, u32_ty);
+    let host_hm_zst = tt.mires_js_hash_map(str_ty, unit, u32_ty);
     let host_hs = tt.mires_js_hash_set(str_ty, u32_ty);
     let id_struct = tt.plain_struct("Point", &[("x", i32_ty), ("y", i32_ty)]);
     let conv_struct = tt.plain_struct("Named", &[("name", str_ty), ("id", i32_ty)]);
@@ -3226,8 +3335,8 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
         classify(&cx, set_entries, in_bstr).1,
         MarshalPlan::SetEntries(_)
     ));
-    // Rust→JS-only maps/sets are Identity in JsToRust and active in RustToJs.
-    for ty in [std_hm, std_hs, host_hm, host_hs] {
+    // Rust→JS-only `mires-std` maps/sets are Identity in JsToRust and active in RustToJs.
+    for ty in [std_hm, std_hs] {
         assert!(classify(&cx, ty, in_bstr).1.is_identity());
     }
     assert!(matches!(
@@ -3238,6 +3347,15 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
         classify(&cx, std_hs, out_bstr).1,
         MarshalPlan::StdHashSet(_)
     ));
+    // `mires_js::collections::{HashMap, HashSet}` are bidirectional.
+    assert!(matches!(
+        classify(&cx, host_hm, in_bstr).1,
+        MarshalPlan::HostHashMap(_)
+    ));
+    assert!(matches!(
+        classify(&cx, host_hs, in_bstr).1,
+        MarshalPlan::HostHashSet(_)
+    ));
     assert!(matches!(
         classify(&cx, host_hm, out_bstr).1,
         MarshalPlan::HostHashMap(_)
@@ -3246,6 +3364,18 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
         classify(&cx, host_hs, out_bstr).1,
         MarshalPlan::HostHashSet(_)
     ));
+    assert_eq!(
+        classify(&cx, host_hm, in_bstr).1.child_types(&cx, in_bstr),
+        vec![i32_ty]
+    );
+    assert!(classify(&cx, host_hm_zst, in_bstr)
+        .1
+        .child_types(&cx, in_bstr)
+        .is_empty());
+    assert!(classify(&cx, host_hs, in_bstr)
+        .1
+        .child_types(&cx, in_bstr)
+        .is_empty());
     assert!(matches!(
         classify(&cx, conv_struct, in_bstr).1,
         MarshalPlan::Struct { .. }
@@ -3277,4 +3407,507 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
     assert!(!classify(&cx, opt_i32, in_bstr)
         .1
         .is_worth_hoisting(&cx, Dir::JsToRust));
+    assert!(classify(&cx, host_hm, in_bstr)
+        .1
+        .is_worth_hoisting(&cx, Dir::JsToRust));
+    assert!(classify(&cx, host_hs, in_bstr)
+        .1
+        .is_worth_hoisting(&cx, Dir::JsToRust));
+}
+
+#[test]
+fn host_hashmap_string_string_js_to_rust_and_roundtrip_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let host_hm = tt.mires_js_hash_map(str_ty, str_ty, u32_ty);
+    let opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let _entry = tt.mires_js_map_entry(str_ty, opt_str);
+
+    let sig = Signature {
+        arguments: vec![host_hm],
+        result: host_hm,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let modes = [
+        (
+            "bstr",
+            HeapPlan {
+                typed_heap_enabled: true,
+                native_string_enabled: true,
+                native_vec_enabled: true,
+                ..HeapPlan::default()
+            },
+            true,
+            false,
+        ),
+        (
+            "fat_str",
+            HeapPlan {
+                typed_heap_enabled: true,
+                native_string_enabled: false,
+                native_vec_enabled: true,
+                ..HeapPlan::default()
+            },
+            false,
+            true,
+        ),
+        ("utf16", HeapPlan::default(), false, false),
+    ];
+
+    let mut script = String::new();
+    for (label, heap, bstr, fat_str) in modes {
+        let cx = BoundaryCx {
+            table: &tt.interns.types,
+            interns: &tt.interns,
+            heap: &heap,
+            bstr,
+            fat_str,
+        };
+        assert!(needs_js_to_rust(&cx, host_hm));
+        assert!(needs_rust_to_js(&cx, host_hm));
+        let fn_name = format!("echo_hm_{label}");
+        let inner_name = format!("inner_hm_{label}");
+        let decl = build_js_export_wrapper(&cx, &fn_name, &inner_name, &sig, None)
+            .expect("host_hm wrapper");
+        let decl_js = jsast::stmt_to_string(&decl);
+        if bstr {
+            assert!(decl_js.contains("__rt.bstr_in("), "{decl_js}");
+        } else {
+            assert!(!decl_js.contains("__rt.bstr_in("), "{decl_js}");
+        }
+        script.push_str(&format!(
+            "(() => {{\n\
+             function {inner_name}(m) {{\n\
+               assert.ok(m instanceof Map, '{label}: inner must receive host Map');\n\
+               for (const [k, entry] of m.entries()) {{\n\
+                 assert.strictEqual(typeof k, 'string');\n\
+                 assert.strictEqual(typeof entry, 'object');\n\
+                 assert.strictEqual(entry.value.TAG, 'Some');\n\
+               }}\n\
+               if (m.size > 0 && {bstr}) {{\n\
+                 assert.ok(m.has(__rt.bstr_in('café')) || m.has(__rt.bstr_in('__proto__')) || m.has(__rt.bstr_in('k')));\n\
+               }} else if (m.size > 0) {{\n\
+                 assert.ok(m.has('café') || m.has('__proto__') || m.has('k'));\n\
+               }}\n\
+               return m;\n\
+             }}\n\
+             {decl_js}\n\
+             // Plain JS object input\n\
+             assert.deepStrictEqual({fn_name}({{ 'café': 'héllo 🦀', a: 'ok' }}), {{ 'café': 'héllo 🦀', a: 'ok' }});\n\
+             // JS Map input\n\
+             assert.deepStrictEqual({fn_name}(new Map([['k', 'v'], ['café', 'latte']])), {{ k: 'v', 'café': 'latte' }});\n\
+             // __proto__ via JSON.parse and via Map without prototype pollution\n\
+             const protoObj = JSON.parse('{{\"__proto__\":\"polluted\",\"café\":\"ok\"}}');\n\
+             const outProto = {fn_name}(protoObj);\n\
+             assert.strictEqual(Object.getPrototypeOf(outProto), Object.prototype);\n\
+             assert.strictEqual(({{}}).polluted, undefined);\n\
+             assert.strictEqual(Object.prototype.hasOwnProperty.call(outProto, '__proto__'), true);\n\
+             assert.strictEqual(outProto['__proto__'], 'polluted');\n\
+             assert.strictEqual(outProto['café'], 'ok');\n\
+             const outProtoMap = {fn_name}(new Map([['__proto__', 'safe']]));\n\
+             assert.strictEqual(Object.prototype.hasOwnProperty.call(outProtoMap, '__proto__'), true);\n\
+             assert.strictEqual(outProtoMap['__proto__'], 'safe');\n\
+             // null / undefined -> empty Map -> {{}}\n\
+             assert.deepStrictEqual({fn_name}(null), {{}});\n\
+             assert.deepStrictEqual({fn_name}(undefined), {{}});\n\
+             }})();\n"
+        ));
+    }
+    run_node_script(&script);
+}
+
+#[test]
+fn host_hashmap_i32_struct_null_niche_and_cross_cgu_fallback_in_node() {
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+
+    // Case A: local TypeTable has `MapEntry<Item>` with `NullNiche` `Option<Item>`.
+    let mut tt_niche = TestTypes::new();
+    let u8_a = tt_niche.int(false, 8);
+    let i32_a = tt_niche.int(true, 32);
+    let u32_a = tt_niche.int(false, 32);
+    let usize_a = tt_niche.int(false, 32);
+    let unit_a = tt_niche.unit();
+    let str_a = tt_niche.string(u8_a, usize_a, unit_a);
+    let item_a = tt_niche.plain_struct("Item", &[("label", str_a), ("count", i32_a)]);
+    let opt_item_niche = tt_niche.option(
+        item_a,
+        EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+    let _entry_a = tt_niche.mires_js_map_entry(item_a, opt_item_niche);
+    let hm_niche = tt_niche.mires_js_hash_map(i32_a, item_a, u32_a);
+    let cx_niche = BoundaryCx {
+        table: &tt_niche.interns.types,
+        interns: &tt_niche.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+    let sig_niche = Signature {
+        arguments: vec![hm_niche],
+        result: hm_niche,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let decl_niche =
+        build_js_export_wrapper(&cx_niche, "echo_niche", "inner_niche", &sig_niche, None)
+            .expect("niche wrapper");
+
+    // Case B: cross-CGU fallback — NO `MapEntry` and NO `Option` in local TypeTable.
+    let mut tt_fb = TestTypes::new();
+    let u8_b = tt_fb.int(false, 8);
+    let i32_b = tt_fb.int(true, 32);
+    let u32_b = tt_fb.int(false, 32);
+    let usize_b = tt_fb.int(false, 32);
+    let unit_b = tt_fb.unit();
+    let str_b = tt_fb.string(u8_b, usize_b, unit_b);
+    let item_b = tt_fb.plain_struct("Item", &[("label", str_b), ("count", i32_b)]);
+    let hm_fb = tt_fb.mires_js_hash_map(i32_b, item_b, u32_b);
+    let hm_zst = tt_fb.mires_js_hash_map(i32_b, unit_b, u32_b);
+    let cx_fb = BoundaryCx {
+        table: &tt_fb.interns.types,
+        interns: &tt_fb.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+    let sig_fb = Signature {
+        arguments: vec![hm_fb],
+        result: hm_fb,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let sig_zst = Signature {
+        arguments: vec![hm_zst],
+        result: hm_zst,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let decl_fb = build_js_export_wrapper(&cx_fb, "echo_fb", "inner_fb", &sig_fb, None)
+        .expect("fallback wrapper");
+    let decl_zst = build_js_export_wrapper(&cx_fb, "echo_zst", "inner_zst", &sig_zst, None)
+        .expect("zst wrapper");
+
+    let js = format!(
+        "function inner_niche(m) {{\n\
+           assert.ok(m instanceof Map);\n\
+           if (m.has(1)) {{\n\
+             const e = m.get(1);\n\
+             assert.strictEqual(e.value.TAG, undefined, 'NullNiche stores payload directly');\n\
+             assert.strictEqual(__rt.bstr_out(e.value.label.s), 'one');\n\
+             assert.strictEqual(e.value.count, 10);\n\
+           }}\n\
+           return m;\n\
+         }}\n\
+         function inner_fb(m) {{\n\
+           assert.ok(m instanceof Map);\n\
+           if (m.has(1)) {{\n\
+             const e = m.get(1);\n\
+             assert.strictEqual(e.value.TAG, 'Some', 'fallback wraps in baseline Tag Some');\n\
+             assert.strictEqual(__rt.bstr_out(e.value._0.label.s), 'one');\n\
+             assert.strictEqual(e.value._0.count, 10);\n\
+           }}\n\
+           return m;\n\
+         }}\n\
+         function inner_zst(m) {{\n\
+           assert.ok(m instanceof Map);\n\
+           if (m.has(7)) {{\n\
+             assert.deepStrictEqual(m.get(7), {{ value: {{ TAG: 'Some', _0: undefined }} }});\n\
+           }}\n\
+           return m;\n\
+         }}\n\
+         {}\n{}\n{}\n\
+         const inp = new Map([[1, {{ label: 'one', count: 10 }}], [2, {{ label: 'twö', count: -5 }}]]);\n\
+         for (const fn of [echo_niche, echo_fb]) {{\n\
+           const out = fn(inp);\n\
+           assert.ok(out instanceof Map && out.size === 2);\n\
+           assert.deepStrictEqual(out.get(1), {{ label: 'one', count: 10 }});\n\
+           assert.deepStrictEqual(out.get(2), {{ label: 'twö', count: -5 }});\n\
+           // Iterable of [k, v] pairs\n\
+           const fromIter = fn([[3, {{ label: 'three', count: 30 }}]]);\n\
+           assert.ok(fromIter instanceof Map && fromIter.size === 1);\n\
+           assert.deepStrictEqual(fromIter.get(3), {{ label: 'three', count: 30 }});\n\
+           // null / undefined -> empty Map\n\
+           assert.strictEqual(fn(null).size, 0);\n\
+           assert.strictEqual(fn(undefined).size, 0);\n\
+         }}\n\
+         const outZst = echo_zst(new Map([[7, undefined]]));\n\
+         assert.ok(outZst instanceof Map && outZst.size === 1 && outZst.has(7));\n\
+         assert.strictEqual(outZst.get(7), undefined);\n",
+        jsast::stmt_to_string(&decl_niche),
+        jsast::stmt_to_string(&decl_fb),
+        jsast::stmt_to_string(&decl_zst),
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn host_hashset_string_and_i32_js_to_rust_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let hs_str = tt.mires_js_hash_set(str_ty, u32_ty);
+    let hs_i32 = tt.mires_js_hash_set(i32_ty, u32_ty);
+
+    let sig_str = Signature {
+        arguments: vec![hs_str],
+        result: hs_str,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let sig_i32 = Signature {
+        arguments: vec![hs_i32],
+        result: hs_i32,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+
+    let mut script = String::new();
+    for (label, bstr, fat_str) in [
+        ("bstr", true, false),
+        ("fat_str", false, true),
+        ("utf16", false, false),
+    ] {
+        let cx = BoundaryCx {
+            table: &tt.interns.types,
+            interns: &tt.interns,
+            heap: &heap,
+            bstr,
+            fat_str,
+        };
+        assert!(needs_js_to_rust(&cx, hs_str));
+        assert!(needs_js_to_rust(&cx, hs_i32));
+        let d_str = build_js_export_wrapper(
+            &cx,
+            &format!("echo_set_str_{label}"),
+            &format!("inner_set_str_{label}"),
+            &sig_str,
+            None,
+        )
+        .expect("hs_str wrapper");
+        let d_i32 = build_js_export_wrapper(
+            &cx,
+            &format!("echo_set_i32_{label}"),
+            &format!("inner_set_i32_{label}"),
+            &sig_i32,
+            None,
+        )
+        .expect("hs_i32 wrapper");
+        let d_str_js = jsast::stmt_to_string(&d_str);
+        if bstr {
+            assert!(d_str_js.contains("__rt.bstr_in("), "{d_str_js}");
+        } else {
+            assert!(!d_str_js.contains("__rt.bstr_in("), "{d_str_js}");
+        }
+        script.push_str(&format!(
+            "(() => {{\n\
+             function inner_set_str_{label}(m) {{\n\
+               assert.ok(m instanceof Map);\n\
+               for (const [k, v] of m.entries()) {{\n\
+                 assert.strictEqual(typeof k, 'string');\n\
+                 assert.strictEqual(v, true);\n\
+               }}\n\
+               if (m.size > 0 && {bstr}) {{\n\
+                 assert.ok(m.has(__rt.bstr_in('βeta')) || m.has(__rt.bstr_in('dup')));\n\
+               }} else if (m.size > 0) {{\n\
+                 assert.ok(m.has('βeta') || m.has('dup'));\n\
+               }}\n\
+               return m;\n\
+             }}\n\
+             function inner_set_i32_{label}(m) {{\n\
+               assert.ok(m instanceof Map);\n\
+               for (const [k, v] of m.entries()) {{\n\
+                 assert.strictEqual(typeof k, 'number');\n\
+                 assert.strictEqual(v, true);\n\
+               }}\n\
+               return m;\n\
+             }}\n\
+             {d_str_js}\n{}\n\
+             const sOut = echo_set_str_{label}(new Set(['alpha', 'βeta', '__proto__']));\n\
+             assert.ok(sOut instanceof Set);\n\
+             assert.deepStrictEqual(Array.from(sOut), ['alpha', 'βeta', '__proto__']);\n\
+             const sArr = echo_set_str_{label}(['dup', 'dup']);\n\
+             assert.deepStrictEqual(Array.from(sArr), ['dup']);\n\
+             assert.strictEqual(echo_set_str_{label}(null).size, 0);\n\
+             assert.strictEqual(echo_set_str_{label}(undefined).size, 0);\n\
+             const iOut = echo_set_i32_{label}(new Set([-7, 0, 42]));\n\
+             assert.ok(iOut instanceof Set);\n\
+             assert.deepStrictEqual(Array.from(iOut), [-7, 0, 42]);\n\
+             assert.strictEqual(echo_set_i32_{label}(null).size, 0);\n\
+             assert.strictEqual(echo_set_i32_{label}(undefined).size, 0);\n\
+             }})();\n",
+            jsast::stmt_to_string(&d_i32),
+        ));
+    }
+    run_node_script(&script);
+}
+
+#[test]
+fn host_hashmap_and_hashset_nested_in_struct_option_and_hoisted_pool_in_node() {
+    let mut tt = TestTypes::new();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let unit = tt.unit();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let hm_str_i32 = tt.mires_js_hash_map(str_ty, i32_ty, u32_ty);
+    let opt_i32 = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let _entry_i32 = tt.mires_js_map_entry(i32_ty, opt_i32);
+    let hs_str = tt.mires_js_hash_set(str_ty, u32_ty);
+
+    let config = tt.plain_struct("Config", &[("map", hm_str_i32), ("set", hs_str)]);
+    let opt_hm = tt.option(hm_str_i32, EnumRepr::Tag { fieldless: false });
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    assert!(needs_js_to_rust(&cx, config));
+    assert!(needs_rust_to_js(&cx, config));
+    assert!(needs_js_to_rust(&cx, opt_hm));
+    assert!(needs_rust_to_js(&cx, opt_hm));
+
+    let cfg_sig = Signature {
+        arguments: vec![config],
+        result: config,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let opt_sig = Signature {
+        arguments: vec![opt_hm],
+        result: opt_hm,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let set_pair_sig = Signature {
+        arguments: vec![hs_str, hs_str],
+        result: hs_str,
+        abi: AbiSignature {
+            parameters: 2,
+            ..AbiSignature::default()
+        },
+    };
+
+    let mut pool = MarshalPool::new();
+    pool.record_signature(&cx, &cfg_sig);
+    pool.record_signature(&cx, &opt_sig);
+    pool.record_signature(&cx, &set_pair_sig);
+
+    let w_cfg =
+        build_js_export_wrapper_with_pool(&cx, "echo_cfg", "id_rs", &cfg_sig, None, &mut pool)
+            .expect("cfg wrapper");
+    let w_opt =
+        build_js_export_wrapper_with_pool(&cx, "echo_opt_hm", "id_rs", &opt_sig, None, &mut pool)
+            .expect("opt_hm wrapper");
+    let w_set = build_js_export_wrapper_with_pool(
+        &cx,
+        "first_set",
+        "first_rs",
+        &set_pair_sig,
+        None,
+        &mut pool,
+    )
+    .expect("set_pair wrapper");
+
+    let helpers = pool.take_helpers();
+    let in_helpers: Vec<_> = helpers
+        .iter()
+        .filter(|(n, _)| n.starts_with("$m_in_"))
+        .collect();
+    let out_helpers: Vec<_> = helpers
+        .iter()
+        .filter(|(n, _)| n.starts_with("$m_out_"))
+        .collect();
+    // Both `HostHashMap<String, i32>` (used in `Config` and `Option<HostHashMap>`) and
+    // `HostHashSet<String>` (used in `Config` and `first_set`) are hoisted in both directions.
+    assert_eq!(
+        in_helpers.len(),
+        2,
+        "expected 2 hoisted JS->Rust helpers: {in_helpers:?}"
+    );
+    assert_eq!(
+        out_helpers.len(),
+        2,
+        "expected 2 hoisted Rust->JS helpers: {out_helpers:?}"
+    );
+
+    let mut script = String::from(
+        "function id_rs(x) { return x; }\n\
+         function first_rs(a, b) {\n\
+           assert.ok(a instanceof Map && b instanceof Map);\n\
+           return a;\n\
+         }\n",
+    );
+    for (_, h) in &helpers {
+        script.push_str(&jsast::stmt_to_string(h));
+        script.push('\n');
+    }
+    script.push_str(&jsast::stmt_to_string(&w_cfg));
+    script.push('\n');
+    script.push_str(&jsast::stmt_to_string(&w_opt));
+    script.push('\n');
+    script.push_str(&jsast::stmt_to_string(&w_set));
+    script.push_str(
+        "\nconst c = echo_cfg({ map: { a: 1, b: 2 }, set: new Set(['x', 'y']) });\n\
+         assert.deepStrictEqual(c.map, { a: 1, b: 2 });\n\
+         assert.ok(c.set instanceof Set && Array.from(c.set).join(',') === 'x,y');\n\
+         const cNull = echo_cfg(null);\n\
+         assert.deepStrictEqual(cNull.map, {});\n\
+         assert.ok(cNull.set instanceof Set && cNull.set.size === 0);\n\
+         assert.strictEqual(echo_opt_hm(null), undefined);\n\
+         assert.strictEqual(echo_opt_hm(undefined), undefined);\n\
+         assert.deepStrictEqual(echo_opt_hm({ k: 7 }), { k: 7 });\n\
+         const fsOut = first_set(new Set(['p', 'q']), new Set(['r']));\n\
+         assert.ok(fsOut instanceof Set && Array.from(fsOut).join(',') === 'p,q');\n",
+    );
+    run_node_script(&script);
 }

@@ -4,8 +4,9 @@ use rcgjs_object::jir::types::{AllocatorIdentity, FieldDescriptor, TypeId};
 use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
 
 use super::classify::{
-    field_key_str, is_str_ref_ty, is_string_key_ty, raw_vec_layout, string_vec_field, BoxInfo, Dir,
-    MapEntriesInfo, MarshalPlan, OptionInfo, SetEntriesInfo,
+    field_key_str, find_map_entry_option, is_str_ref_ty, is_string_key_ty, raw_vec_layout,
+    string_vec_field, BoxInfo, Dir, MapEntriesInfo, MarshalPlan, MiresJsHashMapInfo,
+    MiresJsHashSetInfo, OptionInfo, SetEntriesInfo,
 };
 use super::helpers::MarshalEmitter;
 use crate::lower::js::ast_util::TA_CTORS;
@@ -23,11 +24,7 @@ struct NativeVecElem {
 impl MarshalEmitter<'_, '_> {
     pub(super) fn js_to_rust_plan(&mut self, expr: Expr, plan: &MarshalPlan<'_>) -> Expr {
         match plan {
-            MarshalPlan::Identity
-            | MarshalPlan::StdHashMap(_)
-            | MarshalPlan::StdHashSet(_)
-            | MarshalPlan::HostHashMap(_)
-            | MarshalPlan::HostHashSet(_) => expr,
+            MarshalPlan::Identity | MarshalPlan::StdHashMap(_) | MarshalPlan::StdHashSet(_) => expr,
             MarshalPlan::StrRef => self.cx.str_ref_in(expr),
             MarshalPlan::String { ty } => self.string_js_to_rust(expr, *ty),
             MarshalPlan::Vec {
@@ -40,6 +37,8 @@ impl MarshalEmitter<'_, '_> {
             MarshalPlan::Slice { elem_ty } => self.slice_js_to_rust(expr, *elem_ty),
             MarshalPlan::MapEntries(info) => self.map_entries_js_to_rust(expr, info),
             MarshalPlan::SetEntries(info) => self.set_entries_js_to_rust(expr, info),
+            MarshalPlan::HostHashMap(info) => self.mires_js_hashmap_js_to_rust(expr, info),
+            MarshalPlan::HostHashSet(info) => self.mires_js_hashset_js_to_rust(expr, info),
             MarshalPlan::Tuple(elems) => self.tuple_convert(expr, elems, Dir::JsToRust),
             MarshalPlan::Array { elem_ty } => self.array_convert(expr, *elem_ty, Dir::JsToRust),
             MarshalPlan::Struct { fields } => self.struct_js_to_rust(expr, fields),
@@ -442,27 +441,7 @@ impl MarshalEmitter<'_, '_> {
         let key_is_bstr_str = self.cx.converts_str_refs()
             && !self.convert_str_refs
             && is_str_ref_ty(self.cx.table, info.key_ty);
-        let entries_expr = self.bind_once(expr, "m", |_, v| {
-            let is_map = jsast::method_call(
-                jsast::member(jsast::id("Map"), "prototype"),
-                "isPrototypeOf",
-                vec![v.clone()],
-            );
-            let from_map = jsast::method_call(
-                jsast::id("Array"),
-                "from",
-                vec![jsast::method_call(v.clone(), "entries", Vec::new())],
-            );
-            let is_nullish = jsast::binary(BinOp::Eq, v.clone(), jsast::null());
-            let fallback = if string_key {
-                let safe_obj = jsast::cond(is_nullish, jsast::object(Vec::new()), v);
-                jsast::method_call(jsast::id("Object"), "entries", vec![safe_obj])
-            } else {
-                let safe_iter = jsast::cond(is_nullish, jsast::array(Vec::new()), v);
-                jsast::method_call(jsast::id("Array"), "from", vec![safe_iter])
-            };
-            jsast::cond(is_map, from_map, fallback)
-        });
+        let entries_expr = self.bind_once(expr, "m", |_, v| map_entries_array_expr(v, string_key));
         let entries_expr = if key_is_bstr_str {
             let p_name = self.fresh("p");
             let p_id = jsast::id(p_name.clone());
@@ -501,6 +480,128 @@ impl MarshalEmitter<'_, '_> {
             items_expr
         };
         self.vec_js_to_rust(items_expr, info.vec_ty, info.elem_ty, info.is_global)
+    }
+
+    fn mires_js_hashmap_js_to_rust(&mut self, expr: Expr, info: &MiresJsHashMapInfo) -> Expr {
+        let string_key = is_string_key_ty(self.cx.table, info.key_ty);
+        let val_is_zst = self.cx.table.is_zst(info.val_ty);
+        let opt_info = find_map_entry_option(self.cx.table, self.cx.interns, info.val_ty);
+
+        let m_name = self.fresh("hm");
+        let m_id = jsast::id(m_name.clone());
+        let out_name = self.fresh("out");
+        let out_id = jsast::id(out_name.clone());
+        let es_name = self.fresh("es");
+        let es_id = jsast::id(es_name.clone());
+        let i_name = self.fresh("i");
+        let i_id = jsast::id(i_name.clone());
+        let p_name = self.fresh("p");
+        let p_id = jsast::id(p_name.clone());
+
+        let raw_key = jsast::index(p_id.clone(), jsast::num(0));
+        let rust_key = if string_key && self.cx.bstr {
+            jsast::rt_call("bstr_in", vec![raw_key])
+        } else {
+            raw_key
+        };
+        let rust_val = if val_is_zst {
+            jsast::undefined()
+        } else {
+            self.js_to_rust(jsast::index(p_id, jsast::num(1)), info.val_ty)
+        };
+        let some_val = opt_info
+            .and_then(|opt| {
+                let field_key = field_key_str(self.cx.interns, opt.some_field_key)
+                    .unwrap_or_else(|| "_0".to_owned());
+                value::enum_value(
+                    self.cx.table,
+                    self.cx.interns,
+                    opt.ty,
+                    opt.some_idx,
+                    vec![(field_key, rust_val.clone())],
+                )
+            })
+            .unwrap_or_else(|| {
+                jsast::object_of(vec![(value::TAG, jsast::string("Some")), ("_0", rust_val)])
+            });
+        let entry_obj = jsast::object_of(vec![("value", some_val)]);
+
+        let stmts = vec![
+            jsast::const_(out_name, jsast::new(jsast::id("Map"), Vec::new())),
+            jsast::const_(es_name, map_entries_array_expr(m_id, string_key)),
+            jsast::let_(i_name, jsast::num(0)),
+            jsast::while_(
+                jsast::binary(
+                    BinOp::Lt,
+                    i_id.clone(),
+                    jsast::member(es_id.clone(), "length"),
+                ),
+                vec![
+                    jsast::const_(p_name, jsast::index(es_id, i_id.clone())),
+                    jsast::expr_stmt(jsast::method_call(
+                        out_id.clone(),
+                        "set",
+                        vec![rust_key, entry_obj],
+                    )),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        i_id,
+                        jsast::num(1),
+                    )),
+                ],
+            ),
+            jsast::ret(out_id),
+        ];
+        jsast::call(jsast::arrow_block(vec![m_name], stmts), vec![expr])
+    }
+
+    fn mires_js_hashset_js_to_rust(&mut self, expr: Expr, info: &MiresJsHashSetInfo) -> Expr {
+        let string_key = is_string_key_ty(self.cx.table, info.elem_ty);
+
+        let hs_name = self.fresh("hs");
+        let hs_id = jsast::id(hs_name.clone());
+        let out_name = self.fresh("out");
+        let out_id = jsast::id(out_name.clone());
+        let ks_name = self.fresh("ks");
+        let ks_id = jsast::id(ks_name.clone());
+        let i_name = self.fresh("i");
+        let i_id = jsast::id(i_name.clone());
+
+        let is_nullish = jsast::binary(BinOp::Eq, hs_id.clone(), jsast::null());
+        let items_expr = jsast::cond(
+            is_nullish,
+            jsast::array(Vec::new()),
+            jsast::method_call(jsast::id("Array"), "from", vec![hs_id]),
+        );
+        let raw_key = jsast::index(ks_id.clone(), i_id.clone());
+        let rust_key = if string_key && self.cx.bstr {
+            jsast::rt_call("bstr_in", vec![raw_key])
+        } else {
+            raw_key
+        };
+
+        let stmts = vec![
+            jsast::const_(out_name, jsast::new(jsast::id("Map"), Vec::new())),
+            jsast::const_(ks_name, items_expr),
+            jsast::let_(i_name, jsast::num(0)),
+            jsast::while_(
+                jsast::binary(BinOp::Lt, i_id.clone(), jsast::member(ks_id, "length")),
+                vec![
+                    jsast::expr_stmt(jsast::method_call(
+                        out_id.clone(),
+                        "set",
+                        vec![rust_key, jsast::boolean(true)],
+                    )),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        i_id,
+                        jsast::num(1),
+                    )),
+                ],
+            ),
+            jsast::ret(out_id),
+        ];
+        jsast::call(jsast::arrow_block(vec![hs_name], stmts), vec![expr])
     }
 
     fn slice_js_to_rust(&mut self, expr: Expr, elem_ty: TypeId) -> Expr {
@@ -557,4 +658,28 @@ impl MarshalEmitter<'_, '_> {
             vec![expr],
         )
     }
+}
+
+/// Converts a JS `Map`, plain string-keyed object (when `string_key`), iterable of `[k, v]` pairs,
+/// or `null`/`undefined` into an array of `[key, value]` entries.
+fn map_entries_array_expr(v: Expr, string_key: bool) -> Expr {
+    let is_map = jsast::method_call(
+        jsast::member(jsast::id("Map"), "prototype"),
+        "isPrototypeOf",
+        vec![v.clone()],
+    );
+    let from_map = jsast::method_call(
+        jsast::id("Array"),
+        "from",
+        vec![jsast::method_call(v.clone(), "entries", Vec::new())],
+    );
+    let is_nullish = jsast::binary(BinOp::Eq, v.clone(), jsast::null());
+    let fallback = if string_key {
+        let safe_obj = jsast::cond(is_nullish, jsast::object(Vec::new()), v);
+        jsast::method_call(jsast::id("Object"), "entries", vec![safe_obj])
+    } else {
+        let safe_iter = jsast::cond(is_nullish, jsast::array(Vec::new()), v);
+        jsast::method_call(jsast::id("Array"), "from", vec![safe_iter])
+    };
+    jsast::cond(is_map, from_map, fallback)
 }

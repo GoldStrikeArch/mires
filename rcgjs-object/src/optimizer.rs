@@ -3,12 +3,12 @@
 //! This pass only uses facts visible in the backend's own AST. Raw JavaScript, calls, property
 //! reads, allocation, and mutation are opaque and effectful.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::ControlFlow;
 
 use crate::jsast::{
-    self, try_walk_expr, try_walk_stmt, walk_expr, walk_expr_mut, walk_stmt, ArrowBody, BinOp,
-    Expr, Stmt, SwitchCase, TryVisit, UnOp, Visit, VisitMut,
+    self, try_walk_expr, try_walk_stmt, walk_expr_mut, ArrowBody, BinOp, Expr, Stmt, SwitchCase,
+    TryVisit, UnOp, VisitMut,
 };
 use crate::opts::OptimizerMode;
 
@@ -17,6 +17,43 @@ pub struct Analysis {
     pub changed: bool,
     pub misses: Vec<(&'static str, &'static str)>,
 }
+
+struct SimplifyCtx<'a> {
+    changed: bool,
+    misses: Option<&'a mut BTreeSet<(&'static str, &'static str)>>,
+}
+
+impl SimplifyCtx<'_> {
+    fn record_miss(&mut self, pass: &'static str, reason: &'static str) {
+        if let Some(misses) = self.misses.as_deref_mut() {
+            misses.insert((pass, reason));
+        }
+    }
+}
+
+/// Simplifies `decl` in place until fixpoint when optimization is enabled.
+///
+/// Every rewrite rule strictly reduces `(ast_nodes, lets_bindings)`, so fixpoint iteration
+/// terminates without cloning the AST or counting nodes between rounds.
+pub fn optimize(decl: Stmt, mode: OptimizerMode) -> Stmt {
+    if mode == OptimizerMode::Off {
+        return decl;
+    }
+
+    let mut optimized = decl;
+    loop {
+        let mut ctx = SimplifyCtx {
+            changed: false,
+            misses: None,
+        };
+        optimized =
+            simplify_stmt(optimized, false, &mut ctx).unwrap_or_else(|| Stmt::Block(Vec::new()));
+        if !ctx.changed {
+            return optimized;
+        }
+    }
+}
+
 /// Simplifies `decl` when optimization is enabled and reports whether the optimized form differs.
 pub fn analyze(decl: Stmt, mode: OptimizerMode) -> Analysis {
     if mode == OptimizerMode::Off {
@@ -30,22 +67,16 @@ pub fn analyze(decl: Stmt, mode: OptimizerMode) -> Analysis {
     let original = decl.clone();
     let mut optimized = decl;
     let misses = loop {
-        let before = node_count_stmt(&optimized);
         let mut pass_misses = BTreeSet::new();
-        let mut simplified = simplify_stmt(optimized.clone(), false, &mut pass_misses);
-        let next = simplified.pop().unwrap_or_else(|| Stmt::Block(Vec::new()));
-        if next == optimized {
+        let mut ctx = SimplifyCtx {
+            changed: false,
+            misses: Some(&mut pass_misses),
+        };
+        optimized =
+            simplify_stmt(optimized, false, &mut ctx).unwrap_or_else(|| Stmt::Block(Vec::new()));
+        if !ctx.changed {
             break pass_misses.into_iter().collect();
         }
-        let after = node_count_stmt(&next);
-        if after >= before {
-            pass_misses.insert((
-                "ast-dce",
-                "a rewrite was declined because it did not reduce the AST",
-            ));
-            break pass_misses.into_iter().collect();
-        }
-        optimized = next;
     };
     let changed = optimized != original;
     Analysis {
@@ -55,48 +86,43 @@ pub fn analyze(decl: Stmt, mode: OptimizerMode) -> Analysis {
     }
 }
 
-fn simplify_stmts(
-    stmts: Vec<Stmt>,
-    locals: bool,
-    misses: &mut BTreeSet<(&'static str, &'static str)>,
-) -> Vec<Stmt> {
+fn simplify_stmts(stmts: Vec<Stmt>, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt> {
     // Declarations after a terminal statement can still be observed. Functions are hoisted, and
     // `let`/`const` establish a temporal dead zone for earlier reads. Keep walking such a tail;
     // unused-declaration cleanup may remove a binding only after seeing every use in the scope.
-    let mut binding_in_suffix = vec![false; stmts.len() + 1];
-    for index in (0..stmts.len()).rev() {
-        binding_in_suffix[index] =
-            binding_in_suffix[index + 1] || contains_scope_binding(&stmts[index]);
-    }
     let mut out = Vec::with_capacity(stmts.len());
     let mut pending_loc = None;
-    for (index, stmt) in stmts.into_iter().enumerate() {
+    let mut iter = stmts.into_iter();
+    while let Some(stmt) = iter.next() {
         if let Stmt::Loc(loc) = stmt {
-            pending_loc = Some(loc);
+            if pending_loc.replace(loc).is_some() {
+                ctx.changed = true;
+            }
             continue;
         }
-        let simplified = simplify_stmt(stmt, locals, misses);
-        if simplified.is_empty() {
+        let Some(stmt) = simplify_stmt(stmt, locals, ctx) else {
+            ctx.changed = true;
             pending_loc = None;
             continue;
-        }
+        };
         if let Some(loc) = pending_loc.take() {
             out.push(Stmt::Loc(loc));
         }
-        for stmt in simplified {
-            let terminal = terminates(&stmt);
-            out.push(stmt);
-            if terminal && !binding_in_suffix[index + 1] {
-                return if locals {
-                    remove_unused_decls(out)
-                } else {
-                    out
-                };
-            }
+        let terminal = terminates(&stmt);
+        out.push(stmt);
+        if terminal
+            && !iter.as_slice().is_empty()
+            && !iter.as_slice().iter().any(contains_scope_binding)
+        {
+            ctx.changed = true;
+            break;
         }
     }
+    if pending_loc.is_some() {
+        ctx.changed = true;
+    }
     if locals {
-        remove_unused_decls(out)
+        remove_unused_decls(out, ctx)
     } else {
         out
     }
@@ -167,24 +193,20 @@ fn contains_scope_binding(stmt: &Stmt) -> bool {
     )
 }
 
-fn simplify_stmt(
-    stmt: Stmt,
-    locals: bool,
-    misses: &mut BTreeSet<(&'static str, &'static str)>,
-) -> Vec<Stmt> {
+fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Option<Stmt> {
     let one = match stmt {
-        Stmt::ExprStmt(expr) => Stmt::ExprStmt(simplify_expr(expr, misses)),
-        Stmt::Let(name, init) => Stmt::Let(name, init.map(|expr| simplify_expr(expr, misses))),
+        Stmt::ExprStmt(expr) => Stmt::ExprStmt(simplify_expr(expr, ctx)),
+        Stmt::Let(name, init) => Stmt::Let(name, init.map(|expr| simplify_expr(expr, ctx))),
         Stmt::Lets(decls) => Stmt::Lets(
             decls
                 .into_iter()
-                .map(|(name, init)| (name, init.map(|expr| simplify_expr(expr, misses))))
+                .map(|(name, init)| (name, init.map(|expr| simplify_expr(expr, ctx))))
                 .collect(),
         ),
-        Stmt::Const(name, init) => Stmt::Const(name, simplify_expr(init, misses)),
-        Stmt::Return(value) => Stmt::Return(value.map(|expr| simplify_expr(expr, misses))),
+        Stmt::Const(name, init) => Stmt::Const(name, simplify_expr(init, ctx)),
+        Stmt::Return(value) => Stmt::Return(value.map(|expr| simplify_expr(expr, ctx))),
         Stmt::If(test, then, els) => {
-            let test = simplify_expr(test, misses);
+            let test = simplify_expr(test, ctx);
             // In a classic script, Annex B gives a block-level function declaration an
             // enclosing var-like binding even when its branch never executes. Removing the
             // surrounding control flow can therefore turn `undefined` into a ReferenceError.
@@ -194,83 +216,86 @@ fn simplify_stmt(
                 || els.iter().flatten().any(contains_annex_b_binding);
             if !annex_b {
                 if let Some(taken) = literal_truthiness(&test) {
+                    ctx.changed = true;
                     return match (taken, els) {
                         // Keep the branch's lexical scope: flattening a `let` into its parent can
                         // collide with a declaration that was valid outside the original block.
-                        (true, _) => vec![Stmt::Block(simplify_stmts(then, true, misses))],
-                        (false, Some(els)) => {
-                            vec![Stmt::Block(simplify_stmts(els, true, misses))]
-                        }
-                        (false, None) => Vec::new(),
+                        (true, _) => Some(Stmt::Block(simplify_stmts(then, true, ctx))),
+                        (false, Some(els)) => Some(Stmt::Block(simplify_stmts(els, true, ctx))),
+                        (false, None) => None,
                     };
                 }
             }
             Stmt::If(
                 test,
-                simplify_stmts(then, true, misses),
-                els.map(|els| simplify_stmts(els, true, misses)),
+                simplify_stmts(then, true, ctx),
+                els.map(|els| simplify_stmts(els, true, ctx)),
             )
         }
         Stmt::Switch(disc, cases) => {
-            let disc = simplify_expr(disc, misses);
+            let disc = simplify_expr(disc, ctx);
             let cases: Vec<SwitchCase> = cases
                 .into_iter()
                 .map(|case| SwitchCase {
                     tests: case
                         .tests
                         .into_iter()
-                        .map(|test| simplify_expr(test, misses))
+                        .map(|test| simplify_expr(test, ctx))
                         .collect(),
-                    body: simplify_stmts(case.body, true, misses),
+                    body: simplify_stmts(case.body, true, ctx),
                 })
                 .collect();
             match select_switch(&disc, &cases) {
-                Some(body) => return vec![body],
+                Some(body) => {
+                    ctx.changed = true;
+                    return Some(body);
+                }
                 None => {
-                    misses.insert((
+                    ctx.record_miss(
                         "ast-switch",
                         "switch selection requires a literal discriminant and literal case tests",
-                    ));
+                    );
                     Stmt::Switch(disc, cases)
                 }
             }
         }
         Stmt::Labeled(label, inner) => {
-            let mut inner = simplify_stmt(*inner, locals, misses);
-            let inner = match inner.len() {
-                1 => inner.pop().expect("one item"),
-                _ => Stmt::Block(inner),
+            let inner = match simplify_stmt(*inner, locals, ctx) {
+                Some(inner) => inner,
+                None => {
+                    ctx.changed = true;
+                    Stmt::Block(Vec::new())
+                }
             };
             Stmt::Labeled(label, Box::new(inner))
         }
-        Stmt::LoopForever(label, body) => {
-            Stmt::LoopForever(label, simplify_stmts(body, true, misses))
-        }
+        Stmt::LoopForever(label, body) => Stmt::LoopForever(label, simplify_stmts(body, true, ctx)),
         Stmt::While(test, body) => {
-            let test = simplify_expr(test, misses);
+            let test = simplify_expr(test, ctx);
             if literal_truthiness(&test) == Some(false)
                 && !body.iter().any(contains_annex_b_binding)
             {
-                return Vec::new();
+                ctx.changed = true;
+                return None;
             }
-            Stmt::While(test, simplify_stmts(body, true, misses))
+            Stmt::While(test, simplify_stmts(body, true, ctx))
         }
-        Stmt::Throw(expr) => Stmt::Throw(simplify_expr(expr, misses)),
+        Stmt::Throw(expr) => Stmt::Throw(simplify_expr(expr, ctx)),
         Stmt::FunctionDecl { name, params, body } => Stmt::FunctionDecl {
             name,
             params,
-            body: simplify_stmts(body, true, misses),
+            body: simplify_stmts(body, true, ctx),
         },
         Stmt::TryCatch {
             body,
             binding,
             handler,
         } => Stmt::TryCatch {
-            body: simplify_stmts(body, locals, misses),
+            body: simplify_stmts(body, locals, ctx),
             binding,
-            handler: simplify_stmts(handler, locals, misses),
+            handler: simplify_stmts(handler, locals, ctx),
         },
-        Stmt::Block(body) => Stmt::Block(simplify_stmts(body, locals, misses)),
+        Stmt::Block(body) => Stmt::Block(simplify_stmts(body, locals, ctx)),
         Stmt::Continue(_)
         | Stmt::Break(_)
         | Stmt::Import { .. }
@@ -278,7 +303,7 @@ fn simplify_stmt(
         | Stmt::Raw(_)
         | Stmt::Loc(_) => stmt,
     };
-    vec![one]
+    Some(one)
 }
 
 /// Whether removing this syntax could remove a classic-script Annex-B binding.
@@ -290,9 +315,9 @@ fn contains_annex_b_binding(stmt: &Stmt) -> bool {
     )
 }
 
-fn simplify_expr(mut expr: Expr, misses: &mut BTreeSet<(&'static str, &'static str)>) -> Expr {
-    struct ExprSimplifier<'a>(&'a mut BTreeSet<(&'static str, &'static str)>);
-    impl VisitMut for ExprSimplifier<'_> {
+fn simplify_expr(mut expr: Expr, ctx: &mut SimplifyCtx<'_>) -> Expr {
+    struct ExprSimplifier<'a, 'b>(&'a mut SimplifyCtx<'b>);
+    impl VisitMut for ExprSimplifier<'_, '_> {
         fn visit_expr_mut(&mut self, expr: &mut Expr) {
             if let Expr::Arrow(_, ArrowBody::Block(body)) = expr {
                 let taken = std::mem::take(body);
@@ -303,34 +328,59 @@ fn simplify_expr(mut expr: Expr, misses: &mut BTreeSet<(&'static str, &'static s
             let cur = std::mem::replace(expr, Expr::Undefined);
             *expr = match cur {
                 Expr::Unary(UnOp::Not, operand) => match literal_truthiness(&operand) {
-                    Some(value) => Expr::Bool(!value),
+                    Some(value) => {
+                        self.0.changed = true;
+                        Expr::Bool(!value)
+                    }
                     None => Expr::Unary(UnOp::Not, operand),
                 },
                 Expr::Unary(op @ (UnOp::Neg | UnOp::Pos), operand) => match (&*operand, op) {
-                    (Expr::Num(value), UnOp::Neg) if value.is_finite() => Expr::Num(-value),
-                    (Expr::Num(value), UnOp::Pos) if value.is_finite() => Expr::Num(*value),
+                    (Expr::Num(value), UnOp::Neg) if value.is_finite() => {
+                        self.0.changed = true;
+                        Expr::Num(-value)
+                    }
+                    (Expr::Num(value), UnOp::Pos) if value.is_finite() => {
+                        self.0.changed = true;
+                        Expr::Num(*value)
+                    }
                     _ => Expr::Unary(op, operand),
                 },
                 Expr::Binary(op @ (BinOp::And | BinOp::Or), lhs, rhs) => {
                     match (op, literal_truthiness(&lhs)) {
-                        (BinOp::And, Some(true)) | (BinOp::Or, Some(false)) => *rhs,
-                        (BinOp::And, Some(false)) | (BinOp::Or, Some(true)) => *lhs,
+                        (BinOp::And, Some(true)) | (BinOp::Or, Some(false)) => {
+                            self.0.changed = true;
+                            *rhs
+                        }
+                        (BinOp::And, Some(false)) | (BinOp::Or, Some(true)) => {
+                            self.0.changed = true;
+                            *lhs
+                        }
                         _ => Expr::Binary(op, lhs, rhs),
                     }
                 }
-                Expr::Binary(op, lhs, rhs) => {
-                    fold_binary_literals(op, &lhs, &rhs).unwrap_or(Expr::Binary(op, lhs, rhs))
-                }
+                Expr::Binary(op, lhs, rhs) => match fold_binary_literals(op, &lhs, &rhs) {
+                    Some(folded) => {
+                        self.0.changed = true;
+                        folded
+                    }
+                    None => Expr::Binary(op, lhs, rhs),
+                },
                 Expr::Cond(test, consequent, alternate) => match literal_truthiness(&test) {
-                    Some(true) => *consequent,
-                    Some(false) => *alternate,
+                    Some(true) => {
+                        self.0.changed = true;
+                        *consequent
+                    }
+                    Some(false) => {
+                        self.0.changed = true;
+                        *alternate
+                    }
                     None => Expr::Cond(test, consequent, alternate),
                 },
                 other => other,
             };
         }
     }
-    ExprSimplifier(misses).visit_expr_mut(&mut expr);
+    ExprSimplifier(ctx).visit_expr_mut(&mut expr);
     expr
 }
 
@@ -514,16 +564,38 @@ fn literal_value(expr: &Expr) -> Option<Literal> {
 }
 
 /// Removes unused declarations from one lexical block when evaluating the initializer is inert.
-fn remove_unused_decls(stmts: Vec<Stmt>) -> Vec<Stmt> {
-    if stmts.iter().any(has_opaque_scope_use) {
+fn remove_unused_decls(stmts: Vec<Stmt>, ctx: &mut SimplifyCtx<'_>) -> Vec<Stmt> {
+    let mut unused: HashSet<String> = HashSet::new();
+    for stmt in &stmts {
+        match stmt {
+            Stmt::Let(name, None) => {
+                unused.insert(name.clone());
+            }
+            Stmt::Let(name, Some(init)) | Stmt::Const(name, init) if strictly_droppable(init) => {
+                unused.insert(name.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if init.as_ref().is_none_or(strictly_droppable) {
+                        unused.insert(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if unused.is_empty() || stmts.iter().any(has_opaque_scope_use) {
         return stmts;
     }
-    let mut used = BTreeSet::new();
     for stmt in &stmts {
         jsast::visit_idents(stmt, &mut |name| {
-            used.insert(name.to_owned());
+            unused.remove(name);
         });
+        if unused.is_empty() {
+            return stmts;
+        }
     }
+    ctx.changed = true;
     let mut out = Vec::with_capacity(stmts.len());
     let mut pending_loc = None;
     for stmt in stmts {
@@ -532,16 +604,16 @@ fn remove_unused_decls(stmts: Vec<Stmt>) -> Vec<Stmt> {
             continue;
         }
         let stmt = match stmt {
-            Stmt::Let(name, Some(init)) if !used.contains(&name) && strictly_droppable(&init) => {
+            Stmt::Let(name, Some(init)) if unused.contains(&name) && strictly_droppable(&init) => {
                 None
             }
-            Stmt::Let(name, None) if !used.contains(&name) => None,
-            Stmt::Const(name, init) if !used.contains(&name) && strictly_droppable(&init) => None,
+            Stmt::Let(name, None) if unused.contains(&name) => None,
+            Stmt::Const(name, init) if unused.contains(&name) && strictly_droppable(&init) => None,
             Stmt::Lets(decls) => {
                 let decls: Vec<_> = decls
                     .into_iter()
                     .filter(|(name, init)| {
-                        used.contains(name)
+                        !unused.contains(name)
                             || init.as_ref().is_some_and(|init| !strictly_droppable(init))
                     })
                     .collect();
@@ -601,7 +673,9 @@ fn strictly_droppable(expr: &Expr) -> bool {
     )
 }
 
+#[cfg(test)]
 fn node_count_stmt(stmt: &Stmt) -> usize {
+    use crate::jsast::{walk_expr, walk_stmt, Visit};
     struct Count(usize);
     impl Visit for Count {
         fn visit_stmt(&mut self, stmt: &Stmt) {
@@ -963,5 +1037,28 @@ mod tests {
             "locations print no text: {text}"
         );
         assert_eq!(node_count_stmt(&optimized), 4);
+    }
+
+    #[test]
+    fn optimize_matches_analyze_and_trims_unused_lets_bindings() {
+        let decl = function(vec![
+            Stmt::Lets(vec![
+                ("dead".to_owned(), None),
+                ("live".to_owned(), Some(jsast::num(1))),
+            ]),
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, jsast::num(2), jsast::num(2)),
+                vec![jsast::ret(jsast::id("live"))],
+            ),
+            jsast::expr_stmt(jsast::call(jsast::id("unreachable"), vec![])),
+        ]);
+        let opt = optimize(decl.clone(), OptimizerMode::On);
+        let ana = analyze(decl, OptimizerMode::On);
+        assert_eq!(opt, ana.decl);
+        assert!(ana.changed);
+        let text = jsast::stmt_to_string(&opt);
+        assert!(!text.contains("dead"), "{text}");
+        assert!(!text.contains("unreachable"), "{text}");
+        assert!(text.contains("return live;"), "{text}");
     }
 }
