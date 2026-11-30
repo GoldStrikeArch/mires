@@ -33,9 +33,9 @@ pub(super) use bstr_const::{rewrite_bstr_location_const_item, synthesize_bstr_co
 use self::bigint_props::split_bigint_props;
 use self::exclusions::collect_program_exclusions;
 use self::tables::{
-    collect_declared_locals, exact_int_lit, find_read_only_local_init, is_scalar_array_lit,
-    replace_ident_in_stmts, strip_hoisted_table_stmts, upgrade_readonly_static_int_arrays,
-    wrap_typed_num_array, ReadOnlyKind,
+    collect_bound_idents, collect_declared_locals, exact_int_lit, find_read_only_local_init,
+    is_scalar_array_lit, replace_ident_in_stmts, strip_hoisted_table_stmts,
+    upgrade_readonly_static_int_arrays, wrap_typed_num_array, ConstEnv, ReadOnlyKind,
 };
 use self::tag_encode::encode_internal_tags;
 
@@ -448,8 +448,166 @@ fn decl_shadows_ident(stmt: &Stmt, target: &str) -> bool {
     v.found
 }
 
-/// Hoists read-only scalar lookup tables, `Location` objects, inline LUTs/arrays, and outlines
-/// repeated `entered unreachable code` throws into a shared helper.
+/// Collects immutable module-level `ItemKind::Const` items safe to reference from hoisted
+/// constant tables (including `s$h*`, `$ms$h*`, `$cr$h*`, `$fs$h*`, `loc$h*`, and synthesized
+/// `bs$h*` byte-string siblings).
+///
+/// Newly synthesized `$hc_*` items have fresh names, so no existing binding can reference them;
+/// referencing these `Const` items is guaranteed acyclic and `statics::layout` emits every
+/// referenced `Const` before the hoisted table.
+fn collect_immutable_const_items(
+    table: &BTreeMap<JsName, LinkItem>,
+    defined: &BTreeSet<JsName>,
+    live: &BTreeSet<JsName>,
+    opts: &Opts,
+    fat_str: bool,
+) -> BTreeSet<String> {
+    let mut const_items = BTreeSet::new();
+    for (name, item) in table {
+        if item.kind == ItemKind::Const
+            && item.order.is_none()
+            && live.contains(name)
+            && !item
+                .refs
+                .iter()
+                .any(|r| table.get(r).is_some_and(|t| t.kind == ItemKind::Static))
+        {
+            const_items.insert(name.as_str().to_owned());
+        }
+    }
+    if !fat_str && crate::lower::bstr::enabled_for(opts) {
+        for name in defined {
+            if !live.contains(name) {
+                continue;
+            }
+            if let Some(suffix) = name.as_str().strip_prefix("bs$h") {
+                let s_name = JsName::new(format!("s$h{suffix}"));
+                if table
+                    .get(&s_name)
+                    .is_some_and(|it| it.kind == ItemKind::Const && it.order.is_none())
+                {
+                    const_items.insert(name.as_str().to_owned());
+                }
+            }
+        }
+    }
+    const_items
+}
+
+struct TableHoistState<'a> {
+    table: &'a BTreeMap<JsName, LinkItem>,
+    defined: &'a mut BTreeSet<JsName>,
+    live: &'a mut BTreeSet<JsName>,
+    opts: &'a Opts,
+    const_items: &'a BTreeSet<String>,
+    allow_bigint: bool,
+    counter: &'a mut usize,
+    synthesized: &'a mut Vec<LinkItem>,
+    table_dedup: &'a mut BTreeMap<String, JsName>,
+}
+
+/// Pass 1: Hoist single-assignment read-only scalar lookup tables (`len >= 2`, including
+/// small constant numeric/scalar array literals such as 4-word ASCII bitmasks inside loops),
+/// nested constant tables (`len >= 8`, up to depth 3 including immutable `ItemKind::Const`
+/// references), and constant slices (`len >= 4`), wrapping flat numeric tables in TypedArrays.
+fn hoist_local_tables(lowered: &mut [LoweredRow], state: &mut TableHoistState<'_>) -> bool {
+    const TABLE_MIN_LEN: usize = 2;
+    let mut added_any = false;
+    for (item_name, res, _, _) in lowered.iter_mut() {
+        let Ok(lowered_item) = res else { continue };
+        let Stmt::FunctionDecl {
+            name: fn_name,
+            params,
+            body,
+        } = &mut lowered_item.decl
+        else {
+            continue;
+        };
+        let param_set: BTreeSet<String> = params.iter().cloned().collect();
+        let mut declared_locals: Vec<String> = Vec::new();
+        collect_declared_locals(body, &param_set, &mut declared_locals);
+        let shadowed = collect_bound_idents(fn_name, params, body);
+        let const_env = ConstEnv {
+            const_items: state.const_items,
+            shadowed: &shadowed,
+        };
+
+        let mut candidates: Vec<(String, Expr, bool)> = Vec::new();
+        for local in &declared_locals {
+            if let Some(arr_expr) = find_read_only_local_init(
+                body,
+                local,
+                state.allow_bigint,
+                ReadOnlyKind::ScalarTable {
+                    min_len: TABLE_MIN_LEN,
+                },
+                &const_env,
+            ) {
+                candidates.push((local.clone(), arr_expr, true));
+            } else if let Some(nested_expr) = find_read_only_local_init(
+                body,
+                local,
+                state.allow_bigint,
+                ReadOnlyKind::NestedArray,
+                &const_env,
+            ) {
+                candidates.push((local.clone(), nested_expr, false));
+            } else if let Some(slice_expr) = find_read_only_local_init(
+                body,
+                local,
+                state.allow_bigint,
+                ReadOnlyKind::ConstSlice,
+                &const_env,
+            ) {
+                candidates.push((local.clone(), slice_expr, false));
+            }
+        }
+
+        if !candidates.is_empty() {
+            let mut hoisted_set: BTreeSet<String> = BTreeSet::new();
+            let mut replacements: Vec<(String, JsName)> = Vec::new();
+            for (local, arr_expr, is_read_only_table) in candidates {
+                let arr_expr = if is_read_only_table {
+                    wrap_typed_num_array(arr_expr, TABLE_MIN_LEN)
+                } else {
+                    arr_expr
+                };
+                let key = format!("arr:{arr_expr}");
+                let hc_name = if let Some(existing) = state.table_dedup.get(&key) {
+                    existing.clone()
+                } else {
+                    let new_name =
+                        fresh_item_name("$hc", state.counter, state.table, state.defined);
+                    state.defined.insert(new_name.clone());
+                    state.live.insert(new_name.clone());
+                    let item = build_synthesized_link_item_for(
+                        new_name.clone(),
+                        ItemKind::Const,
+                        jsast::const_(new_name.as_str(), arr_expr),
+                        "hoisted constant table",
+                        state.opts,
+                    );
+                    state.synthesized.push(item);
+                    state.table_dedup.insert(key, new_name.clone());
+                    added_any = true;
+                    new_name
+                };
+                hoisted_set.insert(local.clone());
+                replacements.push((local, hc_name));
+            }
+
+            strip_hoisted_table_stmts(body, &hoisted_set, TABLE_MIN_LEN, &const_env);
+            for (local, hc_name) in replacements {
+                replace_ident_in_stmts(body, &local, hc_name.as_str());
+            }
+            lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
+        }
+    }
+    added_any
+}
+
+/// Hoists read-only scalar lookup tables, nested constant tables, `Location` objects, inline
+/// LUTs/arrays, and outlines repeated `entered unreachable code` throws into a shared helper.
 ///
 /// Only runs when `opts.is_optimized()`. Returns `true` if any synthesized module item was
 /// inserted into `table` (signaling downstream reachability recomputation).
@@ -465,93 +623,34 @@ pub(crate) fn run(
         return false;
     }
 
-    let mut added_any = false;
+    // Whole-program `BigInt` object property `(lo, hi)` splitting and internal enum `TAG` integer
+    // encoding run before Pass 1 and Pass 2 so hoisted nested tables receive split `(lo, hi)`
+    // properties and integer `TAG`s in lockstep with their readers, and eliminated `BigInt`
+    // constants are never hoisted as ES2018 `BigInt("...")` bindings.
+    let exclusions = collect_program_exclusions(table, lowered, live);
+    split_bigint_props(lowered, &exclusions);
+    encode_internal_tags(lowered, &exclusions);
+
     let mut counter = 0usize;
     let mut synthesized: Vec<LinkItem> = Vec::new();
     let mut table_dedup: BTreeMap<String, JsName> = BTreeMap::new();
     let allow_bigint = opts.ecma_target != EcmaTarget::Es2018;
+    let const_items = collect_immutable_const_items(table, defined, live, opts, fat_str);
 
-    // Pass 1: Hoist single-assignment read-only scalar lookup tables (`len >= 2`, including
-    // small constant numeric/scalar array literals such as 4-word ASCII bitmasks inside loops)
-    // into module-scope TypedArrays where numeric.
-    const TABLE_MIN_LEN: usize = 2;
-    for (item_name, res, _, _) in lowered.iter_mut() {
-        let Ok(lowered_item) = res else { continue };
-        let Stmt::FunctionDecl { params, body, .. } = &mut lowered_item.decl else {
-            continue;
-        };
-        let param_set: BTreeSet<String> = params.iter().cloned().collect();
-        let mut declared_locals: Vec<String> = Vec::new();
-        collect_declared_locals(body, &param_set, &mut declared_locals);
-
-        let mut candidates: Vec<(String, Expr, bool)> = Vec::new();
-        for local in &declared_locals {
-            if let Some(arr_expr) = find_read_only_local_init(
-                body,
-                local,
-                allow_bigint,
-                ReadOnlyKind::ScalarTable {
-                    min_len: TABLE_MIN_LEN,
-                },
-            ) {
-                candidates.push((local.clone(), arr_expr, true));
-            } else if let Some(nested_expr) =
-                find_read_only_local_init(body, local, allow_bigint, ReadOnlyKind::NestedArray)
-            {
-                candidates.push((local.clone(), nested_expr, false));
-            } else if let Some(slice_expr) =
-                find_read_only_local_init(body, local, allow_bigint, ReadOnlyKind::ConstSlice)
-            {
-                candidates.push((local.clone(), slice_expr, false));
-            }
-        }
-
-        if !candidates.is_empty() {
-            let mut hoisted_set: BTreeSet<String> = BTreeSet::new();
-            let mut replacements: Vec<(String, JsName)> = Vec::new();
-            for (local, arr_expr, is_read_only_table) in candidates {
-                let arr_expr = if is_read_only_table {
-                    wrap_typed_num_array(arr_expr, TABLE_MIN_LEN)
-                } else {
-                    arr_expr
-                };
-                let key = format!("arr:{arr_expr}");
-                let hc_name = if let Some(existing) = table_dedup.get(&key) {
-                    existing.clone()
-                } else {
-                    let new_name = fresh_item_name("$hc", &mut counter, table, defined);
-                    defined.insert(new_name.clone());
-                    live.insert(new_name.clone());
-                    let item = build_synthesized_link_item_for(
-                        new_name.clone(),
-                        ItemKind::Const,
-                        jsast::const_(new_name.as_str(), arr_expr),
-                        "hoisted constant table",
-                        opts,
-                    );
-                    synthesized.push(item);
-                    table_dedup.insert(key, new_name.clone());
-                    added_any = true;
-                    new_name
-                };
-                hoisted_set.insert(local.clone());
-                replacements.push((local, hc_name));
-            }
-
-            strip_hoisted_table_stmts(body, &hoisted_set, TABLE_MIN_LEN);
-            for (local, hc_name) in replacements {
-                replace_ident_in_stmts(body, &local, hc_name.as_str());
-            }
-            lowered_item.refs = super::lane::refs_of(&lowered_item.decl, item_name);
-        }
-    }
-
-    // Whole-program `BigInt` object property `(lo, hi)` splitting and internal enum `TAG` integer
-    // encoding run before Pass 2 so eliminated `BigInt` constants are never hoisted as ES2018
-    // `BigInt("...")` bindings.
-    let exclusions = collect_program_exclusions(table, lowered, live);
-    split_bigint_props(lowered, &exclusions);
-    encode_internal_tags(lowered, &exclusions);
+    let mut added_any = hoist_local_tables(
+        lowered,
+        &mut TableHoistState {
+            table,
+            defined,
+            live,
+            opts,
+            const_items: &const_items,
+            allow_bigint,
+            counter: &mut counter,
+            synthesized: &mut synthesized,
+            table_dedup: &mut table_dedup,
+        },
+    );
 
     // Pass 2: Expression constants (`Location` objects, inline `[...][i]`, inline `new Uint8Array([...])[i]`
     // LUTs, capture-free `() => <const>`) and shared unreachable-abort outlining. ES2018 BigInt
@@ -679,13 +778,16 @@ pub(crate) fn run(
         }
     }
 
-    // Pass 3: Upgrade internal read-only top-level integer static array items (`CRCT`, `DEO`, etc.)
-    // to `const NAME = new <TypedArray>([...])`.
-    upgrade_readonly_static_int_arrays(table, lowered, live, &exclusions);
-
+    // Install synthesized items before Pass 3 so `upgrade_readonly_static_int_arrays` sees any
+    // module-level backing arrays referenced by hoisted `$hc_*` tables (e.g. `$ms$h*` inside
+    // `{ $b: $ms$h..., $o: 0, $l: 5 }`) and does not re-wrap them into mismatched TypedArrays.
     for item in synthesized {
         table.insert(item.name.clone(), item);
     }
+
+    // Pass 3: Upgrade internal read-only top-level integer static array items (`CRCT`, `DEO`, etc.)
+    // to `const NAME = new <TypedArray>([...])`.
+    upgrade_readonly_static_int_arrays(table, lowered, live, &exclusions);
 
     added_any
 }

@@ -10193,6 +10193,8 @@ fn phase3_typed_heap_lowers_hooks_plain_put_and_zero_offset_guard() {
         boxed_non_adt_keys: BTreeSet::new(),
         all_non_adt_boxed: false,
         all_adts_boxed: false,
+        raw_field_projected_defs: BTreeSet::new(),
+        raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
@@ -10500,6 +10502,8 @@ fn phase4_inline_overwrite_copy_one_and_sfp_len() {
         boxed_non_adt_keys: BTreeSet::new(),
         all_non_adt_boxed: false,
         all_adts_boxed: false,
+        raw_field_projected_defs: BTreeSet::new(),
+        raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::new(),
         fat_str: false,
@@ -11485,6 +11489,961 @@ fn root2_resolve_addr_note_prefix_and_one_elem_indirect_array_transmute() {
     assert_eq!(
         js4, "function assume_init_one(m) {\n  return m;\n}\n",
         "MaybeUninit<[Indirect; 1]> assume_init must be an identity move: {js4}"
+    );
+}
+
+#[test]
+fn optimized_inline_overwrite_without_typed_heap_and_array_literal() {
+    let mut interns = world();
+    let pair_adt = TypeId(720);
+    let mut_ref_pair = TypeId(721);
+    let opt_adt = TypeId(722);
+    let mut_ref_opt = TypeId(723);
+    let arr4_u32 = TypeId(724);
+    let mut_ref_arr4 = TypeId(725);
+
+    let fx = interns.intern_str("x");
+    let fy = interns.intern_str("y");
+    let f0 = interns.intern_str("_0");
+    let v_none = interns.intern_str("None");
+    let v_some = interns.intern_str("Some");
+
+    let mut pair_desc = descriptor(
+        pair_adt,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 11,
+                local_hash: 20,
+            },
+            form: NominalForm::Struct,
+            args: Vec::new(),
+            variants: vec![variant(
+                fx,
+                vec![
+                    field(FieldKey::Name(fx), U32),
+                    field(FieldKey::Name(fy), U32),
+                ],
+                0,
+                None,
+            )],
+            niche: None,
+        },
+        8,
+    );
+    pair_desc.js.is_indirect = true;
+    pair_desc.js.needs_clone = true;
+    interns.types.insert(pair_desc);
+    interns
+        .types
+        .insert(pointer(mut_ref_pair, pair_adt, PointerForm::Thin, false));
+
+    let mut opt_desc = descriptor(
+        opt_adt,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 11,
+                local_hash: 21,
+            },
+            form: NominalForm::Enum,
+            args: Vec::new(),
+            variants: vec![
+                variant(v_none, Vec::new(), 0, Some(0)),
+                variant(v_some, vec![field(FieldKey::Name(f0), U32)], 1, Some(1)),
+            ],
+            niche: None,
+        },
+        8,
+    );
+    opt_desc.js.is_indirect = true;
+    opt_desc.js.needs_clone = true;
+    opt_desc.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+    interns.types.insert(opt_desc);
+    interns
+        .types
+        .insert(pointer(mut_ref_opt, opt_adt, PointerForm::Thin, false));
+
+    let mut arr4_desc = descriptor(
+        arr4_u32,
+        TypeKind::Array {
+            element: U32,
+            length: 4,
+        },
+        16,
+    );
+    arr4_desc.js.is_indirect = true;
+    arr4_desc.js.needs_clone = true;
+    interns.types.insert(arr4_desc);
+    interns
+        .types
+        .insert(pointer(mut_ref_arr4, arr4_u32, PointerForm::Thin, false));
+
+    // Tier A disabled (`typed_heap_enabled == false`, as on `regex`/`toml`/`encoding_rs`),
+    // while optimizer is ON (`opts.is_optimized() == true`).
+    let no_tier_a = crate::analysis::heap::HeapPlan::default();
+    assert!(!no_tier_a.typed_heap_enabled);
+    let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        ..Opts::default()
+    };
+    let items = super::host::ItemIndex::new();
+    let vtables = super::unsize::VtableIndex::new();
+    let lower_opt = |name: &str, func: &Func, plan: &Plan| {
+        let sum = summary(&[]);
+        let body = body_of(fn_body_kind(), func.sig.clone());
+        let js_name = JsName::new(name.to_owned());
+        let input = LowerInput {
+            name: &js_name,
+            summary: &sum,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &speed_opts,
+            items: &items,
+            drop_glue: super::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            spills: &[],
+            abi: None,
+            final_lowering: true,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            bigints: None,
+            byte_views: crate::analysis::byte_views::ByteViewPlan {
+                raw_byte_derefs: true,
+                elide_scale_scalar: false,
+            },
+            heap: Some(&no_tier_a),
+            nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
+        };
+        jsast::stmt_to_string(
+            &function::lower(&input, func, plan, straight(func))
+                .expect("lower")
+                .decl,
+        )
+    };
+
+    // 1. Struct, enum, and `[u32; 4]` literal overwrites inline without `typed_heap_enabled`.
+    let e = RBlockId(0);
+    let mut b1 = FuncBuilder::new(
+        item(110),
+        signature(vec![mut_ref_pair, mut_ref_opt, mut_ref_arr4, U32], UNIT),
+    );
+    let dp = b1.param(mut_ref_pair, NO_ORIGIN);
+    let dopt = b1.param(mut_ref_opt, NO_ORIGIN);
+    let da = b1.param(mut_ref_arr4, NO_ORIGIN);
+    let v = b1.param(U32, NO_ORIGIN);
+    let pair_val = b1.op(
+        e,
+        OpKind::Aggregate {
+            ty: pair_adt,
+            variant: 0,
+            active_field: None,
+            fields: vec![v, v],
+        },
+        pair_adt,
+        NO_ORIGIN,
+    );
+    b1.effect(
+        e,
+        OpKind::StoreThrough {
+            ptr: dp,
+            v: pair_val,
+        },
+        NO_ORIGIN,
+    );
+    let none_val = b1.op(
+        e,
+        OpKind::Aggregate {
+            ty: opt_adt,
+            variant: 0,
+            active_field: None,
+            fields: Vec::new(),
+        },
+        opt_adt,
+        NO_ORIGIN,
+    );
+    b1.effect(
+        e,
+        OpKind::StoreThrough {
+            ptr: dopt,
+            v: none_val,
+        },
+        NO_ORIGIN,
+    );
+    let arr_val = b1.op(
+        e,
+        OpKind::Aggregate {
+            ty: arr4_u32,
+            variant: 0,
+            active_field: None,
+            fields: vec![v, v, v, v],
+        },
+        arr4_u32,
+        NO_ORIGIN,
+    );
+    b1.effect(
+        e,
+        OpKind::StoreThrough {
+            ptr: da,
+            v: arr_val,
+        },
+        NO_ORIGIN,
+    );
+    b1.terminate(e, RTerm::Return(None));
+    let f1 = b1.finish();
+    let pl1 = plan_of(&f1, &[(0, "dp"), (1, "dopt"), (2, "da"), (3, "v")]);
+    let js1 = lower_opt("inline_no_tier_a", &f1, &pl1);
+    assert!(
+        !js1.contains("__rt.overwrite"),
+        "expected try_inline_overwrite to run without typed_heap_enabled:\n{js1}"
+    );
+    assert!(
+        js1.contains("dp.x = v;") && js1.contains("dp.y = v;"),
+        "{js1}"
+    );
+    assert!(
+        js1.contains("dopt.TAG = \"None\";") && js1.contains("dopt._0 = undefined;"),
+        "{js1}"
+    );
+    assert!(
+        js1.contains("da[0] = v;")
+            && js1.contains("da[1] = v;")
+            && js1.contains("da[2] = v;")
+            && js1.contains("da[3] = v;"),
+        "expected array literal overwrite to inline element stores:\n{js1}"
+    );
+
+    // 2. Non-literal `[u32; 4]` value keeps `__rt.overwrite` fallback (for TypedArray `.set`).
+    let mut b2 = FuncBuilder::new(item(111), signature(vec![mut_ref_arr4, arr4_u32], UNIT));
+    let da2 = b2.param(mut_ref_arr4, NO_ORIGIN);
+    let src2 = b2.param(arr4_u32, NO_ORIGIN);
+    b2.effect(e, OpKind::StoreThrough { ptr: da2, v: src2 }, NO_ORIGIN);
+    b2.terminate(e, RTerm::Return(None));
+    let f2 = b2.finish();
+    let pl2 = plan_of(&f2, &[(0, "da"), (1, "src")]);
+    let js2 = lower_opt("array_var_overwrite", &f2, &pl2);
+    assert!(
+        js2.contains("__rt.overwrite(da, src)"),
+        "non-literal array overwrite must keep __rt.overwrite fallback:\n{js2}"
+    );
+}
+
+#[test]
+fn inline_read_array_window_folds_from_le_bytes_when_clean() {
+    let mut interns = world();
+    let read_via_copy_sym = interns.intern_str("read_via_copy");
+    let u16_ty = TypeId(730);
+    let ptr_u8 = TypeId(731);
+    let arr2_u8 = TypeId(732);
+    let ptr_arr2_u8 = TypeId(733);
+    let arr4_u8 = TypeId(734);
+    let ptr_arr4_u8 = TypeId(735);
+
+    interns.types.insert(int(u16_ty, false, 16));
+    interns
+        .types
+        .insert(pointer(ptr_u8, U8, PointerForm::Slot, true));
+    let mut arr2_desc = descriptor(
+        arr2_u8,
+        TypeKind::Array {
+            element: U8,
+            length: 2,
+        },
+        2,
+    );
+    arr2_desc.js.is_indirect = true;
+    arr2_desc.js.needs_clone = true;
+    interns.types.insert(arr2_desc);
+    interns
+        .types
+        .insert(pointer(ptr_arr2_u8, arr2_u8, PointerForm::Slot, true));
+
+    let mut arr4_desc = descriptor(
+        arr4_u8,
+        TypeKind::Array {
+            element: U8,
+            length: 4,
+        },
+        4,
+    );
+    arr4_desc.js.is_indirect = true;
+    arr4_desc.js.needs_clone = true;
+    interns.types.insert(arr4_desc);
+    interns
+        .types
+        .insert(pointer(ptr_arr4_u8, arr4_u8, PointerForm::Slot, true));
+
+    let clean_heap = crate::analysis::heap::HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: false,
+        native_vec_enabled: false,
+        raw_alloc_reachable: false,
+        non_rc_raw_alloc_reachable: false,
+        any_boxed: false,
+        boxed_defs: BTreeSet::new(),
+        boxed_non_adt_keys: BTreeSet::new(),
+        all_non_adt_boxed: false,
+        all_adts_boxed: false,
+        raw_field_projected_defs: BTreeSet::new(),
+        raw_field_projected_non_adt_keys: BTreeSet::new(),
+        smi_u32_fields: BTreeSet::new(),
+        packed_arr_vec_types: BTreeSet::new(),
+        fat_str: false,
+    };
+    let dirty_heap = crate::analysis::heap::HeapPlan::default();
+    let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        ..Opts::default()
+    };
+    let items = super::host::ItemIndex::new();
+    let vtables = super::unsize::VtableIndex::new();
+
+    let lower_case = |name: &str,
+                      func: &Func,
+                      plan: &Plan,
+                      bv: crate::analysis::byte_views::ByteViewPlan,
+                      heap: &crate::analysis::heap::HeapPlan| {
+        let sum = summary(&[]);
+        let body = body_of(fn_body_kind(), func.sig.clone());
+        let js_name = JsName::new(name.to_owned());
+        let input = LowerInput {
+            name: &js_name,
+            summary: &sum,
+            body: &body,
+            origins: None,
+            interns: &interns,
+            table: &interns.types,
+            opts: &speed_opts,
+            items: &items,
+            drop_glue: super::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            spills: &[],
+            abi: None,
+            final_lowering: true,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            bigints: None,
+            byte_views: bv,
+            heap: Some(heap),
+            nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
+        };
+        jsast::stmt_to_string(
+            &function::lower(&input, func, plan, straight(func))
+                .expect("lower")
+                .decl,
+        )
+    };
+
+    // Build `u16::from_le_bytes(ptr::read(c as *const [u8; 2]))`
+    let e = RBlockId(0);
+    let mut b2 = FuncBuilder::new(item(120), signature(vec![ptr_u8], u16_ty));
+    let c2 = b2.param(ptr_u8, NO_ORIGIN);
+    let win2 = b2.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: c2,
+            from: ptr_u8,
+            to: ptr_arr2_u8,
+        },
+        ptr_arr2_u8,
+        NO_ORIGIN,
+    );
+    let bytes2 = b2.op(
+        e,
+        OpKind::Intrinsic {
+            name: read_via_copy_sym,
+            types: vec![arr2_u8],
+            fallback: None,
+            args: vec![win2],
+            track_caller: CallerLocation::None,
+        },
+        arr2_u8,
+        NO_ORIGIN,
+    );
+    let res2 = b2.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: bytes2,
+            from: arr2_u8,
+            to: u16_ty,
+        },
+        u16_ty,
+        NO_ORIGIN,
+    );
+    b2.terminate(e, RTerm::Return(Some(res2)));
+    let f2 = b2.finish();
+    let pl2 = crate::lower::fuse::plan(&f2, None, &interns.types, &interns, &speed_opts);
+
+    let clean_bv = crate::analysis::byte_views::ByteViewPlan {
+        raw_byte_derefs: false,
+        elide_scale_scalar: true,
+    };
+    let js_u16 = lower_case("read_u16_clean", &f2, &pl2, clean_bv, &clean_heap);
+    assert!(
+        !js_u16.contains("__rt.read_array")
+            && !js_u16.contains(".slice()")
+            && !js_u16.contains("=>")
+            && !js_u16.contains("$w:"),
+        "expected clean u16 window read to fold with zero allocations and zero helper calls:\n{js_u16}"
+    );
+    assert!(
+        js_u16.contains("$v1$$b[$v1$$o] | $v1$$b[$v1$$o + 1] << 8"),
+        "expected scalarized direct element reads:\n{js_u16}"
+    );
+
+    // Build `u32::from_le_bytes(ptr::read(c as *const [u8; 4]))`
+    let mut b4 = FuncBuilder::new(item(121), signature(vec![ptr_u8], U32));
+    let c4 = b4.param(ptr_u8, NO_ORIGIN);
+    let win4 = b4.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: c4,
+            from: ptr_u8,
+            to: ptr_arr4_u8,
+        },
+        ptr_arr4_u8,
+        NO_ORIGIN,
+    );
+    let bytes4 = b4.op(
+        e,
+        OpKind::Intrinsic {
+            name: read_via_copy_sym,
+            types: vec![arr4_u8],
+            fallback: None,
+            args: vec![win4],
+            track_caller: CallerLocation::None,
+        },
+        arr4_u8,
+        NO_ORIGIN,
+    );
+    let res4 = b4.op(
+        e,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: bytes4,
+            from: arr4_u8,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b4.terminate(e, RTerm::Return(Some(res4)));
+    let f4 = b4.finish();
+    let pl4 = crate::lower::fuse::plan(&f4, None, &interns.types, &interns, &speed_opts);
+
+    let js_u32 = lower_case("read_u32_clean", &f4, &pl4, clean_bv, &clean_heap);
+    assert!(
+        !js_u32.contains("__rt.read_array")
+            && !js_u32.contains(".slice()")
+            && !js_u32.contains("=>")
+            && !js_u32.contains("$w:"),
+        "expected clean u32 window read to fold with zero allocations and zero helper calls:\n{js_u32}"
+    );
+    assert!(
+        js_u32.contains("$v1$$b[$v1$$o]")
+            && js_u32.contains("$v1$$b[$v1$$o + 1] << 8")
+            && js_u32.contains("$v1$$b[$v1$$o + 2] << 16")
+            && js_u32.contains("$v1$$b[$v1$$o + 3] << 24"),
+        "expected scalarized direct element reads:\n{js_u32}"
+    );
+
+    // Negative 1: dirty `raw_byte_derefs` keeps `__rt.read_array` (but post_opt strips `.slice()`).
+    let dirty_bv = crate::analysis::byte_views::ByteViewPlan {
+        raw_byte_derefs: true,
+        elide_scale_scalar: false,
+    };
+    let js_dirty_bv = lower_case("read_u16_dirty_bv", &f2, &pl2, dirty_bv, &clean_heap);
+    assert!(
+        js_dirty_bv.contains("__rt.read_array") && !js_dirty_bv.contains(".slice()"),
+        "dirty byte_views must keep __rt.read_array while stripping redundant .slice():\n{js_dirty_bv}"
+    );
+
+    // Negative 2: `non_rc_raw_alloc_reachable` keeps `__rt.read_array` (and strips `.slice()`).
+    let js_dirty_heap = lower_case("read_u16_dirty_heap", &f2, &pl2, clean_bv, &dirty_heap);
+    assert!(
+        js_dirty_heap.contains("__rt.read_array") && !js_dirty_heap.contains(".slice()"),
+        "raw-alloc heap must keep __rt.read_array while stripping redundant .slice():\n{js_dirty_heap}"
+    );
+
+    // Un-inlined single-write window local `$t0 = { $b, $o, $w: 2 }` also strips `.slice()`.
+    let pl2_uninlined = plan_of(&f2, &[(0, "c")]);
+    let js_uninlined = lower_case(
+        "read_u16_uninlined",
+        &f2,
+        &pl2_uninlined,
+        dirty_bv,
+        &clean_heap,
+    );
+    assert!(
+        js_uninlined.contains("__rt.read_array") && !js_uninlined.contains(".slice()"),
+        "un-inlined window local read_array must still strip redundant .slice():\n{js_uninlined}"
+    );
+}
+
+#[test]
+fn direct_plain_store_under_raw_alloc_respects_box_tracking_and_proto_guard() {
+    let mut interns = world();
+    let fx = interns.intern_str("x");
+    let fy = interns.intern_str("y");
+    let write_via_move = interns.intern_str("write_via_move");
+    let copy_nonoverlapping = interns.intern_str("copy_nonoverlapping");
+
+    let plain_def = DefinitionId {
+        crate_id: 12,
+        local_hash: 1,
+    };
+    let tracked_def = DefinitionId {
+        crate_id: 12,
+        local_hash: 2,
+    };
+    let plain_adt = TypeId(760);
+    let ptr_plain = TypeId(761);
+    let arr_plain = TypeId(762);
+    let ptr_arr_plain = TypeId(763);
+    let tracked_adt = TypeId(764);
+    let ptr_tracked = TypeId(765);
+    let arr_tracked = TypeId(766);
+    let ptr_arr_tracked = TypeId(767);
+
+    let mk_pair = |id: TypeId, def: DefinitionId| {
+        let mut d = descriptor(
+            id,
+            TypeKind::Adt {
+                def,
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: vec![variant(
+                    fx,
+                    vec![
+                        field(FieldKey::Name(fx), U32),
+                        field(FieldKey::Name(fy), U32),
+                    ],
+                    0,
+                    None,
+                )],
+                niche: None,
+            },
+            8,
+        );
+        d.js.is_indirect = true;
+        d.js.needs_clone = true;
+        d
+    };
+    let mk_arr = |id: TypeId, elem: TypeId| {
+        let mut d = descriptor(
+            id,
+            TypeKind::Array {
+                element: elem,
+                length: 2,
+            },
+            16,
+        );
+        d.js.is_indirect = true;
+        d.js.needs_clone = true;
+        d
+    };
+
+    interns.types.insert(mk_pair(plain_adt, plain_def));
+    interns
+        .types
+        .insert(pointer(ptr_plain, plain_adt, PointerForm::Slot, true));
+    interns.types.insert(mk_arr(arr_plain, plain_adt));
+    interns
+        .types
+        .insert(pointer(ptr_arr_plain, arr_plain, PointerForm::Slot, true));
+
+    interns.types.insert(mk_pair(tracked_adt, tracked_def));
+    interns
+        .types
+        .insert(pointer(ptr_tracked, tracked_adt, PointerForm::Slot, true));
+    interns.types.insert(mk_arr(arr_tracked, tracked_adt));
+    interns.types.insert(pointer(
+        ptr_arr_tracked,
+        arr_tracked,
+        PointerForm::Slot,
+        true,
+    ));
+
+    // Models crates like `regex` / `bytes`: raw alloc is reachable (`typed_heap_enabled == false`),
+    // while `HeapPlan::needs_box_tracking` distinguishes untracked ADTs from `boxed_defs`.
+    let raw_alloc_heap = crate::analysis::heap::HeapPlan {
+        typed_heap_enabled: false,
+        native_string_enabled: false,
+        native_vec_enabled: false,
+        raw_alloc_reachable: true,
+        non_rc_raw_alloc_reachable: true,
+        any_boxed: true,
+        boxed_defs: BTreeSet::from([tracked_def]),
+        boxed_non_adt_keys: BTreeSet::new(),
+        all_non_adt_boxed: false,
+        all_adts_boxed: false,
+        raw_field_projected_defs: BTreeSet::new(),
+        raw_field_projected_non_adt_keys: BTreeSet::new(),
+        smi_u32_fields: BTreeSet::new(),
+        packed_arr_vec_types: BTreeSet::new(),
+        fat_str: false,
+    };
+    let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        ..Opts::default()
+    };
+    let dev_opts = Opts::default();
+    let items = super::host::ItemIndex::new();
+    let vtables = super::unsize::VtableIndex::new();
+    let lower_case = |name: &str, interns_ref: &Interns, opts: &Opts, func: &Func, plan: &Plan| {
+        let sum = summary(&[]);
+        let body = body_of(fn_body_kind(), func.sig.clone());
+        let js_name = JsName::new(name.to_owned());
+        let input = LowerInput {
+            name: &js_name,
+            summary: &sum,
+            body: &body,
+            origins: None,
+            interns: interns_ref,
+            table: &interns_ref.types,
+            opts,
+            items: &items,
+            drop_glue: super::host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            spills: &[],
+            abi: None,
+            final_lowering: false,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            bigints: None,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: Some(&raw_alloc_heap),
+            nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
+        };
+        jsast::stmt_to_string(
+            &function::lower(&input, func, plan, straight(func))
+                .expect("lower")
+                .decl,
+        )
+    };
+
+    let build_stores =
+        |id: u64, elem_ty: TypeId, ptr_ty: TypeId, arr_ty: TypeId, ptr_arr_ty: TypeId| {
+            let e = RBlockId(0);
+            let mut b = FuncBuilder::new(
+                item(id),
+                signature(
+                    vec![ptr_ty, ptr_ty, USIZE, elem_ty, ptr_arr_ty, arr_ty],
+                    UNIT,
+                ),
+            );
+            let p = b.param(ptr_ty, NO_ORIGIN);
+            let src = b.param(ptr_ty, NO_ORIGIN);
+            let n = b.param(USIZE, NO_ORIGIN);
+            let v = b.param(elem_ty, NO_ORIGIN);
+            let pa = b.param(ptr_arr_ty, NO_ORIGIN);
+            let va = b.param(arr_ty, NO_ORIGIN);
+            let dst = b.op(
+                e,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: p,
+                    r: n,
+                    ty: ptr_ty,
+                },
+                ptr_ty,
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: write_via_move,
+                    types: vec![elem_ty],
+                    fallback: None,
+                    args: vec![dst, v],
+                    track_caller: CallerLocation::None,
+                },
+                NO_ORIGIN,
+            );
+            b.effect(e, OpKind::StoreThrough { ptr: p, v }, NO_ORIGIN);
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: write_via_move,
+                    types: vec![arr_ty],
+                    fallback: None,
+                    args: vec![pa, va],
+                    track_caller: CallerLocation::None,
+                },
+                NO_ORIGIN,
+            );
+            b.effect(
+                e,
+                OpKind::Intrinsic {
+                    name: copy_nonoverlapping,
+                    types: vec![elem_ty],
+                    fallback: None,
+                    args: vec![src, p, n],
+                    track_caller: CallerLocation::None,
+                },
+                NO_ORIGIN,
+            );
+            b.terminate(e, RTerm::Return(None));
+            let f = b.finish();
+            let pl = plan_of(
+                &f,
+                &[
+                    (0, "p"),
+                    (1, "src"),
+                    (2, "n"),
+                    (3, "v"),
+                    (4, "pa"),
+                    (5, "va"),
+                ],
+            );
+            (f, pl)
+        };
+
+    // 1. Untracked ADT under `non_rc_raw_alloc_reachable: true` + optimized -> direct stores & plain=true.
+    let (f_plain, pl_plain) = build_stores(140, plain_adt, ptr_plain, arr_plain, ptr_arr_plain);
+    let js_plain = lower_case(
+        "plain_raw_alloc",
+        &interns,
+        &speed_opts,
+        &f_plain,
+        &pl_plain,
+    );
+    assert!(
+        !js_plain.contains("__rt._put"),
+        "untracked ADT under raw alloc must emit direct stores instead of __rt._put:\n{js_plain}"
+    );
+    assert!(
+        js_plain.contains("p.$b[p.$o + n] = v;") && js_plain.contains("p.$b[p.$o] = v;"),
+        "expected direct element assignments for write_via_move and StoreThrough:\n{js_plain}"
+    );
+    assert!(
+        js_plain.contains("__rt.write_array(pa, va, true, true);"),
+        "expected write_array to pass plain=true for untracked indirect elements:\n{js_plain}"
+    );
+    assert!(
+        js_plain.contains(
+            "__rt.copy_nonoverlapping(p, src, n, ($e) => ({ x: $e.x, y: $e.y }), true);"
+        ),
+        "expected copy_nonoverlapping to pass plain=true for untracked indirect elements:\n{js_plain}"
+    );
+
+    // 2. Tracked ADT (`needs_box_tracking == true`) -> must keep `__rt._put` (not `_put_tracked`) and omit `plain`.
+    let (f_tracked, pl_tracked) =
+        build_stores(141, tracked_adt, ptr_tracked, arr_tracked, ptr_arr_tracked);
+    let js_tracked = lower_case(
+        "tracked_raw_alloc",
+        &interns,
+        &speed_opts,
+        &f_tracked,
+        &pl_tracked,
+    );
+    assert!(
+        js_tracked.contains("__rt._put(p.$b, p.$o + n, v);")
+            && js_tracked.contains("__rt._put(p.$b, p.$o, v);")
+            && !js_tracked.contains("_put_tracked"),
+        "tracked ADT under raw alloc must keep __rt._put:\n{js_tracked}"
+    );
+    assert!(
+        js_tracked.contains("__rt.write_array(pa, va, true);"),
+        "tracked ADT write_array must omit plain=true:\n{js_tracked}"
+    );
+    assert!(
+        js_tracked.contains("__rt.copy_nonoverlapping(p, src, n, ($e) => ({ x: $e.x, y: $e.y }));"),
+        "tracked ADT copy_nonoverlapping must omit plain=true:\n{js_tracked}"
+    );
+
+    // 3. Unoptimized / dev build keeps `__rt._put` even for untracked ADTs.
+    let js_dev = lower_case("plain_dev", &interns, &dev_opts, &f_plain, &pl_plain);
+    assert!(
+        js_dev.contains("__rt._put("),
+        "unoptimized lowering must keep __rt._put:\n{js_dev}"
+    );
+
+    // 4. Direct `Expr::Member` target on `write_indirect` still emits `__rt._put` even when `can_direct_plain_store` holds.
+    let sum = summary(&[]);
+    let mut cx = super::JsCx::new(
+        &f_plain,
+        &pl_plain,
+        &interns.types,
+        &interns,
+        &speed_opts,
+        &sum,
+        None,
+    )
+    .with_heap(Some(&raw_alloc_heap));
+    let member_stmts = cx
+        .write_indirect(
+            plain_adt,
+            jsast::member(jsast::id("holder"), "field"),
+            jsast::id("val"),
+        )
+        .expect("write_indirect member");
+    let member_js: String = member_stmts.iter().map(jsast::stmt_to_string).collect();
+    assert!(
+        member_js.contains("__rt._put(holder, \"field\", val);"),
+        "Expr::Member write_indirect must still use __rt._put:\n{member_js}"
+    );
+
+    // 5. `"__proto__"` present in interns disables direct plain store for safety (`static_proto_field`).
+    let mut proto_interns = interns.clone();
+    proto_interns.intern_str("__proto__");
+    let js_proto = lower_case(
+        "plain_with_proto",
+        &proto_interns,
+        &speed_opts,
+        &f_plain,
+        &pl_plain,
+    );
+    assert!(
+        js_proto.contains("__rt._put(p.$b, p.$o + n, v);")
+            && js_proto.contains("__rt._put(p.$b, p.$o, v);"),
+        "__proto__ in interns must keep __rt._put:\n{js_proto}"
+    );
+    assert!(
+        js_proto.contains("__rt.write_array(pa, va, true);"),
+        "__proto__ in interns must omit plain=true on write_array:\n{js_proto}"
+    );
+    assert!(
+        js_proto.contains("__rt.copy_nonoverlapping(p, src, n, ($e) => ({ x: $e.x, y: $e.y }));"),
+        "__proto__ in interns must omit plain=true on copy_nonoverlapping:\n{js_proto}"
+    );
+}
+
+#[test]
+fn deref_through_double_mut_ref_overwrites_pointee_in_place() {
+    let mut interns = world();
+    let fx = interns.intern_str("x");
+    let fy = interns.intern_str("y");
+
+    let pair_adt = TypeId(770);
+    let mut_ref_pair = TypeId(771);
+    let mut_ref_mut_ref_pair = TypeId(772);
+
+    let mut pair_desc = descriptor(
+        pair_adt,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 12,
+                local_hash: 9,
+            },
+            form: NominalForm::Struct,
+            args: Vec::new(),
+            variants: vec![variant(
+                fx,
+                vec![
+                    field(FieldKey::Name(fx), U32),
+                    field(FieldKey::Name(fy), U32),
+                ],
+                0,
+                None,
+            )],
+            niche: None,
+        },
+        8,
+    );
+    pair_desc.js.is_indirect = true;
+    pair_desc.js.needs_clone = true;
+    interns.types.insert(pair_desc);
+    // `&mut Pair` is Thin (bare object); `&mut &mut Pair` is a Slot pointing at the `&mut Pair` reference.
+    interns
+        .types
+        .insert(pointer(mut_ref_pair, pair_adt, PointerForm::Thin, false));
+    interns.types.insert(pointer(
+        mut_ref_mut_ref_pair,
+        mut_ref_pair,
+        PointerForm::Slot,
+        false,
+    ));
+
+    let e = RBlockId(0);
+    let mut b = FuncBuilder::new(
+        item(145),
+        signature(vec![mut_ref_mut_ref_pair, pair_adt], UNIT),
+    );
+    let rr = b.param(mut_ref_mut_ref_pair, NO_ORIGIN);
+    let v = b.param(pair_adt, NO_ORIGIN);
+    // Inline view `&mut **rr`: `walk_place` produces `JsPlace::Deref(Expr::Index(rr.$b, rr.$o))`.
+    let target = b.op(
+        e,
+        OpKind::BorrowView {
+            root: Root::Value(rr),
+            path: vec![Proj::Deref, Proj::Deref],
+            mutable: true,
+        },
+        mut_ref_pair,
+        NO_ORIGIN,
+    );
+    b.effect(e, OpKind::StoreThrough { ptr: target, v }, NO_ORIGIN);
+    b.terminate(e, RTerm::Return(None));
+    let f = b.finish();
+    let pl = plan_of(&f, &[(0, "rr"), (1, "v")]);
+
+    let raw_alloc_heap = crate::analysis::heap::HeapPlan {
+        typed_heap_enabled: false,
+        native_string_enabled: false,
+        native_vec_enabled: false,
+        raw_alloc_reachable: true,
+        non_rc_raw_alloc_reachable: true,
+        any_boxed: false,
+        boxed_defs: BTreeSet::new(),
+        boxed_non_adt_keys: BTreeSet::new(),
+        all_non_adt_boxed: false,
+        all_adts_boxed: false,
+        raw_field_projected_defs: BTreeSet::new(),
+        raw_field_projected_non_adt_keys: BTreeSet::new(),
+        smi_u32_fields: BTreeSet::new(),
+        packed_arr_vec_types: BTreeSet::new(),
+        fat_str: false,
+    };
+    let speed_opts = Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        ..Opts::default()
+    };
+    let items = super::host::ItemIndex::new();
+    let vtables = super::unsize::VtableIndex::new();
+    let sum = summary(&[]);
+    let body = body_of(fn_body_kind(), f.sig.clone());
+    let js_name = JsName::new("overwrite_double_ref".to_owned());
+    let input = LowerInput {
+        name: &js_name,
+        summary: &sum,
+        body: &body,
+        origins: None,
+        interns: &interns,
+        table: &interns.types,
+        opts: &speed_opts,
+        items: &items,
+        drop_glue: super::host::EMPTY_DROP_GLUE,
+        vtables: &vtables,
+        spills: &[],
+        abi: None,
+        final_lowering: false,
+        call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+        bigints: None,
+        byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+        heap: Some(&raw_alloc_heap),
+        nested_clone: crate::lower::NestedClone::default(),
+        fat_str: false,
+    };
+    let js = jsast::stmt_to_string(
+        &function::lower(&input, &f, &pl, straight(&f))
+            .expect("lower")
+            .decl,
+    );
+    assert!(
+        !js.contains("rr.$b[rr.$o] = v"),
+        "**rr = v must overwrite the pointee object in place, never rebind the reference slot:\n{js}"
+    );
+    assert!(
+        js.contains(".x = v.x;") && js.contains(".y = v.y;"),
+        "expected inlined in-place field overwrites through rr.$b[rr.$o]:\n{js}"
     );
 }
 

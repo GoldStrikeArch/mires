@@ -44,7 +44,7 @@ test("heap byte slices retain bytes, partial tails, and aliases after growth", (
   rt.slice_from_parts(fresh, 12);
   const integers = rt.unscale_scalar(fresh, 4, () => 0, "u32");
   assert.equal(integers.$b.length, 3);
-  assert.deepEqual(integers.$b, [0, 0, 0]);
+  assert.deepEqual([...integers.$b], [0, 0, 0]);
   rt.dealloc(integers, 12, 4);
 });
 
@@ -1343,4 +1343,507 @@ test("safe-Rust runtime regressions: slot key hygiene, flattened array views, __
   // 4. Boxed local aggregate and its first-field slot share the same synthetic address.
   const held = { head: 11 };
   assert.equal(rt.addr(rt.box(held), 1), rt.addr({ $b: held, $o: "head" }, 1));
+});
+
+test("Track 1A: lazy _element_view_of, TypedArray subarray / Array Proxy _element_view, chunk_slice, and read_array", () => {
+  // 1. Fresh shim keeps _views and _element_view_of null until a sub-range view is materialized.
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = { console };
+  vm.runInNewContext(shimSrc, ctx);
+  const frt = ctx.__rt;
+  assert.equal(frt._views, null);
+  assert.equal(frt._element_view_of, null);
+
+  // Whole-buffer _element_view returns buf directly without allocating WeakMaps.
+  const wholeU8 = new Uint8Array([1, 2, 3, 4]);
+  assert.equal(frt._element_view(wholeU8, 0, 4, 1), wholeU8);
+  assert.equal(frt._views, null);
+  assert.equal(frt._element_view_of, null);
+
+  // TypedArray chunk_slice lazily initializes _element_view_of so chunk addr/ptr_eq/offset_from work.
+  const cBuf = new Uint8Array(40);
+  for (let i = 0; i < 40; i++) cBuf[i] = i + 10;
+  const cs = frt.chunk_slice({ $b: cBuf, $o: 4, $l: 32 }, 2, 16);
+  assert.equal(frt._element_view_of, null);
+  const c0 = cs.$b[0];
+  const c1 = cs.$b[1];
+  assert.notEqual(frt._element_view_of, null);
+  assert.equal(c0 instanceof Uint8Array, true);
+  assert.equal(types.isProxy(c0), false);
+  assert.equal(c0.buffer, cBuf.buffer);
+  assert.equal(c0.length, 16);
+  assert.equal(c0[0], 14);
+  assert.equal(frt.ptr_eq(c0, { $b: cBuf, $o: 4 }), true);
+  assert.equal(frt.addr(c0, 16), frt.addr({ $b: cBuf, $o: 4 }, 1));
+  assert.equal(frt.offset_from({ $b: c1, $o: 0 }, { $b: c0, $o: 0 }), 16);
+  c0[3] = 250;
+  assert.equal(cBuf[7], 250);
+
+  // 2. _element_view on Uint8Array uses zero-copy subarray with full identity, aliasing, and overwrite.
+  const u8 = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) u8[i] = i;
+  const u8v = rt._element_view(u8, 6, 16, 1);
+  assert.equal(u8v instanceof Uint8Array, true);
+  assert.equal(types.isProxy(u8v), false);
+  assert.equal(u8v.buffer, u8.buffer);
+  assert.equal(u8v.byteOffset, u8.byteOffset + 6);
+  assert.equal(u8v.length, 16);
+  assert.equal(rt._element_view(u8, 6, 16, 1), u8v);
+  assert.equal(rt.ptr_eq(u8v, { $b: u8, $o: 6 }), true);
+  assert.equal(rt.addr(u8v, 16), rt.addr({ $b: u8, $o: 6 }, 1));
+  const u8v2 = rt._element_view(u8, 10, 8, 1);
+  assert.equal(rt.offset_from({ $b: u8v2, $o: 0 }, { $b: u8v, $o: 0 }), 4);
+  // Nested _element_view flattens cleanly onto the root TypedArray.
+  const nestedU8v = rt._element_view(u8v, 4, 8, 1);
+  assert.equal(nestedU8v, u8v2);
+  // Two-way mutation and overwrite.
+  u8v[2] = 99;
+  assert.equal(u8[8], 99);
+  u8[9] = 77;
+  assert.equal(u8v[3], 77);
+  const repl16 = new Uint8Array(16).fill(0x55);
+  rt.overwrite(u8v, repl16);
+  assert.deepEqual(Array.from(u8.subarray(6, 22)), Array.from(repl16));
+  assert.equal(u8[5], 5);
+  assert.equal(u8[22], 22);
+
+  // 3. _element_view on plain Array (n=20 Proxy fast path + n=2 small path).
+  const arr = Array.from({ length: 30 }, (_, i) => i + 100);
+  const av = rt._element_view(arr, 4, 20);
+  assert.equal(rt._element_view(arr, 4, 20), av);
+  assert.equal(Array.isArray(av), true);
+  assert.equal(av.length, 20);
+  assert.equal(0 in av, true);
+  assert.equal(19 in av, true);
+  assert.equal(20 in av, false);
+  assert.equal("00" in av, false);
+  assert.deepEqual(av.slice(), arr.slice(4, 24));
+  assert.deepEqual([...av], arr.slice(4, 24));
+  assert.deepEqual(Object.keys(av), Array.from({ length: 20 }, (_, i) => String(i)));
+  assert.equal(JSON.stringify(av), JSON.stringify(arr.slice(4, 24)));
+  const forOf = [];
+  for (const x of av) forOf.push(x);
+  assert.deepEqual(forOf, arr.slice(4, 24));
+  // Mutating aliasing + overwrite + read_array/write_array + addr/ptr_eq/offset_from.
+  av[5] = 999;
+  assert.equal(arr[9], 999);
+  arr[10] = 888;
+  assert.equal(av[6], 888);
+  assert.equal(rt.ptr_eq(av, { $b: arr, $o: 4 }), true);
+  assert.equal(rt.addr(av, 20), rt.addr({ $b: arr, $o: 4 }, 1));
+  const avTail = rt._element_view(arr, 14, 10);
+  assert.equal(rt.offset_from({ $b: avTail, $o: 0 }, { $b: av, $o: 0 }), 10);
+  const repl20 = Array.from({ length: 20 }, (_, i) => 500 + i);
+  rt.overwrite(av, repl20);
+  assert.deepEqual(arr.slice(4, 24), repl20);
+  assert.equal(arr[3], 103);
+  assert.equal(arr[24], 124);
+  assert.deepEqual(rt.read_array({ $b: [av], $o: 0 }, 20), repl20);
+  assert.deepEqual(rt.read_array({ $b: av, $o: 2, $w: 4 }, 4), [502, 503, 504, 505]);
+  rt.write_array({ $b: [av], $o: 0 }, Array.from({ length: 20 }, (_, i) => 700 + i));
+  assert.equal(arr[4], 700);
+  assert.equal(arr[23], 719);
+
+  // Small plain Array element view (n < 4).
+  const av2 = rt._element_view(arr, 1, 2);
+  assert.equal(Array.isArray(av2), true);
+  assert.deepEqual([...av2], [arr[1], arr[2]]);
+  av2[1] = 4321;
+  assert.equal(arr[2], 4321);
+
+  // 4. read_array across n = 0, 1, 2, 3, 4, 8, 16, 20 on Uint8Array and plain Array.
+  for (const n of [0, 1, 2, 3, 4, 8, 16, 20]) {
+    const rU8 = rt.read_array({ $b: u8, $o: 3, $w: n }, n);
+    assert.deepEqual(Array.from(rU8), Array.from(u8.subarray(3, 3 + n)));
+    const rArr = rt.read_array({ $b: arr, $o: 3, $w: n }, n);
+    assert.deepEqual(rArr, arr.slice(3, 3 + n));
+  }
+
+  // 5. overwrite deletes own Object.prototype-shadowing keys (`toString`, `__proto__`) and handles self-assign.
+  const owObj = { ["__proto__"]: 1, toString: 2, keep: 3 };
+  assert.equal(rt.overwrite(owObj, owObj), owObj);
+  rt.overwrite(owObj, { keep: 4 });
+  assert.equal(Object.prototype.hasOwnProperty.call(owObj, "__proto__"), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(owObj, "toString"), false);
+  assert.equal(owObj.keep, 4);
+});
+
+test("Track 1A: pod_elem_view single-field UnsafeCell<usize> and UnsafeCell<*mut T> fast path", () => {
+  const dagUsize = [0, ["s", [], [0, "_0", 0, 1]]];
+  const dagPtr = [5, ["s", [], [0, "_0", 0, 1]]];
+  const dagAtomicUsize = [0, ["s", [], [0, "_0", 0, 1]], ["s", [], [0, "v", 1, 1]]];
+  const dagOther = [0, ["s", [], [0, "val", 0, 1]]];
+
+  const runChecks = (r, isFresh) => {
+    // 1. AtomicUsize { v: UnsafeCell { _0: 1 } }
+    const cellU = { _0: 1 };
+    const atomicU = { v: cellU };
+    const pU = { $b: atomicU, $o: "v", $f: 1 };
+    const vU = r.pod_elem_view(pU, 1, dagUsize);
+    assert.equal(types.isProxy(vU.$b), false);
+    if (isFresh) assert.equal(r._pod_elem_view_of, null);
+    assert.equal(vU.$b[vU.$o], 1);
+    vU.$b[vU.$o] = 42;
+    assert.equal(cellU._0, 42);
+    cellU._0 = 77;
+    assert.equal(vU.$b[vU.$o], 77);
+    assert.equal(r.ptr_is_null(vU, 4), false);
+    assert.equal(r.addr(vU, 4), r.addr(pU, 4));
+    assert.equal(r.addr(vU, 4), r.addr(cellU, 4));
+    assert.equal(r.ptr_eq(vU, pU), true);
+    assert.equal(r.ptr_eq(pU, vU), true);
+    assert.equal(r.ptr_eq(vU, cellU), true);
+    assert.equal(r.ptr_eq(cellU, vU), true);
+    assert.equal(r.ptr_eq(vU, r.pod_elem_view(pU, 1, dagUsize)), true);
+    assert.equal(r.offset_from(vU, vU), 0);
+    assert.equal(r.offset_from(vU, pU), 0);
+    // Roundtrips via both pod_unproject_or and pod_unelem_view return original pU.
+    assert.equal(
+      r.pod_unproject_or(vU, "_0", (q) => r.pod_unelem_view(q, 1, dagUsize)),
+      pU,
+    );
+    assert.equal(r.pod_unelem_view(vU, 1, dagUsize), pU);
+
+    // 2. AtomicPtr<u8> { v: UnsafeCell { _0: { $b: targetBuf, $o: 2 } } }
+    //    Must NOT dereference the stored pointer slot in addr() or ptr_eq().
+    const targetBuf = new Uint8Array([10, 20, 30, 40]);
+    const targetSlot = { $b: targetBuf, $o: 2 };
+    const cellP = { _0: targetSlot };
+    const atomicP = { v: cellP };
+    const pP = { $b: atomicP, $o: "v", $f: 1 };
+    const vP = r.pod_elem_view(pP, 1, dagPtr);
+    assert.equal(types.isProxy(vP.$b), false);
+    assert.equal(vP.$b[vP.$o], targetSlot);
+    const nextSlot = { $b: targetBuf, $o: 3 };
+    vP.$b[vP.$o] = nextSlot;
+    assert.equal(cellP._0, nextSlot);
+    assert.equal(r.addr(vP, 4), r.addr(pP, 4));
+    assert.equal(r.addr(vP, 4), r.addr(cellP, 4));
+    assert.notEqual(r.addr(vP, 4), r.addr(nextSlot, 1));
+    assert.equal(r.ptr_eq(vP, pP), true);
+    assert.equal(r.ptr_eq(vP, cellP), true);
+    assert.equal(r.ptr_eq(vP, nextSlot), false);
+    assert.equal(r.ptr_eq(vP, targetBuf), false);
+    assert.equal(r.pod_unelem_view(vP, 1, dagPtr), pP);
+
+    // 3. 2-level single-field struct chain: Shared { cnt: AtomicUsize { v: UnsafeCell { _0: 5 } } }
+    const shared = { cnt: { v: { _0: 5 } } };
+    const pSharedCnt = { $b: shared, $o: "cnt", $f: 1 };
+    const vCnt = r.pod_elem_view(pSharedCnt, 1, dagAtomicUsize);
+    assert.equal(types.isProxy(vCnt.$b), false);
+    assert.equal(vCnt.$b[vCnt.$o], 5);
+    vCnt.$b[vCnt.$o] = 19;
+    assert.equal(shared.cnt.v._0, 19);
+    assert.equal(r.addr(vCnt, 4), r.addr(pSharedCnt, 4));
+    assert.equal(r.ptr_eq(vCnt, pSharedCnt), true);
+    assert.equal(r.pod_unelem_view(vCnt, 1, dagAtomicUsize), pSharedCnt);
+
+    // 4. Transmute from *const usize (fast path) to a differently-named wrapper via pod_unelem_view.
+    const transmuted = r.pod_unelem_view(vU, 1, dagOther);
+    assert.equal(transmuted.$b[transmuted.$o].val, 77);
+    transmuted.$b[transmuted.$o].val = 123;
+    assert.equal(cellU._0, 123);
+
+    // 5. Uninitialized field falls back cleanly to slow path and lazily initializes on write.
+    const uninit = { v: undefined };
+    const pUninit = { $b: uninit, $o: "v", $f: 1 };
+    const vUninit = r.pod_elem_view(pUninit, 1, dagUsize);
+    vUninit.$b[vUninit.$o] = 55;
+    assert.equal(uninit.v._0, 55);
+    assert.deepEqual(Object.keys(uninit.v), ["_0"]);
+  };
+
+  // Run against fresh shim (_bv === null initially) and full global shim (_bv !== null).
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const freshCtx = { console };
+  vm.runInNewContext(shimSrc, freshCtx);
+  runChecks(freshCtx.__rt, true);
+  runChecks(rt, false);
+
+  // Verify scale_scalar on fast-path pod_elem_view aliases bytes and preserves addr/ptr_eq.
+  const cellB = { _0: 0x11223344 };
+  const atomicB = { v: cellB };
+  const pB = { $b: atomicB, $o: "v", $f: 1 };
+  const vB = rt.pod_elem_view(pB, 1, dagUsize);
+  const bytesB = rt.scale_scalar(vB, 4, "u32");
+  assert.deepEqual([bytesB.$b[0], bytesB.$b[1], bytesB.$b[2], bytesB.$b[3]], [0x44, 0x33, 0x22, 0x11]);
+  bytesB.$b[0] = 0x99;
+  assert.equal(cellB._0, 0x11223399);
+  assert.equal(rt.addr(bytesB, 1), rt.addr(pB, 4));
+  assert.equal(rt.addr({ $b: bytesB.$b, $o: 2 }, 1), rt.addr(pB, 4) + 2);
+  assert.equal(rt.ptr_eq(bytesB, pB), true);
+  assert.equal(rt.ptr_eq(bytesB, vB), true);
+});
+
+test("Track 1E: Symbol-backed _blocks/_blk_get, _put fast path, bstr_bytes short/empty cache, scalar fast path, and _addr_resolve fast path", async () => {
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+
+  // 1. Symbol-backed _blocks / _blk_get / _blk API compatibility + lifecycle + minimalShim elision
+  {
+    const ctx = { console, TextEncoder, TextDecoder, Uint8Array };
+    vm.runInNewContext(shimSrc, ctx);
+    const r = ctx.__rt;
+    assert.equal(typeof r._blk, "symbol");
+    assert.equal(r._blk_get(null), undefined);
+    assert.equal(r._blk_get(undefined), undefined);
+    assert.equal(r._blocks.get(null), undefined);
+    assert.equal(r._blocks.has(null), false);
+    assert.equal(r._blocks.delete(null), false);
+
+    const a = r.alloc(16, 4);
+    const b = r.alloc_zeroed(64, 4);
+    assert.equal(r._blocks.has(a.$b), true);
+    assert.equal(r._blocks.get(a.$b), a.$b[r._blk]);
+    assert.equal(r._blk_get(a.$b), a.$b[r._blk]);
+    assert.equal(Object.keys(a.$b).length, 0);
+
+    const ua = r.unscale(a, 4);
+    const ub = r.unscale_scalar(b, 4, () => 0, "u32");
+    assert.equal(r._blk_get(ua.$b).es, 4);
+    assert.equal(r._blk_get(ub.$b).es, 4);
+    assert.equal(r._blk_get(ub.$b).bytes, 64);
+
+    const rb = r.realloc(ub, 64, 4, 128);
+    assert.equal(r._blk_get(ub.$b), undefined);
+    assert.equal(r._blocks.has(ub.$b), false);
+    assert.equal(r._blk_get(rb.$b).bytes, 128);
+
+    r.dealloc(ua, 16, 4);
+    assert.equal(r._blocks.has(ua.$b), false);
+    assert.equal(r._blk_get(ua.$b), undefined);
+    assert.throws(() => r._heap_block(ua.$b), /has been freed/);
+
+    const manual = [];
+    assert.equal(r._blocks.set(manual, { bytes: 8, es: 1 }), r._blocks);
+    assert.equal(r._blocks.has(manual), true);
+    assert.equal(r._blk_get(manual).bytes, 8);
+    assert.equal(r._blocks.delete(manual), true);
+    assert.equal(r._blocks.delete(manual), false);
+    assert.equal(r._blk_get(manual), undefined);
+
+    // minimalShim elides _blocks/_blk_get when _register is absent
+    const noReg = minimalShim([], shimSrc, { module: true, direct: ["_put", "addr"] });
+    assert.match(noReg.source, /const \$rt__blocks = null;/);
+    assert.match(noReg.source, /let \$rt__blk_get = \(\) => undefined;/);
+  }
+
+  // 2. _put and _put_tracked primitive fast path, _pod_view_of, object overwrite, _boxes tracking, and __proto__
+  {
+    const ctx = { console, Uint8Array };
+    vm.runInNewContext(shimSrc, ctx);
+    const r = ctx.__rt;
+    const u8 = new Uint8Array(8);
+    for (let i = 0; i < 8; i++) r._put(u8, i, i * 11);
+    assert.deepEqual([...u8], [0, 11, 22, 33, 44, 55, 66, 77]);
+
+    const arr = [undefined, undefined, undefined, undefined];
+    r._put(arr, 0, true);
+    r._put(arr, 1, "hi");
+    r._put(arr, 2, null);
+    r._put(arr, 3, BigInt(99));
+    assert.deepEqual(arr, [true, "hi", null, BigInt(99)]);
+
+    // Heap aggregate tracking even when old === value (pre-populated without _boxes)
+    const heap = r.unscale(r.alloc(16, 4), 4);
+    const agg = { v: 1 };
+    heap.$b[0] = agg;
+    assert.equal(r._boxes.has(agg), false);
+    r._put(heap.$b, 0, agg);
+    assert.equal(r._boxes.has(agg), true);
+    r._put(heap.$b, 0, { v: 42 });
+    assert.equal(heap.$b[0], agg);
+    assert.equal(agg.v, 42);
+
+    // _put_tracked primitive fast path + tracked object store
+    const tbuf = [undefined, undefined];
+    r._put_tracked(tbuf, 0, 123);
+    assert.equal(tbuf[0], 123);
+    const trackedObj = { k: 7 };
+    r._put_tracked(tbuf, 1, trackedObj);
+    assert.equal(r._boxes.get(trackedObj).$b, tbuf);
+    r._put_tracked(tbuf, 1, { k: 8 });
+    assert.equal(tbuf[1], trackedObj);
+    assert.equal(trackedObj.k, 8);
+
+    // _pod_view_of Proxy compatibility for both primitives and objects
+    const backing = [10, 20];
+    const pv = r.pod_view({ $b: backing, $o: 0 }, (x) => x + 1, (x) => x - 1);
+    r._put(pv.$b, 1, 51);
+    assert.equal(backing[1], 50);
+
+    // __proto__ safe defineProperty path preserved
+    const obj = {};
+    r._put(obj, "__proto__", { p: 1 });
+    assert.deepEqual(Object.getOwnPropertyDescriptor(obj, "__proto__").value, { p: 1 });
+  }
+
+  // 3. bstr_bytes empty-string singleton, short-string _bshort_* cache, short subslice propagation, and detach_str_memo
+  {
+    const jobs = [];
+    const ctx = {
+      console,
+      Uint8Array,
+      queueMicrotask: (fn) => jobs.push(fn),
+    };
+    vm.runInNewContext(shimSrc, ctx);
+    const r = ctx.__rt;
+
+    // Empty string returns shared singleton
+    const e1 = r.bstr_bytes("");
+    const e2 = r.bstr_bytes("");
+    assert.equal(e1, e2);
+    assert.equal(e1.$l, 0);
+    assert.equal(e1.$o, 0);
+    assert.equal(e1.$b.length, 0);
+
+    // Short string caches in _bshort_* ring and arms microtask reset
+    const s1 = r.bstr_bytes("short-token");
+    const s2 = r.bstr_bytes("short-token");
+    assert.equal(s1, s2);
+    assert.equal(s1.$l, 11);
+    assert.equal(jobs.length, 1);
+
+    // detach_str_memo protects cached short string AND evicted short string aliases
+    const aliasA = r.bstr_bytes("detach-me");
+    const aliasB = r.bstr_bytes("detach-me");
+    assert.equal(aliasA, aliasB);
+    const detWhileCached = r.detach_str_memo(aliasA);
+    assert.notEqual(detWhileCached.$b, aliasA.$b);
+    detWhileCached.$b[0] = 0x58;
+    assert.equal(r.bstr_bytes("detach-me").$b[0], 0x64); // 'd'
+    // Evict "detach-me" from 4-slot short ring, then detach aliasB: must STILL copy
+    r.bstr_bytes("evict-1");
+    r.bstr_bytes("evict-2");
+    r.bstr_bytes("evict-3");
+    r.bstr_bytes("evict-4");
+    const detAfterEvict = r.detach_str_memo(aliasB);
+    assert.notEqual(detAfterEvict.$b, aliasB.$b);
+    detAfterEvict.$b[0] = 0x59;
+    assert.equal(aliasA.$b[0], 0x64);
+
+    // Short subslices propagated from long memoized string share parent buffer WITHOUT evicting long _bsub_*
+    let doc = "";
+    for (let i = 0; i < 320; i++) doc += String.fromCharCode(33 + ((i * 7 + (i >> 3)) % 90));
+    const docView = r.bstr_bytes(doc);
+    const longTail = r.bstr_get_from(doc, 32); // 288 bytes -> _bsub_*
+    const subA = r.bstr_get(longTail, 4, 24); // 20 bytes -> _bshort_*
+    const subB = r.bstr_get_to(subA, 8); // 8 bytes -> _bshort_* (propagated from short parent!)
+    assert.equal(r.bstr_bytes(subA).$b, docView.$b);
+    assert.equal(r.bstr_bytes(subA).$o, 36);
+    assert.equal(r.bstr_bytes(subB).$b, docView.$b);
+    assert.equal(r.bstr_bytes(subB).$o, 36);
+    assert.equal(r.bstr_bytes(subB).$l, 8);
+    // 5 more short subslices churn _bshort_* without evicting longTail from _bsub_*!
+    const subC = r.bstr_get(longTail, 10, 30);
+    const subD = r.bstr_get(longTail, 20, 40);
+    const subE = r.bstr_get(longTail, 30, 50);
+    const subF = r.bstr_get(longTail, 40, 60);
+    const subG = r.bstr_get(longTail, 50, 70);
+    assert.equal(r.bstr_bytes(subG).$b, docView.$b);
+    assert.equal(r.bstr_bytes(subG).$o, 82);
+    assert.equal(r.bstr_bytes(longTail).$b, docView.$b);
+    assert.equal(r.bstr_bytes(longTail).$o, 32);
+    assert.equal(subC.length + subD.length + subE.length + subF.length, 80);
+
+    // Flushing microtask resets both _bsub_* and _bshort_*
+    while (jobs.length > 0) jobs.shift()();
+    const afterReset = r.bstr_bytes("short-token");
+    assert.notEqual(afterReset, s1);
+  }
+
+  // 4. _scalar_parts static table, _scalar_load/_scalar_store bitwise fast paths, and _parse_idx Proxy traps
+  {
+    const ctx = { console, Uint8Array, Int8Array, Uint16Array, Int16Array, Uint32Array, Int32Array, Float32Array, Float64Array, DataView, ArrayBuffer };
+    vm.runInNewContext(shimSrc, ctx);
+    const r = ctx.__rt;
+
+    // Invalid kinds including Object.prototype keys must return null
+    for (const bad of ["toString", "constructor", "__proto__", "valueOf", "u8", "i8", "f16", "f128", "", null, 32]) {
+      assert.equal(r._scalar_parts(bad), null, `expected null for ${String(bad)}`);
+    }
+    // Valid kinds return stable static descriptors
+    assert.equal(r._scalar_parts("u32"), r._scalar_parts("u32"));
+    assert.deepEqual({ ...r._scalar_parts("i16") }, { kind: "i", bits: 16, size: 2 });
+    assert.deepEqual({ ...r._scalar_parts("f64") }, { kind: "f", bits: 64, size: 8 });
+    assert.deepEqual({ ...r._scalar_parts("i128") }, { kind: "i", bits: 128, size: 16 });
+
+    // Roundtrip _scalar_load / _scalar_store across 16/32/64/128-bit int & float boundary values
+    const buf = new Array(32).fill(0);
+    const cases = [
+      ["u16", 0, 0xbeef],
+      ["i16", 2, -32768],
+      ["i16", 4, -1],
+      ["u32", 6, 0xdeadbeef],
+      ["i32", 10, -2147483648],
+      ["i32", 14, -123456789],
+      ["f32", 18, 3.25],
+      ["f64", 0, -12345.625],
+      ["u64", 8, (BigInt(0xfedcba98) << BigInt(32)) | BigInt(0x76543210)],
+      ["i64", 16, -(BigInt(1) << BigInt(62)) - BigInt(17)],
+      ["u128", 0, (BigInt(0x12345678) << BigInt(96)) | BigInt(0x9abcdef0)],
+      ["i128", 16, -(BigInt(1) << BigInt(120)) - BigInt(5)],
+    ];
+    for (const [kind, off, val] of cases) {
+      const parts = r._scalar_parts(kind);
+      r._scalar_store(buf, off, parts, val);
+      assert.equal(r._scalar_load(buf, off, parts), val, `roundtrip failed for ${kind}`);
+    }
+
+    // scale_scalar Proxy traps via _parse_idx: valid indices, non-canonical keys, and shifts
+    const words = [0x11223344, 0x55667788];
+    const bv = r.scale_scalar({ $b: words, $o: 0 }, 4, "u32");
+    assert.equal(bv.$b.length, 8);
+    assert.deepEqual(
+      [bv.$b[0], bv.$b[1], bv.$b[2], bv.$b[3], bv.$b[4], bv.$b[5], bv.$b[6], bv.$b[7]],
+      [0x44, 0x33, 0x22, 0x11, 0x88, 0x77, 0x66, 0x55],
+    );
+    assert.equal("0" in bv.$b, true);
+    assert.equal("7" in bv.$b, true);
+    assert.equal("8" in bv.$b, false);
+    assert.equal("00" in bv.$b, false);
+    assert.equal("-1" in bv.$b, false);
+    assert.equal(bv.$b["00"], undefined);
+    bv.$b[5] = 0xaa;
+    assert.equal(words[1], 0x5566aa88);
+    // Repeated scale_scalar call hits cache with zero-alloc key
+    assert.equal(r.scale_scalar({ $b: words, $o: 0 }, 4, "u32").$b, bv.$b);
+    const sbv = r.scale_scalar({ $b: words, $o: 0 }, 4, "u32", true);
+    assert.notEqual(sbv.$b, bv.$b);
+    assert.equal(sbv.$b[5], -86); // 0xaa as i8
+  }
+
+  // 5. _addr_resolve fast path (_bv === null) matches slow path across all pointer flavors
+  {
+    const ext = minimalShim([], shimSrc, {
+      module: true,
+      direct: ["alloc", "dealloc", "unscale", "box", "_dangling", "addr", "ptr_align_mask"],
+    });
+    const mrt = await import(`data:text/javascript;base64,${Buffer.from(ext.source).toString("base64")}`);
+    assert.equal(mrt._bv, null);
+    const arr = [1, 2, 3, 4, 5, 6, 7, 8];
+    const heap = mrt.unscale(mrt.alloc(32, 4), 4);
+    const boxedObj = { a: 1 };
+    const boxedSlot = mrt.box(boxedObj);
+    const dang = mrt._dangling(8);
+    for (const [p, size] of [
+      [{ $b: arr, $o: 0 }, 1],
+      [{ $b: arr, $o: 5 }, 1],
+      [{ $b: arr, $o: 3 }, 4],
+      [{ $b: arr, $o: 7, $s: 4 }, 4],
+      [{ $b: arr, $o: 2, $es: 4 }, 1],
+      [{ $b: arr, $o: 3, $w: 2 }, 4],
+      [heap, 4],
+      [{ $b: heap.$b, $o: 2 }, 4],
+      [boxedSlot, 8],
+      [dang, 8],
+      [{ $b: dang.$b, $o: 3 }, 1],
+    ]) {
+      const a = mrt.addr(p, size) >>> 0;
+      for (const mask of [1, 3, 7, 15]) {
+        assert.equal(mrt.ptr_align_mask(p, size, mask), a & mask);
+      }
+    }
+    assert.equal(mrt.addr(boxedSlot, 8), mrt.addr(boxedObj, 8));
+    mrt.dealloc(heap, 32, 4);
+  }
 });

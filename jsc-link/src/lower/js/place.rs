@@ -1164,7 +1164,10 @@ impl<'a> JsCx<'a> {
                 }
                 Ok(vec![jsast::assign_stmt(target, value)])
             }
-            JsPlace::Deref(target) => self.write_indirect(ty, target, value),
+            JsPlace::Deref(target) => match target {
+                Expr::Index(..) => self.overwrite_indirect(ty, target, value),
+                _ => self.write_indirect(ty, target, value),
+            },
             JsPlace::Slot {
                 pointer,
                 byte_access: SlotByteAccess::Unsigned | SlotByteAccess::Signed,
@@ -1247,11 +1250,7 @@ impl<'a> JsCx<'a> {
                 if let Some(TypeKind::Array { element, .. }) = value::kind(self.table, ty) {
                     if self.table.is_indirect(*element) {
                         args.push(Expr::Bool(true));
-                        let heap = self.heap();
-                        if heap.typed_heap_enabled
-                            && !heap.non_rc_raw_alloc_reachable
-                            && !heap.needs_box_tracking(self.table, *element)
-                        {
+                        if self.can_direct_plain_store(*element) {
                             args.push(Expr::Bool(true));
                         }
                     }

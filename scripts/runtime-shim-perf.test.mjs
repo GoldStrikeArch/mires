@@ -30,9 +30,9 @@ test('heap block MRU cache preserves alloc, unscale, realloc, dealloc and use-af
   const rt = runtime();
   const a = rt.alloc(16, 4);
   const b = rt.alloc(32, 4);
-  // JSArray backing must remain pure with zero extra own properties or symbols.
-  assert.deepEqual(Object.getOwnPropertySymbols(a.$b), []);
-  assert.deepEqual(Object.getOwnPropertySymbols(b.$b), []);
+  // JSArray backing carries only the internal `_blk` symbol and zero own enumerable keys.
+  assert.deepEqual(Object.getOwnPropertySymbols(a.$b), [rt._blk]);
+  assert.deepEqual(Object.getOwnPropertySymbols(b.$b), [rt._blk]);
   assert.equal(Object.keys(a.$b).length, 0);
 
   const ua = rt.unscale(a, 4);

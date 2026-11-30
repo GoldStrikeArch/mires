@@ -2597,8 +2597,6 @@ impl Int {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
-
     use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::OriginId;
@@ -2712,18 +2710,13 @@ mod tests {
 
         let heap = HeapPlan {
             typed_heap_enabled: true,
-            native_string_enabled: false,
             native_vec_enabled: true,
             raw_alloc_reachable: false,
             non_rc_raw_alloc_reachable: false,
             any_boxed: false,
-            boxed_defs: BTreeSet::new(),
-            boxed_non_adt_keys: BTreeSet::new(),
             all_non_adt_boxed: false,
             all_adts_boxed: false,
-            smi_u32_fields: BTreeSet::new(),
-            packed_arr_vec_types: BTreeSet::new(),
-            fat_str: false,
+            ..HeapPlan::default()
         };
 
         let lower = |func: &Func| -> String {

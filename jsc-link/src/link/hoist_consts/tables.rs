@@ -9,6 +9,21 @@ use crate::jsast::{self, walk_expr, walk_stmt, Expr, Stmt, UnOp, Visit, VisitMut
 use super::exclusions::ProgramExclusions;
 use super::LoweredRow;
 
+/// Immutable module-level `ItemKind::Const` environment for a single function body, tracking
+/// names shadowed by local bindings inside the function so shadowed locals are never treated as
+/// module-level constants.
+#[derive(Clone, Copy)]
+pub(super) struct ConstEnv<'a> {
+    pub(super) const_items: &'a BTreeSet<String>,
+    pub(super) shadowed: &'a BTreeSet<String>,
+}
+
+impl ConstEnv<'_> {
+    pub(super) fn is_const(&self, name: &str) -> bool {
+        self.const_items.contains(name) && !self.shadowed.contains(name)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ReadOnlyKind {
     ScalarTable { min_len: usize },
@@ -20,13 +35,15 @@ impl ReadOnlyKind {
     /// Checks whether `rhs` is a valid constant initializer for this kind.
     /// Returns `Some(nested_elems)` on match (`true` for nested aggregate elements,
     /// `false` for flat scalar elements).
-    fn match_init(self, rhs: &Expr, allow_bigint: bool) -> Option<bool> {
+    fn match_init(self, rhs: &Expr, allow_bigint: bool, const_env: &ConstEnv<'_>) -> Option<bool> {
         match self {
             Self::ScalarTable { min_len } => {
                 is_scalar_array_lit(rhs, min_len, allow_bigint).then_some(false)
             }
-            Self::NestedArray => is_nested_scalar_array_lit(rhs, 8, allow_bigint).then_some(true),
-            Self::ConstSlice => is_pure_const_slice_lit(rhs, allow_bigint),
+            Self::NestedArray => {
+                is_nested_const_array_lit(rhs, 8, allow_bigint, const_env).then_some(true)
+            }
+            Self::ConstSlice => is_pure_const_slice_lit(rhs, allow_bigint, const_env),
         }
     }
 }
@@ -58,39 +75,83 @@ pub(super) fn is_scalar_array_lit(expr: &Expr, min_len: usize, allow_bigint: boo
             .all(|elem| is_pure_scalar_lit(elem, allow_bigint))
 }
 
-fn is_flat_scalar_aggregate(expr: &Expr, allow_bigint: bool) -> bool {
+fn is_pure_const_elem(
+    expr: &Expr,
+    allow_bigint: bool,
+    const_env: &ConstEnv<'_>,
+    depth: u8,
+) -> bool {
+    if is_pure_scalar_lit(expr, allow_bigint) {
+        return true;
+    }
+    if let Expr::Ident(name) = expr {
+        return const_env.is_const(name);
+    }
+    if depth >= 3 {
+        return false;
+    }
     match expr {
         Expr::Array(elems) => {
             !elems.is_empty()
                 && elems.len() <= 16
                 && elems
                     .iter()
-                    .all(|elem| is_pure_scalar_lit(elem, allow_bigint))
+                    .all(|elem| is_pure_const_elem(elem, allow_bigint, const_env, depth + 1))
         }
         Expr::Object(entries) => {
             !entries.is_empty()
                 && entries.len() <= 16
                 && entries
                     .iter()
-                    .all(|(_, v)| is_pure_scalar_lit(v, allow_bigint))
+                    .all(|(_, v)| is_pure_const_elem(v, allow_bigint, const_env, depth + 1))
         }
         _ => false,
     }
 }
 
-fn is_nested_scalar_array_lit(expr: &Expr, min_len: usize, allow_bigint: bool) -> bool {
+fn is_pure_const_aggregate(expr: &Expr, allow_bigint: bool, const_env: &ConstEnv<'_>) -> bool {
+    match expr {
+        Expr::Array(elems) => {
+            !elems.is_empty()
+                && elems.len() <= 16
+                && elems
+                    .iter()
+                    .all(|elem| is_pure_const_elem(elem, allow_bigint, const_env, 1))
+        }
+        Expr::Object(entries) => {
+            !entries.is_empty()
+                && entries.len() <= 16
+                && entries
+                    .iter()
+                    .all(|(_, v)| is_pure_const_elem(v, allow_bigint, const_env, 1))
+        }
+        _ => false,
+    }
+}
+
+fn is_nested_const_array_lit(
+    expr: &Expr,
+    min_len: usize,
+    allow_bigint: bool,
+    const_env: &ConstEnv<'_>,
+) -> bool {
     let Expr::Array(elems) = expr else {
         return false;
     };
     elems.len() >= min_len
         && elems
             .iter()
-            .all(|elem| is_flat_scalar_aggregate(elem, allow_bigint))
+            .all(|elem| is_pure_const_aggregate(elem, allow_bigint, const_env))
 }
 
 /// Matches a constant slice literal `{ buf: [...], off: 0, len: N }` (`N >= 4`) whose backing
-/// array holds either pure scalars or flat pure-scalar tuples/objects (e.g. Keccak's `IOTA`).
-fn is_pure_const_slice_lit(expr: &Expr, allow_bigint: bool) -> Option<bool> {
+/// array holds either pure scalars or pure constant tuples/objects up to depth 3 (e.g. Keccak's
+/// `IOTA` or tables referencing immutable `ItemKind::Const` items).
+fn is_pure_const_slice_lit(
+    expr: &Expr,
+    allow_bigint: bool,
+    const_env: &ConstEnv<'_>,
+) -> Option<bool> {
     let Expr::Object(entries) = expr else {
         return None;
     };
@@ -120,12 +181,69 @@ fn is_pure_const_slice_lit(expr: &Expr, allow_bigint: bool) -> Option<bool> {
         Some(false)
     } else if elems
         .iter()
-        .all(|elem| is_flat_scalar_aggregate(elem, allow_bigint))
+        .all(|elem| is_pure_const_aggregate(elem, allow_bigint, const_env))
     {
         Some(true)
     } else {
         None
     }
+}
+
+/// Collects every identifier lexically bound anywhere inside a function (`fn_name`, parameters,
+/// `let`/`const` declarations, `catch` bindings, nested function names/params, and arrow params)
+/// so module-level `ItemKind::Const` items shadowed by local bindings are never treated as
+/// constant globals.
+pub(super) fn collect_bound_idents(
+    fn_name: &str,
+    params: &[String],
+    body: &[Stmt],
+) -> BTreeSet<String> {
+    struct V {
+        out: BTreeSet<String>,
+    }
+    impl Visit for V {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            match s {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                    self.out.insert(n.clone());
+                }
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.out.insert(n.clone());
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.out.insert(binding.clone());
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.out.insert(name.clone());
+                    for p in params {
+                        self.out.insert(p.clone());
+                    }
+                }
+                _ => {}
+            }
+            walk_stmt(self, s);
+        }
+
+        fn visit_expr(&mut self, e: &Expr) {
+            if let Expr::Arrow(params, _) = e {
+                for p in params {
+                    self.out.insert(p.clone());
+                }
+            }
+            walk_expr(self, e);
+        }
+    }
+    let mut v = V {
+        out: BTreeSet::new(),
+    };
+    v.out.insert(fn_name.to_owned());
+    for p in params {
+        v.out.insert(p.clone());
+    }
+    v.visit_stmts(body);
+    v.out
 }
 
 /// Collects `let` bindings declared in `stmts` (recursing through nested control-flow statements
@@ -163,43 +281,64 @@ pub(super) fn collect_declared_locals(
     V { params, out }.visit_stmts(stmts);
 }
 
-fn is_ptr_eq_callee(expr: &Expr) -> bool {
+fn is_ptr_eq_callee(expr: &Expr, shadowed: &BTreeSet<String>) -> bool {
     match expr {
         Expr::Member(ns, method) => {
-            matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt") && method == "ptr_eq"
+            matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt" && !shadowed.contains(id))
+                && method == "ptr_eq"
         }
-        Expr::Ident(id) => id == "$rt_ptr_eq",
+        Expr::Ident(id) => id == "$rt_ptr_eq" && !shadowed.contains(id),
         _ => false,
     }
 }
 
-fn is_derived_slice_expr(expr: &Expr, slice_aliases: &BTreeSet<String>) -> bool {
+fn is_compare_bytes_callee(expr: &Expr, shadowed: &BTreeSet<String>) -> bool {
+    match expr {
+        Expr::Member(ns, method) => {
+            matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt" && !shadowed.contains(id))
+                && method == "compare_bytes"
+        }
+        Expr::Ident(id) => id == "$rt_compare_bytes" && !shadowed.contains(id),
+        _ => false,
+    }
+}
+
+fn is_derived_slice_expr(
+    expr: &Expr,
+    local: &str,
+    kind: ReadOnlyKind,
+    slice_aliases: &BTreeSet<String>,
+) -> bool {
     match expr {
         Expr::Ident(name) => slice_aliases.contains(name),
         Expr::Object(entries) if entries.len() == 2 || entries.len() == 3 => {
-            let has_buf = entries.iter().any(|(k, v)| {
-                k == rcgjs_object::ptr::BUF
-                    && matches!(
+            let mut buf_count = 0usize;
+            for (k, v) in entries {
+                if k == rcgjs_object::ptr::BUF {
+                    buf_count += 1;
+                    let ok = matches!(
                         v,
                         Expr::Member(base, prop)
                             if prop == rcgjs_object::ptr::BUF
                                 && matches!(base.as_ref(), Expr::Ident(n) if slice_aliases.contains(n))
-                    )
-            });
-            let keys_ok = entries.iter().all(|(k, _)| {
-                matches!(
-                    k.as_str(),
-                    rcgjs_object::ptr::BUF | rcgjs_object::ptr::OFF | rcgjs_object::ptr::LEN
-                )
-            });
-            has_buf && keys_ok
+                    ) || (matches!(kind, ReadOnlyKind::NestedArray)
+                        && matches!(v, Expr::Ident(n) if n == local));
+                    if !ok {
+                        return false;
+                    }
+                } else if !matches!(k.as_str(), rcgjs_object::ptr::OFF | rcgjs_object::ptr::LEN) {
+                    return false;
+                }
+            }
+            buf_count == 1
         }
         _ => false,
     }
 }
 
 /// If `expr` is a direct element read of the underlying buffer (`local[idx]` for
-/// `ScalarTable`/`NestedArray`, or `<slice_alias>.buf[idx]` for `ConstSlice`), returns `idx`.
+/// `ScalarTable`/`NestedArray`, or `<slice_alias>.buf[idx]` for `ConstSlice`/`NestedArray`),
+/// returns `idx`.
 fn elem_read_index<'a>(
     kind: ReadOnlyKind,
     expr: &'a Expr,
@@ -209,18 +348,290 @@ fn elem_read_index<'a>(
     let Expr::Index(obj, idx) = expr else {
         return None;
     };
+    let matches_slice_buf = matches!(
+        obj.as_ref(),
+        Expr::Member(base, prop)
+            if prop == rcgjs_object::ptr::BUF
+                && matches!(base.as_ref(), Expr::Ident(n) if slice_aliases.contains(n))
+    );
     let matches_base = match kind {
-        ReadOnlyKind::ScalarTable { .. } | ReadOnlyKind::NestedArray => {
-            matches!(obj.as_ref(), Expr::Ident(o) if o == local)
+        ReadOnlyKind::ScalarTable { .. } => matches!(obj.as_ref(), Expr::Ident(o) if o == local),
+        ReadOnlyKind::NestedArray => {
+            matches!(obj.as_ref(), Expr::Ident(o) if o == local) || matches_slice_buf
         }
-        ReadOnlyKind::ConstSlice => matches!(
-            obj.as_ref(),
-            Expr::Member(base, prop)
-                if prop == rcgjs_object::ptr::BUF
-                    && matches!(base.as_ref(), Expr::Ident(n) if slice_aliases.contains(n))
-        ),
+        ReadOnlyKind::ConstSlice => matches_slice_buf,
     };
     matches_base.then_some(idx.as_ref())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ProjStep {
+    Index(Option<usize>),
+    NonIntIndex,
+    Prop(String),
+}
+
+fn index_step(idx: &Expr) -> ProjStep {
+    if let Some(v) = exact_int_lit(idx) {
+        if let Ok(u) = usize::try_from(v) {
+            return ProjStep::Index(Some(u));
+        }
+    }
+    if matches!(idx, Expr::Str(_)) {
+        return ProjStep::NonIntIndex;
+    }
+    ProjStep::Index(None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathKind {
+    /// Every reachable value is an immutable leaf (pure scalar literal, module `ItemKind::Const`
+    /// ident, array `.length`, or out-of-bounds `undefined`).
+    Leaf,
+    /// Reached an immutable leaf BEFORE consuming all projection steps (e.g. `t[i][1].length`
+    /// or `m.$b[j]` where `m.$b` is a module `const`). Valid in non-LHS position by descending
+    /// into the prefix; rejected on LHS.
+    PastLeaf,
+    /// At least one reachable value is a freshly-allocated `Expr::Array` or `Expr::Object`
+    /// literal inside the hoisted table (and none is `Invalid` or `PastLeaf`).
+    Container,
+    /// Accesses a non-own/unsupported property (e.g. `.push` on array, missing object key,
+    /// string index on array, dynamic index on object).
+    Invalid,
+}
+
+impl PathKind {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Invalid, _)
+            | (_, Self::Invalid)
+            | (Self::Container, Self::PastLeaf)
+            | (Self::PastLeaf, Self::Container) => Self::Invalid,
+            (Self::Container, _) | (_, Self::Container) => Self::Container,
+            (Self::PastLeaf, _) | (_, Self::PastLeaf) => Self::PastLeaf,
+            (Self::Leaf, Self::Leaf) => Self::Leaf,
+        }
+    }
+}
+
+fn table_elements(kind: ReadOnlyKind, init_expr: &Expr) -> Option<&[Expr]> {
+    match kind {
+        ReadOnlyKind::ScalarTable { .. } | ReadOnlyKind::NestedArray => match init_expr {
+            Expr::Array(elems) => Some(elems.as_slice()),
+            _ => None,
+        },
+        ReadOnlyKind::ConstSlice => match init_expr {
+            Expr::Object(entries) => entries.iter().find_map(|(k, v)| {
+                if k == rcgjs_object::ptr::BUF {
+                    match v {
+                        Expr::Array(elems) => Some(elems.as_slice()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        },
+    }
+}
+
+fn is_leaf_value(node: &Expr, allow_bigint: bool, const_env: &ConstEnv<'_>) -> bool {
+    is_pure_scalar_lit(node, allow_bigint)
+        || matches!(node, Expr::Ident(name) if const_env.is_const(name))
+}
+
+fn classify_node(
+    node: &Expr,
+    steps: &[ProjStep],
+    allow_bigint: bool,
+    const_env: &ConstEnv<'_>,
+) -> PathKind {
+    if steps.is_empty() {
+        if is_leaf_value(node, allow_bigint, const_env) {
+            return PathKind::Leaf;
+        }
+        return if matches!(node, Expr::Array(_) | Expr::Object(_)) {
+            PathKind::Container
+        } else {
+            PathKind::Invalid
+        };
+    }
+    if is_leaf_value(node, allow_bigint, const_env) {
+        return PathKind::PastLeaf;
+    }
+    let (first, rest) = (&steps[0], &steps[1..]);
+    match (node, first) {
+        (Expr::Array(children), ProjStep::Index(Some(k))) => match children.get(*k) {
+            Some(child) => classify_node(child, rest, allow_bigint, const_env),
+            None => {
+                if rest.is_empty() {
+                    PathKind::Leaf
+                } else {
+                    PathKind::PastLeaf
+                }
+            }
+        },
+        (Expr::Array(children), ProjStep::Index(None)) => {
+            let mut acc: Option<PathKind> = None;
+            for child in children {
+                let k = classify_node(child, rest, allow_bigint, const_env);
+                let combined = match acc {
+                    None => k,
+                    Some(prev) => prev.combine(k),
+                };
+                if combined == PathKind::Invalid {
+                    return PathKind::Invalid;
+                }
+                acc = Some(combined);
+            }
+            acc.unwrap_or(PathKind::Leaf)
+        }
+        (Expr::Array(_), ProjStep::Prop(prop)) if prop == "length" => {
+            if rest.is_empty() {
+                PathKind::Leaf
+            } else {
+                PathKind::PastLeaf
+            }
+        }
+        (Expr::Object(entries), ProjStep::Prop(prop)) => {
+            match entries.iter().rev().find(|(k, _)| k == prop) {
+                Some((_, val)) => classify_node(val, rest, allow_bigint, const_env),
+                None => PathKind::Invalid,
+            }
+        }
+        _ => PathKind::Invalid,
+    }
+}
+
+type ContainerAliases = BTreeMap<String, BTreeSet<Vec<ProjStep>>>;
+
+enum ProjRoot<'a> {
+    TableElem,
+    ContainerAlias(&'a str),
+}
+
+struct ProjChain<'a> {
+    root: ProjRoot<'a>,
+    steps: Vec<ProjStep>,
+    idx_exprs: Vec<&'a Expr>,
+}
+
+fn extract_proj_chain<'a>(
+    kind: ReadOnlyKind,
+    expr: &'a Expr,
+    local: &str,
+    slice_aliases: &BTreeSet<String>,
+    container_aliases: &ContainerAliases,
+) -> Option<ProjChain<'a>> {
+    let mut steps = Vec::new();
+    let mut idx_exprs = Vec::new();
+    let mut cur = expr;
+    loop {
+        if let Some(outer_idx) = elem_read_index(kind, cur, local, slice_aliases) {
+            steps.reverse();
+            idx_exprs.push(outer_idx);
+            return Some(ProjChain {
+                root: ProjRoot::TableElem,
+                steps,
+                idx_exprs,
+            });
+        }
+        if let Expr::Ident(name) = cur {
+            if container_aliases.contains_key(name) {
+                steps.reverse();
+                return Some(ProjChain {
+                    root: ProjRoot::ContainerAlias(name.as_str()),
+                    steps,
+                    idx_exprs,
+                });
+            }
+            return None;
+        }
+        match cur {
+            Expr::Member(obj, prop) => {
+                steps.push(ProjStep::Prop(prop.clone()));
+                cur = obj;
+            }
+            Expr::Index(obj, idx) => {
+                steps.push(index_step(idx));
+                idx_exprs.push(idx.as_ref());
+                cur = obj;
+            }
+            _ => return None,
+        }
+    }
+}
+
+struct PathClassifier<'a> {
+    elems: &'a [Expr],
+    allow_bigint: bool,
+    const_env: ConstEnv<'a>,
+    cache: BTreeMap<Vec<ProjStep>, PathKind>,
+}
+
+impl<'a> PathClassifier<'a> {
+    fn new(elems: &'a [Expr], allow_bigint: bool, const_env: ConstEnv<'a>) -> Self {
+        Self {
+            elems,
+            allow_bigint,
+            const_env,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    fn classify_steps(&mut self, steps: &[ProjStep]) -> PathKind {
+        if let Some(&cached) = self.cache.get(steps) {
+            return cached;
+        }
+        let mut acc: Option<PathKind> = None;
+        for elem in self.elems {
+            let k = classify_node(elem, steps, self.allow_bigint, &self.const_env);
+            let combined = match acc {
+                None => k,
+                Some(prev) => prev.combine(k),
+            };
+            if combined == PathKind::Invalid {
+                self.cache.insert(steps.to_vec(), PathKind::Invalid);
+                return PathKind::Invalid;
+            }
+            acc = Some(combined);
+        }
+        let result = acc.unwrap_or(PathKind::Leaf);
+        self.cache.insert(steps.to_vec(), result);
+        result
+    }
+
+    fn classify_chain(
+        &mut self,
+        chain: &ProjChain<'_>,
+        container_aliases: &ContainerAliases,
+    ) -> PathKind {
+        match chain.root {
+            ProjRoot::TableElem => self.classify_steps(&chain.steps),
+            ProjRoot::ContainerAlias(alias) => {
+                let Some(base_paths) = container_aliases.get(alias) else {
+                    return PathKind::Invalid;
+                };
+                let mut acc: Option<PathKind> = None;
+                for base in base_paths {
+                    let mut full = Vec::with_capacity(base.len() + chain.steps.len());
+                    full.extend(base.iter().cloned());
+                    full.extend(chain.steps.iter().cloned());
+                    let k = self.classify_steps(&full);
+                    let combined = match acc {
+                        None => k,
+                        Some(prev) => prev.combine(k),
+                    };
+                    if combined == PathKind::Invalid {
+                        return PathKind::Invalid;
+                    }
+                    acc = Some(combined);
+                }
+                acc.unwrap_or(PathKind::Invalid)
+            }
+        }
+    }
 }
 
 /// Pass A: Finds the single declaration and constant initializer of `local` for `kind`,
@@ -229,6 +640,7 @@ struct LocalInitScan<'a> {
     local: &'a str,
     kind: ReadOnlyKind,
     allow_bigint: bool,
+    const_env: &'a ConstEnv<'a>,
     decl_count: usize,
     found_init: Option<(Expr, bool)>,
     bad: bool,
@@ -236,7 +648,7 @@ struct LocalInitScan<'a> {
 
 impl LocalInitScan<'_> {
     fn check_init_rhs(&mut self, rhs: &Expr) {
-        let Some(nested) = self.kind.match_init(rhs, self.allow_bigint) else {
+        let Some(nested) = self.kind.match_init(rhs, self.allow_bigint, self.const_env) else {
             self.bad = true;
             return;
         };
@@ -335,48 +747,93 @@ impl Visit for LocalInitScan<'_> {
     }
 }
 
-/// Pass B: Collects derived slice aliases (for `ConstSlice`) and element aliases
-/// (for `NestedArray` and nested `ConstSlice`).
+/// Pass B: Collects derived slice aliases (for `ConstSlice`/`NestedArray`) and nested container
+/// aliases (at any depth up to 3 inside `NestedArray` or nested `ConstSlice`).
 fn collect_read_only_aliases(
     body: &[Stmt],
     local: &str,
     kind: ReadOnlyKind,
     nested_elems: bool,
-) -> (BTreeSet<String>, BTreeSet<String>) {
+    classifier: &mut PathClassifier<'_>,
+) -> (BTreeSet<String>, ContainerAliases) {
     if matches!(kind, ReadOnlyKind::ScalarTable { .. }) {
-        return (BTreeSet::new(), BTreeSet::new());
+        return (BTreeSet::new(), BTreeMap::new());
     }
 
-    struct AliasPass<'a> {
+    struct AliasPass<'a, 'c> {
         kind: ReadOnlyKind,
         local: &'a str,
         slice_aliases: &'a mut BTreeSet<String>,
-        elem_aliases: &'a mut BTreeSet<String>,
+        container_aliases: &'a mut ContainerAliases,
         nested_elems: bool,
+        classifier: &'a mut PathClassifier<'c>,
         changed: bool,
     }
-    impl AliasPass<'_> {
+    impl AliasPass<'_, '_> {
         fn record(&mut self, dst: &str, rhs: &Expr) {
-            let added = match self.kind {
-                ReadOnlyKind::NestedArray => {
-                    dst != self.local
-                        && elem_read_index(self.kind, rhs, self.local, self.slice_aliases).is_some()
-                        && self.elem_aliases.insert(dst.to_owned())
-                }
-                ReadOnlyKind::ConstSlice => {
-                    (is_derived_slice_expr(rhs, self.slice_aliases)
-                        && self.slice_aliases.insert(dst.to_owned()))
-                        || (self.nested_elems
-                            && elem_read_index(self.kind, rhs, self.local, self.slice_aliases)
-                                .is_some()
-                            && self.elem_aliases.insert(dst.to_owned()))
-                }
-                ReadOnlyKind::ScalarTable { .. } => false,
+            if dst == self.local {
+                return;
+            }
+            if !self.container_aliases.contains_key(dst)
+                && is_derived_slice_expr(rhs, self.local, self.kind, self.slice_aliases)
+            {
+                self.changed |= self.slice_aliases.insert(dst.to_owned());
+                return;
+            }
+            if !self.nested_elems || self.slice_aliases.contains(dst) {
+                return;
+            }
+            let Some(chain) = extract_proj_chain(
+                self.kind,
+                rhs,
+                self.local,
+                self.slice_aliases,
+                self.container_aliases,
+            ) else {
+                return;
             };
-            self.changed |= added;
+            if self
+                .classifier
+                .classify_chain(&chain, self.container_aliases)
+                != PathKind::Container
+            {
+                return;
+            }
+            let new_paths: Vec<Vec<ProjStep>> = match chain.root {
+                ProjRoot::TableElem => {
+                    if chain.steps.len() <= 3 {
+                        vec![chain.steps]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                ProjRoot::ContainerAlias(src) => self
+                    .container_aliases
+                    .get(src)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|base| {
+                        let len = base.len() + chain.steps.len();
+                        if len <= 3 {
+                            let mut full = Vec::with_capacity(len);
+                            full.extend(base.iter().cloned());
+                            full.extend(chain.steps.iter().cloned());
+                            Some(full)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect(),
+            };
+            if !new_paths.is_empty() {
+                let entry = self.container_aliases.entry(dst.to_owned()).or_default();
+                for path in new_paths {
+                    self.changed |= entry.insert(path);
+                }
+            }
         }
     }
-    impl Visit for AliasPass<'_> {
+    impl Visit for AliasPass<'_, '_> {
         fn visit_stmt(&mut self, s: &Stmt) {
             match s {
                 Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
@@ -412,38 +869,61 @@ fn collect_read_only_aliases(
         ReadOnlyKind::ConstSlice => BTreeSet::from([local.to_owned()]),
         _ => BTreeSet::new(),
     };
-    let mut elem_aliases = BTreeSet::new();
+    let mut container_aliases = BTreeMap::new();
     loop {
         let mut pass = AliasPass {
             kind,
             local,
             slice_aliases: &mut slice_aliases,
-            elem_aliases: &mut elem_aliases,
+            container_aliases: &mut container_aliases,
             nested_elems,
+            classifier,
             changed: false,
         };
         pass.visit_stmts(body);
-        if !pass.changed || matches!(kind, ReadOnlyKind::NestedArray) {
+        if !pass.changed {
             break;
         }
     }
-    (slice_aliases, elem_aliases)
+    (slice_aliases, container_aliases)
 }
 
 /// Pass C: Verifies that every use of `local` and its aliases across `body` is strictly read-only.
-struct ReadOnlyUseVerifier<'a> {
+struct ReadOnlyUseVerifier<'a, 'c> {
     kind: ReadOnlyKind,
     local: &'a str,
     slice_aliases: &'a BTreeSet<String>,
-    elem_aliases: &'a BTreeSet<String>,
-    nested_elems: bool,
+    container_aliases: &'a ContainerAliases,
+    classifier: &'a mut PathClassifier<'c>,
     reads: usize,
     bad: bool,
 }
 
-impl ReadOnlyUseVerifier<'_> {
+impl ReadOnlyUseVerifier<'_, '_> {
     fn is_tracked(&self, name: &str) -> bool {
-        name == self.local || self.slice_aliases.contains(name) || self.elem_aliases.contains(name)
+        name == self.local
+            || self.slice_aliases.contains(name)
+            || self.container_aliases.contains_key(name)
+    }
+
+    fn is_tracked_container_expr(&mut self, expr: &Expr) -> bool {
+        if let Expr::Ident(name) = expr {
+            return self.is_tracked(name);
+        }
+        if let Some(chain) = extract_proj_chain(
+            self.kind,
+            expr,
+            self.local,
+            self.slice_aliases,
+            self.container_aliases,
+        ) {
+            return matches!(
+                self.classifier
+                    .classify_chain(&chain, self.container_aliases),
+                PathKind::Container | PathKind::Invalid
+            );
+        }
+        false
     }
 
     fn check_derived_slice(&mut self, expr: &Expr) {
@@ -460,27 +940,74 @@ impl ReadOnlyUseVerifier<'_> {
         }
     }
 
-    /// Handles binding/assignment to `local`, a slice alias, or an element alias.
+    fn check_readonly_ptr_arg(&mut self, arg: &Expr) {
+        if let Expr::Ident(name) = arg {
+            if self.slice_aliases.contains(name) || self.container_aliases.contains_key(name) {
+                self.reads += 1;
+                return;
+            }
+        }
+        if let Some(chain) = extract_proj_chain(
+            self.kind,
+            arg,
+            self.local,
+            self.slice_aliases,
+            self.container_aliases,
+        ) {
+            if matches!(
+                self.classifier
+                    .classify_chain(&chain, self.container_aliases),
+                PathKind::Container | PathKind::Leaf
+            ) {
+                self.reads += 1;
+                for idx in chain.idx_exprs {
+                    self.expr(idx, false);
+                }
+                return;
+            }
+        }
+        self.expr(arg, false);
+    }
+
+    /// Handles binding/assignment to `local`, a slice alias, or a container alias.
     /// Returns `true` if `dst` was one of them.
     fn check_alias_write(&mut self, dst: &str, rhs: &Expr) -> bool {
         if dst == self.local {
             return true;
         }
-        if matches!(self.kind, ReadOnlyKind::ConstSlice) && self.slice_aliases.contains(dst) {
-            if is_derived_slice_expr(rhs, self.slice_aliases) {
+        if matches!(
+            self.kind,
+            ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+        ) && self.slice_aliases.contains(dst)
+        {
+            if is_derived_slice_expr(rhs, self.local, self.kind, self.slice_aliases) {
                 self.check_derived_slice(rhs);
             } else {
                 self.bad = true;
             }
             return true;
         }
-        if self.elem_aliases.contains(dst) {
-            if let Some(idx) = elem_read_index(self.kind, rhs, self.local, self.slice_aliases) {
-                self.reads += 1;
-                self.expr(idx, false);
-            } else {
-                self.bad = true;
+        if self.container_aliases.contains_key(dst) {
+            if let Some(chain) = extract_proj_chain(
+                self.kind,
+                rhs,
+                self.local,
+                self.slice_aliases,
+                self.container_aliases,
+            ) {
+                if self
+                    .classifier
+                    .classify_chain(&chain, self.container_aliases)
+                    == PathKind::Container
+                {
+                    self.reads += 1;
+                    for idx in chain.idx_exprs {
+                        self.expr(idx, false);
+                    }
+                    return true;
+                }
             }
+            self.bad = true;
             return true;
         }
         false
@@ -507,55 +1034,83 @@ impl ReadOnlyUseVerifier<'_> {
                 }
             }
             Expr::Index(obj, idx) => {
-                if let Some(elem_idx) =
-                    elem_read_index(self.kind, e, self.local, self.slice_aliases)
-                {
-                    if is_lhs || self.nested_elems {
-                        self.bad = true;
-                        return;
-                    }
-                    self.reads += 1;
-                    self.expr(elem_idx, false);
-                    return;
-                }
-                if matches!(obj.as_ref(), Expr::Ident(n) if self.elem_aliases.contains(n)) {
+                if let Some(chain) = extract_proj_chain(
+                    self.kind,
+                    e,
+                    self.local,
+                    self.slice_aliases,
+                    self.container_aliases,
+                ) {
                     if is_lhs {
                         self.bad = true;
                         return;
                     }
-                    self.reads += 1;
-                    self.expr(idx, false);
-                    return;
-                }
-                if !matches!(self.kind, ReadOnlyKind::ScalarTable { .. }) {
-                    if let Some(outer_idx) =
-                        elem_read_index(self.kind, obj, self.local, self.slice_aliases)
+                    match self
+                        .classifier
+                        .classify_chain(&chain, self.container_aliases)
                     {
-                        if is_lhs {
+                        PathKind::Leaf => {
+                            self.reads += 1;
+                            for idx_expr in chain.idx_exprs {
+                                self.expr(idx_expr, false);
+                            }
+                            return;
+                        }
+                        PathKind::PastLeaf => {}
+                        PathKind::Container | PathKind::Invalid => {
                             self.bad = true;
                             return;
                         }
-                        self.reads += 1;
-                        self.expr(outer_idx, false);
-                        self.expr(idx, false);
-                        return;
                     }
                 }
                 self.expr(obj, false);
                 self.expr(idx, false);
             }
             Expr::Member(obj, prop) => {
+                if let Some(chain) = extract_proj_chain(
+                    self.kind,
+                    e,
+                    self.local,
+                    self.slice_aliases,
+                    self.container_aliases,
+                ) {
+                    if is_lhs {
+                        self.bad = true;
+                        return;
+                    }
+                    match self
+                        .classifier
+                        .classify_chain(&chain, self.container_aliases)
+                    {
+                        PathKind::Leaf => {
+                            self.reads += 1;
+                            for idx_expr in chain.idx_exprs {
+                                self.expr(idx_expr, false);
+                            }
+                            return;
+                        }
+                        PathKind::PastLeaf => {}
+                        PathKind::Container | PathKind::Invalid => {
+                            self.bad = true;
+                            return;
+                        }
+                    }
+                }
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if matches!(self.kind, ReadOnlyKind::ScalarTable { .. })
-                        && !is_lhs
+                    if matches!(
+                        self.kind,
+                        ReadOnlyKind::ScalarTable { .. } | ReadOnlyKind::NestedArray
+                    ) && !is_lhs
                         && prop == "length"
                         && name == self.local
                     {
                         self.reads += 1;
                         return;
                     }
-                    if matches!(self.kind, ReadOnlyKind::ConstSlice)
-                        && self.slice_aliases.contains(name)
+                    if matches!(
+                        self.kind,
+                        ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                    ) && self.slice_aliases.contains(name)
                     {
                         if !is_lhs
                             && matches!(
@@ -569,33 +1124,14 @@ impl ReadOnlyUseVerifier<'_> {
                         self.bad = true;
                         return;
                     }
-                    if self.elem_aliases.contains(name) {
-                        if !is_lhs {
-                            self.reads += 1;
-                            return;
-                        }
-                        self.bad = true;
-                        return;
-                    }
-                }
-                if matches!(self.kind, ReadOnlyKind::NestedArray) {
-                    if let Some(inner_idx) =
-                        elem_read_index(self.kind, obj, self.local, self.slice_aliases)
-                    {
-                        if is_lhs {
-                            self.bad = true;
-                            return;
-                        }
-                        self.reads += 1;
-                        self.expr(inner_idx, false);
-                        return;
-                    }
                 }
                 self.expr(obj, false);
             }
             Expr::Call(callee, args)
-                if matches!(self.kind, ReadOnlyKind::ConstSlice)
-                    && is_ptr_eq_callee(callee)
+                if matches!(
+                    self.kind,
+                    ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                ) && is_ptr_eq_callee(callee, self.classifier.const_env.shadowed)
                     && args.len() == 2 =>
             {
                 for a in args {
@@ -604,6 +1140,30 @@ impl ReadOnlyUseVerifier<'_> {
                     } else {
                         self.expr(a, false);
                     }
+                }
+            }
+            Expr::Call(callee, args)
+                if matches!(
+                    self.kind,
+                    ReadOnlyKind::ConstSlice | ReadOnlyKind::NestedArray
+                ) && is_compare_bytes_callee(callee, self.classifier.const_env.shadowed)
+                    && args.len() == 3 =>
+            {
+                for a in &args[..2] {
+                    self.check_readonly_ptr_arg(a);
+                }
+                self.expr(&args[2], false);
+            }
+            Expr::Call(callee, args) => {
+                if let Expr::Member(recv, _) | Expr::Index(recv, _) = callee.as_ref() {
+                    if self.is_tracked_container_expr(recv) {
+                        self.bad = true;
+                        return;
+                    }
+                }
+                self.expr(callee, false);
+                for a in args {
+                    self.expr(a, false);
                 }
             }
             Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
@@ -623,7 +1183,7 @@ impl ReadOnlyUseVerifier<'_> {
     }
 }
 
-impl Visit for ReadOnlyUseVerifier<'_> {
+impl Visit for ReadOnlyUseVerifier<'_, '_> {
     fn visit_stmt(&mut self, s: &Stmt) {
         if self.bad {
             return;
@@ -704,11 +1264,13 @@ pub(super) fn find_read_only_local_init(
     local: &str,
     allow_bigint: bool,
     kind: ReadOnlyKind,
+    const_env: &ConstEnv<'_>,
 ) -> Option<Expr> {
     let mut scan = LocalInitScan {
         local,
         kind,
         allow_bigint,
+        const_env,
         decl_count: 0,
         found_init: None,
         bad: false,
@@ -718,15 +1280,18 @@ pub(super) fn find_read_only_local_init(
         return None;
     }
     let (init_expr, nested_elems) = scan.found_init?;
+    let elems = table_elements(kind, &init_expr)?;
+    let mut classifier = PathClassifier::new(elems, allow_bigint, *const_env);
 
-    let (slice_aliases, elem_aliases) = collect_read_only_aliases(body, local, kind, nested_elems);
+    let (slice_aliases, container_aliases) =
+        collect_read_only_aliases(body, local, kind, nested_elems, &mut classifier);
 
     let mut verify = ReadOnlyUseVerifier {
         kind,
         local,
         slice_aliases: &slice_aliases,
-        elem_aliases: &elem_aliases,
-        nested_elems,
+        container_aliases: &container_aliases,
+        classifier: &mut classifier,
         reads: 0,
         bad: false,
     };
@@ -738,10 +1303,12 @@ pub(super) fn strip_hoisted_table_stmts(
     stmts: &mut Vec<Stmt>,
     hoisted: &BTreeSet<String>,
     min_len: usize,
+    const_env: &ConstEnv<'_>,
 ) {
     struct Stripper<'a> {
         hoisted: &'a BTreeSet<String>,
         min_len: usize,
+        const_env: &'a ConstEnv<'a>,
     }
     impl Stripper<'_> {
         fn is_hoisted_init_assign(&self, expr: &Expr) -> bool {
@@ -750,8 +1317,8 @@ pub(super) fn strip_hoisted_table_stmts(
                 Expr::Assign(lhs, rhs)
                     if matches!(lhs.as_ref(), Expr::Ident(n) if self.hoisted.contains(n))
                         && (is_scalar_array_lit(rhs, self.min_len, true)
-                            || is_nested_scalar_array_lit(rhs, 8, true)
-                            || is_pure_const_slice_lit(rhs, true).is_some())
+                            || is_nested_const_array_lit(rhs, 8, true, self.const_env)
+                            || is_pure_const_slice_lit(rhs, true, self.const_env).is_some())
             )
         }
 
@@ -796,7 +1363,12 @@ pub(super) fn strip_hoisted_table_stmts(
         }
     }
 
-    Stripper { hoisted, min_len }.visit_block_mut(stmts);
+    Stripper {
+        hoisted,
+        min_len,
+        const_env,
+    }
+    .visit_block_mut(stmts);
 }
 
 pub(super) fn replace_ident_in_stmts(stmts: &mut [Stmt], from: &str, to: &str) {

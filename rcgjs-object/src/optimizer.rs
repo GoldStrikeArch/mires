@@ -429,9 +429,10 @@ fn select_switch(disc: &Expr, cases: &[SwitchCase]) -> Option<Stmt> {
             return switch_body(case);
         }
     }
-    default
-        .and_then(switch_body)
-        .or_else(|| Some(Stmt::Block(Vec::new())))
+    match default {
+        Some(case) => switch_body(case),
+        None => Some(Stmt::Block(Vec::new())),
+    }
 }
 
 fn is_case_scope_declaration(stmt: &Stmt) -> bool {
@@ -439,6 +440,42 @@ fn is_case_scope_declaration(stmt: &Stmt) -> bool {
         stmt,
         Stmt::Let(..) | Stmt::Lets(..) | Stmt::Const(..) | Stmt::FunctionDecl { .. }
     )
+}
+
+fn has_unlabeled_switch_break(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Break(None) => return true,
+            Stmt::If(_, then_b, else_b) => {
+                if has_unlabeled_switch_break(then_b)
+                    || else_b
+                        .as_ref()
+                        .is_some_and(|b| has_unlabeled_switch_break(b))
+                {
+                    return true;
+                }
+            }
+            Stmt::Block(inner) => {
+                if has_unlabeled_switch_break(inner) {
+                    return true;
+                }
+            }
+            Stmt::Labeled(_, inner) => {
+                if has_unlabeled_switch_break(std::slice::from_ref(inner.as_ref())) {
+                    return true;
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                if has_unlabeled_switch_break(body) || has_unlabeled_switch_break(handler) {
+                    return true;
+                }
+            }
+            // Inner loops and switches capture their own unlabeled `break`.
+            Stmt::LoopForever(..) | Stmt::While(..) | Stmt::Switch(..) => {}
+            _ => {}
+        }
+    }
+    false
 }
 
 fn switch_body(case: &SwitchCase) -> Option<Stmt> {
@@ -449,6 +486,9 @@ fn switch_body(case: &SwitchCase) -> Option<Stmt> {
     let mut body = case.body.clone();
     if matches!(body.last(), Some(Stmt::Break(None))) {
         body.pop();
+    }
+    if has_unlabeled_switch_break(&body) {
+        return None;
     }
     Some(Stmt::Block(body))
 }
@@ -813,6 +853,60 @@ mod tests {
         )]);
         assert!(
             jsast::stmt_to_string(&analyze(fallthrough, OptimizerMode::On).decl).contains("switch")
+        );
+
+        let interior_break = function(vec![jsast::switch(
+            jsast::num(1),
+            vec![jsast::case(
+                vec![jsast::num(1)],
+                vec![
+                    jsast::if_(
+                        jsast::id("ok"),
+                        vec![
+                            jsast::expr_stmt(jsast::call(jsast::id("done"), vec![])),
+                            Stmt::Break(None),
+                        ],
+                    ),
+                    Stmt::Throw(jsast::call(jsast::id("fail"), vec![])),
+                ],
+            )],
+        )]);
+        let interior_text = jsast::stmt_to_string(&analyze(interior_break, OptimizerMode::On).decl);
+        assert!(
+            interior_text.contains("switch"),
+            "must not unwrap switch case with interior unlabeled break:\n{interior_text}"
+        );
+
+        let default_interior_break = function(vec![jsast::switch(
+            jsast::num(9),
+            vec![
+                jsast::case(
+                    vec![jsast::num(1)],
+                    vec![
+                        jsast::expr_stmt(jsast::call(jsast::id("one"), vec![])),
+                        Stmt::Break(None),
+                    ],
+                ),
+                jsast::case(
+                    vec![],
+                    vec![
+                        jsast::if_(
+                            jsast::id("ok"),
+                            vec![
+                                jsast::expr_stmt(jsast::call(jsast::id("fallback"), vec![])),
+                                Stmt::Break(None),
+                            ],
+                        ),
+                        Stmt::Throw(jsast::call(jsast::id("fail"), vec![])),
+                    ],
+                ),
+            ],
+        )]);
+        let default_text =
+            jsast::stmt_to_string(&analyze(default_interior_break, OptimizerMode::On).decl);
+        assert!(
+            default_text.contains("switch") && default_text.contains("fallback()"),
+            "must not drop default arm when switch_body declines:\n{default_text}"
         );
     }
 

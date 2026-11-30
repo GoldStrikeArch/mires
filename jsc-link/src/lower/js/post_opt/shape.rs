@@ -7,10 +7,11 @@ use std::ops::ControlFlow;
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, TryVisit, UnOp, Visit, VisitMut};
 
 use super::super::ast_util::{
-    alloc_fresh_local, collect_closure_captured, collect_written_idents_stmts,
-    count_ident_reads_expr, count_ident_reads_stmts, exact_f64_lit, exact_i32, exact_u32,
-    expr_has_side_effect, is_panic_callee, is_pos_zero, is_pure_atom, is_zero_num, math_call,
-    rt_member, scan_local_rw_usage, stmt_may_exit_non_throw, stmts_definitely_diverge,
+    alloc_fresh_local, any_local_expr_in_stmts, collect_closure_captured,
+    collect_written_idents_stmts, count_ident_reads_expr, count_ident_reads_stmts, exact_f64_lit,
+    exact_i32, exact_u32, expr_has_side_effect, is_panic_callee, is_pos_zero, is_pure_atom,
+    is_pure_math_callee, is_zero_num, math_call, rt_member, scan_local_rw_usage,
+    stmt_may_exit_non_throw, stmts_definitely_diverge, tally_ident_mentions_in,
     tally_ident_reads_stmt, to_i32_bits, visit_local_blocks_mut, visit_local_writes_stmts,
     ClosureShadowMode, LocalWrite,
 };
@@ -1237,8 +1238,18 @@ impl VisitMut for AddrLocalRewriter<'_> {
 
 /// Rewrites single-assignment `__rt.addr(ptr, size)` locals whose reads only observe the low
 /// `<= 4` alignment bits (such as `core::ptr::align_offset(2|4|8|16)`, `is_aligned`, and `& mask`)
-/// to zero-mint `__rt.ptr_align_mask(ptr, size, mask)`.
+/// to zero-mint `__rt.ptr_align_mask(ptr, size, mask)`, then eliminates any dead bare or
+/// unread-local `__rt.ptr_align_mask` statements with side-effect-free arguments.
 pub(super) fn lower_addr_align_mask_locals(
+    body: &mut Vec<Stmt>,
+    params: &[String],
+    local_names: &HashSet<String>,
+) {
+    rewrite_addr_align_mask_locals(body, params, local_names);
+    eliminate_dead_ptr_align_mask(body, params);
+}
+
+fn rewrite_addr_align_mask_locals(
     body: &mut [Stmt],
     params: &[String],
     local_names: &HashSet<String>,
@@ -1351,5 +1362,341 @@ pub(super) fn lower_addr_align_mask_locals(
     };
     for stmt in body.iter_mut() {
         rewriter.visit_stmt_mut(stmt);
+    }
+}
+
+fn is_pure_ptr_align_mask_call(expr: &Expr) -> bool {
+    let Expr::Call(callee, args) = expr else {
+        return false;
+    };
+    args.len() == 3
+        && rt_member(callee) == Some("ptr_align_mask")
+        && args.iter().all(|arg| !expr_has_side_effect(arg))
+}
+
+fn contains_ptr_align_mask(expr: &Expr) -> bool {
+    struct Finder;
+    impl TryVisit for Finder {
+        type Break = ();
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::Call(callee, _) = expr {
+                if rt_member(callee) == Some("ptr_align_mask") {
+                    return ControlFlow::Break(());
+                }
+            }
+            if matches!(expr, Expr::Arrow(..)) {
+                return ControlFlow::Continue(());
+            }
+            jsast::try_walk_expr(self, expr)
+        }
+    }
+    Finder.visit_expr(expr).is_break()
+}
+
+fn is_droppable_align_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Ident(_)
+        | Expr::Arrow(..) => true,
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => is_droppable_align_expr(obj),
+        Expr::Index(l, r) | Expr::Binary(_, l, r) => {
+            is_droppable_align_expr(l) && is_droppable_align_expr(r)
+        }
+        Expr::Cond(c, t, e) => {
+            is_droppable_align_expr(c) && is_droppable_align_expr(t) && is_droppable_align_expr(e)
+        }
+        Expr::Array(items) | Expr::Seq(items) => items.iter().all(is_droppable_align_expr),
+        Expr::Object(entries) => entries.iter().all(|(_, v)| is_droppable_align_expr(v)),
+        Expr::Call(callee, args) => {
+            is_pure_ptr_align_mask_call(expr)
+                || (is_pure_math_callee(callee) && args.iter().all(is_droppable_align_expr))
+        }
+        Expr::New(..) | Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Raw(_) => false,
+    }
+}
+
+fn collect_unique_declared_locals(body: &[Stmt], params: &[String]) -> HashSet<String> {
+    struct DeclCounter(HashMap<String, usize>);
+    impl Visit for DeclCounter {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                    *self.0.entry(n.clone()).or_insert(0) += 1;
+                    jsast::walk_stmt(self, stmt);
+                }
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        *self.0.entry(n.clone()).or_insert(0) += 1;
+                    }
+                    jsast::walk_stmt(self, stmt);
+                }
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    *self.0.entry(binding.clone()).or_insert(0) += 1;
+                    self.visit_stmts(body);
+                    self.visit_stmts(handler);
+                }
+                Stmt::FunctionDecl { name, .. } => {
+                    *self.0.entry(name.clone()).or_insert(0) += 1;
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, _expr: &Expr) {}
+    }
+    let mut counter = DeclCounter(HashMap::new());
+    for p in params {
+        *counter.0.entry(p.clone()).or_insert(0) += 1;
+    }
+    counter.visit_stmts(body);
+    counter
+        .0
+        .into_iter()
+        .filter_map(|(name, count)| (count == 1).then_some(name))
+        .collect()
+}
+
+fn collect_read_locals_in_expr(
+    expr: &Expr,
+    candidates: &HashSet<String>,
+    out: &mut HashSet<String>,
+) {
+    struct ReadCollector<'a> {
+        candidates: &'a HashSet<String>,
+        out: &'a mut HashSet<String>,
+    }
+    impl Visit for ReadCollector<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(n) => {
+                    if self.candidates.contains(n) {
+                        self.out.insert(n.clone());
+                    }
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Arrow(..) => {}
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    ReadCollector { candidates, out }.visit_expr(expr);
+}
+
+fn compute_align_tainted_locals(body: &[Stmt], unique_locals: &HashSet<String>) -> HashSet<String> {
+    let mut tainted: HashSet<String> = HashSet::new();
+    let mut edges: Vec<(String, HashSet<String>)> = Vec::new();
+    visit_local_writes_stmts(body, |name, kind, ctx| {
+        if ctx.in_closure || !unique_locals.contains(name) {
+            return;
+        }
+        let rhs = match kind {
+            LocalWrite::Assign(e) | LocalWrite::LetInit(e) | LocalWrite::ConstInit(e) => e,
+            _ => return,
+        };
+        if contains_ptr_align_mask(rhs) {
+            tainted.insert(name.to_owned());
+        } else {
+            let mut reads = HashSet::new();
+            collect_read_locals_in_expr(rhs, unique_locals, &mut reads);
+            if !reads.is_empty() {
+                edges.push((name.to_owned(), reads));
+            }
+        }
+    });
+    if tainted.is_empty() {
+        return tainted;
+    }
+    loop {
+        let mut grew = false;
+        for (dst, reads) in &edges {
+            if !tainted.contains(dst) && reads.iter().any(|r| tainted.contains(r)) {
+                tainted.insert(dst.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    tainted
+}
+
+fn strip_dead_ptr_align_expr(
+    expr: Expr,
+    dead_tainted: &HashMap<String, usize>,
+    eliminated: &mut HashSet<String>,
+    changed: &mut bool,
+) -> Option<Expr> {
+    match expr {
+        Expr::Assign(lhs, rhs)
+            if matches!(lhs.as_ref(), Expr::Ident(name) if dead_tainted.contains_key(name))
+                && is_droppable_align_expr(&rhs) =>
+        {
+            if let Expr::Ident(name) = *lhs {
+                eliminated.insert(name);
+            }
+            *changed = true;
+            None
+        }
+        Expr::Seq(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(kept) =
+                    strip_dead_ptr_align_expr(item, dead_tainted, eliminated, changed)
+                {
+                    out.push(kept);
+                }
+            }
+            match out.len() {
+                0 => None,
+                1 => out.pop(),
+                _ => Some(Expr::Seq(out)),
+            }
+        }
+        other if contains_ptr_align_mask(&other) && is_droppable_align_expr(&other) => {
+            *changed = true;
+            None
+        }
+        other => Some(other),
+    }
+}
+
+/// Eliminates dead bare `__rt.ptr_align_mask(p, size, mask);` expression statements and unread
+/// local definitions/assignments whose values derive purely from `__rt.ptr_align_mask` (with
+/// side-effect-free arguments). Runs to a fixed point so dead `align_offset` / `is_aligned`
+/// temp chains disappear completely.
+fn eliminate_dead_ptr_align_mask(body: &mut Vec<Stmt>, params: &[String]) {
+    let has_align_mask = any_local_expr_in_stmts(
+        body,
+        |expr| matches!(expr, Expr::Call(callee, _) if rt_member(callee) == Some("ptr_align_mask")),
+    );
+    if !has_align_mask {
+        return;
+    }
+
+    let unique_locals = collect_unique_declared_locals(body, params);
+    let mut eliminated_locals: HashSet<String> = HashSet::new();
+
+    loop {
+        let rw = scan_local_rw_usage(body, Some(&unique_locals));
+        let dead_tainted: HashMap<String, usize> = if rw.has_raw {
+            HashMap::new()
+        } else {
+            let tainted = compute_align_tainted_locals(body, &unique_locals);
+            tainted
+                .into_iter()
+                .filter_map(|name| {
+                    let u = rw.usage.get(&name)?;
+                    (u.reads == 0 && !u.in_closure && !u.shadowed).then_some((name, u.writes))
+                })
+                .collect()
+        };
+
+        let mut changed = false;
+        visit_local_blocks_mut(body, false, |block| {
+            let mut kept = Vec::with_capacity(block.len());
+            for stmt in std::mem::take(block) {
+                match stmt {
+                    Stmt::ExprStmt(expr) => {
+                        if let Some(next) = strip_dead_ptr_align_expr(
+                            expr,
+                            &dead_tainted,
+                            &mut eliminated_locals,
+                            &mut changed,
+                        ) {
+                            kept.push(Stmt::ExprStmt(next));
+                        }
+                    }
+                    Stmt::Let(name, Some(init))
+                        if is_droppable_align_expr(&init) && dead_tainted.contains_key(&name) =>
+                    {
+                        let writes = dead_tainted[&name];
+                        changed = true;
+                        eliminated_locals.insert(name.clone());
+                        if writes > 1 {
+                            kept.push(Stmt::Let(name, None));
+                        }
+                    }
+                    Stmt::Const(name, init)
+                        if dead_tainted.get(&name).copied() == Some(1)
+                            && is_droppable_align_expr(&init) =>
+                    {
+                        changed = true;
+                        eliminated_locals.insert(name);
+                    }
+                    Stmt::Lets(decls) => {
+                        let mut new_decls = Vec::with_capacity(decls.len());
+                        for (name, init) in decls {
+                            if let Some(expr) = init {
+                                if let Some(&writes) = dead_tainted.get(&name) {
+                                    if is_droppable_align_expr(&expr) {
+                                        changed = true;
+                                        eliminated_locals.insert(name.clone());
+                                        if writes > 1 {
+                                            new_decls.push((name, None));
+                                        }
+                                        continue;
+                                    }
+                                }
+                                new_decls.push((name, Some(expr)));
+                            } else {
+                                new_decls.push((name, None));
+                            }
+                        }
+                        if !new_decls.is_empty() {
+                            kept.push(Stmt::Lets(new_decls));
+                        }
+                    }
+                    other => kept.push(other),
+                }
+            }
+            *block = kept;
+        });
+
+        if !changed {
+            break;
+        }
+    }
+
+    if !eliminated_locals.is_empty() {
+        let remaining = tally_ident_mentions_in(body, &eliminated_locals);
+        let dead_decls: HashSet<String> = eliminated_locals
+            .into_iter()
+            .filter(|name| remaining.get(name).copied().unwrap_or(0) == 0)
+            .collect();
+        if !dead_decls.is_empty() {
+            visit_local_blocks_mut(body, false, |block| {
+                let mut kept = Vec::with_capacity(block.len());
+                for stmt in std::mem::take(block) {
+                    match stmt {
+                        Stmt::Let(name, None) if dead_decls.contains(&name) => {}
+                        Stmt::Lets(mut decls) => {
+                            decls.retain(|(name, init)| {
+                                !(init.is_none() && dead_decls.contains(name))
+                            });
+                            if !decls.is_empty() {
+                                kept.push(Stmt::Lets(decls));
+                            }
+                        }
+                        other => kept.push(other),
+                    }
+                }
+                *block = kept;
+            });
+        }
     }
 }

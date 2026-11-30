@@ -76,8 +76,11 @@ impl<'a> JsCx<'a> {
         if let Some(layout) = self.soa_layout(pointee) {
             return self.soa_deref_read(layout, pointer);
         }
-        if let Some(TypeKind::Array { length, .. }) = value::kind(table, pointee) {
+        if let Some(TypeKind::Array { element, length }) = value::kind(table, pointee) {
             if is_slot_pointee(table, pointee) {
+                if let Some(inlined) = self.try_inline_read_array(*element, *length, &pointer) {
+                    return inlined;
+                }
                 return jsast::rt_call("read_array", vec![pointer, jsast::num(*length as f64)]);
             }
         }
@@ -116,11 +119,7 @@ impl<'a> JsCx<'a> {
             let mut args = vec![pointer, value];
             if table.is_indirect(*element) {
                 args.push(Expr::Bool(true));
-                let heap = self.heap();
-                if heap.typed_heap_enabled
-                    && !heap.non_rc_raw_alloc_reachable
-                    && !heap.needs_box_tracking(table, *element)
-                {
+                if self.can_direct_plain_store(*element) {
                     args.push(Expr::Bool(true));
                 }
             }
@@ -145,34 +144,45 @@ impl<'a> JsCx<'a> {
                     return Ok(stmts);
                 }
                 Err(pointer) => {
-                    let element = slot_element_unwrapped(self, pointer);
-                    return self.write_indirect(pointee, element, value);
+                    let (mut stmts, element) =
+                        peel_seq_stmts(slot_element_unwrapped(self, pointer));
+                    stmts.extend(self.write_indirect(pointee, element, value)?);
+                    return Ok(stmts);
                 }
             }
         }
-        let mut element = slot_element_unwrapped(self, pointer);
-        let mut stmts = Vec::new();
-        loop {
-            match element {
-                Expr::Seq(mut items) => {
-                    if let Some(tail) = items.pop() {
-                        for setup in items {
-                            stmts.push(jsast::expr_stmt(setup));
-                        }
-                        element = tail;
-                    } else {
-                        element = Expr::Seq(items);
-                        break;
-                    }
-                }
-                other => {
-                    element = other;
-                    break;
-                }
-            }
-        }
+        let (mut stmts, element) = peel_seq_stmts(slot_element_unwrapped(self, pointer));
         stmts.push(jsast::assign_stmt(element, value));
         Ok(stmts)
+    }
+
+    /// Whether storing an element of type `pointee` into a slot container (`buf[off]`) can use
+    /// a direct `buf[off] = value` assignment (or pass `plain = true` to `write_array` /
+    /// `copy` / `copy_nonoverlapping`) instead of `__rt._put` / `__rt._put_tracked`.
+    ///
+    /// Sound even when `heap.non_rc_raw_alloc_reachable == true` (and `typed_heap_enabled == false`),
+    /// because `HeapPlan::analyze_reachable_with_fat_str` still scans all reachable functions for
+    /// box/unsize/raw-view sites and merges both `copy_one_boxed` and `tail_adts` into `boxed`.
+    /// Guards:
+    /// - `self.opts.is_optimized()`: preserves conservative unoptimized/dev codegen.
+    /// - `!heap.needs_box_tracking(self.table, pointee)`: `pointee` never participates in
+    ///   `_boxes` tracking or `__rt.box` local boxing.
+    /// - `!heap.any_boxed || !matches!(value::kind(self.table, pointee), Some(TypeKind::Array { .. }))`:
+    ///   `BoxedSet::record` skips `TypeKind::Array`, so `needs_box_tracking` returns `false` for
+    ///   arrays even under `DEFAULT_HEAP_PLAN` or when an array was boxed.
+    /// - `!self.interns.contains_str("__proto__")`: keeps `Object.defineProperty` protection via
+    ///   `_put` when a `"__proto__"` field name exists (`static_proto_field`).
+    pub(super) fn can_direct_plain_store(&self, pointee: TypeId) -> bool {
+        let heap = self.heap();
+        self.opts.is_optimized()
+            && !heap.needs_box_tracking(self.table, pointee)
+            && !heap.needs_in_place_overwrite(self.table, pointee)
+            && (!heap.any_boxed
+                || !matches!(
+                    value::kind(self.table, pointee),
+                    Some(TypeKind::Array { .. })
+                ))
+            && !self.interns.contains_str("__proto__")
     }
 
     /// Overwrites an indirect object value in place without rebinding any parent property/slot.
@@ -191,7 +201,7 @@ impl<'a> JsCx<'a> {
                 "mutating a `&mut str` is not supported by rustc_codegen_js".to_owned(),
             ))]);
         }
-        if self.heap().typed_heap_enabled {
+        if self.opts.is_optimized() {
             match self.try_inline_overwrite(pointee, target, value) {
                 Ok(stmts) => Ok(stmts),
                 Err((target, value)) => Ok(vec![jsast::expr_stmt(jsast::rt_call(
@@ -220,9 +230,7 @@ impl<'a> JsCx<'a> {
             ))]);
         }
         let heap = self.heap();
-        let direct_plain_store = heap.typed_heap_enabled
-            && !heap.non_rc_raw_alloc_reachable
-            && !heap.needs_box_tracking(table, pointee);
+        let direct_plain_store = self.can_direct_plain_store(pointee);
         let put_helper = if heap.typed_heap_enabled && !heap.non_rc_raw_alloc_reachable {
             "_put_tracked"
         } else {
@@ -239,7 +247,7 @@ impl<'a> JsCx<'a> {
                 jsast::rt_call(put_helper, vec![*base, jsast::string(name), value])
             }
             target => {
-                if heap.typed_heap_enabled {
+                if self.opts.is_optimized() {
                     match self.try_inline_overwrite(pointee, target, value) {
                         Ok(stmts) => return Ok(stmts),
                         Err((target, value)) => jsast::rt_call("overwrite", vec![target, value]),
@@ -296,9 +304,12 @@ impl<'a> JsCx<'a> {
                                 unreachable!()
                             };
                             let t = self.bind_temp_if_needed(target, &mut stmts);
+                            let any_effect = entries
+                                .iter()
+                                .any(|(_, v)| super::ast_util::expr_has_side_effect(v));
                             let mut evaluated = Vec::with_capacity(entries.len());
                             for (k, v) in entries {
-                                let val = self.bind_atom(v, &mut stmts);
+                                let val = self.bind_overwrite_field(v, any_effect, &mut stmts);
                                 evaluated.push((k, val));
                             }
                             for (k, v) in evaluated {
@@ -353,9 +364,12 @@ impl<'a> JsCx<'a> {
                             unreachable!()
                         };
                         let t = self.bind_temp_if_needed(target, &mut stmts);
+                        let any_effect = entries
+                            .iter()
+                            .any(|(_, v)| super::ast_util::expr_has_side_effect(v));
                         let mut evaluated = Vec::with_capacity(entries.len());
                         for (k, v) in entries {
-                            let val = self.bind_atom(v, &mut stmts);
+                            let val = self.bind_overwrite_field(v, any_effect, &mut stmts);
                             evaluated.push((k, val));
                         }
                         for (k, v) in evaluated {
@@ -410,9 +424,12 @@ impl<'a> JsCx<'a> {
                             unreachable!()
                         };
                         let t = self.bind_temp_if_needed(target, &mut stmts);
+                        let any_effect = entries
+                            .iter()
+                            .any(|(_, v)| super::ast_util::expr_has_side_effect(v));
                         let mut by_key = std::collections::HashMap::with_capacity(entries.len());
                         for (k, v) in entries {
-                            let val = self.bind_atom(v, &mut stmts);
+                            let val = self.bind_overwrite_field(v, any_effect, &mut stmts);
                             by_key.insert(k, val);
                         }
                         for k in keys {
@@ -439,18 +456,7 @@ impl<'a> JsCx<'a> {
                         let Expr::Array(items) = value else {
                             unreachable!()
                         };
-                        let t = self.bind_temp_if_needed(target, &mut stmts);
-                        let mut evaluated = Vec::with_capacity(len);
-                        for item in items {
-                            let val = self.bind_atom(item, &mut stmts);
-                            evaluated.push(val);
-                        }
-                        for (i, val) in evaluated.into_iter().enumerate() {
-                            stmts.push(jsast::assign_stmt(
-                                jsast::index(t.clone(), jsast::num(i as f64)),
-                                val,
-                            ));
-                        }
+                        self.inline_overwrite_array_literal(target, items, &mut stmts);
                         return Ok(stmts);
                     }
                 }
@@ -465,8 +471,227 @@ impl<'a> JsCx<'a> {
                 }
                 Ok(stmts)
             }
+            TypeKind::Array { element, length }
+                if (1..=16).contains(length) && !self.table.needs_clone(*element) =>
+            {
+                let len = *length as usize;
+                if let Expr::Array(ref items) = value {
+                    if items.len() == len {
+                        let Expr::Array(items) = value else {
+                            unreachable!()
+                        };
+                        self.inline_overwrite_array_literal(target, items, &mut stmts);
+                        return Ok(stmts);
+                    }
+                }
+                Err((target, value))
+            }
             _ => Err((target, value)),
         }
+    }
+
+    /// Evaluates `target` then all `items` left-to-right into atoms and writes `t[0..len]`
+    /// directly without allocating a temporary JS array literal.
+    fn inline_overwrite_array_literal(
+        &mut self,
+        target: Expr,
+        items: Vec<Expr>,
+        stmts: &mut Vec<Stmt>,
+    ) {
+        let t = self.bind_temp_if_needed(target, stmts);
+        let any_effect = items.iter().any(super::ast_util::expr_has_side_effect);
+        let mut evaluated = Vec::with_capacity(items.len());
+        for item in items {
+            let val = self.bind_overwrite_field(item, any_effect, stmts);
+            evaluated.push(val);
+        }
+        for (i, val) in evaluated.into_iter().enumerate() {
+            stmts.push(jsast::assign_stmt(
+                jsast::index(t.clone(), jsast::num(i as f64)),
+                val,
+            ));
+        }
+    }
+
+    /// Binds an overwrite field/element value into a temporary unless all sibling fields are
+    /// side-effect-free and `expr` only performs pure local scalar ops (cannot alias `target`).
+    fn bind_overwrite_field(
+        &mut self,
+        expr: Expr,
+        any_effect: bool,
+        stmts: &mut Vec<Stmt>,
+    ) -> Expr {
+        if !any_effect && is_pure_local_scalar_expr(&expr) {
+            expr
+        } else {
+            self.bind_atom(expr, stmts)
+        }
+    }
+
+    /// Inlines `__rt.read_array(window_slot, N)` for small scalar arrays (`1 <= N <= 4`) when
+    /// neither lazy byte views (`_bv`) nor raw-alloc split blocks (`_split_of`) can be active.
+    /// Returning a bare `[B[O], B[O + 1], ...]` array literal lets `rcgjs_object::sroa` strip the
+    /// downstream `.slice()` clone and fold `(b => (b[0] | b[1] << 8))(...)` into direct scalar
+    /// loads with zero allocations and zero runtime calls.
+    fn try_inline_read_array(
+        &mut self,
+        element: TypeId,
+        length: u64,
+        pointer: &Expr,
+    ) -> Option<Expr> {
+        if !self.opts.is_optimized()
+            || self.byte_views.raw_byte_derefs
+            || self.heap().non_rc_raw_alloc_reachable
+            || !(1..=4).contains(&length)
+            || self.table.is_indirect(element)
+            || self.table.is_zst(element)
+        {
+            return None;
+        }
+        if let Expr::Ident(name) = pointer {
+            if self.is_proven_window_slot_ident(name, element) {
+                let buf = ptr::slot_buf(pointer.clone());
+                let off = ptr::slot_off(pointer.clone());
+                let items = (0..length)
+                    .map(|i| jsast::index(buf.clone(), add_const_offset(&off, i)))
+                    .collect();
+                return Some(jsast::array(items));
+            }
+        }
+        let (prefix, buf, off) = match_window_slot_parts(pointer)?;
+        if length == 1 {
+            let arr = jsast::array(vec![jsast::index(buf.clone(), off.clone())]);
+            return Some(if prefix.is_empty() {
+                arr
+            } else {
+                let mut seq = prefix.to_vec();
+                seq.push(arr);
+                jsast::seq(seq)
+            });
+        }
+        if is_cheap_pure_slot_expr(buf) && is_cheap_pure_slot_expr(off) {
+            let items = (0..length)
+                .map(|i| jsast::index(buf.clone(), add_const_offset(off, i)))
+                .collect();
+            let arr = jsast::array(items);
+            return Some(if prefix.is_empty() {
+                arr
+            } else {
+                let mut seq = prefix.to_vec();
+                seq.push(arr);
+                jsast::seq(seq)
+            });
+        }
+        let mut seq = prefix.to_vec();
+        let buf_expr =
+            if matches!(buf, Expr::Ident(_)) && !super::ast_util::expr_has_side_effect(off) {
+                buf.clone()
+            } else {
+                let id = jsast::id(self.alloc_temp());
+                seq.push(jsast::assign(id.clone(), buf.clone()));
+                id
+            };
+        let off_expr = if matches!(off, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+            off.clone()
+        } else {
+            let id = jsast::id(self.alloc_temp());
+            seq.push(jsast::assign(id.clone(), off.clone()));
+            id
+        };
+        let items = (0..length)
+            .map(|i| jsast::index(buf_expr.clone(), add_const_offset(&off_expr, i)))
+            .collect();
+        seq.push(jsast::array(items));
+        Some(if seq.len() == 1 {
+            seq.pop().expect("non-empty sequence")
+        } else {
+            jsast::seq(seq)
+        })
+    }
+
+    /// Whether `ident` is a unique SSA local whose defining op is a `PtrToPtr` cast from
+    /// `*const/mut E` (or `*const/mut [E]`) to `*const/mut [E; N]` (`N >= 2`), which
+    /// `cast_pointer_to_array` always lowers to `{ $b, $o, $w: N }`.
+    fn is_proven_window_slot_ident(&self, ident: &str, expected_elem: TypeId) -> bool {
+        let mut found: Option<rcgjs_object::jir::repr::ValueId> = None;
+        for (&val, name) in &self.plan.names {
+            if name == ident {
+                if found.is_some() {
+                    return false;
+                }
+                found = Some(val);
+            }
+        }
+        let Some(val) = found else {
+            return false;
+        };
+        if self.plan.cell_names.values().any(|n| n == ident)
+            || self.plan.copy_temps.iter().any(|n| n == ident)
+        {
+            return false;
+        }
+        let Some((blk, idx)) = self.defs.get(val).and_then(|d| *d) else {
+            return false;
+        };
+        let Some(op) = self
+            .func
+            .blocks
+            .get(rcgjs_object::jir::repr::RBlockId(blk))
+            .and_then(|b| b.op(idx as usize))
+        else {
+            return false;
+        };
+        let rcgjs_object::jir::repr::OpKind::Cast {
+            kind: rcgjs_object::jir::semantic::CastKind::PtrToPtr,
+            v,
+            from,
+            to,
+        } = &op.kind
+        else {
+            return false;
+        };
+        if self.byte_view(*v).is_some() {
+            return false;
+        }
+        let table = self.table;
+        let (Some(from_pointee), Some(to_pointee)) = (table.pointee(*from), table.pointee(*to))
+        else {
+            return false;
+        };
+        if value::is_str(table, from_pointee) || value::is_str(table, to_pointee) {
+            return false;
+        }
+        let from_peeled = table.peeled(from_pointee);
+        let to_peeled = table.peeled(to_pointee);
+        if from_peeled == to_peeled
+            || table.is_zst(from_peeled)
+            || table.is_zst(to_peeled)
+            || table.unsized_tail(from_peeled).is_some()
+            || table.unsized_tail(to_peeled).is_some()
+        {
+            return false;
+        }
+        let src_elem = match value::kind(table, from_peeled) {
+            Some(TypeKind::Slice(el)) => {
+                let el_peeled = table.peeled(*el);
+                if value::is_str(table, *el)
+                    || table.is_zst(el_peeled)
+                    || table.unsized_tail(el_peeled).is_some()
+                {
+                    return false;
+                }
+                el_peeled
+            }
+            _ => from_peeled,
+        };
+        let Some(TypeKind::Array { element, length }) = value::kind(table, to_peeled) else {
+            return false;
+        };
+        *length >= 2
+            && table.peeled(*element) == src_elem
+            && src_elem == table.peeled(expected_elem)
+            && size_of(table, src_elem).is_some()
+            && size_of(table, to_peeled).is_some()
     }
 
     /// `pointer.add(count)` (`ptr.rs::add`).
@@ -687,6 +912,7 @@ impl<'a> JsCx<'a> {
             && !self.byte_views.raw_byte_derefs
             && self.byte_views.elide_scale_scalar
             && !heap.needs_box_tracking(self.table, pointee)
+            && !self.interns.contains_str("__proto__")
             && self.soa_layout(pointee).is_none()
             && is_slot_pointee(self.table, pointee)
             && !matches!(
@@ -779,11 +1005,7 @@ impl<'a> JsCx<'a> {
                     self.nested_clone,
                 ),
             ));
-            let heap = self.heap();
-            if heap.typed_heap_enabled
-                && !heap.non_rc_raw_alloc_reachable
-                && !heap.needs_box_tracking(self.table, pointee)
-            {
+            if self.can_direct_plain_store(pointee) {
                 args.push(Expr::Bool(true));
             }
         }
@@ -3373,6 +3595,27 @@ fn peel_seq(expr: Expr) -> (Vec<Expr>, Expr) {
     }
 }
 
+fn peel_seq_stmts(mut expr: Expr) -> (Vec<Stmt>, Expr) {
+    let mut stmts = Vec::new();
+    loop {
+        match expr {
+            Expr::Seq(mut items) => {
+                if let Some(tail) = items.pop() {
+                    for setup in items {
+                        stmts.push(jsast::expr_stmt(setup));
+                    }
+                    expr = tail;
+                } else {
+                    expr = Expr::Seq(items);
+                    break;
+                }
+            }
+            other => return (stmts, other),
+        }
+    }
+    (stmts, expr)
+}
+
 fn sequenced_vec(mut pre: Vec<Expr>, tail: Expr) -> Expr {
     if pre.is_empty() {
         tail
@@ -3509,6 +3752,105 @@ fn duplicable(value: &Expr, reads: &[&str]) -> bool {
             .all(|name| jsast::folds_property(entries, name)),
         _ => false,
     }
+}
+
+/// Extracts `(prefix_stmts, buf, off)` from a window slot literal `{ $b, $o, $w: N }`
+/// (or a comma sequence ending in one) with a statically non-`undefined` numeric `$w`.
+fn match_window_slot_parts(expr: &Expr) -> Option<(&[Expr], &Expr, &Expr)> {
+    let (prefix, obj) = match expr {
+        Expr::Object(entries) => (&[][..], entries),
+        Expr::Seq(items) => {
+            let (last, head) = items.split_last()?;
+            let Expr::Object(entries) = last else {
+                return None;
+            };
+            (head, entries)
+        }
+        _ => return None,
+    };
+    let [(k0, buf), (k1, off), (k2, win)] = obj.as_slice() else {
+        return None;
+    };
+    if k0 == BUF && k1 == OFF && k2 == ptr::WINDOW && matches!(win, Expr::Num(_) | Expr::RawNum(_))
+    {
+        Some((prefix, buf, off))
+    } else {
+        None
+    }
+}
+
+/// Whether `expr` is a cheap, side-effect-free slot buffer/offset expression (`x`, `1`, `c.$b`,
+/// `c.$o + 1`) safe to re-read up to 4 times without introducing a comma-sequence temp.
+fn is_cheap_pure_slot_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) => true,
+        Expr::Member(obj, _) => matches!(obj.as_ref(), Expr::Ident(_)),
+        Expr::Binary(BinOp::Add | BinOp::Sub, l, r) => {
+            is_cheap_pure_slot_expr(l) && is_cheap_pure_slot_expr(r)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` only reads local/scalar bindings and performs pure scalar ops (no property
+/// loads, array indexing, calls, or mutations), so writing fields on `target` cannot change it.
+fn is_pure_local_scalar_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_)
+        | Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::Bool(_)
+        | Expr::Str(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::BigInt(_) => true,
+        Expr::Unary(jsast::UnOp::Not | jsast::UnOp::BitNot | jsast::UnOp::Neg, inner) => {
+            is_pure_local_scalar_expr(inner)
+        }
+        Expr::Binary(
+            BinOp::BitOr
+            | BinOp::UShr
+            | BinOp::BitAnd
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Add
+            | BinOp::Sub
+            | BinOp::Mul
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::StrictEq
+            | BinOp::StrictNe
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge,
+            lhs,
+            rhs,
+        ) => is_pure_local_scalar_expr(lhs) && is_pure_local_scalar_expr(rhs),
+        _ => false,
+    }
+}
+
+/// Simplifies `off + i` for a constant element stride `i`, folding `k + i` and `(base + k) + i`.
+fn add_const_offset(off: &Expr, i: u64) -> Expr {
+    const SAFE_OFFSET_LIMIT: f64 = 4_503_599_627_370_495.0;
+    if i == 0 {
+        return off.clone();
+    }
+    if let Expr::Num(base) = off {
+        if base.is_finite() && base.fract() == 0.0 && base.abs() <= SAFE_OFFSET_LIMIT {
+            return jsast::num(base + i as f64);
+        }
+    }
+    if let Expr::Binary(BinOp::Add, base, rhs) = off {
+        if let Expr::Num(k) = rhs.as_ref() {
+            if k.is_finite() && k.fract() == 0.0 && k.abs() <= SAFE_OFFSET_LIMIT {
+                return jsast::binary(BinOp::Add, (**base).clone(), jsast::num(k + i as f64));
+            }
+        }
+    }
+    jsast::binary(BinOp::Add, off.clone(), jsast::num(i as f64))
 }
 
 /// Signedness of a 1-byte direct integer or `#[repr(u8|i8)]` fieldless numeric enum

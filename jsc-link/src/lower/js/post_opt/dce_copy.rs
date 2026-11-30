@@ -6,10 +6,11 @@ use std::collections::{HashMap, HashSet};
 use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
 
 use super::super::ast_util::{
-    alloc_fresh_local, collect_written_idents_expr, collect_written_idents_stmt,
-    collect_written_idents_stmts, count_ident_reads_expr, count_ident_reads_stmts,
-    expr_has_side_effect, scan_local_rw_usage, stmts_definitely_diverge, subst_ident_stmts,
-    visit_local_blocks_mut,
+    alloc_fresh_local, any_local_expr_in_stmts, collect_written_idents_expr,
+    collect_written_idents_stmt, collect_written_idents_stmts, count_ident_reads_expr,
+    count_ident_reads_stmts, expr_has_side_effect, rt_member, scan_local_rw_usage,
+    stmts_definitely_diverge, subst_ident_stmts, visit_local_blocks_mut, visit_local_writes_stmts,
+    LocalWrite,
 };
 use super::fold::{fold_expr, fold_lvalue_expr, fold_stmt_list, is_pure_index_expr, SimpleLit};
 
@@ -121,7 +122,8 @@ pub(super) fn fold_constants_and_switches(
     local_names: &HashSet<String>,
 ) {
     for _ in 0..3 {
-        let mut changed = fold_stmt_list(body, local_names);
+        let mut changed = strip_redundant_read_array_slices(body, local_names);
+        changed |= fold_stmt_list(body, local_names);
         if !uninit_locals.is_empty() {
             let rw = scan_local_rw_usage(body, Some(uninit_locals));
             if !rw.has_raw {
@@ -140,6 +142,323 @@ pub(super) fn fold_constants_and_switches(
             break;
         }
     }
+}
+
+fn is_non_undefined_window_val(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::Bool(_)
+            | Expr::Str(_)
+            | Expr::Null
+            | Expr::BigInt(_)
+    )
+}
+
+fn is_window_slot_expr(expr: &Expr) -> bool {
+    let tail = match expr {
+        Expr::Seq(items) => match items.last() {
+            Some(last) => last,
+            None => return false,
+        },
+        other => other,
+    };
+    let Expr::Object(entries) = tail else {
+        return false;
+    };
+    entries
+        .iter()
+        .rev()
+        .find(|(k, _)| k == rcgjs_object::ptr::WINDOW)
+        .is_some_and(|(_, v)| is_non_undefined_window_val(v))
+}
+
+fn is_fresh_read_array_or_literal(expr: &Expr, window_locals: &HashSet<String>) -> bool {
+    match expr {
+        Expr::Array(_) => true,
+        Expr::Seq(items) => matches!(items.last(), Some(Expr::Array(_))),
+        Expr::Call(callee, args) => {
+            args.len() == 2
+                && rt_member(callee) == Some("read_array")
+                && (is_window_slot_expr(&args[0])
+                    || matches!(&args[0], Expr::Ident(id) if window_locals.contains(id)))
+        }
+        _ => false,
+    }
+}
+
+/// Collects single-write local variables initialized exclusively to a window slot literal
+/// (`{ $b, $o, $w: N }`) whose reads only appear as arg 0 of `__rt.read_array(w, N)`, so
+/// `__rt.read_array(w, N).slice()` can strip `.slice()` even when `w` was not inlined.
+fn collect_window_slot_locals(body: &[Stmt], local_names: &HashSet<String>) -> HashSet<String> {
+    let has_read_array = any_local_expr_in_stmts(
+        body,
+        |e| matches!(e, Expr::Call(c, _) if rt_member(c) == Some("read_array")),
+    );
+    if !has_read_array || local_names.is_empty() {
+        return HashSet::new();
+    }
+    let rw = scan_local_rw_usage(body, Some(local_names));
+    if rw.has_raw {
+        return HashSet::new();
+    }
+    let mut candidates: HashSet<String> = HashSet::new();
+    visit_local_writes_stmts(body, |name, kind, ctx| {
+        if ctx.in_closure {
+            return;
+        }
+        let Some(u) = rw.usage.get(name) else {
+            return;
+        };
+        if u.writes != 1 || u.reads == 0 || u.in_closure || u.shadowed {
+            return;
+        }
+        let rhs = match kind {
+            LocalWrite::Assign(e) | LocalWrite::LetInit(e) | LocalWrite::ConstInit(e) => e,
+            _ => return,
+        };
+        if is_window_slot_expr(rhs) {
+            candidates.insert(name.to_owned());
+        }
+    });
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    // Disqualify any candidate read anywhere other than arg 0 of `__rt.read_array(w, N)`
+    // (guarantees nothing mutates `w.$w` or aliases `w`).
+    struct OnlyReadArrayArg<'a> {
+        candidates: &'a mut HashSet<String>,
+    }
+    impl Visit for OnlyReadArrayArg<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                return;
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Call(callee, args)
+                    if args.len() == 2
+                        && rt_member(callee) == Some("read_array")
+                        && matches!(&args[0], Expr::Ident(id) if self.candidates.contains(id)) =>
+                {
+                    self.visit_expr(&args[1]);
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Ident(id) => {
+                    self.candidates.remove(id);
+                }
+                Expr::Arrow(..) => {}
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    OnlyReadArrayArg {
+        candidates: &mut candidates,
+    }
+    .visit_stmts(body);
+    candidates
+}
+
+fn indexed_reads_in_order(expr: &Expr, param: &str, reads: &mut Vec<usize>) -> bool {
+    if let Expr::Index(obj, index) = expr {
+        if matches!(obj.as_ref(), Expr::Ident(name) if name == param) {
+            let Expr::Num(index) = index.as_ref() else {
+                return false;
+            };
+            if *index < 0.0 || index.fract() != 0.0 {
+                return false;
+            }
+            reads.push(*index as usize);
+            return true;
+        }
+    }
+    match expr {
+        Expr::Ident(name) => name != param,
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null => true,
+        Expr::Member(obj, _) => indexed_reads_in_order(obj, param, reads),
+        Expr::Index(obj, index) => {
+            indexed_reads_in_order(obj, param, reads) && indexed_reads_in_order(index, param, reads)
+        }
+        Expr::Unary(_, operand) => indexed_reads_in_order(operand, param, reads),
+        Expr::Binary(BinOp::And | BinOp::Or, ..) => false,
+        Expr::Binary(_, lhs, rhs) => {
+            indexed_reads_in_order(lhs, param, reads) && indexed_reads_in_order(rhs, param, reads)
+        }
+        Expr::Object(entries) => entries
+            .iter()
+            .all(|(_, value)| indexed_reads_in_order(value, param, reads)),
+        Expr::Array(items) | Expr::Seq(items) => items
+            .iter()
+            .all(|item| indexed_reads_in_order(item, param, reads)),
+        Expr::Call(..)
+        | Expr::New(..)
+        | Expr::Assign(..)
+        | Expr::CompoundAssign(..)
+        | Expr::Cond(..)
+        | Expr::Arrow(..)
+        | Expr::Raw(_) => false,
+    }
+}
+
+fn subst_indexed_param(expr: &mut Expr, param: &str, replacements: &mut [Option<Expr>]) {
+    if let Expr::Index(obj, index) = expr {
+        if matches!(obj.as_ref(), Expr::Ident(name) if name == param) {
+            if let Expr::Num(index) = index.as_ref() {
+                if let Some(replacement) =
+                    replacements.get_mut(*index as usize).and_then(Option::take)
+                {
+                    *expr = replacement;
+                    return;
+                }
+            }
+        }
+    }
+    match expr {
+        Expr::Member(obj, _) | Expr::Unary(_, obj) => subst_indexed_param(obj, param, replacements),
+        Expr::Index(obj, index) | Expr::Binary(_, obj, index) => {
+            subst_indexed_param(obj, param, replacements);
+            subst_indexed_param(index, param, replacements);
+        }
+        Expr::Object(entries) => {
+            for (_, value) in entries {
+                subst_indexed_param(value, param, replacements);
+            }
+        }
+        Expr::Array(items) | Expr::Seq(items) => {
+            for item in items {
+                subst_indexed_param(item, param, replacements);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn try_fold_seq_array_iife(expr: &mut Expr) -> bool {
+    let Expr::Call(callee, args) = expr else {
+        return false;
+    };
+    let [arg] = args.as_slice() else {
+        return false;
+    };
+    let Expr::Arrow(params, ArrowBody::Expr(body)) = callee.as_ref() else {
+        return false;
+    };
+    let [param] = params.as_slice() else {
+        return false;
+    };
+    let items_len = match arg {
+        Expr::Array(items) => items.len(),
+        Expr::Seq(seq_items) => match seq_items.last() {
+            Some(Expr::Array(items)) => items.len(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    let mut reads = Vec::with_capacity(items_len);
+    if !indexed_reads_in_order(body, param, &mut reads)
+        || reads.len() != items_len
+        || reads.iter().copied().ne(0..items_len)
+    {
+        return false;
+    }
+
+    let taken = std::mem::replace(expr, Expr::Undefined);
+    let Expr::Call(callee, mut args) = taken else {
+        unreachable!()
+    };
+    let Expr::Arrow(params, ArrowBody::Expr(mut body)) = *callee else {
+        unreachable!()
+    };
+    let param = params.into_iter().next().expect("1 param");
+    let arg = args.pop().expect("1 arg");
+    let (mut prefix, items) = match arg {
+        Expr::Array(items) => (Vec::new(), items),
+        Expr::Seq(mut seq_items) => {
+            let Some(Expr::Array(items)) = seq_items.pop() else {
+                unreachable!()
+            };
+            (seq_items, items)
+        }
+        _ => unreachable!(),
+    };
+    let mut replacements: Vec<Option<Expr>> = items.into_iter().map(Some).collect();
+    subst_indexed_param(&mut body, &param, &mut replacements);
+    *expr = if prefix.is_empty() {
+        *body
+    } else {
+        prefix.push(*body);
+        jsast::seq(prefix)
+    };
+    true
+}
+
+/// Strips redundant 0-arg `.slice()` calls on fresh detached arrays (`__rt.read_array(win, N)`
+/// where `win` has a statically non-`undefined` `$w`, or fresh array literals including `Seq`-tailed
+/// ones), and folds single-use `(b => ...)(... , [e0, e1, ...])` array-element IIFEs.
+fn strip_redundant_read_array_slices(body: &mut [Stmt], local_names: &HashSet<String>) -> bool {
+    let window_locals = collect_window_slot_locals(body, local_names);
+    struct SliceStripper<'a> {
+        window_locals: &'a HashSet<String>,
+        changed: bool,
+    }
+    impl VisitMut for SliceStripper<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            jsast::walk_expr_mut(self, expr);
+            let strip_slice = matches!(
+                expr,
+                Expr::Call(callee, args)
+                    if args.is_empty()
+                        && matches!(
+                            callee.as_ref(),
+                            Expr::Member(recv, prop)
+                                if prop == "slice"
+                                    && is_fresh_read_array_or_literal(recv, self.window_locals)
+                        )
+            );
+            if strip_slice {
+                let taken = std::mem::replace(expr, Expr::Undefined);
+                let Expr::Call(callee, _) = taken else {
+                    unreachable!()
+                };
+                let Expr::Member(recv, _) = *callee else {
+                    unreachable!()
+                };
+                *expr = *recv;
+                self.changed = true;
+            }
+            if try_fold_seq_array_iife(expr) {
+                self.changed = true;
+            }
+        }
+    }
+    let mut v = SliceStripper {
+        window_locals: &window_locals,
+        changed: false,
+    };
+    for stmt in body.iter_mut() {
+        v.visit_stmt_mut(stmt);
+    }
+    v.changed
 }
 
 fn subst_straight_line_expr(expr: &mut Expr, env: &mut HashMap<String, SimpleLit>) {

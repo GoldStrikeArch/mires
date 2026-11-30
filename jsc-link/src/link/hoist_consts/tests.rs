@@ -1492,3 +1492,734 @@ fn hoists_and_deduplicates_inline_u8_luts_to_module_scope() {
         "assign-target LUT write must NOT hoist: {wr_js}"
     );
 }
+
+fn make_link_item(name: &str, kind: ItemKind, js: &str) -> LinkItem {
+    LinkItem {
+        name: JsName::new(name.to_owned()),
+        kind,
+        js: js.to_owned(),
+        refs: BTreeSet::new(),
+        zombies: Vec::new(),
+        linkage: Linkage::internal(),
+        debug_path: String::new(),
+        crate_name: String::new(),
+        order: None,
+        map: item_map(Vec::new()),
+        dts: None,
+        optimization: Default::default(),
+        allocator_provider: Default::default(),
+        jir: Default::default(),
+    }
+}
+
+fn make_lowered_row(name: &str, decl: Stmt) -> LoweredRow {
+    let js_name = JsName::new(name.to_owned());
+    let refs = super::super::lane::refs_of(&decl, &js_name);
+    (
+        js_name,
+        Ok(LoweredItem {
+            decl,
+            refs,
+            zombies: Vec::new(),
+            loc: None,
+            names: Vec::new(),
+            dts: None,
+            js_alloc_origins: Vec::new(),
+            bigints: BTreeSet::new(),
+            hoisted_consts: BTreeMap::new(),
+        }),
+        OptStats::default(),
+        None,
+    )
+}
+
+fn make_entities_table_expr(buf_names: &[String]) -> Expr {
+    Expr::Array(
+        buf_names
+            .iter()
+            .enumerate()
+            .map(|(i, buf)| {
+                Expr::Array(vec![
+                    Expr::Object(vec![
+                        ("$b".to_owned(), Expr::Ident(buf.clone())),
+                        ("$o".to_owned(), Expr::Num(0.0)),
+                        ("$l".to_owned(), Expr::Num((i + 3) as f64)),
+                    ]),
+                    Expr::Str(format!("ent{i}")),
+                ])
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn hoists_nested_const_ref_table_like_pulldown_entities_and_orders_deps_before_table() {
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    // 8 module-level `ItemKind::Const` byte arrays (`$ms$h*`) installed in both `table` and
+    // `lowered`, mirroring `driver.rs` (`lowering.hoisted_consts`).
+    let mut buf_names = Vec::new();
+    for i in 0..8usize {
+        let name = format!("$ms$h{i:016x}");
+        let js_name = JsName::new(name.clone());
+        let elems: Vec<Expr> = (65..65 + i + 4).map(|b| Expr::Num(b as f64)).collect();
+        let decl = jsast::const_(name.as_str(), Expr::Array(elems));
+        let js = jsast::stmt_to_string(&decl);
+        defined.insert(js_name.clone());
+        live.insert(js_name.clone());
+        table.insert(js_name, make_link_item(&name, ItemKind::Const, &js));
+        lowered.push(make_lowered_row(&name, decl));
+        buf_names.push(name);
+    }
+
+    let entities_lit = make_entities_table_expr(&buf_names);
+
+    // Mirrors `pulldown-cmark`'s `entities.rs` (`$Vk`):
+    // - `t = [[{$b: $ms$h..., $o: 0, $l: ...}, "ent..."], ...]`
+    // - `m = t[i][0]; d = m.$l; n = __rt.compare_bytes(m, a, d);`
+    // - `if (n === 0) { z = <identical table>; q = z[i][1]; } else { q = null; }`
+    let fn_lookup = jsast::function(
+        "lookup_entity",
+        vec!["a".to_owned(), "i".to_owned()],
+        vec![
+            Stmt::Lets(vec![
+                ("t".to_owned(), None),
+                ("m".to_owned(), None),
+                ("d".to_owned(), None),
+                ("n".to_owned(), None),
+                ("z".to_owned(), None),
+                ("q".to_owned(), None),
+            ]),
+            Stmt::ExprStmt(Expr::Assign(
+                Box::new(Expr::Ident("t".to_owned())),
+                Box::new(entities_lit.clone()),
+            )),
+            Stmt::ExprStmt(Expr::Assign(
+                Box::new(Expr::Ident("m".to_owned())),
+                Box::new(Expr::Index(
+                    Box::new(Expr::Index(
+                        Box::new(Expr::Ident("t".to_owned())),
+                        Box::new(Expr::Ident("i".to_owned())),
+                    )),
+                    Box::new(Expr::Num(0.0)),
+                )),
+            )),
+            Stmt::ExprStmt(Expr::Assign(
+                Box::new(Expr::Ident("d".to_owned())),
+                Box::new(Expr::Member(
+                    Box::new(Expr::Ident("m".to_owned())),
+                    "$l".to_owned(),
+                )),
+            )),
+            Stmt::ExprStmt(Expr::Assign(
+                Box::new(Expr::Ident("n".to_owned())),
+                Box::new(Expr::Call(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("__rt".to_owned())),
+                        "compare_bytes".to_owned(),
+                    )),
+                    vec![
+                        Expr::Ident("m".to_owned()),
+                        Expr::Ident("a".to_owned()),
+                        Expr::Ident("d".to_owned()),
+                    ],
+                )),
+            )),
+            Stmt::If(
+                Expr::Binary(
+                    BinOp::StrictEq,
+                    Box::new(Expr::Ident("n".to_owned())),
+                    Box::new(Expr::Num(0.0)),
+                ),
+                vec![
+                    Stmt::ExprStmt(Expr::Assign(
+                        Box::new(Expr::Ident("z".to_owned())),
+                        Box::new(entities_lit.clone()),
+                    )),
+                    Stmt::ExprStmt(Expr::Assign(
+                        Box::new(Expr::Ident("q".to_owned())),
+                        Box::new(Expr::Index(
+                            Box::new(Expr::Index(
+                                Box::new(Expr::Ident("z".to_owned())),
+                                Box::new(Expr::Ident("i".to_owned())),
+                            )),
+                            Box::new(Expr::Num(1.0)),
+                        )),
+                    )),
+                ],
+                Some(vec![Stmt::ExprStmt(Expr::Assign(
+                    Box::new(Expr::Ident("q".to_owned())),
+                    Box::new(Expr::Null),
+                ))]),
+            ),
+            Stmt::Return(Some(Expr::Ident("q".to_owned()))),
+        ],
+    );
+
+    // Second function wrapping `t` into a read-only slice `{ $b: t, $o: 0, $l: 8 }`.
+    let fn_via_slice = jsast::function(
+        "lookup_via_slice",
+        vec!["a".to_owned(), "i".to_owned()],
+        vec![
+            Stmt::Let("t".to_owned(), Some(entities_lit)),
+            Stmt::Let(
+                "s".to_owned(),
+                Some(Expr::Object(vec![
+                    ("$b".to_owned(), Expr::Ident("t".to_owned())),
+                    ("$o".to_owned(), Expr::Num(0.0)),
+                    ("$l".to_owned(), Expr::Num(8.0)),
+                ])),
+            ),
+            Stmt::Let(
+                "m".to_owned(),
+                Some(Expr::Index(
+                    Box::new(Expr::Index(
+                        Box::new(Expr::Member(
+                            Box::new(Expr::Ident("s".to_owned())),
+                            "$b".to_owned(),
+                        )),
+                        Box::new(Expr::Binary(
+                            BinOp::Add,
+                            Box::new(Expr::Member(
+                                Box::new(Expr::Ident("s".to_owned())),
+                                "$o".to_owned(),
+                            )),
+                            Box::new(Expr::Ident("i".to_owned())),
+                        )),
+                    )),
+                    Box::new(Expr::Num(0.0)),
+                )),
+            ),
+            Stmt::Return(Some(Expr::Call(
+                Box::new(Expr::Member(
+                    Box::new(Expr::Ident("__rt".to_owned())),
+                    "compare_bytes".to_owned(),
+                )),
+                vec![
+                    Expr::Ident("m".to_owned()),
+                    Expr::Ident("a".to_owned()),
+                    Expr::Member(Box::new(Expr::Ident("m".to_owned())), "$l".to_owned()),
+                ],
+            ))),
+        ],
+    );
+
+    for (name, decl) in [
+        ("lookup_entity", fn_lookup),
+        ("lookup_via_slice", fn_via_slice),
+    ] {
+        let js_name = JsName::new(name.to_owned());
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, decl));
+    }
+
+    let opts = Opts {
+        optimizer: OptimizerMode::On,
+        profile: Some(crate::opts::Profile::ReleaseSpeed),
+        ..Opts::default()
+    };
+    let added = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(added, "expected hoisted nested const table");
+
+    let hc_items: Vec<&LinkItem> = table
+        .values()
+        .filter(|it| it.name.as_str().starts_with("$hc_"))
+        .collect();
+    assert_eq!(
+        hc_items.len(),
+        1,
+        "identical `t`, `z`, and slice-wrapped tables should deduplicate into one const: {:?}",
+        hc_items.iter().map(|i| &i.name).collect::<Vec<_>>()
+    );
+    let hc = hc_items[0];
+    assert_eq!(hc.kind, ItemKind::Const);
+    for buf in &buf_names {
+        assert!(
+            hc.refs.contains(buf.as_str()),
+            "hoisted table refs must contain `{buf}`: {:?}",
+            hc.refs
+        );
+    }
+
+    // Verify Pass 3 did NOT wrongly re-wrap any referenced `$ms$h*` backing array into a TypedArray.
+    for row in &lowered[..8] {
+        let js = jsast::stmt_to_string(&row.1.as_ref().unwrap().decl);
+        assert!(
+            !js.contains("Uint8Array"),
+            "referenced $ms$h* backing array must not be wrapped into TypedArray by Pass 3: {js}"
+        );
+    }
+
+    let lookup_item = lowered[8].1.as_ref().unwrap();
+    let slice_item = lowered[9].1.as_ref().unwrap();
+    assert!(lookup_item.refs.contains(&hc.name));
+    assert!(slice_item.refs.contains(&hc.name));
+    let lookup_js = jsast::stmt_to_string(&lookup_item.decl);
+    let slice_js = jsast::stmt_to_string(&slice_item.decl);
+    assert!(
+        !lookup_js.contains("ent0")
+            && !lookup_js.contains("$ms$h")
+            && lookup_js.contains(hc.name.as_str()),
+        "both `t` and `z` should be stripped and replaced with hoisted const:\n{lookup_js}"
+    );
+    assert!(
+        !slice_js.contains("ent0")
+            && !slice_js.contains("$ms$h")
+            && slice_js.contains(hc.name.as_str()),
+        "slice-wrapped `t` should be stripped and replaced with hoisted const:\n{slice_js}"
+    );
+
+    // Verify linker topological ordering emits EVERY `$ms$h*` const BEFORE `$hc_0` (no TDZ).
+    let mut reachable: Vec<JsName> = buf_names.iter().cloned().map(JsName::new).collect();
+    reachable.push(hc.name.clone());
+    let ordered = super::super::order(&table, &reachable);
+    let hc_pos = ordered
+        .iter()
+        .position(|it| it.name == hc.name)
+        .expect("hoisted const in ordered output");
+    for buf in &buf_names {
+        let dep_pos = ordered
+            .iter()
+            .position(|it| it.name.as_str() == buf)
+            .expect("const dep in ordered output");
+        assert!(
+            dep_pos < hc_pos,
+            "dependency `{buf}` (pos {dep_pos}) must be emitted before `{}` (pos {hc_pos})",
+            hc.name
+        );
+    }
+}
+
+#[test]
+fn nested_const_table_rejects_mutable_static_local_and_shadowed_const_refs() {
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    let const_name = "s$h0000000000000001";
+    let static_name = "MUT_STATIC";
+    for (name, kind, js) in [
+        (
+            const_name,
+            ItemKind::Const,
+            "const s$h0000000000000001 = [65, 66];\n",
+        ),
+        (
+            static_name,
+            ItemKind::Static,
+            "let MUT_STATIC = [65, 66];\n",
+        ),
+    ] {
+        let js_name = JsName::new(name.to_owned());
+        defined.insert(js_name.clone());
+        live.insert(js_name.clone());
+        table.insert(js_name, make_link_item(name, kind, js));
+    }
+
+    let mk_table = |ident: &str| make_entities_table_expr(&vec![ident.to_owned(); 8]);
+
+    let fn_ref_static = jsast::function(
+        "ref_static",
+        vec!["i".to_owned()],
+        vec![
+            Stmt::Let("t".to_owned(), Some(mk_table(static_name))),
+            Stmt::Return(Some(Expr::Index(
+                Box::new(Expr::Index(
+                    Box::new(Expr::Ident("t".to_owned())),
+                    Box::new(Expr::Ident("i".to_owned())),
+                )),
+                Box::new(Expr::Num(1.0)),
+            ))),
+        ],
+    );
+    let fn_ref_local = jsast::function(
+        "ref_local",
+        vec!["loc_buf".to_owned(), "i".to_owned()],
+        vec![
+            Stmt::Let("t".to_owned(), Some(mk_table("loc_buf"))),
+            Stmt::Return(Some(Expr::Index(
+                Box::new(Expr::Index(
+                    Box::new(Expr::Ident("t".to_owned())),
+                    Box::new(Expr::Ident("i".to_owned())),
+                )),
+                Box::new(Expr::Num(1.0)),
+            ))),
+        ],
+    );
+    let fn_shadow_param = jsast::function(
+        "shadow_param",
+        vec![const_name.to_owned(), "i".to_owned()],
+        vec![
+            Stmt::Let("t".to_owned(), Some(mk_table(const_name))),
+            Stmt::Return(Some(Expr::Index(
+                Box::new(Expr::Index(
+                    Box::new(Expr::Ident("t".to_owned())),
+                    Box::new(Expr::Ident("i".to_owned())),
+                )),
+                Box::new(Expr::Num(1.0)),
+            ))),
+        ],
+    );
+    let fn_shadow_let = jsast::function(
+        "shadow_let",
+        vec!["i".to_owned()],
+        vec![
+            Stmt::Let(
+                const_name.to_owned(),
+                Some(Expr::Array(vec![Expr::Num(1.0)])),
+            ),
+            Stmt::Let("t".to_owned(), Some(mk_table(const_name))),
+            Stmt::Return(Some(Expr::Index(
+                Box::new(Expr::Index(
+                    Box::new(Expr::Ident("t".to_owned())),
+                    Box::new(Expr::Ident("i".to_owned())),
+                )),
+                Box::new(Expr::Num(1.0)),
+            ))),
+        ],
+    );
+    let fn_valid_const = jsast::function(
+        "valid_const",
+        vec!["i".to_owned()],
+        vec![
+            Stmt::Let("t".to_owned(), Some(mk_table(const_name))),
+            Stmt::Return(Some(Expr::Index(
+                Box::new(Expr::Index(
+                    Box::new(Expr::Ident("t".to_owned())),
+                    Box::new(Expr::Ident("i".to_owned())),
+                )),
+                Box::new(Expr::Num(1.0)),
+            ))),
+        ],
+    );
+
+    for (name, decl) in [
+        ("ref_static", fn_ref_static),
+        ("ref_local", fn_ref_local),
+        ("shadow_param", fn_shadow_param),
+        ("shadow_let", fn_shadow_let),
+        ("valid_const", fn_valid_const),
+    ] {
+        let js_name = JsName::new(name.to_owned());
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, decl));
+    }
+
+    let opts = Opts {
+        optimizer: OptimizerMode::On,
+        ..Opts::default()
+    };
+    let added = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(added, "valid_const should hoist");
+
+    let hc_items: Vec<&LinkItem> = table
+        .values()
+        .filter(|it| it.name.as_str().starts_with("$hc_"))
+        .collect();
+    assert_eq!(hc_items.len(), 1);
+    assert!(hc_items[0].refs.contains(const_name));
+
+    for (idx, label) in [
+        (0, "ref_static"),
+        (1, "ref_local"),
+        (2, "shadow_param"),
+        (3, "shadow_let"),
+    ] {
+        let js = jsast::stmt_to_string(&lowered[idx].1.as_ref().unwrap().decl);
+        assert!(
+            !js.contains("$hc_") && js.contains("ent0"),
+            "`{label}` must NOT hoist:\n{js}"
+        );
+    }
+    let valid_js = jsast::stmt_to_string(&lowered[4].1.as_ref().unwrap().decl);
+    assert!(
+        valid_js.contains("$hc_") && !valid_js.contains("ent0"),
+        "`valid_const` should hoist:\n{valid_js}"
+    );
+}
+
+#[test]
+fn nested_const_table_rejects_mutations_method_calls_and_container_escapes() {
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    let const_name = "s$h0000000000000002";
+    let const_js_name = JsName::new(const_name.to_owned());
+    defined.insert(const_js_name.clone());
+    live.insert(const_js_name.clone());
+    table.insert(
+        const_js_name,
+        make_link_item(
+            const_name,
+            ItemKind::Const,
+            "const s$h0000000000000002 = [65, 66, 67];\n",
+        ),
+    );
+
+    let mk_table = || make_entities_table_expr(&vec![const_name.to_owned(); 8]);
+    let t_i = || {
+        Expr::Index(
+            Box::new(Expr::Ident("t".to_owned())),
+            Box::new(Expr::Ident("i".to_owned())),
+        )
+    };
+    let t_i_0 = || Expr::Index(Box::new(t_i()), Box::new(Expr::Num(0.0)));
+    let t_i_1 = || Expr::Index(Box::new(t_i()), Box::new(Expr::Num(1.0)));
+
+    let cases: Vec<(&str, Vec<String>, Vec<Stmt>)> = vec![
+        // 1. Direct outer element write: `t[i] = ...`
+        (
+            "mut_outer",
+            vec!["i".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::ExprStmt(Expr::Assign(Box::new(t_i()), Box::new(Expr::Array(vec![])))),
+                Stmt::Return(Some(t_i_1())),
+            ],
+        ),
+        // 2. Nested tuple slot write: `t[i][0] = ...`
+        (
+            "mut_inner_elem",
+            vec!["i".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::ExprStmt(Expr::Assign(Box::new(t_i_0()), Box::new(Expr::Null))),
+                Stmt::Return(Some(t_i_1())),
+            ],
+        ),
+        // 3. Deep object property write: `t[i][0].$o = 99`
+        (
+            "mut_deep_prop",
+            vec!["i".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::ExprStmt(Expr::Assign(
+                    Box::new(Expr::Member(Box::new(t_i_0()), "$o".to_owned())),
+                    Box::new(Expr::Num(99.0)),
+                )),
+                Stmt::Return(Some(t_i_1())),
+            ],
+        ),
+        // 4. Deep property write through alias: `let m = t[i][0]; m.$o = 99;`
+        (
+            "mut_alias_prop",
+            vec!["i".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::Let("m".to_owned(), Some(t_i_0())),
+                Stmt::ExprStmt(Expr::Assign(
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("m".to_owned())),
+                        "$o".to_owned(),
+                    )),
+                    Box::new(Expr::Num(99.0)),
+                )),
+                Stmt::Return(Some(t_i_1())),
+            ],
+        ),
+        // 5. Compound assignment through alias: `let m = t[i][0]; m.$o += 1;`
+        (
+            "mut_alias_compound",
+            vec!["i".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::Let("m".to_owned(), Some(t_i_0())),
+                Stmt::ExprStmt(Expr::CompoundAssign(
+                    jsast::CompoundOp::Add,
+                    Box::new(Expr::Member(
+                        Box::new(Expr::Ident("m".to_owned())),
+                        "$o".to_owned(),
+                    )),
+                    Box::new(Expr::Num(1.0)),
+                )),
+                Stmt::Return(Some(t_i_1())),
+            ],
+        ),
+        // 6. Mutating method call on inner array: `t[i].push("x")`
+        (
+            "mut_method_call",
+            vec!["i".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::ExprStmt(Expr::Call(
+                    Box::new(Expr::Member(Box::new(t_i()), "push".to_owned())),
+                    vec![Expr::Str("x".to_owned())],
+                )),
+                Stmt::Return(Some(t_i_1())),
+            ],
+        ),
+        // 7. Escaping nested container via return: `return t[i][0]`
+        (
+            "escape_return_container",
+            vec!["i".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::Return(Some(t_i_0())),
+            ],
+        ),
+        // 8. Escaping nested container via arbitrary call: `let m = t[i][0]; return sink(m);`
+        (
+            "escape_call_alias",
+            vec!["i".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::Let("m".to_owned(), Some(t_i_0())),
+                Stmt::Return(Some(Expr::Call(
+                    Box::new(Expr::Ident("sink".to_owned())),
+                    vec![Expr::Ident("m".to_owned())],
+                ))),
+            ],
+        ),
+        // 9. Dynamic index that could select a nested container: `return t[i][k]`
+        (
+            "escape_dynamic_idx",
+            vec!["i".to_owned(), "k".to_owned()],
+            vec![
+                Stmt::Let("t".to_owned(), Some(mk_table())),
+                Stmt::Return(Some(Expr::Index(
+                    Box::new(t_i()),
+                    Box::new(Expr::Ident("k".to_owned())),
+                ))),
+            ],
+        ),
+    ];
+
+    for (name, params, body) in cases {
+        let js_name = JsName::new(name.to_owned());
+        defined.insert(js_name.clone());
+        live.insert(js_name);
+        lowered.push(make_lowered_row(name, jsast::function(name, params, body)));
+    }
+
+    let opts = Opts {
+        optimizer: OptimizerMode::On,
+        ..Opts::default()
+    };
+    let added = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(
+        !added,
+        "none of the mutating/escaping nested tables should hoist: {:?}",
+        table.keys().collect::<Vec<_>>()
+    );
+    for (name, res, _, _) in &lowered {
+        let js = jsast::stmt_to_string(&res.as_ref().unwrap().decl);
+        assert!(
+            !js.contains("$hc_") && js.contains("ent0"),
+            "`{name}` must NOT hoist:\n{js}"
+        );
+    }
+}
+
+#[test]
+fn nested_const_table_encodes_internal_tags_before_hoisting() {
+    let mut table = BTreeMap::new();
+    let mut defined = BTreeSet::new();
+    let mut live = BTreeSet::new();
+    let mut lowered = Vec::new();
+
+    let const_name = "s$h0000000000000003";
+    let const_js_name = JsName::new(const_name.to_owned());
+    defined.insert(const_js_name.clone());
+    live.insert(const_js_name.clone());
+    table.insert(
+        const_js_name,
+        make_link_item(
+            const_name,
+            ItemKind::Const,
+            "const s$h0000000000000003 = \"payload\";\n",
+        ),
+    );
+
+    let tagged_table = Expr::Array(
+        (0..8)
+            .map(|i| {
+                Expr::Object(vec![
+                    (
+                        "TAG".to_owned(),
+                        Expr::Str(if i % 2 == 0 { "Alpha" } else { "Beta" }.to_owned()),
+                    ),
+                    ("_0".to_owned(), Expr::Ident(const_name.to_owned())),
+                ])
+            })
+            .collect(),
+    );
+    let fn_tagged = jsast::function(
+        "check_tag",
+        vec!["i".to_owned()],
+        vec![
+            Stmt::Let("t".to_owned(), Some(tagged_table)),
+            Stmt::Return(Some(Expr::Binary(
+                BinOp::StrictEq,
+                Box::new(Expr::Member(
+                    Box::new(Expr::Index(
+                        Box::new(Expr::Ident("t".to_owned())),
+                        Box::new(Expr::Ident("i".to_owned())),
+                    )),
+                    "TAG".to_owned(),
+                )),
+                Box::new(Expr::Str("Alpha".to_owned())),
+            ))),
+        ],
+    );
+    let fn_name = JsName::new("check_tag".to_owned());
+    defined.insert(fn_name.clone());
+    live.insert(fn_name);
+    lowered.push(make_lowered_row("check_tag", fn_tagged));
+
+    let opts = Opts {
+        optimizer: OptimizerMode::On,
+        ..Opts::default()
+    };
+    let added = run(
+        &mut table,
+        &mut lowered,
+        &mut defined,
+        &mut live,
+        &opts,
+        false,
+    );
+    assert!(added);
+    let hc = table
+        .values()
+        .find(|it| it.name.as_str().starts_with("$hc_"))
+        .expect("hoisted tagged table");
+    let fn_js = jsast::stmt_to_string(&lowered[0].1.as_ref().unwrap().decl);
+    assert!(
+        hc.js.contains("TAG: 0") && hc.js.contains("TAG: 1") && !hc.js.contains("\"Alpha\""),
+        "hoisted table must contain encoded integer tags:\n{}",
+        hc.js
+    );
+    assert!(
+        fn_js.contains("=== 0") && !fn_js.contains("\"Alpha\""),
+        "reader must compare against encoded integer tag:\n{fn_js}"
+    );
+}

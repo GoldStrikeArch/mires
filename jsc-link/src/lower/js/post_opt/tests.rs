@@ -2551,3 +2551,257 @@ fn post_opt_rewrites_align_offset_addr_locals_to_ptr_align_mask() {
         "escaping addr local must stay __rt.addr: {printed_esc}"
     );
 }
+
+#[test]
+fn post_opt_eliminates_dead_ptr_align_mask_and_preserves_live_and_impure() {
+    let align_call =
+        |p: Expr| jsast::rt_call("ptr_align_mask", vec![p, jsast::num(8.0), jsast::num(1.0)]);
+    let mut decl = Stmt::FunctionDecl {
+        name: "dead_align_mask".to_owned(),
+        params: vec!["e".to_owned(), "cond".to_owned()],
+        body: vec![
+            // Pre-declared unread local written via assignment.
+            jsast::lets(vec![("c".to_owned(), None)]),
+            // Bare dead call.
+            Stmt::ExprStmt(align_call(jsast::id("e"))),
+            // Bare dead expression wrapping ptr_align_mask.
+            Stmt::ExprStmt(jsast::binary(
+                BinOp::StrictEq,
+                align_call(jsast::id("e")),
+                jsast::num(0.0),
+            )),
+            // Unused `let a = __rt.ptr_align_mask(e, 8, 1);`.
+            jsast::let_("a", align_call(jsast::id("e"))),
+            // Unread assignment to pre-declared local `c`.
+            jsast::assign_stmt(jsast::id("c"), align_call(jsast::id("e"))),
+            // Dead transitive align_offset chain (`d` -> `f` -> `g`, `g` unread).
+            jsast::let_("d", align_call(jsast::id("e"))),
+            jsast::let_(
+                "f",
+                jsast::binary(
+                    BinOp::BitAnd,
+                    jsast::binary(BinOp::Add, jsast::id("d"), jsast::num(1.0)),
+                    jsast::num(-2.0),
+                ),
+            ),
+            jsast::let_(
+                "g",
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Sub, jsast::id("f"), jsast::id("d")),
+                    jsast::num(0.0),
+                ),
+            ),
+            // Nested block bare dead call.
+            Stmt::If(
+                jsast::id("cond"),
+                vec![Stmt::ExprStmt(align_call(jsast::id("e")))],
+                None,
+            ),
+            // Comma sequence mixing side effect with dead ptr_align_mask.
+            Stmt::ExprStmt(jsast::seq(vec![
+                jsast::call(jsast::id("touch"), Vec::new()),
+                align_call(jsast::id("e")),
+            ])),
+            // Impure argument must NOT be dropped.
+            Stmt::ExprStmt(align_call(jsast::call(jsast::id("impure_ptr"), Vec::new()))),
+            // Global assignment must NOT be dropped.
+            jsast::assign_stmt(jsast::id("g_out"), align_call(jsast::id("e"))),
+            // Live local read must be preserved.
+            jsast::let_("live", align_call(jsast::id("e"))),
+            Stmt::Return(Some(jsast::id("live"))),
+        ],
+    };
+
+    run_speed_post_opts(&mut decl);
+    let printed = jsast::stmt_to_string(&decl);
+
+    // Exactly 3 calls survive: `impure_ptr()`, `g_out = ...`, and `live = ...`.
+    let surviving = printed.matches("__rt.ptr_align_mask(").count();
+    assert_eq!(
+        surviving, 3,
+        "expected only impure, global, and live ptr_align_mask calls to survive:\n{printed}"
+    );
+    assert!(
+        printed.contains("__rt.ptr_align_mask(impure_ptr(), 8, 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("g_out = __rt.ptr_align_mask(e, 8, 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("live = __rt.ptr_align_mask(e, 8, 1)"),
+        "{printed}"
+    );
+    assert!(printed.contains("touch();"), "{printed}");
+    assert!(!printed.contains("let a ="), "{printed}");
+    assert!(!printed.contains("let d ="), "{printed}");
+    assert!(!printed.contains("let f ="), "{printed}");
+    assert!(!printed.contains("let g ="), "{printed}");
+    assert!(!printed.contains("c = "), "{printed}");
+}
+
+#[test]
+fn post_opt_strips_redundant_slice_on_window_read_array_and_folds_seq_iife() {
+    let win_slot = jsast::object_of(vec![
+        ("$b", jsast::member(jsast::id("c"), "$b")),
+        ("$o", jsast::member(jsast::id("c"), "$o")),
+        ("$w", jsast::num(2.0)),
+    ]);
+    let plain_slot = jsast::object_of(vec![
+        ("$b", jsast::member(jsast::id("c"), "$b")),
+        ("$o", jsast::member(jsast::id("c"), "$o")),
+    ]);
+    let dyn_win_slot = jsast::object_of(vec![
+        ("$b", jsast::member(jsast::id("c"), "$b")),
+        ("$o", jsast::member(jsast::id("c"), "$o")),
+        ("$w", jsast::member(jsast::id("p"), "$w")),
+    ]);
+    let seq_win_slot = jsast::seq(vec![
+        jsast::assign(
+            jsast::id("$t0"),
+            jsast::rt_call("unwindow", vec![jsast::id("a")]),
+        ),
+        jsast::object_of(vec![
+            ("$b", jsast::member(jsast::id("$t0"), "$b")),
+            (
+                "$o",
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::member(jsast::id("$t0"), "$o"),
+                    jsast::num(1.0),
+                ),
+            ),
+            ("$w", jsast::num(2.0)),
+        ]),
+    ]);
+    let u16_iife = |arg: Expr| {
+        let b = jsast::id("b");
+        let lo = jsast::index(b.clone(), jsast::num(0.0));
+        let hi = jsast::binary(
+            BinOp::Shl,
+            jsast::index(b, jsast::num(1.0)),
+            jsast::num(8.0),
+        );
+        let body = jsast::binary(
+            BinOp::BitAnd,
+            jsast::binary(BinOp::BitOr, lo, hi),
+            jsast::num(65535.0),
+        );
+        jsast::call(jsast::arrow(vec!["b".to_owned()], body), vec![arg])
+    };
+    let seq_fresh_arr = jsast::seq(vec![
+        jsast::assign(jsast::id("$t1"), jsast::call(jsast::id("get"), Vec::new())),
+        jsast::array(vec![
+            jsast::index(
+                jsast::member(jsast::id("$t1"), "$b"),
+                jsast::member(jsast::id("$t1"), "$o"),
+            ),
+            jsast::index(
+                jsast::member(jsast::id("$t1"), "$b"),
+                jsast::binary(
+                    BinOp::Add,
+                    jsast::member(jsast::id("$t1"), "$o"),
+                    jsast::num(1.0),
+                ),
+            ),
+        ]),
+    ]);
+
+    let mut decl = Stmt::FunctionDecl {
+        name: "read_array_slices".to_owned(),
+        params: vec!["a".to_owned(), "c".to_owned(), "p".to_owned()],
+        body: vec![
+            jsast::lets(vec![("$t0".to_owned(), None), ("$t1".to_owned(), None)]),
+            // 1. Window read_array.slice() -> strip .slice()
+            jsast::let_(
+                "r1",
+                u16_iife(jsast::method_call(
+                    jsast::rt_call("read_array", vec![win_slot.clone(), jsast::num(2.0)]),
+                    "slice",
+                    Vec::new(),
+                )),
+            ),
+            // 2. Seq-wrapped window read_array.slice() -> strip .slice()
+            jsast::let_(
+                "r2",
+                jsast::method_call(
+                    jsast::rt_call("read_array", vec![seq_win_slot, jsast::num(2.0)]),
+                    "slice",
+                    Vec::new(),
+                ),
+            ),
+            // 3. Plain slot (no $w) -> keep .slice()
+            jsast::let_(
+                "r3",
+                jsast::method_call(
+                    jsast::rt_call("read_array", vec![plain_slot, jsast::num(2.0)]),
+                    "slice",
+                    Vec::new(),
+                ),
+            ),
+            // 4. Dynamic $w (might be undefined) -> keep .slice()
+            jsast::let_(
+                "r4",
+                jsast::method_call(
+                    jsast::rt_call("read_array", vec![dyn_win_slot, jsast::num(2.0)]),
+                    "slice",
+                    Vec::new(),
+                ),
+            ),
+            // 5. Non-empty slice(1) -> keep .slice(1)
+            jsast::let_(
+                "r5",
+                jsast::method_call(
+                    jsast::rt_call("read_array", vec![win_slot, jsast::num(2.0)]),
+                    "slice",
+                    vec![jsast::num(1.0)],
+                ),
+            ),
+            // 6. Seq-wrapped fresh array literal .slice() inside IIFE -> strip & fold!
+            jsast::let_(
+                "r6",
+                u16_iife(jsast::method_call(seq_fresh_arr, "slice", Vec::new())),
+            ),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("r1"),
+                jsast::id("r2"),
+                jsast::id("r3"),
+                jsast::id("r4"),
+                jsast::id("r5"),
+                jsast::id("r6"),
+            ]))),
+        ],
+    };
+
+    run_speed_post_opts(&mut decl);
+    let printed = jsast::stmt_to_string(&decl);
+
+    assert!(
+        printed.contains("r1 = ((b) => (b[0] | b[1] << 8) & 65535)(__rt.read_array({ $b: c.$b, $o: c.$o, $w: 2 }, 2));"),
+        "window read_array.slice() must strip redundant .slice():\n{printed}"
+    );
+    assert!(
+        printed.contains(
+            "r2 = __rt.read_array(($t0 = __rt.unwindow(a), { $b: $t0.$b, $o: $t0.$o + 1, $w: 2 }), 2);"
+        ),
+        "seq-wrapped window read_array.slice() must strip redundant .slice():\n{printed}"
+    );
+    assert!(
+        printed.contains("r3 = __rt.read_array({ $b: c.$b, $o: c.$o }, 2).slice();"),
+        "plain slot read_array.slice() must keep .slice():\n{printed}"
+    );
+    assert!(
+        printed.contains("r4 = __rt.read_array({ $b: c.$b, $o: c.$o, $w: p.$w }, 2).slice();"),
+        "dynamic $w read_array.slice() must keep .slice():\n{printed}"
+    );
+    assert!(
+        printed.contains("r5 = __rt.read_array({ $b: c.$b, $o: c.$o, $w: 2 }, 2).slice(1);"),
+        "non-0-arg .slice(1) must be preserved:\n{printed}"
+    );
+    assert!(
+        printed.contains("r6 = ($t1 = get(), ($t1.$b[$t1.$o] | $t1.$b[$t1.$o + 1] << 8) & 65535);"),
+        "seq-wrapped fresh array IIFE must strip .slice() and fold element reads:\n{printed}"
+    );
+}

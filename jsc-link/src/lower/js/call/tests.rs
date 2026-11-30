@@ -308,6 +308,8 @@ fn phase1b_lowers_packed_vec_monomorphic_ta_and_fast_vec_resize() {
         boxed_non_adt_keys: BTreeSet::new(),
         all_non_adt_boxed: false,
         all_adts_boxed: false,
+        raw_field_projected_defs: BTreeSet::new(),
+        raw_field_projected_non_adt_keys: BTreeSet::new(),
         smi_u32_fields: BTreeSet::new(),
         packed_arr_vec_types: BTreeSet::from([vec_obj]),
         fat_str: false,

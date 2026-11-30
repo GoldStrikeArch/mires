@@ -15,14 +15,68 @@ use crate::vec::Vec;
 
 const MIN_CAPACITY: usize = 8;
 
-/// SipHash-1-3 hasher — pure safe Rust `Hasher` implementation.
+type Lane = (u32, u32);
+
+#[inline(always)]
+fn add64((al, ah): Lane, (bl, bh): Lane) -> Lane {
+    let lo = al.wrapping_add(bl);
+    let hi = ah.wrapping_add(bh).wrapping_add(u32::from(lo < al));
+    (lo, hi)
+}
+
+#[inline(always)]
+fn xor64((al, ah): Lane, (bl, bh): Lane) -> Lane {
+    (al ^ bl, ah ^ bh)
+}
+
+#[inline(always)]
+fn rotl64((lo, hi): Lane, n: u32) -> Lane {
+    let inv = 32 - n;
+    ((lo << n) | (hi >> inv), (hi << n) | (lo >> inv))
+}
+
+#[inline(always)]
+fn rotl32((lo, hi): Lane) -> Lane {
+    (hi, lo)
+}
+
+#[inline(always)]
+fn read_le_u32(bytes: &[u8], i: usize) -> u32 {
+    u32::from(bytes[i])
+        | (u32::from(bytes[i + 1]) << 8)
+        | (u32::from(bytes[i + 2]) << 16)
+        | (u32::from(bytes[i + 3]) << 24)
+}
+
+#[inline(always)]
+fn sip_round(mut v0: Lane, mut v1: Lane, mut v2: Lane, mut v3: Lane) -> (Lane, Lane, Lane, Lane) {
+    v0 = add64(v0, v1);
+    v1 = xor64(rotl64(v1, 13), v0);
+    v0 = rotl32(v0);
+    v2 = add64(v2, v3);
+    v3 = xor64(rotl64(v3, 16), v2);
+    v0 = add64(v0, v3);
+    v3 = xor64(rotl64(v3, 21), v0);
+    v2 = add64(v2, v1);
+    v1 = xor64(rotl64(v1, 17), v2);
+    v2 = rotl32(v2);
+    (v0, v1, v2, v3)
+}
+
+/// SipHash-1-3 hasher — pure safe Rust `Hasher` implementation backed by
+/// `(u32, u32)` lanes to avoid `BigInt` allocations on JS targets.
 #[derive(Clone, Debug)]
 pub struct DefaultHasher {
-    v0: u64,
-    v1: u64,
-    v2: u64,
-    v3: u64,
-    tail: u64,
+    v0_lo: u32,
+    v0_hi: u32,
+    v1_lo: u32,
+    v1_hi: u32,
+    v2_lo: u32,
+    v2_hi: u32,
+    v3_lo: u32,
+    v3_hi: u32,
+    tail_lo: u32,
+    tail_hi: u32,
     ntail: usize,
     length: usize,
 }
@@ -32,42 +86,78 @@ impl DefaultHasher {
     #[must_use]
     #[inline]
     pub fn new() -> DefaultHasher {
-        Self::new_with_keys(0, 0)
+        Self::new_with_key_halves(0, 0, 0, 0)
     }
 
     #[must_use]
     #[inline]
     pub(crate) fn new_with_keys(k0: u64, k1: u64) -> DefaultHasher {
+        Self::new_with_key_halves(k0 as u32, (k0 >> 32) as u32, k1 as u32, (k1 >> 32) as u32)
+    }
+
+    #[must_use]
+    #[inline(always)]
+    fn new_with_key_halves(k0_lo: u32, k0_hi: u32, k1_lo: u32, k1_hi: u32) -> DefaultHasher {
         DefaultHasher {
-            v0: 0x736f_6d65_7073_6575 ^ k0,
-            v1: 0x646f_7261_6e64_6f6d ^ k1,
-            v2: 0x6c79_6765_6e65_7261 ^ k0,
-            v3: 0x7465_6462_7974_6573 ^ k1,
-            tail: 0,
+            v0_lo: 0x7073_6575 ^ k0_lo,
+            v0_hi: 0x736f_6d65 ^ k0_hi,
+            v1_lo: 0x6e64_6f6d ^ k1_lo,
+            v1_hi: 0x646f_7261 ^ k1_hi,
+            v2_lo: 0x6e65_7261 ^ k0_lo,
+            v2_hi: 0x6c79_6765 ^ k0_hi,
+            v3_lo: 0x7974_6573 ^ k1_lo,
+            v3_hi: 0x7465_6462 ^ k1_hi,
+            tail_lo: 0,
+            tail_hi: 0,
             ntail: 0,
             length: 0,
         }
     }
 
     #[inline]
-    fn sip_round(&mut self) {
-        self.v0 = self.v0.wrapping_add(self.v1);
-        self.v1 = self.v1.rotate_left(13) ^ self.v0;
-        self.v0 = self.v0.rotate_left(32);
-        self.v2 = self.v2.wrapping_add(self.v3);
-        self.v3 = self.v3.rotate_left(16) ^ self.v2;
-        self.v0 = self.v0.wrapping_add(self.v3);
-        self.v3 = self.v3.rotate_left(21) ^ self.v0;
-        self.v2 = self.v2.wrapping_add(self.v1);
-        self.v1 = self.v1.rotate_left(17) ^ self.v2;
-        self.v2 = self.v2.rotate_left(32);
+    fn compress(&mut self, m_lo: u32, m_hi: u32) {
+        let (v0, v1, v2, v3) = sip_round(
+            (self.v0_lo, self.v0_hi),
+            (self.v1_lo, self.v1_hi),
+            (self.v2_lo, self.v2_hi),
+            (self.v3_lo ^ m_lo, self.v3_hi ^ m_hi),
+        );
+        self.v0_lo = v0.0 ^ m_lo;
+        self.v0_hi = v0.1 ^ m_hi;
+        self.v1_lo = v1.0;
+        self.v1_hi = v1.1;
+        self.v2_lo = v2.0;
+        self.v2_hi = v2.1;
+        self.v3_lo = v3.0;
+        self.v3_hi = v3.1;
     }
 
     #[inline]
-    fn compress(&mut self, m: u64) {
-        self.v3 ^= m;
-        self.sip_round();
-        self.v0 ^= m;
+    fn write_u32_le(&mut self, v: u32) {
+        self.length = self.length.wrapping_add(4);
+        let n = self.ntail;
+        if n == 0 {
+            self.tail_lo = v;
+            self.ntail = 4;
+        } else if n == 4 {
+            let m_lo = self.tail_lo;
+            self.tail_lo = 0;
+            self.ntail = 0;
+            self.compress(m_lo, v);
+        } else if n < 4 {
+            let s = (n * 8) as u32;
+            self.tail_lo |= v << s;
+            self.tail_hi = v >> (32 - s);
+            self.ntail = n + 4;
+        } else {
+            let s = ((n & 3) * 8) as u32;
+            let m_lo = self.tail_lo;
+            let m_hi = self.tail_hi | (v << s);
+            self.tail_lo = v >> (32 - s);
+            self.tail_hi = 0;
+            self.ntail = n & 3;
+            self.compress(m_lo, m_hi);
+        }
     }
 }
 
@@ -80,55 +170,185 @@ impl Default for DefaultHasher {
 
 impl Hasher for DefaultHasher {
     fn write(&mut self, bytes: &[u8]) {
-        self.length = self.length.wrapping_add(bytes.len());
+        let len = bytes.len();
+        self.length = self.length.wrapping_add(len);
         let mut i = 0;
 
-        if self.ntail > 0 {
-            while i < bytes.len() && self.ntail < 8 {
-                self.tail |= u64::from(bytes[i]) << (self.ntail * 8);
-                self.ntail += 1;
+        let mut ntail = self.ntail;
+        if ntail > 0 {
+            let mut tail_lo = self.tail_lo;
+            let mut tail_hi = self.tail_hi;
+            while i < len && ntail < 4 {
+                tail_lo |= u32::from(bytes[i]) << ((ntail * 8) as u32);
+                ntail += 1;
                 i += 1;
             }
-            if self.ntail == 8 {
-                let m = self.tail;
-                self.tail = 0;
+            while i < len && ntail < 8 {
+                tail_hi |= u32::from(bytes[i]) << (((ntail & 3) * 8) as u32);
+                ntail += 1;
+                i += 1;
+            }
+            if ntail == 8 {
+                self.tail_lo = 0;
+                self.tail_hi = 0;
                 self.ntail = 0;
-                self.compress(m);
+                self.compress(tail_lo, tail_hi);
+            } else {
+                self.tail_lo = tail_lo;
+                self.tail_hi = tail_hi;
+                self.ntail = ntail;
+                return;
             }
         }
 
-        while i + 8 <= bytes.len() {
-            let m = u64::from_le_bytes([
-                bytes[i],
-                bytes[i + 1],
-                bytes[i + 2],
-                bytes[i + 3],
-                bytes[i + 4],
-                bytes[i + 5],
-                bytes[i + 6],
-                bytes[i + 7],
-            ]);
-            self.compress(m);
-            i += 8;
+        if i + 8 <= len {
+            let mut v0 = (self.v0_lo, self.v0_hi);
+            let mut v1 = (self.v1_lo, self.v1_hi);
+            let mut v2 = (self.v2_lo, self.v2_hi);
+            let mut v3 = (self.v3_lo, self.v3_hi);
+            while i + 8 <= len {
+                let m_lo = read_le_u32(bytes, i);
+                let m_hi = read_le_u32(bytes, i + 4);
+                v3 = (v3.0 ^ m_lo, v3.1 ^ m_hi);
+                (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+                v0 = (v0.0 ^ m_lo, v0.1 ^ m_hi);
+                i += 8;
+            }
+            self.v0_lo = v0.0;
+            self.v0_hi = v0.1;
+            self.v1_lo = v1.0;
+            self.v1_hi = v1.1;
+            self.v2_lo = v2.0;
+            self.v2_hi = v2.1;
+            self.v3_lo = v3.0;
+            self.v3_hi = v3.1;
         }
 
-        while i < bytes.len() {
-            self.tail |= u64::from(bytes[i]) << (self.ntail * 8);
-            self.ntail += 1;
-            i += 1;
+        if i < len {
+            let mut tail_lo = 0u32;
+            let mut tail_hi = 0u32;
+            let mut n = 0usize;
+            while i < len && n < 4 {
+                tail_lo |= u32::from(bytes[i]) << ((n * 8) as u32);
+                n += 1;
+                i += 1;
+            }
+            while i < len {
+                tail_hi |= u32::from(bytes[i]) << (((n & 3) * 8) as u32);
+                n += 1;
+                i += 1;
+            }
+            self.tail_lo = tail_lo;
+            self.tail_hi = tail_hi;
+            self.ntail = n;
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.length = self.length.wrapping_add(1);
+        let b = u32::from(i);
+        let n = self.ntail;
+        if n < 4 {
+            self.tail_lo |= b << ((n * 8) as u32);
+            self.ntail = n + 1;
+        } else if n < 7 {
+            self.tail_hi |= b << (((n & 3) * 8) as u32);
+            self.ntail = n + 1;
+        } else {
+            let m_lo = self.tail_lo;
+            let m_hi = self.tail_hi | (b << 24);
+            self.tail_lo = 0;
+            self.tail_hi = 0;
+            self.ntail = 0;
+            self.compress(m_lo, m_hi);
+        }
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        let v = u32::from(i.to_le());
+        self.length = self.length.wrapping_add(2);
+        let n = self.ntail;
+        if n <= 2 {
+            self.tail_lo |= v << ((n * 8) as u32);
+            self.ntail = n + 2;
+        } else if n == 3 {
+            self.tail_lo |= v << 24;
+            self.tail_hi = v >> 8;
+            self.ntail = 5;
+        } else if n <= 5 {
+            self.tail_hi |= v << (((n & 3) * 8) as u32);
+            self.ntail = n + 2;
+        } else if n == 6 {
+            let m_lo = self.tail_lo;
+            let m_hi = self.tail_hi | (v << 16);
+            self.tail_lo = 0;
+            self.tail_hi = 0;
+            self.ntail = 0;
+            self.compress(m_lo, m_hi);
+        } else {
+            let m_lo = self.tail_lo;
+            let m_hi = self.tail_hi | (v << 24);
+            self.tail_lo = v >> 8;
+            self.tail_hi = 0;
+            self.ntail = 1;
+            self.compress(m_lo, m_hi);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u32_le(i.to_le());
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let v = i.to_le();
+        let lo = v as u32;
+        let hi = (v >> 32) as u32;
+        if self.ntail == 0 {
+            self.length = self.length.wrapping_add(8);
+            self.compress(lo, hi);
+        } else {
+            self.write_u32_le(lo);
+            self.write_u32_le(hi);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        #[cfg(target_pointer_width = "32")]
+        {
+            self.write_u32(i as u32);
+        }
+        #[cfg(target_pointer_width = "64")]
+        {
+            self.write_u64(i as u64);
+        }
+        #[cfg(not(any(target_pointer_width = "32", target_pointer_width = "64")))]
+        {
+            self.write(&i.to_ne_bytes());
         }
     }
 
     #[inline]
     fn finish(&self) -> u64 {
-        let mut state = self.clone();
-        let b = ((state.length as u64 & 0xff) << 56) | state.tail;
-        state.compress(b);
-        state.v2 ^= 0xff;
-        state.sip_round();
-        state.sip_round();
-        state.sip_round();
-        state.v0 ^ state.v1 ^ state.v2 ^ state.v3
+        let b_lo = self.tail_lo;
+        let b_hi = self.tail_hi | (((self.length as u32) & 0xff) << 24);
+        let mut v0 = (self.v0_lo, self.v0_hi);
+        let mut v1 = (self.v1_lo, self.v1_hi);
+        let mut v2 = (self.v2_lo, self.v2_hi);
+        let mut v3 = (self.v3_lo ^ b_lo, self.v3_hi ^ b_hi);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        v0 = (v0.0 ^ b_lo, v0.1 ^ b_hi);
+        v2 = (v2.0 ^ 0xff, v2.1);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        let lo = v0.0 ^ v1.0 ^ v2.0 ^ v3.0;
+        let hi = v0.1 ^ v1.1 ^ v2.1 ^ v3.1;
+        u64::from(lo) | (u64::from(hi) << 32)
     }
 }
 
@@ -150,8 +370,10 @@ fn splitmix64(mut x: u64) -> u64 {
 /// The default [`BuildHasher`] used by [`HashMap`] and [`crate::collections::HashSet`].
 #[derive(Clone, Debug)]
 pub struct RandomState {
-    k0: u64,
-    k1: u64,
+    k0_lo: u32,
+    k0_hi: u32,
+    k1_lo: u32,
+    k1_hi: u32,
 }
 
 impl RandomState {
@@ -163,7 +385,12 @@ impl RandomState {
         let seed = u64::from(n) | (u64::from(n.wrapping_mul(0x9e37_79b1)) << 32);
         let k0 = splitmix64(seed);
         let k1 = splitmix64(k0);
-        RandomState { k0, k1 }
+        RandomState {
+            k0_lo: k0 as u32,
+            k0_hi: (k0 >> 32) as u32,
+            k1_lo: k1 as u32,
+            k1_hi: (k1 >> 32) as u32,
+        }
     }
 }
 
@@ -179,7 +406,7 @@ impl BuildHasher for RandomState {
 
     #[inline]
     fn build_hasher(&self) -> DefaultHasher {
-        DefaultHasher::new_with_keys(self.k0, self.k1)
+        DefaultHasher::new_with_key_halves(self.k0_lo, self.k0_hi, self.k1_lo, self.k1_hi)
     }
 }
 

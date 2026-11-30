@@ -102,6 +102,13 @@ pub struct HeapPlan {
     pub all_non_adt_boxed: bool,
     /// Conservative fallback when opaque/declined items may box arbitrary ADTs.
     pub all_adts_boxed: bool,
+    /// ADT `DefinitionId`s whose non-transparent fields have raw pointers taken (`&raw const (*p).f`),
+    /// requiring whole-element slot writes to overwrite in place via `_put` without needing `_boxes`
+    /// tracking on `Vec::push`.
+    pub raw_field_projected_defs: BTreeSet<DefinitionId>,
+    /// Non-ADT structural shapes (tuples, closures, coroutines) whose fields/elements have raw
+    /// pointers taken, requiring in-place overwrite via `_put` without `_boxes` tracking.
+    pub raw_field_projected_non_adt_keys: BTreeSet<NonAdtBoxKey>,
     /// Internal multi-field struct `(peeled_struct_ty, field_idx)` `u32` fields stored as
     /// signed `Int32` (V8 Smi) under `ReleaseSpeed`.
     pub smi_u32_fields: BTreeSet<(TypeId, u32)>,
@@ -127,6 +134,8 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     boxed_non_adt_keys: BTreeSet::new(),
     all_non_adt_boxed: true,
     all_adts_boxed: true,
+    raw_field_projected_defs: BTreeSet::new(),
+    raw_field_projected_non_adt_keys: BTreeSet::new(),
     smi_u32_fields: BTreeSet::new(),
     packed_arr_vec_types: BTreeSet::new(),
     fat_str: false,
@@ -188,6 +197,23 @@ impl HeapPlan {
                     || non_adt_box_key(table, peeled)
                         .is_none_or(|key| self.boxed_non_adt_keys.contains(&key))
             }
+        }
+    }
+
+    /// Whether whole-element slot writes to `ty` must overwrite the existing JS object in place
+    /// via `_put` because a raw pointer to one of its non-transparent fields/elements was taken.
+    pub fn needs_in_place_overwrite(&self, table: &TypeTable, ty: TypeId) -> bool {
+        if self.raw_field_projected_defs.is_empty()
+            && self.raw_field_projected_non_adt_keys.is_empty()
+        {
+            return false;
+        }
+        let peeled = table.peeled(ty);
+        match table.get(peeled).map(|d| &d.kind) {
+            Some(TypeKind::Adt { def, .. }) => self.raw_field_projected_defs.contains(def),
+            Some(TypeKind::Array { .. }) => false,
+            _ => non_adt_box_key(table, peeled)
+                .is_none_or(|key| self.raw_field_projected_non_adt_keys.contains(&key)),
         }
     }
 
@@ -447,6 +473,7 @@ struct HeapReachState<'a> {
     boxed: BoxedSet,
     copy_one_boxed: BoxedSet,
     tail_adts: BoxedSet,
+    raw_field_projected: BoxedSet,
     string_internally_accessed: bool,
     vec_internally_accessed: bool,
     packed_arr_candidates: BTreeSet<TypeId>,
@@ -485,13 +512,19 @@ impl<'a> HeapReachState<'a> {
             in_alloc_global_impl,
         } = role;
         if self.scanned_funcs.insert(name.clone()) {
+            let is_drop_glue = matches!(
+                item.jir.body.as_ref().map(|b| &b.semantic),
+                Some(BodySemantic::DropGlue(_))
+            );
             scan_func_for_boxes(
                 func,
                 &interns.types,
                 interns,
+                is_drop_glue,
                 &mut self.boxed,
                 &mut self.copy_one_boxed,
                 &mut self.tail_adts,
+                &mut self.raw_field_projected,
             );
             if self.skip_native_string && func_uses_string_internals(func, &interns.types, interns)
             {
@@ -697,6 +730,8 @@ impl<'a> HeapReachState<'a> {
                 boxed_non_adt_keys: self.boxed.boxed_non_adt_keys,
                 all_non_adt_boxed: self.boxed.all_non_adt_boxed,
                 all_adts_boxed: self.boxed.all_adts_boxed,
+                raw_field_projected_defs: self.raw_field_projected.boxed_defs,
+                raw_field_projected_non_adt_keys: self.raw_field_projected.boxed_non_adt_keys,
                 smi_u32_fields: BTreeSet::new(),
                 packed_arr_vec_types,
                 fat_str: self.fat_str,
@@ -736,6 +771,7 @@ fn run_reachability(
         boxed: BoxedSet::default(),
         copy_one_boxed: BoxedSet::default(),
         tail_adts: BoxedSet::default(),
+        raw_field_projected: BoxedSet::default(),
         string_internally_accessed: false,
         vec_internally_accessed: false,
         packed_arr_candidates: BTreeSet::new(),
@@ -2198,13 +2234,87 @@ fn raw_view_may_box(func: &Func, table: &TypeTable, root: &Root, path: &[Proj]) 
     object || (!has_storage && table.is_indirect(ty))
 }
 
+/// Marks indirect aggregate containers along a `RawView` path whose non-transparent field or
+/// element has a raw pointer taken (`&raw const (*e1).d` produces `{ $b: e1_obj, $o: "d" }`).
+/// Subsequent whole-element writes to the container (`*e1 = ...`, `ptr::swap`, `ptr::copy`)
+/// must overwrite `e1_obj` in place via `_put` rather than replacing `buf[off] = new_val`.
+fn mark_raw_view_containers(
+    func: &Func,
+    table: &TypeTable,
+    root: &Root,
+    path: &[Proj],
+    boxed: &mut BoxedSet,
+) {
+    let mut ty = match root {
+        Root::Cell(c) => match func.cells.get(*c) {
+            Some(cell) => cell.ty,
+            None => return,
+        },
+        Root::Value(v) => match func.ty(*v) {
+            Some(t) => t,
+            None => return,
+        },
+    };
+    let mut variant: Option<u32> = None;
+
+    for proj in path {
+        match proj {
+            Proj::Downcast { variant: v } => {
+                variant = Some(*v);
+            }
+            Proj::Deref => {
+                let Some(pointee) = value::pointee_of(table, ty) else {
+                    return;
+                };
+                ty = pointee;
+                variant = None;
+            }
+            Proj::Field {
+                field,
+                ty: field_ty,
+            } => {
+                let Some(desc) = table.field(ty, variant, *field) else {
+                    return;
+                };
+                let transparent =
+                    matches!(desc.key, rcgjs_object::jir::types::FieldKey::Transparent);
+                if !transparent && table.is_indirect(ty) && value::is_slot_pointee(table, ty) {
+                    boxed.record(table, ty);
+                }
+                ty = *field_ty;
+                variant = None;
+            }
+            Proj::Index(_) | Proj::ConstantIndex { .. } => {
+                if table.is_indirect(ty) && value::is_slot_pointee(table, ty) {
+                    boxed.record(table, ty);
+                }
+                let element = match value::kind(table, ty) {
+                    Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => *element,
+                    _ => return,
+                };
+                ty = element;
+                variant = None;
+            }
+            Proj::Subslice { .. } => {
+                variant = None;
+            }
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal box/overwrite set accumulator helper"
+)]
 fn scan_func_for_boxes(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
+    is_drop_glue: bool,
     boxed: &mut BoxedSet,
     copy_one_boxed: &mut BoxedSet,
     tail_adts: &mut BoxedSet,
+    raw_field_projected: &mut BoxedSet,
 ) {
     let direct_copy_casts = direct_ref_copy_one_casts(func, table, interns);
     macro_rules! mark {
@@ -2281,6 +2391,15 @@ fn scan_func_for_boxes(
                                     mark!(tp);
                                 }
                             }
+                            // Type-erasing `*const/mut T` to `*const/mut ()` (`ptr.rs:1807`) calls
+                            // `raw_to_ref(from, value)`, unwrapping the slot to the bare JS object
+                            // whose identity depends on `_boxes` registration during element stores.
+                            if to_pt.is_some_and(|tp| table.is_zst(tp))
+                                && table.is_indirect(from_pt)
+                                && value::is_slot_pointee(table, from_pt)
+                            {
+                                mark!(from_pt);
+                            }
                         } else if *kind == CastKind::Transmute {
                             // `niche_to_scalar` can unwrap `Option<&T>` and recurse into
                             // `transmute_scalar(&T, *const T / usize)` (`unsize.rs:361`).
@@ -2301,7 +2420,26 @@ fn scan_func_for_boxes(
                     }
                     _ => {}
                 },
+                OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Global {
+                    target: rcgjs_object::jir::semantic::GlobalReference::Static { .. },
+                    ..
+                }) => {
+                    // `constant.rs` lowers a raw pointer to an indirect static (`*mut S`) via
+                    // `__rt.box(S)`, so mark its pointee type as boxed.
+                    if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                        if value::is_raw(table, res_ty) {
+                            if let Some(pt) = value::pointee_of(table, res_ty) {
+                                if table.is_indirect(pt) && value::is_slot_pointee(table, pt) {
+                                    mark!(pt);
+                                }
+                            }
+                        }
+                    }
+                }
                 OpKind::RawView { root, path, .. } => {
+                    if !is_drop_glue {
+                        mark_raw_view_containers(func, table, root, path, raw_field_projected);
+                    }
                     if let Some(res) = op.result {
                         if raw_view_may_box(func, table, root, path) {
                             if let Some(pt) = func.ty(res).and_then(|t| value::pointee_of(table, t))
@@ -2914,13 +3052,16 @@ mod tests {
         let mut boxed = BoxedSet::default();
         let mut copy_one_boxed = BoxedSet::default();
         let mut tail_adts = BoxedSet::default();
+        let mut raw_field_projected = BoxedSet::default();
         scan_func_for_boxes(
             &func,
             &interns.types,
             &interns,
+            false,
             &mut boxed,
             &mut copy_one_boxed,
             &mut tail_adts,
+            &mut raw_field_projected,
         );
         let plan = HeapPlan {
             typed_heap_enabled: true,
@@ -2936,6 +3077,8 @@ mod tests {
             boxed_non_adt_keys: boxed.boxed_non_adt_keys,
             all_non_adt_boxed: boxed.all_non_adt_boxed,
             all_adts_boxed: boxed.all_adts_boxed,
+            raw_field_projected_defs: raw_field_projected.boxed_defs,
+            raw_field_projected_non_adt_keys: raw_field_projected.boxed_non_adt_keys,
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
@@ -3105,13 +3248,16 @@ mod tests {
         let mut boxed = BoxedSet::default();
         let mut copy_one_boxed = BoxedSet::default();
         let mut tail_adts = BoxedSet::default();
+        let mut raw_field_projected = BoxedSet::default();
         scan_func_for_boxes(
             &func,
             &interns.types,
             &interns,
+            false,
             &mut boxed,
             &mut copy_one_boxed,
             &mut tail_adts,
+            &mut raw_field_projected,
         );
         let plan = HeapPlan {
             typed_heap_enabled: true,
@@ -3124,6 +3270,8 @@ mod tests {
             boxed_non_adt_keys: boxed.boxed_non_adt_keys,
             all_non_adt_boxed: boxed.all_non_adt_boxed,
             all_adts_boxed: boxed.all_adts_boxed,
+            raw_field_projected_defs: raw_field_projected.boxed_defs,
+            raw_field_projected_non_adt_keys: raw_field_projected.boxed_non_adt_keys,
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
@@ -3610,6 +3758,252 @@ mod tests {
         assert!(
             !plan.typed_heap_enabled,
             "non-RC raw dealloc must keep Box/RawVec on the unified _blocks heap"
+        );
+    }
+
+    #[test]
+    fn scan_func_for_boxes_marks_raw_view_containers_and_raw_zst_erasure() {
+        let mut interns = Interns::new();
+        let u32_ty = TypeId(10);
+        let inner_ty = TypeId(11);
+        let outer_ty = TypeId(12);
+        let raw_outer_ty = TypeId(13);
+        let raw_inner_ty = TypeId(14);
+        let unit_ty = TypeId(15);
+        let raw_unit_ty = TypeId(16);
+        let erased_ty = TypeId(17);
+        let raw_erased_ty = TypeId(18);
+        let transparent_ty = TypeId(19);
+        let raw_transparent_ty = TypeId(20);
+
+        let inner_def = DefinitionId {
+            crate_id: 7,
+            local_hash: 1,
+        };
+        let outer_def = DefinitionId {
+            crate_id: 7,
+            local_hash: 2,
+        };
+        let erased_def = DefinitionId {
+            crate_id: 7,
+            local_hash: 3,
+        };
+        let transparent_def = DefinitionId {
+            crate_id: 7,
+            local_hash: 4,
+        };
+
+        let f_x = interns.intern_str("x");
+        let f_d = interns.intern_str("d");
+        interns.types.insert(make_desc(
+            u32_ty.0,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            false,
+        ));
+        let make_adt =
+            |id: TypeId, def: DefinitionId, name_key, field_key: FieldKey, fty: TypeId| {
+                make_desc(
+                    id.0,
+                    TypeKind::Adt {
+                        def,
+                        form: NominalForm::Struct,
+                        args: Vec::new(),
+                        variants: vec![VariantDescriptor {
+                            name: name_key,
+                            fields: vec![FieldDescriptor {
+                                key: field_key,
+                                ty: fty,
+                                offset: 0,
+                            }],
+                            logical_discr: 0,
+                            physical_tag: None,
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        }],
+                        niche: None,
+                    },
+                    4,
+                    true,
+                )
+            };
+        interns.types.insert(make_adt(
+            inner_ty,
+            inner_def,
+            f_x,
+            FieldKey::Name(f_x),
+            u32_ty,
+        ));
+        interns.types.insert(make_adt(
+            outer_ty,
+            outer_def,
+            f_d,
+            FieldKey::Name(f_d),
+            inner_ty,
+        ));
+        interns.types.insert(make_adt(
+            erased_ty,
+            erased_def,
+            f_x,
+            FieldKey::Name(f_x),
+            u32_ty,
+        ));
+        interns.types.insert(make_adt(
+            transparent_ty,
+            transparent_def,
+            f_x,
+            FieldKey::Transparent,
+            u32_ty,
+        ));
+        interns
+            .types
+            .insert(make_desc(unit_ty.0, TypeKind::Tuple(Vec::new()), 0, false));
+        for (id, pt) in [
+            (raw_outer_ty, outer_ty),
+            (raw_inner_ty, inner_ty),
+            (raw_unit_ty, unit_ty),
+            (raw_erased_ty, erased_ty),
+            (raw_transparent_ty, transparent_ty),
+        ] {
+            let mut d = make_desc(
+                id.0,
+                TypeKind::RawPointer {
+                    pointee: pt,
+                    mutable: true,
+                },
+                4,
+                false,
+            );
+            d.js.pointer_form = Some(PointerForm::Slot);
+            interns.types.insert(d);
+        }
+
+        let mut values = IndexVec::new();
+        let v_outer = values.push(ValueDef {
+            ty: raw_outer_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_erased = values.push(ValueDef {
+            ty: raw_erased_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_trans = values.push(ValueDef {
+            ty: raw_transparent_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_raw_d = values.push(ValueDef {
+            ty: raw_inner_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_cast_unit = values.push(ValueDef {
+            ty: raw_unit_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+        let v_raw_trans = values.push(ValueDef {
+            ty: raw_unit_ty,
+            origin: OriginId(0),
+            carrier: Carrier::Baseline,
+        });
+
+        let ops = vec![
+            Op {
+                result: Some(v_raw_d),
+                origin: OriginId(0),
+                kind: OpKind::RawView {
+                    root: Root::Value(v_outer),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: inner_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+            },
+            Op {
+                result: Some(v_cast_unit),
+                origin: OriginId(0),
+                kind: OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: v_erased,
+                    from: raw_erased_ty,
+                    to: raw_unit_ty,
+                },
+            },
+            Op {
+                result: Some(v_raw_trans),
+                origin: OriginId(0),
+                kind: OpKind::RawView {
+                    root: Root::Value(v_trans),
+                    path: vec![
+                        Proj::Deref,
+                        Proj::Field {
+                            field: 0,
+                            ty: u32_ty,
+                        },
+                    ],
+                    mutable: false,
+                },
+            },
+        ];
+        let func = empty_func(99, ops, values.into_iter().collect());
+
+        let mut boxed = BoxedSet::default();
+        let mut copy_one = BoxedSet::default();
+        let mut tail = BoxedSet::default();
+        let mut raw_field_projected = BoxedSet::default();
+        scan_func_for_boxes(
+            &func,
+            &interns.types,
+            &interns,
+            false,
+            &mut boxed,
+            &mut copy_one,
+            &mut tail,
+            &mut raw_field_projected,
+        );
+
+        assert!(
+            raw_field_projected.boxed_defs.contains(&outer_def)
+                && !boxed.boxed_defs.contains(&outer_def),
+            "RawView projecting non-transparent field must mark container Outer for in-place overwrite without _boxes tracking"
+        );
+        assert!(
+            boxed.boxed_defs.contains(&erased_def),
+            "PtrToPtr from *mut Erased to *mut () must mark Erased as boxed"
+        );
+        assert!(
+            !boxed.boxed_defs.contains(&transparent_def)
+                && !raw_field_projected.boxed_defs.contains(&transparent_def),
+            "RawView projecting transparent wrapper field must not mark Transparent"
+        );
+
+        let mut drop_boxed = BoxedSet::default();
+        let mut drop_copy_one = BoxedSet::default();
+        let mut drop_tail = BoxedSet::default();
+        let mut drop_projected = BoxedSet::default();
+        scan_func_for_boxes(
+            &func,
+            &interns.types,
+            &interns,
+            true,
+            &mut drop_boxed,
+            &mut drop_copy_one,
+            &mut drop_tail,
+            &mut drop_projected,
+        );
+        assert!(
+            !drop_projected.boxed_defs.contains(&outer_def),
+            "DropGlue field RawViews must not force in-place overwrite on ordinary structs"
         );
     }
 }
