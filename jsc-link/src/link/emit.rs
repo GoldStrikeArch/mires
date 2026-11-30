@@ -234,16 +234,15 @@ pub(super) fn print_units_with_opts(
     units: &[Unit<'_>],
     wide_byte_views: bool,
 ) -> Vec<PrintedUnit> {
-    let bodies: Vec<String> = units
-        .iter()
-        .map(|unit| write_program(&prologue(&unit.label), &unit.items).0)
-        .collect();
-
     // The whole-program half of minification: an item name can only be shortened once every
     // reference to it is in one place, which is here and nowhere earlier. See `minify.rs`.
     let renames = match opts.minify.renames_items() {
         false => BTreeMap::new(),
         true => {
+            let bodies: Vec<String> = units
+                .iter()
+                .map(|unit| write_program(&prologue(&unit.label), &unit.items).0)
+                .collect();
             let items: Vec<&LinkItem> = units
                 .iter()
                 .flat_map(|unit| unit.items.iter().copied())
@@ -256,22 +255,7 @@ pub(super) fn print_units_with_opts(
 
     let mut printed = Vec::with_capacity(units.len());
     for unit in units {
-        let renamed: Vec<LinkItem> = unit
-            .items
-            .iter()
-            .map(|item| {
-                let mut item = (*item).clone();
-                if item.kind == ItemKind::Alloc && opts.minify.is_enabled() {
-                    if let Some(compact) = minify_alloc_shim_js(&item, opts) {
-                        item.js = compact;
-                    }
-                }
-                let (js, map) = crate::minify::apply_renames_mapped(&item.js, &item.map, &renames);
-                item.js = js;
-                item.map = map;
-                item
-            })
-            .collect();
+        let renamed = rename_unit_items(&unit.items, opts, &renames);
         let renamed_refs: Vec<&LinkItem> = renamed.iter().collect();
         let (mut text, mut starts) = write_program(&prologue(&unit.label), &renamed_refs);
         if wide_byte_views {
@@ -327,6 +311,50 @@ pub(super) fn print_units_with_opts(
         });
     }
     printed
+}
+
+/// Clones, re-minifies allocator shims, and applies whole-program item renames to every item in a
+/// unit, running `apply_renames_mapped` in parallel when renaming is active while preserving exact
+/// item order and source-map positions.
+fn rename_unit_items(
+    items: &[&LinkItem],
+    opts: &Opts,
+    renames: &BTreeMap<String, String>,
+) -> Vec<LinkItem> {
+    let rename_one = |item: &LinkItem| {
+        let mut item = item.clone();
+        if item.kind == ItemKind::Alloc && opts.minify.is_enabled() {
+            if let Some(compact) = minify_alloc_shim_js(&item, opts) {
+                item.js = compact;
+            }
+        }
+        if !renames.is_empty() {
+            let (js, map) = crate::minify::apply_renames_mapped(&item.js, &item.map, renames);
+            item.js = js;
+            item.map = map;
+        }
+        item
+    };
+    if renames.is_empty() || items.len() <= 1 {
+        return items.iter().map(|item| rename_one(item)).collect();
+    }
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&a, &b| {
+        items[b]
+            .js
+            .len()
+            .cmp(&items[a].js.len())
+            .then_with(|| a.cmp(&b))
+    });
+    let renamed = crate::par::map(&order, |&idx| (idx, rename_one(items[idx])));
+    let mut ordered: Vec<Option<LinkItem>> = (0..items.len()).map(|_| None).collect();
+    for (idx, item) in renamed {
+        ordered[idx] = Some(item);
+    }
+    ordered
+        .into_iter()
+        .map(|slot| slot.expect("every unit item was renamed"))
+        .collect()
 }
 
 fn apply_inline_runtime(dcx: &Sink, opts: &Opts, text: &mut String, starts: &mut [u32]) {

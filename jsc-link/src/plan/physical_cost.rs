@@ -31,18 +31,33 @@ pub(crate) struct LocalDelta {
 /// selected union with terminal rejection reasons recorded for dropped groups.
 pub(crate) fn evaluate_groups_local(
     candidate: &AbiPlan,
-    mut screen: impl FnMut(&AbiPlan) -> Option<LocalDelta>,
+    screen: impl Fn(&AbiPlan) -> Option<LocalDelta> + Sync,
 ) -> AbiPlan {
-    let mut selected: BTreeSet<ItemId> = BTreeSet::new();
-    let mut reasons: BTreeMap<ItemId, String> = BTreeMap::new();
-
-    for items in candidate.economic_groups() {
-        let plan = candidate.subset(&items);
+    let groups = candidate.economic_groups();
+    let mut order: Vec<usize> = (0..groups.len()).collect();
+    order.sort_by(|&a, &b| {
+        groups[b]
+            .len()
+            .cmp(&groups[a].len())
+            .then_with(|| a.cmp(&b))
+    });
+    let scheduled = crate::par::map(&order, |&idx| {
+        let plan = candidate.subset(&groups[idx]);
         let outcome = match screen(&plan) {
             None => Err("validation.physical-measurement"),
             Some(delta) => decide_local(&plan, delta),
         };
-        match outcome {
+        (idx, outcome)
+    });
+    let mut outcomes: Vec<Option<Result<(), &'static str>>> = vec![None; groups.len()];
+    for (idx, outcome) in scheduled {
+        outcomes[idx] = Some(outcome);
+    }
+
+    let mut selected: BTreeSet<ItemId> = BTreeSet::new();
+    let mut reasons: BTreeMap<ItemId, String> = BTreeMap::new();
+    for (items, outcome) in groups.into_iter().zip(outcomes) {
+        match outcome.expect("every economic group was evaluated") {
             Ok(()) => selected.extend(items),
             Err(reason) => {
                 for item in items {
@@ -319,5 +334,67 @@ mod tests {
             Some("validation.physical-measurement")
         );
         assert!(selected.flat_map().contains_key(&item(2)));
+    }
+
+    #[test]
+    fn parallel_evaluation_preserves_deterministic_selection_and_reasons() {
+        let entries: Vec<(u64, String)> = (1..=24).map(|n| (n, format!("group_{n}"))).collect();
+        let mut candidate = AbiPlan::default();
+        for (id, name) in &entries {
+            candidate.insert_test_target(item(*id), JsName::new(name.clone()), FlatSig::default());
+        }
+
+        let selected = evaluate_groups_local(&candidate, |sub| {
+            let (&id, _) = sub.flat_map().iter().next()?;
+            match id.definition.local_hash % 4 {
+                0 => None,
+                1 => Some(LocalDelta {
+                    before_min: 1_000,
+                    delta_min: -8,
+                    ..LocalDelta::default()
+                }),
+                2 => Some(LocalDelta {
+                    before_min: 1_000,
+                    delta_min: 5_000,
+                    delta_alloc: -1,
+                    ..LocalDelta::default()
+                }),
+                _ => Some(LocalDelta {
+                    before_min: 1_000,
+                    delta_min: 12,
+                    ..LocalDelta::default()
+                }),
+            }
+        });
+
+        for (n, name) in &entries {
+            match n % 4 {
+                0 => {
+                    assert!(!selected.flat_map().contains_key(&item(*n)));
+                    assert_eq!(
+                        decision_reason(&selected, name),
+                        Some("validation.physical-measurement")
+                    );
+                }
+                1 => {
+                    assert!(selected.flat_map().contains_key(&item(*n)));
+                    assert_eq!(decision_reason(&selected, name), None);
+                }
+                2 => {
+                    assert!(!selected.flat_map().contains_key(&item(*n)));
+                    assert_eq!(
+                        decision_reason(&selected, name),
+                        Some("cost.speed-growth-budget")
+                    );
+                }
+                _ => {
+                    assert!(!selected.flat_map().contains_key(&item(*n)));
+                    assert_eq!(
+                        decision_reason(&selected, name),
+                        Some("cost.hotness-evidence-missing")
+                    );
+                }
+            }
+        }
     }
 }

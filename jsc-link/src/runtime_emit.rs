@@ -371,7 +371,7 @@ fn emit_minimal_shim_from(
         });
     }
 
-    let needed = index.closure(direct);
+    let mut needed = index.closure(direct);
     let missing: Vec<&str> = needed
         .iter()
         .filter(|name| !index.members.contains_key(name.as_str()))
@@ -384,13 +384,42 @@ fn emit_minimal_shim_from(
         ));
     }
 
+    let prune_dead_branches = minify && format != RuntimeFormat::Script;
+    let mut pruned_stmts: BTreeMap<String, String> = BTreeMap::new();
+    if prune_dead_branches {
+        for _ in 0..4 {
+            let flags = ShimElisionFlags::from_needed(&needed);
+            pruned_stmts.clear();
+            for name in &needed {
+                let raw = prepare_member_stmt(index, name, &flags, true);
+                pruned_stmts.insert(name.clone(), raw);
+            }
+            let reachable = reachable_after_pruning(index, direct, &pruned_stmts);
+            if reachable.len() >= needed.len() {
+                break;
+            }
+            needed = reachable;
+        }
+    }
+
     let names: Vec<String> = index
         .order
         .iter()
         .filter(|name| needed.contains(*name))
         .cloned()
         .collect();
-    let raw_source = render_shim(index, &names, &needed, direct, format);
+    let raw_source = render_shim(
+        index,
+        &names,
+        &needed,
+        direct,
+        format,
+        if prune_dead_branches {
+            Some(&pruned_stmts)
+        } else {
+            None
+        },
+    );
     let source = if minify {
         let mangled = match format {
             RuntimeFormat::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
@@ -412,7 +441,7 @@ fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> Emitted
     } else {
         RuntimeFormat::Script
     };
-    let raw_source = render_shim(index, &names, &needed, &needed, format);
+    let raw_source = render_shim(index, &names, &needed, &needed, format, None);
     let source = if minify {
         let mangled = match format {
             RuntimeFormat::EsmModule => mangle_shim_js(&raw_source, MangleScope::Module),
@@ -426,12 +455,640 @@ fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> Emitted
     EmittedShim { names, source }
 }
 
+struct ShimElisionFlags {
+    elide_rc: bool,
+    elide_boxes: bool,
+    elide_blocks: bool,
+    null_flags: BTreeSet<&'static str>,
+}
+
+impl ShimElisionFlags {
+    fn from_needed(needed: &BTreeSet<String>) -> Self {
+        let has = |name: &str| needed.contains(name);
+        let elide_rc = !has("retype_rc");
+        let elide_boxes = !has("box")
+            && !has("tail_ref")
+            && !has("field_ptr")
+            && !has("nv_box_track_slot")
+            && !has("nv_box_track_arr")
+            && !has("nv_zeroed_arr_fn_tracked")
+            && !has("nv_zeroed_arr_fn_tracked_p")
+            && !has("t_box_new_tracked")
+            && !has("t_alloc_arr")
+            && !has("t_alloc_z")
+            && !has("_put_tracked")
+            && (!has("tail_slice") || elide_rc);
+        let elide_blocks = !has("_register");
+
+        let mut null_flags = BTreeSet::new();
+        if elide_boxes {
+            null_flags.insert("_boxes");
+        }
+        if !has("_bv_enable") {
+            null_flags.insert("_bv");
+        }
+        if !has("_element_view") && !has("chunk_slice") {
+            null_flags.insert("_element_view_of");
+        }
+        if !has("_flatten_view") {
+            null_flags.insert("_flatten_view_of");
+        }
+        if !has("chunk_slice") {
+            null_flags.insert("_chunk_view_of");
+        }
+        if !has("_field_view") {
+            null_flags.insert("_field_view_of");
+        }
+        if !has("scale") {
+            null_flags.insert("_fm_of");
+        }
+        if !has("_addr_mint") {
+            null_flags.insert("_live_addrs");
+        }
+        if !has("note_prefix") {
+            null_flags.insert("_offset0_of");
+        }
+        if !has("_pod_elem_view") {
+            null_flags.insert("_pod_elem_view_of");
+        }
+        if !has("pod_unbyte_view") {
+            null_flags.insert("_pod_unbyte_of");
+            null_flags.insert("_unbyte_elem_of");
+        }
+        if !has("pod_unelem_view") {
+            null_flags.insert("_pod_unelem_of");
+            null_flags.insert("_unelem_elem_of");
+        }
+        if !has("pod_view")
+            && !has("pod_stride_view")
+            && !has("pod_byte_array_view")
+            && !has("pod_elem_array_view")
+        {
+            null_flags.insert("_pod_view_of");
+        }
+        if !has("byte_sign") {
+            null_flags.insert("_sign_view_of");
+        }
+        if elide_blocks || !has("_split_init") {
+            null_flags.insert("_split_of");
+        }
+
+        Self {
+            elide_rc,
+            elide_boxes,
+            elide_blocks,
+            null_flags,
+        }
+    }
+}
+
+fn prepare_member_stmt(
+    index: &ShimIndex,
+    name: &str,
+    flags: &ShimElisionFlags,
+    prune_branches: bool,
+) -> String {
+    match name {
+        "_boxes" if flags.elide_boxes => "globalThis.__rt._boxes = null;".to_owned(),
+        "_bv" if flags.null_flags.contains("_bv") => "globalThis.__rt._bv = null;".to_owned(),
+        "_element_view_of" if flags.null_flags.contains("_element_view_of") => {
+            "globalThis.__rt._element_view_of = null;".to_owned()
+        }
+        "_flatten_view_of" if flags.null_flags.contains("_flatten_view_of") => {
+            "globalThis.__rt._flatten_view_of = null;".to_owned()
+        }
+        "tail_slice" if flags.elide_rc => {
+            "globalThis.__rt.tail_slice = (record, key, len) => ({ $b: record[key], $o: 0, $l: len });"
+                .to_owned()
+        }
+        "tail_slice_raw" if flags.elide_rc => {
+            "globalThis.__rt.tail_slice_raw = (p, key) => ({ $b: p.$p.$b[p.$p.$o][key], $o: 0, $l: p.$m });"
+                .to_owned()
+        }
+        "_blocks" if flags.elide_blocks => "globalThis.__rt._blocks = null;".to_owned(),
+        "_blk_get" if flags.elide_blocks => "globalThis.__rt._blk_get = () => undefined;".to_owned(),
+        _ => {
+            let mut stmt = index.members[name].clone();
+            if flags.elide_boxes && name == "_put" {
+                stmt = strip_put_boxes_block(&stmt);
+            }
+            if prune_branches && !flags.null_flags.is_empty() {
+                stmt = prune_elided_null_branches(&stmt, &flags.null_flags);
+            }
+            stmt
+        }
+    }
+}
+
+fn reachable_after_pruning(
+    index: &ShimIndex,
+    direct: &BTreeSet<String>,
+    pruned_stmts: &BTreeMap<String, String>,
+) -> BTreeSet<String> {
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: Vec<String> = Vec::new();
+    for name in direct {
+        if pruned_stmts.contains_key(name) && visited.insert(name.clone()) {
+            queue.push(name.clone());
+        }
+    }
+    while let Some(cur) = queue.pop() {
+        let Some(stmt) = pruned_stmts.get(&cur) else {
+            continue;
+        };
+        for dep in index.statement_dependencies(stmt) {
+            if dep != cur && pruned_stmts.contains_key(&dep) && visited.insert(dep.clone()) {
+                queue.push(dep);
+            }
+        }
+    }
+    visited
+}
+
+fn scan_non_trivia_tokens(source: &str) -> Vec<jslex::Token> {
+    let mut tokens = Vec::with_capacity(source.len() / 6);
+    jslex::for_each_non_trivia_token(source, |token, _| {
+        tokens.push(token);
+    });
+    tokens
+}
+
+/// Prunes statically dead `if (<elided_flag> !== null)` branches and `<elided_flag> !== null ? a : b`
+/// ternary expressions for runtime feature tables that are provably `null` in this build.
+fn prune_elided_null_branches(stmt: &str, elided: &BTreeSet<&str>) -> String {
+    let mut cur = stmt.to_owned();
+    for _ in 0..8 {
+        let tokens = scan_non_trivia_tokens(&cur);
+        let edits = collect_null_branch_edits(&cur, &tokens, elided);
+        if edits.is_empty() {
+            break;
+        }
+        let mut next = String::with_capacity(cur.len());
+        let mut pos = 0usize;
+        for (start, end, replacement) in edits {
+            next.push_str(&cur[pos..start]);
+            next.push_str(&replacement);
+            pos = end;
+        }
+        next.push_str(&cur[pos..]);
+        cur = next;
+    }
+    cur
+}
+
+fn collect_null_branch_edits(
+    source: &str,
+    tokens: &[jslex::Token],
+    elided: &BTreeSet<&str>,
+) -> Vec<(usize, usize, String)> {
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i].kind == TokenKind::Ident
+            && tokens[i].text(source) == "if"
+            && i + 1 < tokens.len()
+            && tokens[i + 1].text(source) == "("
+        {
+            if let Some(close_paren) = find_matching_delim(source, tokens, i + 1, "(", ")") {
+                let cond_slice = &tokens[i + 2..close_paren];
+                if cond_is_provably_false(source, cond_slice, elided) {
+                    if let Some(body_end) = find_if_then_end(source, tokens, close_paren + 1) {
+                        let prev_is_else = i > 0
+                            && tokens[i - 1].kind == TokenKind::Ident
+                            && tokens[i - 1].text(source) == "else";
+                        let next_is_else = body_end + 1 < tokens.len()
+                            && tokens[body_end + 1].kind == TokenKind::Ident
+                            && tokens[body_end + 1].text(source) == "else";
+
+                        if next_is_else {
+                            let rep = if prev_is_else { " " } else { "" };
+                            edits.push((tokens[i].start, tokens[body_end + 1].end, rep.to_owned()));
+                            i = body_end + 2;
+                        } else if prev_is_else {
+                            edits.push((tokens[i - 1].start, tokens[body_end].end, String::new()));
+                            i = body_end + 1;
+                        } else {
+                            let needs_semi =
+                                i > 0 && matches!(tokens[i - 1].text(source), ")" | "do" | ":");
+                            let rep = if needs_semi { ";" } else { "" };
+                            edits.push((tokens[i].start, tokens[body_end].end, rep.to_owned()));
+                            i = body_end + 1;
+                        }
+                        continue;
+                    }
+                } else if is_elided_is_null_check(source, cond_slice, elided)
+                    && i > 0
+                    && matches!(tokens[i - 1].text(source), "{" | ";" | "}")
+                {
+                    // Always-true early return `if (globalThis.__rt.<FLAG> === null) return <expr>;`
+                    // directly inside a `{ ... }` block makes trailing non-hoisted statements dead.
+                    if close_paren + 1 < tokens.len()
+                        && tokens[close_paren + 1].kind == TokenKind::Ident
+                        && tokens[close_paren + 1].text(source) == "return"
+                    {
+                        if let Some(stmt_end) = find_if_then_end(source, tokens, close_paren + 1) {
+                            let next_is_else = stmt_end + 1 < tokens.len()
+                                && tokens[stmt_end + 1].kind == TokenKind::Ident
+                                && tokens[stmt_end + 1].text(source) == "else";
+                            if !next_is_else {
+                                if let Some(enclosing_close) =
+                                    find_enclosing_block_close(source, tokens, stmt_end + 1)
+                                {
+                                    if !block_tail_has_label_or_hoisting(
+                                        source,
+                                        &tokens[stmt_end + 1..enclosing_close],
+                                    ) {
+                                        let ret_stmt = source
+                                            [tokens[close_paren + 1].start..tokens[stmt_end].end]
+                                            .to_owned();
+                                        edits.push((
+                                            tokens[i].start,
+                                            tokens[enclosing_close].start,
+                                            ret_stmt,
+                                        ));
+                                        i = enclosing_close;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if i > 0
+            && matches!(
+                tokens[i - 1].text(source),
+                "=" | "(" | "," | ":" | "?" | "return" | "=>"
+            )
+        {
+            if let Some(q_idx) = find_top_level_question(source, tokens, i) {
+                if cond_is_provably_false(source, &tokens[i..q_idx], elided) {
+                    if let Some(colon_idx) = find_matching_ternary_colon(source, tokens, q_idx + 1)
+                    {
+                        edits.push((tokens[i].start, tokens[colon_idx].end, " ".to_owned()));
+                        i = colon_idx + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        i += 1;
+    }
+    edits
+}
+
+fn find_enclosing_block_close(
+    source: &str,
+    tokens: &[jslex::Token],
+    start: usize,
+) -> Option<usize> {
+    let mut brace_depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(start) {
+        if tok.kind != TokenKind::Punct {
+            continue;
+        }
+        match tok.text(source) {
+            "{" => brace_depth += 1,
+            "}" => {
+                if brace_depth == 0 {
+                    return Some(idx);
+                }
+                brace_depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn block_tail_has_label_or_hoisting(source: &str, tail: &[jslex::Token]) -> bool {
+    let mut brace_depth = 0usize;
+    for tok in tail {
+        let text = tok.text(source);
+        if tok.kind == TokenKind::Punct {
+            match text {
+                "{" => brace_depth += 1,
+                "}" => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+            continue;
+        }
+        if brace_depth == 0
+            && tok.kind == TokenKind::Ident
+            && matches!(text, "case" | "default" | "var" | "function")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_elided_is_null_check(source: &str, conj: &[jslex::Token], elided: &BTreeSet<&str>) -> bool {
+    let mut slice = conj;
+    while slice.len() >= 2
+        && slice[0].text(source) == "("
+        && slice[slice.len() - 1].text(source) == ")"
+    {
+        if find_matching_delim(source, slice, 0, "(", ")") == Some(slice.len() - 1) {
+            slice = &slice[1..slice.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if slice.len() == 7
+        && slice[0].text(source) == "globalThis"
+        && slice[1].text(source) == "."
+        && slice[2].text(source) == "__rt"
+        && slice[3].text(source) == "."
+        && slice[4].kind == TokenKind::Ident
+        && slice[5].text(source) == "==="
+        && slice[6].text(source) == "null"
+    {
+        return elided.contains(slice[4].text(source));
+    }
+    if slice.len() == 5
+        && slice[0].text(source) == "__rt"
+        && slice[1].text(source) == "."
+        && slice[2].kind == TokenKind::Ident
+        && slice[3].text(source) == "==="
+        && slice[4].text(source) == "null"
+    {
+        return elided.contains(slice[2].text(source));
+    }
+    false
+}
+
+fn find_matching_delim(
+    source: &str,
+    tokens: &[jslex::Token],
+    open_idx: usize,
+    open: &str,
+    close: &str,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok.kind != TokenKind::Punct {
+            continue;
+        }
+        let text = tok.text(source);
+        if text == open {
+            depth += 1;
+        } else if text == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn find_if_then_end(source: &str, tokens: &[jslex::Token], start: usize) -> Option<usize> {
+    if start >= tokens.len() {
+        return None;
+    }
+    if tokens[start].kind == TokenKind::Punct && tokens[start].text(source) == "{" {
+        return find_matching_delim(source, tokens, start, "{", "}");
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(start) {
+        let text = tok.text(source);
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if tok.kind == TokenKind::Punct && text == ";" {
+                return Some(idx);
+            }
+            if tok.kind == TokenKind::Ident
+                && matches!(text, "if" | "for" | "while" | "switch" | "try" | "else")
+            {
+                return None;
+            }
+            if tok.kind == TokenKind::Punct && text == "}" {
+                return None;
+            }
+        }
+        if tok.kind == TokenKind::Punct {
+            match text {
+                "(" => paren += 1,
+                ")" => paren = paren.saturating_sub(1),
+                "[" => bracket += 1,
+                "]" => bracket = bracket.saturating_sub(1),
+                "{" => brace += 1,
+                "}" => brace = brace.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn find_top_level_question(source: &str, tokens: &[jslex::Token], start: usize) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(start) {
+        if tok.kind != TokenKind::Punct {
+            continue;
+        }
+        let text = tok.text(source);
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if text == "?" {
+                return Some(idx);
+            }
+            if matches!(text, ";" | "," | ")" | "]" | "}" | ":" | "=" | "=>") {
+                return None;
+            }
+        }
+        match text {
+            "(" => paren += 1,
+            ")" => paren = paren.saturating_sub(1),
+            "[" => bracket += 1,
+            "]" => bracket = bracket.saturating_sub(1),
+            "{" => brace += 1,
+            "}" => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_matching_ternary_colon(
+    source: &str,
+    tokens: &[jslex::Token],
+    start: usize,
+) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut ternary_depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate().skip(start) {
+        if tok.kind != TokenKind::Punct {
+            continue;
+        }
+        let text = tok.text(source);
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if text == "?" {
+                ternary_depth += 1;
+                continue;
+            }
+            if text == ":" {
+                if ternary_depth == 0 {
+                    return Some(idx);
+                }
+                ternary_depth -= 1;
+                continue;
+            }
+            if matches!(text, ";" | ")" | "]" | "}") {
+                return None;
+            }
+        }
+        match text {
+            "(" => paren += 1,
+            ")" => paren = paren.saturating_sub(1),
+            "[" => bracket += 1,
+            "]" => bracket = bracket.saturating_sub(1),
+            "{" => brace += 1,
+            "}" => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn cond_is_provably_false(source: &str, cond: &[jslex::Token], elided: &BTreeSet<&str>) -> bool {
+    if cond.is_empty() {
+        return false;
+    }
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut splits = Vec::new();
+    for (idx, tok) in cond.iter().enumerate() {
+        if tok.kind != TokenKind::Punct {
+            continue;
+        }
+        let text = tok.text(source);
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if text == "||" || text == "??" {
+                return false;
+            }
+            if text == "&&" {
+                splits.push(idx);
+            }
+        }
+        match text {
+            "(" => paren += 1,
+            ")" => paren = paren.saturating_sub(1),
+            "[" => bracket += 1,
+            "]" => bracket = bracket.saturating_sub(1),
+            "{" => brace += 1,
+            "}" => brace = brace.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    let mut start = 0usize;
+    let mut end_indices = splits;
+    end_indices.push(cond.len());
+    for end in end_indices {
+        let conj = &cond[start..end];
+        start = end + 1;
+        if is_elided_not_null_check(source, conj, elided) {
+            return true;
+        }
+        if !conjunct_is_side_effect_free(source, conj) {
+            return false;
+        }
+    }
+    false
+}
+
+fn is_elided_not_null_check(source: &str, conj: &[jslex::Token], elided: &BTreeSet<&str>) -> bool {
+    // Strip optional enclosing parentheses.
+    let mut slice = conj;
+    while slice.len() >= 2
+        && slice[0].text(source) == "("
+        && slice[slice.len() - 1].text(source) == ")"
+    {
+        if find_matching_delim(source, slice, 0, "(", ")") == Some(slice.len() - 1) {
+            slice = &slice[1..slice.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if slice.len() == 7
+        && slice[0].text(source) == "globalThis"
+        && slice[1].text(source) == "."
+        && slice[2].text(source) == "__rt"
+        && slice[3].text(source) == "."
+        && slice[4].kind == TokenKind::Ident
+        && slice[5].text(source) == "!=="
+        && slice[6].text(source) == "null"
+    {
+        return elided.contains(slice[4].text(source));
+    }
+    if slice.len() == 5
+        && slice[0].text(source) == "__rt"
+        && slice[1].text(source) == "."
+        && slice[2].kind == TokenKind::Ident
+        && slice[3].text(source) == "!=="
+        && slice[4].text(source) == "null"
+    {
+        return elided.contains(slice[2].text(source));
+    }
+    false
+}
+
+fn conjunct_is_side_effect_free(source: &str, conj: &[jslex::Token]) -> bool {
+    if conj.is_empty() {
+        return false;
+    }
+    for tok in conj {
+        let text = tok.text(source);
+        if tok.kind == TokenKind::Punct
+            && matches!(
+                text,
+                "(" | "="
+                    | "+="
+                    | "-="
+                    | "*="
+                    | "/="
+                    | "%="
+                    | "**="
+                    | "<<="
+                    | ">>="
+                    | ">>>="
+                    | "&="
+                    | "|="
+                    | "^="
+                    | "&&="
+                    | "||="
+                    | "??="
+                    | "++"
+                    | "--"
+                    | "=>"
+            )
+        {
+            return false;
+        }
+        if tok.kind == TokenKind::Ident && matches!(text, "new" | "delete" | "await" | "yield") {
+            return false;
+        }
+    }
+    true
+}
+
 fn render_shim(
     index: &ShimIndex,
     names: &[String],
     needed: &BTreeSet<String>,
     direct: &BTreeSet<String>,
     format: RuntimeFormat,
+    pruned_stmts: Option<&BTreeMap<String, String>>,
 ) -> String {
     if format == RuntimeFormat::Script {
         let mut lines = Vec::with_capacity(names.len() + 3);
@@ -445,42 +1102,37 @@ fn render_shim(
         return lines.join("\n");
     }
 
-    let elide_rc = !needed.contains("retype_rc");
-    let elide_boxes = !needed.contains("box")
-        && !needed.contains("tail_ref")
-        && (!needed.contains("tail_slice") || elide_rc);
-    let elide_byte_views = !needed.contains("_bv_enable");
-    let elide_element_views = !needed.contains("_element_view");
-    let elide_flatten_views = !needed.contains("_flatten_view");
-    let elide_blocks = !needed.contains("_register");
-
+    let flags = ShimElisionFlags::from_needed(needed);
     let mut statements = Vec::with_capacity(names.len());
     for name in names {
         let transformed = match name.as_str() {
-            "_boxes" if elide_boxes => "const $rt__boxes = null;".to_owned(),
-            "_bv" if elide_byte_views => "const $rt__bv = null;".to_owned(),
-            "_element_view_of" if elide_element_views => {
+            "_boxes" if flags.elide_boxes => "const $rt__boxes = null;".to_owned(),
+            "_bv" if flags.null_flags.contains("_bv") => "const $rt__bv = null;".to_owned(),
+            "_element_view_of" if flags.null_flags.contains("_element_view_of") => {
                 "const $rt__element_view_of = null;".to_owned()
             }
-            "_flatten_view_of" if elide_flatten_views => {
+            "_flatten_view_of" if flags.null_flags.contains("_flatten_view_of") => {
                 "const $rt__flatten_view_of = null;".to_owned()
             }
-            "tail_slice" if elide_rc => {
+            "tail_slice" if flags.elide_rc => {
                 "let $rt_tail_slice = (record, key, len) => ({ $b: record[key], $o: 0, $l: len });"
                     .to_owned()
             }
-            "tail_slice_raw" if elide_rc => {
+            "tail_slice_raw" if flags.elide_rc => {
                 "let $rt_tail_slice_raw = (p, key) => ({ $b: p.$p.$b[p.$p.$o][key], $o: 0, $l: p.$m });"
                     .to_owned()
             }
-            "_blocks" if elide_blocks => "const $rt__blocks = null;".to_owned(),
-            "_blk_get" if elide_blocks => "let $rt__blk_get = () => undefined;".to_owned(),
+            "_blocks" if flags.elide_blocks => "const $rt__blocks = null;".to_owned(),
+            "_blk_get" if flags.elide_blocks => "let $rt__blk_get = () => undefined;".to_owned(),
             _ => {
-                let mut stmt = index.members[name].clone();
-                if elide_boxes && name == "_put" {
-                    stmt = strip_put_boxes_block(&stmt);
-                }
-                stmt = rewrite_leading_assignment(&stmt);
+                let stmt = if let Some(map) = pruned_stmts {
+                    map.get(name)
+                        .cloned()
+                        .unwrap_or_else(|| prepare_member_stmt(index, name, &flags, true))
+                } else {
+                    prepare_member_stmt(index, name, &flags, false)
+                };
+                let stmt = rewrite_leading_assignment(&stmt);
                 rewrite_rt_refs(&stmt)
             }
         };
@@ -1935,6 +2587,161 @@ export { demo as demo, a as a, b as b, };
             .expect("spawn node for inline prelude check");
         assert!(status.success(), "mangled inline prelude failed in node");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nv_box_track_slot_without_box_keeps_boxes_sound_in_node() {
+        let dir = temp_dir("nv-boxes-sound");
+        let direct = set(&["nv_box_track_slot", "_put_tracked"]);
+        for minify in [false, true] {
+            let shim = emit_minimal_shim_with_minify(&direct, RuntimeFormat::EsmModule, minify)
+                .expect("emit nv_box_track_slot shim");
+            assert!(
+                !shim.contains("const $rt__boxes = null;"),
+                "nv_box_track_slot must not elide _boxes to null (minify={minify})"
+            );
+            let shim_path = dir.join(format!("shim_{minify}.mjs"));
+            fs::write(&shim_path, &shim).expect("write shim");
+            let check_path = dir.join(format!("check_{minify}.mjs"));
+            fs::write(
+                &check_path,
+                format!(
+                    "import * as __rt from {url:?};\n\
+                     const buf = [null];\n\
+                     const obj = {{ v: 7 }};\n\
+                     __rt.nv_box_track_slot(buf, 0, obj);\n\
+                     if (buf[0] !== obj) throw new Error('slot write failed');\n\
+                     __rt._put_tracked(buf, 0, {{ v: 9 }});\n\
+                     if (buf[0].v !== 9) throw new Error('_put_tracked failed');\n",
+                    url = format!("file://{}", shim_path.display()),
+                ),
+            )
+            .expect("write check");
+            let status = std::process::Command::new("node")
+                .arg(&check_path)
+                .status()
+                .expect("spawn node");
+            assert!(
+                status.success(),
+                "nv_box_track_slot failed in node (minify={minify})"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minified_minimal_shim_prunes_dead_feature_branches_and_unreachable_tables() {
+        let dir = temp_dir("prune-dead-features");
+        let direct = set(&["ptr_eq", "copy", "unwindow"]);
+        let unmin = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &direct,
+            RuntimeFormat::EsmModule,
+            false,
+        )
+        .expect("emit unminified shim");
+        let emitted = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &direct,
+            RuntimeFormat::EsmModule,
+            true,
+        )
+        .expect("emit pruned minimal shim");
+
+        // Dead feature tables whose writers are absent must be pruned from exports.
+        for dead in [
+            "_chunk_view_of",
+            "_field_view_of",
+            "_fm_of",
+            "_live_addrs",
+            "_offset0_of",
+            "_pod_elem_view_of",
+            "_pod_unbyte_of",
+            "_pod_unelem_of",
+            "_pod_view_of",
+            "_sign_view_of",
+            "_split_of",
+            "_split_init",
+            "_unbyte_elem_of",
+            "_unelem_elem_of",
+            "_blocks",
+        ] {
+            assert!(
+                !emitted.names.iter().any(|n| n == dead),
+                "expected dead feature helper `{dead}` to be pruned from minified shim exports: {:?}",
+                emitted.names
+            );
+        }
+        assert!(
+            emitted.source.len() < unmin.source.len() / 2,
+            "expected pruned+minified shim to shrink by >50%: unmin={} min={}",
+            unmin.source.len(),
+            emitted.source.len()
+        );
+
+        // Verify the pruned shim parses and executes ptr_eq / copy / unwindow cleanly in Node.
+        let shim_path = dir.join("pruned.mjs");
+        fs::write(&shim_path, &emitted.source).expect("write pruned.mjs");
+        let check_path = dir.join("check.mjs");
+        fs::write(
+            &check_path,
+            format!(
+                "import * as __rt from {url:?};\n\
+                 const arr = [1, 2, 3, 4];\n\
+                 const p0 = {{ $b: arr, $o: 0 }};\n\
+                 const p2 = {{ $b: arr, $o: 2 }};\n\
+                 if (!__rt.ptr_eq(p0, {{ $b: arr, $o: 0 }})) throw new Error('ptr_eq eq failed');\n\
+                 if (__rt.ptr_eq(p0, p2)) throw new Error('ptr_eq neq failed');\n\
+                 __rt.copy(p2, p0, 2);\n\
+                 if (arr[2] !== 1 || arr[3] !== 2) throw new Error('copy failed: ' + arr);\n",
+                url = format!("file://{}", shim_path.display()),
+            ),
+        )
+        .expect("write check.mjs");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(status.success(), "pruned minimal shim failed in node");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pruned_inline_prelude_preserves_lexical_helper_owners_like_arm_str_memo() {
+        let dir = temp_dir("pruned_lexical_owner");
+        let direct = set(&["str_bytes", "bytes_str", "ptr_eq"]);
+        let emitted = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &direct,
+            RuntimeFormat::InlinePrelude,
+            true,
+        )
+        .expect("emit pruned inline prelude");
+        assert!(
+            emitted.names.iter().any(|n| n == "_str_memo_clear"),
+            "pruning must retain `_str_memo_clear` (owner of `_arm_str_memo`): {:?}",
+            emitted.names
+        );
+        let check_path = dir.join("check.mjs");
+        fs::write(
+            &check_path,
+            format!(
+                "{}\n\
+                 const rec = __rt.str_bytes('hello world');\n\
+                 if (rec.$l !== 11) throw new Error('bad len: ' + rec.$l);\n\
+                 const back = __rt.bytes_str(rec.$b, 0, rec.$l);\n\
+                 if (back !== 'hello world') throw new Error('bad roundtrip: ' + back);\n",
+                emitted.source,
+            ),
+        )
+        .expect("write check.mjs");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(status.success(), "pruned inline prelude failed in node");
         let _ = fs::remove_dir_all(&dir);
     }
 }

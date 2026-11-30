@@ -68,6 +68,8 @@ pub(crate) struct ShimIndex {
     pub(crate) order: Vec<String>,
     /// Every member's statement, by name ([`shim_members_ordered`]).
     pub(crate) members: BTreeMap<String, String>,
+    /// Top-level lexical helper bindings (`const`/`let`/`var`/`function`) -> owning runtime member.
+    bindings: BTreeMap<String, String>,
     /// The members each member's statement reaches directly: the runtime members it references,
     /// and the owner of every lexical helper binding it mentions.
     dependencies: BTreeMap<String, BTreeSet<String>>,
@@ -96,28 +98,35 @@ impl ShimIndex {
                 }
             }
         }
-        let dependencies = members
-            .iter()
-            .map(|(name, statement)| {
-                let mut dependencies = BTreeSet::new();
-                scan_js(statement, |event| match event {
-                    JsScanEvent::RtMember(member) => {
-                        dependencies.insert(member.to_owned());
-                    }
-                    JsScanEvent::Ident(token) => {
-                        if let Some(owner) = bindings.get(token) {
-                            dependencies.insert(owner.clone());
-                        }
-                    }
-                });
-                (name.clone(), dependencies)
-            })
-            .collect();
-        ShimIndex {
+        let mut index = ShimIndex {
             order,
             members,
-            dependencies,
-        }
+            bindings,
+            dependencies: BTreeMap::new(),
+        };
+        index.dependencies = index
+            .members
+            .iter()
+            .map(|(name, statement)| (name.clone(), index.statement_dependencies(statement)))
+            .collect();
+        index
+    }
+
+    /// Direct runtime member dependencies of any JS statement (both `(globalThis.)?__rt.<member>`
+    /// references and top-level lexical helper bindings owned by another runtime member).
+    pub(crate) fn statement_dependencies(&self, statement: &str) -> BTreeSet<String> {
+        let mut dependencies = BTreeSet::new();
+        scan_js(statement, |event| match event {
+            JsScanEvent::RtMember(member) => {
+                dependencies.insert(member.to_owned());
+            }
+            JsScanEvent::Ident(token) => {
+                if let Some(owner) = self.bindings.get(token) {
+                    dependencies.insert(owner.clone());
+                }
+            }
+        });
+        dependencies
     }
 
     /// `direct` and every member it transitively depends on. A name that is not a member is

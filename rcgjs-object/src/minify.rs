@@ -627,6 +627,22 @@ pub fn apply_renames(program: &str, renames: &BTreeMap<String, String>) -> Strin
     rewrite(program, renames).0
 }
 
+/// Computes `apply_renames(program, renames).len()` in one streaming pass without allocating a
+/// rewritten string or computing UTF-16 source-map column deltas.
+pub fn renamed_len(program: &str, renames: &BTreeMap<String, String>) -> usize {
+    if renames.is_empty() {
+        return program.len();
+    }
+    let mut delta: isize = 0;
+    for_each_ident(program, |_, ident| {
+        if let Some(short) = renames.get(ident) {
+            delta += short.len() as isize - ident.len() as isize;
+        }
+    });
+    usize::try_from(program.len() as isize + delta)
+        .expect("renamed program byte length stays nonnegative")
+}
+
 /// Rewrites item identifiers and rebases the item's generated source-map columns with them.
 ///
 /// Item minification runs after an object has already recorded its mappings. Every replacement is
@@ -857,6 +873,7 @@ mod tests {
             out.contains("return $c(x) + $a() + $a();"),
             "the call was shadowed:\n{out}"
         );
+        assert_eq!(renamed_len(&program, &renames), out.len());
     }
 
     #[test]

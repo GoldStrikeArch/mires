@@ -98,6 +98,13 @@ impl IndexedInterns {
     }
 }
 
+/// A cross-universe callee body and origin table whose `Interns` references have already been
+/// remapped into a caller universe so parallel workers can splice sites with `&InternsPool`.
+pub(crate) struct PreImportedCallee {
+    pub func: Func,
+    pub origins: Option<OriginTable>,
+}
+
 /// Per-universe pool of indexed mutable `Interns` tables shared across callers of one inliner run.
 ///
 /// Same-universe imports skip cloning and remapping `Interns` completely; cross-universe imports
@@ -133,6 +140,134 @@ impl InternsPool {
         self.universes.remove(&uk).map(|indexed| indexed.interns)
     }
 
+    /// Pre-validates a same-universe callee or pre-remaps a cross-universe callee's body,
+    /// reachable types, and origin table string/source-fact fields into `caller`'s universe once.
+    ///
+    /// Returns `Ok(None)` when `caller` and `provider` share the same interns table (validated),
+    /// or `Ok(Some(PreImportedCallee))` when cross-universe remapping succeeded.
+    pub(crate) fn pre_import_callee(
+        &mut self,
+        caller: &Metadata<'_>,
+        provider: &Metadata<'_>,
+        body: &Func,
+    ) -> Res<Option<PreImportedCallee>> {
+        let _scope = crate::profile::scope("inline.import");
+        if !caller.compatible(provider) {
+            return Err(InlineDecline::ObjectIncompatible);
+        }
+        let same_interns = std::ptr::eq(self.interns_of(caller), self.interns_of(provider));
+        if same_interns {
+            validate_same_universe(self.interns_of(caller), body)?;
+            return Ok(None);
+        }
+
+        let caller_uk = Self::universe_key(caller);
+        let mut target = if let Some(existing) = self.universes.remove(&caller_uk) {
+            existing
+        } else {
+            IndexedInterns::from_base(caller.interns.as_ref())
+        };
+        let mark = target.checkpoint();
+        let result = {
+            let source = self.interns_of(provider);
+            let mut remap = Remap {
+                source,
+                target: &mut target,
+                pending: Vec::new(),
+                seen: BTreeSet::new(),
+                new_types: Vec::new(),
+            };
+            let mut body = body.clone();
+            remap.func(&mut body).and_then(|()| {
+                remap.types()?;
+                let origins = pre_remap_origins(provider.origins.as_deref(), &mut remap)?;
+                let new_types = std::mem::take(&mut remap.new_types);
+                Ok((body, origins, new_types))
+            })
+        };
+        match result {
+            Ok((func, origins, new_types)) => {
+                for ty in new_types {
+                    target.interns.intern_type(ty);
+                }
+                self.universes.insert(caller_uk, target);
+                Ok(Some(PreImportedCallee { func, origins }))
+            }
+            Err(err) => {
+                target.rollback(mark);
+                self.universes.insert(caller_uk, target);
+                Err(err)
+            }
+        }
+    }
+
+    /// Read-only import using a [`Self::pre_import_callee`] result, safe to call concurrently from
+    /// parallel wavefront workers holding `&InternsPool`.
+    pub(crate) fn import_with_preimported<'m>(
+        &self,
+        caller: &Metadata<'m>,
+        provider: &Metadata<'m>,
+        body: &Func,
+        call: OriginId,
+        preimported: Option<&Result<Option<PreImportedCallee>, InlineDecline>>,
+    ) -> Res<(Func, Metadata<'m>, bool)> {
+        let _scope = crate::profile::scope("inline.import");
+        match preimported {
+            Some(Err(err)) => Err(*err),
+            Some(Ok(Some(pre))) => {
+                if !caller.compatible(provider) {
+                    return Err(InlineDecline::ObjectIncompatible);
+                }
+                let mut body = pre.func.clone();
+                let origins = remap_origins_same_universe(
+                    caller.origins.as_deref(),
+                    pre.origins.as_ref(),
+                    &mut body,
+                    call,
+                )?;
+                let imported = Metadata {
+                    universe: caller.universe,
+                    interns: Cow::Borrowed(caller.universe),
+                    origins,
+                    header: caller.header,
+                    summary: caller.summary.clone(),
+                };
+                Ok((body, imported, true))
+            }
+            Some(Ok(None)) => {
+                if !caller.compatible(provider) {
+                    return Err(InlineDecline::ObjectIncompatible);
+                }
+                let mut body = body.clone();
+                let origins = remap_origins_same_universe(
+                    caller.origins.as_deref(),
+                    provider.origins.as_deref(),
+                    &mut body,
+                    call,
+                )?;
+                Ok((body, same_universe_metadata(caller, origins), false))
+            }
+            None => {
+                if !caller.compatible(provider) {
+                    return Err(InlineDecline::ObjectIncompatible);
+                }
+                let interns = self.interns_of(caller);
+                if !std::ptr::eq(interns, self.interns_of(provider)) {
+                    return Err(InlineDecline::MetadataUnavailable);
+                }
+                validate_same_universe(interns, body)?;
+                let mut body = body.clone();
+                let origins = remap_origins_same_universe(
+                    caller.origins.as_deref(),
+                    provider.origins.as_deref(),
+                    &mut body,
+                    call,
+                )?;
+                Ok((body, same_universe_metadata(caller, origins), false))
+            }
+        }
+    }
+
     /// Imports `body` (and `provider.origins`) from `provider` into `caller`'s universe.
     ///
     /// Returns `(remapped_body, imported_meta, cross_universe)`. `imported_meta.interns` stays
@@ -160,18 +295,7 @@ impl InternsPool {
                 &mut body,
                 call,
             )?;
-            let imported = Metadata {
-                universe: caller.universe,
-                interns: if matches!(caller.interns, Cow::Owned(_)) {
-                    caller.interns.clone()
-                } else {
-                    Cow::Borrowed(caller.universe)
-                },
-                origins,
-                header: caller.header,
-                summary: caller.summary.clone(),
-            };
-            return Ok((body, imported, false));
+            return Ok((body, same_universe_metadata(caller, origins), false));
         }
 
         // Cross-universe import: ensure caller universe has one indexed copy in the pool.
@@ -225,6 +349,23 @@ impl InternsPool {
                 Err(err)
             }
         }
+    }
+}
+
+fn same_universe_metadata<'m>(
+    caller: &Metadata<'m>,
+    origins: Option<Cow<'m, OriginTable>>,
+) -> Metadata<'m> {
+    Metadata {
+        universe: caller.universe,
+        interns: if matches!(caller.interns, Cow::Owned(_)) {
+            caller.interns.clone()
+        } else {
+            Cow::Borrowed(caller.universe)
+        },
+        origins,
+        header: caller.header,
+        summary: caller.summary.clone(),
     }
 }
 
@@ -494,6 +635,33 @@ fn remap_origins_same_universe<'m>(
         }
         _ => Err(InlineDecline::OriginUnavailable),
     }
+}
+
+fn pre_remap_origins(
+    callee: Option<&OriginTable>,
+    remap: &mut Remap<'_>,
+) -> Res<Option<OriginTable>> {
+    let Some(callee) = callee else {
+        return Ok(None);
+    };
+    let mut origins = Vec::with_capacity(callee.origins.len());
+    for origin in &callee.origins {
+        let mut origin: Origin = origin.clone();
+        origin.source = origin.source.map(|id| remap.fact(id)).transpose()?;
+        origin.local_name = origin.local_name.map(|id| remap.string(id)).transpose()?;
+        if let OriginKind::Generated(name) = &mut origin.kind {
+            *name = remap.string(*name)?;
+        }
+        origins.push(origin);
+    }
+    Ok(Some(OriginTable {
+        origins,
+        statements: Vec::new(),
+        terminators: Vec::new(),
+        locals: Vec::new(),
+        item_path: callee.item_path,
+        root: callee.root,
+    }))
 }
 
 fn remap_origins_cross_universe<'m>(

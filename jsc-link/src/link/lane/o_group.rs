@@ -134,29 +134,48 @@ impl InlineRoundState {
         funcs: &BTreeMap<JsName, Result<Func, Decline>>,
         ctx: &Ctx<'_>,
     ) -> u64 {
-        let mut program: u64 = 0;
+        let mut work: Vec<(&JsName, &Func)> = Vec::new();
         for (name, func) in funcs {
             let needs_measure = self
                 .dirty_items
                 .as_ref()
                 .is_none_or(|dirty| dirty.contains(name));
-            if needs_measure {
-                let measured = func.as_ref().ok().and_then(|func| {
-                    let item = table.get(name)?;
-                    let input = lower_input(name, item, ctx, &[])?;
-                    crate::plan::cost::measure_inline_item(&input, func, &self.inline_renames)
-                });
-                match measured {
-                    Some((bytes, refs)) => {
-                        self.cached_sizes.insert(name.clone(), bytes);
-                        self.cached_refs.insert(name.clone(), refs);
-                    }
-                    None => {
-                        self.cached_sizes.remove(name);
-                        self.cached_refs.remove(name);
-                    }
+            if !needs_measure {
+                continue;
+            }
+            match func {
+                Ok(func) => work.push((name, func)),
+                Err(_) => {
+                    self.cached_sizes.remove(name);
+                    self.cached_refs.remove(name);
                 }
             }
+        }
+        // Measure largest functions first so dynamic work-stealing avoids tail-straggler stalls
+        // when a large function sits late in alphabetical `BTreeMap` order.
+        work.sort_by_key(|(_, func)| std::cmp::Reverse(func.blocks.len()));
+        let inline_renames = &self.inline_renames;
+        let measured_items = crate::par::map(&work, |&(name, func)| {
+            let measured = table.get(name).and_then(|item| {
+                let input = lower_input(name, item, ctx, &[])?;
+                crate::plan::cost::measure_inline_item(&input, func, inline_renames)
+            });
+            (name, measured)
+        });
+        for (name, measured) in measured_items {
+            match measured {
+                Some((bytes, refs)) => {
+                    self.cached_sizes.insert(name.clone(), bytes);
+                    self.cached_refs.insert(name.clone(), refs);
+                }
+                None => {
+                    self.cached_sizes.remove(name);
+                    self.cached_refs.remove(name);
+                }
+            }
+        }
+        let mut program: u64 = 0;
+        for name in funcs.keys() {
             if let Some(&bytes) = self.cached_sizes.get(name) {
                 program += bytes;
             } else {
@@ -463,6 +482,13 @@ fn run_post_inline_passes(
     (pruned_post_inline, round_devirt_applied, dirty)
 }
 
+/// Per-function result of parallel summary-driven pure-call DCE.
+struct SummaryDceOutcome {
+    rewritten: Option<(JsName, Func)>,
+    witnesses_recorded: u32,
+    witnesses_failed: u32,
+}
+
 /// D7(c): runs whole-map DCE with the summary-driven pure-call oracle (`Const`/`Read`,
 /// non-unwinding, zombie-free callees with unused results are deletable).
 fn run_summary_pure_call_dce(
@@ -472,57 +498,79 @@ fn run_summary_pure_call_dce(
     summaries: &Summaries,
     group: &mut OGroup,
 ) -> BTreeSet<JsName> {
+    let no_constant_params = !OPass::Constprop.enabled();
+    let check_witnesses = crate::opt::witness::enabled();
+    let outcomes = {
+        let work: Vec<(&JsName, &Func, &Interns)> = funcs
+            .iter()
+            .filter_map(|(name, res)| {
+                let interns = interns_map.get(name).copied()?;
+                let func = res.as_ref().ok()?;
+                Some((name, func, interns))
+            })
+            .collect();
+        crate::par::map(&work, |&(name, func, interns)| {
+            let oracle = |callee: &crate::jir::semantic::Callee| match callee {
+                crate::jir::semantic::Callee::Direct { link_name, .. } => {
+                    // An item with recorded zombies owes its compile-time diagnostics: deleting
+                    // the call would drop the item and silence them, purity notwithstanding.
+                    let diagnosed = interns
+                        .str(*link_name)
+                        .and_then(|callee_name| table.get(callee_name))
+                        .is_some_and(|item| !item.zombies.is_empty());
+                    !diagnosed
+                        && summaries
+                            .callee(interns, *link_name)
+                            .is_some_and(|summary| {
+                                summary.purity != effects::Purity::Effect && !summary.may_unwind
+                            })
+                }
+                _ => false,
+            };
+            let options = crate::opt::dce::Options {
+                no_constant_params,
+                no_deletions: false,
+                pure_call: Some(&oracle),
+            };
+            let mut rewritten = func.clone();
+            let mut witnesses = Vec::new();
+            if !crate::opt::dce::run_with(&mut rewritten, &interns.types, &options, &mut witnesses)
+            {
+                return SummaryDceOutcome {
+                    rewritten: None,
+                    witnesses_recorded: 0,
+                    witnesses_failed: 0,
+                };
+            }
+            let witnesses_recorded = witnesses.len() as u32;
+            let verified = rewritten
+                .verify_carriers(&interns.types, crate::opt::observed_carriers(&rewritten))
+                .is_ok();
+            let checked = !check_witnesses
+                || crate::opt::witness::check_all(&witnesses, &rewritten, &interns.types).is_ok();
+            if !verified || !checked {
+                return SummaryDceOutcome {
+                    rewritten: None,
+                    witnesses_recorded,
+                    witnesses_failed: u32::from(verified),
+                };
+            }
+            SummaryDceOutcome {
+                rewritten: Some((name.clone(), rewritten)),
+                witnesses_recorded,
+                witnesses_failed: 0,
+            }
+        })
+    };
     let mut modified = BTreeSet::new();
-    let names: Vec<JsName> = funcs.keys().cloned().collect();
-    for name in names {
-        let Some(interns) = interns_map.get(&name).copied() else {
-            continue;
-        };
-        let Some(Ok(func)) = funcs.get(&name) else {
-            continue;
-        };
-        let oracle = |callee: &crate::jir::semantic::Callee| match callee {
-            crate::jir::semantic::Callee::Direct { link_name, .. } => {
-                // An item with recorded zombies owes its compile-time diagnostics: deleting the
-                // call would drop the item and silence them, purity notwithstanding.
-                let diagnosed = interns
-                    .str(*link_name)
-                    .and_then(|name| table.get(name))
-                    .is_some_and(|item| !item.zombies.is_empty());
-                !diagnosed
-                    && summaries
-                        .callee(interns, *link_name)
-                        .is_some_and(|summary| {
-                            summary.purity != effects::Purity::Effect && !summary.may_unwind
-                        })
-            }
-            _ => false,
-        };
-        let options = crate::opt::dce::Options {
-            no_constant_params: !OPass::Constprop.enabled(),
-            no_deletions: false,
-            pure_call: Some(&oracle),
-        };
-        let mut rewritten = func.clone();
-        let mut witnesses = Vec::new();
-        if !crate::opt::dce::run_with(&mut rewritten, &interns.types, &options, &mut witnesses) {
-            continue;
+    for outcome in outcomes {
+        group.witnesses_recorded += outcome.witnesses_recorded;
+        group.witnesses_failed += outcome.witnesses_failed;
+        if let Some((name, rewritten)) = outcome.rewritten {
+            modified.insert(name.clone());
+            group.dce_items.insert(name.clone());
+            funcs.insert(name, Ok(rewritten));
         }
-        group.witnesses_recorded += witnesses.len() as u32;
-        let verified = rewritten
-            .verify_carriers(&interns.types, crate::opt::observed_carriers(&rewritten))
-            .is_ok();
-        let checked = !crate::opt::witness::enabled()
-            || crate::opt::witness::check_all(&witnesses, &rewritten, &interns.types).is_ok();
-        if !verified || !checked {
-            if verified {
-                group.witnesses_failed += 1;
-            }
-            continue;
-        }
-        modified.insert(name.clone());
-        group.dce_items.insert(name.clone());
-        funcs.insert(name, Ok(rewritten));
     }
     modified
 }

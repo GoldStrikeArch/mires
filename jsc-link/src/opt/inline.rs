@@ -56,8 +56,8 @@ use super::cfg::Cfg;
 use super::{candidates, observed_carriers};
 
 mod remap;
-use remap::InternsPool;
 pub(crate) use remap::Metadata;
+use remap::{InternsPool, PreImportedCallee};
 
 /// The program growth ceiling, as a fraction denominator of the measured per-item byte sum.
 ///
@@ -204,6 +204,20 @@ impl InlineStats {
         *self.declined.entry(reason).or_default() += 1;
     }
 
+    fn merge(&mut self, other: Self) {
+        self.applied += other.applied;
+        self.cross_object_applied += other.cross_object_applied;
+        self.declined_budget += other.declined_budget;
+        for (reason, count) in other.declined {
+            *self.declined.entry(reason).or_default() += count;
+        }
+        self.bytes_before += other.bytes_before;
+        self.bytes_after += other.bytes_after;
+        self.witnesses_recorded += other.witnesses_recorded;
+        self.witnesses_failed += other.witnesses_failed;
+        self.items.extend(other.items);
+    }
+
     pub fn declines_json(&self) -> String {
         use std::fmt::Write as _;
         let mut out = String::from("{");
@@ -269,9 +283,9 @@ fn debug_func_filter() -> Option<&'static str> {
 pub(crate) struct InlineConfig<'a> {
     pub graph: &'a Callgraph,
     pub items: &'a ItemIndex,
-    pub measure: &'a dyn Fn(&JsName, &Func, &Metadata<'_>) -> Option<Measurement>,
-    pub sole_referrer: &'a dyn Fn(&JsName, &JsName) -> bool,
-    pub zombie_free: &'a dyn Fn(&JsName) -> bool,
+    pub measure: &'a (dyn Fn(&JsName, &Func, &Metadata<'_>) -> Option<Measurement> + Sync),
+    pub sole_referrer: &'a (dyn Fn(&JsName, &JsName) -> bool + Sync),
+    pub zombie_free: &'a (dyn Fn(&JsName) -> bool + Sync),
     pub program_bytes: u64,
     pub sizes: &'a BTreeMap<JsName, u64>,
     pub allow_std_post_repr: bool,
@@ -549,6 +563,70 @@ struct InlinedBatch<'m> {
     used_pool_interns: bool,
 }
 
+type PreImportMap =
+    BTreeMap<usize, BTreeMap<JsName, Result<Option<PreImportedCallee>, InlineDecline>>>;
+
+enum ImportBackend<'p> {
+    Mutable(&'p mut InternsPool),
+    PreImported {
+        pool: &'p InternsPool,
+        preimported: &'p PreImportMap,
+    },
+}
+
+impl ImportBackend<'_> {
+    fn pool(&self) -> &InternsPool {
+        match self {
+            Self::Mutable(pool) => pool,
+            Self::PreImported { pool, .. } => pool,
+        }
+    }
+
+    fn interns_of<'a>(&'a self, meta: &'a Metadata<'_>) -> &'a Interns {
+        self.pool().interns_of(meta)
+    }
+
+    fn import<'m>(
+        &mut self,
+        caller: &Metadata<'m>,
+        provider: &Metadata<'m>,
+        callee: &JsName,
+        body: &Func,
+        call: OriginId,
+    ) -> Result<(Func, Metadata<'m>, bool), InlineDecline> {
+        match self {
+            Self::Mutable(pool) => pool.import_into(caller, provider, body, call),
+            Self::PreImported { pool, preimported } => {
+                let caller_uk = InternsPool::universe_key(caller);
+                let pre = preimported.get(&caller_uk).and_then(|map| map.get(callee));
+                pool.import_with_preimported(caller, provider, body, call, pre)
+            }
+        }
+    }
+}
+
+struct AcceptedCaller<'m> {
+    func: Func,
+    metadata: Metadata<'m>,
+    bytes: u64,
+    used_pool_interns: bool,
+    applied_here: u32,
+}
+
+struct CallerWorkResult<'m> {
+    accepted: Option<AcceptedCaller<'m>>,
+    entry_bytes: u64,
+    net_growth_charged: i64,
+    stats: InlineStats,
+    mutual_inlined: Vec<JsName>,
+}
+
+struct PreparedCaller {
+    caller: JsName,
+    sites: Vec<Site>,
+    weight: (usize, usize),
+}
+
 /// Shared execution context across callers for one inliner pass.
 struct InlineCx<'a> {
     config: InlineConfig<'a>,
@@ -586,20 +664,21 @@ impl<'a> InlineCx<'a> {
         }
     }
 
-    fn measure_with_pool(
-        &self,
-        name: &JsName,
+    fn collect_sites(
+        &mut self,
+        caller: &JsName,
         func: &Func,
-        meta: &Metadata<'_>,
-    ) -> Option<Measurement> {
-        let view = Metadata {
-            universe: meta.universe,
-            interns: Cow::Borrowed(self.pool.interns_of(meta)),
-            origins: meta.origins.as_deref().map(Cow::Borrowed),
-            header: meta.header,
-            summary: meta.summary.as_deref().map(Cow::Borrowed),
+        caller_metadata: &Metadata<'_>,
+        lookup: SiteLookup<'_, '_>,
+    ) -> Vec<Site> {
+        let collector = SiteCollector {
+            config: &self.config,
+            speed: self.cost.speed,
+            pool: &self.pool,
+            base_mutual_callees: &self.inlined_mutual_callees,
+            local_mutual_callees: &[],
         };
-        (self.config.measure)(name, func, &view)
+        collector.collect_sites(caller, func, caller_metadata, lookup, Some(&mut self.stats))
     }
 
     fn run<'m>(
@@ -607,245 +686,26 @@ impl<'a> InlineCx<'a> {
         funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
         metadata: &mut BTreeMap<JsName, Metadata<'m>>,
     ) -> (InlineStats, BTreeMap<usize, Arc<Interns>>) {
-        let order: Vec<JsName> = self.config.graph.sccs.iter().flatten().cloned().collect();
-        for caller in &order {
-            if self.inlined_mutual_callees.contains(caller) {
-                continue;
-            }
-            let Some(current_metadata) = metadata.get(caller).cloned() else {
-                continue;
-            };
-            let Some(Ok(func)) = funcs.get(caller) else {
-                continue;
-            };
-            let lookup = SiteLookup { funcs, metadata };
-            let sites = self.collect_sites(caller, func, &current_metadata, lookup, true);
-            if sites.is_empty() {
-                continue;
-            }
-            let entry_bytes = match self.sizes.get(caller).copied() {
-                Some(bytes) => bytes,
-                None => match self.measure_with_pool(caller, func, &current_metadata) {
-                    Some((bytes, _)) => bytes,
-                    None => continue,
-                },
-            };
-            let current = func.clone();
-            let looping = Cfg::of(&current).looping_blocks();
-            let mut state = CallerState {
-                caller,
-                current,
-                metadata: current_metadata,
-                entry_bytes,
-                limit: self.cost.caller_limit(entry_bytes),
-                bytes: entry_bytes,
-                looping,
-                applied_here: 0,
-                accepted: None,
-                used_pool_interns: false,
-            };
-            // Back to front within each block, so an earlier splice never moves a later site in
-            // the same block (splicing only splits `site.block` and appends new blocks). Under
-            // speed-first mode, prioritize sites inside loops before cold pre/post-loop sites so
-            // cold callees cannot consume the caller size cap before inner-loop leaf helpers (e.g.
-            // SHA-512's `Word::{ror,add}` inside the 80-round compression loop) get inlined for
-            // PEA.
-            let mut site_order: Vec<usize> = (0..sites.len()).rev().collect();
-            if self.cost.speed {
-                site_order.sort_by_key(|&idx| {
-                    let s = &sites[idx];
-                    (
-                        !state.looping.get(s.block).copied().unwrap_or(false),
-                        std::cmp::Reverse(s.block),
-                        std::cmp::Reverse(s.op),
-                    )
-                });
-            }
-            let mut processed = vec![false; sites.len()];
-            let mut batch_failed_callees: BTreeSet<JsName> = BTreeSet::new();
-            let first_cold = if self.cost.speed {
-                site_order
-                    .iter()
-                    .position(|&idx| {
-                        !state
-                            .looping
-                            .get(sites[idx].block)
-                            .copied()
-                            .unwrap_or(false)
-                    })
-                    .unwrap_or(site_order.len())
-            } else {
-                0
-            };
-            let empty_blocked = BTreeSet::new();
-            // Process hot loop sites first with exact per-site / same-callee precision.
-            for pos in 0..first_cold {
-                let site_idx = site_order[pos];
-                if processed[site_idx] {
-                    continue;
-                }
-                if self.try_same_callee_batch_at(
-                    &mut state,
-                    &sites,
-                    &site_order[pos..first_cold],
-                    SameCalleeBatchCx {
-                        processed: &mut processed,
-                        failed_callees: &mut batch_failed_callees,
-                        pre_blocked_blocks: &empty_blocked,
-                    },
-                    lookup,
-                ) {
-                    continue;
-                }
-                processed[site_idx] = true;
-                self.try_inline_site(&mut state, &sites[site_idx], lookup);
-            }
-            // Under ReleaseSpeed, resolve repeated cold callees first (committing or
-            // fast-declining them in O(1) lowerings instead of bisecting heterogeneous chunks
-            // full of one rejecting callee), then batch remaining heterogeneous cold sites.
-            if self.cost.speed
-                && state.current.blocks.len() >= 128
-                && site_order.len().saturating_sub(first_cold) >= 16
-            {
-                let cold_slice = &site_order[first_cold..];
-                let mut cold_counts: BTreeMap<&JsName, usize> = BTreeMap::new();
-                for &idx in cold_slice {
-                    if !processed[idx] {
-                        *cold_counts.entry(&sites[idx].callee).or_default() += 1;
-                    }
-                }
-                let mut pre_blocked = BTreeSet::new();
-                for pos in 0..cold_slice.len() {
-                    let site_idx = cold_slice[pos];
-                    if processed[site_idx] {
-                        continue;
-                    }
-                    let site = &sites[site_idx];
-                    if !pre_blocked.contains(&site.block)
-                        && cold_counts.get(&site.callee).copied().unwrap_or(0) >= 4
-                        && self.try_same_callee_batch_at(
-                            &mut state,
-                            &sites,
-                            &cold_slice[pos..],
-                            SameCalleeBatchCx {
-                                processed: &mut processed,
-                                failed_callees: &mut batch_failed_callees,
-                                pre_blocked_blocks: &pre_blocked,
-                            },
-                            lookup,
-                        )
-                    {
-                        continue;
-                    }
-                    if !processed[site_idx] {
-                        pre_blocked.insert(site.block);
-                    }
-                }
-                self.try_speed_cold_batches(&mut state, &sites, cold_slice, &mut processed, lookup);
-            }
-            for pos in first_cold..site_order.len() {
-                let site_idx = site_order[pos];
-                if processed[site_idx] {
-                    continue;
-                }
-                if self.try_same_callee_batch_at(
-                    &mut state,
-                    &sites,
-                    &site_order[pos..],
-                    SameCalleeBatchCx {
-                        processed: &mut processed,
-                        failed_callees: &mut batch_failed_callees,
-                        pre_blocked_blocks: &empty_blocked,
-                    },
-                    lookup,
-                ) {
-                    continue;
-                }
-                processed[site_idx] = true;
-                self.try_inline_site(&mut state, &sites[site_idx], lookup);
-            }
-
-            // Multi-site sole-caller batching: when a callee has K > 1 sites in its sole referrer
-            // and intermediate sites left `removed == 0` with `net > 0`, try splicing all
-            // remaining sites to that callee as one atomic transaction.
-            let mut sole_site_counts: BTreeMap<JsName, usize> = BTreeMap::new();
-            for site in &sites {
-                if !site.host_boundary && (self.config.sole_referrer)(&site.callee, caller) {
-                    *sole_site_counts.entry(site.callee.clone()).or_default() += 1;
+        let graph = self.config.graph;
+        let wavefronts = graph.scc_wavefronts();
+        for level_sccs in wavefronts {
+            let mut singletons: Vec<&JsName> = Vec::new();
+            let mut cyclics: Vec<usize> = Vec::new();
+            for scc_idx in level_sccs {
+                let scc = &graph.sccs[scc_idx];
+                if scc.len() == 1 {
+                    singletons.push(&scc[0]);
+                } else if !scc.is_empty() {
+                    cyclics.push(scc_idx);
                 }
             }
-            let batch_callees: Vec<JsName> = sole_site_counts
-                .into_iter()
-                .filter_map(|(callee, count)| (count > 1).then_some(callee))
-                .collect();
-            if !batch_callees.is_empty() {
-                if let Some(clean) = state.accepted.as_ref() {
-                    state.current = clean.clone();
-                }
-                for callee in batch_callees {
-                    let remaining: Vec<Site> = self
-                        .collect_sites(state.caller, &state.current, &state.metadata, lookup, false)
-                        .into_iter()
-                        .filter(|site| site.callee == callee)
-                        .collect();
-                    if remaining.is_empty()
-                        || remaining.iter().any(|site| site.host_boundary)
-                        || count_item_refs(
-                            &state.current,
-                            self.pool.interns_of(&state.metadata),
-                            callee.as_str(),
-                        ) != remaining.len()
-                    {
-                        continue;
-                    }
-                    let Some(Ok(callee_func)) = funcs.get(&callee) else {
-                        continue;
-                    };
-                    let Some(provider) = metadata.get(&callee) else {
-                        continue;
-                    };
-                    match crate::profile::time("inline.sole_batch", || {
-                        self.try_inline_sole_caller_batch(
-                            &state,
-                            &callee,
-                            &remaining,
-                            callee_func,
-                            provider,
-                        )
-                    }) {
-                        Ok(batch) => {
-                            self.stats.witnesses_recorded += 1;
-                            state.bytes = batch.after_bytes;
-                            state.applied_here += batch.sites_applied;
-                            self.stats.cross_object_applied += batch.cross_object;
-                            state.used_pool_interns |= batch.used_pool_interns;
-                            state.metadata = batch.metadata;
-                            state.current = batch.candidate.clone();
-                            state.accepted = Some(batch.candidate);
-                        }
-                        Err(reason) => {
-                            if reason == InlineDecline::CostRejected {
-                                self.stats.declined_budget += 1;
-                            }
-                            self.stats.decline(reason);
-                        }
-                    }
-                }
+            if !singletons.is_empty() {
+                self.run_singleton_wave(&singletons, funcs, metadata);
             }
-
-            if let Some(current) = state.accepted {
-                let caller_uk = InternsPool::universe_key(&state.metadata);
-                if state.used_pool_interns {
-                    self.committed_universes.insert(caller_uk);
-                    self.pool_updated_callers.push((caller.clone(), caller_uk));
+            for scc_idx in cyclics {
+                for caller in &graph.sccs[scc_idx] {
+                    self.run_caller_sequential(caller, funcs, metadata);
                 }
-                self.stats.applied += state.applied_here;
-                self.stats.bytes_before += state.entry_bytes;
-                self.stats.bytes_after += state.bytes;
-                self.stats.items.insert(caller.clone());
-                self.sizes.insert(caller.clone(), state.bytes);
-                funcs.insert(caller.clone(), Ok(current));
-                metadata.insert(caller.clone(), state.metadata);
             }
         }
         let mut shared_interns = BTreeMap::new();
@@ -872,10 +732,604 @@ impl<'a> InlineCx<'a> {
         (self.stats, shared_interns)
     }
 
-    /// Under `ReleaseSpeed`, batches cold sites in giant callers (`>= 128` blocks, `>= 16` cold
-    /// sites): first commits all cap-exempt tiny leaf sites in one shot (bisecting only on rare
-    /// verification failures), then packs non-exempt cold sites into headroom-bounded chunks and
-    /// stops re-lowering once the caller's hard size cap is saturated.
+    fn run_singleton_wave<'m>(
+        &mut self,
+        singletons: &[&JsName],
+        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) {
+        if singletons.len() == 1 || crate::par::num_threads() <= 1 {
+            for &caller in singletons {
+                self.run_caller_sequential(caller, funcs, metadata);
+            }
+            return;
+        }
+
+        // 1. Deterministic serial pre-step: collect sites and collect-time declines in exact
+        //    ascending `scc_idx` order.
+        let mut prepared: Vec<PreparedCaller> = Vec::new();
+        for &caller in singletons {
+            if self.inlined_mutual_callees.contains(caller) {
+                continue;
+            }
+            let Some(current_metadata) = metadata.get(caller) else {
+                continue;
+            };
+            let Some(Ok(func)) = funcs.get(caller) else {
+                continue;
+            };
+            let lookup = SiteLookup { funcs, metadata };
+            let sites = self.collect_sites(caller, func, current_metadata, lookup);
+            if sites.is_empty() {
+                continue;
+            }
+            prepared.push(PreparedCaller {
+                caller: caller.clone(),
+                weight: (func.blocks.len(), sites.len()),
+                sites,
+            });
+        }
+        if prepared.is_empty() {
+            return;
+        }
+        if prepared.len() == 1 {
+            let item = &prepared[0];
+            self.run_prepared_caller_sequential(&item.caller, &item.sites, None, funcs, metadata);
+            return;
+        }
+
+        // 2. Deterministic pre-import pass: pre-validate same-universe callees and pre-remap each
+        //    distinct cross-universe `(caller_uk, callee)` pair once before spawning workers.
+        let mut preimported: PreImportMap = BTreeMap::new();
+        for item in &prepared {
+            let Some(caller_meta) = metadata.get(&item.caller) else {
+                continue;
+            };
+            let caller_uk = InternsPool::universe_key(caller_meta);
+            for site in &item.sites {
+                let entry = preimported.entry(caller_uk).or_default();
+                if entry.contains_key(&site.callee) {
+                    continue;
+                }
+                if let (Some(provider), Some(Ok(callee_func))) =
+                    (metadata.get(&site.callee), funcs.get(&site.callee))
+                {
+                    let res = self
+                        .pool
+                        .pre_import_callee(caller_meta, provider, callee_func);
+                    entry.insert(site.callee.clone(), res);
+                }
+            }
+        }
+
+        // 3. Parallel per-caller execution sorted heaviest-first to eliminate straggler stalls,
+        //    then reassembled in exact original `scc_idx` order.
+        let base_growth = self.cost.growth;
+        let mut work_order: Vec<usize> = (0..prepared.len()).collect();
+        work_order.sort_by(|&a, &b| {
+            prepared[b]
+                .weight
+                .cmp(&prepared[a].weight)
+                .then_with(|| a.cmp(&b))
+        });
+        let par_results: Vec<CallerWorkResult<'m>> = {
+            let lookup = SiteLookup {
+                funcs: &*funcs,
+                metadata: &*metadata,
+            };
+            let config = &self.config;
+            let sizes = &self.sizes;
+            let committed_universes = &self.committed_universes;
+            let base_mutual_callees = &self.inlined_mutual_callees;
+            let pool = &self.pool;
+            let preimported_ref = &preimported;
+            let speed = self.cost.speed;
+            let budget = self.cost.budget;
+            crate::par::map(&work_order, |&orig_idx| {
+                let item = &prepared[orig_idx];
+                let caller = &item.caller;
+                let func = lookup
+                    .funcs
+                    .get(caller)
+                    .and_then(|r| r.as_ref().ok())
+                    .expect("prepared caller has Ok func");
+                let current_metadata = lookup
+                    .metadata
+                    .get(caller)
+                    .cloned()
+                    .expect("prepared caller has metadata");
+                let worker = CallerWorker {
+                    config,
+                    sizes,
+                    committed_universes,
+                    base_mutual_callees,
+                    cost: CostModel {
+                        speed,
+                        budget,
+                        growth: base_growth,
+                    },
+                    backend: ImportBackend::PreImported {
+                        pool,
+                        preimported: preimported_ref,
+                    },
+                    stats: InlineStats::default(),
+                    mutual_inlined: Vec::new(),
+                };
+                worker.process_caller(caller, func, current_metadata, &item.sites, lookup)
+            })
+        };
+        let mut ordered_results: Vec<Option<CallerWorkResult<'m>>> =
+            (0..prepared.len()).map(|_| None).collect();
+        for (orig_idx, res) in work_order.into_iter().zip(par_results) {
+            ordered_results[orig_idx] = Some(res);
+        }
+
+        // 4. Deterministic commit barrier in exact original `scc_idx` order.
+        let budget_limit = self.cost.budget as i64;
+        for (item, maybe_res) in prepared.into_iter().zip(ordered_results) {
+            let work_res = maybe_res.expect("every prepared caller produced a result");
+            let budget_conflict = (work_res.net_growth_charged > 0
+                && self.cost.growth + work_res.net_growth_charged > budget_limit)
+                || (base_growth <= budget_limit && self.cost.growth > budget_limit);
+            if budget_conflict {
+                self.run_prepared_caller_sequential(
+                    &item.caller,
+                    &item.sites,
+                    Some(&preimported),
+                    funcs,
+                    metadata,
+                );
+            } else {
+                self.commit_caller_result(&item.caller, work_res, funcs, metadata);
+            }
+        }
+    }
+
+    fn run_caller_sequential<'m>(
+        &mut self,
+        caller: &JsName,
+        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) {
+        if self.inlined_mutual_callees.contains(caller) {
+            return;
+        }
+        let Some(current_metadata) = metadata.get(caller) else {
+            return;
+        };
+        let Some(Ok(func)) = funcs.get(caller) else {
+            return;
+        };
+        let lookup = SiteLookup { funcs, metadata };
+        let sites = self.collect_sites(caller, func, current_metadata, lookup);
+        if sites.is_empty() {
+            return;
+        }
+        self.run_prepared_caller_sequential(caller, &sites, None, funcs, metadata);
+    }
+
+    fn run_prepared_caller_sequential<'m>(
+        &mut self,
+        caller: &JsName,
+        sites: &[Site],
+        preimported: Option<&PreImportMap>,
+        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) {
+        let Some(current_metadata) = metadata.get(caller).cloned() else {
+            return;
+        };
+        let Some(Ok(func)) = funcs.get(caller) else {
+            return;
+        };
+        let lookup = SiteLookup {
+            funcs: &*funcs,
+            metadata: &*metadata,
+        };
+        let backend = match preimported {
+            Some(preimported) => ImportBackend::PreImported {
+                pool: &self.pool,
+                preimported,
+            },
+            None => ImportBackend::Mutable(&mut self.pool),
+        };
+        let worker = CallerWorker {
+            config: &self.config,
+            sizes: &self.sizes,
+            committed_universes: &self.committed_universes,
+            base_mutual_callees: &self.inlined_mutual_callees,
+            cost: CostModel {
+                speed: self.cost.speed,
+                budget: self.cost.budget,
+                growth: self.cost.growth,
+            },
+            backend,
+            stats: InlineStats::default(),
+            mutual_inlined: Vec::new(),
+        };
+        let res = worker.process_caller(caller, func, current_metadata, sites, lookup);
+        self.commit_caller_result(caller, res, funcs, metadata);
+    }
+
+    fn commit_caller_result<'m>(
+        &mut self,
+        caller: &JsName,
+        res: CallerWorkResult<'m>,
+        funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+        metadata: &mut BTreeMap<JsName, Metadata<'m>>,
+    ) {
+        self.cost.growth += res.net_growth_charged;
+        self.stats.merge(res.stats);
+        self.inlined_mutual_callees.extend(res.mutual_inlined);
+        if let Some(accepted) = res.accepted {
+            let caller_uk = InternsPool::universe_key(&accepted.metadata);
+            if accepted.used_pool_interns || self.committed_universes.contains(&caller_uk) {
+                self.committed_universes.insert(caller_uk);
+                self.pool_updated_callers.push((caller.clone(), caller_uk));
+            }
+            self.stats.applied += accepted.applied_here;
+            self.stats.bytes_before += res.entry_bytes;
+            self.stats.bytes_after += accepted.bytes;
+            self.stats.items.insert(caller.clone());
+            self.sizes.insert(caller.clone(), accepted.bytes);
+            funcs.insert(caller.clone(), Ok(accepted.func));
+            metadata.insert(caller.clone(), accepted.metadata);
+        }
+    }
+}
+
+/// Per-caller execution context shared by sequential runs and parallel wavefront workers.
+struct CallerWorker<'a, 'p> {
+    config: &'a InlineConfig<'a>,
+    sizes: &'a BTreeMap<JsName, u64>,
+    committed_universes: &'a BTreeSet<usize>,
+    base_mutual_callees: &'a BTreeSet<JsName>,
+    cost: CostModel,
+    backend: ImportBackend<'p>,
+    stats: InlineStats,
+    mutual_inlined: Vec<JsName>,
+}
+
+impl CallerWorker<'_, '_> {
+    fn measure_with_pool(
+        &self,
+        name: &JsName,
+        func: &Func,
+        meta: &Metadata<'_>,
+    ) -> Option<Measurement> {
+        let view = Metadata {
+            universe: meta.universe,
+            interns: Cow::Borrowed(self.backend.interns_of(meta)),
+            origins: meta.origins.as_deref().map(Cow::Borrowed),
+            header: meta.header,
+            summary: meta.summary.as_deref().map(Cow::Borrowed),
+        };
+        (self.config.measure)(name, func, &view)
+    }
+
+    fn collect_sites_silent(
+        &self,
+        caller: &JsName,
+        func: &Func,
+        caller_metadata: &Metadata<'_>,
+        lookup: SiteLookup<'_, '_>,
+    ) -> Vec<Site> {
+        let collector = SiteCollector {
+            config: self.config,
+            speed: self.cost.speed,
+            pool: self.backend.pool(),
+            base_mutual_callees: self.base_mutual_callees,
+            local_mutual_callees: &self.mutual_inlined,
+        };
+        collector.collect_sites(caller, func, caller_metadata, lookup, None)
+    }
+
+    fn process_caller<'m>(
+        mut self,
+        caller: &JsName,
+        func: &Func,
+        current_metadata: Metadata<'m>,
+        sites: &[Site],
+        lookup: SiteLookup<'_, 'm>,
+    ) -> CallerWorkResult<'m> {
+        let start_growth = self.cost.growth;
+        let entry_bytes = match self.sizes.get(caller).copied() {
+            Some(bytes) => bytes,
+            None => match self.measure_with_pool(caller, func, &current_metadata) {
+                Some((bytes, _)) => bytes,
+                None => {
+                    return CallerWorkResult {
+                        accepted: None,
+                        entry_bytes: 0,
+                        net_growth_charged: 0,
+                        stats: self.stats,
+                        mutual_inlined: self.mutual_inlined,
+                    };
+                }
+            },
+        };
+        let current = func.clone();
+        let looping = Cfg::of(&current).looping_blocks();
+        let mut state = CallerState {
+            caller,
+            current,
+            metadata: current_metadata,
+            entry_bytes,
+            limit: self.cost.caller_limit(entry_bytes),
+            bytes: entry_bytes,
+            looping,
+            applied_here: 0,
+            accepted: None,
+            used_pool_interns: false,
+        };
+        // Back to front within each block, so an earlier splice never moves a later site in
+        // the same block (splicing only splits `site.block` and appends new blocks). Under
+        // speed-first mode, prioritize sites inside loops before cold pre/post-loop sites so
+        // cold callees cannot consume the caller size cap before inner-loop leaf helpers (e.g.
+        // SHA-512's `Word::{ror,add}` inside the 80-round compression loop) get inlined for
+        // PEA.
+        let mut site_order: Vec<usize> = (0..sites.len()).rev().collect();
+        if self.cost.speed {
+            site_order.sort_by_key(|&idx| {
+                let s = &sites[idx];
+                (
+                    !state.looping.get(s.block).copied().unwrap_or(false),
+                    std::cmp::Reverse(s.block),
+                    std::cmp::Reverse(s.op),
+                )
+            });
+        }
+        let mut processed = vec![false; sites.len()];
+        let mut batch_failed_callees: BTreeSet<JsName> = BTreeSet::new();
+        let first_cold = if self.cost.speed {
+            site_order
+                .iter()
+                .position(|&idx| {
+                    !state
+                        .looping
+                        .get(sites[idx].block)
+                        .copied()
+                        .unwrap_or(false)
+                })
+                .unwrap_or(site_order.len())
+        } else {
+            0
+        };
+        let empty_blocked = BTreeSet::new();
+        // Under ReleaseSpeed, batch cap- and budget-exempt tiny leaf sites inside loops first so
+        // medium-large callers inline them in one lowering instead of N.
+        if self.cost.speed && state.current.blocks.len() >= 32 && first_cold >= 4 {
+            let _ = self.try_speed_exempt_batch(
+                &mut state,
+                sites,
+                &site_order[..first_cold],
+                &mut processed,
+                lookup,
+            );
+        }
+        // Process remaining hot loop sites with exact per-site / same-callee precision.
+        for pos in 0..first_cold {
+            let site_idx = site_order[pos];
+            if processed[site_idx] {
+                continue;
+            }
+            if self.try_same_callee_batch_at(
+                &mut state,
+                sites,
+                &site_order[pos..first_cold],
+                SameCalleeBatchCx {
+                    processed: &mut processed,
+                    failed_callees: &mut batch_failed_callees,
+                    pre_blocked_blocks: &empty_blocked,
+                },
+                lookup,
+            ) {
+                continue;
+            }
+            processed[site_idx] = true;
+            self.try_inline_site(&mut state, &sites[site_idx], lookup);
+        }
+        // Under ReleaseSpeed, resolve repeated cold callees first (committing or
+        // fast-declining them in O(1) lowerings instead of bisecting heterogeneous chunks
+        // full of one rejecting callee), then batch remaining heterogeneous cold sites.
+        if self.cost.speed
+            && state.current.blocks.len() >= 32
+            && site_order.len().saturating_sub(first_cold) >= 8
+        {
+            let cold_slice = &site_order[first_cold..];
+            let mut cold_counts: BTreeMap<&JsName, usize> = BTreeMap::new();
+            for &idx in cold_slice {
+                if !processed[idx] {
+                    *cold_counts.entry(&sites[idx].callee).or_default() += 1;
+                }
+            }
+            let mut pre_blocked = BTreeSet::new();
+            for pos in 0..cold_slice.len() {
+                let site_idx = cold_slice[pos];
+                if processed[site_idx] {
+                    continue;
+                }
+                let site = &sites[site_idx];
+                if !pre_blocked.contains(&site.block)
+                    && cold_counts.get(&site.callee).copied().unwrap_or(0) >= 4
+                    && self.try_same_callee_batch_at(
+                        &mut state,
+                        sites,
+                        &cold_slice[pos..],
+                        SameCalleeBatchCx {
+                            processed: &mut processed,
+                            failed_callees: &mut batch_failed_callees,
+                            pre_blocked_blocks: &pre_blocked,
+                        },
+                        lookup,
+                    )
+                {
+                    continue;
+                }
+                if !processed[site_idx] {
+                    pre_blocked.insert(site.block);
+                }
+            }
+            self.try_speed_cold_batches(&mut state, sites, cold_slice, &mut processed, lookup);
+        }
+        for pos in first_cold..site_order.len() {
+            let site_idx = site_order[pos];
+            if processed[site_idx] {
+                continue;
+            }
+            if self.try_same_callee_batch_at(
+                &mut state,
+                sites,
+                &site_order[pos..],
+                SameCalleeBatchCx {
+                    processed: &mut processed,
+                    failed_callees: &mut batch_failed_callees,
+                    pre_blocked_blocks: &empty_blocked,
+                },
+                lookup,
+            ) {
+                continue;
+            }
+            processed[site_idx] = true;
+            self.try_inline_site(&mut state, &sites[site_idx], lookup);
+        }
+
+        // Multi-site sole-caller batching: when a callee has K > 1 sites in its sole referrer
+        // and intermediate sites left `removed == 0` with `net > 0`, try splicing all
+        // remaining sites to that callee as one atomic transaction.
+        let mut sole_site_counts: BTreeMap<JsName, usize> = BTreeMap::new();
+        for site in sites {
+            if !site.host_boundary && (self.config.sole_referrer)(&site.callee, caller) {
+                *sole_site_counts.entry(site.callee.clone()).or_default() += 1;
+            }
+        }
+        let batch_callees: Vec<JsName> = sole_site_counts
+            .into_iter()
+            .filter_map(|(callee, count)| (count > 1).then_some(callee))
+            .collect();
+        if !batch_callees.is_empty() {
+            if let Some(clean) = state.accepted.as_ref() {
+                state.current = clean.clone();
+            }
+            for callee in batch_callees {
+                let remaining: Vec<Site> = self
+                    .collect_sites_silent(state.caller, &state.current, &state.metadata, lookup)
+                    .into_iter()
+                    .filter(|site| site.callee == callee)
+                    .collect();
+                if remaining.is_empty()
+                    || remaining.iter().any(|site| site.host_boundary)
+                    || count_item_refs(
+                        &state.current,
+                        self.backend.interns_of(&state.metadata),
+                        callee.as_str(),
+                    ) != remaining.len()
+                {
+                    continue;
+                }
+                let Some(Ok(callee_func)) = lookup.funcs.get(&callee) else {
+                    continue;
+                };
+                let Some(provider) = lookup.metadata.get(&callee) else {
+                    continue;
+                };
+                match crate::profile::time("inline.sole_batch", || {
+                    self.try_inline_sole_caller_batch(
+                        &state,
+                        &callee,
+                        &remaining,
+                        callee_func,
+                        provider,
+                    )
+                }) {
+                    Ok(batch) => {
+                        self.stats.witnesses_recorded += 1;
+                        state.bytes = batch.after_bytes;
+                        state.applied_here += batch.sites_applied;
+                        self.stats.cross_object_applied += batch.cross_object;
+                        state.used_pool_interns |= batch.used_pool_interns;
+                        state.metadata = batch.metadata;
+                        state.current = batch.candidate.clone();
+                        state.accepted = Some(batch.candidate);
+                    }
+                    Err(reason) => {
+                        if reason == InlineDecline::CostRejected {
+                            self.stats.declined_budget += 1;
+                        }
+                        self.stats.decline(reason);
+                    }
+                }
+            }
+        }
+
+        let accepted = state.accepted.map(|func| AcceptedCaller {
+            func,
+            metadata: state.metadata,
+            bytes: state.bytes,
+            used_pool_interns: state.used_pool_interns,
+            applied_here: state.applied_here,
+        });
+        CallerWorkResult {
+            accepted,
+            entry_bytes: state.entry_bytes,
+            net_growth_charged: self.cost.growth - start_growth,
+            stats: self.stats,
+            mutual_inlined: self.mutual_inlined,
+        }
+    }
+
+    /// Under `ReleaseSpeed`, commits all cap- and budget-exempt `speed_tiny_exempt` sites in
+    /// `slice_order` in one shot (bisecting only on rare verification failures), respecting
+    /// same-block descending `op` ordering. Returns the blocks deferred by bisection.
+    fn try_speed_exempt_batch<'m>(
+        &mut self,
+        state: &mut CallerState<'_, 'm>,
+        sites: &[Site],
+        slice_order: &[usize],
+        processed: &mut [bool],
+        lookup: SiteLookup<'_, 'm>,
+    ) -> BTreeSet<usize> {
+        let mut deferred_blocks: BTreeSet<usize> = BTreeSet::new();
+        let mut exempt: Vec<usize> = Vec::new();
+        let mut blocked_blocks: BTreeSet<usize> = BTreeSet::new();
+        for &idx in slice_order {
+            if processed[idx] {
+                continue;
+            }
+            let site = &sites[idx];
+            let ok_exempt = !site.host_boundary
+                && !self.config.graph.recursive(&site.callee)
+                && !blocked_blocks.contains(&site.block)
+                && self.qualifies(state, site, lookup.funcs).is_some()
+                && lookup.funcs.get(&site.callee).is_some_and(|res| {
+                    res.as_ref().is_ok_and(|cf| {
+                        let cb = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
+                        is_speed_tiny_exempt(cf, cb, trivial_pure_leaf(cf))
+                    })
+                });
+            if ok_exempt {
+                exempt.push(idx);
+            } else {
+                blocked_blocks.insert(site.block);
+            }
+        }
+        if exempt.len() >= 4 {
+            self.apply_speed_exempt_bisect(
+                state,
+                sites,
+                &exempt,
+                processed,
+                &mut deferred_blocks,
+                lookup,
+            );
+        }
+        deferred_blocks
+    }
+
+    /// Under `ReleaseSpeed`, batches cold sites in medium-large callers (`>= 32` blocks, `>= 8`
+    /// cold sites): first commits all cap-exempt tiny leaf sites in one shot (bisecting only on
+    /// rare verification failures), then packs non-exempt cold sites into headroom-bounded chunks
+    /// and stops re-lowering once the caller's hard size cap is saturated.
     fn try_speed_cold_batches<'m>(
         &mut self,
         state: &mut CallerState<'_, 'm>,
@@ -886,42 +1340,8 @@ impl<'a> InlineCx<'a> {
     ) {
         // Phase 1: commit all cold `speed_tiny_exempt` sites (no caller-cap or global-budget
         // limit), respecting same-block descending `op` ordering.
-        let mut deferred_blocks: BTreeSet<usize> = BTreeSet::new();
-        let mut cold_exempt: Vec<usize> = Vec::new();
-        {
-            let mut blocked_blocks: BTreeSet<usize> = BTreeSet::new();
-            for &idx in cold_order {
-                if processed[idx] {
-                    continue;
-                }
-                let site = &sites[idx];
-                let ok_exempt = !site.host_boundary
-                    && !self.config.graph.recursive(&site.callee)
-                    && !blocked_blocks.contains(&site.block)
-                    && self.qualifies(state, site, lookup.funcs).is_some()
-                    && lookup.funcs.get(&site.callee).is_some_and(|res| {
-                        res.as_ref().is_ok_and(|cf| {
-                            let cb = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
-                            is_speed_tiny_exempt(cf, cb, trivial_pure_leaf(cf))
-                        })
-                    });
-                if ok_exempt {
-                    cold_exempt.push(idx);
-                } else {
-                    blocked_blocks.insert(site.block);
-                }
-            }
-        }
-        if cold_exempt.len() >= 4 {
-            self.apply_speed_exempt_bisect(
-                state,
-                sites,
-                &cold_exempt,
-                processed,
-                &mut deferred_blocks,
-                lookup,
-            );
-        }
+        let mut deferred_blocks =
+            self.try_speed_exempt_batch(state, sites, cold_order, processed, lookup);
 
         // Phase 2: pack remaining cold non-exempt sites into headroom-bounded chunks against the
         // exact upper bound on `size_limit` for any cold non-exempt site in `evaluate_site`.
@@ -1242,6 +1662,7 @@ impl<'a> InlineCx<'a> {
                     self.prepare_callee_for_site(
                         &trial_meta,
                         provider,
+                        &site.callee,
                         callee_func,
                         origin,
                         site_abi,
@@ -1275,7 +1696,7 @@ impl<'a> InlineCx<'a> {
             state.limit
         };
 
-        let table = &self.pool.interns_of(&trial_meta).types;
+        let table = &self.backend.interns_of(&trial_meta).types;
         if crate::profile::time("inline.splice_verify", || {
             trial_spliced
                 .verify_carriers(table, observed_carriers(&trial_spliced))
@@ -1425,6 +1846,7 @@ impl<'a> InlineCx<'a> {
                     self.prepare_callee_for_site(
                         &trial_meta,
                         provider,
+                        callee,
                         callee_func,
                         origin,
                         site_abi,
@@ -1441,7 +1863,7 @@ impl<'a> InlineCx<'a> {
             splice(&mut trial_spliced, site.block, site.op, &prepared);
             trial_meta = next_meta;
         }
-        let table = &self.pool.interns_of(&trial_meta).types;
+        let table = &self.backend.interns_of(&trial_meta).types;
         let splice_ok = crate::profile::time("inline.splice_verify", || {
             trial_spliced
                 .verify_carriers(table, observed_carriers(&trial_spliced))
@@ -1598,7 +2020,7 @@ impl<'a> InlineCx<'a> {
         if site.host_boundary
             && count_item_refs(
                 &state.current,
-                self.pool.interns_of(&state.metadata),
+                self.backend.interns_of(&state.metadata),
                 site.callee.as_str(),
             ) != 1
         {
@@ -1611,7 +2033,7 @@ impl<'a> InlineCx<'a> {
         let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
         let trivial_leaf = trivial_pure_leaf(callee_func);
         let iterator_step = lookup.metadata.get(&site.callee).is_some_and(|meta| {
-            bounded_iterator_step(callee_func, &self.pool.interns_of(meta).types)
+            bounded_iterator_step(callee_func, &self.backend.interns_of(meta).types)
         });
         let Some(provider) = lookup.metadata.get(&site.callee) else {
             return;
@@ -1636,6 +2058,7 @@ impl<'a> InlineCx<'a> {
                 self.prepare_callee_for_site(
                     &state.metadata,
                     provider,
+                    &site.callee,
                     callee_func,
                     origin,
                     site_abi,
@@ -1647,7 +2070,7 @@ impl<'a> InlineCx<'a> {
                     return;
                 }
             };
-        let table = &self.pool.interns_of(&imported).types;
+        let table = &self.backend.interns_of(&imported).types;
         let mut spliced = state.current.clone();
         let splice_ok = crate::profile::time("inline.splice_verify", || {
             splice(&mut spliced, site.block, site.op, &callee_func);
@@ -1714,7 +2137,7 @@ impl<'a> InlineCx<'a> {
         self.stats.witnesses_recorded += 1;
         self.cost.commit(accepted_cost);
         if self.config.graph.recursive(&site.callee) {
-            self.inlined_mutual_callees.insert(site.callee.clone());
+            self.mutual_inlined.push(site.callee.clone());
         }
         self.stats.cross_object_applied +=
             u32::from(!std::ptr::eq(state.metadata.universe, provider.universe));
@@ -1760,8 +2183,14 @@ impl<'a> InlineCx<'a> {
                 caller_caller_location: trial_func.sig.abi.caller_location,
                 track_caller: site_track_caller,
             };
-            let (prepared, next_meta, site_sentinel, site_cross) =
-                self.prepare_callee_for_site(&trial_meta, provider, callee_func, origin, site_abi)?;
+            let (prepared, next_meta, site_sentinel, site_cross) = self.prepare_callee_for_site(
+                &trial_meta,
+                provider,
+                callee,
+                callee_func,
+                origin,
+                site_abi,
+            )?;
             batch_used_pool |= site_cross || self.committed_universes.contains(&caller_uk);
             if sentinel_origin.is_none() {
                 sentinel_origin = site_sentinel;
@@ -1769,7 +2198,7 @@ impl<'a> InlineCx<'a> {
             splice(&mut trial_func, site.block, site.op, &prepared);
             if trial_func
                 .verify_carriers(
-                    &self.pool.interns_of(&next_meta).types,
+                    &self.backend.interns_of(&next_meta).types,
                     observed_carriers(&trial_func),
                 )
                 .is_err()
@@ -1782,7 +2211,7 @@ impl<'a> InlineCx<'a> {
         let mut candidate = trial_func;
         clean_candidate(
             &mut candidate,
-            &self.pool.interns_of(&trial_meta).types,
+            &self.backend.interns_of(&trial_meta).types,
             sentinel_origin,
         )?;
         let (after, refs) = self
@@ -1827,13 +2256,14 @@ impl<'a> InlineCx<'a> {
         &mut self,
         current_metadata: &Metadata<'m>,
         provider: &Metadata<'m>,
+        callee: &JsName,
         callee_func: &Func,
         origin: OriginId,
         site_abi: CallSiteAbi,
     ) -> Result<(Func, Metadata<'m>, Option<OriginId>, bool), InlineDecline> {
         let (mut callee_func, mut imported, cross_universe) =
-            self.pool
-                .import_into(current_metadata, provider, callee_func, origin)?;
+            self.backend
+                .import(current_metadata, provider, callee, callee_func, origin)?;
         let mut sentinel_assert_origin = None;
         if callee_func.sig.abi.caller_location && callee_func.params.len() == site_abi.args_len + 1
         {
@@ -1851,7 +2281,7 @@ impl<'a> InlineCx<'a> {
                 }
             }
             if let Some(site_fact) = site_abi.track_caller.site() {
-                let imported_interns = self.pool.interns_of(&imported);
+                let imported_interns = self.backend.interns_of(&imported);
                 rewrite_forwarded_track_caller(
                     &mut callee_func,
                     site_fact,
@@ -1899,7 +2329,7 @@ impl<'a> InlineCx<'a> {
         let caller = state.caller;
         let callee = &site.callee;
         let func = &state.current;
-        let table = &self.pool.interns_of(&state.metadata).types;
+        let table = &self.backend.interns_of(&state.metadata).types;
         let looping = &state.looping;
         let speed = self.cost.speed;
         if site.host_boundary {
@@ -1973,15 +2403,31 @@ impl<'a> InlineCx<'a> {
         }
         None
     }
+}
+
+/// Read-only site-collection context shared by [`InlineCx`] (serial pre-step) and
+/// [`CallerWorker`] (silent re-collection for multi-site sole-caller batching).
+struct SiteCollector<'a> {
+    config: &'a InlineConfig<'a>,
+    speed: bool,
+    pool: &'a InternsPool,
+    base_mutual_callees: &'a BTreeSet<JsName>,
+    local_mutual_callees: &'a [JsName],
+}
+
+impl SiteCollector<'_> {
+    fn is_mutual_callee_inlined(&self, callee: &JsName) -> bool {
+        self.base_mutual_callees.contains(callee) || self.local_mutual_callees.contains(callee)
+    }
 
     /// The candidate call sites of one caller, in block-and-op order.
     fn collect_sites(
-        &mut self,
+        &self,
         caller: &JsName,
         func: &Func,
         caller_metadata: &Metadata<'_>,
         lookup: SiteLookup<'_, '_>,
-        record_declines: bool,
+        mut stats: Option<&mut InlineStats>,
     ) -> Vec<Site> {
         let caller_interns = self.pool.interns_of(caller_metadata);
         let cx = CollectSiteCx {
@@ -1991,7 +2437,7 @@ impl<'a> InlineCx<'a> {
             caller_interns,
             lookup,
             caller_retargets: self.config.call_retargets.and_then(|map| map.get(caller)),
-            direct_site_counts: if self.cost.speed {
+            direct_site_counts: if self.speed {
                 count_direct_sites(func, caller_interns)
             } else {
                 BTreeMap::new()
@@ -2002,8 +2448,12 @@ impl<'a> InlineCx<'a> {
             for op_index in 0..block.op_count() {
                 match self.evaluate_call_site(&cx, block_index, op_index) {
                     Some(Ok(site)) => sites.push(site),
-                    Some(Err(reason)) if record_declines => self.stats.decline(reason),
-                    Some(Err(_)) | None => {}
+                    Some(Err(reason)) => {
+                        if let Some(stats) = stats.as_deref_mut() {
+                            stats.decline(reason);
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -2021,7 +2471,7 @@ impl<'a> InlineCx<'a> {
         block_index: usize,
         op_index: usize,
     ) -> Option<Result<Site, InlineDecline>> {
-        let speed = self.cost.speed;
+        let speed = self.speed;
         let block = &cx.func.blocks[RBlockId(block_index as u32)];
         let op = block.op(op_index)?;
         let OpKind::Call {
@@ -2113,7 +2563,7 @@ impl<'a> InlineCx<'a> {
             track_caller: *track_caller,
         };
         if let Some(reason) = Self::body_decline(
-            &self.config,
+            self.config,
             speed,
             callee_func,
             callee_interns,
@@ -2144,7 +2594,7 @@ impl<'a> InlineCx<'a> {
         semantic: &CallSemantic,
         args: &[ValueId],
     ) -> bool {
-        let speed = self.cost.speed;
+        let speed = self.speed;
         match semantic {
             CallSemantic::Ordinary => true,
             CallSemantic::RawParts if self.config.allow_std_post_repr && speed => true,
@@ -2197,9 +2647,9 @@ impl<'a> InlineCx<'a> {
         callee: &JsName,
         name: &str,
     ) -> bool {
-        self.cost.speed
+        self.speed
             && (self.config.sole_referrer)(callee, cx.caller)
-            && !self.inlined_mutual_callees.contains(callee)
+            && !self.is_mutual_callee_inlined(callee)
             && cx.direct_site_counts.get(name).copied().unwrap_or(0) == 1
             && cx
                 .lookup
@@ -2221,7 +2671,7 @@ impl<'a> InlineCx<'a> {
         callee_func: &Func,
         callee_interns: &Interns,
     ) -> bool {
-        let speed = self.cost.speed;
+        let speed = self.speed;
         let is_nonempty_drop_glue = speed
             && callee.as_str().starts_with("core$ptr$drop_glue$")
             && callee_func.sig.arguments.len() == 1

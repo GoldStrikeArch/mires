@@ -1,22 +1,24 @@
 //! Opt-in compile-cost instrumentation: `RCGJS_COST_PROFILE=1`.
 //!
 //! Observation only. Nothing here is read by a decision, so the emitted program is the same with
-//! the variable set or unset, and when it is unset every hook is one cached `bool` test. The link
-//! step is single-threaded, so the figures live in thread-local `Cell`s rather than atomics.
+//! the variable set or unset, and when it is unset every hook is one cached `bool` test.
+//! Counters use relaxed atomics and phase totals use a mutex (only when profiling is enabled) so
+//! parallel `jsc-link` worker threads aggregate into the same profile safely.
 //!
 //! At the end of a link, [`dump`] writes one `rcgjs-cost-profile: key=value` line per figure to
 //! stderr. The lane sidecar carries the same keys as a flat `cost_profile` object ([`json`]),
 //! snapshotted when the sidecar is written (before `phase.link.total` closes).
 //!
-//! * `phase.<name>.ms` / `phase.<name>.calls`: wall time summed over every entry of a [`scope`].
+//! * `phase.<name>.ms` / `phase.<name>.calls`: time summed over every entry of a [`scope`]
+//!   (wall time for serial outer scopes, cumulative thread-time for inner parallel scopes).
 //!   Scopes nest, so an outer phase includes its inner ones.
 //! * [`Counter`] keys: plain event counts and byte totals.
 //! * `rss_peak_kb` (Linux, `VmHWM`) or `rss_end_kb` (elsewhere, `ps` at the time of the call):
 //!   resident memory. A true peak elsewhere needs `getrusage`, which is `unsafe`.
 
-use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 /// Whether `RCGJS_COST_PROFILE=1` is set. Read once per process.
@@ -53,11 +55,9 @@ counters! {
     ShimClosure => "shim.closure_calls",
 }
 
-thread_local! {
-    static COUNTS: [Cell<u64>; KEYS.len()] = const { [const { Cell::new(0) }; KEYS.len()] };
-    /// `(name, nanoseconds, entries)`, in the order each phase first finished.
-    static PHASES: RefCell<Vec<(&'static str, u64, u64)>> = const { RefCell::new(Vec::new()) };
-}
+static COUNTS: [AtomicU64; KEYS.len()] = [const { AtomicU64::new(0) }; KEYS.len()];
+/// `(name, nanoseconds, entries)`, in the order each phase first finished.
+static PHASES: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
 
 /// Adds one to `counter`.
 pub(crate) fn bump(counter: Counter) {
@@ -67,14 +67,11 @@ pub(crate) fn bump(counter: Counter) {
 /// Adds `amount` to `counter`.
 pub(crate) fn add(counter: Counter, amount: usize) {
     if enabled() {
-        COUNTS.with(|counts| {
-            let cell = &counts[counter as usize];
-            cell.set(cell.get().saturating_add(amount as u64));
-        });
+        COUNTS[counter as usize].fetch_add(amount as u64, Ordering::Relaxed);
     }
 }
 
-/// A running phase timer; its wall time is recorded under its name when it is dropped.
+/// A running phase timer; its elapsed time is recorded under its name when it is dropped.
 pub(crate) struct Scope(Option<(&'static str, Instant)>);
 
 /// Starts timing `name` until the returned guard drops.
@@ -94,7 +91,7 @@ impl Drop for Scope {
             return;
         };
         let nanos = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        PHASES.with_borrow_mut(|phases| {
+        if let Ok(mut phases) = PHASES.lock() {
             match phases.iter_mut().find(|(phase, _, _)| *phase == name) {
                 Some((_, total, entries)) => {
                     *total = total.saturating_add(nanos);
@@ -102,27 +99,25 @@ impl Drop for Scope {
                 }
                 None => phases.push((name, nanos, 1)),
             }
-        });
+        }
     }
 }
 
 /// Every figure as `(key, value)`, the value already a JSON number.
 fn figures() -> Vec<(String, String)> {
     let mut figures = Vec::new();
-    PHASES.with_borrow(|phases| {
-        for (name, nanos, entries) in phases {
+    if let Ok(phases) = PHASES.lock() {
+        for (name, nanos, entries) in phases.iter() {
             figures.push((
                 format!("phase.{name}.ms"),
                 format!("{:.3}", *nanos as f64 / 1e6),
             ));
             figures.push((format!("phase.{name}.calls"), entries.to_string()));
         }
-    });
-    COUNTS.with(|counts| {
-        for (key, count) in KEYS.iter().zip(counts) {
-            figures.push(((*key).to_owned(), count.get().to_string()));
-        }
-    });
+    }
+    for (key, count) in KEYS.iter().zip(&COUNTS) {
+        figures.push(((*key).to_owned(), count.load(Ordering::Relaxed).to_string()));
+    }
     if let Some((key, kib)) = resident_kib() {
         figures.push((key.to_owned(), kib.to_string()));
     }

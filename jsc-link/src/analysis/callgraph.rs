@@ -60,6 +60,48 @@ impl Callgraph {
                 .get(name)
                 .is_some_and(|callees| callees.contains(name))
     }
+
+    /// Groups indices into [`Self::sccs`] into bottom-up topological wavefront levels.
+    ///
+    /// Level 0 contains SCCs with no outgoing edge to a different SCC; level `k > 0` contains
+    /// SCCs whose deepest cross-SCC callee sits at level `k - 1`. Within each level, SCC indices
+    /// stay in ascending order and have no inter-SCC dependencies on one another.
+    pub fn scc_wavefronts(&self) -> Vec<Vec<usize>> {
+        if self.sccs.is_empty() {
+            return Vec::new();
+        }
+        let mut scc_of: BTreeMap<&JsName, usize> = BTreeMap::new();
+        for (scc_idx, members) in self.sccs.iter().enumerate() {
+            for name in members {
+                scc_of.insert(name, scc_idx);
+            }
+        }
+        // `self.sccs` is in reverse topological order (callees before callers), so every
+        // cross-SCC callee has already been assigned its level before its caller is visited.
+        let mut levels = vec![0usize; self.sccs.len()];
+        let mut max_level = 0usize;
+        for (scc_idx, members) in self.sccs.iter().enumerate() {
+            let mut level = 0usize;
+            for name in members {
+                if let Some(callees) = self.callees.get(name) {
+                    for callee in callees {
+                        if let Some(&callee_scc) = scc_of.get(callee) {
+                            if callee_scc != scc_idx {
+                                level = level.max(levels[callee_scc] + 1);
+                            }
+                        }
+                    }
+                }
+            }
+            levels[scc_idx] = level;
+            max_level = max_level.max(level);
+        }
+        let mut waves = vec![Vec::new(); max_level + 1];
+        for (scc_idx, &level) in levels.iter().enumerate() {
+            waves[level].push(scc_idx);
+        }
+        waves
+    }
 }
 
 /// Builds the graph of every `Ok` func, with `interns` mapping each item to the interns of the
@@ -279,5 +321,113 @@ mod tests {
         };
         assert!(graph.recursive(&name(1)));
         assert!(!graph.recursive(&name(2)));
+    }
+
+    #[test]
+    fn scc_wavefronts_preserve_topological_levels_for_chain_diamond_and_cycle() {
+        let name = |n: u64| JsName::new(format!("f{n}"));
+        let build_graph = |nodes: &[u64], pairs: &[(u64, u64)]| -> Callgraph {
+            let mut callees: BTreeMap<JsName, BTreeSet<JsName>> =
+                nodes.iter().map(|&n| (name(n), BTreeSet::new())).collect();
+            for &(from, to) in pairs {
+                callees.entry(name(from)).or_default().insert(name(to));
+            }
+            let order: Vec<JsName> = callees.keys().cloned().collect();
+            let sccs = tarjan(&order, &callees);
+            Callgraph {
+                callees,
+                sccs,
+                ..Callgraph::default()
+            }
+        };
+        let assert_invariants = |graph: &Callgraph, waves: &[Vec<usize>]| {
+            let mut level_of_scc: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut scc_of_node: BTreeMap<&JsName, usize> = BTreeMap::new();
+            for (scc_idx, members) in graph.sccs.iter().enumerate() {
+                for m in members {
+                    scc_of_node.insert(m, scc_idx);
+                }
+            }
+            for (level, wave) in waves.iter().enumerate() {
+                assert!(!wave.is_empty());
+                assert!(
+                    wave.windows(2).all(|w| w[0] < w[1]),
+                    "scc indices inside a wave must be strictly ascending"
+                );
+                for &scc_idx in wave {
+                    assert!(level_of_scc.insert(scc_idx, level).is_none());
+                }
+            }
+            assert_eq!(level_of_scc.len(), graph.sccs.len());
+            for (caller, targets) in &graph.callees {
+                let caller_scc = scc_of_node[caller];
+                for callee in targets {
+                    if let Some(&callee_scc) = scc_of_node.get(callee) {
+                        if callee_scc != caller_scc {
+                            assert!(
+                                level_of_scc[&callee_scc] < level_of_scc[&caller_scc],
+                                "cross-SCC callee must sit in a strictly lower level"
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        // Empty graph.
+        assert!(Callgraph::default().scc_wavefronts().is_empty());
+
+        // Chain: 1 -> 2 -> 3 (strictly 3 levels).
+        let chain = build_graph(&[1, 2, 3], &[(1, 2), (2, 3)]);
+        let chain_waves = chain.scc_wavefronts();
+        assert_invariants(&chain, &chain_waves);
+        assert_eq!(chain_waves.len(), 3);
+        assert_eq!(chain.sccs[chain_waves[0][0]], vec![name(3)]);
+        assert_eq!(chain.sccs[chain_waves[1][0]], vec![name(2)]);
+        assert_eq!(chain.sccs[chain_waves[2][0]], vec![name(1)]);
+
+        // Diamond: 1 -> {2, 3}, 2 -> 4, 3 -> 4 (independent siblings 2 and 3 share level 1).
+        let diamond = build_graph(&[1, 2, 3, 4], &[(1, 2), (1, 3), (2, 4), (3, 4)]);
+        let diamond_waves = diamond.scc_wavefronts();
+        assert_invariants(&diamond, &diamond_waves);
+        assert_eq!(diamond_waves.len(), 3);
+        assert_eq!(diamond_waves[0].len(), 1);
+        assert_eq!(diamond.sccs[diamond_waves[0][0]], vec![name(4)]);
+        assert_eq!(diamond_waves[1].len(), 2);
+        let mid_nodes: BTreeSet<&JsName> = diamond_waves[1]
+            .iter()
+            .flat_map(|&idx| diamond.sccs[idx].iter())
+            .collect();
+        assert_eq!(mid_nodes, BTreeSet::from([&name(2), &name(3)]));
+        assert_eq!(diamond_waves[2].len(), 1);
+        assert_eq!(diamond.sccs[diamond_waves[2][0]], vec![name(1)]);
+
+        // Cycle + sibling + external missing callee (99):
+        // 1 -> 2 <-> 3 -> 4, 1 -> 5 -> 4, 5 -> 99 (missing), 4 -> 4 (self-loop).
+        let cyclic = build_graph(
+            &[1, 2, 3, 4, 5],
+            &[
+                (1, 2),
+                (2, 3),
+                (3, 2),
+                (3, 4),
+                (1, 5),
+                (5, 4),
+                (5, 99),
+                (4, 4),
+            ],
+        );
+        let cyclic_waves = cyclic.scc_wavefronts();
+        assert_invariants(&cyclic, &cyclic_waves);
+        assert_eq!(cyclic_waves.len(), 3);
+        assert_eq!(cyclic.sccs[cyclic_waves[0][0]], vec![name(4)]);
+        let level1: Vec<&Vec<JsName>> = cyclic_waves[1]
+            .iter()
+            .map(|&idx| &cyclic.sccs[idx])
+            .collect();
+        assert_eq!(level1.len(), 2);
+        assert!(level1.contains(&&vec![name(2), name(3)]));
+        assert!(level1.contains(&&vec![name(5)]));
+        assert_eq!(cyclic.sccs[cyclic_waves[2][0]], vec![name(1)]);
     }
 }

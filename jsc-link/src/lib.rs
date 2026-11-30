@@ -22,6 +22,7 @@ mod link;
 mod link_dedup;
 mod lower;
 mod opt;
+mod par;
 mod plan;
 mod profile;
 mod report;

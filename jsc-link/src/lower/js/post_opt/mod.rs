@@ -55,6 +55,20 @@ pub(super) fn run_speed_post_opts_with_mode(
         dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names);
     });
 
+    // 3. Elide redundant `.slice()` clones on single-use fresh array literals (`compress256`).
+    //    Runs on pricing probes too so ABI screening sees accurate allocation deltas.
+    crate::profile::time("post_opt.slice_clones", || {
+        loop_opt::elide_dead_fresh_slice_clones(body, &local_names);
+    });
+
+    // During inline / ABI cost-pricing probes (`allow_duplicating == false`), skip the remaining
+    // V8/JSC speed-only micro-passes (unrolling, loop versioning, LUTs, LICM, Smi loop rewrites,
+    // etc.): they do not eliminate allocations, and running them on tens of thousands of throwaway
+    // probe lowerings burns link time with zero change to final emitted code.
+    if !allow_duplicating {
+        return;
+    }
+
     // 1b. Fast-path dead-`lo` `$__mires_i64_f64_to_bits(x)` sign-bit tests (`f64::is_sign_negative`
     //     in `f64::min`/`f64::max`), then re-fold any exposed constant branches (`c === 1`).
     if crate::profile::time("post_opt.f64_sign", || {
@@ -77,18 +91,11 @@ pub(super) fn run_speed_post_opts_with_mode(
         loop_opt::fold_guarded_f2i(body);
     });
 
-    // 3. Elide redundant `.slice()` clones on single-use fresh array literals (`compress256`).
-    crate::profile::time("post_opt.slice_clones", || {
-        loop_opt::elide_dead_fresh_slice_clones(body, &local_names);
-    });
-
     // 4. Unroll small pure constant-trip loops (`2..=10` iters, `sha3::permute`), then re-fold
     //    exposed constant arithmetic (`Math.imul`, `% 10`, `+ 1`) and dead bounds guards.
-    if allow_duplicating
-        && crate::profile::time("post_opt.unroll", || {
-            loop_opt::unroll_small_const_loops(body)
-        })
-    {
+    if crate::profile::time("post_opt.unroll", || {
+        loop_opt::unroll_small_const_loops(body)
+    }) {
         dce_copy::prop_straight_line_lits(body, &local_names);
         dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names);
     }
@@ -114,11 +121,9 @@ pub(super) fn run_speed_post_opts_with_mode(
             immutable_slices,
         );
     });
-    if allow_duplicating {
-        crate::profile::time("post_opt.version_loops", || {
-            loop_opt::version_checked_loops(body);
-        });
-    }
+    crate::profile::time("post_opt.version_loops", || {
+        loop_opt::version_checked_loops(body);
+    });
 
     // 6b. Fold proven-integer two-sided range checks `(c >= A && c <= B)` -> `(c - A >>> 0) <= (B - A)`
     //     (including `if (A <= c) { b = c <= B; } else { b = false; }` and negated `||` forms).
@@ -131,8 +136,7 @@ pub(super) fn run_speed_post_opts_with_mode(
     // 6c. Lower dense ASCII delimiter membership (`>= 6` byte constants in `0..=255` tested against
     //     a proven-numeric value, in `||`/`&&` chains or 2-arm `switch` statements) into a 128- or
     //     256-byte `Uint8Array` LUT (hoisted & deduplicated to module scope by `hoist_consts`).
-    //     Gated by `allow_duplicating` so inline/ABI pricing trials never count a 128-element array.
-    if allow_duplicating && !local_names.contains("Uint8Array") {
+    if !local_names.contains("Uint8Array") {
         crate::profile::time("post_opt.ascii_luts", || {
             switch_lut::lower_dense_ascii_luts(body);
         });

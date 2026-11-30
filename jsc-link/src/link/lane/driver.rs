@@ -479,11 +479,12 @@ impl<'a> LaneDriver<'a> {
         if !plan.is_empty() {
             let _scope = crate::profile::scope("lane.B2.physical");
             let ctx = self.indexes.ctx();
-            let mut screener = LocalAbiScreener::new(
+            let screener = LocalAbiScreener::new(
                 &stage_b1.work_table,
                 &stage_b1.funcs,
                 &ctx,
                 stage_b1.repr.has_native_map,
+                &plan,
             );
             plan = crate::plan::physical_cost::evaluate_groups_local(&plan, |candidate| {
                 screener.screen_local(candidate)
@@ -971,33 +972,31 @@ impl<'a> LaneDriver<'a> {
         );
         let mut witnesses_failed: u64 =
             u64::from(stage_b1.o_stats.witnesses_failed + stage_b1.o_stats.inline.witnesses_failed);
-        let needs_telemetry = self.opts.needs_lane_telemetry();
-        let mut outcomes = BTreeMap::new();
-        for (name, lowering_res, stats, alloc) in result.lowered {
-            range_asserts += u64::from(stats.asserts_removed);
-            range_comparisons += u64::from(stats.range_comparisons_folded);
-            witnesses_recorded += u64::from(stats.witnesses_recorded);
-            witnesses_failed += u64::from(stats.witnesses_failed);
-            let js_alloc_json = if needs_telemetry {
-                lowering_res.as_ref().ok().map(|lowered| {
-                    crate::analysis::js_alloc::JsAllocSites::of_with_origins(
-                        &lowered.decl,
-                        &lowered.js_alloc_origins,
-                    )
-                    .to_json()
-                })
-            } else {
-                None
-            };
-            if !self.table.contains_key(&name)
+        for (name, lowering_res, _, _) in &result.lowered {
+            if !self.table.contains_key(name)
                 && lowering_res.is_ok()
-                && stage_b2.abi_clone_names.contains(&name)
+                && stage_b2.abi_clone_names.contains(name)
             {
-                if let Some(clone) = stage_b1.work_table.get(&name).cloned() {
+                if let Some(clone) = stage_b1.work_table.get(name).cloned() {
                     self.table.insert(name.clone(), clone);
                 }
             }
-            let Some(item) = self.table.get_mut(&name) else {
+        }
+        let prepared_commits = prepare_commits(
+            self.table,
+            &self.defined,
+            &self.live,
+            self.opts,
+            self.indexes.fat_str,
+            result.lowered,
+        );
+        let mut outcomes = BTreeMap::new();
+        for prepared in prepared_commits {
+            range_asserts += u64::from(prepared.stats.asserts_removed);
+            range_comparisons += u64::from(prepared.stats.range_comparisons_folded);
+            witnesses_recorded += u64::from(prepared.stats.witnesses_recorded);
+            witnesses_failed += u64::from(prepared.stats.witnesses_failed);
+            let Some(item) = self.table.get_mut(&prepared.name) else {
                 continue;
             };
             let class = item
@@ -1007,59 +1006,55 @@ impl<'a> LaneDriver<'a> {
                 .map(|s| s.class)
                 .unwrap_or_default();
             let bytes_baseline = item.js.len();
-            let mut host_args = stats.host_args.clone();
+            let mut host_args = prepared.stats.host_args.clone();
             let mut slice_iterator_final_emitted = 0;
-            let disposition = match lowering_res {
-                Err(decline) => LaneDisposition::Fallback {
+            let disposition = match prepared.action {
+                CommitAction::Missing => continue,
+                CommitAction::Declined(decline) => LaneDisposition::Fallback {
                     decline,
                     refs_equal: true,
                 },
-                Ok(lowered) => match apply(
-                    self.dcx,
-                    item,
-                    lowered,
-                    &self.defined,
-                    &self.live,
-                    self.opts,
-                    self.indexes.fat_str,
-                ) {
-                    Ok(applied) => {
-                        if self.opts.applies(OptimizerPass::AstDce) {
-                            host_args.final_emitted = stats.host_args.would_lower;
-                            slice_iterator_final_emitted = stats.slice_iterator_loops_would_lower;
-                        }
-                        record_applied_passes(
-                            &mut passes,
-                            item,
-                            &name,
-                            &stats,
-                            &stage_b1.o_stats,
-                            self.opts,
-                        );
-                        LaneDisposition::Jir {
-                            bytes_jir: applied.bytes,
-                            bytes_min: applied.bytes_min,
-                            refs_equal: !applied.refs_changed,
-                        }
+                CommitAction::Applied(ready) => {
+                    let applied = ready.install(item);
+                    if self.opts.applies(OptimizerPass::AstDce) {
+                        host_args.final_emitted = prepared.stats.host_args.would_lower;
+                        slice_iterator_final_emitted =
+                            prepared.stats.slice_iterator_loops_would_lower;
                     }
-                    Err(decline) => LaneDisposition::Fallback {
+                    record_applied_passes(
+                        &mut passes,
+                        item,
+                        &prepared.name,
+                        &prepared.stats,
+                        &stage_b1.o_stats,
+                        self.opts,
+                    );
+                    LaneDisposition::Jir {
+                        bytes_jir: applied.bytes,
+                        bytes_min: applied.bytes_min,
+                        refs_equal: !applied.refs_changed,
+                    }
+                }
+                CommitAction::Refused { message, decline } => {
+                    self.dcx.err(message);
+                    LaneDisposition::Fallback {
                         decline,
                         refs_equal: false,
-                    },
-                },
+                    }
+                }
             };
             let outcome = LaneOutcome {
-                name: name.clone(),
+                name: prepared.name.clone(),
                 class,
                 disposition,
                 bytes_baseline,
-                alloc_json: alloc,
-                js_alloc_json,
+                alloc_json: prepared.alloc,
+                js_alloc_json: prepared.js_alloc_json,
                 host_args,
-                slice_iterator_would_lower: stats.slice_iterator_loops_would_lower,
+                slice_iterator_would_lower: prepared.stats.slice_iterator_loops_would_lower,
                 slice_iterator_final_emitted,
             };
-            outcomes.insert(name, outcome);
+            outcomes.insert(prepared.name, outcome);
         }
 
         // JIR is the only lowering lane: any offered item that fails to lower is a hard link error.
@@ -1325,7 +1320,7 @@ struct LocalLowering {
 
 impl LocalLowering {
     fn from_measured(measured: crate::plan::cost::MeasuredItem, opts: &Opts) -> Self {
-        let sites = crate::analysis::js_alloc::JsAllocSites::of(&measured.lowered.decl);
+        let sites = &measured.sites;
         let to_names = |callees: &BTreeSet<String>| {
             callees
                 .iter()
@@ -1405,8 +1400,21 @@ fn compute_hot_items(
     hot_items
 }
 
-/// Local-delta physical ABI screener: lowers only the functions touched by one economic group
-/// before and after the ABI rewrite, lazily caching untouched baseline lowerings by item name.
+/// All non-clone function names whose bodies are affected by `abi`.
+fn affected_non_clone_names(abi: &AbiPlan) -> BTreeSet<JsName> {
+    let mut affected: BTreeSet<JsName> = BTreeSet::new();
+    affected.extend(abi.touched_names().iter().cloned());
+    affected.extend(abi.retargeted_callers().cloned());
+    affected.extend(abi.site_retargeted_callers().cloned());
+    affected.extend(abi.target_names().cloned());
+    for clone in abi.clones().keys() {
+        affected.remove(clone);
+    }
+    affected
+}
+
+/// Local-delta physical ABI screener: precomputes untouched baseline lowerings in parallel and
+/// then lowers only the functions touched by each economic group after its ABI rewrite.
 struct LocalAbiScreener<'a> {
     source_table: &'a BTreeMap<JsName, LinkItem>,
     source_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
@@ -1422,62 +1430,65 @@ impl<'a> LocalAbiScreener<'a> {
         source_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
         ctx: &'a Ctx<'a>,
         has_native_map: bool,
+        candidate: &AbiPlan,
     ) -> Self {
         let hot_items = compute_hot_items(source_table, source_funcs);
+        let mut ordered: Vec<JsName> = affected_non_clone_names(candidate).into_iter().collect();
+        ordered.sort_by(|a, b| {
+            let blocks = |name: &JsName| {
+                source_funcs
+                    .get(name)
+                    .and_then(|entry| entry.as_ref().ok())
+                    .map_or(0, |func| func.blocks.len())
+            };
+            blocks(b).cmp(&blocks(a)).then_with(|| a.cmp(b))
+        });
+        let empty_abi = AbiPlan::default();
+        let lowered = crate::par::map(&ordered, |name| {
+            source_funcs
+                .get(name)
+                .and_then(|entry| entry.as_ref().ok())
+                .and_then(|func| {
+                    let item = source_table.get(name)?;
+                    let mut input = lower_input_with_retargets(
+                        name,
+                        item,
+                        ctx,
+                        empty_abi.spill_names(),
+                        empty_abi.call_retargets(name),
+                    )?;
+                    input.abi = Some(&empty_abi);
+                    input.nested_clone.map = has_native_map;
+                    crate::profile::bump(crate::profile::Counter::LowerPhysical);
+                    crate::plan::cost::lower_item(&input, func)
+                        .ok()
+                        .map(|m| LocalLowering::from_measured(m, ctx.opts))
+                })
+        });
+        let baseline_cache = ordered.into_iter().zip(lowered).collect();
         Self {
             source_table,
             source_funcs,
             ctx,
             has_native_map,
             hot_items,
-            baseline_cache: BTreeMap::new(),
+            baseline_cache,
         }
     }
 
-    fn baseline_lowering(&mut self, name: &JsName) -> Option<&LocalLowering> {
-        if !self.baseline_cache.contains_key(name) {
-            let empty_abi = AbiPlan::default();
-            let lowered = self
-                .source_funcs
-                .get(name)
-                .and_then(|entry| entry.as_ref().ok())
-                .and_then(|func| {
-                    let item = self.source_table.get(name)?;
-                    let mut input = lower_input_with_retargets(
-                        name,
-                        item,
-                        self.ctx,
-                        empty_abi.spill_names(),
-                        empty_abi.call_retargets(name),
-                    )?;
-                    input.abi = Some(&empty_abi);
-                    input.nested_clone.map = self.has_native_map;
-                    crate::profile::bump(crate::profile::Counter::LowerPhysical);
-                    crate::plan::cost::lower_item(&input, func)
-                        .ok()
-                        .map(|m| LocalLowering::from_measured(m, self.ctx.opts))
-                });
-            self.baseline_cache.insert(name.clone(), lowered);
-        }
+    fn baseline_lowering(&self, name: &JsName) -> Option<&LocalLowering> {
         self.baseline_cache.get(name).and_then(Option::as_ref)
     }
 
     /// Computes the uncompressed local minified-byte and allocation deltas over only the
     /// functions touched by `abi` (plus any private clones and spill registers it adds).
-    fn screen_local(&mut self, abi: &AbiPlan) -> Option<crate::plan::physical_cost::LocalDelta> {
+    fn screen_local(&self, abi: &AbiPlan) -> Option<crate::plan::physical_cost::LocalDelta> {
         crate::profile::bump(crate::profile::Counter::TrialPhysical);
         if abi.is_empty() {
             return Some(crate::plan::physical_cost::LocalDelta::default());
         }
 
-        let mut affected: BTreeSet<JsName> = BTreeSet::new();
-        affected.extend(abi.touched_names().iter().cloned());
-        affected.extend(abi.retargeted_callers().cloned());
-        affected.extend(abi.site_retargeted_callers().cloned());
-        affected.extend(abi.target_names().cloned());
-        for clone in abi.clones().keys() {
-            affected.remove(clone);
-        }
+        let affected = affected_non_clone_names(abi);
 
         let mut clone_items: BTreeMap<JsName, LinkItem> = BTreeMap::new();
         let mut trial_funcs: BTreeMap<JsName, Result<Func, Decline>> = BTreeMap::new();
@@ -1611,21 +1622,42 @@ pub(super) fn build_funcs(
     names: &[JsName],
     ctx: &Ctx<'_>,
 ) -> BTreeMap<JsName, Result<Func, Decline>> {
-    let mut funcs = BTreeMap::new();
-    for name in names {
-        let Some(item) = table.get(name) else {
-            continue;
+    let mut eligible: Vec<(&JsName, &LinkItem)> = names
+        .iter()
+        .filter_map(|name| {
+            let item = table.get(name)?;
+            let body = item.jir.body.as_ref()?;
+            if item.jir.summary.is_none()
+                || item.jir.interns().is_none()
+                || !body.kind.is_function()
+            {
+                return None;
+            }
+            Some((name, item))
+        })
+        .collect();
+    eligible.sort_by(|(a_name, a_item), (b_name, b_item)| {
+        let blocks = |item: &LinkItem| {
+            item.jir
+                .body
+                .as_ref()
+                .and_then(crate::jir::Body::as_function)
+                .map_or(0, |(_, blocks)| blocks.len())
         };
+        blocks(b_item)
+            .cmp(&blocks(a_item))
+            .then_with(|| a_name.cmp(b_name))
+    });
+    let built = crate::par::map(&eligible, |&(name, item)| {
         // Phase A never prints, so the register names it would print are not needed here.
-        let Some(input) = lower_input(name, item, ctx, &[]) else {
-            continue;
-        };
-        if !input.body.kind.is_function() {
-            continue;
-        }
-        funcs.insert(name.clone(), crate::lower::build_func(&input));
-    }
-    funcs
+        let input = lower_input(name, item, ctx, &[]).expect("eligible item has JIR inputs");
+        crate::lower::build_func(&input)
+    });
+    eligible
+        .into_iter()
+        .zip(built)
+        .map(|((name, _), res)| (name.clone(), res))
+        .collect()
 }
 
 fn opt_debug_func() -> Option<&'static str> {
@@ -1723,6 +1755,7 @@ fn prepare_bstr_ascii(
     opt_cx: &OptFuncCx<'_>,
     prepared_meta: &mut BTreeMap<JsName, (OptStats, Option<String>)>,
 ) -> crate::analysis::ascii::AsciiFacts {
+    let mut work: Vec<(JsName, Func, &crate::jir::Interns)> = Vec::new();
     for name in lcx.names {
         if lcx.repr.bodies.contains_key(name) {
             continue;
@@ -1736,18 +1769,32 @@ fn prepare_bstr_ascii(
         let Some(interns) = item.jir.interns() else {
             continue;
         };
-        let Some(entry) = funcs.get_mut(name) else {
+        if !funcs.get(name).is_some_and(Result::is_ok) {
             continue;
-        };
-        let Ok(func) = entry else {
-            continue;
-        };
-        match prepare_opt_func(name, func, interns, opt_cx) {
+        }
+        if let Some(Ok(func)) = funcs.remove(name) {
+            work.push((name.clone(), func, interns));
+        }
+    }
+    work.sort_by(|(a_name, a_func, _), (b_name, b_func, _)| {
+        b_func
+            .blocks
+            .len()
+            .cmp(&a_func.blocks.len())
+            .then_with(|| a_name.cmp(b_name))
+    });
+    let prepared = crate::par::map_owned(work, |(name, mut func, interns)| {
+        let res = prepare_opt_func(&name, &mut func, interns, opt_cx);
+        (name, func, res)
+    });
+    for (name, func, res) in prepared {
+        match res {
             Ok(meta) => {
-                prepared_meta.insert(name.clone(), meta);
+                funcs.insert(name.clone(), Ok(func));
+                prepared_meta.insert(name, meta);
             }
             Err(decline) => {
-                *entry = Err(decline);
+                funcs.insert(name, Err(decline));
             }
         }
     }
@@ -1778,6 +1825,106 @@ fn prepare_bstr_ascii(
     )
 }
 
+struct LowerWorkItem<'a> {
+    idx: usize,
+    name: &'a JsName,
+    item: &'a LinkItem,
+    func: Option<Result<Func, Decline>>,
+    prepared: Option<(OptStats, Option<String>)>,
+}
+
+fn lower_one_item(
+    lcx: &LowerAllCx<'_>,
+    opt_cx: &OptFuncCx<'_>,
+    ascii: Option<&crate::analysis::ascii::AsciiFacts>,
+    work: LowerWorkItem<'_>,
+) -> (usize, Lowered, bool) {
+    let LowerWorkItem {
+        idx,
+        name,
+        item,
+        func,
+        prepared,
+    } = work;
+    let retargets = lcx.plan.call_retargets(name);
+    let mut input =
+        lower_input_with_retargets(name, item, lcx.ctx, lcx.plan.spill_names(), retargets)
+            .expect("pre-filtered item has JIR inputs");
+    input.abi = Some(lcx.plan);
+    input.final_lowering = true;
+    input.bigints = lcx.bigints;
+    input.nested_clone.map = lcx.repr.has_native_map;
+    crate::profile::bump(crate::profile::Counter::LowerFinal);
+    let mut stats = OptStats::default();
+    let mut alloc = None;
+    let mut result = match lcx.repr.bodies.get(name) {
+        // A committed standard-operation item: the registry's native body replaces the `Func`
+        // whole (Phase 4, D7), exactly like the `RCGJS_REPR_FORCE` harness.
+        Some(body) => Ok(native_body_item(
+            name,
+            body,
+            (!lcx.ctx.opts.is_optimized())
+                .then_some(lcx.bigints)
+                .flatten(),
+        )),
+        None => match func {
+            // A `static` or a vtable: no `Func`, no passes, lowered from its own tree.
+            None => lower_item(&input),
+            Some(Err(decline)) => Err(decline),
+            Some(Ok(mut func)) => {
+                let prepared = match prepared {
+                    Some(meta) => Ok(meta),
+                    None => prepare_opt_func(name, &mut func, input.interns, opt_cx),
+                };
+                match prepared {
+                    Err(decline) => Err(decline),
+                    Ok((opt_stats, opt_alloc)) => {
+                        stats = opt_stats;
+                        alloc = opt_alloc;
+                        crate::lower::lower_func_with_plans(
+                            &input,
+                            &func,
+                            ascii.map(|a| a.for_item(name)),
+                            Some(lcx.soa),
+                        )
+                    }
+                }
+            }
+        },
+    };
+    if let Err(decline) = &result {
+        if opt_debug_func().is_some_and(|filter| name.as_str().contains(filter)) {
+            eprintln!("opt-func: {} declined: {decline}", name.as_str());
+        }
+    }
+    let touched = lcx.plan.touches(name) || lcx.repr.touched.contains(name);
+    if touched && lcx.fault.is_some_and(|item| name.as_str().contains(item)) {
+        result = Err(Decline::Lower(LowerDecline::Other {
+            op: OpClass::Region,
+            detail: "JSC_JIR_ABI_FAULT".to_owned(),
+        }));
+    }
+    if touched && repr_debug_solve() {
+        if let Err(decline) = &result {
+            eprintln!("lane-retry: `{}` declined: {decline:?}", name.as_str());
+        }
+    }
+    let soa_touched = !lcx.soa.is_empty() && lcx.soa.item_may_touch_soa(item);
+    let item_retry = (touched || soa_touched)
+        && match &result {
+            Err(_) => true,
+            Ok(lowering) => refusal(
+                item,
+                lowering,
+                &refs_of(&lowering.decl, name),
+                lcx.defined,
+                lcx.live,
+            )
+            .is_err(),
+        };
+    (idx, (name.clone(), result, stats, alloc), item_retry)
+}
+
 /// Phase C: optimize and print each item. Returns the declarations and whether the run must retry.
 ///
 /// Nothing here touches the table: a retry has to be decided before any item is replaced.
@@ -1805,95 +1952,49 @@ fn lower_all(
         && crate::lower::bstr::enabled_for(lcx.ctx.opts))
     .then(|| prepare_bstr_ascii(lcx, &mut funcs, &opt_cx, &mut prepared_meta));
 
-    let mut lowered = Vec::with_capacity(lcx.names.len());
-    let mut retry = false;
+    let mut work: Vec<LowerWorkItem<'_>> = Vec::with_capacity(lcx.names.len());
     for name in lcx.names {
         let Some(item) = lcx.table.get(name) else {
             continue;
         };
-        let retargets = lcx.plan.call_retargets(name);
-        let Some(mut input) =
-            lower_input_with_retargets(name, item, lcx.ctx, lcx.plan.spill_names(), retargets)
-        else {
+        if item.jir.interns().is_none() || item.jir.summary.is_none() || item.jir.body.is_none() {
             continue;
-        };
-        input.abi = Some(lcx.plan);
-        input.final_lowering = true;
-        input.bigints = lcx.bigints;
-        input.nested_clone.map = lcx.repr.has_native_map;
-        crate::profile::bump(crate::profile::Counter::LowerFinal);
-        let mut stats = OptStats::default();
-        let mut alloc = None;
-        let mut result = match lcx.repr.bodies.get(name) {
-            // A committed standard-operation item: the registry's native body replaces the `Func`
-            // whole (Phase 4, D7), exactly like the `RCGJS_REPR_FORCE` harness.
-            Some(body) => {
-                funcs.remove(name);
-                Ok(native_body_item(
-                    name,
-                    body,
-                    (!lcx.ctx.opts.is_optimized())
-                        .then_some(lcx.bigints)
-                        .flatten(),
-                ))
-            }
-            None => match funcs.remove(name) {
-                // A `static` or a vtable: no `Func`, no passes, lowered from its own tree.
-                None => lower_item(&input),
-                Some(Err(decline)) => Err(decline),
-                Some(Ok(mut func)) => {
-                    let prepared = match prepared_meta.remove(name) {
-                        Some(meta) => Ok(meta),
-                        None => prepare_opt_func(name, &mut func, input.interns, &opt_cx),
-                    };
-                    match prepared {
-                        Err(decline) => Err(decline),
-                        Ok((opt_stats, opt_alloc)) => {
-                            stats = opt_stats;
-                            alloc = opt_alloc;
-                            crate::lower::lower_func_with_plans(
-                                &input,
-                                &func,
-                                ascii.as_ref().map(|a| a.for_item(name)),
-                                Some(lcx.soa),
-                            )
-                        }
-                    }
-                }
-            },
-        };
-        if let Err(decline) = &result {
-            if opt_debug_func().is_some_and(|filter| name.as_str().contains(filter)) {
-                eprintln!("opt-func: {} declined: {decline}", name.as_str());
-            }
         }
-        let touched = lcx.plan.touches(name) || lcx.repr.touched.contains(name);
-        if touched && lcx.fault.is_some_and(|item| name.as_str().contains(item)) {
-            result = Err(Decline::Lower(LowerDecline::Other {
-                op: OpClass::Region,
-                detail: "JSC_JIR_ABI_FAULT".to_owned(),
-            }));
-        }
-        if touched && repr_debug_solve() {
-            if let Err(decline) = &result {
-                eprintln!("lane-retry: `{}` declined: {decline:?}", name.as_str());
-            }
-        }
-        let soa_touched = !lcx.soa.is_empty() && lcx.soa.item_may_touch_soa(item);
-        retry |= (touched || soa_touched)
-            && match &result {
-                Err(_) => true,
-                Ok(lowering) => refusal(
-                    item,
-                    lowering,
-                    &refs_of(&lowering.decl, name),
-                    lcx.defined,
-                    lcx.live,
-                )
-                .is_err(),
-            };
-        lowered.push((name.clone(), result, stats, alloc));
+        let func = funcs.remove(name);
+        let prepared = prepared_meta.remove(name);
+        let idx = work.len();
+        work.push(LowerWorkItem {
+            idx,
+            name,
+            item,
+            func,
+            prepared,
+        });
     }
+    let total = work.len();
+    work.sort_by(|a, b| {
+        let blocks = |w: &LowerWorkItem<'_>| {
+            w.func
+                .as_ref()
+                .and_then(|res| res.as_ref().ok())
+                .map_or(0, |f| f.blocks.len())
+        };
+        blocks(b).cmp(&blocks(a)).then_with(|| a.idx.cmp(&b.idx))
+    });
+    let results = crate::par::map_owned(work, |item_work| {
+        lower_one_item(lcx, &opt_cx, ascii.as_ref(), item_work)
+    });
+
+    let mut ordered: Vec<Option<Lowered>> = (0..total).map(|_| None).collect();
+    let mut retry = false;
+    for (idx, entry, item_retry) in results {
+        retry |= item_retry;
+        ordered[idx] = Some(entry);
+    }
+    let lowered = ordered
+        .into_iter()
+        .map(|slot| slot.expect("every lowered item populated"))
+        .collect();
     (lowered, retry)
 }
 
@@ -2035,22 +2136,128 @@ pub(super) fn vtable_index(table: &BTreeMap<JsName, LinkItem>) -> VtableIndex {
     index
 }
 
-/// Installs one lowering into its link item, and returns the bytes it printed and the bytes it
-/// would take minified.
-///
-/// Printing is v1's exact path: the declaration goes into a [`JsItem`], through
-/// `minify::shorten_locals` and `JsItem::to_js_mapped`, which is the pair the backend's own
-/// `driver.rs` runs the baseline through. A lane that printed by another route would make every
-/// golden a comparison of two printers rather than of two lowerings.
-pub(super) fn apply(
-    dcx: &Sink,
-    item: &mut LinkItem,
+/// Purely formatted output of [`prepare_apply`], ready to install into a [`LinkItem`].
+struct PreparedApply {
+    js: String,
+    refs: BTreeSet<JsName>,
+    map: ItemMap,
+    dts: Option<crate::dts::Dts>,
+    zombies: Vec<crate::item::FlatZombie>,
+    applied: Applied,
+}
+
+impl PreparedApply {
+    fn install(self, item: &mut LinkItem) -> Applied {
+        // The item now references what ITS body references, which is what `stub_missing`, the
+        // chunk walk and any later `reach` read. Taken before `shorten_locals` for the reason the
+        // backend takes it there: a renamed local is not a new reference.
+        item.js = self.js;
+        item.refs = self.refs;
+        item.map = self.map;
+        // A `.d.ts` signature is produced by a type walk the lowerer does not run yet, so `None`
+        // means "nothing to say about it" rather than "this item has no signature": the baseline's
+        // is kept. `kind`, `linkage` and `order` are never a lane's to change at all — they are
+        // what the item IS, and printing it differently does not move it in the program.
+        if self.dts.is_some() {
+            item.dts = self.dts;
+        }
+        item.zombies = self.zombies;
+        self.applied
+    }
+}
+
+enum CommitAction {
+    Missing,
+    Declined(Decline),
+    Applied(Box<PreparedApply>),
+    Refused { message: String, decline: Decline },
+}
+
+struct PreparedCommit {
+    name: JsName,
+    stats: OptStats,
+    alloc: Option<String>,
+    js_alloc_json: Option<String>,
+    action: CommitAction,
+}
+
+/// Runs the pure per-item rewrite, local coalescing, local shortening, and JS printing passes in
+/// parallel while preserving the exact input order for diagnostic reporting and table installation.
+fn prepare_commits(
+    table: &BTreeMap<JsName, LinkItem>,
+    defined: &BTreeSet<JsName>,
+    live: &BTreeSet<JsName>,
+    opts: &Opts,
+    fat_str: bool,
+    lowered: Vec<Lowered>,
+) -> Vec<PreparedCommit> {
+    let needs_telemetry = opts.needs_lane_telemetry();
+    let total = lowered.len();
+    let mut work: Vec<(usize, Lowered)> = lowered.into_iter().enumerate().collect();
+    work.sort_by(|(a_idx, a), (b_idx, b)| {
+        let stmts = |entry: &Lowered| {
+            entry.1.as_ref().ok().map_or(0, |item| match &item.decl {
+                jsast::Stmt::FunctionDecl { body, .. } => body.len(),
+                _ => 0,
+            })
+        };
+        stmts(b).cmp(&stmts(a)).then_with(|| a_idx.cmp(b_idx))
+    });
+    let prepared = crate::par::map_owned(work, |(idx, (name, lowering_res, stats, alloc))| {
+        let js_alloc_json = if needs_telemetry {
+            lowering_res.as_ref().ok().map(|lowered_item| {
+                crate::analysis::js_alloc::JsAllocSites::of_with_origins(
+                    &lowered_item.decl,
+                    &lowered_item.js_alloc_origins,
+                )
+                .to_json()
+            })
+        } else {
+            None
+        };
+        let action = match table.get(&name) {
+            None => CommitAction::Missing,
+            Some(item) => match lowering_res {
+                Err(decline) => CommitAction::Declined(decline),
+                Ok(lowered_item) => {
+                    match prepare_apply(item, lowered_item, defined, live, opts, fat_str) {
+                        Ok(ready) => CommitAction::Applied(Box::new(ready)),
+                        Err((message, decline)) => CommitAction::Refused { message, decline },
+                    }
+                }
+            },
+        };
+        (
+            idx,
+            PreparedCommit {
+                name,
+                stats,
+                alloc,
+                js_alloc_json,
+                action,
+            },
+        )
+    });
+    let mut ordered: Vec<Option<PreparedCommit>> = (0..total).map(|_| None).collect();
+    for (idx, commit) in prepared {
+        ordered[idx] = Some(commit);
+    }
+    ordered
+        .into_iter()
+        .map(|slot| slot.expect("every commit item prepared"))
+        .collect()
+}
+
+/// Validates, post-rewrites, coalesces locals, shortens locals, and prints one lowering without
+/// mutating `item` or touching the diagnostics sink.
+fn prepare_apply(
+    item: &LinkItem,
     mut lowered: LoweredItem,
     defined: &BTreeSet<JsName>,
     live: &BTreeSet<JsName>,
     opts: &Opts,
     fat_str: bool,
-) -> Result<Applied, Decline> {
+) -> Result<PreparedApply, (String, Decline)> {
     // Validate that the lowerer's declared `refs` match its emitted declaration BEFORE `bstr::rewrite`
     // rewrites `__rt.*` calls and updates `lowered.refs` accordingly.
     let pre_rewrite_refs = refs_of(&lowered.decl, &item.name);
@@ -2059,8 +2266,10 @@ pub(super) fn apply(
             "internal error: `{}` lowered with inconsistent refs (declared {:?}, actual {:?})",
             item.name, lowered.refs, pre_rewrite_refs
         );
-        dcx.err(message);
-        return Err(refs_disagreement("lowered refs disagree with declaration"));
+        return Err((
+            message,
+            refs_disagreement("lowered refs disagree with declaration"),
+        ));
     }
     // `js-str=bytes`: the lowering spoke the hybrid's helpers; the installed item speaks the
     // byte-string ones (`lower/bstr.rs`).
@@ -2080,8 +2289,7 @@ pub(super) fn apply(
     let refs_changed = match refusal(item, &lowered, &refs, defined, live) {
         Ok(changed) => changed,
         Err((message, what)) => {
-            dcx.err(message);
-            return Err(refs_disagreement(what));
+            return Err((message, refs_disagreement(what)));
         }
     };
     let mut printed = JsItem {
@@ -2117,26 +2325,45 @@ pub(super) fn apply(
         0
     };
     let (js, mappings) = printed.to_js_mapped(opts.comments, opts);
-
-    // The item now references what ITS body references, which is what `stub_missing`, the chunk
-    // walk and any later `reach` read. Taken before `shorten_locals` for the reason the backend
-    // takes it there: a renamed local is not a new reference.
-    item.js = js;
-    item.refs = std::mem::take(&mut printed.refs);
-    item.map = item_map(mappings);
-    // A `.d.ts` signature is produced by a type walk the lowerer does not run yet, so `None`
-    // means "nothing to say about it" rather than "this item has no signature": the baseline's
-    // is kept. `kind`, `linkage` and `order` are never a lane's to change at all — they are what
-    // the item IS, and printing it differently does not move it in the program.
-    if printed.dts.is_some() {
-        item.dts = printed.dts;
-    }
-    item.zombies = lowered.zombies;
-    Ok(Applied {
-        bytes: item.js.len(),
-        bytes_min,
-        refs_changed,
+    let bytes = js.len();
+    Ok(PreparedApply {
+        js,
+        refs: std::mem::take(&mut printed.refs),
+        map: item_map(mappings),
+        dts: printed.dts,
+        zombies: lowered.zombies,
+        applied: Applied {
+            bytes,
+            bytes_min,
+            refs_changed,
+        },
     })
+}
+
+/// Installs one lowering into its link item, and returns the bytes it printed and the bytes it
+/// would take minified.
+///
+/// Printing is v1's exact path: the declaration goes into a [`JsItem`], through
+/// `minify::shorten_locals` and `JsItem::to_js_mapped`, which is the pair the backend's own
+/// `driver.rs` runs the baseline through. A lane that printed by another route would make every
+/// golden a comparison of two printers rather than of two lowerings.
+#[cfg(test)]
+pub(super) fn apply(
+    dcx: &Sink,
+    item: &mut LinkItem,
+    lowered: LoweredItem,
+    defined: &BTreeSet<JsName>,
+    live: &BTreeSet<JsName>,
+    opts: &Opts,
+    fat_str: bool,
+) -> Result<Applied, Decline> {
+    match prepare_apply(item, lowered, defined, live, opts, fat_str) {
+        Ok(prepared) => Ok(prepared.install(item)),
+        Err((message, decline)) => {
+            dcx.err(message);
+            Err(decline)
+        }
+    }
 }
 
 /// What installing one lowering cost, and whether it moved the program's reachability.
