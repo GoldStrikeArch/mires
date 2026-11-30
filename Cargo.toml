@@ -12,6 +12,7 @@ members = [
     "structurizer",
     "mires-js",
     "mires",
+    "mires-web",
     "cargo-mires",
     "js-extern-macro",
     "js-macro",

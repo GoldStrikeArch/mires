@@ -47,7 +47,7 @@ impl RenameRule {
 /// Converts a `snake_case` Rust identifier to `camelCase`, preserving leading and trailing
 /// underscores (so `_internal_fn` becomes `_internalFn` and keyword escapes like `default_` keep
 /// their suffix).
-fn to_camel_case(ident: &str) -> String {
+pub(crate) fn to_camel_case(ident: &str) -> String {
     let stripped = ident.strip_prefix("r#").unwrap_or(ident);
     let leading = stripped.bytes().take_while(|&b| b == b'_').count();
     let rest = &stripped[leading..];

@@ -87,10 +87,22 @@ impl JsString {
         self.concat(Self::new(other))
     }
 
+    /// Copies this native JavaScript string into an owned Rust [`alloc::string::String`].
+    #[must_use]
+    pub fn to_rust_string(self) -> alloc::string::String {
+        alloc::string::String::from(self.as_value().read::<&str>())
+    }
+
     /// Erases the string to an opaque host value.
     #[must_use]
     pub fn as_value(self) -> JsValue {
         JsValue::erase(self)
+    }
+}
+
+impl From<JsString> for alloc::string::String {
+    fn from(value: JsString) -> Self {
+        value.to_rust_string()
     }
 }
 

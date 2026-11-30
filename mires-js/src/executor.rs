@@ -25,8 +25,10 @@ trait Settle<T> {
 }
 
 /// Settlement for [`spawn_local`]: rethrows a poll or drop exception on the host.
+#[cfg(mires)]
 struct Spawn;
 
+#[cfg(mires)]
 impl Settle<()> for Spawn {
     fn poll<F: Future<Output = ()>>(future: Pin<&mut F>, waker: Waker) -> Poll<()> {
         if poll_once(future, waker) {
@@ -137,6 +139,7 @@ where
 }
 
 /// Polls one concrete future. The backend passes this function directly to the host driver.
+#[cfg(mires)]
 fn poll_once<F>(mut future: Pin<&mut F>, waker: Waker) -> bool
 where
     F: Future<Output = ()>,
@@ -165,17 +168,40 @@ pub fn spawn_local<F>(future: F)
 where
     F: Future<Output = ()> + 'static,
 {
-    host_spawn(future);
+    #[cfg(mires)]
+    {
+        host_spawn(future);
+    }
+    #[cfg(not(mires))]
+    {
+        let mut future = Box::pin(future);
+        let mut cx = Context::from_waker(Waker::noop());
+        let _ = future.as_mut().poll(&mut cx);
+    }
 }
 
-#[cfg_attr(
-    mires,
-    allow(
-        unsafe_code,
-        reason = "host executor marker link_section lowered by rustc_codegen_js"
-    )
+/// Runs a fallible local future to completion, forwarding any `Err(error)` to `on_err`.
+///
+/// This is a convenience wrapper around [`spawn_local`] for UI event handlers and RPC tasks that
+/// use `?` inside an `async move` block.
+pub fn spawn_local_catch<F, E, H>(future: F, on_err: H)
+where
+    F: Future<Output = Result<(), E>> + 'static,
+    H: FnOnce(E) + 'static,
+{
+    spawn_local(async move {
+        if let Err(err) = future.await {
+            on_err(err);
+        }
+    });
+}
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host executor marker link_section lowered by rustc_codegen_js"
 )]
-#[cfg_attr(mires, unsafe(link_section = "rcgjs.host.spawn"))]
+#[unsafe(link_section = "rcgjs.host.spawn")]
 #[inline(never)]
 fn host_spawn<F>(future: F)
 where

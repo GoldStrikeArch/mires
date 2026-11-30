@@ -68,6 +68,12 @@ impl From<fmt::Error> for JsError {
     }
 }
 
+impl From<mires_js::JsDecodeError> for JsError {
+    fn from(error: mires_js::JsDecodeError) -> Self {
+        Self::new(String::from(error))
+    }
+}
+
 impl From<JsError> for String {
     fn from(error: JsError) -> Self {
         error.message

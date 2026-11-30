@@ -225,7 +225,7 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
     let runtime = opts.runtime.unwrap_or(RuntimeMode::Inline);
     let dts = opts.dts.unwrap_or(format == OutputFormat::Esm);
     let source_map = opts.source_map.unwrap_or(true);
-    let panic = opts.panic.unwrap_or(PanicMode::Unwind);
+    let panic = opts.panic.unwrap_or(PanicMode::Abort);
     let edition = opts.edition.unwrap_or(Edition::E2021);
     let message_format = opts.message_format.unwrap_or(MessageFormat::Human);
 
@@ -496,7 +496,7 @@ mod tests {
         assert_eq!(cfg.runtime, RuntimeMode::Inline);
         assert!(cfg.dts);
         assert!(cfg.source_map);
-        assert_eq!(cfg.panic, PanicMode::Unwind);
+        assert_eq!(cfg.panic, PanicMode::Abort);
         assert_eq!(cfg.edition, Edition::E2021);
         assert_eq!(cfg.shim_module, "./shim.mjs");
 
@@ -510,6 +510,7 @@ mod tests {
         assert_eq!(script_cfg.out, PathBuf::from("01_counter.js"));
         assert_eq!(script_cfg.crate_name, "_01_counter");
         assert_eq!(script_cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(script_cfg.panic, PanicMode::Abort);
         assert!(!script_cfg.dts);
         assert_eq!(script_cfg.shim_module, "./shim.js");
     }
@@ -520,6 +521,7 @@ mod tests {
             input: PathBuf::from("src/app.rs"),
             out: Some(PathBuf::from("dist/app.mjs")),
             debug_names: true,
+            panic: Some(PanicMode::Unwind),
             externs: vec!["view_abi=deps/libview_abi.rlib".to_owned()],
             search_dirs: vec![PathBuf::from("deps")],
             cfgs: vec!["client".to_owned(), "mode=\"csr\"".to_owned()],

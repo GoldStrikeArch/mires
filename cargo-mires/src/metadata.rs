@@ -441,7 +441,7 @@ pub fn merge_config(
     let dts = cli.dts.or(meta.dts).unwrap_or(format == OutputFormat::Esm);
     let source_map = cli.source_map.or(meta.source_map).unwrap_or(true);
     let npm = cli.npm.or(meta.npm).unwrap_or(false);
-    let panic = cli.panic.or(meta_panic).unwrap_or(PanicMode::Unwind);
+    let panic = cli.panic.or(meta_panic).unwrap_or(PanicMode::Abort);
     let discover_chunks = cli
         .discover_chunks
         .or(meta_discover_chunks)
@@ -848,7 +848,7 @@ mod tests {
         assert!(cfg.dts);
         assert!(cfg.source_map);
         assert!(!cfg.npm);
-        assert_eq!(cfg.panic, PanicMode::Unwind);
+        assert_eq!(cfg.panic, PanicMode::Abort);
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/target/mires"));
         assert_eq!(cfg.shim_module, "./shim.mjs");
     }
@@ -864,7 +864,7 @@ mod tests {
             out_dir: Some("dist".to_owned()),
             npm: Some(true),
             shim_module: Some("./runtime/rt.mjs".to_owned()),
-            panic: Some("abort".to_owned()),
+            panic: Some("unwind".to_owned()),
             chunks: None,
             islands: None,
             shared_chunk: None,
@@ -889,7 +889,7 @@ mod tests {
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/my-pkg/dist"));
         assert!(cfg.npm);
         assert_eq!(cfg.shim_module, "./runtime/rt.mjs");
-        assert_eq!(cfg.panic, PanicMode::Abort);
+        assert_eq!(cfg.panic, PanicMode::Unwind);
         assert_eq!(cfg.discover_chunks, DiscoverChunks::Off);
 
         // CLI beats metadata
@@ -902,7 +902,7 @@ mod tests {
             debug_names: true,
             out_dir: Some(PathBuf::from("override-out")),
             npm: Some(false),
-            panic: Some(PanicMode::Unwind),
+            panic: Some(PanicMode::Abort),
             discover_chunks: Some(DiscoverChunks::On),
             shim_module: Some("topcoat-dom".to_owned()),
             shared_chunk: Some("common".to_owned()),
@@ -926,7 +926,7 @@ mod tests {
         assert!(cfg2.debug_names);
         assert_eq!(cfg2.out_dir, PathBuf::from("override-out"));
         assert!(!cfg2.npm);
-        assert_eq!(cfg2.panic, PanicMode::Unwind);
+        assert_eq!(cfg2.panic, PanicMode::Abort);
         assert_eq!(cfg2.discover_chunks, DiscoverChunks::On);
         assert_eq!(cfg2.shim_module, "topcoat-dom");
         assert_eq!(cfg2.shared_chunk.as_deref(), Some("common"));

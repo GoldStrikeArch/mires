@@ -203,7 +203,7 @@ mod __metamorphic_wasm_alloc {
     use core::ptr;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    const HEAP_SIZE: usize = 8 * 1024 * 1024;
+    const HEAP_SIZE: usize = 32 * 1024 * 1024;
 
     #[repr(align(16))]
     struct Heap(UnsafeCell<[u8; HEAP_SIZE]>);
@@ -266,6 +266,10 @@ llvm_wasm32_skip_reason() {
 	fi
 	if grep -q 'host_throw' "$src"; then
 		printf 'uses-host-throw'
+		return 1
+	fi
+	if grep -qE 'js_catch_unwind|js_panic_error' "$src"; then
+		printf 'uses-js-unwind'
 		return 1
 	fi
 	return 0

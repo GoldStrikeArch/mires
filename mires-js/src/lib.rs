@@ -101,14 +101,16 @@ pub mod class_handle;
 pub mod collections;
 pub mod web;
 
-pub use js_extern_macro::{js_bindings, js_export, js_extern, js_opaque};
+pub use js_extern_macro::{js_bindings, js_export, js_extern, js_opaque, FromJs, ToJs};
 
+mod codec;
 mod executor;
 mod host;
 mod host_value;
 mod map_entries;
 mod promise;
 
+pub use codec::*;
 pub use executor::*;
 pub use host::*;
 pub use host_value::*;
@@ -116,14 +118,17 @@ pub use map_entries::{JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetE
 pub use promise::*;
 pub use web::*;
 
-/// Internal runtime support items referenced by `#[js_export]` and `#[js_opaque]` macro expansions.
+/// Internal runtime support items referenced by `#[js_export]`, `#[js_opaque]`, and
+/// `#[derive(ToJs, FromJs)]` macro expansions.
 #[doc(hidden)]
 pub mod __export {
     pub use alloc::string::String;
 
     pub use crate::class_handle;
+    pub use crate::codec::{FromJs, IsNoneCheck, JsDecodeError, JsObject, ToJs};
     pub use crate::host::sealed::Sealed as HostSealed;
     pub use crate::host::{HostValue, JsValue};
+    pub use crate::host_value::JsArray;
     pub use crate::map_entries::{
         JsBTreeMapEntries, JsBTreeSetEntries, JsMapEntries, JsSetEntries,
     };

@@ -241,6 +241,13 @@ name = "mires-marker-abi"
 version = "0.1.0"
 
 [[package]]
+name = "mires-web"
+version = "0.1.0"
+dependencies = [
+ "mires",
+]
+
+[[package]]
 name = "object"
 version = "0.39.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

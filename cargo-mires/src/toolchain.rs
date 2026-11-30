@@ -1188,7 +1188,11 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
                 err,
             )
         })?;
-        for profile in [Profile::Dev, Profile::ReleaseSpeed] {
+        for (profile, panic) in [
+            (Profile::Dev, PanicMode::Abort),
+            (Profile::ReleaseSpeed, PanicMode::Abort),
+            (Profile::Dev, PanicMode::Unwind),
+        ] {
             let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
                 sources_root: &checkout_root,
                 cache_root: &checkout_root.join("build"),
@@ -1196,8 +1200,8 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
                 dylib_path: &dylib_src,
                 dylib_sha256: &checkout_dylib_sha,
                 channel: &channel,
-                target_spec: Some(&target_spec_src),
-                panic: PanicMode::Unwind,
+                target_spec: (panic == PanicMode::Unwind).then_some(target_spec_src.as_path()),
+                panic,
                 emit_args_raw: &format!("js-profile={}", profile.as_str()),
                 rust_opt_level: None,
                 clean: false,
@@ -1217,7 +1221,7 @@ pub fn package_toolchain(opts: &ToolchainPackageOptions) -> Result<PathBuf> {
                 copy_dir_filtered(&sysroot_dir, &dst_sysroot)?;
             }
             prebuilt_sysroots.insert(
-                format!("{}:{}", profile.as_str(), PanicMode::Unwind.as_str()),
+                format!("{}:{}", profile.as_str(), panic.as_str()),
                 format!("sysroots/{key}"),
             );
         }

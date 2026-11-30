@@ -99,7 +99,7 @@ provider_command = base + dependencies + [
 ]
 client_command = base + dependencies + [
     "--crate-type=cdylib", "--crate-name=cleanup_client", "--extern", "cleanup_provider=" + str(archive),
-    "-Cllvm-args=" + flags + " js-lane=jir js-modules=esm js-shim-module=./shim.mjs js-source-map=on",
+    "-Cllvm-args=" + flags + " js-lane=jir js-lane-sidecar=on js-modules=esm js-shim-module=./shim.mjs js-source-map=on",
     "-o", str(program), str(client),
 ]
 rows = []

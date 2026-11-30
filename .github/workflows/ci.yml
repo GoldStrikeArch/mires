@@ -20,14 +20,12 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p mires-build --all-features --all-targets -- -D warnings
-          cargo clippy -p rcgjs-object --features interp --all-targets -- -D warnings
       - name: Check rustdoc
         env:
           RUSTDOCFLAGS: -D warnings
         run: |
           cargo doc --workspace --no-deps
           cargo doc -p mires-build --all-features --no-deps
-          cargo doc -p rcgjs-object --features interp --no-deps
       - name: Check publishable crate package lists
         run: |
           for pkg in mires-marker-abi js-macro js-extern-macro mires-js mires mires-build cargo-mires; do

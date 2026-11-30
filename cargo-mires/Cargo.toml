@@ -8,6 +8,7 @@ repository = "https://github.com/GoldStrikeArch/mires"
 homepage = "https://github.com/GoldStrikeArch/mires"
 keywords = ["javascript", "compiler", "cargo", "codegen", "mires"]
 categories = ["development-tools::cargo-plugins", "web-programming"]
+publish = false
 
 [[bin]]
 name = "cargo-mires"

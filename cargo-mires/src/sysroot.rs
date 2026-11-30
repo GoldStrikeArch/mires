@@ -65,7 +65,7 @@ pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
     } else {
         meta_profile.unwrap_or(Profile::Dev)
     };
-    let panic = opts.panic.or(meta_panic).unwrap_or(PanicMode::Unwind);
+    let panic = opts.panic.or(meta_panic).unwrap_or(PanicMode::Abort);
 
     let info = ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),

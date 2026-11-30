@@ -1,6 +1,7 @@
 //! `cargo mires test` implementation: compile Rust test targets to JS, execute
 //! them in Node.js, and optionally diff every test outcome against native `cargo test`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
@@ -471,7 +472,8 @@ fn execute_native_tests(
     let mut cmd = Command::new("cargo");
     cmd.arg(format!("+{channel}"))
         .arg("test")
-        .arg("--no-fail-fast");
+        .arg("--no-fail-fast")
+        .arg("--color=never");
     append_test_cargo_flags(&mut cmd, opts, profile.is_release());
     // Skip doctests during differential comparison unless specifically requested,
     // because `cargo mires test` compiles unit/integration/bin test harnesses.
@@ -502,7 +504,8 @@ fn execute_native_tests(
         }
     }
 
-    cmd.env_remove("RUSTUP_TOOLCHAIN")
+    cmd.env("CARGO_TERM_COLOR", "never")
+        .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("RUSTC_WRAPPER")
         .env_remove(wrapper::ENV_WRAPPER_ACTIVE)
         .env_remove(wrapper::ENV_WRAPPER_CONFIG)
@@ -606,7 +609,8 @@ pub fn parse_native_cargo_test_output(stdout: &str, stderr: &str) -> ParsedTestR
     let mut saw_first_section = false;
 
     for line in stdout.lines() {
-        let trimmed = line.trim();
+        let cleaned = strip_ansi_escapes(line);
+        let trimmed = cleaned.trim();
         if trimmed.starts_with("running ")
             && (trimmed.ends_with(" test") || trimmed.ends_with(" tests"))
         {
@@ -630,7 +634,8 @@ pub fn parse_native_cargo_test_output(stdout: &str, stderr: &str) -> ParsedTestR
 fn extract_running_binary_keys(stderr: &str) -> Vec<String> {
     let mut keys = Vec::new();
     for line in stderr.lines() {
-        let trimmed = line.trim();
+        let cleaned = strip_ansi_escapes(line);
+        let trimmed = cleaned.trim();
         if !trimmed.starts_with("Running ") {
             continue;
         }
@@ -655,6 +660,29 @@ fn extract_running_binary_keys(stderr: &str) -> Vec<String> {
     keys
 }
 
+/// Strip ANSI CSI escape sequences (e.g. `\x1b[1m\x1b[32m`) emitted when `CARGO_TERM_COLOR=always`
+/// is set in the environment.
+fn strip_ansi_escapes(s: &str) -> Cow<'_, str> {
+    if !s.contains('\x1b') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    Cow::Owned(out)
+}
+
 fn strip_cargo_hash_suffix(stem: &str) -> &str {
     if let Some((prefix, suffix)) = stem.rsplit_once('-') {
         if suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -671,7 +699,8 @@ fn normalize_binary_key(name: &str) -> String {
 /// Parse standard `libtest` output for a single test binary into `run`.
 pub fn parse_libtest_output_into(stdout: &str, bin_key: &str, run: &mut ParsedTestRun) {
     for line in stdout.lines() {
-        parse_single_libtest_line(line.trim(), bin_key, run);
+        let cleaned = strip_ansi_escapes(line);
+        parse_single_libtest_line(cleaned.trim(), bin_key, run);
     }
 }
 
@@ -827,6 +856,39 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             TestOutcome::Failed,
         );
         assert!(verify_differential_parity(&native, true, &broken, false).is_err());
+    }
+
+    #[test]
+    fn parses_ansi_colored_native_output_for_diff_parity() {
+        let stderr = "\
+\x1b[1m\x1b[32m   Compiling\x1b[0m adler2 v2.0.1\n\
+\x1b[1m\x1b[32m     Running\x1b[0m unittests src/lib.rs (target/debug/deps/adler2-0123456789abcdef)\n\
+\x1b[1m\x1b[32m     Running\x1b[0m tests/integ.rs (target/debug/deps/integ_suite-fedcba9876543210)\n";
+        let stdout = "\n\
+running 1 test\n\
+test tests::bufread ... \x1b[32mok\x1b[0m\n\
+\n\
+test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\
+\n\
+running 1 test\n\
+test integ_case ... \x1b[32mok\x1b[0m\n\
+\n\
+test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+
+        let native = parse_native_cargo_test_output(stdout, stderr);
+        assert_eq!(native.passed, 2);
+        assert_eq!(
+            native
+                .outcomes
+                .get(&("adler2".to_owned(), "tests::bufread".to_owned())),
+            Some(&TestOutcome::Ok)
+        );
+        assert_eq!(
+            native
+                .outcomes
+                .get(&("integ_suite".to_owned(), "integ_case".to_owned())),
+            Some(&TestOutcome::Ok)
+        );
     }
 
     #[test]

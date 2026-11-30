@@ -33,11 +33,13 @@ pub use error::JsError;
 pub use js_macro::js;
 pub use mires_js::{
     abort, await_promise, callback, callback0, callback1, callback2, callback3, callback4,
-    callback_mut, collections, construct, future_to_promise, invoke, js_bindings, js_export,
-    js_extern, js_opaque, spawn_local, throw_value, try_host, web, yield_task, HostCallReturn,
-    HostHandle, HostReturn, HostValue, IntoJsCallback, IntoJsMutCallback, JsArray,
-    JsBTreeMapEntries, JsBTreeSetEntries, JsFn, JsFnArgs, JsMapEntries, JsSetEntries, JsString,
-    JsUint8Array, JsValue, Promise, PromiseFuture, TypedPromise, YieldTask,
+    callback_mut, collections, construct, from_json_js, from_json_str, future_to_promise, invoke,
+    js_bindings, js_exception_message, js_export, js_extern, js_opaque, json_parse, json_parse_js,
+    json_stringify, spawn_local, spawn_local_catch, throw_value, to_json_js, to_json_string,
+    try_host, web, yield_task, FromJs, HostCallReturn, HostHandle, HostReturn, HostValue,
+    IntoJsCallback, IntoJsMutCallback, JsArray, JsBTreeMapEntries, JsBTreeSetEntries,
+    JsDecodeError, JsFn, JsFnArgs, JsMapEntries, JsObject, JsSetEntries, JsString, JsUint8Array,
+    JsValue, Promise, PromiseFuture, ToJs, TypedPromise, YieldTask,
 };
 
 /// Internal handle slab backing `#[js_export] impl` JavaScript classes.
@@ -437,6 +439,64 @@ mod tests {
 
         #[crate::js_opaque(ts = "Signal<T>")]
         pub struct Signal<T>(crate::HostHandle, core::marker::PhantomData<T>);
+
+        #[derive(crate::ToJs, crate::FromJs, Debug, PartialEq, Eq)]
+        #[js(rename_all = "camelCase")]
+        pub struct RpcOrder<T> {
+            pub item_name: String,
+            #[js(rename = "qty")]
+            pub quantity: u32,
+            #[js(default, skip_serializing_if_none)]
+            pub coupon_code: Option<String>,
+            #[js(skip)]
+            pub local_tag: usize,
+            pub payload: T,
+        }
+
+        #[derive(crate::ToJs, crate::FromJs, Debug, PartialEq, Eq)]
+        #[js(tag = "kind", rename_all = "kebab-case")]
+        pub enum RpcEvent {
+            PingPong,
+            #[js(rename_all = "camelCase")]
+            Submitted {
+                order_id: u64,
+            },
+        }
+
+        #[derive(crate::ToJs, crate::FromJs, Debug, PartialEq, Eq)]
+        pub struct UserId(pub u64);
+
+        #[derive(crate::ToJs, crate::FromJs, Debug, PartialEq, Eq)]
+        pub struct Pair(pub i32, pub String);
+
+        #[derive(crate::ToJs, crate::FromJs, Debug, PartialEq, Eq)]
+        pub struct EmptyMarker;
+    }
+
+    #[test]
+    fn spawn_local_catch_and_derived_codec_compile_under_forbid_unsafe() {
+        use alloc::rc::Rc;
+        use core::cell::RefCell;
+
+        let caught: Rc<RefCell<Option<JsError>>> = Rc::new(RefCell::new(None));
+        let caught_clone = Rc::clone(&caught);
+        crate::spawn_local_catch(
+            async { Err(JsError::from(crate::JsDecodeError::new("bad payload"))) },
+            move |err| {
+                *caught_clone.borrow_mut() = Some(err);
+            },
+        );
+        assert_eq!(
+            caught.borrow().as_ref().map(JsError::message),
+            Some("bad payload")
+        );
+
+        fn assert_codec<T: crate::ToJs + crate::FromJs>() {}
+        assert_codec::<forbid_unsafe_v3::RpcOrder<u32>>();
+        assert_codec::<forbid_unsafe_v3::RpcEvent>();
+        assert_codec::<forbid_unsafe_v3::UserId>();
+        assert_codec::<forbid_unsafe_v3::Pair>();
+        assert_codec::<forbid_unsafe_v3::EmptyMarker>();
     }
 
     #[test]

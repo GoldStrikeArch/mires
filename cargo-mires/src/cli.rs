@@ -1294,7 +1294,7 @@ Options:
       --clean               Delete and rebuild the matching sysroot cache entry
       --release             Target the `release-speed` profile
       --profile <PROFILE>   Profile: dev|release|release-speed|release-size
-      --panic <MODE>        Panic strategy: unwind|abort (default: unwind)
+      --panic <MODE>        Panic strategy: abort|unwind (default: abort)
       --mires-root <PATH>   Path to the Mires toolchain checkout or installed bundle
       --manifest-path <P>   Path to Cargo.toml
   -p, --package <NAME>      Package whose `[package.metadata.mires]` to read
@@ -1348,7 +1348,7 @@ Options:
       --source-map / --no-source-map
                               Emit source map .map file (default: on)
       --debug-names           Keep readable top-level item names in release builds (js-minify=locals)
-      --panic <MODE>          Panic strategy: unwind|abort (default: unwind)
+      --panic <MODE>          Panic strategy: abort|unwind (default: abort)
       --extern <NAME=PATH>    Link an external crate rlib (repeatable)
       --search <DIR>          Add a dependency library search directory (repeatable; -L dependency=<DIR>)
       --edition <YEAR>        Rust edition: 2021|2024 (default: 2021)
@@ -1380,7 +1380,7 @@ Options:
       --source-map / --no-source-map
                               Emit source map .map files (default: on)
       --npm / --no-npm        Emit package.json in --out-dir
-      --panic <MODE>          Panic strategy: unwind|abort (default: unwind)
+      --panic <MODE>          Panic strategy: abort|unwind (default: abort)
       --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable; e.g. `topcoat_client`)
       --chunk <NAME:ENTRY>    Emit a named code-split chunk (repeatable; role=main)
       --island <NAME[:ENTRY]> Emit an island chunk (repeatable; default entry `__island_<NAME>`)

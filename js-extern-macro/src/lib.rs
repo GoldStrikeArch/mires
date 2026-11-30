@@ -42,6 +42,7 @@ use syn::{
     ItemForeignMod, LitStr, PathArguments, ReturnType, Signature, Token, Type, Visibility,
 };
 
+mod codec;
 mod export;
 mod opaque;
 
@@ -114,6 +115,35 @@ pub fn js_export(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn js_opaque(attr: TokenStream, item: TokenStream) -> TokenStream {
     match opaque::expand_opaque(attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+/// Derives zero-`serde` [`ToJs`](mires::ToJs) encoding into native JavaScript values (`Object`,
+/// `Array`, `string`, `number`, `boolean`, `null`).
+///
+/// Supported `#[js(..)]` attributes:
+/// - Container: `rename_all = "camelCase" | "snake_case" | "PascalCase" | "kebab-case" | "SCREAMING_SNAKE_CASE"`, `tag = "<field>"` (enums), `crate = <path>`.
+/// - Field: `rename = ".."`, `skip`, `skip_serializing_if_none`.
+/// - Variant: `rename = ".."`, `rename_all = ".."`.
+#[proc_macro_derive(ToJs, attributes(js))]
+pub fn derive_to_js(item: TokenStream) -> TokenStream {
+    match codec::expand_derive_to_js(item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+/// Derives zero-`serde` [`FromJs`](mires::FromJs) decoding from native JavaScript values.
+///
+/// Supported `#[js(..)]` attributes:
+/// - Container: `rename_all = "camelCase" | "snake_case" | "PascalCase" | "kebab-case" | "SCREAMING_SNAKE_CASE"`, `tag = "<field>"` (enums), `crate = <path>`.
+/// - Field: `rename = ".."`, `default`, `skip`.
+/// - Variant: `rename = ".."`, `rename_all = ".."`.
+#[proc_macro_derive(FromJs, attributes(js))]
+pub fn derive_from_js(item: TokenStream) -> TokenStream {
+    match codec::expand_derive_from_js(item.into()) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }

@@ -233,6 +233,13 @@ impl Crate {
         self
     }
 
+    /// Build with the size-oriented release profile ([`Profile::ReleaseSize`]).
+    #[must_use]
+    pub fn release_size(mut self) -> Self {
+        self.profile = Some(Profile::ReleaseSize);
+        self
+    }
+
     /// Preserve readable top-level item names in release builds (`--debug-names`).
     #[must_use]
     pub fn debug_names(mut self, on: bool) -> Self {
@@ -284,10 +291,28 @@ impl Crate {
         self
     }
 
-    /// Select the target panic strategy (`--panic unwind|abort`).
+    /// Select the target panic strategy (`--panic abort|unwind`). Defaults to `abort` for
+    /// smaller browser bundles; pass [`PanicMode::Unwind`] (or [`panic_unwind`](Self::panic_unwind))
+    /// when `std::panic::catch_unwind` is required.
     #[must_use]
     pub fn panic_mode(mut self, mode: PanicMode) -> Self {
         self.panic_mode = Some(mode);
+        self
+    }
+
+    /// Compile with `--panic abort` (`wasm32-unknown-unknown`, the default), omitting unwind
+    /// cleanup tables for smaller browser bundles.
+    #[must_use]
+    pub fn panic_abort(mut self) -> Self {
+        self.panic_mode = Some(PanicMode::Abort);
+        self
+    }
+
+    /// Compile with `--panic unwind` (`mires32-unwind`), enabling `std::panic::catch_unwind` and
+    /// `Drop` unwinding on panics.
+    #[must_use]
+    pub fn panic_unwind(mut self) -> Self {
+        self.panic_mode = Some(PanicMode::Unwind);
         self
     }
 
@@ -1475,6 +1500,13 @@ impl SingleFile {
         self
     }
 
+    /// Build with the size-oriented release profile ([`Profile::ReleaseSize`]).
+    #[must_use]
+    pub fn release_size(mut self) -> Self {
+        self.profile = Some(Profile::ReleaseSize);
+        self
+    }
+
     /// Override the compiler profile (`--profile`). Defaults to [`profile_from_cargo()`].
     #[must_use]
     pub fn profile(mut self, profile: Profile) -> Self {
@@ -1533,10 +1565,28 @@ impl SingleFile {
         self
     }
 
-    /// Select the target panic strategy (`--panic unwind|abort`).
+    /// Select the target panic strategy (`--panic abort|unwind`). Defaults to `abort` for
+    /// smaller browser bundles; pass [`PanicMode::Unwind`] (or [`panic_unwind`](Self::panic_unwind))
+    /// when `std::panic::catch_unwind` is required.
     #[must_use]
     pub fn panic_mode(mut self, mode: PanicMode) -> Self {
         self.panic_mode = Some(mode);
+        self
+    }
+
+    /// Compile with `--panic abort` (`wasm32-unknown-unknown`, the default), omitting unwind
+    /// cleanup tables for smaller browser bundles.
+    #[must_use]
+    pub fn panic_abort(mut self) -> Self {
+        self.panic_mode = Some(PanicMode::Abort);
+        self
+    }
+
+    /// Compile with `--panic unwind` (`mires32-unwind`), enabling `std::panic::catch_unwind` and
+    /// `Drop` unwinding on panics.
+    #[must_use]
+    pub fn panic_unwind(mut self) -> Self {
+        self.panic_mode = Some(PanicMode::Unwind);
         self
     }
 
@@ -1927,8 +1977,17 @@ mod tests {
 
         let released = Crate::new("../client").release();
         assert_eq!(released.profile, Some(Profile::ReleaseSpeed));
-        let auto_profile = released.profile_from_cargo();
+        let sized = released.release_size().panic_abort();
+        assert_eq!(sized.profile, Some(Profile::ReleaseSize));
+        assert_eq!(sized.panic_mode, Some(PanicMode::Abort));
+        assert_eq!(sized.panic_unwind().panic_mode, Some(PanicMode::Unwind));
+        let auto_profile = Crate::new("../client").release().profile_from_cargo();
         assert_eq!(auto_profile.profile, None);
+
+        let sf = SingleFile::new("hello.rs").release_size().panic_abort();
+        assert_eq!(sf.profile, Some(Profile::ReleaseSize));
+        assert_eq!(sf.panic_mode, Some(PanicMode::Abort));
+        assert_eq!(sf.panic_unwind().panic_mode, Some(PanicMode::Unwind));
     }
 
     #[test]
@@ -2642,22 +2701,16 @@ mod tests {
 
         let default_builder = SingleFile::new(&input);
         let out_dir = Path::new("/tmp/out");
-        assert_eq!(
-            default_builder.resolved_output_path(out_dir),
-            PathBuf::from("/tmp/out/hello.mjs")
-        );
-        let default_args = strings(&default_builder.build_args(
-            &default_builder.resolved_output_path(out_dir),
-            Profile::Dev,
-            None,
-        ));
+        let default_out = default_builder.resolved_output_path(out_dir);
+        assert_eq!(default_out, out_dir.join("hello.mjs"));
+        let default_args = strings(&default_builder.build_args(&default_out, Profile::Dev, None));
         assert_eq!(
             default_args,
             [
                 "compile",
                 input.to_string_lossy().as_ref(),
                 "--out",
-                "/tmp/out/hello.mjs",
+                default_out.to_string_lossy().as_ref(),
                 "--profile",
                 "dev",
                 "--format",
@@ -2691,7 +2744,7 @@ mod tests {
             .auto_install(true);
 
         let custom_out = full_builder.resolved_output_path(Path::new("/custom/out"));
-        assert_eq!(custom_out, PathBuf::from("/custom/out/widget.js"));
+        assert_eq!(custom_out, Path::new("/custom/out").join("widget.js"));
         let full_args = strings(&full_builder.build_args(
             &custom_out,
             full_builder.profile.unwrap(),
@@ -2703,7 +2756,7 @@ mod tests {
                 "compile",
                 input.to_string_lossy().as_ref(),
                 "--out",
-                "/custom/out/widget.js",
+                custom_out.to_string_lossy().as_ref(),
                 "--profile",
                 "release-size",
                 "--debug-names",

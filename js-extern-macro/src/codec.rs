@@ -1,0 +1,1007 @@
+//! `#[derive(ToJs)]` and `#[derive(FromJs)]` zero-`serde` JS-native codec derives.
+
+use proc_macro2::{Span, TokenStream};
+use quote::{format_ident, quote};
+use syn::{
+    parse::{Parse, ParseStream},
+    punctuated::Punctuated,
+    spanned::Spanned,
+    Attribute, Data, DataEnum, DataStruct, DeriveInput, Fields, FieldsNamed, FieldsUnnamed,
+    GenericParam, Generics, Ident, LitStr, Path, Token, Variant,
+};
+
+use crate::export::{rt_support_path, to_camel_case};
+
+/// Case conversion rule accepted by `#[js(rename_all = "..")]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseRule {
+    Camel,
+    Snake,
+    Pascal,
+    Kebab,
+    ScreamingSnake,
+}
+
+impl CaseRule {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "camelCase" => Some(Self::Camel),
+            "snake_case" => Some(Self::Snake),
+            "PascalCase" => Some(Self::Pascal),
+            "kebab-case" => Some(Self::Kebab),
+            "SCREAMING_SNAKE_CASE" => Some(Self::ScreamingSnake),
+            _ => None,
+        }
+    }
+
+    fn apply(self, ident: &str) -> String {
+        match self {
+            Self::Camel => to_camel_case(&to_snake_case(ident)),
+            Self::Snake => to_snake_case(ident),
+            Self::Pascal => to_pascal_case(ident),
+            Self::Kebab => to_snake_case(ident).replace('_', "-"),
+            Self::ScreamingSnake => to_snake_case(ident).to_ascii_uppercase(),
+        }
+    }
+}
+
+fn to_snake_case(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len() + 4);
+    let chars: Vec<char> = ident.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_uppercase() {
+            if i > 0 {
+                let prev = chars[i - 1];
+                let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+                if prev != '_' && (prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower)
+                {
+                    out.push('_');
+                }
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn to_pascal_case(ident: &str) -> String {
+    let mut out = String::with_capacity(ident.len());
+    let mut upper_next = true;
+    for ch in ident.chars() {
+        if ch == '_' {
+            upper_next = true;
+            continue;
+        }
+        if upper_next {
+            out.push(ch.to_ascii_uppercase());
+            upper_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[derive(Default)]
+struct ContainerOpts {
+    rename_all: Option<CaseRule>,
+    tag: Option<(Span, String)>,
+    crate_path: Option<Path>,
+}
+
+#[derive(Default)]
+struct VariantOpts {
+    rename: Option<String>,
+    rename_all: Option<CaseRule>,
+}
+
+#[derive(Default)]
+struct FieldOpts {
+    rename: Option<String>,
+    default: bool,
+    skip: bool,
+    skip_serializing_if_none: bool,
+}
+
+enum AttrEntry {
+    Crate(Span, Path),
+    KeyVal(Ident, LitStr),
+    Flag(Ident),
+}
+
+impl Parse for AttrEntry {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        if input.peek(Token![crate]) {
+            let kw = input.parse::<Token![crate]>()?;
+            input.parse::<Token![=]>()?;
+            let path: Path = input.parse()?;
+            return Ok(Self::Crate(kw.span(), path));
+        }
+        let key: Ident = input.parse()?;
+        if input.peek(Token![=]) {
+            input.parse::<Token![=]>()?;
+            let val: LitStr = input.parse()?;
+            Ok(Self::KeyVal(key, val))
+        } else {
+            Ok(Self::Flag(key))
+        }
+    }
+}
+
+fn parse_js_entries(attrs: &[Attribute]) -> syn::Result<Vec<AttrEntry>> {
+    let mut entries = Vec::new();
+    for attr in attrs {
+        if !attr.path().is_ident("js") {
+            continue;
+        }
+        let parsed = attr.parse_args_with(Punctuated::<AttrEntry, Token![,]>::parse_terminated)?;
+        entries.extend(parsed);
+    }
+    Ok(entries)
+}
+
+fn parse_container_opts(attrs: &[Attribute]) -> syn::Result<ContainerOpts> {
+    let mut opts = ContainerOpts::default();
+    for entry in parse_js_entries(attrs)? {
+        match entry {
+            AttrEntry::Crate(span, path) => {
+                if opts.crate_path.is_some() {
+                    return Err(syn::Error::new(span, "duplicate `crate` in `#[js(..)]`"));
+                }
+                opts.crate_path = Some(path);
+            }
+            AttrEntry::KeyVal(key, val) => match key.to_string().as_str() {
+                "rename_all" => {
+                    if opts.rename_all.is_some() {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "duplicate `rename_all` in `#[js(..)]`",
+                        ));
+                    }
+                    let rule = CaseRule::parse(&val.value()).ok_or_else(|| {
+                        syn::Error::new(
+                            val.span(),
+                            format!(
+                                "unknown `rename_all` rule `{}`; expected `camelCase`, \
+                                 `snake_case`, `PascalCase`, `kebab-case`, or \
+                                 `SCREAMING_SNAKE_CASE`",
+                                val.value()
+                            ),
+                        )
+                    })?;
+                    opts.rename_all = Some(rule);
+                }
+                "tag" => {
+                    if opts.tag.is_some() {
+                        return Err(syn::Error::new(key.span(), "duplicate `tag` in `#[js(..)]`"));
+                    }
+                    let tag = val.value();
+                    if tag.is_empty() {
+                        return Err(syn::Error::new(
+                            val.span(),
+                            "`tag` in `#[js(tag = \"..\")]` must not be empty",
+                        ));
+                    }
+                    opts.tag = Some((key.span(), tag));
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!(
+                            "unknown container `#[js(..)]` attribute `{other}`; expected \
+                             `rename_all`, `tag`, or `crate`"
+                        ),
+                    ));
+                }
+            },
+            AttrEntry::Flag(key) => {
+                return Err(syn::Error::new(
+                    key.span(),
+                    format!("unknown container `#[js(..)]` flag `{key}`"),
+                ));
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_variant_opts(attrs: &[Attribute]) -> syn::Result<VariantOpts> {
+    let mut opts = VariantOpts::default();
+    for entry in parse_js_entries(attrs)? {
+        match entry {
+            AttrEntry::KeyVal(key, val) => match key.to_string().as_str() {
+                "rename" => {
+                    if opts.rename.is_some() {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "duplicate `rename` in `#[js(..)]`",
+                        ));
+                    }
+                    opts.rename = Some(val.value());
+                }
+                "rename_all" => {
+                    if opts.rename_all.is_some() {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "duplicate `rename_all` in `#[js(..)]`",
+                        ));
+                    }
+                    let rule = CaseRule::parse(&val.value()).ok_or_else(|| {
+                        syn::Error::new(
+                            val.span(),
+                            format!("unknown `rename_all` rule `{}`", val.value()),
+                        )
+                    })?;
+                    opts.rename_all = Some(rule);
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!("unknown variant `#[js(..)]` attribute `{other}`"),
+                    ));
+                }
+            },
+            AttrEntry::Flag(key) => {
+                return Err(syn::Error::new(
+                    key.span(),
+                    format!("unknown variant `#[js(..)]` flag `{key}`"),
+                ));
+            }
+            AttrEntry::Crate(span, _) => {
+                return Err(syn::Error::new(
+                    span,
+                    "`crate = ..` must be placed on the struct or enum, not on a variant",
+                ));
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn parse_field_opts(attrs: &[Attribute]) -> syn::Result<FieldOpts> {
+    let mut opts = FieldOpts::default();
+    for entry in parse_js_entries(attrs)? {
+        match entry {
+            AttrEntry::KeyVal(key, val) => match key.to_string().as_str() {
+                "rename" => {
+                    if opts.rename.is_some() {
+                        return Err(syn::Error::new(
+                            key.span(),
+                            "duplicate `rename` in `#[js(..)]`",
+                        ));
+                    }
+                    opts.rename = Some(val.value());
+                }
+                other => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!("unknown field `#[js(..)]` attribute `{other}`"),
+                    ));
+                }
+            },
+            AttrEntry::Flag(key) => match key.to_string().as_str() {
+                "default" => opts.default = true,
+                "skip" => opts.skip = true,
+                "skip_serializing_if_none" => opts.skip_serializing_if_none = true,
+                other => {
+                    return Err(syn::Error::new(
+                        key.span(),
+                        format!(
+                            "unknown field `#[js(..)]` flag `{other}`; expected `default`, \
+                             `skip`, or `skip_serializing_if_none`"
+                        ),
+                    ));
+                }
+            },
+            AttrEntry::Crate(span, _) => {
+                return Err(syn::Error::new(
+                    span,
+                    "`crate = ..` must be placed on the struct or enum, not on a field",
+                ));
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn field_js_name(ident: &Ident, opts: &FieldOpts, rename_all: Option<CaseRule>) -> String {
+    if let Some(rename) = &opts.rename {
+        return rename.clone();
+    }
+    let raw = ident.to_string();
+    let trimmed = raw.strip_prefix("r#").unwrap_or(&raw);
+    match rename_all {
+        Some(rule) => rule.apply(trimmed),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn variant_js_name(ident: &Ident, opts: &VariantOpts, rename_all: Option<CaseRule>) -> String {
+    if let Some(rename) = &opts.rename {
+        return rename.clone();
+    }
+    let raw = ident.to_string();
+    let trimmed = raw.strip_prefix("r#").unwrap_or(&raw);
+    match rename_all {
+        Some(rule) => rule.apply(trimmed),
+        None => trimmed.to_owned(),
+    }
+}
+
+fn generics_with_trait_bound(generics: &Generics, trait_path: &TokenStream) -> Generics {
+    let type_idents: Vec<Ident> = generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            GenericParam::Type(tp) => Some(tp.ident.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut generics = generics.clone();
+    let where_clause = generics.make_where_clause();
+    for ident in type_idents {
+        where_clause
+            .predicates
+            .push(syn::parse_quote!(#ident: #trait_path));
+    }
+    generics
+}
+
+/// Entry point for `#[derive(ToJs)]`.
+pub(crate) fn expand_derive_to_js(input: TokenStream) -> syn::Result<TokenStream> {
+    let derive: DeriveInput = syn::parse2(input)?;
+    let opts = parse_container_opts(&derive.attrs)?;
+    let rt = rt_support_path(opts.crate_path.as_ref());
+    let ident = &derive.ident;
+
+    let body = match &derive.data {
+        Data::Struct(data) => {
+            if let Some((span, _)) = opts.tag {
+                return Err(syn::Error::new(
+                    span,
+                    "`#[js(tag = \"..\")]` is only supported on enums",
+                ));
+            }
+            expand_struct_to_js(data, &opts, &rt)?
+        }
+        Data::Enum(data) => expand_enum_to_js(data, &opts, &rt)?,
+        Data::Union(u) => {
+            return Err(syn::Error::new(
+                u.union_token.span(),
+                "`#[derive(ToJs)]` is not supported on unions",
+            ));
+        }
+    };
+
+    let bound = quote! { #rt::ToJs };
+    let generics = generics_with_trait_bound(&derive.generics, &bound);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    Ok(quote! {
+        impl #impl_generics #rt::ToJs for #ident #ty_generics #where_clause {
+            fn to_js(&self) -> #rt::JsValue {
+                #body
+            }
+        }
+    })
+}
+
+/// Entry point for `#[derive(FromJs)]`.
+pub(crate) fn expand_derive_from_js(input: TokenStream) -> syn::Result<TokenStream> {
+    let derive: DeriveInput = syn::parse2(input)?;
+    let opts = parse_container_opts(&derive.attrs)?;
+    let rt = rt_support_path(opts.crate_path.as_ref());
+    let ident = &derive.ident;
+
+    let body = match &derive.data {
+        Data::Struct(data) => {
+            if let Some((span, _)) = opts.tag {
+                return Err(syn::Error::new(
+                    span,
+                    "`#[js(tag = \"..\")]` is only supported on enums",
+                ));
+            }
+            expand_struct_from_js(ident, data, &opts, &rt)?
+        }
+        Data::Enum(data) => expand_enum_from_js(ident, data, &opts, &rt)?,
+        Data::Union(u) => {
+            return Err(syn::Error::new(
+                u.union_token.span(),
+                "`#[derive(FromJs)]` is not supported on unions",
+            ));
+        }
+    };
+
+    let bound = quote! { #rt::FromJs };
+    let generics = generics_with_trait_bound(&derive.generics, &bound);
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+
+    Ok(quote! {
+        impl #impl_generics #rt::FromJs for #ident #ty_generics #where_clause {
+            fn from_js(value: #rt::JsValue) -> ::core::result::Result<Self, #rt::JsDecodeError> {
+                #body
+            }
+        }
+    })
+}
+
+fn expand_struct_to_js(
+    data: &DataStruct,
+    opts: &ContainerOpts,
+    rt: &TokenStream,
+) -> syn::Result<TokenStream> {
+    match &data.fields {
+        Fields::Unit => Ok(quote! { #rt::JsValue::null() }),
+        Fields::Named(fields) => expand_named_fields_to_js(fields, opts.rename_all, rt, false),
+        Fields::Unnamed(fields) => expand_unnamed_fields_to_js(fields, rt, false),
+    }
+}
+
+fn expand_named_fields_to_js(
+    fields: &FieldsNamed,
+    rename_all: Option<CaseRule>,
+    rt: &TokenStream,
+    bound_locals: bool,
+) -> syn::Result<TokenStream> {
+    let mut setters = Vec::with_capacity(fields.named.len());
+    for field in &fields.named {
+        let fopts = parse_field_opts(&field.attrs)?;
+        if fopts.skip {
+            continue;
+        }
+        let fid = field.ident.as_ref().expect("named field has ident");
+        let js_key = field_js_name(fid, &fopts, rename_all);
+        let access = if bound_locals {
+            quote! { #fid }
+        } else {
+            quote! { &self.#fid }
+        };
+        if fopts.skip_serializing_if_none {
+            setters.push(quote! {
+                if !#rt::IsNoneCheck::__mires_is_none(#access) {
+                    __mires_obj.set_typed(#js_key, #access);
+                }
+            });
+        } else {
+            setters.push(quote! {
+                __mires_obj.set_typed(#js_key, #access);
+            });
+        }
+    }
+    Ok(quote! {
+        let __mires_obj = #rt::JsObject::new();
+        #(#setters)*
+        __mires_obj.as_value()
+    })
+}
+
+fn expand_unnamed_fields_to_js(
+    fields: &FieldsUnnamed,
+    rt: &TokenStream,
+    bound_locals: bool,
+) -> syn::Result<TokenStream> {
+    let mut active = Vec::new();
+    for (idx, field) in fields.unnamed.iter().enumerate() {
+        let fopts = parse_field_opts(&field.attrs)?;
+        if !fopts.skip {
+            active.push(idx);
+        }
+    }
+    if fields.unnamed.len() == 1 {
+        return match active.first().copied() {
+            Some(0) => {
+                if bound_locals {
+                    let v = format_ident!("__mires_f0");
+                    Ok(quote! { #rt::ToJs::to_js(#v) })
+                } else {
+                    Ok(quote! { #rt::ToJs::to_js(&self.0) })
+                }
+            }
+            _ => Ok(quote! { #rt::JsValue::null() }),
+        };
+    }
+    let pushes: Vec<TokenStream> = active
+        .into_iter()
+        .map(|idx| {
+            if bound_locals {
+                let v = format_ident!("__mires_f{idx}");
+                quote! { __mires_arr.push(#rt::ToJs::to_js(#v)); }
+            } else {
+                let index = syn::Index::from(idx);
+                quote! { __mires_arr.push(#rt::ToJs::to_js(&self.#index)); }
+            }
+        })
+        .collect();
+    Ok(quote! {
+        let mut __mires_arr = #rt::JsArray::<#rt::JsValue>::new();
+        #(#pushes)*
+        __mires_arr.as_value()
+    })
+}
+
+fn expand_struct_from_js(
+    ident: &Ident,
+    data: &DataStruct,
+    opts: &ContainerOpts,
+    rt: &TokenStream,
+) -> syn::Result<TokenStream> {
+    match &data.fields {
+        Fields::Unit => {
+            let msg = format!("expected null or undefined for {ident}");
+            Ok(quote! {
+                if value.is_null() || value.is_undefined() {
+                    ::core::result::Result::Ok(Self)
+                } else {
+                    ::core::result::Result::Err(#rt::JsDecodeError::new(#msg))
+                }
+            })
+        }
+        Fields::Named(fields) => {
+            let inits = expand_named_fields_from_js(fields, opts.rename_all, rt)?;
+            Ok(quote! {
+                let __mires_obj = #rt::JsObject::from_js(value)?;
+                ::core::result::Result::Ok(Self { #(#inits),* })
+            })
+        }
+        Fields::Unnamed(fields) => expand_unnamed_struct_from_js_body(quote! { Self }, fields, rt),
+    }
+}
+
+fn expand_named_fields_from_js(
+    fields: &FieldsNamed,
+    rename_all: Option<CaseRule>,
+    rt: &TokenStream,
+) -> syn::Result<Vec<TokenStream>> {
+    let mut inits = Vec::with_capacity(fields.named.len());
+    for field in &fields.named {
+        let fopts = parse_field_opts(&field.attrs)?;
+        let fid = field.ident.as_ref().expect("named field has ident");
+        if fopts.skip {
+            inits.push(quote! { #fid: ::core::default::Default::default() });
+            continue;
+        }
+        let js_key = field_js_name(fid, &fopts, rename_all);
+        if fopts.default {
+            inits.push(quote! {
+                #fid: {
+                    if !__mires_obj.has_own(#js_key) {
+                        ::core::default::Default::default()
+                    } else {
+                        let __mires_raw = __mires_obj.get(#js_key);
+                        if __mires_raw.is_undefined() || __mires_raw.is_null() {
+                            ::core::default::Default::default()
+                        } else {
+                            #rt::FromJs::from_js(__mires_raw)
+                                .map_err(|err| #rt::JsDecodeError::with_field(#js_key, err))?
+                        }
+                    }
+                }
+            });
+        } else {
+            inits.push(quote! {
+                #fid: __mires_obj.get_as(#js_key)?
+            });
+        }
+    }
+    Ok(inits)
+}
+
+fn expand_unnamed_struct_from_js_body(
+    ctor: TokenStream,
+    fields: &FieldsUnnamed,
+    rt: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let mut parsed_opts = Vec::with_capacity(fields.unnamed.len());
+    for field in &fields.unnamed {
+        parsed_opts.push(parse_field_opts(&field.attrs)?);
+    }
+
+    if fields.unnamed.len() == 1 {
+        let fopts = &parsed_opts[0];
+        return if fopts.skip {
+            Ok(quote! { ::core::result::Result::Ok(#ctor(::core::default::Default::default())) })
+        } else if fopts.default {
+            Ok(quote! {
+                let __mires_v0 = if value.is_null() || value.is_undefined() {
+                    ::core::default::Default::default()
+                } else {
+                    #rt::FromJs::from_js(value)?
+                };
+                ::core::result::Result::Ok(#ctor(__mires_v0))
+            })
+        } else {
+            Ok(quote! {
+                ::core::result::Result::Ok(#ctor(#rt::FromJs::from_js(value)?))
+            })
+        };
+    }
+
+    let expected_len = parsed_opts.iter().filter(|o| !o.skip).count();
+    let msg = format!("expected {expected_len}-element array");
+    let mut slot = 0usize;
+    let mut elem_exprs = Vec::with_capacity(fields.unnamed.len());
+    for fopts in &parsed_opts {
+        if fopts.skip {
+            elem_exprs.push(quote! { ::core::default::Default::default() });
+            continue;
+        }
+        let idx = slot;
+        slot += 1;
+        if fopts.default {
+            elem_exprs.push(quote! {{
+                let __mires_raw = __mires_arr.get(#idx);
+                if __mires_raw.is_null() || __mires_raw.is_undefined() {
+                    ::core::default::Default::default()
+                } else {
+                    #rt::FromJs::from_js(__mires_raw)
+                        .map_err(|err| #rt::JsDecodeError::with_index(#idx, err))?
+                }
+            }});
+        } else {
+            elem_exprs.push(quote! {
+                #rt::FromJs::from_js(__mires_arr.get(#idx))
+                    .map_err(|err| #rt::JsDecodeError::with_index(#idx, err))?
+            });
+        }
+    }
+    Ok(quote! {
+        let __mires_arr = #rt::JsArray::<#rt::JsValue>::try_from(value)
+            .map_err(|_| #rt::JsDecodeError::new(#msg))?;
+        if __mires_arr.len() != #expected_len {
+            return ::core::result::Result::Err(#rt::JsDecodeError::new(#msg));
+        }
+        ::core::result::Result::Ok(#ctor(#(#elem_exprs),*))
+    })
+}
+
+fn expand_enum_to_js(
+    data: &DataEnum,
+    opts: &ContainerOpts,
+    rt: &TokenStream,
+) -> syn::Result<TokenStream> {
+    if let Some((_, tag)) = &opts.tag {
+        return expand_tagged_enum_to_js(data, opts.rename_all, tag, rt);
+    }
+    let mut arms = Vec::with_capacity(data.variants.len());
+    for variant in &data.variants {
+        arms.push(expand_external_variant_to_js(variant, opts.rename_all, rt)?);
+    }
+    Ok(quote! {
+        match self {
+            #(#arms)*
+        }
+    })
+}
+
+fn expand_external_variant_to_js(
+    variant: &Variant,
+    container_rename: Option<CaseRule>,
+    rt: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let vopts = parse_variant_opts(&variant.attrs)?;
+    let vident = &variant.ident;
+    let vname = variant_js_name(vident, &vopts, container_rename);
+    match &variant.fields {
+        Fields::Unit => Ok(quote! {
+            Self::#vident => #rt::JsValue::erase(#vname),
+        }),
+        Fields::Unnamed(fields) => {
+            let binds: Vec<Ident> = (0..fields.unnamed.len())
+                .map(|i| format_ident!("__mires_f{i}"))
+                .collect();
+            let payload = expand_unnamed_fields_to_js(fields, rt, true)?;
+            Ok(quote! {
+                Self::#vident(#(#binds),*) => {
+                    let __mires_outer = #rt::JsObject::new();
+                    let __mires_payload = { #payload };
+                    let _ = __mires_outer.set(#vname, __mires_payload);
+                    __mires_outer.as_value()
+                }
+            })
+        }
+        Fields::Named(fields) => {
+            let binds: Vec<&Ident> = fields
+                .named
+                .iter()
+                .map(|f| f.ident.as_ref().expect("named field has ident"))
+                .collect();
+            let payload = expand_named_fields_to_js(fields, vopts.rename_all, rt, true)?;
+            Ok(quote! {
+                Self::#vident { #(#binds),* } => {
+                    let __mires_outer = #rt::JsObject::new();
+                    let __mires_payload = { #payload };
+                    let _ = __mires_outer.set(#vname, __mires_payload);
+                    __mires_outer.as_value()
+                }
+            })
+        }
+    }
+}
+
+fn expand_tagged_enum_to_js(
+    data: &DataEnum,
+    container_rename: Option<CaseRule>,
+    tag: &str,
+    rt: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let mut arms = Vec::with_capacity(data.variants.len());
+    for variant in &data.variants {
+        let vopts = parse_variant_opts(&variant.attrs)?;
+        let vident = &variant.ident;
+        let vname = variant_js_name(vident, &vopts, container_rename);
+        match &variant.fields {
+            Fields::Unit => {
+                arms.push(quote! {
+                    Self::#vident => {
+                        let __mires_obj = #rt::JsObject::new();
+                        let _ = __mires_obj.set(#tag, #rt::JsValue::erase(#vname));
+                        __mires_obj.as_value()
+                    }
+                });
+            }
+            Fields::Named(fields) => {
+                let binds: Vec<&Ident> = fields
+                    .named
+                    .iter()
+                    .map(|f| f.ident.as_ref().expect("named field has ident"))
+                    .collect();
+                let mut setters = Vec::with_capacity(fields.named.len());
+                for field in &fields.named {
+                    let fopts = parse_field_opts(&field.attrs)?;
+                    if fopts.skip {
+                        continue;
+                    }
+                    let fid = field.ident.as_ref().expect("named field has ident");
+                    let js_key = field_js_name(fid, &fopts, vopts.rename_all);
+                    if fopts.skip_serializing_if_none {
+                        setters.push(quote! {
+                            if !#rt::IsNoneCheck::__mires_is_none(#fid) {
+                                __mires_obj.set_typed(#js_key, #fid);
+                            }
+                        });
+                    } else {
+                        setters.push(quote! {
+                            __mires_obj.set_typed(#js_key, #fid);
+                        });
+                    }
+                }
+                arms.push(quote! {
+                    Self::#vident { #(#binds),* } => {
+                        let __mires_obj = #rt::JsObject::new();
+                        let _ = __mires_obj.set(#tag, #rt::JsValue::erase(#vname));
+                        #(#setters)*
+                        __mires_obj.as_value()
+                    }
+                });
+            }
+            Fields::Unnamed(fields) => {
+                return Err(syn::Error::new(
+                    fields.span(),
+                    "`#[js(tag = \"..\")]` only supports unit and struct variants",
+                ));
+            }
+        }
+    }
+    Ok(quote! {
+        match self {
+            #(#arms)*
+        }
+    })
+}
+
+fn expand_enum_from_js(
+    ident: &Ident,
+    data: &DataEnum,
+    opts: &ContainerOpts,
+    rt: &TokenStream,
+) -> syn::Result<TokenStream> {
+    if let Some((_, tag)) = &opts.tag {
+        return expand_tagged_enum_from_js(ident, data, opts.rename_all, tag, rt);
+    }
+
+    let mut unit_arms = Vec::new();
+    let mut payload_checks = Vec::new();
+    for variant in &data.variants {
+        let vopts = parse_variant_opts(&variant.attrs)?;
+        let vident = &variant.ident;
+        let vname = variant_js_name(vident, &vopts, opts.rename_all);
+        match &variant.fields {
+            Fields::Unit => {
+                unit_arms.push(quote! { #vname => ::core::result::Result::Ok(Self::#vident), });
+            }
+            Fields::Unnamed(fields) => {
+                let ctor = quote! { Self::#vident };
+                let decode_inner = expand_unnamed_struct_from_js_body(ctor, fields, rt)?;
+                payload_checks.push(quote! {
+                    if __mires_outer.has_own(#vname) {
+                        let value = __mires_outer.get(#vname);
+                        let __mires_res: ::core::result::Result<Self, #rt::JsDecodeError> = (|| {
+                            #decode_inner
+                        })();
+                        return __mires_res.map_err(|err| #rt::JsDecodeError::with_field(#vname, err));
+                    }
+                });
+            }
+            Fields::Named(fields) => {
+                let inits = expand_named_fields_from_js(fields, vopts.rename_all, rt)?;
+                payload_checks.push(quote! {
+                    if __mires_outer.has_own(#vname) {
+                        let __mires_inner = __mires_outer.get(#vname);
+                        let __mires_obj = #rt::JsObject::from_js(__mires_inner)
+                            .map_err(|err| #rt::JsDecodeError::with_field(#vname, err))?;
+                        let __mires_res: ::core::result::Result<Self, #rt::JsDecodeError> = (|| {
+                            ::core::result::Result::Ok(Self::#vident { #(#inits),* })
+                        })();
+                        return __mires_res.map_err(|err| #rt::JsDecodeError::with_field(#vname, err));
+                    }
+                });
+            }
+        }
+    }
+
+    let unknown_unit_msg = format!("unknown variant for {ident}");
+    let unknown_obj_msg = format!("expected known variant object for {ident}");
+    let unit_block = if unit_arms.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            if let ::core::result::Result::Ok(__mires_tag) = value.try_read::<&str>() {
+                return match __mires_tag {
+                    #(#unit_arms)*
+                    _ => ::core::result::Result::Err(#rt::JsDecodeError::new(#unknown_unit_msg)),
+                };
+            }
+        }
+    };
+
+    Ok(quote! {
+        #unit_block
+        let __mires_outer = #rt::JsObject::from_js(value)?;
+        #(#payload_checks)*
+        ::core::result::Result::Err(#rt::JsDecodeError::new(#unknown_obj_msg))
+    })
+}
+
+fn expand_tagged_enum_from_js(
+    ident: &Ident,
+    data: &DataEnum,
+    container_rename: Option<CaseRule>,
+    tag: &str,
+    rt: &TokenStream,
+) -> syn::Result<TokenStream> {
+    let mut arms = Vec::with_capacity(data.variants.len());
+    for variant in &data.variants {
+        let vopts = parse_variant_opts(&variant.attrs)?;
+        let vident = &variant.ident;
+        let vname = variant_js_name(vident, &vopts, container_rename);
+        match &variant.fields {
+            Fields::Unit => {
+                arms.push(quote! { #vname => ::core::result::Result::Ok(Self::#vident), });
+            }
+            Fields::Named(fields) => {
+                let inits = expand_named_fields_from_js(fields, vopts.rename_all, rt)?;
+                arms.push(quote! {
+                    #vname => ::core::result::Result::Ok(Self::#vident { #(#inits),* }),
+                });
+            }
+            Fields::Unnamed(fields) => {
+                return Err(syn::Error::new(
+                    fields.span(),
+                    "`#[js(tag = \"..\")]` only supports unit and struct variants",
+                ));
+            }
+        }
+    }
+    let unknown_msg = format!("unknown `{tag}` variant for {ident}");
+    let expected_tag_msg = format!("expected string tag `{tag}`");
+    Ok(quote! {
+        let __mires_obj = #rt::JsObject::from_js(value)?;
+        let __mires_tag_val = __mires_obj.get(#tag);
+        let __mires_tag = __mires_tag_val
+            .try_read::<&str>()
+            .map_err(|_| #rt::JsDecodeError::with_field(#tag, #rt::JsDecodeError::new(#expected_tag_msg)))?;
+        match __mires_tag {
+            #(#arms)*
+            _ => ::core::result::Result::Err(#rt::JsDecodeError::with_field(#tag, #rt::JsDecodeError::new(#unknown_msg))),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn derive_both(src: &str) -> Result<(String, String), String> {
+        let ts: TokenStream = src.parse().expect("valid rust tokens");
+        let to_js = expand_derive_to_js(ts.clone())
+            .map(|t| t.to_string())
+            .map_err(|e| e.to_string())?;
+        let from_js = expand_derive_from_js(ts)
+            .map(|t| t.to_string())
+            .map_err(|e| e.to_string())?;
+        Ok((to_js, from_js))
+    }
+
+    #[test]
+    fn named_struct_supports_rename_all_rename_default_skip_and_optional() {
+        let (to_js, from_js) = derive_both(
+            r#"
+            #[js(rename_all = "camelCase")]
+            pub struct OrderRequest {
+                pub item_name: String,
+                #[js(rename = "qty")]
+                pub quantity: u32,
+                #[js(default, skip_serializing_if_none)]
+                pub promo_code: Option<String>,
+                #[js(skip)]
+                pub local_cache: usize,
+            }
+            "#,
+        )
+        .unwrap();
+
+        assert!(to_js.contains("\"itemName\""), "{to_js}");
+        assert!(to_js.contains("\"qty\""), "{to_js}");
+        assert!(to_js.contains("__mires_is_none"), "{to_js}");
+        assert!(!to_js.contains("local_cache"), "{to_js}");
+
+        assert!(from_js.contains("\"itemName\""), "{from_js}");
+        assert!(from_js.contains("\"qty\""), "{from_js}");
+        assert!(from_js.contains("has_own (\"promoCode\")"), "{from_js}");
+        assert!(from_js.contains("local_cache : :: core :: default :: Default :: default ()"), "{from_js}");
+    }
+
+    #[test]
+    fn external_and_internally_tagged_enums_expand_cleanly() {
+        let (to_js, from_js) = derive_both(
+            r#"
+            #[js(rename_all = "camelCase")]
+            pub enum Action {
+                Reset,
+                SetCount(i32),
+                Move(i32, i32),
+                #[js(rename_all = "camelCase")]
+                Submit { user_name: String },
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(to_js.contains("Self :: Reset =>"), "{to_js}");
+        assert!(to_js.contains("\"reset\""), "{to_js}");
+        assert!(to_js.contains("\"setCount\""), "{to_js}");
+        assert!(to_js.contains("\"userName\""), "{to_js}");
+        assert!(from_js.contains("\"reset\" =>"), "{from_js}");
+        assert!(from_js.contains("has_own (\"submit\")"), "{from_js}");
+
+        let (tagged_to, tagged_from) = derive_both(
+            r#"
+            #[js(tag = "type", rename_all = "kebab-case")]
+            pub enum UiEvent {
+                PingPong,
+                SetQuery { query: String },
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(tagged_to.contains("\"type\""), "{tagged_to}");
+        assert!(tagged_to.contains("\"ping-pong\""), "{tagged_to}");
+        assert!(tagged_to.contains("\"set-query\""), "{tagged_to}");
+        assert!(tagged_from.contains("\"ping-pong\" =>"), "{tagged_from}");
+        assert!(tagged_from.contains("\"set-query\" =>"), "{tagged_from}");
+    }
+
+    #[test]
+    fn rejects_invalid_tag_and_union_forms() {
+        assert!(derive_both(r#"#[js(tag = "type")] pub struct NotEnum { a: i32 }"#)
+            .unwrap_err()
+            .contains("only supported on enums"));
+        assert!(derive_both(r#"#[js(tag = "type")] pub enum Bad { Tuple(i32) }"#)
+            .unwrap_err()
+            .contains("unit and struct variants"));
+        assert!(derive_both(r#"pub union Raw { a: u32, b: f32 }"#)
+            .unwrap_err()
+            .contains("not supported on unions"));
+    }
+}
