@@ -59,6 +59,9 @@ for (const name of names) {
   }
 }
 
+const decls = names.map((name, i) => `const __rt_e${i} = globalThis.__rt.${name};`).join("\n");
+const exportsList = names.map((name, i) => `  __rt_e${i} as ${name},`).join("\n");
+
 const clause = [
   "",
   "// ---------------------------------------------------------------------------",
@@ -67,7 +70,8 @@ const clause = [
   "// file installed on `__rt`.",
   "// ---------------------------------------------------------------------------",
   "",
-  `export const {\n${names.map((name) => `  ${name},`).join("\n")}\n} = globalThis.__rt;`,
+  decls,
+  `export {\n${exportsList}\n};`,
   "",
 ].join("\n");
 

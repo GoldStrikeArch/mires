@@ -84,6 +84,15 @@ const SHIM_NAMESPACE: &str = "__rt";
 /// The whole of `jsc-link` hangs off this: the manifest names the objects, the rlibs, the output
 /// and the options, and nothing else about the compilation is visible from here.
 pub fn run(manifest: &Manifest) -> u32 {
+    run_with_test_main(manifest, None)
+}
+
+/// Runs one link step with an optional resolved test harness `main` symbol.
+///
+/// When `test_main` is `Some(sym)`, the linker pins `sym` so minification cannot rename it and
+/// synthesizes `export function main() { return <sym>(); }` on ES module outputs before finalizing
+/// the artifact manifest.
+pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -> u32 {
     let total_scope = crate::profile::scope("link.total");
     let dcx = Sink::new();
     let opts = &manifest.opts;
@@ -108,7 +117,16 @@ pub fn run(manifest: &Manifest) -> u32 {
         let first = items.items.len();
         read_archive_into(&dcx, path, &mut items);
         for item in &mut items.items[first..] {
+            let promoted_root = item.linkage.exported
+                && opts
+                    .roots
+                    .iter()
+                    .any(|root| root == item.name.as_str() && test_main != Some(root.as_str()));
             item.linkage.demote();
+            if promoted_root {
+                item.linkage.root = true;
+                item.linkage.exported = true;
+            }
         }
     }
     drop(read_scope);
@@ -116,18 +134,32 @@ pub fn run(manifest: &Manifest) -> u32 {
 
     match &manifest.mode {
         Mode::Program { output: Some(path) } => {
-            let program = emit(&dcx, opts, &sources, items.items, Some(path.as_path()));
+            let program = emit(
+                &dcx,
+                opts,
+                &sources,
+                items.items,
+                Some(path.as_path()),
+                test_main,
+            );
             if let Err(err) = fs::write(path, program.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", path.display()));
             }
         }
         // Nothing to hang a `.map` off: a program on stdout has no path to name one after.
         Mode::Program { output: None } => {
-            let program = emit(&dcx, opts, &sources, items.items, None);
+            let program = emit(&dcx, opts, &sources, items.items, None, test_main);
             print!("{program}");
         }
         Mode::Prune { first, rest } => {
-            let program = emit(&dcx, opts, &sources, items.items, Some(first.as_path()));
+            let program = emit(
+                &dcx,
+                opts,
+                &sources,
+                items.items,
+                Some(first.as_path()),
+                test_main,
+            );
             if let Err(err) = fs::write(first, program.as_bytes()) {
                 dcx.err(format!("error writing `{}`: {err}", first.display()));
             }
@@ -147,8 +179,9 @@ fn emit(
     sources: &BTreeMap<String, String>,
     items: Vec<LinkItem>,
     path: Option<&Path>,
+    test_main: Option<&str>,
 ) -> String {
-    resolve(dcx, opts, sources, items, "program", path)
+    resolve(dcx, opts, sources, items, "program", path, test_main)
 }
 
 // -------------------------------------------------------------------------------------------
@@ -297,6 +330,7 @@ fn resolve(
     mut items: Vec<LinkItem>,
     label: &str,
     path: Option<&Path>,
+    test_main: Option<&str>,
 ) -> String {
     if opts.modules == Modules::Esm && opts.runtime == RuntimeMode::External {
         items.push(shim_import(opts));
@@ -304,6 +338,16 @@ fn resolve(
 
     let mut conflicts: Vec<ConflictRecord> = Vec::new();
     let mut table = dedup(dcx, items, &mut conflicts);
+    if let Some(main_sym) = test_main {
+        if let Some(item) = table.get_mut(main_sym) {
+            item.linkage
+                .fixed_name
+                .get_or_insert_with(|| main_sym.to_owned());
+            if main_sym == "main" && opts.modules == Modules::Esm {
+                item.linkage.exported = true;
+            }
+        }
+    }
     let Some(effective_opts) = resolve_effective_opts(dcx, opts, &table) else {
         return String::new();
     };
@@ -336,6 +380,11 @@ fn resolve(
             wide_byte_views,
         )
     });
+    if let (Some(main_sym), Some(program)) = (test_main, printed.first_mut()) {
+        if effective_opts.modules == Modules::Esm && !split && table.contains_key(main_sym) {
+            append_test_main_export(program, &unit, path, main_sym);
+        }
+    }
     let mut deployment =
         build_deployment_manifest(&effective_opts, &unit, &printed, label, path, split);
 
@@ -378,6 +427,63 @@ fn resolve(
         .pop()
         .map(|program| program.text)
         .unwrap_or_default()
+}
+
+fn append_test_main_export(
+    program: &mut PrintedUnit,
+    unit: &Unit<'_>,
+    path: Option<&Path>,
+    main_sym: &str,
+) {
+    let already_exports_main = main_sym == "main"
+        || unit
+            .items
+            .iter()
+            .any(|item| item.linkage.exported && emit::export_name_of(item) == "main")
+        || program.text.contains("export function main(");
+    if already_exports_main {
+        return;
+    }
+
+    let snippet = format!("export function main() {{ return {main_sym}(); }}\n");
+    let before_len = program.text.len();
+
+    if let Some(comment_pos) = trailing_source_map_comment_pos(&program.text) {
+        let mut updated = String::with_capacity(program.text.len() + snippet.len() + 1);
+        updated.push_str(&program.text[..comment_pos]);
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str(&snippet);
+        updated.push_str(&program.text[comment_pos..]);
+        program.text = updated;
+    } else {
+        if !program.text.ends_with('\n') {
+            program.text.push('\n');
+        }
+        program.text.push_str(&snippet);
+    }
+
+    program.synthesized_bytes += program.text.len().saturating_sub(before_len);
+
+    if let Some(file) = path
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+    {
+        if let Some(artifact) = program.artifacts.get_mut(file) {
+            artifact.bytes = program.text.len() as u64;
+            artifact.sha256 = rcgjs_object::artifact::sha256(program.text.as_bytes());
+            artifact.exports.insert("main".to_owned());
+        }
+    }
+}
+
+fn trailing_source_map_comment_pos(text: &str) -> Option<usize> {
+    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let line_start = trimmed.rfind('\n').map_or(0, |idx| idx + 1);
+    trimmed[line_start..]
+        .starts_with("//# sourceMappingURL=")
+        .then_some(line_start)
 }
 
 struct LinkAnalysis {
@@ -760,6 +866,22 @@ fn reach_from(
             if in_set.insert(referenced.clone()) {
                 parents.insert(referenced.clone(), name.clone());
                 queue.push_back(referenced.clone());
+            }
+        }
+        // Synthesized ES6 class wrappers register/unregister destructors through `__rt.cls_reg`
+        // and `__rt.cls_unreg` when a drop helper is exported. Keep the external runtime namespace
+        // import alive whenever a class destructor is reachable, even if no Rust method body
+        // references `__rt` directly.
+        if item.linkage.exported
+            && matches!(
+                rcgjs_object::dts::parse_class_export(emit::export_name_of(item)),
+                Some((_, rcgjs_object::dts::ClassExportOp::Drop))
+            )
+        {
+            let shim = JsName::new(SHIM_NAMESPACE.to_owned());
+            if table.contains_key(&shim) && in_set.insert(shim.clone()) {
+                parents.insert(shim.clone(), name.clone());
+                queue.push_back(shim);
             }
         }
     }

@@ -73,6 +73,40 @@ impl fmt::Display for Edition {
     }
 }
 
+/// Minification mode for `cargo mires link --minify`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum LinkMinifyMode {
+    #[default]
+    Off,
+    Locals,
+    On,
+}
+
+impl LinkMinifyMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Locals => "locals",
+            Self::On => "on",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "off" => Some(Self::Off),
+            "locals" => Some(Self::Locals),
+            "on" => Some(Self::On),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for LinkMinifyMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Validate and normalize a `--cfg <SPEC>` value (e.g. `topcoat_client` or `foo="bar"`).
 pub fn normalize_cfg_spec(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
@@ -259,12 +293,35 @@ pub struct CompileCliOptions {
     pub verbose: bool,
 }
 
+/// CLI options for `cargo mires link` (direct relinking of `.o` / `.rlib` artifacts).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LinkCliOptions {
+    pub out: PathBuf,
+    pub objects: Vec<PathBuf>,
+    pub rlibs: Vec<PathBuf>,
+    pub roots: Vec<String>,
+    pub chunks: Vec<String>,
+    pub format: Option<OutputFormat>,
+    pub runtime: Option<RuntimeMode>,
+    pub shim_module: Option<String>,
+    pub release: bool,
+    pub profile: Option<Profile>,
+    pub opt: Option<bool>,
+    pub minify: Option<LinkMinifyMode>,
+    pub dts: Option<bool>,
+    pub source_map: Option<bool>,
+    pub test_main: Option<String>,
+    pub mires_root: Option<PathBuf>,
+    pub verbose: bool,
+}
+
 /// Parsed top-level command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
     Build(BuildCliOptions),
     Check(BuildCliOptions),
     Compile(CompileCliOptions),
+    Link(LinkCliOptions),
     Test(TestCliOptions),
     Watch(BuildCliOptions),
     Sysroot(SysrootCliOptions),
@@ -311,6 +368,10 @@ where
             ParsedSubcommand::Help => Command::Help(Some("compile".to_owned())),
             ParsedSubcommand::Opts(opts) => Command::Compile(opts),
         }),
+        "link" => parse_link(rest).map(|parsed| match parsed {
+            ParsedSubcommand::Help => Command::Help(Some("link".to_owned())),
+            ParsedSubcommand::Opts(opts) => Command::Link(opts),
+        }),
         "test" => parse_test(rest).map(|parsed| match parsed {
             ParsedSubcommand::Help => Command::Help(Some("test".to_owned())),
             ParsedSubcommand::Opts(opts) => Command::Test(opts),
@@ -332,7 +393,7 @@ where
             ParsedSubcommand::Opts(cmd) => Command::Toolchain(cmd),
         }),
         other => Err(MiresError::Cli(format!(
-            "unknown subcommand `{other}` (expected `build`, `check`, `compile`, `test`, `watch`, `sysroot`, `setup`, or `toolchain`)"
+            "unknown subcommand `{other}` (expected `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, or `toolchain`)"
         ))),
     }
 }
@@ -719,6 +780,173 @@ fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>>
 
     opts.input = input
         .ok_or_else(|| MiresError::Cli("`compile` requires an input `.rs` file path".to_owned()))?;
+
+    Ok(ParsedSubcommand::Opts(opts))
+}
+
+fn parse_link(args: &[String]) -> Result<ParsedSubcommand<LinkCliOptions>> {
+    let mut opts = LinkCliOptions::default();
+    let mut out: Option<PathBuf> = None;
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if matches!(arg.as_str(), "-h" | "--help") {
+            return Ok(ParsedSubcommand::Help);
+        }
+
+        let (flag, inline_value) = split_flag(arg);
+        match flag {
+            "-o" | "--out" => {
+                out = Some(PathBuf::from(take_value(
+                    args,
+                    &mut index,
+                    flag,
+                    inline_value,
+                )?));
+            }
+            "--obj" => {
+                opts.objects.push(PathBuf::from(take_value(
+                    args,
+                    &mut index,
+                    flag,
+                    inline_value,
+                )?));
+            }
+            "--rlib" => {
+                opts.rlibs.push(PathBuf::from(take_value(
+                    args,
+                    &mut index,
+                    flag,
+                    inline_value,
+                )?));
+            }
+            "--root" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                if raw.trim().is_empty() {
+                    return Err(MiresError::Cli(
+                        "option `--root` requires a non-empty symbol name".to_owned(),
+                    ));
+                }
+                opts.roots.push(raw);
+            }
+            "--chunk" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                validate_chunk_arg(&raw)?;
+                opts.chunks.push(raw);
+            }
+            "--format" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let format = OutputFormat::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--format` (expected `esm` or `script`)"
+                    ))
+                })?;
+                opts.format = Some(format);
+            }
+            "--runtime" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let runtime = RuntimeMode::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--runtime` (expected `inline`, `external`, or `none`)"
+                    ))
+                })?;
+                opts.runtime = Some(runtime);
+            }
+            "--shim-module" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                if raw.trim().is_empty() {
+                    return Err(MiresError::Cli(
+                        "option `--shim-module` requires a non-empty module specifier".to_owned(),
+                    ));
+                }
+                opts.shim_module = Some(raw);
+            }
+            "--release" => {
+                reject_value(flag, inline_value)?;
+                opts.release = true;
+            }
+            "--profile" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let profile = Profile::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--profile` \
+                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
+                    ))
+                })?;
+                opts.profile = Some(profile);
+            }
+            "--opt" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let opt = match raw.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        return Err(MiresError::Cli(format!(
+                            "invalid value `{raw}` for `--opt` (expected `on` or `off`)"
+                        )));
+                    }
+                };
+                opts.opt = Some(opt);
+            }
+            "--minify" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let minify = LinkMinifyMode::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--minify` (expected `on`, `locals`, or `off`)"
+                    ))
+                })?;
+                opts.minify = Some(minify);
+            }
+            "--dts" => {
+                reject_value(flag, inline_value)?;
+                opts.dts = Some(true);
+            }
+            "--no-dts" => {
+                reject_value(flag, inline_value)?;
+                opts.dts = Some(false);
+            }
+            "--source-map" => {
+                reject_value(flag, inline_value)?;
+                opts.source_map = Some(true);
+            }
+            "--no-source-map" => {
+                reject_value(flag, inline_value)?;
+                opts.source_map = Some(false);
+            }
+            "--test-main" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                if raw.trim().is_empty() {
+                    return Err(MiresError::Cli(
+                        "option `--test-main` requires a non-empty crate name".to_owned(),
+                    ));
+                }
+                opts.test_main = Some(raw);
+            }
+            "--mires-root" => {
+                opts.mires_root = Some(PathBuf::from(take_value(
+                    args,
+                    &mut index,
+                    flag,
+                    inline_value,
+                )?));
+            }
+            "-v" | "--verbose" => {
+                reject_value(flag, inline_value)?;
+                opts.verbose = true;
+            }
+            other => {
+                return Err(MiresError::Cli(format!(
+                    "unknown option `{other}` for `link`"
+                )));
+            }
+        }
+        index += 1;
+    }
+
+    opts.out = out.ok_or_else(|| {
+        MiresError::Cli("`link` requires `--out <path>` (or `-o <path>`)".to_owned())
+    })?;
 
     Ok(ParsedSubcommand::Opts(opts))
 }
@@ -1331,6 +1559,35 @@ Options:
   -h, --help                  Print help
 "
         }
+        Some("link") => {
+            "\
+Relink cached `.o` object files and `.rlib` archives directly via `jsc-link`
+
+Usage: cargo mires link --out <PATH> [OPTIONS]
+
+Options:
+  -o, --out <PATH>            Output JS path (required)
+      --obj <PATH>            Input CGU `.o` object file (repeatable)
+      --rlib <PATH>           Input dependency `.rlib` archive (repeatable)
+      --root <NAME>           Extra DCE root symbol name (repeatable)
+      --chunk <NAME:ENTRY>    Emit a named code-split chunk (repeatable; requires `--format esm`)
+      --format <FORMAT>       Output module format: esm|script (default: esm)
+      --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
+      --shim-module <SPEC>    External runtime specifier (default: ./shim.mjs or ./shim.js)
+      --release               Enable release defaults (release-speed: `--opt on --minify on`)
+      --profile <PROFILE>     Profile defaults: dev|release|release-speed|release-size
+      --opt <on|off>          Whole-program optimizer mode (overrides profile default)
+      --minify <on|locals|off>
+                              JavaScript minification level (overrides profile default)
+      --dts / --no-dts        Emit TypeScript declarations sidecar (default: off)
+      --source-map / --no-source-map
+                              Emit source map `.map` sidecar (default: off)
+      --test-main <CRATE>     Discover and export the crate's test harness `main()`
+      --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
+  -v, --verbose               Print verbose linker command logs
+  -h, --help                  Print help
+"
+        }
         Some("compile") => {
             "\
 Compile a standalone Rust source file directly to JavaScript via Mires
@@ -1408,6 +1665,7 @@ Commands:
   build      Compile a crate to JavaScript and publish artifacts
   check      Typecheck a crate against the Mires sysroot without codegen
   compile    Compile a standalone `.rs` file directly to JavaScript
+  link       Relink cached `.o` / `.rlib` artifacts directly via `jsc-link`
   test       Compile and run Rust `#[test]` suites in Node.js (with optional `--diff`)
   watch      Rebuild automatically whenever Rust sources or Cargo.toml change
   sysroot    Ensure or rebuild the cached Mires sysroot
@@ -1931,5 +2189,107 @@ mod tests {
             parse_args(["cargo-mires", "compile", "a.rs", "--message-format", "yaml"]).is_err()
         );
         assert!(parse_args(["cargo-mires", "compile", "a.rs", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_link_subcommand_flags() {
+        let cmd = parse_args([
+            "cargo-mires",
+            "mires",
+            "link",
+            "-o",
+            "dist/app.mjs",
+            "--obj",
+            "build/a.o",
+            "--obj=build/b.o",
+            "--rlib",
+            "sysroot/libcore.rlib",
+            "--rlib=deps/libfoo.rlib",
+            "--root",
+            "entry",
+            "--chunk",
+            "app:entry",
+            "--format",
+            "esm",
+            "--runtime=external",
+            "--shim-module",
+            "./rt.mjs",
+            "--release",
+            "--profile=release-size",
+            "--opt",
+            "off",
+            "--minify",
+            "locals",
+            "--dts",
+            "--source-map",
+            "--test-main",
+            "my_crate",
+            "--mires-root=/opt/mires",
+            "-v",
+        ])
+        .unwrap();
+
+        let Command::Link(opts) = cmd else {
+            panic!("expected Link command");
+        };
+        assert_eq!(opts.out, PathBuf::from("dist/app.mjs"));
+        assert_eq!(
+            opts.objects,
+            vec![PathBuf::from("build/a.o"), PathBuf::from("build/b.o")]
+        );
+        assert_eq!(
+            opts.rlibs,
+            vec![
+                PathBuf::from("sysroot/libcore.rlib"),
+                PathBuf::from("deps/libfoo.rlib"),
+            ]
+        );
+        assert_eq!(opts.roots, vec!["entry".to_owned()]);
+        assert_eq!(opts.chunks, vec!["app:entry".to_owned()]);
+        assert_eq!(opts.format, Some(OutputFormat::Esm));
+        assert_eq!(opts.runtime, Some(RuntimeMode::External));
+        assert_eq!(opts.shim_module.as_deref(), Some("./rt.mjs"));
+        assert!(opts.release);
+        assert_eq!(opts.profile, Some(Profile::ReleaseSize));
+        assert_eq!(opts.opt, Some(false));
+        assert_eq!(opts.minify, Some(LinkMinifyMode::Locals));
+        assert_eq!(opts.dts, Some(true));
+        assert_eq!(opts.source_map, Some(true));
+        assert_eq!(opts.test_main.as_deref(), Some("my_crate"));
+        assert_eq!(opts.mires_root, Some(PathBuf::from("/opt/mires")));
+        assert!(opts.verbose);
+
+        let neg = parse_args([
+            "cargo-mires",
+            "link",
+            "--out=out.js",
+            "--obj",
+            "a.o",
+            "--no-dts",
+            "--no-source-map",
+        ])
+        .unwrap();
+        let Command::Link(neg_opts) = neg else {
+            panic!("expected Link");
+        };
+        assert_eq!(neg_opts.dts, Some(false));
+        assert_eq!(neg_opts.source_map, Some(false));
+
+        assert_eq!(
+            parse_args(["cargo-mires", "link", "--help"]).unwrap(),
+            Command::Help(Some("link".to_owned()))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_link_flags_and_missing_out() {
+        assert!(parse_args(["cargo-mires", "link", "--obj", "a.o"]).is_err());
+        assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--opt", "maybe"]).is_err());
+        assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--minify", "ultra"]).is_err());
+        assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--format", "cjs"]).is_err());
+        assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--runtime", "bad"]).is_err());
+        assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--chunk", "nocolon"]).is_err());
+        assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--root", ""]).is_err());
+        assert!(parse_args(["cargo-mires", "link", "-o", "a.mjs", "--bogus"]).is_err());
     }
 }

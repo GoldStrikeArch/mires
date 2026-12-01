@@ -1,0 +1,1165 @@
+//! Programmatic whole-program linking API ([`LinkPlan`], [`LinkResult`], [`link_plan`]),
+//! native test-harness `main` discovery, and `--link` / `--manifest --test-main` CLI parsing.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use rcgjs_object::manifest::{Manifest, Mode, MANIFEST_VERSION};
+use rcgjs_object::opts::{
+    EcmaTarget, MinifyMode, Modules, OptimizerMode, Opts, Profile, RuntimeMode, StrRepr,
+};
+
+use crate::item::{read_object, ItemKind};
+
+/// Sentinel `js-root` placed in manifests by `cargo-mires` for `--test` binaries and resolved
+/// natively by [`link_plan`] when [`LinkPlan::test_main_crate`] is set.
+pub const TEST_MAIN_ROOT_SENTINEL: &str = "__MIRES_TEST_MAIN__";
+
+/// Structured specification for a single `jsc-link` invocation.
+///
+/// Decouples callers from postcard [`Manifest`] serialization and enables fast, profile-independent
+/// relinking of cached `.o` / `.rlib` artifacts with arbitrary link-time [`Opts`].
+#[derive(Clone, Debug, Default)]
+pub struct LinkPlan {
+    pub objects: Vec<PathBuf>,
+    pub rlibs: Vec<PathBuf>,
+    pub output: Option<PathBuf>,
+    pub opts: Opts,
+    pub sources: BTreeMap<String, String>,
+    pub test_main_crate: Option<String>,
+}
+
+impl LinkPlan {
+    /// Creates an empty [`LinkPlan`] with default link options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Converts a deserialized compiler [`Manifest`] into a [`LinkPlan`].
+    pub fn from_manifest(manifest: Manifest) -> Self {
+        let output = match manifest.mode {
+            Mode::Program { output } => output,
+            Mode::Prune { first, .. } => Some(first),
+        };
+        Self {
+            objects: manifest.objects,
+            rlibs: manifest.rlibs,
+            output,
+            opts: manifest.opts,
+            sources: manifest.sources.into_iter().collect(),
+            test_main_crate: None,
+        }
+    }
+
+    /// Appends one CGU `.o` object file to the link plan.
+    pub fn object(mut self, path: impl Into<PathBuf>) -> Self {
+        self.objects.push(path.into());
+        self
+    }
+
+    /// Appends multiple CGU `.o` object files to the link plan.
+    pub fn objects<I, P>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.objects.extend(paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Appends one dependency `.rlib` archive to the link plan.
+    pub fn rlib(mut self, path: impl Into<PathBuf>) -> Self {
+        self.rlibs.push(path.into());
+        self
+    }
+
+    /// Appends multiple dependency `.rlib` archives to the link plan.
+    pub fn rlibs<I, P>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.rlibs.extend(paths.into_iter().map(Into::into));
+        self
+    }
+
+    /// Sets the output file path for the linked JavaScript program.
+    pub fn output(mut self, path: impl Into<PathBuf>) -> Self {
+        self.output = Some(path.into());
+        self
+    }
+
+    /// Replaces the linker options on this plan.
+    pub fn opts(mut self, opts: Opts) -> Self {
+        self.opts = opts;
+        self
+    }
+
+    /// Enables native test-harness `main` discovery and `export function main()` emission for
+    /// `crate_name`.
+    pub fn test_main_crate(mut self, crate_name: impl Into<String>) -> Self {
+        self.test_main_crate = Some(crate_name.into());
+        self
+    }
+
+    /// Converts this plan into a [`Manifest`] consumable by [`crate::run`].
+    pub fn to_manifest(&self) -> Manifest {
+        let crate_name = self
+            .test_main_crate
+            .clone()
+            .or_else(|| {
+                self.output
+                    .as_deref()
+                    .and_then(|p| p.file_stem())
+                    .and_then(|s| s.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "program".to_owned());
+
+        Manifest {
+            version: MANIFEST_VERSION,
+            opts: self.opts.clone(),
+            crate_name,
+            crate_type: "cdylib".to_owned(),
+            mode: Mode::Program {
+                output: self.output.clone(),
+            },
+            objects: self.objects.clone(),
+            rlibs: self.rlibs.clone(),
+            sources: self
+                .sources
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+}
+
+/// Outcome of executing a [`LinkPlan`] via [`link_plan`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LinkResult {
+    pub errors: u32,
+    pub output: Option<PathBuf>,
+    pub manifest_path: Option<PathBuf>,
+    pub test_main_symbol: Option<String>,
+}
+
+impl LinkResult {
+    /// Returns `true` when the link completed with zero errors.
+    pub const fn is_ok(&self) -> bool {
+        self.errors == 0
+    }
+}
+
+/// Executes `plan`, performing native test-main discovery when [`LinkPlan::test_main_crate`] is
+/// set, and returning a structured [`LinkResult`].
+pub fn link_plan(plan: &LinkPlan) -> LinkResult {
+    let mut manifest = plan.to_manifest();
+
+    let test_main_symbol = if let Some(crate_name) = plan.test_main_crate.as_deref() {
+        match discover_test_main_symbol(&plan.objects, crate_name) {
+            Some(main_sym) => {
+                replace_or_push_test_root(&mut manifest.opts.roots, &main_sym);
+                Some(main_sym)
+            }
+            None => {
+                let dcx = crate::diag::Sink::new();
+                let listed = plan
+                    .objects
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                dcx.err(format!(
+                    "failed to locate test `main` symbol for crate `{crate_name}` in objects ({listed})"
+                ));
+                return LinkResult {
+                    errors: dcx.errors(),
+                    output: plan.output.clone(),
+                    manifest_path: None,
+                    test_main_symbol: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
+
+    let errors = crate::link::run_with_test_main(&manifest, test_main_symbol.as_deref());
+    let manifest_path = if errors == 0 {
+        plan.output
+            .as_deref()
+            .map(rcgjs_object::artifact::manifest_path)
+    } else {
+        None
+    };
+
+    LinkResult {
+        errors,
+        output: plan.output.clone(),
+        manifest_path,
+        test_main_symbol,
+    }
+}
+
+fn replace_or_push_test_root(roots: &mut Vec<String>, main_sym: &str) {
+    let mut replaced = false;
+    for root in roots.iter_mut() {
+        if root == TEST_MAIN_ROOT_SENTINEL {
+            main_sym.clone_into(root);
+            replaced = true;
+        }
+    }
+    if !replaced && !roots.iter().any(|root| root == main_sym) {
+        roots.push(main_sym.to_owned());
+    }
+}
+
+/// Discovers the compiled test harness `main` symbol from CGU object files using structured object
+/// summary metadata (`read_object`) rather than raw text scanning.
+pub fn discover_test_main_symbol(objects: &[PathBuf], crate_name: &str) -> Option<String> {
+    let normalized = crate_name.trim().replace('-', "_");
+    let expected_prefix = (!normalized.is_empty()).then(|| format!("{normalized}$main$h"));
+    let expected_debug_path = (!normalized.is_empty()).then(|| format!("{normalized}::main"));
+
+    let mut any_crate_main_fallback: Option<String> = None;
+    let mut debug_path_fallback: Option<String> = None;
+    let mut plain_main_fallback: Option<String> = None;
+
+    for path in objects {
+        let Ok(bytes) = fs::read(path) else {
+            continue;
+        };
+        let Ok(Some(read)) = read_object(&bytes) else {
+            continue;
+        };
+        for item in &read.items {
+            if item.kind != ItemKind::Fn {
+                continue;
+            }
+            let name = item.name.as_str();
+            if is_crate_main_symbol(name) {
+                if let Some(ref prefix) = expected_prefix {
+                    if name.starts_with(prefix) {
+                        return Some(name.to_owned());
+                    }
+                }
+                if any_crate_main_fallback.is_none() {
+                    any_crate_main_fallback = Some(name.to_owned());
+                }
+            } else if expected_debug_path
+                .as_deref()
+                .is_some_and(|expected| item.debug_path == expected)
+            {
+                if debug_path_fallback.is_none() {
+                    debug_path_fallback = Some(name.to_owned());
+                }
+            } else if (name == "main" || item.debug_path == "main") && plain_main_fallback.is_none()
+            {
+                plain_main_fallback = Some(name.to_owned());
+            }
+        }
+    }
+
+    any_crate_main_fallback
+        .or(debug_path_fallback)
+        .or(plain_main_fallback)
+}
+
+/// Returns `true` when `ident` has the readable top-level crate `main` shape
+/// `<crate_ident>$main$h<16hex>` (rejecting nested module items like `crate$sub$main$h...`).
+pub fn is_crate_main_symbol(ident: &str) -> bool {
+    let Some((prefix, hash)) = ident.rsplit_once("$main$h") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && !prefix.contains('$')
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && hash.len() == 16
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// -------------------------------------------------------------------------------------------
+// CLI argument parsers for `--manifest [--test-main]` and `--link`
+// -------------------------------------------------------------------------------------------
+
+/// Parsed arguments for `jsc-link --manifest <path> [--test-main <crate>]`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManifestCliArgs {
+    pub manifest: PathBuf,
+    pub test_main: Option<String>,
+}
+
+/// Parses arguments for `--manifest <path>` with optional `--test-main <crate>` in either order.
+pub fn parse_manifest_args(args: &[String]) -> Result<ManifestCliArgs, String> {
+    let mut manifest: Option<PathBuf> = None;
+    let mut test_main: Option<String> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "--manifest" => {
+                if manifest.is_some() {
+                    return Err("`--manifest` was given more than once".to_owned());
+                }
+                let path = take_value(args, &mut i, flag, inline)?;
+                manifest = Some(PathBuf::from(path));
+            }
+            "--test-main" => {
+                if test_main.is_some() {
+                    return Err("`--test-main` was given more than once".to_owned());
+                }
+                let crate_name = take_value(args, &mut i, flag, inline)?;
+                test_main = Some(crate_name);
+            }
+            other => {
+                return Err(format!("unknown option `{other}`"));
+            }
+        }
+        i += 1;
+    }
+
+    let manifest = manifest.ok_or_else(|| "missing required `--manifest <path>`".to_owned())?;
+    Ok(ManifestCliArgs {
+        manifest,
+        test_main,
+    })
+}
+
+/// Parses arguments following `--link` into a validated [`LinkPlan`].
+pub fn parse_link_args(args: &[String]) -> Result<LinkPlan, String> {
+    let mut plan = LinkPlan::new();
+    let mut profile: Option<Profile> = None;
+    let mut opt_override: Option<OptimizerMode> = None;
+    let mut minify_override: Option<MinifyMode> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let (flag, inline) = split_flag(&args[i]);
+        match flag {
+            "-o" | "--out" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                plan.output = Some(PathBuf::from(value));
+            }
+            "--obj" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                plan.objects.push(PathBuf::from(value));
+            }
+            "--rlib" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                plan.rlibs.push(PathBuf::from(value));
+            }
+            "--root" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                plan.opts.roots.push(value);
+            }
+            "--chunk" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                let Some((name, entry)) = value.split_once(':') else {
+                    return Err(format!(
+                        "invalid value `{value}` for `--chunk` (expected `<name>:<entry>`)"
+                    ));
+                };
+                if !is_chunk_name(name) || entry.is_empty() {
+                    return Err(format!(
+                        "invalid value `{value}` for `--chunk` (expected `<name>:<entry>`)"
+                    ));
+                }
+                plan.opts.chunks.push((name.to_owned(), entry.to_owned()));
+            }
+            "--shared-chunk" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                if !is_chunk_name(&value) {
+                    return Err(format!(
+                        "invalid value `{value}` for `--shared-chunk` (expected a chunk name)"
+                    ));
+                }
+                plan.opts.shared_chunk = value;
+            }
+            "--profile" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                let parsed = Profile::parse(&value).ok_or_else(|| {
+                    format!(
+                        "invalid value `{value}` for `--profile` \
+                         (expected `dev`, `release`, `release-speed`, or `release-size`)"
+                    )
+                })?;
+                profile = Some(parsed);
+            }
+            "--opt" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                let parsed = OptimizerMode::parse(&value).ok_or_else(|| {
+                    format!("invalid value `{value}` for `--opt` (expected `on` or `off`)")
+                })?;
+                opt_override = Some(parsed);
+            }
+            "--minify" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                let parsed = match value.as_str() {
+                    "on" => MinifyMode::All,
+                    "locals" => MinifyMode::Locals,
+                    "off" => MinifyMode::Off,
+                    _ => {
+                        return Err(format!(
+                            "invalid value `{value}` for `--minify` (expected `on`, `locals`, or `off`)"
+                        ));
+                    }
+                };
+                minify_override = Some(parsed);
+            }
+            "--modules" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                let parsed = Modules::parse(&value).ok_or_else(|| {
+                    format!("invalid value `{value}` for `--modules` (expected `esm` or `script`)")
+                })?;
+                plan.opts.modules = parsed;
+            }
+            "--runtime" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                let parsed = RuntimeMode::parse(&value).ok_or_else(|| {
+                    format!(
+                        "invalid value `{value}` for `--runtime` (expected `inline`, `external`, or `none`)"
+                    )
+                })?;
+                plan.opts.runtime = parsed;
+            }
+            "--shim-module" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                plan.opts.shim_module = value;
+            }
+            "--dts" => {
+                plan.opts.dts = parse_optional_bool_flag(flag, inline)?;
+            }
+            "--no-dts" => {
+                reject_value(flag, inline)?;
+                plan.opts.dts = false;
+            }
+            "--source-map" => {
+                plan.opts.source_map = parse_optional_bool_flag(flag, inline)?;
+            }
+            "--no-source-map" => {
+                reject_value(flag, inline)?;
+                plan.opts.source_map = false;
+            }
+            "--test-main" => {
+                let value = take_value(args, &mut i, flag, inline)?;
+                plan.test_main_crate = Some(value);
+            }
+            other => {
+                return Err(format!("unknown option `{other}` for `--link`"));
+            }
+        }
+        i += 1;
+    }
+
+    apply_link_profile_and_overrides(&mut plan.opts, profile, opt_override, minify_override);
+    validate_link_plan_args(&plan)?;
+    Ok(plan)
+}
+
+fn apply_link_profile_and_overrides(
+    opts: &mut Opts,
+    profile: Option<Profile>,
+    opt_override: Option<OptimizerMode>,
+    minify_override: Option<MinifyMode>,
+) {
+    if let Some(profile) = profile {
+        opts.profile = Some(profile);
+        match profile {
+            Profile::Dev => {
+                opts.optimizer = OptimizerMode::Off;
+                opts.minify = MinifyMode::Off;
+                opts.ecma_target = EcmaTarget::Latest;
+                opts.str_repr = StrRepr::Bytes;
+            }
+            Profile::ReleaseSpeed | Profile::ReleaseSize => {
+                opts.optimizer = OptimizerMode::On;
+                opts.minify = MinifyMode::All;
+                opts.ecma_target = EcmaTarget::Es2018;
+                opts.str_repr = StrRepr::Bytes;
+            }
+        }
+    }
+    if let Some(opt) = opt_override {
+        opts.optimizer = opt;
+    }
+    if let Some(minify) = minify_override {
+        opts.minify = minify;
+    }
+    if opts.minify.is_enabled() {
+        opts.comments = false;
+    }
+}
+
+fn validate_link_plan_args(plan: &LinkPlan) -> Result<(), String> {
+    if plan.output.is_none() {
+        return Err("`--link` requires `--out <path>`".to_owned());
+    }
+    if plan.objects.is_empty() && plan.rlibs.is_empty() {
+        return Err("`--link` requires at least one `--obj <path>` or `--rlib <path>`".to_owned());
+    }
+    if !plan.opts.chunks.is_empty() {
+        if plan.opts.modules != Modules::Esm {
+            return Err("`--chunk` requires `--modules esm`".to_owned());
+        }
+        for (idx, (name, _)) in plan.opts.chunks.iter().enumerate() {
+            if name == &plan.opts.shared_chunk {
+                return Err(format!(
+                    "chunk `{name}` collides with `--shared-chunk` `{}`",
+                    plan.opts.shared_chunk
+                ));
+            }
+            if plan.opts.chunks[..idx]
+                .iter()
+                .any(|(earlier, _)| earlier == name)
+            {
+                return Err(format!("`--chunk {name}:...` was given more than once"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    if let Some((flag, value)) = arg.split_once('=') {
+        if flag.starts_with('-') {
+            return (flag, Some(value));
+        }
+    }
+    (arg, None)
+}
+
+fn take_value(
+    args: &[String],
+    index: &mut usize,
+    flag: &str,
+    inline: Option<&str>,
+) -> Result<String, String> {
+    if let Some(value) = inline {
+        if value.is_empty() {
+            return Err(format!("`{flag}` requires a non-empty value"));
+        }
+        return Ok(value.to_owned());
+    }
+    let next = *index + 1;
+    let Some(value) = args.get(next) else {
+        return Err(format!("`{flag}` requires a value"));
+    };
+    if value.is_empty() {
+        return Err(format!("`{flag}` requires a non-empty value"));
+    }
+    *index = next;
+    Ok(value.clone())
+}
+
+fn reject_value(flag: &str, inline: Option<&str>) -> Result<(), String> {
+    if inline.is_some() {
+        return Err(format!("`{flag}` does not take a value"));
+    }
+    Ok(())
+}
+
+fn parse_optional_bool_flag(flag: &str, inline: Option<&str>) -> Result<bool, String> {
+    match inline {
+        None | Some("on") => Ok(true),
+        Some("off") => Ok(false),
+        Some(other) => Err(format!(
+            "invalid value `{other}` for `{flag}` (expected `on` or `off`)"
+        )),
+    }
+}
+
+fn is_chunk_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '$'))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rcgjs_object::artifact::ArtifactManifest;
+
+    use crate::item::{write_object, JsItem, JsName, Linkage, ObjectIdentity};
+    use crate::jir::interns::Interns;
+    use crate::jsast;
+
+    use super::*;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "jsc_link_plan_api_{label}_{}_{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn fn_item(name: &str, body: Vec<jsast::Stmt>, linkage: Linkage, debug_path: &str) -> JsItem {
+        JsItem::new(
+            JsName::new(name.to_owned()),
+            ItemKind::Fn,
+            jsast::function(name, vec![], body),
+            vec![],
+            linkage,
+            debug_path.to_owned(),
+        )
+    }
+
+    fn write_test_object(path: &Path, crate_name: &str, items: &[JsItem]) {
+        let bytes = write_object(
+            "",
+            items,
+            false,
+            crate_name,
+            &ObjectIdentity::default(),
+            Interns::new(),
+            &BTreeMap::new(),
+        );
+        fs::write(path, bytes).expect("write test object");
+    }
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn link_plan_links_object_with_test_main_discovery_and_esm_export() {
+        let dir = temp_dir("test_main_esm");
+        let obj_path = dir.join("my_pkg.cgu.0.rcgu.o");
+        let out_path = dir.join("test_bin.mjs");
+
+        let helper_sym = "my_pkg$helper$h0000000000000001";
+        let main_sym = "my_pkg$main$h0123456789abcdef";
+        let nested_main_sym = "my_pkg$sub$main$hfedcba9876543210";
+        let unused_sym = "other$foo$h1111222233334444";
+
+        let items = [
+            fn_item(
+                unused_sym,
+                vec![jsast::ret(jsast::num(0))],
+                Linkage::internal(),
+                "other::foo",
+            ),
+            fn_item(
+                nested_main_sym,
+                vec![jsast::ret(jsast::num(1))],
+                Linkage::internal(),
+                "my_pkg::sub::main",
+            ),
+            fn_item(
+                helper_sym,
+                vec![jsast::ret(jsast::num(42))],
+                Linkage::internal(),
+                "my_pkg::helper",
+            ),
+            fn_item(
+                main_sym,
+                vec![jsast::ret(jsast::call(jsast::id(helper_sym), vec![]))],
+                Linkage::internal(),
+                "my_pkg::main",
+            ),
+        ];
+        write_test_object(&obj_path, "my_pkg", &items);
+
+        let opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::Inline,
+            roots: vec![TEST_MAIN_ROOT_SENTINEL.to_owned()],
+            ..Opts::default()
+        };
+
+        let plan = LinkPlan::new()
+            .object(&obj_path)
+            .output(&out_path)
+            .opts(opts)
+            .test_main_crate("my_pkg");
+
+        let result = link_plan(&plan);
+        assert!(result.is_ok(), "link failed with {} errors", result.errors);
+        assert_eq!(result.output.as_deref(), Some(out_path.as_path()));
+        assert_eq!(result.test_main_symbol.as_deref(), Some(main_sym));
+
+        let manifest_path = result.manifest_path.expect("manifest path written");
+        assert!(manifest_path.is_file());
+        ArtifactManifest::read(&manifest_path)
+            .and_then(|manifest| manifest.verify(&dir))
+            .expect("artifact manifest must verify after test-main export synthesis");
+
+        let emitted = fs::read_to_string(&out_path).expect("read linked output");
+        assert!(
+            emitted.contains(&format!("function {main_sym}(")),
+            "expected main definition in:\n{emitted}"
+        );
+        assert!(
+            emitted.contains(&format!(
+                "export function main() {{ return {main_sym}(); }}"
+            )),
+            "expected exported main wrapper in:\n{emitted}"
+        );
+        assert!(
+            emitted.contains(helper_sym),
+            "expected reachable helper in:\n{emitted}"
+        );
+        assert!(
+            !emitted.contains(unused_sym) && !emitted.contains(nested_main_sym),
+            "unreachable items must be dead-code eliminated:\n{emitted}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_plan_test_main_works_with_minification_and_source_map() {
+        let dir = temp_dir("test_main_minified");
+        let obj_path = dir.join("crate_min.cgu.0.rcgu.o");
+        let out_path = dir.join("test_min.mjs");
+
+        let helper_sym = "crate_min$compute$h0000000000000002";
+        let main_sym = "crate_min$main$haabbccddeeff0011";
+
+        let items = [
+            fn_item(
+                helper_sym,
+                vec![jsast::ret(jsast::num(99))],
+                Linkage::internal(),
+                "crate_min::compute",
+            ),
+            fn_item(
+                main_sym,
+                vec![jsast::ret(jsast::call(jsast::id(helper_sym), vec![]))],
+                Linkage::internal(),
+                "crate_min::main",
+            ),
+        ];
+        write_test_object(&obj_path, "crate_min", &items);
+
+        let opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::Inline,
+            minify: MinifyMode::All,
+            optimizer: OptimizerMode::On,
+            source_map: true,
+            comments: false,
+            ..Opts::default()
+        };
+
+        // Also test hyphenated crate name normalization ("crate-min" -> "crate_min")
+        // and automatic root insertion when sentinel is not already in `opts.roots`.
+        let plan = LinkPlan::new()
+            .object(&obj_path)
+            .output(&out_path)
+            .opts(opts)
+            .test_main_crate("crate-min");
+
+        let result = link_plan(&plan);
+        assert!(result.is_ok(), "minified test-main link failed");
+        assert_eq!(result.test_main_symbol.as_deref(), Some(main_sym));
+
+        let emitted = fs::read_to_string(&out_path).expect("read minified output");
+        assert!(
+            emitted.contains(&format!("function {main_sym}(")),
+            "main symbol must stay pinned under minification:\n{emitted}"
+        );
+        assert!(
+            !emitted.contains(helper_sym),
+            "non-fixed helper should still be minified:\n{emitted}"
+        );
+        assert!(
+            emitted.contains(&format!(
+                "export function main() {{ return {main_sym}(); }}\n"
+            )),
+            "exported main wrapper missing:\n{emitted}"
+        );
+
+        let last_line = emitted.trim_end_matches('\n').lines().last().unwrap_or("");
+        assert_eq!(
+            last_line, "//# sourceMappingURL=test_min.mjs.map",
+            "sourceMappingURL must remain the final line:\n{emitted}"
+        );
+
+        let manifest_path = result.manifest_path.expect("manifest written");
+        let manifest = ArtifactManifest::read(&manifest_path).expect("read manifest");
+        manifest
+            .verify(&dir)
+            .expect("minified test-main manifest must verify");
+        assert!(manifest.artifacts["test_min.mjs"].exports.contains("main"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_plan_reports_error_when_test_main_symbol_is_missing() {
+        let dir = temp_dir("test_main_missing");
+        let obj_path = dir.join("no_main.o");
+        let out_path = dir.join("out.mjs");
+
+        let items = [fn_item(
+            "demo$helper$h0123456789abcdef",
+            vec![jsast::ret(jsast::num(1))],
+            Linkage::internal(),
+            "demo::helper",
+        )];
+        write_test_object(&obj_path, "demo", &items);
+
+        let plan = LinkPlan::new()
+            .object(&obj_path)
+            .output(&out_path)
+            .test_main_crate("demo");
+        let result = link_plan(&plan);
+        assert!(!result.is_ok());
+        assert_eq!(result.errors, 1);
+        assert!(result.manifest_path.is_none());
+        assert!(result.test_main_symbol.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn link_plan_builder_and_manifest_round_trip() {
+        let opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::Inline,
+            roots: vec!["entry".to_owned()],
+            ..Opts::default()
+        };
+
+        let plan = LinkPlan::new()
+            .object("a.o")
+            .objects(["b.o", "c.o"])
+            .rlib("libcore.rlib")
+            .rlibs(["liballoc.rlib"])
+            .output("dist/app.mjs")
+            .opts(opts)
+            .test_main_crate("my_crate");
+
+        let manifest = plan.to_manifest();
+        assert_eq!(manifest.version, MANIFEST_VERSION);
+        assert_eq!(manifest.crate_name, "my_crate");
+        assert_eq!(
+            manifest.objects,
+            vec![
+                PathBuf::from("a.o"),
+                PathBuf::from("b.o"),
+                PathBuf::from("c.o")
+            ]
+        );
+        assert_eq!(
+            manifest.rlibs,
+            vec![
+                PathBuf::from("libcore.rlib"),
+                PathBuf::from("liballoc.rlib")
+            ]
+        );
+        assert!(matches!(
+            manifest.mode,
+            Mode::Program {
+                output: Some(ref p)
+            } if p == Path::new("dist/app.mjs")
+        ));
+
+        let restored = LinkPlan::from_manifest(manifest);
+        assert_eq!(restored.objects, plan.objects);
+        assert_eq!(restored.rlibs, plan.rlibs);
+        assert_eq!(restored.output, plan.output);
+        assert_eq!(restored.opts.modules, Modules::Esm);
+        assert_eq!(restored.opts.roots, vec!["entry".to_owned()]);
+    }
+
+    #[test]
+    fn parse_link_args_parses_all_flags_and_profile_overrides() {
+        let args = strs(&[
+            "--out",
+            "dist/app.mjs",
+            "--obj",
+            "a.o",
+            "--obj=b.o",
+            "--rlib",
+            "libcore.rlib",
+            "--root",
+            "boot",
+            "--chunk",
+            "app:boot",
+            "--shared-chunk",
+            "common",
+            "--opt",
+            "off",
+            "--minify=locals",
+            "--profile",
+            "release-size",
+            "--modules",
+            "esm",
+            "--runtime=external",
+            "--shim-module",
+            "./runtime.mjs",
+            "--dts",
+            "--source-map",
+            "--test-main",
+            "my_crate",
+        ]);
+        let plan = parse_link_args(&args).expect("parse --link args");
+        assert_eq!(plan.output, Some(PathBuf::from("dist/app.mjs")));
+        assert_eq!(
+            plan.objects,
+            vec![PathBuf::from("a.o"), PathBuf::from("b.o")]
+        );
+        assert_eq!(plan.rlibs, vec![PathBuf::from("libcore.rlib")]);
+        assert_eq!(plan.opts.roots, vec!["boot".to_owned()]);
+        assert_eq!(
+            plan.opts.chunks,
+            vec![("app".to_owned(), "boot".to_owned())]
+        );
+        assert_eq!(plan.opts.shared_chunk, "common");
+        // Explicit `--opt off` and `--minify locals` override `--profile release-size`.
+        assert_eq!(plan.opts.profile, Some(Profile::ReleaseSize));
+        assert_eq!(plan.opts.optimizer, OptimizerMode::Off);
+        assert_eq!(plan.opts.minify, MinifyMode::Locals);
+        assert!(!plan.opts.comments);
+        assert_eq!(plan.opts.modules, Modules::Esm);
+        assert_eq!(plan.opts.runtime, RuntimeMode::External);
+        assert_eq!(plan.opts.shim_module, "./runtime.mjs");
+        assert!(plan.opts.dts);
+        assert!(plan.opts.source_map);
+        assert_eq!(plan.test_main_crate.as_deref(), Some("my_crate"));
+    }
+
+    #[test]
+    fn parse_link_args_rejects_invalid_and_incomplete_invocations() {
+        assert!(parse_link_args(&strs(&["--obj", "a.o"])).is_err());
+        assert!(parse_link_args(&strs(&["--out", "a.mjs"])).is_err());
+        assert!(
+            parse_link_args(&strs(&["--out", "a.mjs", "--obj", "a.o", "--opt", "yes"])).is_err()
+        );
+        assert!(parse_link_args(&strs(&[
+            "--out", "a.mjs", "--obj", "a.o", "--minify", "max"
+        ]))
+        .is_err());
+        assert!(parse_link_args(&strs(&[
+            "--out",
+            "a.mjs",
+            "--obj",
+            "a.o",
+            "--modules",
+            "cjs"
+        ]))
+        .is_err());
+        assert!(parse_link_args(&strs(&[
+            "--out",
+            "a.mjs",
+            "--obj",
+            "a.o",
+            "--runtime",
+            "bad"
+        ]))
+        .is_err());
+        assert!(parse_link_args(&strs(&[
+            "--out",
+            "a.mjs",
+            "--obj",
+            "a.o",
+            "--modules",
+            "script",
+            "--chunk",
+            "app:boot"
+        ]))
+        .is_err());
+        assert!(parse_link_args(&strs(&[
+            "--out",
+            "a.mjs",
+            "--obj",
+            "a.o",
+            "--modules",
+            "esm",
+            "--chunk",
+            "app:boot",
+            "--chunk",
+            "app:other"
+        ]))
+        .is_err());
+        assert!(parse_link_args(&strs(&["--out", "a.mjs", "--obj", "a.o", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parse_link_args_relinks_cached_object_across_profiles() {
+        let dir = temp_dir("relink_profiles");
+        let obj_path = dir.join("cached.o");
+        let dev_out = dir.join("dev.js");
+        let rel_out = dir.join("rel.mjs");
+
+        let helper_sym = "demo$add_one$h0000000000000003";
+        let items = [
+            fn_item(
+                helper_sym,
+                vec![jsast::ret(jsast::num(7))],
+                Linkage::internal(),
+                "demo::add_one",
+            ),
+            fn_item(
+                "entry",
+                vec![jsast::ret(jsast::call(jsast::id(helper_sym), vec![]))],
+                Linkage::exported("entry".to_owned()),
+                "demo::entry",
+            ),
+        ];
+        write_test_object(&obj_path, "demo", &items);
+
+        let dev_plan = parse_link_args(&strs(&[
+            "--out",
+            dev_out.to_str().unwrap(),
+            "--obj",
+            obj_path.to_str().unwrap(),
+            "--modules",
+            "script",
+            "--runtime",
+            "none",
+            "--opt",
+            "off",
+            "--minify",
+            "off",
+        ]))
+        .expect("parse dev link args");
+        let dev_res = link_plan(&dev_plan);
+        assert!(dev_res.is_ok());
+        let dev_js = fs::read_to_string(&dev_out).expect("read dev output");
+        assert!(dev_js.contains(helper_sym));
+        assert!(!dev_js.contains("export "));
+
+        let rel_plan = parse_link_args(&strs(&[
+            "--out",
+            rel_out.to_str().unwrap(),
+            "--obj",
+            obj_path.to_str().unwrap(),
+            "--modules",
+            "esm",
+            "--runtime",
+            "inline",
+            "--opt",
+            "on",
+            "--minify",
+            "on",
+            "--dts",
+            "--source-map",
+        ]))
+        .expect("parse release link args");
+        let rel_res = link_plan(&rel_plan);
+        assert!(rel_res.is_ok());
+        let rel_js = fs::read_to_string(&rel_out).expect("read release output");
+        assert!(!rel_js.contains(helper_sym), "helper should be minified");
+        assert!(rel_js.contains("export{entry};"));
+        assert!(dir.join("rel.d.mts").is_file());
+        assert!(dir.join("rel.mjs.map").is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_manifest_args_accepts_test_main_before_or_after_manifest() {
+        let plain = parse_manifest_args(&strs(&["--manifest", "m.bin"])).unwrap();
+        assert_eq!(
+            plain,
+            ManifestCliArgs {
+                manifest: PathBuf::from("m.bin"),
+                test_main: None,
+            }
+        );
+
+        let after =
+            parse_manifest_args(&strs(&["--manifest", "m.bin", "--test-main", "shared"])).unwrap();
+        let before =
+            parse_manifest_args(&strs(&["--test-main", "shared", "--manifest", "m.bin"])).unwrap();
+        let inline =
+            parse_manifest_args(&strs(&["--test-main=shared", "--manifest=m.bin"])).unwrap();
+        let expected = ManifestCliArgs {
+            manifest: PathBuf::from("m.bin"),
+            test_main: Some("shared".to_owned()),
+        };
+        assert_eq!(after, expected);
+        assert_eq!(before, expected);
+        assert_eq!(inline, expected);
+
+        assert!(parse_manifest_args(&strs(&["--test-main", "shared"])).is_err());
+        assert!(parse_manifest_args(&strs(&["--manifest", "a", "--manifest", "b"])).is_err());
+        assert!(parse_manifest_args(&strs(&["--manifest", "a", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn link_plan_test_main_handles_plain_main_and_script_mode_cleanly() {
+        let dir = temp_dir("test_main_edge_cases");
+        let plain_obj = dir.join("plain.o");
+        let esm_out = dir.join("plain.mjs");
+        let script_out = dir.join("plain.js");
+
+        let plain_items = [fn_item(
+            "main",
+            vec![jsast::ret(jsast::num(123))],
+            Linkage::internal(),
+            "main",
+        )];
+        write_test_object(&plain_obj, "plain", &plain_items);
+
+        let esm_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+        let esm_res = link_plan(
+            &LinkPlan::new()
+                .object(&plain_obj)
+                .output(&esm_out)
+                .opts(esm_opts)
+                .test_main_crate("plain"),
+        );
+        assert!(esm_res.is_ok());
+        assert_eq!(esm_res.test_main_symbol.as_deref(), Some("main"));
+        let esm_js = fs::read_to_string(&esm_out).unwrap();
+        assert!(esm_js.contains("export { main };"));
+        assert!(
+            !esm_js.contains("export function main() { return main(); }"),
+            "plain `main` must not emit self-recursive wrapper:\n{esm_js}"
+        );
+
+        let hashed_obj = dir.join("hashed.o");
+        let hashed_sym = "scr$main$h0123456789abcdef";
+        write_test_object(
+            &hashed_obj,
+            "scr",
+            &[fn_item(
+                hashed_sym,
+                vec![jsast::ret(jsast::num(5))],
+                Linkage::internal(),
+                "scr::main",
+            )],
+        );
+        let script_opts = Opts {
+            modules: Modules::Script,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+        let script_res = link_plan(
+            &LinkPlan::new()
+                .object(&hashed_obj)
+                .output(&script_out)
+                .opts(script_opts)
+                .test_main_crate("scr"),
+        );
+        assert!(script_res.is_ok());
+        let script_js = fs::read_to_string(&script_out).unwrap();
+        assert!(script_js.contains(hashed_sym));
+        assert!(
+            !script_js.contains("export "),
+            "script mode must not emit ESM export syntax:\n{script_js}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

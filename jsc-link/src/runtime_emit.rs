@@ -127,6 +127,14 @@ pub fn emit_runtime_from_manifest_with_options(
             .map_err(|err| err.to_string())?;
         resources.extend(reachable);
     }
+    // Include every `ArtifactKind::Program` artifact present in the manifest (for example, the
+    // unsplit entry module alongside attribute-discovered chunks when `split == true`) so the
+    // emitted shared runtime shim satisfies every program artifact in the package.
+    for (name, artifact) in &manifest.artifacts {
+        if artifact.kind == ArtifactKind::Program {
+            resources.insert(name.clone());
+        }
+    }
 
     let index = runtime_shim::shim();
     let canonical_sha256 = runtime_shim::runtime_source_sha256();

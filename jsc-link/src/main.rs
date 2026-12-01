@@ -1,89 +1,173 @@
 //! The `jsc-link` binary.
 //!
-//! `jsc-link --manifest <path>` runs one link step and exits non-zero if it reported an error;
-//! `jsc-link --print-manifest <path>` dumps a manifest for inspection;
-//! `jsc-link --verify-artifacts <path>` checks an emitted artifact manifest;
-//! `jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>`
-//! extracts a minimal (or full) canonical runtime shim from an artifact manifest. The dylib streams
-//! this process's stderr through unchanged, so the messages a user sees are the ones written here.
+//! Supported modes:
+//! - `jsc-link --manifest <path> [--test-main <crate>]` runs one link step from a compiler
+//!   manifest (optionally discovering, rooting, and exporting the crate's test `main`);
+//! - `jsc-link --link --out <path> [--obj <path>]... [--rlib <path>]... [options]` relinks
+//!   cached `.o` / `.rlib` artifacts directly with link-time options;
+//! - `jsc-link --print-manifest <path>` dumps a manifest for inspection;
+//! - `jsc-link --verify-artifacts <path>` checks an emitted artifact manifest;
+//! - `jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>`
+//!   extracts a minimal (or full) canonical runtime shim from an artifact manifest.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rcgjs_object::manifest::{Manifest, MANIFEST_VERSION};
 
-const USAGE: &str = "usage: jsc-link --manifest <path> | --print-manifest <path> | \
-    --verify-artifacts <path> | --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>";
+const USAGE: &str = "\
+usage:
+  jsc-link --manifest <path> [--test-main <crate>]
+  jsc-link --link --out <path> [--obj <path>]... [--rlib <path>]... [--root <name>]... \
+[--chunk <name:entry>]... [--profile dev|release|release-speed|release-size] \
+[--opt on|off] [--minify on|locals|off] [--modules esm|script] \
+[--runtime inline|external|none] [--shim-module <spec>] [--dts] [--source-map] \
+[--test-main <crate>]
+  jsc-link --print-manifest <path>
+  jsc-link --verify-artifacts <path>
+  jsc-link --emit-runtime [--module] [--full] [--minify] --manifest <manifest.json> <out.js>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().map(String::as_str) == Some("--emit-runtime") {
-        return run_emit_runtime(&args[1..]);
-    }
-
-    let (flag, path) = match args.as_slice() {
-        [flag, path] => (flag.as_str(), path.as_str()),
-        _ => {
+    match args.first().map(String::as_str) {
+        None => {
             eprintln!("{USAGE}");
-            return ExitCode::from(2);
+            ExitCode::from(2)
         }
-    };
-
-    if flag == "--verify-artifacts" {
-        let path = std::path::Path::new(path);
-        let directory = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        return match rcgjs_object::artifact::ArtifactManifest::read(path)
-            .and_then(|manifest| manifest.verify(directory))
-        {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!(
-                    "error: artifact verification of `{}` failed: {error}",
-                    path.display()
-                );
-                ExitCode::FAILURE
+        Some("-h" | "--help") => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Some("--emit-runtime") => run_emit_runtime(&args[1..]),
+        Some("--link") => run_direct_link(&args[1..]),
+        Some("--verify-artifacts") => match args.as_slice() {
+            [_, path] => run_verify_artifacts(Path::new(path)),
+            _ => {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
             }
-        };
+        },
+        Some("--print-manifest") => match args.as_slice() {
+            [_, path] => run_print_manifest(Path::new(path)),
+            _ => {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            }
+        },
+        _ => run_manifest_mode(&args),
     }
+}
 
+fn read_manifest(path: &Path) -> Result<Manifest, ExitCode> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) => {
-            eprintln!("error: reading `{path}`: {err}");
-            return ExitCode::FAILURE;
+            eprintln!("error: reading `{}`: {err}", path.display());
+            return Err(ExitCode::FAILURE);
         }
     };
     let manifest: Manifest = match postcard::from_bytes(&bytes) {
         Ok(manifest) => manifest,
         Err(err) => {
-            eprintln!("error: `{path}` is not a jsc-link manifest: {err}");
-            return ExitCode::FAILURE;
+            eprintln!(
+                "error: `{}` is not a jsc-link manifest: {err}",
+                path.display()
+            );
+            return Err(ExitCode::FAILURE);
         }
     };
     if manifest.version != MANIFEST_VERSION {
         eprintln!(
-            "error: `{path}` is a version {} manifest; this jsc-link reads version {}",
-            manifest.version, MANIFEST_VERSION
+            "error: `{}` is a version {} manifest; this jsc-link reads version {}",
+            path.display(),
+            manifest.version,
+            MANIFEST_VERSION
         );
-        return ExitCode::FAILURE;
+        return Err(ExitCode::FAILURE);
     }
+    Ok(manifest)
+}
 
-    match flag {
-        "--manifest" => match jsc_link::run(&manifest) {
-            0 => ExitCode::SUCCESS,
-            _ => ExitCode::FAILURE,
-        },
-        "--print-manifest" => {
+fn run_print_manifest(path: &Path) -> ExitCode {
+    match read_manifest(path) {
+        Ok(manifest) => {
             println!("{manifest:#?}");
             ExitCode::SUCCESS
         }
-        _ => {
-            eprintln!("error: unknown option `{flag}`");
-            ExitCode::from(2)
+        Err(code) => code,
+    }
+}
+
+fn run_verify_artifacts(path: &Path) -> ExitCode {
+    let directory = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    match rcgjs_object::artifact::ArtifactManifest::read(path)
+        .and_then(|manifest| manifest.verify(directory))
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!(
+                "error: artifact verification of `{}` failed: {error}",
+                path.display()
+            );
+            ExitCode::FAILURE
         }
+    }
+}
+
+fn run_manifest_mode(args: &[String]) -> ExitCode {
+    let parsed = match jsc_link::plan_api::parse_manifest_args(args) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let manifest = match read_manifest(&parsed.manifest) {
+        Ok(manifest) => manifest,
+        Err(code) => return code,
+    };
+
+    if let Some(crate_name) = parsed.test_main {
+        let plan = jsc_link::LinkPlan::from_manifest(manifest).test_main_crate(crate_name);
+        let result = jsc_link::link_plan(&plan);
+        return if result.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
+
+    match jsc_link::run(&manifest) {
+        0 => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
+}
+
+fn run_direct_link(args: &[String]) -> ExitCode {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
+    {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let plan = match jsc_link::plan_api::parse_link_args(args) {
+        Ok(plan) => plan,
+        Err(err) => {
+            eprintln!("error: {err}");
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = jsc_link::link_plan(&plan);
+    if result.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
     }
 }
 

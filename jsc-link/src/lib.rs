@@ -11,6 +11,7 @@
 //! the [`rcgjs_object::manifest`], which the dylib writes before it execs the `jsc-link` binary.
 
 pub mod diag;
+pub mod plan_api;
 pub mod runtime_emit;
 pub(crate) mod runtime_shim;
 
@@ -33,3 +34,4 @@ pub(crate) use rcgjs_object::{
 };
 
 pub use link::run;
+pub use plan_api::{link_plan, LinkPlan, LinkResult};

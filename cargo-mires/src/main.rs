@@ -5,6 +5,7 @@ mod build;
 mod cli;
 mod compile;
 mod error;
+mod link;
 mod metadata;
 mod npm;
 mod patch;
@@ -52,6 +53,7 @@ fn main() -> ExitCode {
         Command::Build(opts) => build::run_build(&opts),
         Command::Check(opts) => build::run_check(&opts),
         Command::Compile(opts) => compile::run_compile(&opts),
+        Command::Link(opts) => link::run_link(&opts),
         Command::Test(opts) => test_cmd::run_test(&opts),
         Command::Watch(opts) => watch::run(&opts),
         Command::Sysroot(opts) => sysroot::run_sysroot_cmd(&opts),
