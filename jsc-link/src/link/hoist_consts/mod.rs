@@ -28,7 +28,9 @@ use crate::lower::LoweredItem;
 use crate::opt::OptStats;
 use crate::opts::{EcmaTarget, Opts};
 
-pub(super) use bstr_const::{rewrite_bstr_location_const_item, synthesize_bstr_const_item};
+pub(super) use bstr_const::{
+    collect_ascii_const_names, rewrite_bstr_location_const_item, synthesize_bstr_const_item,
+};
 
 use self::bigint_props::split_bigint_props;
 use self::exclusions::collect_program_exclusions;
@@ -108,7 +110,7 @@ fn is_location_filename_expr(expr: &Expr) -> bool {
                 callee.as_ref(),
                 Expr::Member(ns, method)
                     if matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt")
-                        && matches!(method.as_str(), "str_bytes" | "bstr_bytes")
+                        && matches!(method.as_str(), "str_bytes" | "bstr_bytes" | "bstr_bytes_const")
             )
         }
         _ => false,
@@ -708,6 +710,19 @@ pub(crate) fn run(
             let mut decl = jsast::const_(new_name.as_str(), init_expr);
             if bstr_strings {
                 crate::lower::bstr::rewrite(&mut decl, opts);
+                if key.starts_with("loc:") {
+                    if let Stmt::Const(_, Expr::Object(entries)) = &mut decl {
+                        if let Some((_, Expr::Call(callee, _))) = entries.first_mut() {
+                            if let Expr::Member(ns, method) = callee.as_mut() {
+                                if matches!(ns.as_ref(), Expr::Ident(id) if id == "__rt")
+                                    && method == "bstr_bytes"
+                                {
+                                    *method = "bstr_bytes_const".to_owned();
+                                }
+                            }
+                        }
+                    }
+                }
             }
             let item = build_synthesized_link_item_for(
                 new_name.clone(),

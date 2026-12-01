@@ -2285,6 +2285,11 @@ fn prepare_commits(
     lowered: Vec<Lowered>,
 ) -> Vec<PreparedCommit> {
     let needs_telemetry = opts.needs_lane_telemetry();
+    let ascii_statics = if !fat_str && crate::lower::bstr::enabled_for(opts) {
+        crate::link::hoist_consts::collect_ascii_const_names(table)
+    } else {
+        BTreeSet::new()
+    };
     let recursive_fns = opts.is_optimized().then(|| {
         crate::lower::js::post_opt::recursive_function_names(
             lowered
@@ -2292,6 +2297,13 @@ fn prepare_commits(
                 .filter_map(|(_, res, _, _)| res.as_ref().ok().map(|item| &item.decl)),
         )
     });
+    let apply_ctx = ApplyCtx {
+        defined,
+        live,
+        opts,
+        fat_str,
+        ascii_statics: &ascii_statics,
+    };
     let total = lowered.len();
     let mut work: Vec<(usize, Lowered)> = lowered.into_iter().enumerate().collect();
     work.sort_by(|(a_idx, a), (b_idx, b)| {
@@ -2323,15 +2335,7 @@ fn prepare_commits(
             Some(item) => match lowering_res {
                 Err(decline) => CommitAction::Declined(decline),
                 Ok(lowered_item) => {
-                    match prepare_apply(
-                        item,
-                        lowered_item,
-                        defined,
-                        live,
-                        opts,
-                        fat_str,
-                        is_recursive,
-                    ) {
+                    match prepare_apply(item, lowered_item, &apply_ctx, is_recursive) {
                         Ok(ready) => CommitAction::Applied(Box::new(ready)),
                         Err((message, decline)) => CommitAction::Refused { message, decline },
                     }
@@ -2359,17 +2363,29 @@ fn prepare_commits(
         .collect()
 }
 
+struct ApplyCtx<'a> {
+    defined: &'a BTreeSet<JsName>,
+    live: &'a BTreeSet<JsName>,
+    opts: &'a Opts,
+    fat_str: bool,
+    ascii_statics: &'a BTreeSet<String>,
+}
+
 /// Validates, post-rewrites, coalesces locals, shortens locals, and prints one lowering without
 /// mutating `item` or touching the diagnostics sink.
 fn prepare_apply(
     item: &LinkItem,
     mut lowered: LoweredItem,
-    defined: &BTreeSet<JsName>,
-    live: &BTreeSet<JsName>,
-    opts: &Opts,
-    fat_str: bool,
+    ctx: &ApplyCtx<'_>,
     is_recursive: bool,
 ) -> Result<PreparedApply, (String, Decline)> {
+    let ApplyCtx {
+        defined,
+        live,
+        opts,
+        fat_str,
+        ascii_statics,
+    } = *ctx;
     // Validate that the lowerer's declared `refs` match its emitted declaration BEFORE `bstr::rewrite`
     // rewrites `__rt.*` calls and updates `lowered.refs` accordingly.
     let pre_rewrite_refs = refs_of(&lowered.decl, &item.name);
@@ -2388,7 +2404,7 @@ fn prepare_apply(
     // A helper that became a property read (`str_len`) or nothing (`native_str_wf`) takes its
     // `__rt` mention with it, so the refs are the rewritten declaration's.
     if !fat_str && crate::lower::bstr::enabled_for(opts) {
-        crate::lower::bstr::rewrite(&mut lowered.decl, opts);
+        crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, ascii_statics);
         crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
         lowered.refs = refs_of(&lowered.decl, &item.name);
     }
@@ -2469,7 +2485,15 @@ pub(super) fn apply(
     opts: &Opts,
     fat_str: bool,
 ) -> Result<Applied, Decline> {
-    match prepare_apply(item, lowered, defined, live, opts, fat_str, false) {
+    let empty_ascii = BTreeSet::new();
+    let ctx = ApplyCtx {
+        defined,
+        live,
+        opts,
+        fat_str,
+        ascii_statics: &empty_ascii,
+    };
+    match prepare_apply(item, lowered, &ctx, false) {
         Ok(prepared) => Ok(prepared.install(item)),
         Err((message, decline)) => {
             dcx.err(message);

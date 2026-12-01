@@ -2223,3 +2223,109 @@ fn nested_const_table_encodes_internal_tags_before_hoisting() {
         "reader must compare against encoded integer tag:\n{fn_js}"
     );
 }
+
+#[test]
+fn collect_ascii_const_names_and_location_bstr_bytes_const() {
+    let opts = Opts {
+        optimizer: OptimizerMode::On,
+        str_repr: rcgjs_object::opts::StrRepr::Bytes,
+        ..Opts::default()
+    };
+    let mut table = BTreeMap::new();
+    let add = |table: &mut BTreeMap<JsName, LinkItem>, name: &str, kind: ItemKind, js: &str| {
+        let jname = JsName::new(name.to_owned());
+        table.insert(
+            jname.clone(),
+            LinkItem {
+                name: jname,
+                kind,
+                js: js.to_owned(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                crate_name: String::new(),
+                debug_path: String::new(),
+                order: None,
+                map: rcgjs_object::item::ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir: Default::default(),
+            },
+        );
+    };
+    add(
+        &mut table,
+        "$ms$ascii",
+        ItemKind::Const,
+        "const $ms$ascii = [\"OrExpression\"];",
+    );
+    add(
+        &mut table,
+        "s$bare",
+        ItemKind::Const,
+        "const s$bare = \"hello\";",
+    );
+    add(
+        &mut table,
+        "$ms$utf8",
+        ItemKind::Const,
+        "const $ms$utf8 = [\"café\"];",
+    );
+    add(
+        &mut table,
+        "mut_static",
+        ItemKind::Static,
+        "let mut_static = [\"OrExpression\"];",
+    );
+    add(
+        &mut table,
+        "$ms$two",
+        ItemKind::Const,
+        "const $ms$two = [\"a\", \"b\"];",
+    );
+
+    let ascii = super::collect_ascii_const_names(&table);
+    assert!(ascii.contains("$ms$ascii"));
+    assert!(ascii.contains("s$bare"));
+    assert!(!ascii.contains("$ms$utf8"));
+    assert!(!ascii.contains("mut_static"));
+    assert!(!ascii.contains("$ms$two"));
+
+    let loc_rewritten = super::rewrite_bstr_location_const_item(
+        "const loc$h1 = { filename: __rt.str_bytes(\"src/lib.rs\"), line: 10, col: 2 };",
+    )
+    .expect("location rewrite");
+    assert!(
+        loc_rewritten.contains("__rt.bstr_bytes_const(\"src/lib.rs\")"),
+        "expected bstr_bytes_const in {loc_rewritten}"
+    );
+    assert!(
+        !loc_rewritten.contains("__rt.bstr_bytes("),
+        "{loc_rewritten}"
+    );
+
+    // Hoisted inline Location also uses `bstr_bytes_const` under `js-str=bytes`.
+    let loc_expr = Expr::Object(vec![
+        (
+            "filename".to_owned(),
+            jsast::rt_call("str_bytes", vec![jsast::string("src/main.rs")]),
+        ),
+        ("line".to_owned(), Expr::Num(42.0)),
+        ("col".to_owned(), Expr::Num(5.0)),
+    ]);
+    let fn_loc = jsast::function("panic_site", vec![], vec![Stmt::Return(Some(loc_expr))]);
+    let (consts, _, _, _, _) = test_run(opts, vec![("panic_site", fn_loc)]);
+    let loc_hc = consts
+        .iter()
+        .find(|(_, item)| item.js.contains("filename"))
+        .expect("hoisted location");
+    assert!(
+        loc_hc
+            .1
+            .js
+            .contains("__rt.bstr_bytes_const(\"src/main.rs\")"),
+        "expected hoisted Location to use bstr_bytes_const: {}",
+        loc_hc.1.js
+    );
+}
