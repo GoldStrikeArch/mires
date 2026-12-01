@@ -6199,9 +6199,11 @@ globalThis.__rt.thin = (p, size, signed) => {
 // Memoized flattened array views backing `[[T; N]]::as_flattened()` and
 // `as_flattened_mut()`: maps flat index `i` onto `outer[Math.floor(i / n)][i % n]`
 // for both reads and writes without copying.
-globalThis.__rt._flatten_views = new WeakMap();
-globalThis.__rt._flatten_view_of = new WeakMap();
+globalThis.__rt._flatten_views = null;
+globalThis.__rt._flatten_view_of = null;
 globalThis.__rt._flatten_view = (outer, n) => {
+  if (globalThis.__rt._flatten_views === null) globalThis.__rt._flatten_views = new WeakMap();
+  if (globalThis.__rt._flatten_view_of === null) globalThis.__rt._flatten_view_of = new WeakMap();
   let byN = globalThis.__rt._flatten_views.get(outer);
   if (byN === undefined) {
     byN = new Map();

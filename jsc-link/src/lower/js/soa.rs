@@ -1810,7 +1810,7 @@ fn emit_soa_copy_helper(
         format!(
             "\nfunction {}(dst, src, count) {{\n  \
              if (count <= 0) return;\n  \
-             const db = dst.buf, doff = dst.off, sb = src.buf, soff = src.off;\n  \
+             const db = dst.{BUF}, doff = dst.{OFF}, sb = src.{BUF}, soff = src.{OFF};\n  \
              const end = soff + count;\n  \
              if (db === sb) {{\n    \
                if (doff === soff) return;\n\
@@ -1822,4 +1822,85 @@ fn emit_soa_copy_helper(
             layout.copy_name.as_str(),
         ),
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::types::{FieldKey, TypeId};
+    use rcgjs_object::ptr::{BUF, OFF};
+
+    use super::{emit_soa_copy_helper, SoaNeededHelpers};
+    use crate::plan::soa_vec::{SoaField, SoaLayout, SoaScalar};
+
+    #[test]
+    fn soa_copy_helper_uses_minified_slot_fields() {
+        let mut field_to_col = BTreeMap::new();
+        field_to_col.insert(0, 0);
+        field_to_col.insert(1, 1);
+        let layout = SoaLayout {
+            elem_ty: TypeId(1),
+            is_tuple: false,
+            total_fields: 2,
+            fields: vec![
+                SoaField {
+                    field_idx: 0,
+                    col_name: "f0".to_owned(),
+                    js_key: FieldKey::Index(0),
+                    js_key_name: Some("sym".to_owned()),
+                    ty: TypeId(2),
+                    scalar: SoaScalar::U16,
+                },
+                SoaField {
+                    field_idx: 1,
+                    col_name: "f1".to_owned(),
+                    js_key: FieldKey::Index(1),
+                    js_key_name: Some("freq".to_owned()),
+                    ty: TypeId(3),
+                    scalar: SoaScalar::U32,
+                },
+            ],
+            field_to_col,
+            elem_size: 8,
+            min_cap: 4,
+            max_elems: 1_000_000,
+            id: 0,
+            empty_name: JsName::new("$__mires_soa_e0".to_owned()),
+            alloc_name: JsName::new("$__mires_soa_alloc_0".to_owned()),
+            zeroed_name: JsName::new("$__mires_soa_zero_0".to_owned()),
+            grow_name: JsName::new("$__mires_soa_grow_0".to_owned()),
+            reserve_name: JsName::new("$__mires_soa_res_0".to_owned()),
+            try_reserve_name: JsName::new("$__mires_soa_try_0".to_owned()),
+            shrink_name: JsName::new("$__mires_soa_shr_0".to_owned()),
+            copy_name: JsName::new("$__mires_soa_copy_0".to_owned()),
+        };
+        let needed = SoaNeededHelpers {
+            empty: false,
+            alloc: false,
+            zeroed: false,
+            grow: false,
+            reserve: false,
+            try_reserve: false,
+            shrink: false,
+            copy: true,
+        };
+        let mut out = Vec::new();
+        emit_soa_copy_helper(&layout, &needed, &BTreeSet::new(), &mut out);
+        assert_eq!(out.len(), 1);
+        let js = &out[0].js;
+        let expected_line =
+            format!("const db = dst.{BUF}, doff = dst.{OFF}, sb = src.{BUF}, soff = src.{OFF};");
+        assert!(js.contains(&expected_line), "missing slot unpack in:\n{js}");
+        assert!(
+            !js.contains("dst.buf") && !js.contains("dst.off"),
+            "must not use unminified .buf/.off on slot pointers:\n{js}"
+        );
+        assert!(js.contains("db.f0.copyWithin(doff, soff, end);"), "{js}");
+        assert!(
+            js.contains("db.f1.set(sb.f1.subarray(soff, end), doff);"),
+            "{js}"
+        );
+    }
 }

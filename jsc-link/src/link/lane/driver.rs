@@ -2192,6 +2192,13 @@ fn prepare_commits(
     lowered: Vec<Lowered>,
 ) -> Vec<PreparedCommit> {
     let needs_telemetry = opts.needs_lane_telemetry();
+    let recursive_fns = opts.is_optimized().then(|| {
+        crate::lower::js::post_opt::recursive_function_names(
+            lowered
+                .iter()
+                .filter_map(|(_, res, _, _)| res.as_ref().ok().map(|item| &item.decl)),
+        )
+    });
     let total = lowered.len();
     let mut work: Vec<(usize, Lowered)> = lowered.into_iter().enumerate().collect();
     work.sort_by(|(a_idx, a), (b_idx, b)| {
@@ -2215,12 +2222,23 @@ fn prepare_commits(
         } else {
             None
         };
+        let is_recursive = recursive_fns
+            .as_ref()
+            .is_some_and(|set| set.contains(name.as_str()));
         let action = match table.get(&name) {
             None => CommitAction::Missing,
             Some(item) => match lowering_res {
                 Err(decline) => CommitAction::Declined(decline),
                 Ok(lowered_item) => {
-                    match prepare_apply(item, lowered_item, defined, live, opts, fat_str) {
+                    match prepare_apply(
+                        item,
+                        lowered_item,
+                        defined,
+                        live,
+                        opts,
+                        fat_str,
+                        is_recursive,
+                    ) {
                         Ok(ready) => CommitAction::Applied(Box::new(ready)),
                         Err((message, decline)) => CommitAction::Refused { message, decline },
                     }
@@ -2257,6 +2275,7 @@ fn prepare_apply(
     live: &BTreeSet<JsName>,
     opts: &Opts,
     fat_str: bool,
+    is_recursive: bool,
 ) -> Result<PreparedApply, (String, Decline)> {
     // Validate that the lowerer's declared `refs` match its emitted declaration BEFORE `bstr::rewrite`
     // rewrites `__rt.*` calls and updates `lowered.refs` accordingly.
@@ -2281,7 +2300,7 @@ fn prepare_apply(
         lowered.refs = refs_of(&lowered.decl, &item.name);
     }
     if opts.is_optimized() {
-        crate::lower::js::post_opt::coalesce_disjoint_locals_decl(&mut lowered.decl);
+        crate::lower::js::post_opt::coalesce_disjoint_locals_decl(&mut lowered.decl, is_recursive);
     }
     // Before `shorten_locals`, which renames locals and so changes the identifier set: the
     // baseline's `refs` was taken at the same point in the backend.
@@ -2357,7 +2376,7 @@ pub(super) fn apply(
     opts: &Opts,
     fat_str: bool,
 ) -> Result<Applied, Decline> {
-    match prepare_apply(item, lowered, defined, live, opts, fat_str) {
+    match prepare_apply(item, lowered, defined, live, opts, fat_str, false) {
         Ok(prepared) => Ok(prepared.install(item)),
         Err((message, decline)) => {
             dcx.err(message);

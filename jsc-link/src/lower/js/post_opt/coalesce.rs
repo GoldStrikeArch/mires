@@ -776,21 +776,63 @@ fn apply_renames_and_prune(
 // Entry points
 // =============================================================================================
 
+/// Identifies every top-level function declaration sitting on a direct-call cycle
+/// (either directly self-recursive or part of a mutually-recursive SCC).
+pub(crate) fn recursive_function_names<'a>(
+    decls: impl IntoIterator<Item = &'a Stmt>,
+) -> HashSet<String> {
+    let mut fn_decls: Vec<(&'a str, &'a [Stmt])> = Vec::new();
+    let mut name_to_idx: HashMap<&'a str, usize> = HashMap::new();
+    for decl in decls {
+        if let Stmt::FunctionDecl { name, body, .. } = decl {
+            let idx = fn_decls.len();
+            if name_to_idx.insert(name.as_str(), idx).is_none() {
+                fn_decls.push((name.as_str(), body.as_slice()));
+            }
+        }
+    }
+    let n = fn_decls.len();
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, (_, body)) in fn_decls.iter().enumerate() {
+        let mut seen = HashSet::new();
+        let _ = jsast::try_visit_each_expr(body, |expr| {
+            if let Expr::Call(callee, _) = expr {
+                if let Expr::Ident(id) = callee.as_ref() {
+                    if let Some(&target) = name_to_idx.get(id.as_str()) {
+                        if seen.insert(target) {
+                            edges[i].push(target);
+                        }
+                    }
+                }
+            }
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+    }
+    let cyclic = crate::analysis::graph::cyclic_nodes(n, |i| edges[i].iter().copied());
+    fn_decls
+        .into_iter()
+        .zip(cyclic)
+        .filter(|&(_, is_cyclic)| is_cyclic)
+        .map(|((name, _), _)| name.to_owned())
+        .collect()
+}
+
 /// Liveness-based local slot coalescing over a finalized `Stmt::FunctionDecl`.
 ///
 /// Must run AFTER `hoist_consts::run` and `bstr::rewrite` so single-assignment AST analyses
 /// (`elide_ascii_only_bstr_in`, `elide_known_ascii_bstr_out`, `elide_proven_bstr_sub`,
 /// `find_read_only_const_slice_init`, `split_bigint_props`) see pristine SSA-style locals first.
-pub(crate) fn coalesce_disjoint_locals_decl(decl: &mut Stmt) {
+pub(crate) fn coalesce_disjoint_locals_decl(decl: &mut Stmt, is_recursive: bool) {
     if let Stmt::FunctionDecl {
         name, params, body, ..
     } = decl
     {
-        // Only coalesce directly self-recursive functions with huge local frames (>220 uninit
-        // temporaries, e.g. `jmespath::eval` after mutual-recursion inlining) so deep recursion
-        // stays within V8's stack budget without adding register/type-feedback pressure to
-        // non-recursive hot functions (`marked`, `d3-hierarchy`, `diff`).
-        if body_calls_self(name, body) {
+        // Only coalesce recursive functions (direct self-recursion or mutual-recursion SCC)
+        // with huge local frames (>220 uninit temporaries, e.g. `jmespath::eval` and
+        // `marked::tok_list`/`block_tokens`) so deep recursion stays within V8's stack budget
+        // without adding register/type-feedback pressure to non-recursive hot functions
+        // (`d3-hierarchy`, `diff`).
+        if is_recursive || body_calls_self(name, body) {
             coalesce_disjoint_locals(params, body);
         }
     }

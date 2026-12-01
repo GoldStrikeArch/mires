@@ -1847,3 +1847,48 @@ test("Track 1E: Symbol-backed _blocks/_blk_get, _put fast path, bstr_bytes short
     mrt.dealloc(heap, 32, 4);
   }
 });
+
+test("lazy _flatten_views and _flatten_view_of preserve fast paths until _flatten_view is used", () => {
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = { console };
+  vm.runInNewContext(shimSrc, ctx);
+  const frt = ctx.__rt;
+
+  // Fresh shim keeps _flatten_views and _flatten_view_of null so copy/compare/addr stay fast.
+  assert.equal(frt._flatten_views, null);
+  assert.equal(frt._flatten_view_of, null);
+
+  // Ordinary bare/window/boxed/field unwindow and copy_nonoverlapping / compare_bytes keep them null.
+  const bare = [10, 20, 30];
+  assert.equal(frt.unwindow(bare, 3).$b, bare);
+  assert.equal(frt.unwindow({ $b: bare, $o: 0, $w: 3 }, 3).$b, bare);
+  assert.equal(frt.unwindow(frt.box(bare), 3).$b, bare);
+  assert.equal(frt.unwindow({ $b: { xs: bare }, $o: "xs" }, 3).$b, bare);
+  const a = new Uint8Array([1, 2, 3, 4]);
+  const b = new Uint8Array(4);
+  frt.copy_nonoverlapping({ $b: b, $o: 0 }, { $b: a, $o: 0 }, 4);
+  assert.equal(frt.compare_bytes({ $b: a, $o: 0 }, { $b: b, $o: 0 }, 4), 0);
+  assert.equal(frt._flatten_views, null);
+  assert.equal(frt._flatten_view_of, null);
+
+  // Multi-row unwindow lazily initializes both WeakMaps and maintains flattened aliasing.
+  const rows = [
+    [1, 2],
+    [3, 4],
+    [5, 6],
+  ];
+  const flat = frt.unwindow({ $b: rows, $o: 1 }, 2);
+  assert.notEqual(frt._flatten_views, null);
+  assert.notEqual(frt._flatten_view_of, null);
+  assert.equal(flat.$o, 2);
+  assert.equal(flat.$b[0], 1);
+  assert.equal(flat.$b[2], 3);
+  assert.equal(flat.$b[5], 6);
+  flat.$b[3] = 44;
+  assert.equal(rows[1][1], 44);
+  assert.deepEqual(Array.from(flat.$b.slice(1, 5)), [2, 3, 44, 5]);
+  // Memoization returns identical view object and resolves addr/ptr_eq through _flatten_view_of.
+  const flat2 = frt.unwindow({ $b: rows, $o: 0 }, 2);
+  assert.equal(flat2.$b, flat.$b);
+  assert.equal(frt.ptr_eq({ $b: flat.$b, $o: 2 }, { $b: rows, $o: 1 }), true);
+});

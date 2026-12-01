@@ -22,7 +22,7 @@ use rcgjs_object::jsast::{self, Expr, Stmt};
 use super::ast_util::collect_fn_locals;
 use super::loop_opt;
 
-pub(crate) use coalesce::coalesce_disjoint_locals_decl;
+pub(crate) use coalesce::{coalesce_disjoint_locals_decl, recursive_function_names};
 pub(super) use fold::{is_already_i32_expr, is_proven_nonneg_i31};
 
 /// Entry point called from unit tests (runs all speed post-opts including code-duplicating

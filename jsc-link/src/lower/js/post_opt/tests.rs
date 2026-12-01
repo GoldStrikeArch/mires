@@ -8,7 +8,10 @@ use std::collections::HashSet;
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp};
 
 use super::super::i64_pair;
-use super::coalesce::{body_calls_self, coalesce_disjoint_locals_with_threshold};
+use super::coalesce::{
+    body_calls_self, coalesce_disjoint_locals_decl, coalesce_disjoint_locals_with_threshold,
+    recursive_function_names,
+};
 use super::*;
 
 #[test]
@@ -1867,7 +1870,7 @@ fn coalesces_disjoint_switch_locals_while_preserving_overlapping_try_and_entry_l
         "try_write must not alias handler_live: {printed}"
     );
 
-    // `coalesce_disjoint_locals_decl` only activates for directly self-recursive functions.
+    // `body_calls_self` checks direct self-recursion.
     assert!(!body_calls_self(
         "non_rec",
         &[Stmt::Return(Some(jsast::call(jsast::id("other"), vec![])))]
@@ -1879,6 +1882,82 @@ fn coalesces_disjoint_switch_locals_while_preserving_overlapping_try_and_entry_l
             vec![]
         )))]
     ));
+
+    // `recursive_function_names` detects both direct self-recursion and mutual-recursion SCCs
+    // while excluding non-recursive callers and leaves.
+    let fn_decl = |name: &str, callees: &[&str]| Stmt::FunctionDecl {
+        name: name.to_owned(),
+        params: vec![],
+        body: callees
+            .iter()
+            .map(|c| jsast::expr_stmt(jsast::call(jsast::id(*c), vec![])))
+            .collect(),
+    };
+    let decls = [
+        fn_decl("entry", &["tok_list", "self_rec", "leaf"]),
+        fn_decl("tok_list", &["block_tokens", "leaf"]),
+        fn_decl("block_tokens", &["tok_list", "tok_blockquote"]),
+        fn_decl("tok_blockquote", &["block_tokens"]),
+        fn_decl("self_rec", &["self_rec"]),
+        fn_decl("leaf", &[]),
+    ];
+    let recursive = recursive_function_names(decls.iter());
+    assert!(recursive.contains("tok_list"));
+    assert!(recursive.contains("block_tokens"));
+    assert!(recursive.contains("tok_blockquote"));
+    assert!(recursive.contains("self_rec"));
+    assert!(!recursive.contains("entry"));
+    assert!(!recursive.contains("leaf"));
+
+    // A mutually-recursive function (not calling itself directly) with >= 221 disjoint uninit
+    // locals coalesces when `is_recursive = true` and stays untouched when `is_recursive = false`.
+    let make_giant_mutual = || {
+        let mut decls = Vec::new();
+        let mut body = Vec::new();
+        for i in 0..230 {
+            let name = format!("t{i}");
+            decls.push((name.clone(), None));
+            body.push(jsast::assign_stmt(
+                jsast::id(name.as_str()),
+                jsast::binary(BinOp::Add, jsast::id("p"), jsast::num(i as f64)),
+            ));
+            body.push(jsast::expr_stmt(jsast::call(
+                jsast::id("peer"),
+                vec![jsast::id(name.as_str())],
+            )));
+        }
+        let mut full_body = vec![Stmt::Lets(decls)];
+        full_body.extend(body);
+        Stmt::FunctionDecl {
+            name: "tok_list".to_owned(),
+            params: vec!["p".to_owned()],
+            body: full_body,
+        }
+    };
+    let mut non_rec = make_giant_mutual();
+    coalesce_disjoint_locals_decl(&mut non_rec, false);
+    let non_rec_count = match &non_rec {
+        Stmt::FunctionDecl { body, .. } => match &body[0] {
+            Stmt::Lets(decls) => decls.len(),
+            _ => panic!("expected Lets"),
+        },
+        _ => panic!("expected FunctionDecl"),
+    };
+    assert_eq!(non_rec_count, 230);
+
+    let mut mutual = make_giant_mutual();
+    coalesce_disjoint_locals_decl(&mut mutual, true);
+    let mutual_count = match &mutual {
+        Stmt::FunctionDecl { body, .. } => match &body[0] {
+            Stmt::Lets(decls) => decls.len(),
+            _ => panic!("expected Lets"),
+        },
+        _ => panic!("expected FunctionDecl"),
+    };
+    assert!(
+        mutual_count <= 2,
+        "expected 230 disjoint locals in mutually-recursive fn to coalesce to <= 2 slots (got {mutual_count})"
+    );
 }
 
 struct ToInt32DiamondSpec<'a> {
