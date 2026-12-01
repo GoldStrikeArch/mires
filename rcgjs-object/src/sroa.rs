@@ -105,18 +105,22 @@ pub fn optimize_jir_for_speed(
     for _ in 0..8 {
         let capture_snapshot = best.is_none();
         let mut snapshot: Option<Stmt> = None;
+        let pod_changed = scalarize_pod_init_slots_in_place(
+            &mut rewritten,
+            capture_snapshot.then_some(&mut snapshot),
+        );
         let alias_changed = forward_stable_aliases_in_place(
             &mut rewritten,
             target,
             str_repr,
-            capture_snapshot.then_some(&mut snapshot),
+            (capture_snapshot && snapshot.is_none()).then_some(&mut snapshot),
         );
         let split_changed = split_locals_in_place(
             &mut rewritten,
             true,
             (capture_snapshot && snapshot.is_none()).then_some(&mut snapshot),
         );
-        if !alias_changed && !split_changed {
+        if !pod_changed && !alias_changed && !split_changed {
             break;
         }
         let sc = *start_cost.get_or_insert_with(|| {
@@ -145,10 +149,12 @@ pub fn optimize_jir_for_speed(
             *best_cost = next_cost;
         }
     }
-    match best {
+    let mut result = match best {
         Some((decl, _)) => decl,
         None => rewritten,
-    }
+    };
+    sink_boxed_array_inits_in_place(&mut result);
+    result
 }
 
 /// Runs the finished-AST rewrite for a JIR-lowered declaration using default release printing
@@ -2452,6 +2458,1165 @@ fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> 
     }
 }
 
+// -------------------------------------------------------------------------------------------
+// `pod_init_slot` Copy-struct swap scalarization
+// -------------------------------------------------------------------------------------------
+
+fn is_single_slot_array_init(expr: &Expr) -> bool {
+    match expr {
+        Expr::Array(elems) => elems.is_empty() || matches!(elems.as_slice(), [Expr::Undefined]),
+        Expr::New(callee, args) => {
+            matches!(callee.as_ref(), Expr::Ident(name) if name == "Array")
+                && matches!(args.as_slice(), [Expr::Num(n)] if *n == 1.0)
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_literal_dag(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined => true,
+        Expr::Array(items) => items.iter().all(is_pure_literal_dag),
+        Expr::Object(entries) => entries.iter().all(|(_, v)| is_pure_literal_dag(v)),
+        _ => false,
+    }
+}
+
+/// Matches `__rt.pod_init_slot({ $b: arr, $o: 0 }, <pure_dag>)` and returns `arr`.
+fn match_pod_init_slot_call(expr: &Expr) -> Option<&str> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    let Expr::Member(ns, method) = callee.as_ref() else {
+        return None;
+    };
+    if method != "pod_init_slot" || !matches!(ns.as_ref(), Expr::Ident(rt) if rt == "__rt") {
+        return None;
+    }
+    let [slot_arg, dag_arg] = args.as_slice() else {
+        return None;
+    };
+    if !is_pure_literal_dag(dag_arg) {
+        return None;
+    }
+    let Expr::Object(entries) = slot_arg else {
+        return None;
+    };
+    if entries.len() != 2 {
+        return None;
+    }
+    let mut arr_name = None;
+    let mut zero_off = false;
+    for (key, val) in entries {
+        if key == crate::ptr::BUF {
+            if let Expr::Ident(name) = val {
+                arr_name = Some(name.as_str());
+            }
+        } else if key == crate::ptr::OFF && matches!(val, Expr::Num(n) if *n == 0.0) {
+            zero_off = true;
+        }
+    }
+    if zero_off { arr_name } else { None }
+}
+
+/// Matches `p.$b[p.$o]` and returns `p`.
+fn match_slot_deref(expr: &Expr) -> Option<&str> {
+    let Expr::Index(obj, idx) = expr else {
+        return None;
+    };
+    let (Expr::Member(b_root, b_prop), Expr::Member(o_root, o_prop)) =
+        (obj.as_ref(), idx.as_ref())
+    else {
+        return None;
+    };
+    if b_prop != crate::ptr::BUF || o_prop != crate::ptr::OFF {
+        return None;
+    }
+    match (b_root.as_ref(), o_root.as_ref()) {
+        (Expr::Ident(a), Expr::Ident(b)) if a == b => Some(a.as_str()),
+        _ => None,
+    }
+}
+
+/// Matches `arr[0]` and returns `arr`.
+fn match_index_zero(expr: &Expr) -> Option<&str> {
+    let Expr::Index(obj, idx) = expr else {
+        return None;
+    };
+    if !matches!(idx.as_ref(), Expr::Num(n) if *n == 0.0) {
+        return None;
+    }
+    match obj.as_ref() {
+        Expr::Ident(name) => Some(name.as_str()),
+        _ => None,
+    }
+}
+
+fn is_definitely_defined(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Object(_)
+            | Expr::Array(_)
+            | Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null
+            | Expr::New(..)
+    )
+}
+
+fn is_slot_expr_for(expr: &Expr, arr: &str, wrappers: &BTreeMap<String, String>) -> bool {
+    if match_index_zero(expr) == Some(arr) {
+        return true;
+    }
+    match_slot_deref(expr).is_some_and(|p| wrappers.get(p).map(String::as_str) == Some(arr))
+}
+
+fn expr_mentions_slot_family(expr: &Expr, arr: &str, wrappers: &BTreeMap<String, String>) -> bool {
+    struct Finder<'a> {
+        arr: &'a str,
+        wrappers: &'a BTreeMap<String, String>,
+        found: bool,
+    }
+    impl Visit for Finder<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Ident(n) = expr {
+                if n == self.arr || self.wrappers.get(n).map(String::as_str) == Some(self.arr) {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_expr(self, expr);
+        }
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.found {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut f = Finder {
+        arr,
+        wrappers,
+        found: false,
+    };
+    f.visit_expr(expr);
+    f.found
+}
+
+fn stmt_mentions_slot_family(stmt: &Stmt, arr: &str, wrappers: &BTreeMap<String, String>) -> bool {
+    struct Finder<'a> {
+        arr: &'a str,
+        wrappers: &'a BTreeMap<String, String>,
+        found: bool,
+    }
+    impl Visit for Finder<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Ident(n) = expr {
+                if n == self.arr || self.wrappers.get(n).map(String::as_str) == Some(self.arr) {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_expr(self, expr);
+        }
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.found {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut f = Finder {
+        arr,
+        wrappers,
+        found: false,
+    };
+    f.visit_stmt(stmt);
+    f.found
+}
+
+/// Checks whether a straight-line suffix `tail` unconditionally overwrites `arr` (`arr[0] = rhs` or
+/// `p.$b[p.$o] = rhs` with `rhs` not mentioning `arr` or its wrappers) before any read of `arr` or
+/// any control-flow statement.
+fn overwritten_before_read(
+    tail: &[Stmt],
+    arr: &str,
+    wrappers: &BTreeMap<String, String>,
+) -> bool {
+    for stmt in tail {
+        match stmt {
+            Stmt::Comment(_) | Stmt::Loc(_) => continue,
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                if let Expr::Ident(p) = lhs.as_ref() {
+                    if wrappers.get(p).map(String::as_str) == Some(arr)
+                        && match_pod_init_slot_call(rhs) == Some(arr)
+                    {
+                        continue;
+                    }
+                }
+                if is_slot_expr_for(lhs, arr, wrappers) {
+                    return !expr_mentions_slot_family(rhs, arr, wrappers);
+                }
+                if stmt_mentions_slot_family(stmt, arr, wrappers) {
+                    return false;
+                }
+            }
+            Stmt::ExprStmt(_) => {
+                if stmt_mentions_slot_family(stmt, arr, wrappers) {
+                    return false;
+                }
+            }
+            Stmt::Let(_, Some(init)) | Stmt::Const(_, init) => {
+                if expr_mentions_slot_family(init, arr, wrappers) {
+                    return false;
+                }
+            }
+            Stmt::Let(_, None) => {}
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    if let Some(init) = init {
+                        if expr_mentions_slot_family(init, arr, wrappers) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Verifies every `pod_init_slot` call on surviving candidate arrays is provably a no-op because
+/// the slot is either already definitely non-`undefined` or unconditionally overwritten before any
+/// read in the same straight-line block. Marks any candidate that fails verification in `bad`.
+fn verify_pod_inits_in_stmts(
+    stmts: &[Stmt],
+    candidates: &BTreeSet<String>,
+    wrappers: &BTreeMap<String, String>,
+    bad: &mut BTreeSet<String>,
+) {
+    let mut defined: BTreeSet<String> = BTreeSet::new();
+    for (idx, stmt) in stmts.iter().enumerate() {
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                if let Expr::Ident(p) = lhs.as_ref() {
+                    if let Some(arr) = wrappers.get(p) {
+                        if candidates.contains(arr)
+                            && !bad.contains(arr)
+                            && match_pod_init_slot_call(rhs) == Some(arr.as_str())
+                        {
+                            if !defined.contains(arr)
+                                && !overwritten_before_read(&stmts[idx + 1..], arr, wrappers)
+                            {
+                                bad.insert(arr.clone());
+                            }
+                            continue;
+                        }
+                    }
+                }
+                for arr in candidates {
+                    if bad.contains(arr) {
+                        continue;
+                    }
+                    if is_slot_expr_for(lhs, arr, wrappers) {
+                        if is_definitely_defined(rhs) {
+                            defined.insert(arr.clone());
+                        } else {
+                            defined.remove(arr);
+                        }
+                    }
+                }
+            }
+            Stmt::If(_, then_b, else_b) => {
+                verify_pod_inits_in_stmts(then_b, candidates, wrappers, bad);
+                if let Some(eb) = else_b {
+                    verify_pod_inits_in_stmts(eb, candidates, wrappers, bad);
+                }
+                defined.retain(|arr| {
+                    !then_b
+                        .iter()
+                        .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
+                        && !else_b.as_ref().is_some_and(|eb| {
+                            eb.iter()
+                                .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
+                        })
+                });
+            }
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    verify_pod_inits_in_stmts(&c.body, candidates, wrappers, bad);
+                }
+                defined.retain(|arr| {
+                    !cases.iter().any(|c| {
+                        c.body
+                            .iter()
+                            .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
+                    })
+                });
+            }
+            Stmt::While(_, body) | Stmt::LoopForever(_, body) => {
+                verify_pod_inits_in_stmts(body, candidates, wrappers, bad);
+                defined.retain(|arr| {
+                    !body
+                        .iter()
+                        .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
+                });
+            }
+            Stmt::Block(inner) => {
+                verify_pod_inits_in_stmts(inner, candidates, wrappers, bad);
+                defined.retain(|arr| {
+                    !inner
+                        .iter()
+                        .any(|s| stmt_mentions_slot_family(s, arr, wrappers))
+                });
+            }
+            Stmt::Labeled(_, inner) => {
+                verify_pod_inits_in_stmts(
+                    std::slice::from_ref(inner.as_ref()),
+                    candidates,
+                    wrappers,
+                    bad,
+                );
+                defined.retain(|arr| !stmt_mentions_slot_family(inner, arr, wrappers));
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                verify_pod_inits_in_stmts(body, candidates, wrappers, bad);
+                verify_pod_inits_in_stmts(handler, candidates, wrappers, bad);
+                defined.clear();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Scalarizes non-escaping 1-element local slot arrays (`let bg = []` / `[void 0]` / `new Array(1)`)
+/// whose only uses are `bg[0]` and `tmp = __rt.pod_init_slot({$b: bg, $o: 0}, dag)` where `tmp` is
+/// only used as `tmp.$b[tmp.$o]` and every `pod_init_slot`'s zero-initialization is unobservable.
+///
+/// This eliminates all temporary slot/DAG/struct allocations in Copy-struct `slice::swap` loops
+struct PodSlotScan<'a> {
+    arrs: &'a BTreeSet<String>,
+    wrappers: &'a BTreeSet<String>,
+    bad_arrs: BTreeSet<String>,
+    bad_wrappers: BTreeSet<String>,
+    wrapper_target: BTreeMap<String, String>,
+    has_pod_init: BTreeSet<String>,
+    in_closure: bool,
+    top_level: bool,
+    saw_raw: bool,
+}
+
+impl PodSlotScan<'_> {
+    fn mark_bad(&mut self, n: &str) {
+        if self.arrs.contains(n) {
+            self.bad_arrs.insert(n.to_owned());
+        }
+        if self.wrappers.contains(n) {
+            self.bad_wrappers.insert(n.to_owned());
+        }
+    }
+}
+
+impl Visit for PodSlotScan<'_> {
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Raw(_) => {
+                self.saw_raw = true;
+            }
+            Stmt::Let(n, init) => {
+                if !self.top_level {
+                    self.mark_bad(n);
+                }
+                if let Some(init) = init {
+                    if !(self.top_level && self.arrs.contains(n)) {
+                        self.visit_expr(init);
+                    }
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if !self.top_level {
+                        self.mark_bad(n);
+                    }
+                    if let Some(init) = init {
+                        if !(self.top_level && self.arrs.contains(n)) {
+                            self.visit_expr(init);
+                        }
+                    }
+                }
+            }
+            Stmt::Const(n, init) => {
+                self.mark_bad(n);
+                self.visit_expr(init);
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                self.mark_bad(name);
+                for p in params {
+                    self.mark_bad(p);
+                }
+                let (prev_cl, prev_top) = (self.in_closure, self.top_level);
+                self.in_closure = true;
+                self.top_level = false;
+                self.visit_stmts(body);
+                self.in_closure = prev_cl;
+                self.top_level = prev_top;
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if !self.in_closure => {
+                if let (Expr::Ident(p), Some(arr)) = (lhs.as_ref(), match_pod_init_slot_call(rhs)) {
+                    if self.wrappers.contains(p) && self.arrs.contains(arr) {
+                        match self.wrapper_target.get(p) {
+                            None => {
+                                self.wrapper_target.insert(p.clone(), arr.to_owned());
+                            }
+                            Some(prev) if prev == arr => {}
+                            Some(prev) => {
+                                let prev = prev.clone();
+                                self.bad_wrappers.insert(p.clone());
+                                self.bad_arrs.insert(prev);
+                                self.bad_arrs.insert(arr.to_owned());
+                            }
+                        }
+                        self.has_pod_init.insert(arr.to_owned());
+                        return;
+                    }
+                }
+                let prev_top = self.top_level;
+                self.top_level = false;
+                self.visit_expr(lhs);
+                self.visit_expr(rhs);
+                self.top_level = prev_top;
+            }
+            _ => {
+                let prev_top = self.top_level;
+                self.top_level = false;
+                walk_stmt(self, stmt);
+                self.top_level = prev_top;
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Raw(_) => {
+                self.saw_raw = true;
+            }
+            Expr::Ident(n) => {
+                self.mark_bad(n);
+            }
+            Expr::Index(..) if !self.in_closure => {
+                if let Some(arr) = match_index_zero(expr) {
+                    if self.arrs.contains(arr) {
+                        return;
+                    }
+                }
+                if let Some(p) = match_slot_deref(expr) {
+                    if self.wrappers.contains(p) {
+                        return;
+                    }
+                }
+                walk_expr(self, expr);
+            }
+            Expr::Arrow(params, _) => {
+                for p in params {
+                    self.mark_bad(p);
+                }
+                let (prev_cl, prev_top) = (self.in_closure, self.top_level);
+                self.in_closure = true;
+                self.top_level = false;
+                walk_expr(self, expr);
+                self.in_closure = prev_cl;
+                self.top_level = prev_top;
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+struct PodSlotRewriter<'a> {
+    arr_to_scalar: &'a BTreeMap<String, String>,
+    wrappers: &'a BTreeMap<String, String>,
+}
+
+impl PodSlotRewriter<'_> {
+    fn rewrite_block(&mut self, stmts: &mut Vec<Stmt>) {
+        let mut out = Vec::with_capacity(stmts.len());
+        let old = std::mem::take(stmts);
+        for (idx, mut stmt) in old.iter().cloned().enumerate() {
+            if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &stmt {
+                if let Expr::Ident(p) = lhs.as_ref() {
+                    if let Some(arr) = self.wrappers.get(p) {
+                        if match_pod_init_slot_call(rhs) == Some(arr.as_str()) {
+                            continue;
+                        }
+                    }
+                }
+                if matches!(rhs.as_ref(), Expr::Undefined) {
+                    if let Some(arr) = match_index_zero(lhs) {
+                        if self.arr_to_scalar.contains_key(arr)
+                            && overwritten_before_read(&old[idx + 1..], arr, self.wrappers)
+                        {
+                            continue;
+                        }
+                    }
+                }
+            }
+            self.visit_stmt_mut(&mut stmt);
+            out.push(stmt);
+        }
+        *stmts = out;
+    }
+}
+
+impl VisitMut for PodSlotRewriter<'_> {
+    fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
+        self.rewrite_block(stmts);
+    }
+
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::Let(n, init) => {
+                if let Some(scalar) = self.arr_to_scalar.get(n) {
+                    *n = scalar.clone();
+                    *init = None;
+                    return;
+                }
+                walk_stmt_mut(self, stmt);
+            }
+            Stmt::Lets(decls) => {
+                let mut out = Vec::with_capacity(decls.len());
+                for (n, init) in std::mem::take(decls) {
+                    if let Some(scalar) = self.arr_to_scalar.get(&n) {
+                        out.push((scalar.clone(), None));
+                    } else if self.wrappers.contains_key(&n) {
+                        continue;
+                    } else {
+                        let init = init.map(|mut e| {
+                            self.visit_expr_mut(&mut e);
+                            e
+                        });
+                        out.push((n, init));
+                    }
+                }
+                *decls = out;
+            }
+            _ => walk_stmt_mut(self, stmt),
+        }
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        if let Some(arr) = match_index_zero(expr) {
+            if let Some(scalar) = self.arr_to_scalar.get(arr) {
+                *expr = jsast::id(scalar.clone());
+                return;
+            }
+        }
+        if let Some(p) = match_slot_deref(expr) {
+            if let Some(arr) = self.wrappers.get(p) {
+                if let Some(scalar) = self.arr_to_scalar.get(arr) {
+                    *expr = jsast::id(scalar.clone());
+                    return;
+                }
+            }
+        }
+        walk_expr_mut(self, expr);
+    }
+}
+
+/// (e.g. `d3-hierarchy` Fisher-Yates shuffle) and exposes the resulting scalar `bg$0` to subsequent
+/// `split_locals` rounds.
+fn scalarize_pod_init_slots_in_place(
+    decl: &mut Stmt,
+    snapshot: Option<&mut Option<Stmt>>,
+) -> bool {
+    let Stmt::FunctionDecl { name, params, body } = decl else {
+        return false;
+    };
+    let try_opaque = collect_try_catch_opaque(body);
+    let mut candidate_arrs: BTreeSet<String> = BTreeSet::new();
+    let mut candidate_wrappers: BTreeSet<String> = BTreeSet::new();
+    for stmt in body.iter() {
+        match stmt {
+            Stmt::Let(n, Some(init))
+                if !params.contains(n)
+                    && !try_opaque.contains(n)
+                    && is_single_slot_array_init(init) =>
+            {
+                candidate_arrs.insert(n.clone());
+            }
+            Stmt::Let(n, None) if !params.contains(n) && !try_opaque.contains(n) => {
+                candidate_wrappers.insert(n.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if params.contains(n) || try_opaque.contains(n) {
+                        continue;
+                    }
+                    match init {
+                        Some(init) if is_single_slot_array_init(init) => {
+                            candidate_arrs.insert(n.clone());
+                        }
+                        None => {
+                            candidate_wrappers.insert(n.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if candidate_arrs.is_empty() || candidate_wrappers.is_empty() {
+        return false;
+    }
+
+    let mut scan = PodSlotScan {
+        arrs: &candidate_arrs,
+        wrappers: &candidate_wrappers,
+        bad_arrs: BTreeSet::new(),
+        bad_wrappers: BTreeSet::new(),
+        wrapper_target: BTreeMap::new(),
+        has_pod_init: BTreeSet::new(),
+        in_closure: false,
+        top_level: true,
+        saw_raw: false,
+    };
+    scan.visit_stmts(body);
+    if scan.saw_raw {
+        return false;
+    }
+    for (p, arr) in &scan.wrapper_target {
+        if scan.bad_wrappers.contains(p) {
+            scan.bad_arrs.insert(arr.clone());
+        }
+    }
+    let mut surviving: BTreeSet<String> = scan
+        .has_pod_init
+        .into_iter()
+        .filter(|arr| !scan.bad_arrs.contains(arr))
+        .collect();
+    if surviving.is_empty() {
+        return false;
+    }
+
+    let mut init_bad = BTreeSet::new();
+    verify_pod_inits_in_stmts(body, &surviving, &scan.wrapper_target, &mut init_bad);
+    surviving.retain(|arr| !init_bad.contains(arr));
+    if surviving.is_empty() {
+        return false;
+    }
+
+    if let Some(slot) = snapshot {
+        if slot.is_none() {
+            *slot = Some(Stmt::FunctionDecl {
+                name: name.clone(),
+                params: params.clone(),
+                body: body.clone(),
+            });
+        }
+    }
+
+    let mut allocated = identifiers(body);
+    allocated.extend(params.iter().cloned());
+    let mut arr_to_scalar: BTreeMap<String, String> = BTreeMap::new();
+    for arr in &surviving {
+        let mut scalar = format!("{arr}$0");
+        while allocated.contains(&scalar) {
+            scalar.push('$');
+        }
+        allocated.insert(scalar.clone());
+        arr_to_scalar.insert(arr.clone(), scalar);
+    }
+    let active_wrappers: BTreeMap<String, String> = scan
+        .wrapper_target
+        .into_iter()
+        .filter(|(_, arr)| surviving.contains(arr))
+        .collect();
+
+    PodSlotRewriter {
+        arr_to_scalar: &arr_to_scalar,
+        wrappers: &active_wrappers,
+    }
+    .rewrite_block(body);
+    true
+}
+
+// -------------------------------------------------------------------------------------------
+// Cold-panic / branch-local boxed-cell (`let x = [];`) allocation sinking
+// -------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum BlockStep {
+    IfThen(usize),
+    IfElse(usize),
+    SwitchCase(usize, usize),
+    Block(usize),
+    LabeledBlock(usize),
+    WhileBody(usize),
+    LoopBody(usize),
+}
+
+fn stmt_mentions_ident(stmt: &Stmt, target: &str) -> bool {
+    struct Finder<'a> {
+        target: &'a str,
+        found: bool,
+    }
+    impl Visit for Finder<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Ident(n) = expr {
+                if n == self.target {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_expr(self, expr);
+        }
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.found {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut f = Finder {
+        target,
+        found: false,
+    };
+    f.visit_stmt(stmt);
+    f.found
+}
+
+/// Whether executing `stmts` unconditionally diverges (`throw` or `return`) with no fallthrough,
+/// `break`, or `continue`.
+fn block_always_diverges(stmts: &[Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Stmt::Throw(_) | Stmt::Return(_) => return true,
+            Stmt::Break(_) | Stmt::Continue(_) => return false,
+            Stmt::If(_, then_b, Some(else_b)) => {
+                if block_always_diverges(then_b) && block_always_diverges(else_b) {
+                    return true;
+                }
+            }
+            Stmt::Block(inner) if block_always_diverges(inner) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+type EnclosingBlockResult = ((Vec<BlockStep>, usize, bool), Option<(Vec<BlockStep>, usize)>);
+
+/// Finds the deepest enclosing `Vec<Stmt>` path containing every non-declaration mention of `var`.
+/// Returns `((deepest_path, first_use_idx, crossed_loop), pre_loop_fallback)`.
+fn find_deepest_enclosing_block(
+    stmts: &[Stmt],
+    var: &str,
+    skip_top_decls: bool,
+) -> Option<EnclosingBlockResult> {
+    let mut path = Vec::new();
+    let mut cur = stmts;
+    let mut crossed_loop = false;
+    let mut pre_loop: Option<(Vec<BlockStep>, usize)> = None;
+    let mut top = skip_top_decls;
+    loop {
+        let mut hit_indices = Vec::new();
+        for (idx, stmt) in cur.iter().enumerate() {
+            if top && matches!(stmt, Stmt::Let(_, _) | Stmt::Lets(_)) {
+                let mut other_mention = false;
+                match stmt {
+                    Stmt::Let(n, Some(init)) if n != var => {
+                        other_mention = mentions(init, var);
+                    }
+                    Stmt::Lets(decls) => {
+                        for (n, init) in decls {
+                            if n != var {
+                                if let Some(init) = init {
+                                    if mentions(init, var) {
+                                        other_mention = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if other_mention {
+                    hit_indices.push(idx);
+                }
+                continue;
+            }
+            if stmt_mentions_ident(stmt, var) {
+                hit_indices.push(idx);
+            }
+        }
+        top = false;
+        let &first_idx = hit_indices.first()?;
+        if hit_indices.len() > 1 {
+            return Some(((path, first_idx, crossed_loop), pre_loop));
+        }
+        match &cur[first_idx] {
+            Stmt::If(test, then_b, else_b) if !mentions(test, var) => {
+                let in_then = then_b.iter().any(|s| stmt_mentions_ident(s, var));
+                let in_else = else_b
+                    .as_ref()
+                    .is_some_and(|eb| eb.iter().any(|s| stmt_mentions_ident(s, var)));
+                if in_then && !in_else {
+                    path.push(BlockStep::IfThen(first_idx));
+                    cur = then_b;
+                    continue;
+                }
+                if in_else && !in_then {
+                    if let Some(eb) = else_b {
+                        path.push(BlockStep::IfElse(first_idx));
+                        cur = eb;
+                        continue;
+                    }
+                }
+                return Some(((path, first_idx, crossed_loop), pre_loop));
+            }
+            Stmt::Switch(disc, cases)
+                if !mentions(disc, var)
+                    && cases
+                        .iter()
+                        .all(|c| c.tests.iter().all(|t| !mentions(t, var))) =>
+            {
+                let matching: Vec<usize> = cases
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.body.iter().any(|s| stmt_mentions_ident(s, var)))
+                    .map(|(ci, _)| ci)
+                    .collect();
+                if let [ci] = matching.as_slice() {
+                    path.push(BlockStep::SwitchCase(first_idx, *ci));
+                    cur = &cases[*ci].body;
+                    continue;
+                }
+                return Some(((path, first_idx, crossed_loop), pre_loop));
+            }
+            Stmt::Block(inner) => {
+                path.push(BlockStep::Block(first_idx));
+                cur = inner;
+            }
+            Stmt::Labeled(_, inner) if matches!(inner.as_ref(), Stmt::Block(_)) => {
+                if let Stmt::Block(block) = inner.as_ref() {
+                    path.push(BlockStep::LabeledBlock(first_idx));
+                    cur = block;
+                    continue;
+                }
+                return Some(((path, first_idx, crossed_loop), pre_loop));
+            }
+            Stmt::While(test, body) if !mentions(test, var) => {
+                if !crossed_loop && !path.is_empty() {
+                    pre_loop = Some((path.clone(), first_idx));
+                }
+                path.push(BlockStep::WhileBody(first_idx));
+                cur = body;
+                crossed_loop = true;
+            }
+            Stmt::LoopForever(_, body) => {
+                if !crossed_loop && !path.is_empty() {
+                    pre_loop = Some((path.clone(), first_idx));
+                }
+                path.push(BlockStep::LoopBody(first_idx));
+                cur = body;
+                crossed_loop = true;
+            }
+            _ => return Some(((path, first_idx, crossed_loop), pre_loop)),
+        }
+    }
+}
+
+fn block_at_path_mut<'a>(root: &'a mut Vec<Stmt>, path: &[BlockStep]) -> Option<&'a mut Vec<Stmt>> {
+    let mut cur = root;
+    for step in path {
+        match *step {
+            BlockStep::IfThen(idx) => {
+                let Stmt::If(_, then_b, _) = cur.get_mut(idx)? else {
+                    return None;
+                };
+                cur = then_b;
+            }
+            BlockStep::IfElse(idx) => {
+                let Stmt::If(_, _, Some(else_b)) = cur.get_mut(idx)? else {
+                    return None;
+                };
+                cur = else_b;
+            }
+            BlockStep::SwitchCase(idx, ci) => {
+                let Stmt::Switch(_, cases) = cur.get_mut(idx)? else {
+                    return None;
+                };
+                cur = &mut cases.get_mut(ci)?.body;
+            }
+            BlockStep::Block(idx) => {
+                let Stmt::Block(inner) = cur.get_mut(idx)? else {
+                    return None;
+                };
+                cur = inner;
+            }
+            BlockStep::LabeledBlock(idx) => {
+                let Stmt::Labeled(_, inner) = cur.get_mut(idx)? else {
+                    return None;
+                };
+                let Stmt::Block(block) = inner.as_mut() else {
+                    return None;
+                };
+                cur = block;
+            }
+            BlockStep::WhileBody(idx) => {
+                let Stmt::While(_, body) = cur.get_mut(idx)? else {
+                    return None;
+                };
+                cur = body;
+            }
+            BlockStep::LoopBody(idx) => {
+                let Stmt::LoopForever(_, body) = cur.get_mut(idx)? else {
+                    return None;
+                };
+                cur = body;
+            }
+        }
+    }
+    Some(cur)
+}
+
+/// Sinks prelude `let x = [];` boxed-cell allocations into the deepest branch/switch-case or cold
+/// diverging panic block (even inside a loop when the target block unconditionally diverges),
+/// folds `x = []; x[0] = v;` -> `x = [v];`, and strips `= []` from unused boxed cells.
+fn sink_boxed_array_inits_in_place(decl: &mut Stmt) -> bool {
+    let Stmt::FunctionDecl { params, body, .. } = decl else {
+        return false;
+    };
+    let try_opaque = collect_try_catch_opaque(body);
+    let mut candidates: Vec<String> = Vec::new();
+    for stmt in body.iter() {
+        match stmt {
+            Stmt::Let(n, Some(Expr::Array(elems)))
+                if elems.is_empty() && !params.contains(n) && !try_opaque.contains(n) =>
+            {
+                candidates.push(n.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if matches!(init, Some(Expr::Array(elems)) if elems.is_empty())
+                        && !params.contains(n)
+                        && !try_opaque.contains(n)
+                    {
+                        candidates.push(n.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let cand_set: BTreeSet<String> = candidates.iter().cloned().collect();
+
+    struct SafetyScan<'a> {
+        cands: &'a BTreeSet<String>,
+        bad: BTreeSet<String>,
+        in_closure: bool,
+        top_level: bool,
+        saw_raw: bool,
+    }
+    impl Visit for SafetyScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Raw(_) => self.saw_raw = true,
+                Stmt::Let(n, init) => {
+                    if !self.top_level && self.cands.contains(n) {
+                        self.bad.insert(n.clone());
+                    }
+                    if let Some(init) = init {
+                        if !(self.top_level && self.cands.contains(n)) {
+                            self.visit_expr(init);
+                        }
+                    }
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if !self.top_level && self.cands.contains(n) {
+                            self.bad.insert(n.clone());
+                        }
+                        if let Some(init) = init {
+                            if !(self.top_level && self.cands.contains(n)) {
+                                self.visit_expr(init);
+                            }
+                        }
+                    }
+                }
+                Stmt::Const(n, init) => {
+                    if self.cands.contains(n) {
+                        self.bad.insert(n.clone());
+                    }
+                    self.visit_expr(init);
+                }
+                Stmt::FunctionDecl { name, params, body } => {
+                    if self.cands.contains(name) {
+                        self.bad.insert(name.clone());
+                    }
+                    for p in params {
+                        if self.cands.contains(p) {
+                            self.bad.insert(p.clone());
+                        }
+                    }
+                    let (pc, pt) = (self.in_closure, self.top_level);
+                    self.in_closure = true;
+                    self.top_level = false;
+                    self.visit_stmts(body);
+                    self.in_closure = pc;
+                    self.top_level = pt;
+                }
+                _ => {
+                    let pt = self.top_level;
+                    self.top_level = false;
+                    walk_stmt(self, stmt);
+                    self.top_level = pt;
+                }
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Raw(_) => self.saw_raw = true,
+                Expr::Ident(n) if self.in_closure && self.cands.contains(n) => {
+                    self.bad.insert(n.clone());
+                }
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let Expr::Ident(n) = lhs.as_ref() {
+                        if self.cands.contains(n) {
+                            self.bad.insert(n.clone());
+                        }
+                    }
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::Arrow(params, _) => {
+                    for p in params {
+                        if self.cands.contains(p) {
+                            self.bad.insert(p.clone());
+                        }
+                    }
+                    let (pc, pt) = (self.in_closure, self.top_level);
+                    self.in_closure = true;
+                    self.top_level = false;
+                    walk_expr(self, expr);
+                    self.in_closure = pc;
+                    self.top_level = pt;
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+
+    let mut scan = SafetyScan {
+        cands: &cand_set,
+        bad: BTreeSet::new(),
+        in_closure: false,
+        top_level: true,
+        saw_raw: false,
+    };
+    scan.visit_stmts(body);
+    if scan.saw_raw {
+        return false;
+    }
+
+    let mut stripped_prelude: BTreeSet<String> = BTreeSet::new();
+    let mut changed = false;
+    for var in candidates {
+        if scan.bad.contains(&var) {
+            continue;
+        }
+        match find_deepest_enclosing_block(body, &var, true) {
+            None => {
+                // Zero non-declaration mentions: drop dead `= []` initializer.
+                stripped_prelude.insert(var);
+                changed = true;
+            }
+            Some(((path, first_idx, crossed_loop), pre_loop)) => {
+                let (sink_path, sink_idx) = if crossed_loop {
+                    let diverges = block_at_path_mut(body, &path)
+                        .is_some_and(|target| block_always_diverges(&target[first_idx..]));
+                    if diverges {
+                        (path, first_idx)
+                    } else if let Some((pl_path, pl_idx)) = pre_loop {
+                        (pl_path, pl_idx)
+                    } else {
+                        continue;
+                    }
+                } else {
+                    if path.is_empty() {
+                        continue;
+                    }
+                    (path, first_idx)
+                };
+                let Some(target) = block_at_path_mut(body, &sink_path) else {
+                    continue;
+                };
+                let folded_first = matches!(
+                    target.get(sink_idx),
+                    Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs)))
+                        if match_index_zero(lhs) == Some(var.as_str()) && !mentions(rhs, &var)
+                );
+                if folded_first {
+                    if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = target.get_mut(sink_idx) {
+                        let val = std::mem::replace(rhs.as_mut(), Expr::Undefined);
+                        **lhs = jsast::id(var.clone());
+                        **rhs = jsast::array(vec![val]);
+                    }
+                } else {
+                    target.insert(
+                        sink_idx,
+                        jsast::assign_stmt(jsast::id(var.clone()), jsast::array(Vec::new())),
+                    );
+                }
+                stripped_prelude.insert(var);
+                changed = true;
+            }
+        }
+    }
+
+    if !stripped_prelude.is_empty() {
+        for stmt in body.iter_mut() {
+            match stmt {
+                Stmt::Let(n, init) if stripped_prelude.contains(n) => {
+                    *init = None;
+                }
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls.iter_mut() {
+                        if stripped_prelude.contains(n) {
+                            *init = None;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3965,6 +5130,232 @@ mod tests {
         assert!(
             printed.contains("__rt.ptr_eq(p, q)"),
             "distinct-buffer ptr_eq must keep __rt.ptr_eq call: {printed}"
+        );
+    }
+
+    #[test]
+    fn scalarizes_pod_init_slot_copy_struct_slice_swap() {
+        let dag = || {
+            jsast::array(vec![
+                jsast::num(0.0),
+                jsast::array(vec![
+                    jsast::string("s"),
+                    jsast::array(vec![]),
+                    jsast::array(vec![
+                        jsast::num(0.0),
+                        jsast::string("x"),
+                        jsast::num(0.0),
+                        jsast::num(1.0),
+                    ]),
+                    jsast::array(vec![
+                        jsast::num(1.0),
+                        jsast::string("y"),
+                        jsast::num(0.0),
+                        jsast::num(1.0),
+                    ]),
+                    jsast::array(vec![
+                        jsast::num(2.0),
+                        jsast::string("r"),
+                        jsast::num(0.0),
+                        jsast::num(1.0),
+                    ]),
+                ]),
+            ])
+        };
+        let slot_of = |name: &str| {
+            jsast::index(
+                jsast::member(jsast::id(name), crate::ptr::BUF),
+                jsast::member(jsast::id(name), crate::ptr::OFF),
+            )
+        };
+        let circle_copy = |src: &str| {
+            jsast::object(vec![
+                ("x".to_owned(), jsast::member(jsast::id(src), "x")),
+                ("y".to_owned(), jsast::member(jsast::id(src), "y")),
+                ("r".to_owned(), jsast::member(jsast::id(src), "r")),
+            ])
+        };
+        let bg_slot = || {
+            jsast::object(vec![
+                (crate::ptr::BUF.to_owned(), jsast::id("bg")),
+                (crate::ptr::OFF.to_owned(), jsast::num(0.0)),
+            ])
+        };
+        let func = Stmt::FunctionDecl {
+            name: "swap_circles".to_owned(),
+            params: vec!["C".to_owned(), "D".to_owned()],
+            body: vec![
+                Stmt::Lets(vec![
+                    ("bg".to_owned(), Some(jsast::array(vec![]))),
+                    ("bn".to_owned(), None),
+                    ("bo".to_owned(), None),
+                    ("Y".to_owned(), None),
+                    ("Z".to_owned(), None),
+                    ("T".to_owned(), None),
+                ]),
+                Stmt::LoopForever(
+                    None,
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::index(jsast::id("bg"), jsast::num(0.0)),
+                            Expr::Undefined,
+                        ),
+                        jsast::assign_stmt(
+                            jsast::id("bn"),
+                            jsast::rt_call("pod_init_slot", vec![bg_slot(), dag()]),
+                        ),
+                        jsast::assign_stmt(jsast::id("Y"), slot_of("C")),
+                        jsast::assign_stmt(slot_of("bn"), circle_copy("Y")),
+                        jsast::assign_stmt(jsast::id("Z"), slot_of("D")),
+                        jsast::assign_stmt(slot_of("C"), circle_copy("Z")),
+                        jsast::assign_stmt(
+                            jsast::id("bo"),
+                            jsast::rt_call("pod_init_slot", vec![bg_slot(), dag()]),
+                        ),
+                        jsast::assign_stmt(jsast::id("T"), slot_of("bo")),
+                        jsast::assign_stmt(slot_of("D"), circle_copy("T")),
+                        Stmt::Break(None),
+                    ],
+                ),
+            ],
+        };
+        let optimized = optimize_jir_for_speed(
+            func,
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+            true,
+        );
+        let printed = jsast::program_to_string(std::slice::from_ref(&optimized));
+        assert!(
+            !printed.contains("pod_init_slot"),
+            "swap pod_init_slot must be eliminated:\n{printed}"
+        );
+        assert!(
+            !printed.contains("bg = []"),
+            "temp array slot must be scalarized:\n{printed}"
+        );
+        assert!(
+            printed.contains("bg$0$x") && printed.contains("bg$0$y") && printed.contains("bg$0$r"),
+            "temp Copy struct must split into scalar lanes:\n{printed}"
+        );
+    }
+
+    #[test]
+    fn refuses_pod_init_slot_elision_when_read_before_write() {
+        let dag = jsast::array(vec![jsast::num(0.0)]);
+        let bg_slot = jsast::object(vec![
+            (crate::ptr::BUF.to_owned(), jsast::id("bg")),
+            (crate::ptr::OFF.to_owned(), jsast::num(0.0)),
+        ]);
+        let func = Stmt::FunctionDecl {
+            name: "read_uninit".to_owned(),
+            params: vec![],
+            body: vec![
+                Stmt::Lets(vec![
+                    ("bg".to_owned(), Some(jsast::array(vec![]))),
+                    ("bn".to_owned(), None),
+                ]),
+                jsast::assign_stmt(
+                    jsast::index(jsast::id("bg"), jsast::num(0.0)),
+                    Expr::Undefined,
+                ),
+                jsast::assign_stmt(
+                    jsast::id("bn"),
+                    jsast::rt_call("pod_init_slot", vec![bg_slot, dag]),
+                ),
+                // Mutating a field reads the zero-initialized object first — MUST keep pod_init_slot!
+                jsast::assign_stmt(
+                    jsast::member(
+                        jsast::index(
+                            jsast::member(jsast::id("bn"), crate::ptr::BUF),
+                            jsast::member(jsast::id("bn"), crate::ptr::OFF),
+                        ),
+                        "x",
+                    ),
+                    jsast::num(1.0),
+                ),
+            ],
+        };
+        let optimized = optimize_jir_for_speed(
+            func,
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+            true,
+        );
+        let printed = jsast::program_to_string(std::slice::from_ref(&optimized));
+        assert!(
+            printed.contains("pod_init_slot"),
+            "pod_init_slot whose zero-init value is read MUST be preserved:\n{printed}"
+        );
+    }
+
+    #[test]
+    fn sinks_cold_panic_boxed_arrays_and_keeps_loop_carried_boxes_hoisted() {
+        let func = Stmt::FunctionDecl {
+            name: "scan".to_owned(),
+            params: vec!["bad".to_owned(), "v".to_owned()],
+            body: vec![
+                Stmt::Lets(vec![
+                    ("cold".to_owned(), Some(jsast::array(vec![]))),
+                    ("dead".to_owned(), Some(jsast::array(vec![]))),
+                    ("hot".to_owned(), Some(jsast::array(vec![]))),
+                ]),
+                Stmt::LoopForever(
+                    None,
+                    vec![
+                        jsast::if_(
+                            jsast::id("bad"),
+                            vec![
+                                jsast::assign_stmt(
+                                    jsast::index(jsast::id("cold"), jsast::num(0.0)),
+                                    jsast::id("v"),
+                                ),
+                                jsast::expr_stmt(jsast::call(
+                                    jsast::id("panic_fmt"),
+                                    vec![jsast::id("cold")],
+                                )),
+                                Stmt::Throw(jsast::call(jsast::id("abort"), vec![])),
+                            ],
+                        ),
+                        jsast::if_(
+                            jsast::id("v"),
+                            vec![
+                                jsast::assign_stmt(
+                                    jsast::index(jsast::id("hot"), jsast::num(0.0)),
+                                    jsast::id("v"),
+                                ),
+                                jsast::expr_stmt(jsast::call(
+                                    jsast::id("use_box"),
+                                    vec![jsast::id("hot")],
+                                )),
+                            ],
+                        ),
+                        Stmt::Break(None),
+                    ],
+                ),
+            ],
+        };
+        let optimized = optimize_jir_for_speed(
+            func,
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+            true,
+        );
+        let printed = jsast::program_to_string(std::slice::from_ref(&optimized));
+        assert!(
+            !printed.contains("cold = []") && printed.contains("cold = [v]"),
+            "cold diverging panic box must sink and fold into cold = [v]:\n{printed}"
+        );
+        assert!(
+            !printed.contains("dead = []"),
+            "unused boxed slot must drop = []:\n{printed}"
+        );
+        assert!(
+            printed.contains("hot = []"),
+            "non-diverging loop-body box must remain hoisted out of loop:\n{printed}"
         );
     }
 }

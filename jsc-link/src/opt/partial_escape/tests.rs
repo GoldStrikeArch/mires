@@ -1365,6 +1365,335 @@ mod cell_demotion_tests {
             );
         }
     }
+
+    #[test]
+    fn sinks_cold_panic_cell_borrows_and_unboxes_hot_cell_idempotently() {
+        let mut interns = world();
+        let panic_sym = interns.intern_str("core$panicking$panic_fmt");
+        let table = &interns.types;
+        let sig = Signature {
+            arguments: vec![I32, I32],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+        let mut b = FuncBuilder::new(item(50), sig);
+        let cond = b.param(I32, O);
+        let val = b.param(I32, O);
+        let hot_cell = b.cell(I32, true, O);
+        b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(hot_cell), O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::CellStore {
+                cell: hot_cell,
+                v: val,
+            },
+            O,
+        );
+        let hot_ret = b.block();
+        let cold_panic_a = b.block();
+        let cold_panic_b = b.block();
+        b.terminate(
+            FuncBuilder::ENTRY,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: I32,
+                cases: vec![
+                    (0, hot_ret, Vec::new()),
+                    (1, cold_panic_a, Vec::new()),
+                ],
+                default: (cold_panic_b, Vec::new()),
+            },
+        );
+        let loaded = b.op(hot_ret, OpKind::CellLoad(hot_cell), I32, O);
+        b.terminate(hot_ret, RTerm::Return(Some(loaded)));
+
+        // Sibling cold panic block A (ends in Unreachable): borrows `&hot_cell` for panic formatting.
+        let r_a = b.op(
+            cold_panic_a,
+            OpKind::BorrowView {
+                root: Root::Cell(hot_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_I32,
+            O,
+        );
+        b.effect(
+            cold_panic_a,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(901),
+                    link_name: panic_sym,
+                },
+                function: None,
+                args: vec![r_a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            O,
+        );
+        b.terminate(cold_panic_a, RTerm::Unreachable);
+
+        // Sibling cold panic block B (ends in Throw): also borrows `&hot_cell`.
+        let r_b = b.op(
+            cold_panic_b,
+            OpKind::BorrowView {
+                root: Root::Cell(hot_cell),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_I32,
+            O,
+        );
+        b.effect(
+            cold_panic_b,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(901),
+                    link_name: panic_sym,
+                },
+                function: None,
+                args: vec![r_b],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            O,
+        );
+        b.terminate(cold_panic_b, RTerm::Throw(None));
+
+        let before = b.finish();
+        before.verify(table).expect("before verify");
+
+        let mut after = before.clone();
+        assert!(
+            super::super::unbox_cells(&mut after, table),
+            "expected hot cell borrowed only in cold diverging blocks to be sunk and unboxed"
+        );
+        after.verify(table).expect("after verify");
+        assert!(
+            !after.cells[hot_cell].boxed,
+            "hot cell must be unboxed after cold borrows are split"
+        );
+        assert_eq!(
+            after.cells.len(),
+            3,
+            "expected two cold snapshot cells (one per sibling panic block)"
+        );
+        assert!(
+            !super::super::unbox_cells(&mut after, table),
+            "second unbox_cells run must be a strict no-op (idempotent)"
+        );
+        let args = vec![
+            (
+                rcgjs_interp::Value::Int {
+                    value: 0,
+                    bits: 32,
+                    signed: true,
+                },
+                None,
+            ),
+            (
+                rcgjs_interp::Value::Int {
+                    value: 42,
+                    bits: 32,
+                    signed: true,
+                },
+                None,
+            ),
+        ];
+        assert!(matches!(
+            crate::lower::ssa::check::compare_funcs(
+                &before,
+                &after,
+                table,
+                &interns,
+                &std::collections::BTreeMap::new(),
+                &args,
+                100
+            ),
+            crate::lower::ssa::check::Verdict::Agree
+        ));
+    }
+
+    #[test]
+    fn refuses_sinking_when_borrow_is_hot_mutable_or_mutated_in_cold() {
+        let mut interns = world();
+        let panic_sym = interns.intern_str("core$panicking$panic_fmt");
+        let table = &interns.types;
+        let sig = Signature {
+            arguments: vec![I32, I32],
+            result: I32,
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+        };
+
+        // Case 1: mutable borrow in cold block must stay boxed.
+        {
+            let mut b = FuncBuilder::new(item(51), sig.clone());
+            let cond = b.param(I32, O);
+            let val = b.param(I32, O);
+            let cell = b.cell(I32, true, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: val }, O);
+            let ret_bb = b.block();
+            let cold_bb = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: I32,
+                    cases: vec![(0, ret_bb, Vec::new())],
+                    default: (cold_bb, Vec::new()),
+                },
+            );
+            let loaded = b.op(ret_bb, OpKind::CellLoad(cell), I32, O);
+            b.terminate(ret_bb, RTerm::Return(Some(loaded)));
+            let rm = b.op(
+                cold_bb,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                MUT_I32,
+                O,
+            );
+            b.effect(
+                cold_bb,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(901),
+                        link_name: panic_sym,
+                    },
+                    function: None,
+                    args: vec![rm],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                O,
+            );
+            b.terminate(cold_bb, RTerm::Unreachable);
+            let mut func = b.finish();
+            func.verify(table).expect("case 1 verify");
+            assert!(!super::super::unbox_cells(&mut func, table));
+            assert!(func.cells[cell].boxed);
+        }
+
+        // Case 2: borrow in a returning (non-cold) block must stay boxed.
+        {
+            let mut b = FuncBuilder::new(item(52), sig.clone());
+            let cond = b.param(I32, O);
+            let val = b.param(I32, O);
+            let cell = b.cell(I32, true, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: val }, O);
+            let ret_a = b.block();
+            let ret_b = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: I32,
+                    cases: vec![(0, ret_a, Vec::new())],
+                    default: (ret_b, Vec::new()),
+                },
+            );
+            let loaded_a = b.op(ret_a, OpKind::CellLoad(cell), I32, O);
+            b.terminate(ret_a, RTerm::Return(Some(loaded_a)));
+            let r = b.op(
+                ret_b,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_I32,
+                O,
+            );
+            b.effect(
+                ret_b,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(901),
+                        link_name: panic_sym,
+                    },
+                    function: None,
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                O,
+            );
+            let loaded_b = b.op(ret_b, OpKind::CellLoad(cell), I32, O);
+            b.terminate(ret_b, RTerm::Return(Some(loaded_b)));
+            let mut func = b.finish();
+            func.verify(table).expect("case 2 verify");
+            assert!(!super::super::unbox_cells(&mut func, table));
+            assert!(func.cells[cell].boxed);
+        }
+
+        // Case 3: borrow in an infinite loop (cycle, not diverging to Unreachable/Throw) must stay boxed.
+        {
+            let mut b = FuncBuilder::new(item(53), sig);
+            let cond = b.param(I32, O);
+            let val = b.param(I32, O);
+            let cell = b.cell(I32, true, O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), O);
+            b.effect(FuncBuilder::ENTRY, OpKind::CellStore { cell, v: val }, O);
+            let ret_bb = b.block();
+            let loop_bb = b.block();
+            b.terminate(
+                FuncBuilder::ENTRY,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: I32,
+                    cases: vec![(0, ret_bb, Vec::new())],
+                    default: (loop_bb, Vec::new()),
+                },
+            );
+            let loaded = b.op(ret_bb, OpKind::CellLoad(cell), I32, O);
+            b.terminate(ret_bb, RTerm::Return(Some(loaded)));
+            let r = b.op(
+                loop_bb,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                REF_I32,
+                O,
+            );
+            b.effect(
+                loop_bb,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(901),
+                        link_name: panic_sym,
+                    },
+                    function: None,
+                    args: vec![r],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                O,
+            );
+            b.terminate(loop_bb, RTerm::Goto(loop_bb, Vec::new()));
+            let mut func = b.finish();
+            func.verify(table).expect("case 3 verify");
+            assert!(!super::super::unbox_cells(&mut func, table));
+            assert!(func.cells[cell].boxed);
+        }
+    }
 }
 
 /// A reference to an object that escapes is still a reference to an object.
@@ -2840,7 +3169,7 @@ mod unit {
                 &after,
                 &tbl,
                 &interns,
-                &BTreeMap::new(),
+                &std::collections::BTreeMap::new(),
                 &set,
                 100,
             );
@@ -3264,7 +3593,7 @@ mod unit {
                 &after,
                 &tbl,
                 &interns,
-                &BTreeMap::new(),
+                &std::collections::BTreeMap::new(),
                 &args,
                 100,
             );
@@ -3436,7 +3765,7 @@ mod unit {
                 &after_ex,
                 &tbl,
                 &interns,
-                &BTreeMap::new(),
+                &std::collections::BTreeMap::new(),
                 &args,
                 100
             ),

@@ -9,9 +9,30 @@ use crate::opts::Opts;
 use super::build_synthesized_link_item_for;
 use super::exclusions::decode_js_quoted_string;
 
-/// Collects module-level immutable `ItemKind::Const` item names whose initializer is a pure-ASCII
-/// string literal (`const x = "ASCII";`) or single-element pure-ASCII string array
+/// Extracts the identifier name when a top-level JS statement is an immutable `const` initialized
+/// to a pure-ASCII string literal (`const x = "ASCII";`) or single-element pure-ASCII string array
 /// (`const x = ["ASCII"];`, e.g. `$ms$h*` promoted `&str` statics).
+#[cfg(test)]
+pub(in crate::link) fn is_ascii_const_decl(stmt: &jsast::Stmt) -> Option<&str> {
+    let jsast::Stmt::Const(name, init) = stmt else {
+        return None;
+    };
+    let is_ascii = match init {
+        jsast::Expr::Str(s) => s.is_ascii(),
+        jsast::Expr::Array(elems) if elems.len() == 1 => {
+            matches!(&elems[0], jsast::Expr::Str(s) if s.is_ascii())
+        }
+        _ => false,
+    };
+    is_ascii.then_some(name.as_str())
+}
+
+/// Collects module-level immutable `const` item names (`ItemKind::Const` or immutable
+/// `ItemKind::Static`, regardless of source order) whose initializer is a pure-ASCII string
+/// literal (`const x = "ASCII";`) or single-element pure-ASCII string array
+/// (`const x = ["ASCII"];`, e.g. `$ms$h*` promoted `&str` statics).
+///
+/// Mutable statics (`let ...`) are never collected because `js` must begin with `const `.
 ///
 /// Consumed by `lower::bstr::rewrite_with_ascii_statics` so `elide_ascii_in` and inline ASCII
 /// comparisons can elide `__rt.bstr_in` across hoisted static constants.
@@ -20,10 +41,10 @@ pub(in crate::link) fn collect_ascii_const_names(
 ) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for (name, item) in table {
-        if item.kind != ItemKind::Const || item.order.is_some() {
+        if !matches!(item.kind, ItemKind::Const | ItemKind::Static) {
             continue;
         }
-        let js = item.js.trim();
+        let js = item.code().trim();
         if !js.starts_with("const ") {
             continue;
         }
@@ -114,4 +135,102 @@ pub(in crate::link) fn rewrite_bstr_location_const_item(js: &str) -> Option<Stri
     out.push_str(&encoded_lit);
     out.push_str(after_quote);
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rcgjs_object::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage, SourceOrder};
+
+    use super::{collect_ascii_const_names, is_ascii_const_decl};
+    use crate::jsast;
+
+    fn make_item(name: &str, kind: ItemKind, order: Option<SourceOrder>, js: &str) -> LinkItem {
+        LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind,
+            js: js.to_owned(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            crate_name: String::new(),
+            debug_path: String::new(),
+            order,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        }
+    }
+
+    #[test]
+    fn collects_immutable_const_statics_and_ordered_consts_but_rejects_mutable_let() {
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::new("$H".to_owned()),
+            make_item(
+                "$H",
+                ItemKind::Static,
+                None,
+                "// promoted &str\nconst $H = [\"MultiSelectHash\"];",
+            ),
+        );
+        table.insert(
+            JsName::new("$O".to_owned()),
+            make_item(
+                "$O",
+                ItemKind::Const,
+                Some(SourceOrder {
+                    file: "jmespath.rs".to_owned(),
+                    line: 1,
+                    col: 1,
+                    within: 3,
+                }),
+                "const $O=[\"OrExpression\"];",
+            ),
+        );
+        table.insert(
+            JsName::new("$S".to_owned()),
+            make_item("$S", ItemKind::Static, None, "const $S = \"Field\";"),
+        );
+        table.insert(
+            JsName::new("$mut".to_owned()),
+            make_item(
+                "$mut",
+                ItemKind::Static,
+                None,
+                "let $mut = [\"OrExpression\"];",
+            ),
+        );
+        table.insert(
+            JsName::new("$utf8".to_owned()),
+            make_item("$utf8", ItemKind::Static, None, "const $utf8 = [\"café\"];"),
+        );
+        table.insert(
+            JsName::new("$fn".to_owned()),
+            make_item("$fn", ItemKind::Fn, None, "const $fn = [\"Fake\"];"),
+        );
+
+        let names = collect_ascii_const_names(&table);
+        assert!(names.contains("$H"));
+        assert!(names.contains("$O"));
+        assert!(names.contains("$S"));
+        assert!(!names.contains("$mut"));
+        assert!(!names.contains("$utf8"));
+        assert!(!names.contains("$fn"));
+
+        assert_eq!(
+            is_ascii_const_decl(&jsast::const_(
+                "$H",
+                jsast::array(vec![jsast::string("MultiSelectHash")])
+            )),
+            Some("$H")
+        );
+        assert_eq!(
+            is_ascii_const_decl(&jsast::const_("$U", jsast::array(vec![jsast::string("é")]))),
+            None
+        );
+    }
 }

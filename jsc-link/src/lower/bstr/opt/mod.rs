@@ -129,6 +129,7 @@ impl VisitMut for Rewriter<'_> {
         if unwrap_inline_ascii_bstr_in(expr, self.ascii_statics, &self.shadowed) {
             return;
         }
+        unwrap_inline_charcode0_bstr_in(expr);
         unwrap_inline_emptiness_bstr_in(expr);
     }
 }
@@ -225,6 +226,67 @@ fn unwrap_inline_ascii_bstr_in(
         }
     }
     false
+}
+
+/// Inline ASCII `charCodeAt(0)` check: `__rt.bstr_in(x).charCodeAt(0) === K` (for ASCII bounds)
+/// -> `x.charCodeAt(0) === K`.
+fn unwrap_inline_charcode0_bstr_in(expr: &mut Expr) {
+    let Expr::Binary(op, l, r) = expr else {
+        return;
+    };
+    let check_bound = |cmp: jsast::BinOp, k: f64| -> bool {
+        if !k.is_finite() || k.fract() != 0.0 || k < 0.0 {
+            return false;
+        }
+        match cmp {
+            jsast::BinOp::StrictEq
+            | jsast::BinOp::StrictNe
+            | jsast::BinOp::Le
+            | jsast::BinOp::Gt => k <= 127.0,
+            jsast::BinOp::Lt | jsast::BinOp::Ge => k <= 128.0,
+            _ => false,
+        }
+    };
+    let try_unwrap_side = |side: &mut Expr| -> bool {
+        let Expr::Call(callee, args) = side else {
+            return false;
+        };
+        if args.len() != 1 || !matches!(&args[0], Expr::Num(n) if *n == 0.0) {
+            return false;
+        }
+        let Expr::Member(obj, method) = callee.as_mut() else {
+            return false;
+        };
+        if method != "charCodeAt" {
+            return false;
+        }
+        if let Some(arg) = unwrap_bstr_in_call(obj) {
+            **obj = arg;
+            return true;
+        }
+        false
+    };
+    if let Expr::Num(k) = r.as_ref() {
+        if check_bound(*op, *k) && try_unwrap_side(l.as_mut()) {
+            return;
+        }
+    }
+    if let Expr::Num(k) = l.as_ref() {
+        let flipped = match op {
+            jsast::BinOp::StrictEq => Some(jsast::BinOp::StrictEq),
+            jsast::BinOp::StrictNe => Some(jsast::BinOp::StrictNe),
+            jsast::BinOp::Lt => Some(jsast::BinOp::Gt),
+            jsast::BinOp::Le => Some(jsast::BinOp::Ge),
+            jsast::BinOp::Gt => Some(jsast::BinOp::Lt),
+            jsast::BinOp::Ge => Some(jsast::BinOp::Le),
+            _ => None,
+        };
+        if let Some(flipped) = flipped {
+            if check_bound(flipped, *k) {
+                let _ = try_unwrap_side(r.as_mut());
+            }
+        }
+    }
 }
 
 /// Inline emptiness check: `__rt.bstr_in(x).length === 0` / `!== 0` / `> 0`.

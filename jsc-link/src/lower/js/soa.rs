@@ -21,7 +21,7 @@ use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind};
 use rcgjs_object::jsast::{self, BinOp, CompoundOp, Expr, Stmt};
 use rcgjs_object::ptr::{self, BUF, OFF};
 
-use crate::plan::soa_vec::{SoaLayout, SoaPlan};
+use crate::plan::soa_vec::{SoaLayout, SoaPlan, SoaScalar};
 
 use super::ast_util::is_zero_num;
 use super::call::Lowered;
@@ -79,15 +79,100 @@ pub fn empty_slice_expr(layout: &SoaLayout) -> Expr {
     )
 }
 
-/// Emits `{ f0: new TA0(cap), f1: new TA1(cap), ... }` inline for small constant allocations.
-fn inline_alloc_cols_expr(layout: &SoaLayout, cap: Expr) -> Expr {
+/// Element byte size (and required `ArrayBuffer` byteOffset alignment) for an SoA column scalar.
+fn soa_scalar_bytes(scalar: SoaScalar) -> u64 {
+    match scalar {
+        SoaScalar::F64 => 8,
+        SoaScalar::U32 | SoaScalar::I32 | SoaScalar::SmiU32 | SoaScalar::F32 => 4,
+        SoaScalar::U16 | SoaScalar::I16 => 2,
+        SoaScalar::U8 | SoaScalar::I8 | SoaScalar::Bool => 1,
+    }
+}
+
+/// Computes single-`ArrayBuffer` packing `(total_stride, col_stride_offsets)` for a multi-column
+/// SoA layout (`fields.len() >= 2`).
+///
+/// Columns are placed in descending element-size order (`8 -> 4 -> 2 -> 1`). Because every column's
+/// element size is a power of two and every preceding column has size `>=` it, each column's
+/// cumulative stride offset `P_j` is a multiple of its own element size `s_j`, so `n * P_j` is
+/// naturally aligned for EVERY `n >= 0` with zero padding bytes and zero runtime alignment math.
+fn soa_packed_layout(layout: &SoaLayout) -> Option<(u64, Vec<u64>)> {
+    if layout.fields.len() < 2 {
+        return None;
+    }
+    let mut order: Vec<(usize, u64)> = layout
+        .fields
+        .iter()
+        .enumerate()
+        .map(|(idx, f)| (idx, soa_scalar_bytes(f.scalar)))
+        .collect();
+    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut offsets = vec![0u64; layout.fields.len()];
+    let mut cursor = 0u64;
+    for (idx, bytes) in order {
+        debug_assert_eq!(cursor % bytes, 0);
+        offsets[idx] = cursor;
+        cursor = cursor.checked_add(bytes)?;
+    }
+    if cursor == 0
+        || !layout
+            .max_elems
+            .checked_mul(cursor)
+            .is_some_and(|max_bytes| max_bytes <= 2_147_483_647)
+    {
+        return None;
+    }
+    Some((cursor, offsets))
+}
+
+/// Emits `{ f0: new TA0(cap), f1: new TA1(cap), ... }` (or a single backing `ArrayBuffer` when
+/// `fields.len() >= 2` and `cap` is a non-zero constant) inline for small constant allocations.
+fn inline_alloc_cols_with_prelude(
+    cx: &mut JsCx<'_>,
+    layout: &SoaLayout,
+    cap: u64,
+    prelude: &mut Vec<Stmt>,
+) -> Expr {
+    if cap > 0 {
+        if let Some((total_stride, offsets)) = soa_packed_layout(layout) {
+            if let Some(total_bytes) = cap.checked_mul(total_stride) {
+                let (bind_ab, ab) = cx.temp(jsast::new(
+                    jsast::id("ArrayBuffer"),
+                    vec![jsast::num(total_bytes as f64)],
+                ));
+                prelude.push(bind_ab);
+                let entries = layout
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, f)| {
+                        let byte_off = cap * offsets[idx];
+                        (
+                            f.col_name.clone(),
+                            jsast::new(
+                                jsast::id(f.scalar.ta_ctor()),
+                                vec![
+                                    ab.clone(),
+                                    jsast::num(byte_off as f64),
+                                    jsast::num(cap as f64),
+                                ],
+                            ),
+                        )
+                    })
+                    .collect();
+                return jsast::object(entries);
+            }
+        }
+    }
+    let cap_expr = jsast::num(cap as f64);
     let entries = layout
         .fields
         .iter()
         .map(|f| {
             (
                 f.col_name.clone(),
-                jsast::new(jsast::id(f.scalar.ta_ctor()), vec![cap.clone()]),
+                jsast::new(jsast::id(f.scalar.ta_ctor()), vec![cap_expr.clone()]),
             )
         })
         .collect();
@@ -956,10 +1041,13 @@ impl<'a> JsCx<'a> {
                         return Ok(Some(Lowered::value(empty_vec_expr(layout))));
                     }
                     if c <= u128::from(layout.max_elems) && layout.fields.len() <= 4 {
-                        return Ok(Some(Lowered::value(jsast::object_of(vec![
-                            ("buf", inline_alloc_cols_expr(layout, jsast::num(c as f64))),
-                            ("len", jsast::num(0)),
-                        ]))));
+                        let mut prelude = Vec::new();
+                        let buf =
+                            inline_alloc_cols_with_prelude(self, layout, c as u64, &mut prelude);
+                        return Ok(Some(Lowered::Value(
+                            prelude,
+                            jsast::object_of(vec![("buf", buf), ("len", jsast::num(0))]),
+                        )));
                     }
                 }
                 let cap = self.expr_of(*cap_v)?;
@@ -980,18 +1068,19 @@ impl<'a> JsCx<'a> {
                         return Ok(Some(Lowered::value(empty_vec_expr(layout))));
                     }
                     if c <= u128::from(layout.max_elems) {
+                        let mut prelude = Vec::new();
                         let buf = if layout.fields.len() <= 4 {
-                            inline_alloc_cols_expr(layout, jsast::num(c as f64))
+                            inline_alloc_cols_with_prelude(self, layout, c as u64, &mut prelude)
                         } else {
                             jsast::call(
                                 jsast::id(layout.alloc_name.as_str()),
                                 vec![jsast::num(c as f64)],
                             )
                         };
-                        return Ok(Some(Lowered::value(jsast::object_of(vec![
-                            ("buf", buf),
-                            ("len", jsast::num(c as f64)),
-                        ]))));
+                        return Ok(Some(Lowered::Value(
+                            prelude,
+                            jsast::object_of(vec![("buf", buf), ("len", jsast::num(c as f64))]),
+                        )));
                     }
                 }
                 let n = self.expr_of(*n_v)?;
@@ -1030,7 +1119,7 @@ impl<'a> JsCx<'a> {
         }
         let mut setup = Vec::new();
         let alloc_expr = if layout.fields.len() <= 4 {
-            inline_alloc_cols_expr(layout, jsast::num(len as f64))
+            inline_alloc_cols_with_prelude(self, layout, len, &mut setup)
         } else {
             jsast::call(
                 jsast::id(layout.alloc_name.as_str()),
@@ -1532,7 +1621,8 @@ impl SoaNeededHelpers {
         let try_reserve = referenced.contains(&layout.try_reserve_name);
         let shrink = referenced.contains(&layout.shrink_name);
         let copy = referenced.contains(&layout.copy_name);
-        if zeroed || grow || reserve || try_reserve {
+        if zeroed || grow || reserve || try_reserve || (shrink && soa_packed_layout(layout).is_some())
+        {
             alloc = true;
         }
         if alloc || zeroed || shrink {
@@ -1615,7 +1705,32 @@ fn emit_soa_alloc_helpers(
     }
 
     if needed.alloc && !existing.contains(&layout.alloc_name) {
-        let cols = format_col_allocs(layout, "n");
+        let body = if let Some((total_stride, offsets)) = soa_packed_layout(layout) {
+            let mut cols = String::new();
+            for (idx, f) in layout.fields.iter().enumerate() {
+                if idx > 0 {
+                    cols.push_str(", ");
+                }
+                let off_expr = if offsets[idx] == 0 {
+                    "0".to_owned()
+                } else {
+                    format!("n * {}", offsets[idx])
+                };
+                let _ = write!(
+                    cols,
+                    "{}: new {}(ab, {off_expr}, n)",
+                    f.col_name,
+                    f.scalar.ta_ctor()
+                );
+            }
+            format!(
+                "const ab = new ArrayBuffer(n * {total_stride});\n  \
+                 return {{ {cols} }};"
+            )
+        } else {
+            let cols = format_col_allocs(layout, "n");
+            format!("return {{ {cols} }};")
+        };
         out.push(synth_soa_helper(
             &layout.alloc_name,
             ItemKind::Fn,
@@ -1624,7 +1739,7 @@ fn emit_soa_alloc_helpers(
                 "\nfunction {}(n) {{\n  \
                  if (n === 0) return {};\n  \
                  if (n > {}) __rt.js_abort(\"capacity overflow\");\n  \
-                 return {{ {cols} }};\n\
+                 {body}\n\
                  }}\n",
                 layout.alloc_name.as_str(),
                 layout.empty_name.as_str(),
@@ -1755,28 +1870,57 @@ fn emit_soa_capacity_helpers(
     }
 
     if needed.shrink && !existing.contains(&layout.shrink_name) {
-        let mut slices = String::new();
-        for (idx, f) in layout.fields.iter().enumerate() {
-            if idx > 0 {
-                slices.push_str(", ");
+        if soa_packed_layout(layout).is_some() {
+            let mut copies = String::new();
+            for f in &layout.fields {
+                let _ = writeln!(
+                    copies,
+                    "  nb.{c}.set(old.{c}.subarray(0, target));",
+                    c = f.col_name
+                );
             }
-            let _ = write!(slices, "{c}: old.{c}.slice(0, target)", c = f.col_name);
+            out.push(synth_soa_helper(
+                &layout.shrink_name,
+                ItemKind::Fn,
+                vec![layout.empty_name.clone(), layout.alloc_name.clone()],
+                format!(
+                    "\nfunction {}(v, target) {{\n  \
+                     const old = v.buf;\n  \
+                     if (target >= old.f0.length) return;\n  \
+                     if (target === 0) {{ v.buf = {}; return; }}\n  \
+                     const nb = {}(target);\n\
+                     {copies}  \
+                     v.buf = nb;\n\
+                     }}\n",
+                    layout.shrink_name.as_str(),
+                    layout.empty_name.as_str(),
+                    layout.alloc_name.as_str(),
+                ),
+            ));
+        } else {
+            let mut slices = String::new();
+            for (idx, f) in layout.fields.iter().enumerate() {
+                if idx > 0 {
+                    slices.push_str(", ");
+                }
+                let _ = write!(slices, "{c}: old.{c}.slice(0, target)", c = f.col_name);
+            }
+            out.push(synth_soa_helper(
+                &layout.shrink_name,
+                ItemKind::Fn,
+                vec![layout.empty_name.clone()],
+                format!(
+                    "\nfunction {}(v, target) {{\n  \
+                     const old = v.buf;\n  \
+                     if (target >= old.f0.length) return;\n  \
+                     if (target === 0) {{ v.buf = {}; return; }}\n  \
+                     v.buf = {{ {slices} }};\n\
+                     }}\n",
+                    layout.shrink_name.as_str(),
+                    layout.empty_name.as_str(),
+                ),
+            ));
         }
-        out.push(synth_soa_helper(
-            &layout.shrink_name,
-            ItemKind::Fn,
-            vec![layout.empty_name.clone()],
-            format!(
-                "\nfunction {}(v, target) {{\n  \
-                 const old = v.buf;\n  \
-                 if (target >= old.f0.length) return;\n  \
-                 if (target === 0) {{ v.buf = {}; return; }}\n  \
-                 v.buf = {{ {slices} }};\n\
-                 }}\n",
-                layout.shrink_name.as_str(),
-                layout.empty_name.as_str(),
-            ),
-        ));
     }
 }
 
@@ -1832,7 +1976,10 @@ mod tests {
     use rcgjs_object::jir::types::{FieldKey, TypeId};
     use rcgjs_object::ptr::{BUF, OFF};
 
-    use super::{emit_soa_copy_helper, SoaNeededHelpers};
+    use super::{
+        emit_soa_alloc_helpers, emit_soa_capacity_helpers, emit_soa_copy_helper, soa_packed_layout,
+        soa_scalar_bytes, SoaNeededHelpers,
+    };
     use crate::plan::soa_vec::{SoaField, SoaLayout, SoaScalar};
 
     #[test]
@@ -1901,6 +2048,119 @@ mod tests {
         assert!(
             js.contains("db.f1.set(sb.f1.subarray(soff, end), doff);"),
             "{js}"
+        );
+    }
+
+    #[test]
+    fn soa_alloc_and_shrink_pack_mixed_columns_into_single_aligned_array_buffer() {
+        // Deliberately unsorted field declaration order: Bool (1), U16 (2), F64 (8), SmiU32 (4).
+        let fields = vec![
+            SoaField {
+                field_idx: 0,
+                col_name: "f0".to_owned(),
+                js_key: FieldKey::Index(0),
+                js_key_name: Some("flag".to_owned()),
+                ty: TypeId(2),
+                scalar: SoaScalar::Bool,
+            },
+            SoaField {
+                field_idx: 1,
+                col_name: "f1".to_owned(),
+                js_key: FieldKey::Index(1),
+                js_key_name: Some("small".to_owned()),
+                ty: TypeId(3),
+                scalar: SoaScalar::U16,
+            },
+            SoaField {
+                field_idx: 2,
+                col_name: "f2".to_owned(),
+                js_key: FieldKey::Index(2),
+                js_key_name: Some("x".to_owned()),
+                ty: TypeId(4),
+                scalar: SoaScalar::F64,
+            },
+            SoaField {
+                field_idx: 3,
+                col_name: "f3".to_owned(),
+                js_key: FieldKey::Index(3),
+                js_key_name: Some("idx".to_owned()),
+                ty: TypeId(5),
+                scalar: SoaScalar::SmiU32,
+            },
+        ];
+        let mut field_to_col = BTreeMap::new();
+        for i in 0..4u32 {
+            field_to_col.insert(i, i as usize);
+        }
+        let layout = SoaLayout {
+            elem_ty: TypeId(1),
+            is_tuple: false,
+            total_fields: 4,
+            fields,
+            field_to_col,
+            elem_size: 16,
+            min_cap: 4,
+            max_elems: 2_147_483_647 / 16,
+            id: 0,
+            empty_name: JsName::new("$__mires_soa_e0".to_owned()),
+            alloc_name: JsName::new("$__mires_soa_alloc_0".to_owned()),
+            zeroed_name: JsName::new("$__mires_soa_zero_0".to_owned()),
+            grow_name: JsName::new("$__mires_soa_grow_0".to_owned()),
+            reserve_name: JsName::new("$__mires_soa_res_0".to_owned()),
+            try_reserve_name: JsName::new("$__mires_soa_try_0".to_owned()),
+            shrink_name: JsName::new("$__mires_soa_shr_0".to_owned()),
+            copy_name: JsName::new("$__mires_soa_copy_0".to_owned()),
+        };
+        let (stride, offsets) = soa_packed_layout(&layout).expect("packed");
+        // Total stride = 8 + 4 + 2 + 1 = 15.
+        assert_eq!(stride, 15);
+        // Descending order places: f2 (F64) @ 0, f3 (SmiU32) @ 8, f1 (U16) @ 12, f0 (Bool) @ 14.
+        assert_eq!(offsets, vec![14, 12, 0, 8]);
+        // Every column byte offset `n * off` is naturally aligned for odd `n` (1, 3, 7).
+        for n in [1u64, 3, 7, 13] {
+            for (idx, f) in layout.fields.iter().enumerate() {
+                let align = soa_scalar_bytes(f.scalar);
+                assert_eq!((n * offsets[idx]) % align, 0);
+            }
+        }
+
+        let referenced = BTreeSet::from([layout.shrink_name.clone()]);
+        let needed = SoaNeededHelpers::for_layout(&layout, &referenced);
+        assert!(needed.empty && needed.alloc && needed.shrink);
+
+        let mut out = Vec::new();
+        emit_soa_alloc_helpers(&layout, &needed, &BTreeSet::new(), &mut out);
+        emit_soa_capacity_helpers(&layout, &needed, &BTreeSet::new(), &mut out);
+        let alloc_js = &out
+            .iter()
+            .find(|i| i.name == layout.alloc_name)
+            .expect("alloc")
+            .js;
+        assert!(
+            alloc_js.contains("const ab = new ArrayBuffer(n * 15);"),
+            "{alloc_js}"
+        );
+        // Preserves f0, f1, f2, f3 property order for uniform V8 Hidden Class with empty sentinel.
+        assert!(
+            alloc_js.contains(
+                "f0: new Uint8Array(ab, n * 14, n), \
+                 f1: new Uint16Array(ab, n * 12, n), \
+                 f2: new Float64Array(ab, 0, n), \
+                 f3: new Int32Array(ab, n * 8, n)"
+            ),
+            "{alloc_js}"
+        );
+
+        let shrink_item = out
+            .iter()
+            .find(|i| i.name == layout.shrink_name)
+            .expect("shrink");
+        assert!(shrink_item.refs.contains(&layout.alloc_name));
+        assert!(
+            shrink_item.js.contains("const nb = $__mires_soa_alloc_0(target);")
+                && shrink_item.js.contains("nb.f2.set(old.f2.subarray(0, target));"),
+            "{}",
+            shrink_item.js
         );
     }
 }

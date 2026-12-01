@@ -1,12 +1,19 @@
 //! Byte-string (`js-str=bytes`) `str` operations, fast `core::str` comparison/search hooks,
 //! and `[u8]` `starts_with`/`ends_with` byte-view search lowerings.
 
+use std::collections::BTreeSet;
+
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{Op, OpKind, Root, ValueId};
-use rcgjs_object::jir::semantic::{Callee, CastKind, ConstTree, ItemId, StandardOperation};
+use rcgjs_object::jir::repr::{CellId, Op, OpKind, Proj, RBlockId, Root, ValueId};
+use rcgjs_object::jir::semantic::{
+    CallSemantic, Callee, CastKind, ConstTree, ItemId, StandardOperation,
+};
 use rcgjs_object::jir::types::{TypeId, TypeKind};
 use rcgjs_object::jsast::{self, Expr, Stmt};
+use rcgjs_object::ptr;
+
+use crate::plan::abi_flat::{ByteStrParam, FlatParamKind, FlatResultKind};
 
 use super::super::{value, ByteView, ByteViewMode, JsCx, Res};
 use super::Lowered;
@@ -16,6 +23,14 @@ enum StrRange {
     From { start: Expr, range: Expr },
     To { end: Expr, range: Expr },
     Bounds { start: Expr, end: Expr, range: Expr },
+}
+
+#[derive(Clone, Copy)]
+enum FromUtf8ParamMode {
+    PlainSlice,
+    FlatSlice { zero_offset: bool },
+    ByteStrFull,
+    ByteStrSub,
 }
 
 impl JsCx<'_> {
@@ -51,6 +66,9 @@ impl JsCx<'_> {
 
     fn str_needle_expr(&mut self, value: ValueId, prelude: &mut Vec<Stmt>) -> Res<Option<Expr>> {
         if self.is_str_val(value)? {
+            if let Some(encoded) = self.const_utf8_from_encoded_str(value) {
+                return Ok(Some(jsast::string(encoded)));
+            }
             return Ok(Some(self.hold_str_val(value, prelude)?));
         }
         if self.is_char_val(value)? {
@@ -320,6 +338,11 @@ impl JsCx<'_> {
         } else {
             None
         };
+        let const_haystack = if !find {
+            self.const_str_value(*s)
+        } else {
+            None
+        };
         let s = self.hold_str_val(*s, prelude)?;
         let Some(pattern) = self.str_needle_expr(*pattern, prelude)? else {
             return Ok(None);
@@ -331,6 +354,21 @@ impl JsCx<'_> {
                 | StandardOperation::StrContains
         ) {
             if let Expr::Str(ref lit) = pattern {
+                if let Some(ref h_lit) = const_haystack {
+                    if !jsast::is_droppable(&s) {
+                        prelude.push(jsast::expr_stmt(s));
+                    }
+                    let matched = match operation {
+                        StandardOperation::StrStartsWith => h_lit.starts_with(lit.as_str()),
+                        StandardOperation::StrEndsWith => h_lit.ends_with(lit.as_str()),
+                        StandardOperation::StrContains => h_lit.contains(lit.as_str()),
+                        _ => unreachable!(),
+                    };
+                    return Ok(Some(Lowered::Value(
+                        std::mem::take(prelude),
+                        Expr::Bool(matched),
+                    )));
+                }
                 if lit.is_empty() {
                     if !jsast::is_droppable(&s) {
                         prelude.push(jsast::expr_stmt(s));
@@ -343,25 +381,31 @@ impl JsCx<'_> {
                 if matches!(
                     operation,
                     StandardOperation::StrStartsWith | StandardOperation::StrEndsWith
-                ) && lit.encode_utf16().count() == 1
-                {
-                    let code = f64::from(lit.encode_utf16().next().unwrap());
-                    let idx = if matches!(operation, StandardOperation::StrStartsWith) {
-                        jsast::num(0)
-                    } else {
-                        jsast::binary(
-                            jsast::BinOp::Sub,
-                            jsast::member(s.clone(), "length"),
-                            jsast::num(1),
-                        )
-                    };
+                ) {
+                    let is_starts = matches!(operation, StandardOperation::StrStartsWith);
+                    if lit.encode_utf16().count() == 1 {
+                        let code = f64::from(lit.encode_utf16().next().unwrap());
+                        let idx = if is_starts {
+                            jsast::num(0)
+                        } else {
+                            jsast::binary(
+                                jsast::BinOp::Sub,
+                                jsast::member(s.clone(), "length"),
+                                jsast::num(1),
+                            )
+                        };
+                        return Ok(Some(Lowered::Value(
+                            std::mem::take(prelude),
+                            jsast::binary(
+                                jsast::BinOp::StrictEq,
+                                jsast::method_call(s, "charCodeAt", vec![idx]),
+                                jsast::num(code),
+                            ),
+                        )));
+                    }
                     return Ok(Some(Lowered::Value(
                         std::mem::take(prelude),
-                        jsast::binary(
-                            jsast::BinOp::StrictEq,
-                            jsast::method_call(s, "charCodeAt", vec![idx]),
-                            jsast::num(code),
-                        ),
+                        guarded_str_affix(is_starts, s, lit, None),
                     )));
                 }
             }
@@ -475,7 +519,71 @@ impl JsCx<'_> {
             return Ok(None);
         };
         let ty = self.ty_of(result)?;
-        let (method, rest) = if matches!(operation, StandardOperation::StrStripPrefix) {
+        let is_prefix = matches!(operation, StandardOperation::StrStripPrefix);
+        if let Expr::Str(ref lit) = pattern {
+            let units = lit.encode_utf16().count();
+            if units == 0 {
+                let Some(some) =
+                    value::enum_value(self.table, self.interns, ty, some.0, vec![(some.1, s)])
+                else {
+                    return Ok(None);
+                };
+                return Ok(Some(Lowered::Value(std::mem::take(prelude), some)));
+            }
+            let (cond, rest) = if units == 1 {
+                let code = f64::from(lit.encode_utf16().next().unwrap());
+                if is_prefix {
+                    (
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(s.clone(), "charCodeAt", vec![jsast::num(0)]),
+                            jsast::num(code),
+                        ),
+                        jsast::method_call(s, "slice", vec![jsast::num(1)]),
+                    )
+                } else {
+                    let end = jsast::binary(
+                        jsast::BinOp::Sub,
+                        jsast::member(s.clone(), "length"),
+                        jsast::num(1),
+                    );
+                    (
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(s.clone(), "charCodeAt", vec![end.clone()]),
+                            jsast::num(code),
+                        ),
+                        jsast::method_call(s, "slice", vec![jsast::num(0), end]),
+                    )
+                }
+            } else if is_prefix {
+                (
+                    guarded_str_affix(true, s.clone(), lit, None),
+                    jsast::method_call(s, "slice", vec![jsast::num(units as f64)]),
+                )
+            } else {
+                let end = jsast::binary(
+                    jsast::BinOp::Sub,
+                    jsast::member(s.clone(), "length"),
+                    jsast::num(units as f64),
+                );
+                (
+                    guarded_str_affix(false, s.clone(), lit, None),
+                    jsast::method_call(s, "slice", vec![jsast::num(0), end]),
+                )
+            };
+            let (Some(none), Some(some)) = (
+                value::enum_value(self.table, self.interns, ty, none, Vec::new()),
+                value::enum_value(self.table, self.interns, ty, some.0, vec![(some.1, rest)]),
+            ) else {
+                return Ok(None);
+            };
+            return Ok(Some(Lowered::Value(
+                std::mem::take(prelude),
+                jsast::cond(cond, some, none),
+            )));
+        }
+        let (method, rest) = if is_prefix {
             (
                 "startsWith",
                 jsast::method_call(
@@ -751,9 +859,26 @@ impl JsCx<'_> {
         let [h_v, n_v] = args else {
             return Ok(None);
         };
+        let const_h = self.const_str_value(*h_v);
         let h = self.expr_of(*h_v)?;
-        let n = self.expr_of(*n_v)?;
+        let n = match self.const_utf8_from_encoded_str(*n_v) {
+            Some(encoded) => jsast::string(encoded),
+            None => self.expr_of(*n_v)?,
+        };
         if let Expr::Str(ref lit) = n {
+            if let Some(ref h_lit) = const_h {
+                let mut prelude = Vec::new();
+                if !jsast::is_droppable(&h) {
+                    prelude.push(jsast::expr_stmt(h));
+                }
+                let matched = match operation {
+                    StandardOperation::BstrStartsWith => h_lit.starts_with(lit.as_str()),
+                    StandardOperation::BstrEndsWith => h_lit.ends_with(lit.as_str()),
+                    StandardOperation::BstrContains => h_lit.contains(lit.as_str()),
+                    _ => unreachable!("matched in lower_fast_str_call"),
+                };
+                return Ok(Some(Lowered::Value(prelude, Expr::Bool(matched))));
+            }
             if lit.is_empty() {
                 let mut prelude = Vec::new();
                 if !jsast::is_droppable(&h) {
@@ -764,36 +889,38 @@ impl JsCx<'_> {
             if matches!(
                 operation,
                 StandardOperation::BstrStartsWith | StandardOperation::BstrEndsWith
-            ) && lit.encode_utf16().count() == 1
-            {
-                let code = f64::from(lit.encode_utf16().next().unwrap());
-                if operation == StandardOperation::BstrStartsWith {
-                    return Ok(Some(Lowered::value(jsast::binary(
-                        jsast::BinOp::StrictEq,
-                        jsast::method_call(h, "charCodeAt", vec![jsast::num(0)]),
-                        jsast::num(code),
-                    ))));
+            ) {
+                let is_starts = operation == StandardOperation::BstrStartsWith;
+                if lit.encode_utf16().count() == 1 {
+                    let code = f64::from(lit.encode_utf16().next().unwrap());
+                    if is_starts {
+                        return Ok(Some(Lowered::value(jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(h, "charCodeAt", vec![jsast::num(0)]),
+                            jsast::num(code),
+                        ))));
+                    }
+                    let mut prelude = Vec::new();
+                    let h = self.hold_str_atom(h, &mut prelude);
+                    let last = jsast::binary(
+                        jsast::BinOp::Sub,
+                        jsast::member(h.clone(), "length"),
+                        jsast::num(1),
+                    );
+                    return Ok(Some(Lowered::Value(
+                        prelude,
+                        jsast::binary(
+                            jsast::BinOp::StrictEq,
+                            jsast::method_call(h, "charCodeAt", vec![last]),
+                            jsast::num(code),
+                        ),
+                    )));
                 }
                 let mut prelude = Vec::new();
-                let h = if matches!(h, Expr::Ident(_) | Expr::Str(_)) {
-                    h
-                } else {
-                    let (bind, id) = self.temp(h);
-                    prelude.push(bind);
-                    id
-                };
-                let last = jsast::binary(
-                    jsast::BinOp::Sub,
-                    jsast::member(h.clone(), "length"),
-                    jsast::num(1),
-                );
+                let h = self.hold_str_atom(h, &mut prelude);
                 return Ok(Some(Lowered::Value(
                     prelude,
-                    jsast::binary(
-                        jsast::BinOp::StrictEq,
-                        jsast::method_call(h, "charCodeAt", vec![last]),
-                        jsast::num(code),
-                    ),
+                    guarded_str_affix(is_starts, h, lit, None),
                 )));
             }
         }
@@ -817,7 +944,18 @@ impl JsCx<'_> {
         let h = self.expr_of(*h_v)?;
         let s = self.expr_of(*s_v)?;
         let e = self.expr_of(*e_v)?;
-        let n = self.expr_of(*n_v)?;
+        let encoded_str = if matches!(
+            operation,
+            StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr
+        ) {
+            self.const_utf8_from_encoded_str(*n_v)
+        } else {
+            None
+        };
+        let n = match encoded_str {
+            Some(lit) => jsast::string(lit),
+            None => self.expr_of(*n_v)?,
+        };
         let const_pat: Option<(Expr, usize)> = match operation {
             StandardOperation::BstrFindChar | StandardOperation::BstrRfindChar => match &n {
                 Expr::Num(point)
@@ -1002,17 +1140,24 @@ impl JsCx<'_> {
         None
     }
 
-    /// Phase 2C: Lowers authenticated `core::slice::<impl [u8]>::{starts_with,ends_with}` over
-    /// `ByteStr` (`js-str=bytes`) views directly to JS `charCodeAt` / `startsWith` / `endsWith`.
+    /// Phase 2C + v6: Lowers authenticated `core::char::methods::encode_utf8_raw*`,
+    /// `core::str::converts::from_utf8` / `run_utf8_validation`, and
+    /// `core::slice::<impl [u8]>::{starts_with,ends_with}` over `ByteStr` (`js-str=bytes`) views.
     pub(super) fn lower_bstr_slice_search(
         &mut self,
         op: &Op,
         callee: &Callee,
         args: &[ValueId],
     ) -> Res<Option<Lowered>> {
-        let Callee::Direct { item, .. } = callee else {
+        let Callee::Direct { item, link_name } = callee else {
             return Ok(None);
         };
+        if let Some(lowered) = self.try_lower_encode_utf8_raw(op, callee, args)? {
+            return Ok(Some(lowered));
+        }
+        if let Some(lowered) = self.try_lower_str_from_utf8(op, *item, *link_name, args)? {
+            return Ok(Some(lowered));
+        }
         let Some(ascii) = self.ascii() else {
             return Ok(None);
         };
@@ -1085,7 +1230,7 @@ impl JsCx<'_> {
             return Ok(Expr::Bool(true));
         }
         let pat_str: String = bytes.iter().copied().map(char::from).collect();
-        let pat = jsast::string(pat_str);
+        let pat = jsast::string(pat_str.clone());
         Ok(match hbv.mode {
             ByteViewMode::FullSlice => {
                 let h = self.hold_str_val(h_v, prelude)?;
@@ -1105,10 +1250,8 @@ impl JsCx<'_> {
                         jsast::method_call(h, "charCodeAt", vec![idx]),
                         jsast::num(code),
                     )
-                } else if is_starts {
-                    jsast::method_call(h, "startsWith", vec![pat])
                 } else {
-                    jsast::method_call(h, "endsWith", vec![pat])
+                    guarded_str_affix(is_starts, h, &pat_str, None)
                 }
             }
             ByteViewMode::VarSlice => {
@@ -1134,16 +1277,29 @@ impl JsCx<'_> {
                         ),
                     )
                 } else if is_starts {
+                    let len_ok = jsast::binary(jsast::BinOp::Ge, len, jsast::num(nlen as f64));
+                    let first_ok = jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::method_call(base.clone(), "charCodeAt", vec![off.clone()]),
+                        jsast::num(f64::from(bytes[0])),
+                    );
                     jsast::binary(
                         jsast::BinOp::And,
-                        jsast::binary(jsast::BinOp::Ge, len, jsast::num(nlen as f64)),
+                        jsast::binary(jsast::BinOp::And, len_ok, first_ok),
                         jsast::method_call(base, "startsWith", vec![pat, off]),
                     )
                 } else {
                     let end = jsast::binary(jsast::BinOp::Add, off, len.clone());
+                    let last_idx = jsast::binary(jsast::BinOp::Sub, end.clone(), jsast::num(1));
+                    let len_ok = jsast::binary(jsast::BinOp::Ge, len, jsast::num(nlen as f64));
+                    let last_ok = jsast::binary(
+                        jsast::BinOp::StrictEq,
+                        jsast::method_call(base.clone(), "charCodeAt", vec![last_idx]),
+                        jsast::num(f64::from(bytes[nlen - 1])),
+                    );
                     jsast::binary(
                         jsast::BinOp::And,
-                        jsast::binary(jsast::BinOp::Ge, len, jsast::num(nlen as f64)),
+                        jsast::binary(jsast::BinOp::And, len_ok, last_ok),
                         jsast::method_call(base, "endsWith", vec![pat, end]),
                     )
                 }
@@ -1340,5 +1496,1831 @@ impl JsCx<'_> {
             return Ok(None);
         };
         Ok(Some((none as u32, (some as u32, key))))
+    }
+
+    /// Resolves a constant `char` scalar value, following pure forwarding ops.
+    fn const_char_value(&self, mut v: ValueId) -> Option<char> {
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype | CastKind::IntToInt,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() => v = *src,
+                OpKind::Const(ConstTree::Scalar { bits, bytes: 4 }) => {
+                    return char::from_u32(u32::try_from(*bits).ok()?);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Resolves a constant `&str` / `str` value to its JS string representation (`byte_string`
+    /// under `js-str=bytes`, raw UTF-8 otherwise).
+    fn const_str_value(&self, mut v: ValueId) -> Option<String> {
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::Subtype | CastKind::PointerCoercion,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: false,
+                } if path.is_empty() => v = *src,
+                OpKind::Const(tree) => {
+                    let mut cur = tree;
+                    while let ConstTree::Reference(inner) = cur {
+                        cur = inner;
+                    }
+                    let ConstTree::Str(id) = cur else {
+                        return None;
+                    };
+                    let text = self.interns.str(*id)?;
+                    return Some(if self.bstr_enabled() {
+                        crate::lower::bstr::byte_string(text)
+                    } else {
+                        text.to_owned()
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Statically guaranteed minimum byte length of a mutable byte slice `&mut [u8]`.
+    fn static_slice_min_len(&self, mut v: ValueId) -> Option<usize> {
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView { root, path, .. } if path.is_empty() => {
+                    let ty = match root {
+                        Root::Cell(c) => self.cell_ty(*c).ok()?,
+                        Root::Value(x) => self.ty_of(*x).ok()?,
+                    };
+                    let peeled = self.table.peeled(ty);
+                    if let Some(TypeKind::Array { element, length }) =
+                        value::kind(self.table, peeled)
+                    {
+                        if self.table.byte_element(*element) {
+                            return usize::try_from(*length).ok();
+                        }
+                    }
+                    return None;
+                }
+                OpKind::SliceView { len, .. } => {
+                    let bits = self.const_scalar_u128(*len)?;
+                    return usize::try_from(bits).ok();
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Underlying `[u8; N]` scratch cell behind `dst: &mut [u8]`, if uniquely identifiable.
+    fn cell_of_encode_utf8_dst(&self, mut v: ValueId) -> Option<CellId> {
+        for _ in 0..8 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    path,
+                    mutable: true,
+                } if path.is_empty() => return Some(*cell),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_core_encode_utf8_callee(&self, callee: &Callee) -> bool {
+        let Callee::Direct { item, link_name } = callee else {
+            return false;
+        };
+        if !self.items.get(item).is_some_and(|e| e.is_core) {
+            return false;
+        }
+        self.interns
+            .str(*link_name)
+            .is_some_and(is_core_encode_utf8_raw_link_name)
+    }
+
+    /// Recognizes a constant-char call to authenticated `core::char::methods::encode_utf8_raw*` /
+    /// `encode_utf8` whose destination buffer is statically proven large enough for the encoded
+    /// UTF-8 bytes.
+    fn encode_utf8_const_call(&self, op: &Op) -> Option<(char, ValueId)> {
+        let OpKind::Call {
+            callee,
+            args,
+            track_caller,
+            ..
+        } = &op.kind
+        else {
+            return None;
+        };
+        if track_caller.is_tracked() || !self.is_core_encode_utf8_callee(callee) {
+            return None;
+        }
+        let Callee::Direct { item, .. } = callee else {
+            return None;
+        };
+        if self.abi.is_some_and(|abi| {
+            abi.call_signature(*item)
+                .is_some_and(|sig| sig.result.is_some() || sig.params.iter().any(|p| p.is_some()))
+        }) {
+            return None;
+        }
+        let [ch_v, dst_v] = args.as_slice() else {
+            return None;
+        };
+        let res = op.result?;
+        let res_ty = self.table.peeled(self.ty_of(res).ok()?);
+        let is_mut_byte_slice_or_str = match value::kind(self.table, res_ty) {
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: true,
+            }) => match value::kind(self.table, self.table.peeled(*pointee)) {
+                Some(TypeKind::Str) => true,
+                Some(TypeKind::Slice(elem)) => self.table.byte_element(*elem),
+                _ => false,
+            },
+            _ => false,
+        };
+        if !is_mut_byte_slice_or_str {
+            return None;
+        }
+        let ch = self.const_char_value(*ch_v)?;
+        let min_len = self.static_slice_min_len(*dst_v)?;
+        if min_len < ch.len_utf8() {
+            return None;
+        }
+        Some((ch, *dst_v))
+    }
+
+    /// Resolves a `&str` / `&mut str` value produced by constant `char::encode_utf8` (either a
+    /// direct `encode_utf8_raw` call or an inlined 1-byte ASCII `StoreThrough` + `SliceView`)
+    /// directly to its JS string literal.
+    fn const_utf8_from_encoded_str(&self, mut v: ValueId) -> Option<String> {
+        if !self.opts.is_optimized() || self.fat_str {
+            return None;
+        }
+        for _ in 0..12 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::PointerCoercion
+                        | CastKind::PtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => v = *src,
+                OpKind::Call { .. } => {
+                    let (ch, _) = self.encode_utf8_const_call(def)?;
+                    let mut buf = [0u8; 4];
+                    let utf8 = ch.encode_utf8(&mut buf);
+                    return Some(if self.bstr_enabled() {
+                        crate::lower::bstr::byte_string(utf8)
+                    } else {
+                        utf8.to_owned()
+                    });
+                }
+                OpKind::SliceView { ptr: base_ptr, len } => {
+                    // Inlined `encode_utf8_raw` for 1-byte ASCII: `dst[0] = b; sfp(dst, 1)`.
+                    if self.const_scalar_u128(*len) != Some(1) {
+                        return None;
+                    }
+                    let (bb_id, op_idx) = self.def_loc(v)?;
+                    let block = self.func.blocks.get(RBlockId(bb_id))?;
+                    let target_base = self.strip_ptr_forwards(*base_ptr);
+                    let limit = (op_idx as usize).min(block.plain_ops.len());
+                    for prior in block.plain_ops[..limit].iter().rev() {
+                        match &prior.kind {
+                            OpKind::StoreThrough {
+                                ptr: store_ptr,
+                                v: val,
+                            } => {
+                                if self.is_index_zero_of(*store_ptr, target_base) {
+                                    let byte = self.const_u8_byte(*val)?;
+                                    if byte < 128 {
+                                        return Some(String::from(char::from(byte)));
+                                    }
+                                }
+                                return None;
+                            }
+                            OpKind::Call { .. }
+                            | OpKind::Intrinsic { .. }
+                            | OpKind::Host { .. }
+                            | OpKind::Drop { .. }
+                            | OpKind::CellStore { .. } => return None,
+                            _ => {}
+                        }
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn strip_ptr_forwards(&self, mut v: ValueId) -> ValueId {
+        for _ in 0..8 {
+            let Some(def) = self.def_of(v) else {
+                break;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::PointerCoercion
+                        | CastKind::PtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => v = *src,
+                _ => break,
+            }
+        }
+        v
+    }
+
+    fn is_index_zero_of(&self, mut ptr_v: ValueId, target_base: ValueId) -> bool {
+        for _ in 0..8 {
+            if ptr_v == target_base {
+                return true;
+            }
+            let Some(def) = self.def_of(ptr_v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::PointerCoercion
+                        | CastKind::PtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => ptr_v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } => match path.as_slice() {
+                    []
+                    | [Proj::Deref]
+                    | [Proj::ConstantIndex {
+                        offset: 0,
+                        from_end: false,
+                        ..
+                    }]
+                    | [Proj::Deref, Proj::ConstantIndex {
+                        offset: 0,
+                        from_end: false,
+                        ..
+                    }] => ptr_v = *src,
+                    [Proj::Index(idx)] | [Proj::Deref, Proj::Index(idx)]
+                        if self.const_scalar_u128(*idx) == Some(0) =>
+                    {
+                        ptr_v = *src;
+                    }
+                    _ => return false,
+                },
+                OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
+                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => ptr_v = *src,
+                _ => return false,
+            }
+        }
+        ptr_v == target_base
+    }
+
+    fn const_u8_byte(&self, mut v: ValueId) -> Option<u8> {
+        for _ in 0..6 {
+            let def = self.def_of(v)?;
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::IntToInt | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => v = *src,
+                OpKind::Const(ConstTree::Scalar { bits, .. }) => {
+                    return Some((*bits & 0xFF) as u8);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn is_pure_const_u8_array_init(&self, mut v: ValueId) -> bool {
+        for _ in 0..4 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Const(_) => return true,
+                OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                OpKind::Repeat { v: elem, .. } => {
+                    return self.is_pure_const_u8_array_init(*elem);
+                }
+                OpKind::Aggregate { fields, .. } => {
+                    return fields.iter().all(|f| self.is_pure_const_u8_array_init(*f));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// True when `op` is a string search/strip call that folds `needle_val` to a constant string
+    /// via `const_utf8_from_encoded_str` without evaluating `expr_of(needle_val)`.
+    fn is_folded_encoded_str_consumer(&self, op: &Op, needle_val: ValueId) -> bool {
+        let OpKind::Call {
+            callee,
+            args,
+            semantic: CallSemantic::Standard(operation),
+            ..
+        } = &op.kind
+        else {
+            return false;
+        };
+        match operation {
+            StandardOperation::BstrStartsWith
+            | StandardOperation::BstrEndsWith
+            | StandardOperation::BstrContains => {
+                !self.fat_str
+                    && self.opts.is_optimized()
+                    && args.len() == 2
+                    && args[1] == needle_val
+                    && args[0] != needle_val
+            }
+            StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr => {
+                !self.fat_str
+                    && self.opts.is_optimized()
+                    && self.bstr_enabled()
+                    && args.len() == 4
+                    && args[3] == needle_val
+                    && !args[..3].contains(&needle_val)
+            }
+            StandardOperation::StrStartsWith
+            | StandardOperation::StrEndsWith
+            | StandardOperation::StrContains
+            | StandardOperation::StrStripPrefix
+            | StandardOperation::StrStripSuffix => {
+                if !self.bstr_enabled() || args.len() != 2 || args[1] != needle_val || args[0] == needle_val {
+                    return false;
+                }
+                let Some(res) = op.result else {
+                    return false;
+                };
+                let Callee::Direct { item, .. } = callee else {
+                    return false;
+                };
+                if self.abi.is_some_and(|abi| {
+                    abi.call_signature(*item)
+                        .is_some_and(|sig| sig.result.is_some())
+                }) {
+                    return false;
+                }
+                if !self.is_str_val(args[0]).unwrap_or(false)
+                    || !self.is_str_val(args[1]).unwrap_or(false)
+                {
+                    return false;
+                }
+                if matches!(
+                    operation,
+                    StandardOperation::StrStripPrefix | StandardOperation::StrStripSuffix
+                ) && self.option_variants(res).ok().flatten().is_none()
+                {
+                    return false;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// True iff `root_val` (an `encode_utf8_raw` result) is ONLY consumed by folded string
+    /// predicates through inlined forwarding ops, so the `encode_utf8_raw` call itself can be
+    /// completely elided without leaving any uninitialized local read.
+    fn all_uses_consumed_by_folded_str_pred(&self, root_val: ValueId) -> bool {
+        let mut tracked = BTreeSet::new();
+        tracked.insert(root_val);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in self.func.blocks.iter() {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    if tracked.contains(&res) {
+                        continue;
+                    }
+                    let forwards_tracked = match &op.kind {
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind:
+                                CastKind::PointerCoercion
+                                | CastKind::PtrToPtr
+                                | CastKind::Transmute
+                                | CastKind::Subtype,
+                            v: src,
+                            ..
+                        } => tracked.contains(src),
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            ..
+                        } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => {
+                            tracked.contains(src)
+                        }
+                        _ => false,
+                    };
+                    if forwards_tracked {
+                        // Every intermediate forwarding value must be inlined so lowering never
+                        // emits a standalone statement reading the elided `root_val`.
+                        if !self.is_inline(res) {
+                            return false;
+                        }
+                        tracked.insert(res);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let mut saw_consumer = false;
+        for block in self.func.blocks.iter() {
+            for op in block.all_ops() {
+                let mut uses_tracked = false;
+                op.kind.for_each_use(|u| {
+                    if tracked.contains(&u) {
+                        uses_tracked = true;
+                    }
+                });
+                if !uses_tracked {
+                    continue;
+                }
+                if op.result.is_some_and(|r| tracked.contains(&r)) {
+                    continue;
+                }
+                let mut all_ok = false;
+                for &t in &tracked {
+                    if self.is_folded_encoded_str_consumer(op, t) {
+                        all_ok = true;
+                        saw_consumer = true;
+                        break;
+                    }
+                }
+                if !all_ok {
+                    return false;
+                }
+            }
+            let mut term_uses_tracked = false;
+            block.term.for_each_use(|u| {
+                if tracked.contains(&u) {
+                    term_uses_tracked = true;
+                }
+            });
+            if term_uses_tracked {
+                return false;
+            }
+        }
+        saw_consumer
+    }
+
+    /// True iff `cell` is a `[u8; N]` scratch buffer whose only live uses are constant-char
+    /// `encode_utf8_raw*` calls whose results are all folded away by string predicates.
+    pub(in super::super) fn is_dead_encode_utf8_scratch_cell(&self, cell: CellId) -> bool {
+        if !self.opts.is_optimized() || !self.bstr_enabled() || self.fat_str {
+            return false;
+        }
+        if self.plan.param_cells.contains_key(&cell) {
+            return false;
+        }
+        let Ok(ty) = self.cell_ty(cell) else {
+            return false;
+        };
+        let is_byte_array = matches!(
+            value::kind(self.table, self.table.peeled(ty)),
+            Some(TypeKind::Array { element, length })
+                if *length > 0 && self.table.byte_element(*element)
+        );
+        if !is_byte_array {
+            return false;
+        }
+
+        let mut ptr_vals = BTreeSet::new();
+        for block in self.func.blocks.iter() {
+            for op in block.all_ops() {
+                match &op.kind {
+                    OpKind::CellAlloc(c) if *c == cell => {}
+                    OpKind::CellStore { cell: c, v } if *c == cell => {
+                        if !self.is_pure_const_u8_array_init(*v) {
+                            return false;
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        path,
+                        mutable: true,
+                    } if *c == cell => {
+                        if !path.is_empty() {
+                            return false;
+                        }
+                        let Some(res) = op.result else {
+                            return false;
+                        };
+                        ptr_vals.insert(res);
+                    }
+                    OpKind::CellLoad(c)
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::Drop {
+                        root: Root::Cell(c),
+                        ..
+                    } if *c == cell => return false,
+                    _ => {}
+                }
+            }
+        }
+        if ptr_vals.is_empty() {
+            return false;
+        }
+
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in self.func.blocks.iter() {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    if ptr_vals.contains(&res) {
+                        continue;
+                    }
+                    let forwards = matches!(
+                        &op.kind,
+                        OpKind::Copy(src)
+                            | OpKind::Move(src)
+                            | OpKind::Cast {
+                                kind: CastKind::PointerCoercion
+                                    | CastKind::PtrToPtr
+                                    | CastKind::Subtype,
+                                v: src,
+                                ..
+                            } if ptr_vals.contains(src)
+                    );
+                    if forwards {
+                        ptr_vals.insert(res);
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let mut saw_folded_call = false;
+        for block in self.func.blocks.iter() {
+            for op in block.all_ops() {
+                let mut uses_ptr = false;
+                op.kind.for_each_use(|u| {
+                    if ptr_vals.contains(&u) {
+                        uses_ptr = true;
+                    }
+                });
+                if !uses_ptr {
+                    continue;
+                }
+                if op.result.is_some_and(|r| ptr_vals.contains(&r)) {
+                    continue;
+                }
+                let Some((_, dst_v)) = self.encode_utf8_const_call(op) else {
+                    return false;
+                };
+                if !ptr_vals.contains(&dst_v) {
+                    return false;
+                }
+                if !op
+                    .result
+                    .is_some_and(|r| self.all_uses_consumed_by_folded_str_pred(r))
+                {
+                    return false;
+                }
+                saw_folded_call = true;
+            }
+            let mut term_uses_ptr = false;
+            block.term.for_each_use(|u| {
+                if ptr_vals.contains(&u) {
+                    term_uses_ptr = true;
+                }
+            });
+            if term_uses_ptr {
+                return false;
+            }
+        }
+        saw_folded_call
+    }
+
+    /// Lowers authenticated constant-char `core::char::methods::encode_utf8_raw*` / `encode_utf8`:
+    /// - Elides the call completely when its result only feeds folded string predicates and its
+    ///   scratch `[u8; N]` cell is otherwise dead;
+    /// - Otherwise inlines the 1..=4 constant UTF-8 byte writes directly without a bounds check
+    ///   or helper call when the destination buffer is statically proven large enough.
+    fn try_lower_encode_utf8_raw(
+        &mut self,
+        op: &Op,
+        _callee: &Callee,
+        _args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        let Some((ch, dst_v)) = self.encode_utf8_const_call(op) else {
+            return Ok(None);
+        };
+        if op
+            .result
+            .is_some_and(|r| self.all_uses_consumed_by_folded_str_pred(r))
+            && self
+                .cell_of_encode_utf8_dst(dst_v)
+                .is_some_and(|cell| self.is_dead_encode_utf8_scratch_cell(cell))
+        {
+            return Ok(Some(Lowered::value(jsast::undefined())));
+        }
+        let mut utf8_buf = [0u8; 4];
+        let utf8 = ch.encode_utf8(&mut utf8_buf).as_bytes();
+        let mut prelude = Vec::new();
+        let dst_expr = self.expr_of(dst_v)?;
+        let (buf, off) = match dst_expr {
+            Expr::Object(entries) => {
+                let mut b_opt = None;
+                let mut o_opt = None;
+                let mut l_opt = None;
+                for (k, v) in entries {
+                    if k == ptr::BUF {
+                        b_opt = Some(v);
+                    } else if k == ptr::OFF {
+                        o_opt = Some(v);
+                    } else if k == ptr::LEN {
+                        l_opt = Some(v);
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                let (Some(b), Some(o)) = (b_opt, o_opt) else {
+                    return Ok(None);
+                };
+                if let Some(l) = l_opt {
+                    if !jsast::is_droppable(&l) {
+                        prelude.push(jsast::expr_stmt(l));
+                    }
+                }
+                (
+                    self.bind_atom(b, &mut prelude),
+                    self.bind_atom(o, &mut prelude),
+                )
+            }
+            other => {
+                let d = self.bind_atom(other, &mut prelude);
+                (
+                    self.bind_atom(ptr::slot_buf(d.clone()), &mut prelude),
+                    self.bind_atom(ptr::slot_off(d), &mut prelude),
+                )
+            }
+        };
+        for (i, &byte) in utf8.iter().enumerate() {
+            let idx = if i == 0 {
+                off.clone()
+            } else if matches!(off, Expr::Num(v) if v == 0.0) {
+                jsast::num(i as f64)
+            } else {
+                jsast::binary(jsast::BinOp::Add, off.clone(), jsast::num(i as f64))
+            };
+            prelude.push(jsast::assign_stmt(
+                jsast::index(buf.clone(), idx),
+                jsast::num(f64::from(byte)),
+            ));
+        }
+        Ok(Some(Lowered::Value(
+            prelude,
+            ptr::fat_slice(buf, off, jsast::num(utf8.len() as f64)),
+        )))
+    }
+
+    /// Fast ASCII-first path for authenticated `core::str::converts::from_utf8` and
+    /// `core::str::validations::run_utf8_validation`.
+    ///
+    /// Scans bytes with a tight `byte < 128` loop; when every byte is ASCII, returns `Ok(...)`
+    /// directly without invoking `core`'s `align_offset` / `unscale_scalar` word loop. Any byte
+    /// `>= 128` falls back to the original Rust function so multi-byte UTF-8 and `Utf8Error`
+    /// details remain bit-identical.
+    fn try_lower_str_from_utf8(
+        &mut self,
+        op: &Op,
+        item: ItemId,
+        link_name: StrId,
+        args: &[ValueId],
+    ) -> Res<Option<Lowered>> {
+        if !self.items.get(&item).is_some_and(|e| e.is_core) {
+            return Ok(None);
+        }
+        let Some(sym) = self.interns.str(link_name) else {
+            return Ok(None);
+        };
+        let is_from_utf8 = is_core_str_from_utf8_link_name(sym);
+        let is_validate = !is_from_utf8 && is_core_str_run_utf8_validation_link_name(sym);
+        if !is_from_utf8 && !is_validate {
+            return Ok(None);
+        }
+        let [slice_v] = args else {
+            return Ok(None);
+        };
+        let Some(res) = op.result else {
+            return Ok(None);
+        };
+        let table = self.table;
+        let is_byte_slice = matches!(
+            table.get(table.peeled(self.ty_of(*slice_v)?)).map(|d| &d.kind),
+            Some(TypeKind::Reference {
+                pointee,
+                mutable: false,
+            }) if matches!(
+                table.get(table.peeled(*pointee)).map(|d| &d.kind),
+                Some(TypeKind::Slice(elem)) if table.byte_element(*elem)
+            )
+        );
+        if !is_byte_slice {
+            return Ok(None);
+        }
+
+        let physical = self.abi.and_then(|abi| abi.call_signature(item));
+        enum OkBuilder {
+            SentinelStr,
+            SentinelUnit,
+            CanonicalStr {
+                res_ty: TypeId,
+                ok_variant: u32,
+                ok_key: String,
+            },
+            CanonicalUnit {
+                res_ty: TypeId,
+                ok_variant: u32,
+            },
+        }
+        let ok_builder = match physical.and_then(|s| s.result.as_ref()) {
+            None => {
+                let res_ty = self.ty_of(res)?;
+                let variants = table.variants(table.peeled(res_ty));
+                let Some(ok_idx) = variants
+                    .iter()
+                    .position(|v| value::variant_name(self.interns, v) == "Ok")
+                else {
+                    return Ok(None);
+                };
+                if is_from_utf8 {
+                    let Some(ok_field) = variants[ok_idx].fields.first() else {
+                        return Ok(None);
+                    };
+                    if !crate::lower::bstr::is_str_pointer(table, ok_field.ty) {
+                        return Ok(None);
+                    }
+                    let Some(ok_key) = value::key_name(self.interns, ok_field.key) else {
+                        return Ok(None);
+                    };
+                    OkBuilder::CanonicalStr {
+                        res_ty,
+                        ok_variant: ok_idx as u32,
+                        ok_key,
+                    }
+                } else {
+                    if !variants[ok_idx].fields.iter().all(|f| table.is_zst(f.ty)) {
+                        return Ok(None);
+                    }
+                    OkBuilder::CanonicalUnit {
+                        res_ty,
+                        ok_variant: ok_idx as u32,
+                    }
+                }
+            }
+            Some(flat_res) => match flat_res.kind {
+                FlatResultKind::Sentinel(shape) => {
+                    if is_from_utf8 {
+                        let Some((_, ok_ty)) = shape.ok_field else {
+                            return Ok(None);
+                        };
+                        if !crate::lower::bstr::is_str_pointer(table, ok_ty) {
+                            return Ok(None);
+                        }
+                        OkBuilder::SentinelStr
+                    } else {
+                        if shape.ok_field.is_some() {
+                            return Ok(None);
+                        }
+                        OkBuilder::SentinelUnit
+                    }
+                }
+                _ => return Ok(None),
+            },
+        };
+
+        let param_mode = match physical.map(|s| s.params.as_slice()) {
+            None | Some([]) | Some([None]) => FromUtf8ParamMode::PlainSlice,
+            Some([Some(fp)]) => match fp.kind {
+                FlatParamKind::Slice { zero_offset, .. } => {
+                    FromUtf8ParamMode::FlatSlice { zero_offset }
+                }
+                FlatParamKind::ByteStr {
+                    mode: ByteStrParam::Full,
+                    ..
+                } => FromUtf8ParamMode::ByteStrFull,
+                FlatParamKind::ByteStr {
+                    mode: ByteStrParam::Sub,
+                    ..
+                } => FromUtf8ParamMode::ByteStrSub,
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+
+        let interns = self.interns;
+        let build_ok = |str_expr: Option<Expr>| -> Option<Expr> {
+            match &ok_builder {
+                OkBuilder::SentinelStr => str_expr,
+                OkBuilder::SentinelUnit => Some(jsast::undefined()),
+                OkBuilder::CanonicalStr {
+                    res_ty,
+                    ok_variant,
+                    ok_key,
+                } => value::enum_value(
+                    table,
+                    interns,
+                    *res_ty,
+                    *ok_variant,
+                    vec![(ok_key.clone(), str_expr?)],
+                ),
+                OkBuilder::CanonicalUnit { res_ty, ok_variant } => {
+                    value::enum_value(table, interns, *res_ty, *ok_variant, Vec::new())
+                }
+            }
+        };
+
+        let callee_name = match self.call_retargets.get(&item) {
+            Some(name) => name.as_str().to_owned(),
+            None => self.link_name(link_name)?,
+        };
+
+        if let Some(bv) = self.byte_view(*slice_v) {
+            return self.lower_from_utf8_byte_view(
+                bv,
+                *slice_v,
+                is_from_utf8,
+                param_mode,
+                &callee_name,
+                &build_ok,
+            );
+        }
+
+        let flat_zero_off = match param_mode {
+            FromUtf8ParamMode::PlainSlice => None,
+            FromUtf8ParamMode::FlatSlice { zero_offset } => Some(zero_offset),
+            FromUtf8ParamMode::ByteStrFull | FromUtf8ParamMode::ByteStrSub => return Ok(None),
+        };
+        self.lower_from_utf8_slice(
+            *slice_v,
+            is_from_utf8,
+            flat_zero_off,
+            &callee_name,
+            &build_ok,
+        )
+    }
+
+    fn lower_from_utf8_byte_view(
+        &mut self,
+        bv: ByteView,
+        slice_v: ValueId,
+        is_from_utf8: bool,
+        param_mode: FromUtf8ParamMode,
+        callee_name: &str,
+        build_ok: &dyn Fn(Option<Expr>) -> Option<Expr>,
+    ) -> Res<Option<Lowered>> {
+        let mut prelude = Vec::new();
+        match (bv.mode, param_mode) {
+            (
+                ByteViewMode::FullSlice,
+                FromUtf8ParamMode::PlainSlice | FromUtf8ParamMode::ByteStrFull,
+            ) => {
+                let is_bstr_full_param = matches!(param_mode, FromUtf8ParamMode::ByteStrFull);
+                let s = self.hold_str_val(slice_v, &mut prelude)?;
+                let Some(ok_expr) = build_ok(is_from_utf8.then(|| s.clone())) else {
+                    return Ok(None);
+                };
+                if bv.base_str.is_some_and(|b| self.is_known_ascii(b)) {
+                    return Ok(Some(Lowered::Value(prelude, ok_expr)));
+                }
+                let (bind_l, len_id) = self.temp(jsast::member(s.clone(), "length"));
+                let (bind_i, i_id) = self.temp(jsast::num(0));
+                prelude.push(bind_l);
+                prelude.push(bind_i);
+                let cond = jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Lt, i_id.clone(), len_id.clone()),
+                    jsast::binary(
+                        jsast::BinOp::Lt,
+                        jsast::method_call(s.clone(), "charCodeAt", vec![i_id.clone()]),
+                        jsast::num(128.0),
+                    ),
+                );
+                prelude.push(jsast::while_(
+                    cond,
+                    vec![jsast::assign_stmt(
+                        i_id.clone(),
+                        jsast::binary(jsast::BinOp::Add, i_id.clone(), jsast::num(1)),
+                    )],
+                ));
+                let fb_arg = if is_bstr_full_param {
+                    s
+                } else {
+                    jsast::rt_call("bstr_bytes", vec![s])
+                };
+                let fallback = jsast::call(jsast::id(callee_name), vec![fb_arg]);
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    jsast::cond(
+                        jsast::binary(jsast::BinOp::StrictEq, i_id, len_id),
+                        ok_expr,
+                        fallback,
+                    ),
+                )))
+            }
+            (ByteViewMode::VarSlice, FromUtf8ParamMode::ByteStrSub) => {
+                let (base, off, len) =
+                    self.extract_byte_view_var_slice(bv, slice_v, &mut prelude)?;
+                let ok_str = is_from_utf8.then(|| {
+                    let end = jsast::binary(jsast::BinOp::Add, off.clone(), len.clone());
+                    jsast::method_call(base.clone(), "slice", vec![off.clone(), end])
+                });
+                let Some(ok_expr) = build_ok(ok_str) else {
+                    return Ok(None);
+                };
+                if bv.base_str.is_some_and(|b| self.is_known_ascii(b)) {
+                    return Ok(Some(Lowered::Value(prelude, ok_expr)));
+                }
+                let (bind_i, i_id) = self.temp(jsast::num(0));
+                prelude.push(bind_i);
+                let idx = if matches!(off, Expr::Num(v) if v == 0.0) {
+                    i_id.clone()
+                } else {
+                    jsast::binary(jsast::BinOp::Add, off.clone(), i_id.clone())
+                };
+                let cond = jsast::binary(
+                    jsast::BinOp::And,
+                    jsast::binary(jsast::BinOp::Lt, i_id.clone(), len.clone()),
+                    jsast::binary(
+                        jsast::BinOp::Lt,
+                        jsast::method_call(base.clone(), "charCodeAt", vec![idx]),
+                        jsast::num(128.0),
+                    ),
+                );
+                prelude.push(jsast::while_(
+                    cond,
+                    vec![jsast::assign_stmt(
+                        i_id.clone(),
+                        jsast::binary(jsast::BinOp::Add, i_id.clone(), jsast::num(1)),
+                    )],
+                ));
+                let fallback = jsast::call(jsast::id(callee_name), vec![base, off, len.clone()]);
+                Ok(Some(Lowered::Value(
+                    prelude,
+                    jsast::cond(
+                        jsast::binary(jsast::BinOp::StrictEq, i_id, len),
+                        ok_expr,
+                        fallback,
+                    ),
+                )))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn lower_from_utf8_slice(
+        &mut self,
+        slice_v: ValueId,
+        is_from_utf8: bool,
+        flat_zero_off: Option<bool>,
+        callee_name: &str,
+        build_ok: &dyn Fn(Option<Expr>) -> Option<Expr>,
+    ) -> Res<Option<Lowered>> {
+        let mut prelude = Vec::new();
+        let slice_expr = self.expr_of(slice_v)?;
+        let (buf, off, len, plain_arg) = match slice_expr {
+            Expr::Object(entries) => {
+                let mut b_opt = None;
+                let mut o_opt = None;
+                let mut l_opt = None;
+                for (k, v) in entries {
+                    if k == ptr::BUF {
+                        b_opt = Some(v);
+                    } else if k == ptr::OFF {
+                        o_opt = Some(v);
+                    } else if k == ptr::LEN {
+                        l_opt = Some(v);
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                let (Some(b), Some(o), Some(l)) = (b_opt, o_opt, l_opt) else {
+                    return Ok(None);
+                };
+                let buf = self.bind_atom(b, &mut prelude);
+                let off = self.bind_atom(o, &mut prelude);
+                let len = self.bind_atom(l, &mut prelude);
+                let rebuilt = ptr::fat_slice(buf.clone(), off.clone(), len.clone());
+                (buf, off, len, rebuilt)
+            }
+            other => {
+                let s = self.bind_atom(other, &mut prelude);
+                let buf = self.bind_atom(ptr::slot_buf(s.clone()), &mut prelude);
+                let off = self.bind_atom(ptr::slot_off(s.clone()), &mut prelude);
+                let len = self.bind_atom(ptr::slot_len(s.clone()), &mut prelude);
+                (buf, off, len, s)
+            }
+        };
+        let fallback_args = match flat_zero_off {
+            None => vec![plain_arg],
+            Some(true) => vec![buf.clone(), len.clone()],
+            Some(false) => vec![buf.clone(), off.clone(), len.clone()],
+        };
+        let (bind_i, i_id) = self.temp(jsast::num(0));
+        prelude.push(bind_i);
+        let idx = if matches!(off, Expr::Num(v) if v == 0.0) {
+            i_id.clone()
+        } else {
+            jsast::binary(jsast::BinOp::Add, off.clone(), i_id.clone())
+        };
+        let cond = jsast::binary(
+            jsast::BinOp::And,
+            jsast::binary(jsast::BinOp::Lt, i_id.clone(), len.clone()),
+            jsast::binary(
+                jsast::BinOp::Lt,
+                jsast::index(buf.clone(), idx),
+                jsast::num(128.0),
+            ),
+        );
+        prelude.push(jsast::while_(
+            cond,
+            vec![jsast::assign_stmt(
+                i_id.clone(),
+                jsast::binary(jsast::BinOp::Add, i_id.clone(), jsast::num(1)),
+            )],
+        ));
+        let ok_str = is_from_utf8.then(|| jsast::rt_call("bstr_of", vec![buf, off, len.clone()]));
+        let Some(ok_expr) = build_ok(ok_str) else {
+            return Ok(None);
+        };
+        let fallback = jsast::call(jsast::id(callee_name), fallback_args);
+        Ok(Some(Lowered::Value(
+            prelude,
+            jsast::cond(
+                jsast::binary(jsast::BinOp::StrictEq, i_id, len),
+                ok_expr,
+                fallback,
+            ),
+        )))
+    }
+}
+
+/// Emits a 1-code-unit guarded `startsWith` / `endsWith` check for a multi-unit literal `lit`
+/// against an atomic string expression `s` (optionally at `pos`/`end`), allowing V8 to reject
+/// non-matching inputs with one inline `charCodeAt` comparison instead of entering `startsWith` /
+/// `endsWith`.
+fn guarded_str_affix(is_starts: bool, s: Expr, lit: &str, pos: Option<Expr>) -> Expr {
+    let pat = jsast::string(lit.to_owned());
+    if is_starts {
+        let first = f64::from(lit.encode_utf16().next().expect("non-empty literal"));
+        let idx = pos.clone().unwrap_or_else(|| jsast::num(0));
+        let args = match pos {
+            Some(p) => vec![pat, p],
+            None => vec![pat],
+        };
+        jsast::binary(
+            jsast::BinOp::And,
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::method_call(s.clone(), "charCodeAt", vec![idx]),
+                jsast::num(first),
+            ),
+            jsast::method_call(s, "startsWith", args),
+        )
+    } else {
+        let last = f64::from(lit.encode_utf16().last().expect("non-empty literal"));
+        let idx = match &pos {
+            Some(end) => jsast::binary(jsast::BinOp::Sub, end.clone(), jsast::num(1)),
+            None => jsast::binary(
+                jsast::BinOp::Sub,
+                jsast::member(s.clone(), "length"),
+                jsast::num(1),
+            ),
+        };
+        let args = match pos {
+            Some(end) => vec![pat, end],
+            None => vec![pat],
+        };
+        jsast::binary(
+            jsast::BinOp::And,
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::method_call(s.clone(), "charCodeAt", vec![idx]),
+                jsast::num(last),
+            ),
+            jsast::method_call(s, "endsWith", args),
+        )
+    }
+}
+
+fn has_16_hex_hash(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_core_encode_utf8_raw_link_name(name: &str) -> bool {
+    for prefix in [
+        "core$char$methods$encode_utf8_raw$h",
+        "core$char$methods$encode_utf8_raw_unchecked$h",
+        "core$char$encode_utf8_raw$h",
+        "core$char$encode_utf8_raw_unchecked$h",
+        "core$char$methods$encode_utf8$h",
+    ] {
+        if let Some(tail) = name.strip_prefix(prefix) {
+            if has_16_hex_hash(tail) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_core_str_from_utf8_link_name(name: &str) -> bool {
+    name.strip_prefix("core$str$converts$from_utf8$h")
+        .is_some_and(has_16_hex_hash)
+}
+
+fn is_core_str_run_utf8_validation_link_name(name: &str) -> bool {
+    name.strip_prefix("core$str$validations$run_utf8_validation$h")
+        .is_some_and(has_16_hex_hash)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+    use rcgjs_object::jir::repr::{
+        Carrier, CellDef, Func, RBlock, RBlockId, RTerm, ValueDef,
+    };
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, BodyKind, BodySemantic, DefinitionId, Signature,
+    };
+    use rcgjs_object::jir::types::{
+        EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
+        PointerForm, TypeDescriptor, TypeMeta, VariantDescriptor,
+    };
+    use rcgjs_object::jir::ItemClass;
+    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
+
+    use crate::analysis::byte_views::ByteViewPlan;
+    use crate::lower::js::{host, unsize};
+    use crate::lower::{LowerInput, NestedClone};
+    use crate::opts::{OptimizerMode, Opts, Profile};
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, bits } => Some(IntFacts {
+                signed,
+                bits,
+                repr: if bits > 32 {
+                    IntRepr::BigInt
+                } else {
+                    IntRepr::Number
+                },
+            }),
+            _ => None,
+        };
+        let byte_element = matches!(
+            kind,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8
+            }
+        );
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(size),
+                align: Some(size.max(1)),
+                sized: true,
+                zst: size == 0,
+                ..LayoutFacts::default()
+            },
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: is_indirect,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                is_primitive_enum: false,
+                unsized_tail: None,
+                byte_element,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+            meta: TypeMeta::default(),
+        }
+    }
+
+    fn mk_op(result: Option<ValueId>, kind: OpKind) -> Op {
+        Op {
+            result,
+            kind,
+            origin: OriginId(0),
+        }
+    }
+
+    fn mk_item(local_hash: u64) -> ItemId {
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 2,
+                local_hash,
+            },
+            instantiation: 1,
+        }
+    }
+
+    fn mk_entry(name: &str, params: usize, is_core: bool) -> host::ItemEntry {
+        host::ItemEntry {
+            name: name.to_owned(),
+            params,
+            abi_known: true,
+            result: None,
+            arguments: Vec::new(),
+            caller_location: false,
+            caller_location_def: None,
+            is_core,
+            is_zst_closure_receiver: false,
+            standard: None,
+        }
+    }
+
+    fn lower_test_func(interns: &Interns, func: &Func, items: &host::ItemIndex) -> String {
+        let body = Body {
+            item: func.item,
+            kind: BodyKind::Function {
+                locals: IndexVec::new(),
+                blocks: IndexVec::new(),
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: func.sig.clone(),
+        };
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: "test_fn".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let js_name = JsName::new("test_fn".to_owned());
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let vtables = unsize::VtableIndex::new();
+        let input = LowerInput {
+            name: &js_name,
+            summary: &summary,
+            body: &body,
+            origins: None,
+            interns,
+            table: &interns.types,
+            opts: &opts,
+            items,
+            drop_glue: host::EMPTY_DROP_GLUE,
+            vtables: &vtables,
+            spills: &[],
+            abi: None,
+            final_lowering: false,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            bigints: None,
+            byte_views: ByteViewPlan {
+                raw_byte_derefs: false,
+                elide_scale_scalar: true,
+            },
+            heap: None,
+            nested_clone: NestedClone::default(),
+            fat_str: false,
+        };
+        jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+    }
+
+    #[test]
+    fn link_name_auth_accepts_core_and_rejects_spoofs() {
+        assert!(is_core_encode_utf8_raw_link_name(
+            "core$char$methods$encode_utf8_raw$h0123456789abcdef"
+        ));
+        assert!(is_core_encode_utf8_raw_link_name(
+            "core$char$methods$encode_utf8_raw_unchecked$hfedcba9876543210"
+        ));
+        assert!(!is_core_encode_utf8_raw_link_name(
+            "user$char$methods$encode_utf8_raw$h0123456789abcdef"
+        ));
+        assert!(!is_core_encode_utf8_raw_link_name(
+            "core$char$methods$encode_utf8_raw$h1234"
+        ));
+        assert!(is_core_str_from_utf8_link_name(
+            "core$str$converts$from_utf8$h0123456789abcdef"
+        ));
+        assert!(!is_core_str_from_utf8_link_name(
+            "mycrate$str$converts$from_utf8$h0123456789abcdef"
+        ));
+        assert!(is_core_str_run_utf8_validation_link_name(
+            "core$str$validations$run_utf8_validation$h0123456789abcdef"
+        ));
+    }
+
+    #[test]
+    fn folds_const_encode_utf8_raw_ends_with_and_elides_dead_scratch_array() {
+        let mut interns = Interns::new();
+        let enc_sym = interns.intern_str("core$char$methods$encode_utf8_raw$h0123456789abcdef");
+        let ew_sym = interns.intern_str("core$str$bstr_ends_with$h0123456789abcdef");
+
+        let bool_ty = TypeId(1);
+        let u8_ty = TypeId(2);
+        let char_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str_ty = TypeId(5);
+        let arr4_ty = TypeId(6);
+        let mut_arr4_ty = TypeId(7);
+        let slice_u8_ty = TypeId(8);
+        let mut_slice_u8_ty = TypeId(9);
+
+        interns.types.insert(mk_desc(1, TypeKind::Bool, 1, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            false,
+        ));
+        interns.types.insert(mk_desc(3, TypeKind::Char, 4, false));
+        let mut str_desc = mk_desc(4, TypeKind::Str, 0, false);
+        str_desc.layout.sized = false;
+        str_desc.layout.size = None;
+        interns.types.insert(str_desc);
+        let mut ref_str_desc = mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        );
+        ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(ref_str_desc);
+        interns.types.insert(mk_desc(
+            6,
+            TypeKind::Array {
+                element: u8_ty,
+                length: 4,
+            },
+            4,
+            true,
+        ));
+        let mut mut_arr4_desc = mk_desc(
+            7,
+            TypeKind::Reference {
+                pointee: arr4_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        );
+        mut_arr4_desc.js.pointer_form = Some(PointerForm::Thin);
+        interns.types.insert(mut_arr4_desc);
+        let mut slice_u8_desc = mk_desc(8, TypeKind::Slice(u8_ty), 0, false);
+        slice_u8_desc.layout.sized = false;
+        slice_u8_desc.layout.size = None;
+        interns.types.insert(slice_u8_desc);
+        let mut mut_slice_desc = mk_desc(
+            9,
+            TypeKind::Reference {
+                pointee: slice_u8_ty,
+                mutable: true,
+            },
+            8,
+            false,
+        );
+        mut_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(mut_slice_desc);
+
+        let v = |ty| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let cell = CellId(0);
+        let enc_item = mk_item(1);
+        let ew_item = mk_item(2);
+        let func = Func {
+            item: mk_item(10),
+            sig: Signature {
+                arguments: vec![ref_str_ty],
+                result: bool_ty,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::from(vec![CellDef {
+                ty: arr4_ty,
+                boxed: false,
+                origin: OriginId(0),
+            }]),
+            values: IndexVec::from(vec![
+                v(ref_str_ty),      // v0: s: &str
+                v(arr4_ty),         // v1: [0u8; 4]
+                v(char_ty),         // v2: '\n'
+                v(mut_arr4_ty),     // v3: &mut buf
+                v(mut_slice_u8_ty), // v4: &mut [u8]
+                v(mut_slice_u8_ty), // v5: encode_utf8_raw('\n', v4)
+                v(ref_str_ty),      // v6: transmute to &str
+                v(bool_ty),         // v7: s.ends_with(v6)
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(None, OpKind::CellAlloc(cell)),
+                    mk_op(
+                        Some(ValueId(1)),
+                        OpKind::Const(ConstTree::Slice(vec![
+                            ConstTree::Scalar { bits: 0, bytes: 1 };
+                            4
+                        ])),
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell,
+                            v: ValueId(1),
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(2)),
+                        OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 }),
+                    ),
+                    mk_op(
+                        Some(ValueId(3)),
+                        OpKind::BorrowView {
+                            root: Root::Cell(cell),
+                            path: Vec::new(),
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(4)),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: ValueId(3),
+                            from: mut_arr4_ty,
+                            to: mut_slice_u8_ty,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(5)),
+                        OpKind::Call {
+                            callee: Callee::Direct {
+                                item: enc_item,
+                                link_name: enc_sym,
+                            },
+                            function: None,
+                            args: vec![ValueId(2), ValueId(4)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                            host: None,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(6)),
+                        OpKind::Cast {
+                            kind: CastKind::Transmute,
+                            v: ValueId(5),
+                            from: mut_slice_u8_ty,
+                            to: ref_str_ty,
+                        },
+                    ),
+                    mk_op(
+                        Some(ValueId(7)),
+                        OpKind::Call {
+                            callee: Callee::Direct {
+                                item: ew_item,
+                                link_name: ew_sym,
+                            },
+                            function: None,
+                            args: vec![ValueId(0), ValueId(6)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::BstrEndsWith),
+                            host: None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(7))),
+            }]),
+        };
+
+        let mut items = host::ItemIndex::new();
+        items.insert(
+            enc_item,
+            mk_entry(
+                "core$char$methods$encode_utf8_raw$h0123456789abcdef",
+                2,
+                true,
+            ),
+        );
+        let js = lower_test_func(&interns, &func, &items);
+        assert!(
+            js.contains("charCodeAt(") && js.contains("=== 10"),
+            "expected charCodeAt(len - 1) === 10:\n{js}"
+        );
+        assert!(
+            !js.contains("encode_utf8_raw")
+                && !js.contains("new Array(4)")
+                && !js.contains("bstr_of"),
+            "expected scratch array, encode_utf8_raw call, and bstr_of to be eliminated:\n{js}"
+        );
+    }
+
+    #[test]
+    fn from_utf8_emits_ascii_fast_path_for_core_and_rejects_spoof() {
+        let mut interns = Interns::new();
+        let ok_name = interns.intern_str("Ok");
+        let err_name = interns.intern_str("Err");
+        let f0_name = interns.intern_str("_0");
+        let core_sym = interns.intern_str("core$str$converts$from_utf8$h0123456789abcdef");
+
+        let u8_ty = TypeId(1);
+        let slice_u8_ty = TypeId(2);
+        let ref_slice_u8_ty = TypeId(3);
+        let str_ty = TypeId(4);
+        let ref_str_ty = TypeId(5);
+        let err_ty = TypeId(6);
+        let res_ty = TypeId(7);
+
+        interns.types.insert(mk_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            false,
+        ));
+        let mut slice_desc = mk_desc(2, TypeKind::Slice(u8_ty), 0, false);
+        slice_desc.layout.sized = false;
+        slice_desc.layout.size = None;
+        interns.types.insert(slice_desc);
+        let mut ref_slice_desc = mk_desc(
+            3,
+            TypeKind::Reference {
+                pointee: slice_u8_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        );
+        ref_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(ref_slice_desc);
+        let mut str_desc = mk_desc(4, TypeKind::Str, 0, false);
+        str_desc.layout.sized = false;
+        str_desc.layout.size = None;
+        interns.types.insert(str_desc);
+        let mut ref_str_desc = mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: str_ty,
+                mutable: false,
+            },
+            8,
+            false,
+        );
+        ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(ref_str_desc);
+        interns.types.insert(mk_desc(6, TypeKind::Bool, 1, false));
+        let mut res_desc = mk_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 77,
+                },
+                form: NominalForm::Enum,
+                args: Vec::new(),
+                variants: vec![
+                    VariantDescriptor {
+                        name: ok_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: ref_str_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: true,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: err_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0_name),
+                            ty: err_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            16,
+            false,
+        );
+        res_desc.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+        interns.types.insert(res_desc);
+
+        let from_utf8_item = mk_item(3);
+        let func = Func {
+            item: mk_item(20),
+            sig: Signature {
+                arguments: vec![ref_slice_u8_ty],
+                result: res_ty,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: ref_slice_u8_ty,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: res_ty,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![mk_op(
+                    Some(ValueId(1)),
+                    OpKind::Call {
+                        callee: Callee::Direct {
+                            item: from_utf8_item,
+                            link_name: core_sym,
+                        },
+                        function: None,
+                        args: vec![ValueId(0)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                        host: None,
+                    },
+                )],
+                term: RTerm::Return(Some(ValueId(1))),
+            }]),
+        };
+
+        // Core authenticated: emits ASCII fast-path loop + bstr_of + fallback.
+        let mut items_core = host::ItemIndex::new();
+        items_core.insert(
+            from_utf8_item,
+            mk_entry("core$str$converts$from_utf8$h0123456789abcdef", 1, true),
+        );
+        let js_core = lower_test_func(&interns, &func, &items_core);
+        assert!(
+            js_core.contains("< 128")
+                && js_core.contains("__rt.bstr_of(")
+                && js_core.contains("core$str$converts$from_utf8$h0123456789abcdef("),
+            "expected ASCII fast-path + bstr_of + fallback:\n{js_core}"
+        );
+
+        // Non-core spoof: must NOT emit ASCII fast-path.
+        let mut items_user = host::ItemIndex::new();
+        items_user.insert(
+            from_utf8_item,
+            mk_entry("core$str$converts$from_utf8$h0123456789abcdef", 1, false),
+        );
+        let js_user = lower_test_func(&interns, &func, &items_user);
+        assert!(
+            !js_user.contains("< 128") && !js_user.contains("__rt.bstr_of("),
+            "non-core spoof must not get from_utf8 fast path:\n{js_user}"
+        );
+    }
+
+    #[test]
+    fn guarded_starts_with_and_ends_with_emit_first_last_charcode_check() {
+        let sw = guarded_str_affix(true, jsast::id("s"), "mailto:", None);
+        assert_eq!(
+            jsast::expr_to_string(&sw),
+            "s.charCodeAt(0) === 109 && s.startsWith(\"mailto:\")"
+        );
+        let ew = guarded_str_affix(false, jsast::id("s"), "</p>\n", None);
+        assert_eq!(
+            jsast::expr_to_string(&ew),
+            "s.charCodeAt(s.length - 1) === 10 && s.endsWith(\"</p>\\n\")"
+        );
     }
 }

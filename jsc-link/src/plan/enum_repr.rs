@@ -35,13 +35,14 @@ use std::sync::Arc;
 
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::{
-    BlockId, Body, BodySemantic, Call, CallSemantic, Callee, ConstTree, Constant, DropGlue,
-    GlobalReference, HostPayload, ItemId, LocalId, Operand, OperandKind, Projection, Rvalue,
-    Statement, StatementKind, Terminator, TypeId, Unwind,
+    BlockId, Body, BodyKind, BodySemantic, BorrowKind, Call, CallSemantic, Callee, CastKind,
+    ConstTree, Constant, DropGlue, GlobalReference, HostPayload, ItemId, LocalId, Operand,
+    OperandKind, Place, Projection, Rvalue, Statement, StatementKind, Terminator, TypeId, Unwind,
 };
 use rcgjs_object::jir::types::{
-    BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, NominalAbi, NominalForm, PinnedBoundary,
-    PointerForm, TypeDescriptor, TypeKind, TypeTable,
+    BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IteratorIdentity, NominalAbi, NominalForm,
+    PinnedBoundary, PointerForm, RepresentationCandidate, TransparentField, TypeDescriptor,
+    TypeKind, TypeTable,
 };
 use rcgjs_object::object::ItemKind;
 
@@ -279,15 +280,24 @@ pub(crate) fn is_representation_opaque_runtime(callee: &Callee, interns: &Intern
     )
 }
 
-/// Outcome of link-time enum representation specialization and signed-`Int32` Smi `u32` struct
+/// Outcome of link-time enum representation specialization, single-non-ZST-field newtype erasure,
+/// deep-immutability analysis for `>4`-variant `IntTag` enums, and signed-`Int32` Smi `u32` struct
 /// field analysis.
 #[derive(Clone, Debug, Default)]
 pub struct EnumReprPlan {
     pub decisions: BTreeMap<TypeId, EnumRepr>,
+    /// Internal single-non-ZST-field newtype structs (e.g. `Rc<T>`, `Arc<T>`, user newtypes)
+    /// promoted to transparent wrappers over their offset-0 sole non-ZST field.
+    pub newtype_erasures: BTreeMap<TypeId, TransparentField>,
+    /// Internal `>4`-variant `IntTag { fieldless: false }` enums proven deeply immutable across
+    /// the whole program (`needs_clone = false`, enabling shared fieldless singletons in JS).
+    pub immutable_int_tag_enums: BTreeSet<TypeId>,
     pub null_niche_count: usize,
     pub sentinel_niche_count: usize,
     pub int_tag_fieldless_count: usize,
     pub int_tag_payload_count: usize,
+    pub newtype_erasure_count: usize,
+    pub immutable_int_tag_count: usize,
     /// Collision-free module-scope sentinel binding (`const $sn = {};`) allocated when
     /// `opts.chunks.is_empty()` and at least one [`EnumRepr::SentinelNiche`] enum is selected.
     pub sentinel_none: Option<JsName>,
@@ -300,7 +310,10 @@ pub struct EnumReprPlan {
 
 impl EnumReprPlan {
     pub fn is_empty(&self) -> bool {
-        self.decisions.is_empty() && self.smi_u32_fields.is_empty()
+        self.decisions.is_empty()
+            && self.newtype_erasures.is_empty()
+            && self.immutable_int_tag_enums.is_empty()
+            && self.smi_u32_fields.is_empty()
     }
 
     /// Synthesized module-scope sentinel item (`const $sn = {};`) when [`EnumRepr::SentinelNiche`]
@@ -362,8 +375,16 @@ pub fn specialize_table(
         return EnumReprPlan::default();
     }
 
-    let global_types = build_global_type_map(table);
-    let (excluded_enums, host_boundary_types, smi_u32_fields) = {
+    let mut global_types = build_global_type_map(table);
+    let (
+        excluded_enums,
+        host_boundary_types,
+        newtype_excluded,
+        cast_pairs,
+        mutated_enums,
+        unsafe_cell_types,
+        mut smi_u32_fields,
+    ) = {
         let mut scanner =
             EnumBoundaryScanner::new(table, offered, extra_excluded, &global_types, opts);
         let live_set: BTreeSet<&str> = reachable.iter().map(JsName::as_str).collect();
@@ -373,27 +394,52 @@ pub fn specialize_table(
         (
             scanner.excluded_enums,
             scanner.host_boundary_types,
+            scanner.newtype_excluded,
+            scanner.cast_pairs,
+            scanner.mutated_enums,
+            scanner.unsafe_cell_types,
             smi_u32_fields,
         )
     };
+
+    // Erase eligible single-non-ZST-field newtypes BEFORE enum niche selection so `Option<Wrap>`
+    // sees the exact inner payload type and preserves niche / `SentinelNiche` soundness.
+    let newtype_erasures = select_newtype_erasures(
+        &global_types,
+        &excluded_enums,
+        &newtype_excluded,
+        &cast_pairs,
+    );
+    if !newtype_erasures.is_empty() {
+        apply_newtype_erasures_to_global(&mut global_types, &newtype_erasures);
+        smi_u32_fields.retain(|(ty, _)| !newtype_erasures.contains_key(ty));
+    }
 
     let mut plan = select_enum_reprs(
         table,
         &global_types,
         &excluded_enums,
         &host_boundary_types,
+        &mutated_enums,
+        &unsafe_cell_types,
         opts,
     );
+    plan.newtype_erasure_count = newtype_erasures.len();
+    plan.newtype_erasures = newtype_erasures;
     plan.smi_u32_fields = smi_u32_fields;
 
-    if !plan.decisions.is_empty() {
+    if !plan.decisions.is_empty()
+        || !plan.newtype_erasures.is_empty()
+        || !plan.immutable_int_tag_enums.is_empty()
+    {
         rewrite_shared_interns(table, reachable, &plan);
     }
     plan
 }
 
 /// Scans every live item's descriptors, signatures, and reachable MIR blocks to record boundary
-/// enum exclusions, host-boundary types, and `smi_u32_fields` disqualifications.
+/// enum exclusions, host-boundary types, newtype exclusions, deep-immutability disqualifications,
+/// and `smi_u32_fields` disqualifications.
 struct EnumBoundaryScanner<'a> {
     table: &'a BTreeMap<JsName, LinkItem>,
     offered_set: BTreeSet<&'a str>,
@@ -403,8 +449,13 @@ struct EnumBoundaryScanner<'a> {
     opts: &'a Opts,
     excluded_enums: BTreeSet<TypeId>,
     host_boundary_types: BTreeSet<TypeId>,
+    newtype_excluded: BTreeSet<TypeId>,
+    cast_pairs: Vec<(TypeId, TypeId)>,
+    mutated_enums: BTreeSet<TypeId>,
+    unsafe_cell_types: BTreeSet<TypeId>,
     visited_excl: BTreeSet<TypeId>,
     visited_host: BTreeSet<TypeId>,
+    visited_mutated: BTreeSet<TypeId>,
     smi: SmiScanState,
 }
 
@@ -446,6 +497,31 @@ impl<'a> EnumBoundaryScanner<'a> {
             walk_type_id_global(ty, global_types, &mut excluded_enums, &mut visited_excl);
         }
 
+        // Protect any struct that appears as a field of a compiler-recognized container,
+        // boundary kind, or iterator (e.g. `RawVec`, `RawVecInner`, `MapEntry`) so hardcoded
+        // lowering paths never lose expected field names.
+        let mut newtype_excluded = BTreeSet::new();
+        for desc in global_types.values() {
+            if desc.meta.candidate != RepresentationCandidate::None
+                || desc.meta.boundary_kind != BoundaryKind::None
+                || desc.meta.iterator != IteratorIdentity::None
+            {
+                newtype_excluded.insert(desc.id);
+                for field in &desc.js.fields {
+                    newtype_excluded.insert(field.ty);
+                    newtype_excluded.insert(peel_global(field.ty, global_types));
+                }
+                if let TypeKind::Adt { variants, .. } = &desc.kind {
+                    for v in variants {
+                        for f in &v.fields {
+                            newtype_excluded.insert(f.ty);
+                            newtype_excluded.insert(peel_global(f.ty, global_types));
+                        }
+                    }
+                }
+            }
+        }
+
         Self {
             table,
             offered_set,
@@ -455,10 +531,37 @@ impl<'a> EnumBoundaryScanner<'a> {
             opts,
             excluded_enums,
             host_boundary_types: BTreeSet::new(),
+            newtype_excluded,
+            cast_pairs: Vec::new(),
+            mutated_enums: BTreeSet::new(),
+            unsafe_cell_types: BTreeSet::new(),
             visited_excl,
             visited_host: BTreeSet::new(),
+            visited_mutated: BTreeSet::new(),
             smi: SmiScanState::default(),
         }
+    }
+
+    fn walk_mutated(&mut self, ty: TypeId, interns: &Interns) {
+        walk_type_id(
+            ty,
+            interns,
+            self.global_types,
+            &mut self.mutated_enums,
+            &mut self.visited_mutated,
+        );
+    }
+
+    fn mark_place_mutated(
+        &mut self,
+        place: &Place,
+        locals: &[crate::jir::semantic::Local],
+        interns: &Interns,
+    ) {
+        if let Some(local_def) = locals.get(place.local.0 as usize) {
+            self.walk_mutated(local_def.ty, interns);
+        }
+        self.walk_mutated(place.ty, interns);
     }
 
     fn walk_excluded(&mut self, ty: TypeId, interns: &Interns) {
@@ -611,7 +714,9 @@ impl<'a> EnumBoundaryScanner<'a> {
 
         // 1. Pinned C-ABI descriptors walk transitively; `PinnedBoundary::Host` pins only the
         // host descriptor itself so user types stored inside `mires_js::HashMap` are not
-        // spuriously poisoned.
+        // spuriously poisoned. Also protect standard range/container helper structs whose field
+        // keys (`start`/`end`/`inner`/`value`) are matched by name in lowering, and mark
+        // `UnsafeCell` descriptors mutated for deep-immutability analysis.
         for desc in local.descriptors() {
             if desc.meta.abi == NominalAbi::C {
                 self.walk_both(desc.id, interns);
@@ -619,11 +724,49 @@ impl<'a> EnumBoundaryScanner<'a> {
                 self.excluded_enums.insert(desc.id);
                 self.host_boundary_types.insert(desc.id);
             }
+            if let TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } = &desc.kind
+            {
+                if let [variant] = variants.as_slice() {
+                    match interns.str(variant.name) {
+                        Some(
+                            "RangeFrom" | "RangeTo" | "RangeToInclusive" | "MapEntry" | "RawVec"
+                            | "RawVecInner",
+                        ) => {
+                            self.newtype_excluded.insert(desc.id);
+                        }
+                        Some("UnsafeCell") => {
+                            self.newtype_excluded.insert(desc.id);
+                            self.unsafe_cell_types.insert(desc.id);
+                            self.walk_mutated(desc.id, interns);
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
 
         let Some(body) = item.jir.body.as_ref() else {
             return;
         };
+
+        match &body.kind {
+            BodyKind::Static { init, mutable } => {
+                self.scan_const_tree(init, body.signature.result, local, interns, 0);
+                if *mutable {
+                    self.walk_mutated(body.signature.result, interns);
+                }
+            }
+            BodyKind::Vtable { concrete, .. } => {
+                self.newtype_excluded.insert(*concrete);
+                self.newtype_excluded
+                    .insert(peel_global(*concrete, self.global_types));
+            }
+            BodyKind::Function { .. } => {}
+        }
 
         if item.kind == ItemKind::Static {
             self.smi
@@ -664,7 +807,13 @@ impl<'a> EnumBoundaryScanner<'a> {
             for stmt in &block.statements {
                 self.scan_stmt(stmt, locals.as_slice(), local, interns);
             }
-            self.scan_terminator(&block.terminator, item_is_offered, local, interns);
+            self.scan_terminator(
+                &block.terminator,
+                item_is_offered,
+                locals.as_slice(),
+                local,
+                interns,
+            );
         }
     }
 
@@ -679,59 +828,109 @@ impl<'a> EnumBoundaryScanner<'a> {
             StatementKind::Assign {
                 destination: place,
                 value: rv,
-            } => match rv {
-                Rvalue::Cast {
-                    kind,
-                    value: op,
-                    result,
-                } => {
-                    self.scan_operand_consts(op, local, interns);
-                    self.smi
-                        .record_cast(*kind, op, *result, local, interns, self.global_types);
+            } => {
+                if !place.projection.is_empty() {
+                    self.mark_place_mutated(place, locals, interns);
                 }
-                Rvalue::Use(op) => {
-                    self.scan_operand_consts(op, local, interns);
-                    self.smi
-                        .record_use_assign(place, op, locals, local, self.global_types);
-                }
-                Rvalue::Repeat { value: op, .. }
-                | Rvalue::Unary { value: op, .. }
-                | Rvalue::WrapUnsafeBinder(op) => self.scan_operand_consts(op, local, interns),
-                Rvalue::Binary { left, right, .. } => {
-                    self.scan_operand_consts(left, local, interns);
-                    self.scan_operand_consts(right, local, interns);
-                }
-                Rvalue::Aggregate {
-                    result, operands, ..
-                } => {
-                    for op in operands {
+                match rv {
+                    Rvalue::Cast {
+                        kind,
+                        value: op,
+                        result,
+                    } => {
                         self.scan_operand_consts(op, local, interns);
                         self.smi
-                            .record_aggregate_operand(*result, op, local, self.global_types);
+                            .record_cast(*kind, op, *result, local, interns, self.global_types);
+                        if matches!(
+                            kind,
+                            CastKind::PointerCoercion
+                                | CastKind::DynUpcast { .. }
+                                | CastKind::Transmute
+                        ) {
+                            self.cast_pairs.push((op.ty, *result));
+                            let from_p = peel_global(op.ty, self.global_types);
+                            let to_p = peel_global(*result, self.global_types);
+                            if (from_p, to_p) != (op.ty, *result) {
+                                self.cast_pairs.push((from_p, to_p));
+                            }
+                        }
+                        if matches!(
+                            kind,
+                            CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion
+                        ) {
+                            self.walk_mutated(op.ty, interns);
+                            self.walk_mutated(*result, interns);
+                        }
                     }
+                    Rvalue::Use(op) => {
+                        self.scan_operand_consts(op, local, interns);
+                        self.smi
+                            .record_use_assign(place, op, locals, local, self.global_types);
+                    }
+                    Rvalue::Repeat { value: op, .. }
+                    | Rvalue::Unary { value: op, .. }
+                    | Rvalue::WrapUnsafeBinder(op) => self.scan_operand_consts(op, local, interns),
+                    Rvalue::Binary { left, right, .. } => {
+                        self.scan_operand_consts(left, local, interns);
+                        self.scan_operand_consts(right, local, interns);
+                    }
+                    Rvalue::Aggregate {
+                        result, operands, ..
+                    } => {
+                        for op in operands {
+                            self.scan_operand_consts(op, local, interns);
+                            self.smi
+                                .record_aggregate_operand(*result, op, local, self.global_types);
+                        }
+                    }
+                    Rvalue::Reference {
+                        place: ref_place,
+                        kind,
+                    } => {
+                        if !matches!(
+                            kind,
+                            BorrowKind::Shared | BorrowKind::FakeShallow | BorrowKind::FakeDeep
+                        ) {
+                            self.mark_place_mutated(ref_place, locals, interns);
+                        }
+                        self.smi
+                            .record_ref_place(ref_place, locals, local, self.global_types);
+                    }
+                    Rvalue::Reborrow {
+                        place: ref_place,
+                        mutable,
+                    } => {
+                        if *mutable {
+                            self.mark_place_mutated(ref_place, locals, interns);
+                        }
+                        self.smi
+                            .record_ref_place(ref_place, locals, local, self.global_types);
+                    }
+                    Rvalue::RawPointer {
+                        place: ref_place, ..
+                    } => {
+                        self.mark_place_mutated(ref_place, locals, interns);
+                        self.smi
+                            .record_ref_place(ref_place, locals, local, self.global_types);
+                    }
+                    Rvalue::Discriminant(_) | Rvalue::CopyForDeref(_) => {}
                 }
-                Rvalue::Reference { place, .. }
-                | Rvalue::RawPointer { place, .. }
-                | Rvalue::Reborrow { place, .. } => {
-                    self.smi
-                        .record_ref_place(place, locals, local, self.global_types);
-                }
-                Rvalue::Discriminant(_) | Rvalue::CopyForDeref(_) => {}
-            },
+            }
             StatementKind::Assume(op) => self.scan_operand_consts(op, local, interns),
             StatementKind::CopyNonOverlapping {
                 source,
                 destination,
                 count,
             } => {
+                self.walk_mutated(destination.ty, interns);
                 for op in [source, destination, count] {
                     self.scan_operand_consts(op, local, interns);
                 }
             }
-            StatementKind::SetDiscriminant { .. }
-            | StatementKind::StorageLive(_)
-            | StatementKind::StorageDead(_)
-            | StatementKind::Nop => {}
+            StatementKind::SetDiscriminant { place, .. } => {
+                self.mark_place_mutated(place, locals, interns);
+            }
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
         }
     }
 
@@ -739,6 +938,7 @@ impl<'a> EnumBoundaryScanner<'a> {
         &mut self,
         term: &Terminator,
         item_is_offered: bool,
+        locals: &[crate::jir::semantic::Local],
         local: &TypeTable,
         interns: &Interns,
     ) {
@@ -768,6 +968,9 @@ impl<'a> EnumBoundaryScanner<'a> {
                 }
             }
             Terminator::Call(call) => {
+                if !call.destination.projection.is_empty() {
+                    self.mark_place_mutated(&call.destination, locals, interns);
+                }
                 self.scan_call(call, item_is_offered, local, interns);
             }
             _ => {}
@@ -1220,7 +1423,12 @@ impl<'a> EnumBoundaryScanner<'a> {
                 }
             }
             ConstTree::Aggregate(fields) => {
+                // `constant.rs` peels `js.transparent` directly to the inner type without
+                // unwrapping `ConstTree::Aggregate`, so any non-transparent struct encoded as a
+                // `ConstTree::Aggregate` stays non-transparent.
                 let peeled = peel_global(ty, self.global_types);
+                self.newtype_excluded.insert(ty);
+                self.newtype_excluded.insert(peeled);
                 if let Some(desc) = lookup_desc(peeled, local, self.global_types) {
                     match &desc.kind {
                         TypeKind::Array { element, .. } => {
@@ -1301,6 +1509,254 @@ impl<'a> EnumBoundaryScanner<'a> {
     }
 }
 
+/// Selects eligible internal single-non-ZST-field newtype structs (such as `Rc<T>`, `Arc<T>`,
+/// and user wrapper structs) whose layout matches their offset-0 sole non-ZST field and that
+/// never cross a boundary or `ConstTree::Aggregate`.
+fn select_newtype_erasures(
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    excluded_enums: &BTreeSet<TypeId>,
+    newtype_excluded: &BTreeSet<TypeId>,
+    cast_pairs: &[(TypeId, TypeId)],
+) -> BTreeMap<TypeId, TransparentField> {
+    let mut cands: BTreeMap<TypeId, TransparentField> = BTreeMap::new();
+    for (&id, desc) in global_types {
+        if excluded_enums.contains(&id)
+            || newtype_excluded.contains(&id)
+            || desc.meta.abi != NominalAbi::Rust
+            || desc.meta.boundary != PinnedBoundary::None
+            || desc.meta.boundary_kind != BoundaryKind::None
+            || desc.meta.candidate != RepresentationCandidate::None
+            || desc.meta.iterator != IteratorIdentity::None
+            || desc.meta.tag_key.is_some()
+            || !desc.layout.sized
+            || desc.layout.zst
+            || desc.js.transparent.is_some()
+            || desc.js.crosses_transparent_union
+            || desc.js.unsized_tail.is_some()
+        {
+            continue;
+        }
+        let TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } = &desc.kind
+        else {
+            continue;
+        };
+        let [variant] = variants.as_slice() else {
+            continue;
+        };
+        let Some((field_idx, inner_ty)) = single_non_zst_field(&variant.fields, global_types)
+        else {
+            continue;
+        };
+        let Some(field_desc) = variant.fields.get(field_idx as usize) else {
+            continue;
+        };
+        if field_desc.offset != 0 {
+            continue;
+        }
+        let Some(inner_desc) = global_types.get(&inner_ty) else {
+            continue;
+        };
+        if !inner_desc.layout.sized
+            || inner_desc.layout.zst
+            || desc.layout.size.is_none()
+            || desc.layout.size != inner_desc.layout.size
+            || matches!(
+                inner_desc.kind,
+                TypeKind::Opaque | TypeKind::Foreign(_) | TypeKind::Never
+            )
+            || is_uninhabited_global(inner_ty, global_types)
+            || inner_desc.js.unsized_tail.is_some()
+            || inner_desc.js.crosses_transparent_union
+        {
+            continue;
+        }
+        cands.insert(
+            id,
+            TransparentField {
+                field: field_idx,
+                ty: inner_ty,
+            },
+        );
+    }
+
+    // Drop any cycle or excessively deep wrapper chain.
+    let cyclic: Vec<TypeId> = cands
+        .keys()
+        .copied()
+        .filter(|&start| {
+            let mut cur = start;
+            for _ in 0..16 {
+                let next = if let Some(tf) = cands.get(&cur) {
+                    Some(tf.ty)
+                } else if let Some(desc) = global_types.get(&cur) {
+                    if let Some(tf) = desc.js.transparent {
+                        Some(tf.ty)
+                    } else if let TypeKind::Pattern(base) = desc.kind {
+                        Some(base)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match next {
+                    Some(n) if n == start => return true,
+                    Some(n) => cur = n,
+                    None => return false,
+                }
+            }
+            true
+        })
+        .collect();
+    for id in cyclic {
+        cands.remove(&id);
+    }
+
+    // Enforce lockstep erasure across `PointerCoercion` / `DynUpcast` / `Transmute` pairs
+    // between two non-transparent structs (e.g. `CoerceUnsized` `Rc<T> -> Rc<dyn Trait>`).
+    let is_non_transparent_struct = |ty: TypeId| {
+        global_types.get(&ty).is_some_and(|d| {
+            d.js.transparent.is_none()
+                && matches!(
+                    d.kind,
+                    TypeKind::Adt {
+                        form: NominalForm::Struct,
+                        ..
+                    }
+                )
+        })
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(a, b) in cast_pairs {
+            let a_erased = cands.contains_key(&a);
+            let b_erased = cands.contains_key(&b);
+            if a_erased && !b_erased && is_non_transparent_struct(b) {
+                cands.remove(&a);
+                changed = true;
+            } else if b_erased && !a_erased && is_non_transparent_struct(a) {
+                cands.remove(&b);
+                changed = true;
+            }
+        }
+    }
+
+    cands
+}
+
+/// Computes topological erasure depth for a candidate newtype so inner newtypes are applied
+/// before outer newtypes wrapping them.
+fn newtype_chain_depth(
+    start: TypeId,
+    erasures: &BTreeMap<TypeId, TransparentField>,
+    mut lookup_inner: impl FnMut(TypeId) -> Option<TypeId>,
+) -> u32 {
+    let mut cur = start;
+    let mut depth = 0u32;
+    for _ in 0..16 {
+        let next = erasures
+            .get(&cur)
+            .map(|tf| tf.ty)
+            .or_else(|| lookup_inner(cur));
+        match next {
+            Some(n) if n != cur => {
+                depth += 1;
+                cur = n;
+            }
+            _ => break,
+        }
+    }
+    depth
+}
+
+/// Applies `erasures` to `global_types` before enum niche selection so `Option<Newtype>` observes
+/// the exact peeled inner type.
+fn apply_newtype_erasures_to_global(
+    global_types: &mut BTreeMap<TypeId, TypeDescriptor>,
+    erasures: &BTreeMap<TypeId, TransparentField>,
+) {
+    let mut ordered: Vec<(u32, TypeId, TransparentField)> = erasures
+        .iter()
+        .map(|(&id, &tf)| {
+            let depth = newtype_chain_depth(id, erasures, |t| {
+                let d = global_types.get(&t)?;
+                if let Some(inner) = d.js.transparent {
+                    Some(inner.ty)
+                } else if let TypeKind::Pattern(base) = d.kind {
+                    Some(base)
+                } else {
+                    None
+                }
+            });
+            (depth, id, tf)
+        })
+        .collect();
+    ordered.sort_by_key(|&(d, id, _)| (d, id));
+
+    for (_, id, tf) in ordered {
+        let target_peeled = peel_global(tf.ty, global_types);
+        let Some(target) = global_types.get(&target_peeled).cloned() else {
+            continue;
+        };
+        if let Some(desc) = global_types.get_mut(&id) {
+            apply_transparent_facts(desc, tf, &target);
+        }
+    }
+
+    // Cascade `peeled` + facts on any pre-existing outer transparent / `Pattern` wrappers.
+    let wrapper_ids: Vec<TypeId> = global_types
+        .values()
+        .filter_map(|d| (d.js.peeled != d.id).then_some(d.id))
+        .collect();
+    for id in wrapper_ids {
+        let new_peeled = peel_global(id, global_types);
+        if global_types[&id].js.peeled != new_peeled {
+            if let Some(target) = global_types.get(&new_peeled).cloned() {
+                if let Some(desc) = global_types.get_mut(&id) {
+                    copy_peeled_facts(desc, &target);
+                }
+            }
+        }
+    }
+}
+
+fn apply_transparent_facts(
+    desc: &mut TypeDescriptor,
+    tf: TransparentField,
+    target: &TypeDescriptor,
+) {
+    desc.js.transparent = Some(tf);
+    copy_peeled_facts(desc, target);
+    if let Some(field) = desc.js.fields.get_mut(tf.field as usize) {
+        field.key = FieldKey::Transparent;
+    }
+    if let TypeKind::Adt { variants, .. } = &mut desc.kind {
+        if let Some(variant) = variants.first_mut() {
+            if let Some(field) = variant.fields.get_mut(tf.field as usize) {
+                field.key = FieldKey::Transparent;
+            }
+        }
+    }
+}
+
+fn copy_peeled_facts(desc: &mut TypeDescriptor, target: &TypeDescriptor) {
+    desc.js.peeled = target.js.peeled;
+    desc.js.int = target.js.int;
+    desc.js.is_indirect = target.js.is_indirect;
+    desc.js.needs_clone = target.js.needs_clone;
+    desc.js.enum_repr = target.js.enum_repr;
+    desc.js.is_primitive_enum = target.js.is_primitive_enum;
+    desc.js.pointer_form = target.js.pointer_form;
+    desc.js.byte_element = target.js.byte_element;
+    desc.js.unsized_tail = target.js.unsized_tail;
+    desc.js.crosses_transparent_union = target.js.crosses_transparent_union;
+}
+
 /// Candidate 2-variant enum eligible for bottom-up `NullNiche` / `SentinelNiche` selection.
 struct NicheCandidate {
     depth: u32,
@@ -1318,6 +1774,8 @@ fn select_enum_reprs(
     global_types: &BTreeMap<TypeId, TypeDescriptor>,
     excluded_enums: &BTreeSet<TypeId>,
     host_boundary_types: &BTreeSet<TypeId>,
+    mutated_enums: &BTreeSet<TypeId>,
+    unsafe_cell_types: &BTreeSet<TypeId>,
     opts: &Opts,
 ) -> EnumReprPlan {
     let mut plan = EnumReprPlan::default();
@@ -1486,11 +1944,148 @@ fn select_enum_reprs(
         }
     }
 
+    // Pass D: Identify deeply immutable `>4`-variant `IntTag { fieldless: false }` enums so
+    // lowering can set `needs_clone = false` and hoist fieldless variants to shared singletons.
+    collect_immutable_int_tag_enums(
+        &mut plan,
+        global_types,
+        mutated_enums,
+        unsafe_cell_types,
+    );
+
     plan
 }
 
-/// Applies `plan.decisions` to every live item's `TypeTable`, deduplicating mutated `Arc<Interns>`
-/// by original pointer identity so items from the same crate share one table.
+/// Identifies deeply immutable `>4`-variant `IntTag { fieldless: false }` enums so lowering can
+/// set `needs_clone = false` and hoist fieldless variants to shared singletons.
+///
+/// JS primitive values (`u32`, `f64`, `bool`, `char`, `IntTag { fieldless: true }`,
+/// `NullNiche`/`SentinelNiche` over those, non-fat `&T`) are immutable by value even if the
+/// same primitive type appears as a field of some other `&mut`-borrowed struct/enum, whereas
+/// `UnsafeCell` wrappers along any transparent chain are always rejected.
+fn collect_immutable_int_tag_enums(
+    plan: &mut EnumReprPlan,
+    global_types: &BTreeMap<TypeId, TypeDescriptor>,
+    mutated_enums: &BTreeSet<TypeId>,
+    unsafe_cell_types: &BTreeSet<TypeId>,
+) {
+    let effective_direct_immutable = |ty: TypeId| -> bool {
+        let mut cur = ty;
+        for _ in 0..16 {
+            if unsafe_cell_types.contains(&cur) {
+                return false;
+            }
+            let Some(d) = global_types.get(&cur) else {
+                return false;
+            };
+            if d.layout.zst {
+                return true;
+            }
+            if let Some(tf) = d.js.transparent {
+                if tf.ty != cur {
+                    cur = tf.ty;
+                    continue;
+                }
+            }
+            if let TypeKind::Pattern(base) = d.kind {
+                if base != cur {
+                    cur = base;
+                    continue;
+                }
+            }
+            match plan.decisions.get(&cur).copied().or(d.js.enum_repr) {
+                Some(EnumRepr::IntTag { fieldless: true }) => return true,
+                Some(EnumRepr::NullNiche { some_variant, .. }) => {
+                    let TypeKind::Adt { variants, .. } = &d.kind else {
+                        return false;
+                    };
+                    let Some(f) = variants.get(some_variant as usize).and_then(|v| v.fields.first())
+                    else {
+                        return false;
+                    };
+                    cur = f.ty;
+                    continue;
+                }
+                Some(EnumRepr::SentinelNiche {
+                    some_variant,
+                    some_field,
+                    ..
+                }) => {
+                    let TypeKind::Adt { variants, .. } = &d.kind else {
+                        return false;
+                    };
+                    let Some(f) = variants
+                        .get(some_variant as usize)
+                        .and_then(|v| v.fields.get(some_field as usize))
+                    else {
+                        return false;
+                    };
+                    cur = f.ty;
+                    continue;
+                }
+                _ => {
+                    return !d.js.is_indirect
+                        && !d.js.needs_clone
+                        && matches!(
+                            d.kind,
+                            TypeKind::Bool
+                                | TypeKind::Char
+                                | TypeKind::Integer { .. }
+                                | TypeKind::Float { .. }
+                                | TypeKind::Never
+                                | TypeKind::Str
+                                | TypeKind::FnDef { .. }
+                                | TypeKind::FnPtr { .. }
+                                | TypeKind::Reference { mutable: false, .. }
+                        );
+                }
+            }
+        }
+        false
+    };
+
+    for (&id, &repr) in &plan.decisions {
+        if !matches!(repr, EnumRepr::IntTag { fieldless: false }) || mutated_enums.contains(&id) {
+            continue;
+        }
+        let Some(desc) = global_types.get(&id) else {
+            continue;
+        };
+        if desc.layout.needs_drop || desc.meta.tag_key.is_some() {
+            continue;
+        }
+        let TypeKind::Adt {
+            form: NominalForm::Enum,
+            variants,
+            ..
+        } = &desc.kind
+        else {
+            continue;
+        };
+        if variants.len() <= 4 {
+            continue;
+        }
+        let has_fieldless = variants
+            .iter()
+            .any(|v| v.fields.iter().all(|f| is_zst_global(f.ty, global_types)));
+        if !has_fieldless {
+            continue;
+        }
+        let all_payloads_immutable = variants.iter().all(|v| {
+            v.fields.iter().all(|f| {
+                is_zst_global(f.ty, global_types) || effective_direct_immutable(f.ty)
+            })
+        });
+        if all_payloads_immutable {
+            plan.immutable_int_tag_enums.insert(id);
+            plan.immutable_int_tag_count += 1;
+        }
+    }
+}
+
+/// Applies `plan` (`newtype_erasures`, `decisions`, and `immutable_int_tag_enums`) to every live
+/// item's `TypeTable`, deduplicating mutated `Arc<Interns>` by original pointer identity so items
+/// from the same crate share one table.
 fn rewrite_shared_interns(
     table: &mut BTreeMap<JsName, LinkItem>,
     reachable: &[JsName],
@@ -1510,7 +2105,13 @@ fn rewrite_shared_interns(
             cached.clone()
         } else {
             let mut cloned = orig_interns.clone();
-            apply_decisions_to_table(&mut cloned.types, &plan.decisions, sentinel_str);
+            apply_decisions_to_table(
+                &mut cloned.types,
+                &plan.newtype_erasures,
+                &plan.decisions,
+                &plan.immutable_int_tag_enums,
+                sentinel_str,
+            );
             let arc = Arc::new(cloned);
             mutated_interns.insert(key, arc.clone());
             arc
@@ -2046,13 +2647,69 @@ fn reachable_mir_blocks(body: &Body, fold_runtime_checks: bool) -> BTreeSet<Bloc
     visited
 }
 
-/// Applies `decisions` to one `TypeTable`, cascading to transparent/pattern wrappers and
-/// references whose pointee transitioned from `is_indirect = true` to `false`.
+/// Applies `newtype_erasures`, `decisions`, and `immutable_int_tag_enums` to one `TypeTable`,
+/// cascading to transparent/pattern wrappers and references whose pointee transitioned from
+/// `is_indirect = true` to `false`.
 fn apply_decisions_to_table(
     table: &mut TypeTable,
+    newtype_erasures: &BTreeMap<TypeId, TransparentField>,
     decisions: &BTreeMap<TypeId, EnumRepr>,
+    immutable_int_tag_enums: &BTreeSet<TypeId>,
     sentinel_none: Option<&str>,
 ) {
+    // Pass 0: Erase single-non-ZST-field newtypes in ascending wrapper depth order, then cascade
+    // `peeled` and JS facts onto any pre-existing outer transparent / `Pattern` wrappers.
+    if !newtype_erasures.is_empty() {
+        let mut ordered: Vec<(u32, TypeId, TransparentField)> = newtype_erasures
+            .iter()
+            .filter(|(&id, _)| table.get(id).is_some())
+            .map(|(&id, &tf)| {
+                let depth = newtype_chain_depth(id, newtype_erasures, |t| {
+                    let d = table.get(t)?;
+                    if let Some(inner) = d.js.transparent {
+                        Some(inner.ty)
+                    } else if let TypeKind::Pattern(base) = d.kind {
+                        Some(base)
+                    } else {
+                        None
+                    }
+                });
+                (depth, id, tf)
+            })
+            .collect();
+        ordered.sort_by_key(|&(d, id, _)| (d, id));
+
+        for (_, id, tf) in ordered {
+            let target_peeled = table.peeled(tf.ty);
+            let Some(target) = table.get(target_peeled).cloned() else {
+                continue;
+            };
+            if let Some(desc) = table.get_mut(id) {
+                apply_transparent_facts(desc, tf, &target);
+            }
+        }
+
+        let outer_wrappers: Vec<(TypeId, TypeId)> = table
+            .descriptors()
+            .iter()
+            .filter_map(|desc| {
+                if desc.js.peeled == desc.id {
+                    return None;
+                }
+                let next_peeled = table.peeled(desc.js.peeled);
+                (next_peeled != desc.js.peeled).then_some((desc.id, next_peeled))
+            })
+            .collect();
+        for (id, new_peeled) in outer_wrappers {
+            let Some(target) = table.get(new_peeled).cloned() else {
+                continue;
+            };
+            if let Some(desc) = table.get_mut(id) {
+                copy_peeled_facts(desc, &target);
+            }
+        }
+    }
+
     // Pass 1a: `IntTag { fieldless: true }` first so `needs_clone` is false when `NullNiche` /
     // `SentinelNiche` queries its payload.
     for (&id, &repr) in decisions {
@@ -2127,6 +2784,9 @@ fn apply_decisions_to_table(
         if let EnumRepr::IntTag { fieldless: false } = repr {
             if let Some(desc) = table.get_mut(id) {
                 desc.js.enum_repr = Some(repr);
+                if immutable_int_tag_enums.contains(&id) {
+                    desc.js.needs_clone = false;
+                }
             }
         }
     }
@@ -2138,7 +2798,10 @@ fn apply_decisions_to_table(
         .iter()
         .filter_map(|desc| {
             let peeled = desc.js.peeled;
-            if peeled == desc.id || !decisions.contains_key(&peeled) {
+            if peeled == desc.id
+                || (!decisions.contains_key(&peeled)
+                    && !immutable_int_tag_enums.contains(&peeled))
+            {
                 return None;
             }
             let target = table.get(peeled)?;
@@ -4371,5 +5034,504 @@ mod tests {
             !plan.decisions.contains_key(&t_opt_unoffered),
             "unoffered once closure must conservatively protect its return enum"
         );
+    }
+
+    #[test]
+    fn erases_single_non_zst_newtypes_preserves_niches_and_protects_boundaries() {
+        let mut interns = Interns::default();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_ptr = interns.intern_str("ptr");
+        let s_phantom = interns.intern_str("phantom");
+        let s_alloc = interns.intern_str("alloc");
+        let s_rc = interns.intern_str("Rc");
+        let s_wrap = interns.intern_str("WrapOpt");
+        let s_range_from = interns.intern_str("RangeFrom");
+        let s_start = interns.intern_str("start");
+        let s_c_wrap = interns.intern_str("CWrap");
+        let s_const_wrap = interns.intern_str("ConstWrap");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_raw_ptr = TypeId(3);
+        let t_rc = TypeId(4);
+        let t_ref_rc = TypeId(5);
+        let t_opt_u32 = TypeId(6);
+        let t_wrap_opt = TypeId(7);
+        let t_opt_wrap_opt = TypeId(8);
+        let t_range_from = TypeId(9);
+        let t_c_wrap = TypeId(10);
+        let t_const_wrap = TypeId(11);
+
+        interns.intern_type(unit_desc(t_unit));
+        interns.intern_type(u32_desc(t_u32));
+        let mut raw_ptr_js = base_facts(t_raw_ptr);
+        raw_ptr_js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(TypeDescriptor {
+            id: t_raw_ptr,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_u32,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: raw_ptr_js,
+        });
+
+        // `Rc`-shaped struct: `{ ptr: *const u32, phantom: (), alloc: () }` (size 4, offset 0).
+        let mk_struct = |id: TypeId,
+                         def_hash: u64,
+                         vname: StrId,
+                         fields: Vec<FieldDescriptor>,
+                         size: u64,
+                         abi: NominalAbi| {
+            let mut js = base_facts(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.fields = fields.clone();
+            TypeDescriptor {
+                id,
+                name: Some(vname),
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: def_hash,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Struct,
+                    variants: vec![VariantDescriptor {
+                        name: vname,
+                        fields,
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(size),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta {
+                    abi,
+                    ..TypeMeta::default()
+                },
+                js,
+            }
+        };
+
+        interns.intern_type(mk_struct(
+            t_rc,
+            100,
+            s_rc,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(s_ptr),
+                    ty: t_raw_ptr,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_phantom),
+                    ty: t_unit,
+                    offset: 4,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(s_alloc),
+                    ty: t_unit,
+                    offset: 4,
+                },
+            ],
+            4,
+            NominalAbi::Rust,
+        ));
+        interns.intern_type(ref_desc(t_ref_rc, t_rc, PointerForm::Thin));
+        interns.intern_type(option_desc(t_opt_u32, t_u32, s_none, s_some, s_f0));
+        interns.intern_type(mk_struct(
+            t_wrap_opt,
+            102,
+            s_wrap,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: t_opt_u32,
+                offset: 0,
+            }],
+            8,
+            NominalAbi::Rust,
+        ));
+        interns.intern_type(option_desc(
+            t_opt_wrap_opt,
+            t_wrap_opt,
+            s_none,
+            s_some,
+            s_f0,
+        ));
+        interns.intern_type(mk_struct(
+            t_range_from,
+            104,
+            s_range_from,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_start),
+                ty: t_u32,
+                offset: 0,
+            }],
+            4,
+            NominalAbi::Rust,
+        ));
+        interns.intern_type(mk_struct(
+            t_c_wrap,
+            105,
+            s_c_wrap,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: t_u32,
+                offset: 0,
+            }],
+            4,
+            NominalAbi::C,
+        ));
+        interns.intern_type(mk_struct(
+            t_const_wrap,
+            106,
+            s_const_wrap,
+            vec![FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: t_u32,
+                offset: 0,
+            }],
+            4,
+            NominalAbi::Rust,
+        ));
+
+        let shared = Arc::new(interns);
+        let const_use_body = Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 200,
+                },
+                instantiation: 0,
+            },
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                    crate::jir::semantic::Local {
+                        id: LocalId(0),
+                        ty: t_unit,
+                        role: crate::jir::semantic::LocalRole::Return,
+                    },
+                    crate::jir::semantic::Local {
+                        id: LocalId(1),
+                        ty: t_const_wrap,
+                        role: crate::jir::semantic::LocalRole::Temporary,
+                    },
+                ]),
+                blocks: rcgjs_object::index_vec::IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(1),
+                                projection: Vec::new(),
+                                ty: t_const_wrap,
+                            },
+                            value: Rvalue::Use(Operand {
+                                kind: OperandKind::Constant(Constant::Memory(
+                                    ConstTree::Aggregate(vec![ConstTree::Scalar {
+                                        bits: 7,
+                                        bytes: 4,
+                                    }]),
+                                )),
+                                ty: t_const_wrap,
+                            }),
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        };
+        let mut table = BTreeMap::new();
+        let fn_name = JsName::new("internal_fn".to_owned());
+        let mut jir = LinkJir::default();
+        jir.body = Some(const_use_body);
+        jir.use_shared_interns(shared);
+        table.insert(
+            fn_name.clone(),
+            LinkItem {
+                js: String::new(),
+                name: fn_name.clone(),
+                kind: ItemKind::Fn,
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir,
+            },
+        );
+        let reachable = vec![fn_name.clone()];
+        let offered = vec![fn_name.clone()];
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
+        // 1. `Rc` is erased to `*const u32`, and `&Rc` cascades `Thin -> Slot`.
+        assert_eq!(
+            plan.newtype_erasures.get(&t_rc),
+            Some(&TransparentField {
+                field: 0,
+                ty: t_raw_ptr
+            })
+        );
+        let updated = &table[&fn_name].jir.interns().unwrap().types;
+        assert_eq!(updated.peeled(t_rc), t_raw_ptr);
+        assert!(!updated.is_indirect(t_rc));
+        assert!(!updated.needs_clone(t_rc));
+        assert_eq!(updated.pointer_form(t_ref_rc), Some(PointerForm::Slot));
+        assert_eq!(
+            updated.field(t_rc, None, 0).map(|f| f.key),
+            Some(FieldKey::Transparent)
+        );
+
+        // 2. `WrapOpt(Option<u32>)` is erased, `Option<u32>` gets `NullNiche`, and outer
+        //    `Option<WrapOpt>` sees the peeled `NullNiche` and safely picks `SentinelNiche`!
+        assert!(plan.newtype_erasures.contains_key(&t_wrap_opt));
+        assert!(matches!(
+            plan.decisions.get(&t_opt_u32),
+            Some(EnumRepr::NullNiche { .. })
+        ));
+        assert!(matches!(
+            plan.decisions.get(&t_opt_wrap_opt),
+            Some(EnumRepr::SentinelNiche { .. })
+        ));
+
+        // 3. `RangeFrom`, `#[repr(C)]`, and `ConstTree::Aggregate` structs are NOT erased.
+        assert!(!plan.newtype_erasures.contains_key(&t_range_from));
+        assert!(!plan.newtype_erasures.contains_key(&t_c_wrap));
+        assert!(!plan.newtype_erasures.contains_key(&t_const_wrap));
+    }
+
+    #[test]
+    fn marks_deeply_immutable_gt4_int_tag_enum_no_clone_and_rejects_mutated_one() {
+        let mut interns = Interns::default();
+        let s_f0 = interns.intern_str("_0");
+        let v_names: Vec<StrId> = (0..5)
+            .map(|i| interns.intern_str(&format!("V{i}")))
+            .collect();
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_immut_enum = TypeId(3);
+        let t_mut_enum = TypeId(4);
+        let t_ref_mut_enum = TypeId(5);
+
+        interns.intern_type(unit_desc(t_unit));
+        interns.intern_type(u32_desc(t_u32));
+
+        let mk_5_enum = |id: TypeId, def_hash: u64| {
+            let mut js = base_facts(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+            let variants = vec![
+                VariantDescriptor {
+                    name: v_names[0],
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_u32,
+                        offset: 4,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: v_names[1],
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_f0),
+                        ty: t_u32,
+                        offset: 4,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: v_names[2],
+                    fields: Vec::new(),
+                    logical_discr: 2,
+                    physical_tag: Some(NominalDiscriminant { bits: 2, bytes: 1 }),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: v_names[3],
+                    fields: Vec::new(),
+                    logical_discr: 3,
+                    physical_tag: Some(NominalDiscriminant { bits: 3, bytes: 1 }),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: v_names[4],
+                    fields: Vec::new(),
+                    logical_discr: 4,
+                    physical_tag: Some(NominalDiscriminant { bits: 4, bytes: 1 }),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ];
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: def_hash,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Enum,
+                    variants,
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(8),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js,
+            }
+        };
+        interns.intern_type(mk_5_enum(t_immut_enum, 300));
+        interns.intern_type(mk_5_enum(t_mut_enum, 301));
+        let mut ref_mut_d = ref_desc(t_ref_mut_enum, t_mut_enum, PointerForm::Thin);
+        ref_mut_d.kind = TypeKind::Reference {
+            pointee: t_mut_enum,
+            mutable: true,
+        };
+        interns.intern_type(ref_mut_d);
+
+        let shared = Arc::new(interns);
+        let body = Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 302,
+                },
+                instantiation: 0,
+            },
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                    crate::jir::semantic::Local {
+                        id: LocalId(0),
+                        ty: t_unit,
+                        role: crate::jir::semantic::LocalRole::Return,
+                    },
+                    crate::jir::semantic::Local {
+                        id: LocalId(1),
+                        ty: t_mut_enum,
+                        role: crate::jir::semantic::LocalRole::Temporary,
+                    },
+                    crate::jir::semantic::Local {
+                        id: LocalId(2),
+                        ty: t_ref_mut_enum,
+                        role: crate::jir::semantic::LocalRole::Temporary,
+                    },
+                ]),
+                blocks: rcgjs_object::index_vec::IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: t_ref_mut_enum,
+                            },
+                            value: Rvalue::Reference {
+                                place: Place {
+                                    local: LocalId(1),
+                                    projection: Vec::new(),
+                                    ty: t_mut_enum,
+                                },
+                                kind: BorrowKind::Mutable,
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        };
+        let mut table = BTreeMap::new();
+        let fn_name = JsName::new("enum_user".to_owned());
+        let mut jir = LinkJir::default();
+        jir.body = Some(body);
+        jir.use_shared_interns(shared);
+        table.insert(
+            fn_name.clone(),
+            LinkItem {
+                js: String::new(),
+                name: fn_name.clone(),
+                kind: ItemKind::Fn,
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir,
+            },
+        );
+        let reachable = vec![fn_name.clone()];
+        let offered = vec![fn_name.clone()];
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
+        assert!(plan.immutable_int_tag_enums.contains(&t_immut_enum));
+        assert!(!plan.immutable_int_tag_enums.contains(&t_mut_enum));
+        let updated = &table[&fn_name].jir.interns().unwrap().types;
+        assert!(!updated.needs_clone(t_immut_enum));
+        assert!(updated.is_indirect(t_immut_enum));
+        assert!(updated.needs_clone(t_mut_enum));
     }
 }

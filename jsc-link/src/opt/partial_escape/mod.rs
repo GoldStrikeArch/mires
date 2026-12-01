@@ -440,9 +440,243 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
     true
 }
 
+/// Computes the set of strictly acyclic diverging cold blocks (panic/throw/unreachable regions):
+/// every path starting at a marked block terminates in finitely many steps at `RTerm::Unreachable`
+/// or `RTerm::Throw(_)` without ever reaching `RTerm::Return(_)` or any loop cycle.
+fn cold_diverging_blocks(func: &Func) -> Vec<bool> {
+    let n = func.blocks.len();
+    let mut cold = vec![false; n];
+    if n <= 1 {
+        return cold;
+    }
+    for (id, block) in func.blocks.iter_enumerated() {
+        if id != FuncBuilder::ENTRY
+            && matches!(block.term, RTerm::Unreachable | RTerm::Throw(_))
+        {
+            cold[id.0 as usize] = true;
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, block) in func.blocks.iter_enumerated() {
+            if id == FuncBuilder::ENTRY || cold[id.0 as usize] {
+                continue;
+            }
+            let mut has_succ = false;
+            let mut all_cold = true;
+            block.term.for_each_succ(|succ| {
+                has_succ = true;
+                if !cold[succ.0 as usize] {
+                    all_cold = false;
+                }
+            });
+            if has_succ && all_cold {
+                cold[id.0 as usize] = true;
+                changed = true;
+            }
+        }
+    }
+    cold
+}
+
+/// Returns true if any block in `targets` can reach another distinct block in `targets`.
+fn targets_can_reach_each_other(func: &Func, targets: &BTreeMap<RBlockId, usize>) -> bool {
+    if targets.len() <= 1 {
+        return false;
+    }
+    let mut visited = vec![false; func.blocks.len()];
+    let mut stack = Vec::new();
+    for &start in targets.keys() {
+        visited.fill(false);
+        stack.clear();
+        func.blocks[start].term.for_each_succ(|succ| {
+            if !visited[succ.0 as usize] {
+                visited[succ.0 as usize] = true;
+                stack.push(succ);
+            }
+        });
+        while let Some(bb) = stack.pop() {
+            if targets.contains_key(&bb) {
+                return true;
+            }
+            func.blocks[bb].term.for_each_succ(|succ| {
+                if !visited[succ.0 as usize] {
+                    visited[succ.0 as usize] = true;
+                    stack.push(succ);
+                }
+            });
+        }
+    }
+    false
+}
+
+/// Splits boxed cells that are accessed on hot paths but ONLY immutably borrowed inside acyclic
+/// cold diverging (panic/throw/unreachable) blocks.
+///
+/// For each cold borrow block, materializes a fresh boxed snapshot cell (`cold_cell`) right before
+/// the first borrow of the hot cell and rewrites all `BorrowView`/`RawView` roots in that cold
+/// block to `cold_cell`. The hot cell then has zero `Root::Cell` borrows left and is immediately
+/// unboxed by [`unbox_cells`], while the cold snapshot box is sunk into the cold panic block.
+fn sink_cold_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
+    let cold = cold_diverging_blocks(func);
+    if !cold.iter().any(|&is_cold| is_cold) {
+        return false;
+    }
+
+    let num_cells = func.cells.len();
+    let mut has_hot_access = vec![false; num_cells];
+    let mut disqualified = vec![false; num_cells];
+    let mut cold_borrows: Vec<BTreeMap<RBlockId, usize>> = vec![BTreeMap::new(); num_cells];
+
+    for (id, cell) in func.cells.iter_enumerated() {
+        if !cell.boxed || table.is_indirect(cell.ty) || table.needs_clone(cell.ty) {
+            disqualified[id.0 as usize] = true;
+        }
+    }
+
+    for (bb_id, block) in func.blocks.iter_enumerated() {
+        let is_cold = cold[bb_id.0 as usize];
+        let plain_len = block.plain_ops.len();
+        for (op_idx, op) in block.all_ops().enumerate() {
+            match &op.kind {
+                OpKind::CellLoad(cell) => {
+                    if !is_cold {
+                        has_hot_access[cell.0 as usize] = true;
+                    }
+                }
+                OpKind::CellStore { cell, .. } => {
+                    if is_cold {
+                        disqualified[cell.0 as usize] = true;
+                    } else {
+                        has_hot_access[cell.0 as usize] = true;
+                    }
+                }
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    mutable,
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    mutable,
+                    ..
+                } => {
+                    let ci = cell.0 as usize;
+                    if !is_cold || *mutable || op_idx >= plain_len {
+                        disqualified[ci] = true;
+                    } else {
+                        cold_borrows[ci].entry(bb_id).or_insert(op_idx);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Cell(cell),
+                    glue,
+                    ..
+                } if !matches!(glue, DropGlue::None) => {
+                    disqualified[cell.0 as usize] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Group eligible `(first_borrow_idx, hot_cell, cold_cell)` splices per cold block.
+    let mut per_block_remap: BTreeMap<RBlockId, BTreeMap<CellId, CellId>> = BTreeMap::new();
+    let mut per_block_splices: BTreeMap<RBlockId, Vec<(usize, CellId, CellId)>> = BTreeMap::new();
+    let mut sunk_any = false;
+
+    for ci in 0..num_cells {
+        if disqualified[ci] || !has_hot_access[ci] || cold_borrows[ci].is_empty() {
+            continue;
+        }
+        if targets_can_reach_each_other(func, &cold_borrows[ci]) {
+            continue;
+        }
+        let hot_cell = CellId(ci as u32);
+        let cell_def = func.cells[hot_cell];
+        for (&bb_id, &first_idx) in &cold_borrows[ci] {
+            let cold_cell = func.cells.push(crate::jir::repr::CellDef {
+                ty: cell_def.ty,
+                boxed: true,
+                origin: cell_def.origin,
+            });
+            per_block_remap
+                .entry(bb_id)
+                .or_default()
+                .insert(hot_cell, cold_cell);
+            per_block_splices
+                .entry(bb_id)
+                .or_default()
+                .push((first_idx, hot_cell, cold_cell));
+            sunk_any = true;
+        }
+    }
+
+    if !sunk_any {
+        return false;
+    }
+
+    for (bb_id, remap) in per_block_remap {
+        for op in func.blocks[bb_id].all_ops_mut() {
+            match &mut op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(cell),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(cell),
+                    ..
+                } => {
+                    if let Some(&cold_cell) = remap.get(cell) {
+                        *cell = cold_cell;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(mut splices) = per_block_splices.remove(&bb_id) {
+            // Splice back-to-front so earlier `first_idx` offsets stay exact.
+            splices.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+            for (first_idx, hot_cell, cold_cell) in splices {
+                let origin = func.blocks[bb_id].plain_ops[first_idx].origin;
+                let ty = func.cells[hot_cell].ty;
+                let loaded = func.push_value(ty, Carrier::Baseline, origin);
+                func.blocks[bb_id].plain_ops.splice(
+                    first_idx..first_idx,
+                    [
+                        Op {
+                            result: Some(loaded),
+                            origin,
+                            kind: OpKind::CellLoad(hot_cell),
+                        },
+                        Op {
+                            result: None,
+                            origin,
+                            kind: OpKind::CellAlloc(cold_cell),
+                        },
+                        Op {
+                            result: None,
+                            origin,
+                            kind: OpKind::CellStore {
+                                cell: cold_cell,
+                                v: loaded,
+                            },
+                        },
+                    ],
+                );
+            }
+        }
+    }
+
+    true
+}
+
 /// Demotes `CellDef { boxed: true }` to `boxed: false` when zero ops in `func` mention
-/// `Root::Cell(c)` (no `BorrowView`, `RawView`, or `Drop` references the cell).
+/// `Root::Cell(c)` (no `BorrowView`, `RawView`, or `Drop` references the cell), first splitting
+/// any cells that are only immutably borrowed inside acyclic cold diverging (panic) blocks.
 pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
+    let sunk = sink_cold_cell_borrows(func, table);
     let mut cell_rooted = BTreeSet::new();
     for block in &func.blocks {
         for op in block.all_ops() {
@@ -482,7 +716,7 @@ pub(crate) fn unbox_cells(func: &mut Func, table: &TypeTable) -> bool {
     if changed {
         guard_mutated_param_cells(func, table);
     }
-    changed
+    sunk || changed
 }
 
 fn count_value_uses(func: &Func, target: ValueId) -> usize {
