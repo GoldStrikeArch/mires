@@ -2341,7 +2341,24 @@ fn prepare_commits(
 ) -> Vec<PreparedCommit> {
     let needs_telemetry = opts.needs_lane_telemetry();
     let ascii_statics = if !fat_str && crate::lower::bstr::enabled_for(opts) {
-        crate::link::hoist_consts::collect_ascii_const_names(table)
+        let mut names = crate::link::hoist_consts::collect_ascii_const_names(table);
+        for (_, res, _, _) in &lowered {
+            if let Ok(item) = res {
+                if let jsast::Stmt::Const(name, init) = &item.decl {
+                    let is_ascii_const = match init {
+                        jsast::Expr::Str(s) => s.is_ascii(),
+                        jsast::Expr::Array(elems) if elems.len() == 1 => {
+                            matches!(&elems[0], jsast::Expr::Str(s) if s.is_ascii())
+                        }
+                        _ => false,
+                    };
+                    if is_ascii_const {
+                        names.insert(name.clone());
+                    }
+                }
+            }
+        }
+        names
     } else {
         BTreeSet::new()
     };

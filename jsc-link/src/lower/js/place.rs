@@ -1120,7 +1120,7 @@ impl<'a> JsCx<'a> {
                 pointer,
                 byte_access: SlotByteAccess::None,
                 ..
-            } => self.slot_element(pointer.clone()),
+            } => self.slot_element_read_scalar(pointer.clone()),
             JsPlace::ByteAt { buf, off, signed } => {
                 let mut args = vec![buf.clone(), off.clone()];
                 if *signed {
@@ -1181,6 +1181,12 @@ impl<'a> JsCx<'a> {
                 indirect,
                 byte_access: SlotByteAccess::None,
             } => {
+                if !indirect && self.opts.is_optimized() {
+                    if let Some(stmts) = self.try_inline_unscale_scalar_write(ty, &pointer, &value)
+                    {
+                        return Ok(stmts);
+                    }
+                }
                 let mut target = self.slot_element(pointer);
                 let mut stmts = Vec::new();
                 loop {
@@ -1332,18 +1338,13 @@ impl<'a> JsCx<'a> {
         }
         if let JsPlace::Array(pointer, width) = &walk.place {
             if self.table.is_indirect(walk.ty) {
-                let mut args = vec![pointer.clone(), jsast::num(*width as f64)];
                 if let Some(TypeKind::Array { element, .. }) = value::kind(self.table, walk.ty) {
-                    if let Some(elem_size) = self
-                        .table
-                        .get(*element)
-                        .and_then(|d| d.layout.size)
-                        .filter(|&s| s > 0)
-                    {
-                        args.push(jsast::num(elem_size as f64));
-                    }
+                    return Ok(self.raw_array_to_ref(walk.ty, *element, *width, pointer.clone()));
                 }
-                return Ok(jsast::rt_call("array_ref", args));
+                return Ok(jsast::rt_call(
+                    "array_ref",
+                    vec![pointer.clone(), jsast::num(*width as f64)],
+                ));
             }
             return Ok(pointer.clone());
         }

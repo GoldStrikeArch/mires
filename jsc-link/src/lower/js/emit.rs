@@ -1734,6 +1734,17 @@ impl<'a> JsCx<'a> {
                     }
                 }
             }
+            OpKind::Deref(ptr) if self.opts.is_optimized() => {
+                if let Some(pair) = super::intrinsics::try_lower_unscale_scalar_read_pair(
+                    self, &mut stmts, result_ty, *ptr,
+                )? {
+                    pair
+                } else {
+                    let op_expr = self.op_expr(op, result)?;
+                    let expr = super::i64_pair::materialize(self, &mut stmts, op_expr);
+                    super::i64_pair::unpack_bigint_exprs(expr)
+                }
+            }
             _ => {
                 let op_expr = self.op_expr(op, result)?;
                 let expr = super::i64_pair::materialize(self, &mut stmts, op_expr);
