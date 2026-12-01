@@ -1,0 +1,213 @@
+/**
+ * Build profile accepted by `cargo mires build --profile`.
+ */
+export type MiresBuildProfile = "dev" | "release" | "release-speed" | "release-size";
+
+/**
+ * Runtime shim embedding mode accepted by `cargo mires build --runtime`.
+ */
+export type MiresRuntimeMode = "inline" | "external" | "none";
+
+/**
+ * Chunk discovery mode accepted by `cargo mires build --discover-chunks`.
+ */
+export type MiresDiscoverChunksMode = "auto" | "on" | "off";
+
+/**
+ * Structured chunk artifact metadata emitted in `cargo mires build --message-format=json`
+ * (`JsonChunkInfo` in `cargo-mires/src/build.rs`).
+ */
+export interface MiresChunkArtifact {
+  readonly name: string;
+  readonly role: string;
+  readonly path: string;
+  readonly source_map: string | null;
+  readonly dts: string | null;
+  readonly sha256: string;
+  readonly bytes: number;
+}
+
+/**
+ * Structured build report emitted by `cargo mires build --message-format=json`
+ * (`BuildJsonOutput` in `cargo-mires/src/build.rs`).
+ */
+export interface MiresBuildReport {
+  readonly schema: number;
+  readonly package: string;
+  readonly profile: string;
+  readonly format: string;
+  readonly runtime: string;
+  readonly out_dir: string;
+  readonly program: string;
+  readonly source_map: string | null;
+  readonly dts: string | null;
+  readonly runtime_file: string | null;
+  readonly package_json: string | null;
+  readonly manifest_path: string | null;
+  readonly manifest: Record<string, unknown> | null;
+  readonly chunks: readonly MiresChunkArtifact[];
+  readonly external_imports: readonly string[];
+  readonly dep_files: readonly string[];
+  readonly elapsed_secs: number;
+}
+
+/**
+ * Invocation details passed to a custom `execBuild` hook.
+ */
+export interface MiresBuildInvocation {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly profile: MiresBuildProfile;
+  readonly options: MiresPluginOptions;
+}
+
+/**
+ * Configuration options for {@link miresPlugin} and {@link runCargoMiresBuild}.
+ */
+export interface MiresPluginOptions {
+  /** Working directory for invoking `cargo-mires` (defaults to `process.cwd()`). */
+  crateDir?: string;
+  /** Optional path to the crate or workspace `Cargo.toml`. */
+  manifestPath?: string;
+  /** Optional Cargo package name (`-p` / `--package`). */
+  package?: string;
+  /** Optional artifact output directory (`--out-dir`). */
+  outDir?: string;
+  /** Virtual module specifier for the compiled entry module (defaults to `"virtual:mires"`). */
+  virtualId?: string;
+  /**
+   * Mires build profile (`"dev"` in Vite `serve`, `"release-size"` in Vite `build` when omitted).
+   */
+  profile?: MiresBuildProfile;
+  /** Extra `--cfg <SPEC>` flags passed to `cargo mires build`. */
+  cfgs?: readonly string[];
+  /** Additional raw CLI arguments forwarded to `cargo mires build`. */
+  extraArgs?: readonly string[];
+  /**
+   * Path or binary name for `cargo-mires` (or `[bin, ...prefixArgs]`, e.g. `["cargo", "mires"]`).
+   * Defaults to `"cargo-mires"` with automatic fallback to `["cargo", "mires"]` on `ENOENT`.
+   */
+  cargoMiresBin?: string | readonly string[];
+  /**
+   * Optional custom build executor hook (primarily for unit testing or custom wrappers).
+   * May return either a parsed {@link MiresBuildReport} or the raw JSON stdout string.
+   */
+  execBuild?: (
+    invocation: MiresBuildInvocation
+  ) => MiresBuildReport | string | Promise<MiresBuildReport | string>;
+  /** Whether to emit TypeScript `.d.mts` declarations (defaults to `true`). */
+  emitDts?: boolean;
+  /** Whether to emit and load Rust-to-JS source maps (defaults to `true`). */
+  sourceMap?: boolean;
+  /** Optional runtime mode (`"inline"`, `"external"`, or `"none"`). */
+  runtime?: MiresRuntimeMode;
+  /** Optional external runtime shim module specifier (`--shim-module`). */
+  shimModule?: string;
+  /** Optional automatic chunk discovery mode (`--discover-chunks`). */
+  discoverChunks?: MiresDiscoverChunksMode;
+  /** Optional shared chunk name (`--shared-chunk`). */
+  sharedChunk?: string;
+  /** Optional Cargo target directory (`--target-dir`). */
+  targetDir?: string;
+  /** Optional Mires workspace root override (`--mires-root`). */
+  miresRoot?: string;
+  /** Debounce delay in milliseconds for dev-server Rust file rebuilds (defaults to `100`). */
+  debounceMs?: number;
+}
+
+/**
+ * Standard v3 Source Map object returned to Vite's `load` hook.
+ */
+export interface MiresSourceMap {
+  version: number;
+  file?: string;
+  sourceRoot?: string;
+  sources: string[];
+  sourcesContent?: (string | null)[];
+  names: string[];
+  mappings: string;
+}
+
+/**
+ * Loaded module payload returned by the plugin's `load` hook.
+ */
+export interface MiresLoadResult {
+  code: string;
+  map: MiresSourceMap | null;
+}
+
+/**
+ * Minimal subset of Vite's `ResolvedConfig` consumed by {@link miresPlugin}.
+ */
+export interface MiresViteResolvedConfig {
+  readonly command: "serve" | "build";
+  readonly root?: string;
+}
+
+/**
+ * Minimal subset of Vite's `ModuleNode` invalidated during dev rebuilds.
+ */
+export interface MiresViteModuleNode {
+  readonly id?: string | null;
+  readonly file?: string | null;
+}
+
+/**
+ * Minimal subset of Vite's `ViteDevServer` consumed by {@link miresPlugin}.
+ */
+export interface MiresViteDevServer {
+  readonly watcher: {
+    add(paths: string | readonly string[]): unknown;
+    on(event: string, listener: (filePath: string) => void): unknown;
+  };
+  readonly moduleGraph: {
+    getModuleById(id: string): MiresViteModuleNode | undefined;
+    getModulesByFile?(file: string): Set<MiresViteModuleNode> | undefined;
+    invalidateModule(mod: MiresViteModuleNode): void;
+  };
+  readonly ws: {
+    send(payload: Record<string, unknown>): void;
+  };
+  readonly config?: {
+    readonly logger?: {
+      error(msg: string): void;
+    };
+  };
+  readonly httpServer?: {
+    once(event: string, listener: () => void): unknown;
+  } | null;
+}
+
+/**
+ * Minimal Rollup/Vite plugin context used in `buildStart`.
+ */
+export interface MiresPluginContext {
+  addWatchFile?(id: string): void;
+}
+
+/**
+ * Vite plugin instance returned by {@link miresPlugin}.
+ * Structurally compatible with Vite 5+ `Plugin`.
+ */
+export interface MiresVitePlugin {
+  readonly name: "vite-plugin-mires";
+  configResolved(config: MiresViteResolvedConfig): void;
+  buildStart(this: MiresPluginContext): Promise<void>;
+  resolveId(source: string, importer?: string): Promise<string | null>;
+  load(id: string): Promise<MiresLoadResult | null>;
+  configureServer(server: MiresViteDevServer): void;
+  closeBundle(): void;
+}
+
+/**
+ * Executes `cargo mires build --message-format=json` and parses its build report.
+ */
+export function runCargoMiresBuild(options?: MiresPluginOptions): Promise<MiresBuildReport>;
+
+/**
+ * Creates a Vite plugin that builds and serves a Mires Rust crate as native ESM.
+ */
+export function miresPlugin(options?: MiresPluginOptions): MiresVitePlugin;
+
+export default miresPlugin;

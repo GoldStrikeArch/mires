@@ -1,0 +1,69 @@
+# `vite-plugin-mires`
+
+Thin, zero-dependency Vite plugin for compiling Rust crates to native JavaScript ESM with [Mires](../../README.md) (`cargo mires build --message-format=json`).
+
+## Features
+
+- **Zero runtime dependencies** — uses only `node:child_process`, `node:fs`, and `node:path`.
+- **Virtual module resolution** — imports `virtual:mires` (entry module) and `virtual:mires/<chunk>` (auto-discovered islands / code-split chunks).
+- **External npm imports** — bare module imports emitted by Rust `#[js(module = "solid-js", ...)]` / `#[js(module = "react", ...)]` are listed in `external_imports` and passed straight through to Vite's normal `node_modules` resolver.
+- **Rust source map composition** — loads adjacent `.mjs.map` files and strips trailing `//# sourceMappingURL=...` comments so Vite composes Rust line/column mappings cleanly.
+- **Dev watch & live reload** — tracks every Rust source file and `Cargo.toml` reported in `dep_files`, debounces edits, rebuilds via `cargo mires build`, invalidates Vite's module graph, and triggers reload.
+- **Mode-aware profiles** — defaults to `dev` in `vite` dev server and `release-size` in `vite build` (overrideable via `profile`).
+
+## Usage
+
+### `vite.config.ts` (SolidJS / React)
+
+```ts
+import { defineConfig } from "vite";
+import solidPlugin from "vite-plugin-solid";
+import miresPlugin from "vite-plugin-mires";
+
+export default defineConfig({
+  plugins: [
+    solidPlugin(),
+    miresPlugin({
+      crateDir: "./rust-app",
+      // Optional overrides:
+      // package: "my-ui",
+      // virtualId: "virtual:mires",
+      // profile: "release-speed",
+      // cfgs: ["client_hydration"],
+    }),
+  ],
+});
+```
+
+### Importing from TypeScript / JavaScript
+
+```ts
+// Main entry module (external imports like `solid-js` or `react` are resolved by Vite)
+import App, { createCounterStore } from "virtual:mires";
+
+// Code-split island / chunk declared with `#[js_export(chunk = "counter", role = "island")]`
+import { mountCounter } from "virtual:mires/counter";
+```
+
+## Options
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `crateDir` | `string` | `process.cwd()` | Working directory for running `cargo-mires` |
+| `manifestPath` | `string` | — | Path to crate or workspace `Cargo.toml` |
+| `package` | `string` | — | Cargo workspace package name (`-p`) |
+| `outDir` | `string` | — | Output directory (`--out-dir`) |
+| `virtualId` | `string` | `"virtual:mires"` | Virtual module prefix (`<virtualId>` and `<virtualId>/<chunk>`) |
+| `profile` | `"dev" \| "release" \| "release-speed" \| "release-size"` | `"dev"` in serve, `"release-size"` in build | Mires optimization profile |
+| `cfgs` | `string[]` | `[]` | Extra `--cfg` specifications |
+| `extraArgs` | `string[]` | `[]` | Additional CLI flags forwarded to `cargo mires build` |
+| `cargoMiresBin` | `string \| string[]` | `"cargo-mires"` (fallback `["cargo", "mires"]`) | Binary or command tuple to execute |
+| `emitDts` | `boolean` | `true` | Emit `.d.mts` TypeScript declarations (`--dts` / `--no-dts`) |
+| `sourceMap` | `boolean` | `true` | Emit and compose Rust source maps (`--source-map` / `--no-source-map`) |
+| `debounceMs` | `number` | `100` | Debounce window (ms) for dev-server Rust rebuilds |
+
+## Testing
+
+```bash
+node --test packages/vite-plugin-mires/test.mjs
+```

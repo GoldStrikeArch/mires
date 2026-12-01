@@ -1,0 +1,30 @@
+{
+  "name": "vite-plugin-mires",
+  "version": "0.1.0",
+  "description": "Zero-dependency Vite plugin for compiling Rust crates to native JavaScript ESM with Mires",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.d.mts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.mts",
+    "README.md"
+  ],
+  "peerDependencies": {
+    "vite": ">=5.0.0"
+  },
+  "scripts": {
+    "test": "node --test test.mjs"
+  },
+  "keywords": [
+    "vite",
+    "vite-plugin",
+    "rust",
+    "mires",
+    "esm"
+  ]
+}
