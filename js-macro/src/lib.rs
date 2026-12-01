@@ -1,101 +1,118 @@
-//! Writes a JavaScript expression into a Rust one, so a program can build a value the Rust type
-//! system cannot spell without a host function standing in for it.
+//! Writes a JavaScript expression into a Rust one, with explicit `#{expr}` interpolation holes for
+//! every Rust value crossing into JavaScript.
 //!
 //! ```ignore
-//! let promise: JsValue = js! {
-//!     globalThis.fetch(url, {
-//!         method: "POST",
-//!         headers: { "content-type": kind },
-//!         body,
-//!     }).then(r => r.text())
-//! };
+//! let obj = mires::js!({
+//!     onClick: #{cb},
+//!     class: #{cls},
+//!     count: #{n + 1},
+//! });
 //! ```
 //!
-//! `url`, `kind` and `body` are Rust bindings in scope at the call, and they are CAPTURED: the
-//! expansion passes them by value to a marker function whose `link_section` carries the
-//! JavaScript, and the backend fills the block's holes with them. Nothing else in that block is a
-//! capture: `fetch` is reached through `globalThis`, `method` and `headers` are keys, `r` is bound
-//! by the arrow, and `text` is a property.
+//! Every identifier outside `#{...}` stays verbatim JavaScript — `document`, `console`, `Math`,
+//! `class`, `default`, `onClick`, and private fields like `obj.#priv` need no `globalThis.` prefix
+//! and never accidentally capture Rust bindings. Every `#{expr}` hole parses as a Rust expression
+//! and fills an ordered capture slot (`_$js0`, `_$js1`, ...), lowered by `rustc_codegen_js` with
+//! no extra backend machinery.
 //!
-//! Which is which is decided by a JavaScript lexer, `lexer`, not a parser. An identifier it
-//! cannot classify is reported as FREE, so it becomes a real Rust identifier in the expansion and
-//! an unintended one is a spanned "cannot find value" from rustc rather than a capture that quietly
-//! went missing.
+//! # Token mode and raw-string verbatim mode
 //!
-//! # What is a capture
+//! Ordinarily the block is written directly as Rust tokens and reconstructed into JavaScript while
+//! preserving punctuation adjacency (`?.`, `===`, `a - -b`, `obj.#priv`).
 //!
-//! Everything identifier shaped except a reserved word, one of the four host names
-//! (`lexer::HOST_NAMES`), a property after `.` or `?.`, an object literal key, and a name the
-//! block itself binds. The object literal shorthand `{ body }` IS a reference and so is a capture;
-//! it is written out as `{ body: <slot> }` so the key keeps its name.
-//!
-//! A host name is reached through `globalThis`. That is deliberate: a builtins list would go stale,
-//! and going through `globalThis` makes every host name a block depends on greppable while keeping
-//! the rule "a free identifier is a Rust binding" total.
-//!
-//! # The two ways to write the block
-//!
-//! Ordinarily the block is written as tokens and the macro reconstructs the JavaScript from them.
-//! Rust's own lexer runs first, so a backtick cannot appear that way; a block that needs one is
-//! written as a single RAW string literal instead, whose contents are taken verbatim:
+//! Because Rust's lexer runs first, JavaScript syntax that Rust's lexer rejects — such as backtick
+//! template literals, single-quoted multi-character strings, or JavaScript comments — can be
+//! written as a single raw string literal instead:
 //!
 //! ```ignore
-//! let greeting: JsValue = js! { r#"`hello ${name}`"# };
+//! let text = mires::js!(r#"`${#{a}} of ${#{b}}`"#);
 //! ```
 //!
-//! A plain `"..."` is an ordinary JavaScript string expression, not the verbatim form.
+//! In raw-string mode, `#{expr}` holes are recognized in JavaScript code positions (including
+//! inside template `${ ... }` substitutions) and ignored inside quoted strings, comments, regular
+//! expression literals, and literal template text. A plain `"..."` string literal is an ordinary
+//! JavaScript string expression, not the verbatim form.
 //!
-//! # What this does not do
+//! # Two entry points
 //!
-//! The block is not validated as JavaScript. There is no parser here and none in the backend, so a
-//! malformed block is a syntax error in the browser rather than a spanned error in Rust. What is
-//! checked is that the body is one expression rather than a run of statements, that every bracket
-//! balances, that no string, template, comment or regular expression is left open, and that no name
-//! collides with an emitted capture slot.
-//!
-//! A name the block BINDS is never a capture, in the region that binds it. Shadowing a Rust binding
-//! with a parameter of the same name and expecting to capture it outside the arrow works, but doing
-//! it the other way round does not: pick a different name.
+//! * [`js!`] is the standalone raw proc macro for `#![no_std]` / `mini_core` / low-level backend
+//!   tests that do not depend on `mires-js`. Its marker function is generic over capture and return
+//!   types.
+//! * [`__js_checked!`] is the internal entry point behind `mires::js!`. It takes `<rt_path>; <js>`
+//!   (for example `$crate::__export; ...`), coerces every `#{expr}` hole via
+//!   `::core::convert::Into::<#rt::JsValue>::into(#expr)`, and returns `#rt::JsValue` directly so
+//!   call sites infer `JsValue` without type annotations and cannot leak owning Rust values like
+//!   `String` or `Vec<T>`.
 
 mod lexer;
 
-use std::collections::BTreeMap;
-
 use mires_marker_abi::block;
-use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Spacing, Span, TokenStream, TokenTree};
 use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
 
-/// Writes a JavaScript expression, capturing the Rust bindings it names. See the crate docs.
+/// Message emitted in the placeholder marker body on non-`mires` targets.
+///
+/// Must contain no `{}` braces because `::core::unreachable!` parses it as a format string.
+const UNREACHABLE_MSG: &str = "a `js!` block is only available on the mires JS target";
+
+/// Writes a raw JavaScript expression with explicit `#{expr}` interpolation holes.
+///
+/// Prefer `mires::js!` in application code: it delegates to [`__js_checked!`] so every capture is
+/// type-checked via `Into<JsValue>` and the expression's return type infers as `JsValue`.
 #[proc_macro]
 pub fn js(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
-    match Js::parse(input.into()).and_then(|js| js.expand()) {
+    match Js::parse(input.into()) {
+        Ok(js) => js.expand_raw().into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+/// Internal type-checked entry point invoked by `mires::js!`.
+///
+/// Expects `<rt_path>; <js_tokens>` where `<rt_path>` re-exports `JsValue`. Every `#{expr}` hole
+/// is converted through `::core::convert::Into::<#rt::JsValue>::into(#expr)` and the block returns
+/// `#rt::JsValue`.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __js_checked(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    match syn::parse::<CheckedInput>(input).and_then(|checked| {
+        let js = Js::parse(checked.body)?;
+        Ok(js.expand_checked(&checked.rt))
+    }) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
 }
 
-/// One `js!{}` block, as written.
+/// Parsed input to [`__js_checked!`]: `<rt_path>; <js_tokens>`.
+struct CheckedInput {
+    rt: syn::Path,
+    body: TokenStream,
+}
+
+impl Parse for CheckedInput {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let rt: syn::Path = input.parse()?;
+        let _semi: syn::Token![;] = input.parse()?;
+        let body: TokenStream = input.parse()?;
+        Ok(Self { rt, body })
+    }
+}
+
+/// One validated `js!{}` block with its substituted JavaScript text and parsed Rust hole
+/// expressions.
 pub(crate) struct Js {
-    /// The JavaScript, either reconstructed from the tokens or taken from a raw string literal.
+    /// JavaScript expression text with every `#{expr}` hole replaced by `_$js{i}`.
     source: String,
-    /// Where the block as a whole is, which is where a block wide error is reported.
-    span: Span,
-    /// Character offset of each reconstructed identifier token -> its original span.
-    ///
-    /// Keying by character offset (rather than by identifier name) ensures a non-free occurrence
-    /// such as a property access `a.foo` or an object key `{ foo: 1 }` never hijacks the span of a
-    /// subsequent free capture `foo`.
-    ident_spans: BTreeMap<usize, Span>,
+    /// Rust expressions parsed from each `#{expr}` hole, in slot order.
+    captures: Vec<syn::Expr>,
 }
 
 impl Js {
-    /// Reads a block's tokens.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the tokens are not a block: an empty body is the only thing rejected here, since
-    /// everything about the JavaScript itself is [`Js::expand`]'s to say.
+    /// Parses a block's tokens (either verbatim raw-string form or token-stream form), extracts
+    /// every `#{expr}` hole as a [`syn::Expr`], and validates the JavaScript expression.
     pub(crate) fn parse(input: TokenStream) -> syn::Result<Self> {
         let span = input.span();
         if input.is_empty() {
@@ -105,132 +122,199 @@ impl Js {
             ));
         }
 
-        // A raw string literal is the verbatim form. A plain one is an ordinary JavaScript string
-        // expression, so only the raw spelling switches forms, which is what makes the two
-        // unambiguous.
+        // A raw string literal is the verbatim form. A plain `"..."` literal is an ordinary
+        // JavaScript string expression, keeping the two forms unambiguous.
         if let Some(literal) = raw_string(&input) {
             let text: syn::LitStr = syn::parse2(literal)?;
-            return Ok(Self {
-                source: text.value(),
-                span: text.span(),
-                ident_spans: BTreeMap::new(),
-            });
+            return Self::parse_raw(&text);
         }
 
         let mut builder = SourceBuilder::new();
-        builder.write_tokens(input);
+        builder.write_tokens(input)?;
+        lexer::validate(&builder.out, &builder.slot_ranges)
+            .map_err(|why| syn::Error::new(span, why))?;
+
         Ok(Self {
             source: builder.out,
-            span,
-            ident_spans: builder.ident_spans,
+            captures: builder.captures,
         })
     }
 
-    /// The `link_section` the block travels as, and the Rust bindings that fill its slots.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the block is not one this macro takes. Every reason is [`lexer::analyze`]'s
-    /// except one: a free identifier that is not spellable as a Rust identifier, which cannot be
-    /// a capture and so has to be a host name written without `globalThis`.
-    pub(crate) fn section(&self) -> syn::Result<(String, Vec<syn::Ident>)> {
-        let analysis =
-            lexer::analyze(&self.source).map_err(|why| syn::Error::new(self.span, why))?;
-        let captures: Vec<syn::Ident> = analysis
-            .free
-            .iter()
-            .zip(&analysis.free_offsets)
-            .map(|(name, &offset)| self.capture(name, offset))
-            .collect::<syn::Result<_>>()?;
-        let block = block::Block {
-            slots: captures.len(),
-            text: analysis.text,
-        };
-        Ok((block.encode(), captures))
+    fn parse_raw(text: &syn::LitStr) -> syn::Result<Self> {
+        let raw_span = text.span();
+        let extracted = lexer::extract_raw_holes(&text.value())
+            .map_err(|why| syn::Error::new(raw_span, why))?;
+        lexer::validate(&extracted.text, &extracted.slot_ranges)
+            .map_err(|why| syn::Error::new(raw_span, why))?;
+
+        let mut captures = Vec::with_capacity(extracted.holes.len());
+        for hole_src in extracted.holes {
+            if hole_src.trim().is_empty() {
+                return Err(syn::Error::new(
+                    raw_span,
+                    "expected a Rust expression inside `#{...}`",
+                ));
+            }
+            let hole_tokens: TokenStream = hole_src.parse().map_err(|err| {
+                syn::Error::new(
+                    raw_span,
+                    format!("invalid Rust expression in `#{{{hole_src}}}`: {err}"),
+                )
+            })?;
+            // Preserve the raw string literal's call-site hygiene and span so holes work when
+            // forwarded through `macro_rules! js` to `__js_checked!`.
+            let expr: syn::Expr = syn::parse2(respan(hole_tokens, raw_span)).map_err(|err| {
+                syn::Error::new(
+                    raw_span,
+                    format!("invalid Rust expression in `#{{{hole_src}}}`: {err}"),
+                )
+            })?;
+            captures.push(expr);
+        }
+
+        Ok(Self {
+            source: extracted.text,
+            captures,
+        })
     }
 
-    /// The marker function that carries the block, and the call that fills its slots.
-    ///
-    /// # Errors
-    ///
-    /// Returns why the block is not one this macro takes. See [`Js::section`].
-    pub(crate) fn expand(&self) -> syn::Result<TokenStream> {
-        let (section, captures) = self.section()?;
-        let types: Vec<syn::Ident> = (0..captures.len())
+    /// Encodes the `link_section` payload carried on the marker function.
+    pub(crate) fn section(&self) -> String {
+        block::Block {
+            slots: self.captures.len(),
+            text: self.source.clone(),
+        }
+        .encode()
+    }
+
+    /// Expands the standalone raw [`js!`] marker block (generic over captures and return type).
+    pub(crate) fn expand_raw(&self) -> TokenStream {
+        let section = self.section();
+        let types: Vec<syn::Ident> = (0..self.captures.len())
             .map(|index| format_ident!("__JsCapture{index}"))
             .collect();
-        let parameters: Vec<syn::Ident> = (0..captures.len())
+        let parameters: Vec<syn::Ident> = (0..self.captures.len())
             .map(|index| format_ident!("__js_capture{index}"))
             .collect();
+        let captures = &self.captures;
+        let unreachable = UNREACHABLE_MSG;
 
-        // No braces in the message: `unreachable!` reads it as a format string.
-        let unreachable = "a `js!` block is only something rustc_codegen_js can lower";
-
-        Ok(quote! {{
-            #![allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
-            #[cfg_attr(mires, unsafe(link_section = #section))]
-            #[inline(never)]
-            // The body names no parameter and never can: it stands in for an emission, and the
-            // signature exists only to carry the captures across.
-            #[allow(unused_variables, reason = "marker body is a placeholder lowered by rustc_codegen_js")]
-            fn __mires_js_block<__JsBlock #(, #types)*>(
-                #(#parameters: #types),*
-            ) -> __JsBlock {
-                // Never runs: the backend replaces the call by its `link_section`. Reaching this
-                // body means the crate was compiled by a backend that does not know the block.
-                ::core::unreachable!(#unreachable)
+        quote! {{
+            #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
+            mod __mires_js_block_mod {
+                #[cfg_attr(mires, unsafe(link_section = #section))]
+                #[inline(never)]
+                #[allow(
+                    unused_variables,
+                    reason = "marker body is a placeholder lowered by rustc_codegen_js"
+                )]
+                pub(super) fn __mires_js_block<__JsBlock #(, #types)*>(
+                    #(#parameters: #types),*
+                ) -> __JsBlock {
+                    ::core::unreachable!(#unreachable)
+                }
             }
-            __mires_js_block(#(#captures),*)
-        }})
+            __mires_js_block_mod::__mires_js_block(#(#captures),*)
+        }}
     }
 
-    /// The Rust identifier a free name captures, at the span of its first free occurrence.
-    fn capture(&self, name: &str, offset: usize) -> syn::Result<syn::Ident> {
-        let span = self.ident_spans.get(&offset).copied().unwrap_or(self.span);
-        // Asked of `syn` rather than of `Ident::new`, which panics on a keyword and on `_`.
-        if syn::parse_str::<syn::Ident>(name).is_err() {
-            return Err(syn::Error::new(
-                span,
-                format!(
-                    "`{name}` is free in this block and is not a Rust identifier, so nothing can \
-                     be captured for it; a name the host supplies is reached through `globalThis`"
-                ),
-            ));
-        }
-        Ok(syn::Ident::new(name, span))
+    /// Expands the type-checked [`__js_checked!`] marker block (`Into<JsValue>` captures and
+    /// `JsValue` return type).
+    pub(crate) fn expand_checked(&self, rt: &syn::Path) -> TokenStream {
+        let section = self.section();
+        let parameters: Vec<syn::Ident> = (0..self.captures.len())
+            .map(|index| format_ident!("__js_capture{index}"))
+            .collect();
+        let captures = &self.captures;
+        let unreachable = UNREACHABLE_MSG;
+
+        quote! {{
+            #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
+            mod __mires_js_block_mod {
+                #[cfg_attr(mires, unsafe(link_section = #section))]
+                #[inline(never)]
+                #[allow(
+                    unused_variables,
+                    reason = "marker body is a placeholder lowered by rustc_codegen_js"
+                )]
+                pub(super) fn __mires_js_block(
+                    #(#parameters: #rt::JsValue),*
+                ) -> #rt::JsValue {
+                    ::core::unreachable!(#unreachable)
+                }
+            }
+            __mires_js_block_mod::__mires_js_block(
+                #(::core::convert::Into::<#rt::JsValue>::into(#captures)),*
+            )
+        }}
     }
 }
 
-/// The single raw string literal a verbatim block is written as, if that is what the input is.
+/// Re-spans every token in `tokens` recursively to `span`, preserving caller hygiene when a raw
+/// string literal is forwarded through a declarative wrapper macro such as `mires::js!`.
+fn respan(tokens: TokenStream, span: Span) -> TokenStream {
+    tokens
+        .into_iter()
+        .map(|tt| match tt {
+            TokenTree::Group(group) => {
+                let mut rebuilt =
+                    proc_macro2::Group::new(group.delimiter(), respan(group.stream(), span));
+                rebuilt.set_span(span);
+                TokenTree::Group(rebuilt)
+            }
+            mut other => {
+                other.set_span(span);
+                other
+            }
+        })
+        .collect()
+}
+
+/// Returns the single raw string literal a verbatim block is written as, if that is what `input`
+/// consists of (unwrapping any invisible `Delimiter::None` macro group).
 fn raw_string(input: &TokenStream) -> Option<TokenStream> {
     let mut tokens = input.clone().into_iter();
-    let TokenTree::Literal(literal) = tokens.next()? else {
-        return None;
-    };
+    let first = tokens.next()?;
     if tokens.next().is_some() {
         return None;
     }
-    let text = literal.to_string();
-    if text.starts_with("r\"") || text.starts_with("r#") {
-        Some(TokenStream::from(TokenTree::Literal(literal)))
-    } else {
-        None
+    match first {
+        TokenTree::Literal(literal) => {
+            let text = literal.to_string();
+            if text.starts_with("r\"") || text.starts_with("r#") {
+                Some(TokenStream::from(TokenTree::Literal(literal)))
+            } else {
+                None
+            }
+        }
+        TokenTree::Group(group) if group.delimiter() == Delimiter::None => {
+            raw_string(&group.stream())
+        }
+        _ => None,
     }
 }
 
-/// Reconstructs JavaScript source text from Rust tokens while recording the character offset and
-/// original [`Span`] of every identifier token.
+/// Whether `tokens[index]` followed by `tokens[index + 1]` is an explicit `#{...}` hole.
+fn is_hole_at(tokens: &[TokenTree], index: usize) -> bool {
+    matches!(
+        (tokens.get(index), tokens.get(index + 1)),
+        (Some(TokenTree::Punct(p)), Some(TokenTree::Group(g)))
+            if p.as_char() == '#' && g.delimiter() == Delimiter::Brace
+    )
+}
+
+/// Reconstructs JavaScript source text from Rust tokens while substituting every explicit
+/// `#{expr}` hole with its ordered slot name (`_$js0`, `_$js1`, ...).
 ///
-/// Rust's lexer has already run, so this is a reconstruction and not the source: comments are gone
-/// and a backtick could never have got this far, which is what the raw string form is for. What it
-/// does keep is the ADJACENCY, which `Spacing::Joint` records. Two punctuation marks written apart
-/// are kept apart and two written together are kept together, so `?.` stays an optional chain and
-/// `a - -b` does not become a decrement. Nothing else needs a space, because an identifier or a
-/// literal after punctuation can never lex as part of it.
+/// Punctuation adjacency is preserved via [`Spacing::Joint`], so `?.`, `===`, and `obj.#priv` stay
+/// intact while `a - -b` stays separated. Because `#{expr}` represents a value slot rather than a
+/// punctuation character, a preceding `Spacing::Alone` punctuation mark does not emit an extra
+/// space before `#{expr}`, whereas a preceding word does (`return #{x}` -> `return _$js0`).
 struct SourceBuilder {
     out: String,
     char_len: usize,
-    ident_spans: BTreeMap<usize, Span>,
+    captures: Vec<syn::Expr>,
+    slot_ranges: Vec<(usize, usize)>,
     word: bool,
 }
 
@@ -239,7 +323,8 @@ impl SourceBuilder {
         Self {
             out: String::new(),
             char_len: 0,
-            ident_spans: BTreeMap::new(),
+            captures: Vec::new(),
+            slot_ranges: Vec::new(),
             word: false,
         }
     }
@@ -254,38 +339,63 @@ impl SourceBuilder {
         self.char_len += text.chars().count();
     }
 
-    fn write_tokens(&mut self, tokens: TokenStream) {
-        let mut tokens = tokens.into_iter().peekable();
-        while let Some(token) = tokens.next() {
-            match token {
+    fn push_hole(&mut self, stream: TokenStream, span: Span) -> syn::Result<()> {
+        if stream.is_empty() {
+            return Err(syn::Error::new(
+                span,
+                "expected a Rust expression inside `#{...}`",
+            ));
+        }
+        let expr: syn::Expr = syn::parse2(stream)?;
+        if self.word {
+            self.push_char(' ');
+        }
+        let slot_start = self.char_len;
+        let slot = block::slot_name(self.captures.len());
+        self.push_str(&slot);
+        let slot_end = self.char_len;
+        self.slot_ranges.push((slot_start, slot_end));
+        self.captures.push(expr);
+        self.word = true;
+        Ok(())
+    }
+
+    fn write_tokens(&mut self, stream: TokenStream) -> syn::Result<()> {
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        let mut index = 0;
+        while index < tokens.len() {
+            if is_hole_at(&tokens, index) {
+                let TokenTree::Group(group) = &tokens[index + 1] else {
+                    unreachable!("is_hole_at verified brace group");
+                };
+                self.push_hole(group.stream(), group.span())?;
+                index += 2;
+                continue;
+            }
+
+            match &tokens[index] {
                 TokenTree::Group(group) => {
                     let (open, close) = match group.delimiter() {
                         Delimiter::Parenthesis => ("(", ")"),
                         Delimiter::Brace => ("{", "}"),
                         Delimiter::Bracket => ("[", "]"),
-                        // An invisible group is a fragment another macro substituted, so its ends
-                        // are not token boundaries and whatever is inside carries the state
-                        // through.
                         Delimiter::None => ("", ""),
                     };
                     self.push_str(open);
                     if group.delimiter() != Delimiter::None {
                         self.word = false;
                     }
-                    self.write_tokens(group.stream());
+                    self.write_tokens(group.stream())?;
                     self.push_str(close);
                     if group.delimiter() != Delimiter::None {
                         self.word = false;
                     }
                 }
                 TokenTree::Ident(ident) => {
-                    // Two words written together would lex as one, and nothing else would.
                     if self.word {
                         self.push_char(' ');
                     }
-                    let name = ident.to_string();
-                    self.ident_spans.insert(self.char_len, ident.span());
-                    self.push_str(&name);
+                    self.push_str(&ident.to_string());
                     self.word = true;
                 }
                 TokenTree::Literal(literal) => {
@@ -297,14 +407,19 @@ impl SourceBuilder {
                 }
                 TokenTree::Punct(punct) => {
                     self.push_char(punct.as_char());
-                    let apart = punct.spacing() == proc_macro2::Spacing::Alone;
-                    if apart && matches!(tokens.peek(), Some(TokenTree::Punct(_))) {
+                    let apart = punct.spacing() == Spacing::Alone;
+                    let next_is_js_punct = tokens.get(index + 1).is_some_and(|next| {
+                        matches!(next, TokenTree::Punct(_)) && !is_hole_at(&tokens, index + 1)
+                    });
+                    if apart && next_is_js_punct {
                         self.push_char(' ');
                     }
                     self.word = false;
                 }
             }
+            index += 1;
         }
+        Ok(())
     }
 }
 
@@ -312,37 +427,27 @@ impl SourceBuilder {
 mod tests {
     use super::*;
 
-    /// A block as rustc would hand it over.
-    ///
-    /// Lexed from text rather than built with `quote!`, because the reconstruction turns on
-    /// `Spacing`, and only a lexer records which punctuation marks were written against each other.
     fn tokens(block: &str) -> TokenStream {
         block.parse().expect("the block lexes as Rust tokens")
     }
 
-    /// The JavaScript a block's tokens come back as.
     fn source(block: &str) -> String {
         Js::parse(tokens(block)).expect("it parses").source
     }
 
-    /// The `link_section` a block travels as, which is what the backend reads.
     fn section(block: &str) -> String {
-        Js::parse(tokens(block))
-            .expect("it parses")
-            .section()
-            .expect("it expands")
-            .0
+        Js::parse(tokens(block)).expect("it parses").section()
     }
 
     fn error(block: &str) -> String {
         Js::parse(tokens(block))
-            .and_then(|js| js.section())
+            .map(|js| js.section())
             .expect_err("it is refused")
             .to_string()
     }
 
     #[test]
-    fn the_tokens_come_back_as_the_javascript_they_were_written_as() {
+    fn tokens_reconstruct_verbatim_js_without_implicit_captures() {
         assert_eq!(source("a.b"), "a.b");
         assert_eq!(source("a?.b"), "a?.b");
         assert_eq!(source("r => r.text()"), "r=>r.text()");
@@ -350,152 +455,202 @@ mod tests {
         assert_eq!(r#"{"content-type":v}"#, source(r#"{ "content-type": v }"#));
         assert_eq!(source("a === b"), "a===b");
         assert_eq!(source("a ?? b"), "a??b");
-        // Two marks written apart stay apart, so a subtraction of a negation is not a decrement.
         assert_eq!(source("a - -b"), "a- -b");
         assert_eq!(source("a-- - b"), "a-- -b");
-        // An identifier after punctuation needs no space, which is what keeps a `$` name whole.
         assert_eq!(source("a.$x"), "a.$x");
-        // Two words do need one.
         assert_eq!(source("typeof x"), "typeof x");
+        // No implicit captures: host globals and JS identifiers stay verbatim with 0 slots.
+        assert_eq!(
+            section("document.getElementById(id)"),
+            "rcgjs.js.1.0.document.getElementById(id)"
+        );
+        assert_eq!(
+            section("console.log(Math.PI)"),
+            "rcgjs.js.1.0.console.log(Math.PI)"
+        );
+        assert_eq!(section(r#"$(".x")"#), r#"rcgjs.js.1.0.$(".x")"#);
     }
 
     #[test]
-    fn a_raw_string_literal_is_the_verbatim_form_and_a_plain_one_is_not() {
-        assert_eq!(source(r##"r#"`a${b}c`"#"##), "`a${b}c`");
-        assert_eq!(source(r#"r"a + b""#), "a + b");
-        // A plain literal is an ordinary JavaScript string, which is what it looks like.
+    fn explicit_holes_support_arbitrary_expressions_and_preserve_spacing() {
+        assert_eq!(section("a + #{b}"), "rcgjs.js.1.1.a+_$js0");
+        assert_eq!(section("a+#{b}"), "rcgjs.js.1.1.a+_$js0");
+        assert_eq!(section("#{a} * #{b}"), "rcgjs.js.1.2._$js0*_$js1");
+        assert_eq!(section("#{a} + #{a}"), "rcgjs.js.1.2._$js0+_$js1");
+        assert_eq!(section("#{a} - -#{b}"), "rcgjs.js.1.2._$js0- -_$js1");
+        assert_eq!(section("typeof #{x}"), "rcgjs.js.1.1.typeof _$js0");
+        assert_eq!(
+            section("(() => { return #{x}; })()"),
+            "rcgjs.js.1.1.(()=>{return _$js0;})()"
+        );
+        assert_eq!(
+            section("#{x} instanceof Error"),
+            "rcgjs.js.1.1._$js0 instanceof Error"
+        );
+        assert_eq!(
+            section(
+                r#"fetch(#{url}, { method: "POST", headers: { "content-type": #{kind} }, body: #{body} })"#
+            ),
+            r#"rcgjs.js.1.3.fetch(_$js0,{method:"POST",headers:{"content-type":_$js1},body:_$js2})"#,
+        );
+        // Arbitrary Rust expressions inside `#{...}`.
+        let js = Js::parse(tokens(
+            "{ onClick: #{cb}, class: #{class}, count: #{a + b} }",
+        ))
+        .expect("it parses");
+        assert_eq!(
+            js.section(),
+            "rcgjs.js.1.3.{onClick:_$js0,class:_$js1,count:_$js2}"
+        );
+        assert_eq!(js.captures.len(), 3);
+    }
+
+    #[test]
+    fn js_private_fields_pass_through_untouched() {
+        assert_eq!(source("obj.#priv"), "obj.#priv");
+        assert_eq!(
+            section("obj.#priv + #{delta}"),
+            "rcgjs.js.1.1.obj.#priv+_$js0"
+        );
+    }
+
+    #[test]
+    fn raw_string_verbatim_form_supports_templates_comments_and_explicit_holes() {
+        assert_eq!(
+            section(r##"r#"`${#{a}} of ${#{b}}`"# "##),
+            "rcgjs.js.1.2.`${_$js0} of ${_$js1}`"
+        );
+        assert_eq!(
+            section(r##"r#"`${#{a + 1}} of ${#{format!("{b}")}}`"#"##),
+            "rcgjs.js.1.2.`${_$js0} of ${_$js1}`"
+        );
+        // Plain `"..."` is an ordinary JS string expression, not verbatim mode.
         assert_eq!(source(r#""a + b""#), "\"a + b\"");
         assert_eq!(section(r#""a + b""#), "rcgjs.js.1.0.\"a + b\"");
-        // A comment survives the verbatim form and cannot survive the token one.
+        // Literal `#{...}` inside quoted JS strings inside raw-string mode is untouched.
         assert_eq!(
-            source(
-                r##"r#"a // why
-b"#"##
-            ),
-            "a // why\nb"
+            section(r###"r##""#{not_a_hole}" + #{real}"##"###),
+            r##"rcgjs.js.1.1."#{not_a_hole}" + _$js0"##
         );
+        // Comments survive verbatim mode and ignore `#{...}` inside comments.
         assert_eq!(
             section(
-                r##"r#"a // why
-b"#"##
+                r##"r#"#{a} // #{ignored}
++ #{b}"#"##
             ),
-            "rcgjs.js.1.2._$js0 // why\\n_$js1"
+            "rcgjs.js.1.2._$js0 // #{ignored}\\n+ _$js1"
         );
     }
 
     #[test]
-    fn the_section_carries_the_slots_and_the_text() {
-        assert_eq!(section("1 + 1"), "rcgjs.js.1.0.1+1");
-        assert_eq!(section("f(a)"), "rcgjs.js.1.2._$js0(_$js1)");
-        // The motivating case, end to end through the macro half.
-        assert_eq!(
-            section(
-                r#"globalThis.fetch(url, { method: "POST", headers: { "content-type": kind }, body })"#
-            ),
-            "rcgjs.js.1.3.globalThis.fetch(_$js0,{method:\"POST\",headers:\
-             {\"content-type\":_$js1},body: _$js2})",
-        );
-    }
-
-    #[test]
-    fn contextual_keywords_expand_as_captures_end_to_end() {
-        let (encoded, captures) = Js::parse(tokens("f(get, set, of)"))
+    fn raw_expansion_uses_outer_allow_on_mod_not_inner_block_attribute() {
+        let text = Js::parse(tokens("Math.max(#{a}, #{b + 1})"))
             .expect("it parses")
-            .section()
-            .expect("it expands");
-        assert_eq!(encoded, "rcgjs.js.1.4._$js0(_$js1,_$js2,_$js3)");
-        let names: Vec<String> = captures.iter().map(ToString::to_string).collect();
-        assert_eq!(names, ["f", "get", "set", "of"]);
-        // `async` is a Rust keyword, so when used as a value in JS it is reported free and
-        // diagnosed rather than silently treated as a reserved JS keyword.
-        assert!(error("f(async)").contains("globalThis"));
-    }
-
-    #[test]
-    fn a_property_access_does_not_hijack_the_span_table_of_a_later_free_capture() {
-        let js = Js::parse(tokens("a.foo + foo")).expect("it parses");
-        assert_eq!(js.source, "a.foo+foo");
-        let analysis = lexer::analyze(&js.source).expect("it analyzes");
-        assert_eq!(analysis.free, ["a", "foo"]);
-        // `.foo` lives at offset 2; the free `foo` lives at offset 6.
-        assert_eq!(analysis.free_offsets, [0, 6]);
-        assert!(js.ident_spans.contains_key(&2));
-        assert!(js.ident_spans.contains_key(&6));
-        assert_eq!(
-            js.section().expect("it expands").0,
-            "rcgjs.js.1.2._$js0.foo+_$js1"
-        );
-    }
-
-    #[test]
-    fn a_capture_is_emitted_as_the_identifier_it_names() {
-        let text = Js::parse(tokens("f(a, b, a)"))
-            .unwrap()
-            .expand()
-            .unwrap()
+            .expand_raw()
             .to_string();
-        assert!(text.contains("__mires_js_block (f , a , b)"), "{text}");
-        assert!(text.contains("__JsCapture0"), "{text}");
-        assert!(text.contains("__JsCapture2"), "{text}");
-        assert!(!text.contains("__JsCapture3"), "{text}");
-        assert!(text.contains("inline (never)"), "{text}");
-        assert!(text.contains("allow (unexpected_cfgs"), "{text}");
         assert!(
-            text.contains(r#"cfg_attr (mires , unsafe (link_section = "rcgjs.js.1.3."#),
+            !text.contains("# ! [allow"),
+            "must never emit unstable inner block attribute:\n{text}"
+        );
+        assert!(
+            !text.contains("allow (unsafe_code"),
+            "must never emit allow(unsafe_code), which breaks #![forbid(unsafe_code)]:\n{text}"
+        );
+        assert!(text.contains("allow (unexpected_cfgs"), "{text}");
+        assert!(text.contains("mod __mires_js_block_mod"), "{text}");
+        assert!(
+            text.contains("__mires_js_block_mod :: __mires_js_block (a , b + 1)"),
             "{text}"
         );
-    }
-
-    #[test]
-    fn expanded_link_section_uses_rust_2024_unsafe_attribute_syntax() {
-        let text = Js::parse(tokens("globalThis.Math.max(a, 1)"))
-            .expect("it parses")
-            .expand()
-            .expect("it expands")
-            .to_string();
+        assert!(text.contains("__JsCapture0"), "{text}");
+        assert!(text.contains("__JsCapture1"), "{text}");
+        assert!(!text.contains("__JsCapture2"), "{text}");
+        assert!(text.contains("inline (never)"), "{text}");
         assert!(
             text.contains(
-                r#"# [cfg_attr (mires , unsafe (link_section = "rcgjs.js.1.1.globalThis.Math.max(_$js0,1)"))]"#
+                r#"cfg_attr (mires , unsafe (link_section = "rcgjs.js.1.2.Math.max(_$js0,_$js1)"))"#
             ),
             "{text}"
         );
         assert!(
-            !text.contains("cfg_attr (mires , link_section"),
-            "must not emit pre-2024 bare link_section:\n{text}"
+            text.contains("a `js!` block is only available on the mires JS target"),
+            "{text}"
         );
     }
 
     #[test]
-    fn a_block_with_no_captures_takes_no_arguments() {
-        let text = Js::parse(tokens("1 + 1"))
-            .unwrap()
-            .expand()
-            .unwrap()
+    fn checked_expansion_converts_captures_via_into_js_value_and_returns_js_value() {
+        let rt: syn::Path = syn::parse_str("::mires::__export").expect("path parses");
+        let text = Js::parse(tokens("{ onClick: #{cb}, class: #{cls}, count: #{n + 1} }"))
+            .expect("it parses")
+            .expand_checked(&rt)
             .to_string();
-        assert!(text.contains("__mires_js_block ()"), "{text}");
+        assert!(
+            !text.contains("# ! [allow"),
+            "must never emit unstable inner block attribute:\n{text}"
+        );
+        assert!(
+            !text.contains("allow (unsafe_code"),
+            "must never emit allow(unsafe_code), which breaks #![forbid(unsafe_code)]:\n{text}"
+        );
+        assert!(text.contains("allow (unexpected_cfgs"), "{text}");
+        assert!(text.contains("mod __mires_js_block_mod"), "{text}");
+        assert!(
+            text.contains(
+                ":: core :: convert :: Into :: < :: mires :: __export :: JsValue > :: into (cb)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                ":: core :: convert :: Into :: < :: mires :: __export :: JsValue > :: into (n + 1)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("-> :: mires :: __export :: JsValue"),
+            "{text}"
+        );
         assert!(!text.contains("__JsCapture0"), "{text}");
     }
 
     #[test]
-    fn an_empty_block_is_refused() {
+    fn block_with_no_holes_takes_no_arguments() {
+        let raw = Js::parse(tokens("1 + 1"))
+            .expect("it parses")
+            .expand_raw()
+            .to_string();
+        assert!(
+            raw.contains("__mires_js_block_mod :: __mires_js_block ()"),
+            "{raw}"
+        );
+        assert!(!raw.contains("__JsCapture0"), "{raw}");
+
+        let rt: syn::Path = syn::parse_str("crate::__export").expect("path parses");
+        let checked = Js::parse(tokens("1 + 1"))
+            .expect("it parses")
+            .expand_checked(&rt)
+            .to_string();
+        assert!(
+            checked.contains("__mires_js_block_mod :: __mires_js_block ()"),
+            "{checked}"
+        );
+    }
+
+    #[test]
+    fn empty_or_invalid_holes_and_invalid_js_are_refused() {
         assert!(error("").contains("one JavaScript expression"));
-    }
-
-    #[test]
-    fn a_statement_body_and_a_slot_collision_are_refused() {
+        assert!(error(r##"r#""#"##).contains("one JavaScript expression"));
+        assert!(error("#{}").contains("expected a Rust expression"));
+        assert!(error(r##"r#"#{}"#"##).contains("expected a Rust expression"));
+        assert!(error("#{1 +}").contains("unexpected end of input"));
+        assert!(error(r##"r#"#{1 +}"#"##).contains("invalid Rust expression"));
         assert!(error("const a = 1").contains("one expression"));
+        assert!(error("if (a) b").contains("one expression"));
+        assert!(error("try { a() } catch (e) {}").contains("one expression"));
+        assert!(error("export default 1").contains("one expression"));
         assert!(error("a; b").contains("one expression"));
-        // A slot name is only reachable through the verbatim form: Rust lexes `_$js0` as three
-        // tokens and the reconstruction never writes them back as one.
-        assert!(error(r##"r#"_$js0 + a"#"##).contains("_$js0"));
-    }
-
-    #[test]
-    fn a_free_name_that_is_not_a_rust_identifier_says_where_a_host_name_goes() {
-        // `$` is an identifier in JavaScript and not in Rust, so it can only be a host name.
-        let message = error(r##"r#"$(".x")"#"##);
-        assert!(message.contains("globalThis"), "{message}");
-        // A Rust keyword cannot be a binding either.
-        assert!(error(r##"r#"fn + 1"#"##).contains("globalThis"));
+        assert!(error("_$js0 + 1").contains("_$js0"));
+        assert!(error(r##"r#"_$js0 + #{a}"#"##).contains("_$js0"));
     }
 }

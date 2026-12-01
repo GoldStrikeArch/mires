@@ -456,6 +456,15 @@ pub struct Opts {
     /// How a Rust `str` is held at run time. See [`StrRepr`]. Link-only.
     #[serde(default)]
     pub str_repr: StrRepr,
+    /// Whether `#[js_export]` JS→Rust boundary wrappers emit runtime type-validation checks
+    /// (`js-boundary-checks=on|off`, default `off`, enabled automatically by `cargo-mires` in
+    /// dev profile). Link-only.
+    #[serde(default)]
+    pub boundary_checks: bool,
+    /// Dependency crate names (normalized `-` -> `_`) whose `.rlib` `#[js_export]` items should
+    /// be preserved as program exports instead of demoted (`js-reexport-crate=<crate>`). Link-only.
+    #[serde(default)]
+    pub reexport_crates: Vec<String>,
     /// The alias bundle this compilation named, if any. See [`Profile`].
     ///
     /// Recorded rather than expanded away so that a report can say which profile a build ran
@@ -501,6 +510,8 @@ impl Default for Opts {
             lane_only: Vec::new(),
             jir_dump_conflicts: None,
             str_repr: StrRepr::Bytes,
+            boundary_checks: false,
+            reexport_crates: Vec::new(),
             profile: None,
         }
     }
@@ -833,6 +844,18 @@ fn parse_flag(arg: &str, opts: &mut Opts, dcx: &dyn Diagnostics) {
             Some("utf16") => opts.str_repr = StrRepr::Utf16,
             Some("bytes") => opts.str_repr = StrRepr::Bytes,
             other => bad_value(dcx, key, other, "utf16`, `bytes"),
+        },
+        "js-boundary-checks" => set_on_off(dcx, key, value, &mut opts.boundary_checks),
+        "js-reexport-crate" => match value {
+            Some(raw) if !raw.trim().is_empty() => {
+                for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let normalized = entry.replace('-', "_");
+                    if !opts.reexport_crates.contains(&normalized) {
+                        opts.reexport_crates.push(normalized);
+                    }
+                }
+            }
+            other => bad_value(dcx, key, other, "a non-empty crate name"),
         },
         // Already resolved ahead of this loop so that an explicit option wins.
         "js-profile" => {}

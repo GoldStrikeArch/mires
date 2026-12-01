@@ -17,7 +17,7 @@ proc-macro = true
 mires-marker-abi = { path = "../mires-marker-abi" }
 proc-macro2.workspace = true
 quote.workspace = true
-syn = { workspace = true, default-features = false, features = ["parsing", "printing", "proc-macro"] }
+syn = { workspace = true, default-features = false, features = ["full", "parsing", "printing", "proc-macro"] }
 
 [lints]
 workspace = true

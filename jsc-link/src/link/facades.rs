@@ -12,7 +12,7 @@ use crate::jsast;
 use crate::lower::bstr::{self, Crossing, StrHostMode};
 use crate::lower::js::constant::{resolve_location_field_keys, LocationKeysOutcome};
 use crate::lower::js::export_boundary::{
-    build_js_export_wrapper_with_pool, needs_js_export_wrapper, BoundaryCx, MarshalPool,
+    build_js_export_wrapper_with_pool, needs_js_export_wrapper_with_checks, BoundaryCx, MarshalPool,
 };
 use crate::lower::js::value;
 use crate::opts::Opts;
@@ -259,7 +259,8 @@ pub(super) fn js_export_facades(
     } else {
         LocationFilenameMode::Utf16
     };
-    let mut pool = MarshalPool::with_reserved(table.keys().map(|k| k.as_str().to_owned()));
+    let mut pool = MarshalPool::with_reserved(table.keys().map(|k| k.as_str().to_owned()))
+        .with_boundary_checks(opts.boundary_checks);
     let mut eligible = Vec::new();
 
     // Pass 1: scan every eligible `#[js_export]` signature into the shared marshaling pool so
@@ -291,7 +292,7 @@ pub(super) fn js_export_facades(
             bstr: bstr_enabled,
             fat_str,
         };
-        if !needs_js_export_wrapper(&boundary, signature) {
+        if !needs_js_export_wrapper_with_checks(&boundary, signature, opts.boundary_checks) {
             continue;
         }
         pool.record_signature(&boundary, signature);

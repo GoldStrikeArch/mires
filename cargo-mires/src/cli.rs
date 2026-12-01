@@ -107,7 +107,7 @@ impl fmt::Display for LinkMinifyMode {
     }
 }
 
-/// Validate and normalize a `--cfg <SPEC>` value (e.g. `topcoat_client` or `foo="bar"`).
+/// Validate and normalize a `--cfg <SPEC>` value (e.g. `client_mode` or `foo="bar"`).
 pub fn normalize_cfg_spec(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -136,6 +136,19 @@ pub fn normalize_cfg_spec(raw: &str) -> Result<String> {
             "invalid value `{raw}` for `--cfg` (expected `<ident>` or `<ident>=\"<value>\"`)"
         )))
     }
+}
+
+/// Validate and normalize a `--reexport <CRATE>` / `[package.metadata.mires].reexport` crate name.
+///
+/// Accepts Cargo package or crate names (e.g. `shared-models` or `shared_models`) and normalizes
+/// hyphens (`-`) to underscores (`_`) to match Rust crate identifiers.
+pub fn normalize_reexport_crate(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.ends_with('-') {
+        return None;
+    }
+    let normalized = trimmed.replace('-', "_");
+    is_valid_cfg_ident(&normalized).then_some(normalized)
 }
 
 /// Explicit Cargo target selection from CLI flags.
@@ -169,6 +182,7 @@ pub struct BuildCliOptions {
     pub target_dir: Option<PathBuf>,
     pub target_selection: TargetSelection,
     pub cfgs: Vec<String>,
+    pub reexport: Vec<String>,
     pub chunks: Vec<String>,
     pub islands: Vec<String>,
     pub shared_chunk: Option<String>,
@@ -552,6 +566,15 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
             "--cfg" => {
                 let raw = take_value(args, &mut index, flag, inline_value)?;
                 opts.cfgs.push(normalize_cfg_spec(&raw)?);
+            }
+            "--reexport" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                if normalize_reexport_crate(&raw).is_none() {
+                    return Err(MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--reexport` (expected a valid Rust crate name)"
+                    )));
+                }
+                opts.reexport.push(raw.trim().to_owned());
             }
             "--chunk" => {
                 let raw = take_value(args, &mut index, flag, inline_value)?;
@@ -1631,14 +1654,15 @@ Options:
       --debug-names           Keep readable top-level item names in release builds (js-minify=locals)
       --format <FORMAT>       Output module format: esm|script (default: esm)
       --runtime <MODE>        Runtime shim mode: inline|external|none (default: inline)
-      --shim-module <SPEC>    External runtime specifier (e.g. `./runtime.mjs` or `topcoat-dom`)
+      --shim-module <SPEC>    External runtime specifier (e.g. `./runtime.mjs` or `solid-js/web`)
       --out-dir <DIR>         Output directory (default: <target_dir>/mires)
       --dts / --no-dts        Emit TypeScript .d.ts declarations (default: on for esm)
       --source-map / --no-source-map
                               Emit source map .map files (default: on)
       --npm / --no-npm        Emit package.json in --out-dir
       --panic <MODE>          Panic strategy: abort|unwind (default: abort)
-      --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable; e.g. `topcoat_client`)
+      --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable; e.g. `client_mode`)
+      --reexport <CRATE>      Re-export `#[js_export]` items from a dependency crate (repeatable)
       --chunk <NAME:ENTRY>    Emit a named code-split chunk (repeatable; role=main)
       --island <NAME[:ENTRY]> Emit an island chunk (repeatable; default entry `__island_<NAME>`)
       --shared-chunk <NAME>   Name for the shared chunk holding common items
@@ -2011,6 +2035,9 @@ mod tests {
         assert!(parse_args(["cargo-mires", "build", "--chunk", "missing_colon"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--island", "bad:"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--cfg", "123bad"]).is_err());
+        assert!(parse_args(["cargo-mires", "build", "--reexport", ""]).is_err());
+        assert!(parse_args(["cargo-mires", "build", "--reexport", "123bad"]).is_err());
+        assert!(parse_args(["cargo-mires", "build", "--reexport", "-leading"]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--shim-module", ""]).is_err());
         assert!(parse_args(["cargo-mires", "build", "--shared-chunk", ""]).is_err());
     }
@@ -2024,6 +2051,9 @@ mod tests {
             "--cfg",
             "topcoat_client",
             "--cfg=mode=\"hydrate\"",
+            "--reexport",
+            "shared-models",
+            "--reexport=ui_kit",
             "--chunk",
             "app:boot",
             "--island",
@@ -2044,6 +2074,10 @@ mod tests {
         assert_eq!(
             opts.cfgs,
             vec!["topcoat_client".to_owned(), "mode=\"hydrate\"".to_owned()]
+        );
+        assert_eq!(
+            opts.reexport,
+            vec!["shared-models".to_owned(), "ui_kit".to_owned()]
         );
         assert_eq!(opts.chunks, vec!["app:boot".to_owned()]);
         assert_eq!(

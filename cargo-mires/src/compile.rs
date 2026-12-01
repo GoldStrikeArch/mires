@@ -308,8 +308,22 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
         cfg.crate_name.clone(),
         "-Ccodegen-units=1".to_owned(),
         format!("-Cpanic={}", cfg.panic.as_str()),
-        "-Coverflow-checks=off".to_owned(),
-        "-Cdebug-assertions=off".to_owned(),
+        format!(
+            "-Coverflow-checks={}",
+            if cfg.profile.is_release() {
+                "off"
+            } else {
+                "on"
+            }
+        ),
+        format!(
+            "-Cdebug-assertions={}",
+            if cfg.profile.is_release() {
+                "off"
+            } else {
+                "on"
+            }
+        ),
         "-Cdebuginfo=0".to_owned(),
     ]);
 
@@ -353,6 +367,14 @@ pub fn build_rustc_args(cfg: &ResolvedCompileConfig, toolchain: &ToolchainInfo) 
     args.push(format!(
         "-Cllvm-args=js-source-map={}",
         if cfg.source_map { "on" } else { "off" }
+    ));
+    args.push(format!(
+        "-Cllvm-args=js-boundary-checks={}",
+        if cfg.profile.is_release() {
+            "off"
+        } else {
+            "on"
+        }
     ));
 
     if cfg.debug_names && cfg.profile.is_release() {
@@ -545,6 +567,8 @@ mod tests {
         assert!(dev_args.windows(2).any(|w| w == ["--crate-type", "cdylib"]));
         assert!(dev_args.windows(2).any(|w| w == ["--crate-name", "app"]));
         assert!(dev_args.contains(&"-Cpanic=unwind".to_owned()));
+        assert!(dev_args.contains(&"-Coverflow-checks=on".to_owned()));
+        assert!(dev_args.contains(&"-Cdebug-assertions=on".to_owned()));
         assert!(!dev_args.contains(&"-Copt-level=3".to_owned()));
         assert!(!dev_args.contains(&"-Cllvm-args=js-minify=locals".to_owned()));
         assert!(dev_args.windows(2).any(|w| w == ["--cfg", "mires"]));
@@ -561,6 +585,7 @@ mod tests {
         assert!(dev_args.contains(&"-Cllvm-args=js-runtime=inline".to_owned()));
         assert!(dev_args.contains(&"-Cllvm-args=js-dts=on".to_owned()));
         assert!(dev_args.contains(&"-Cllvm-args=js-source-map=on".to_owned()));
+        assert!(dev_args.contains(&"-Cllvm-args=js-boundary-checks=on".to_owned()));
         assert_eq!(
             &dev_args[dev_args.len() - 3..],
             &["-o", "dist/app.mjs", "src/app.rs"]
@@ -586,12 +611,15 @@ mod tests {
         assert!(!rel_args.contains(&"-Zunstable-options".to_owned()));
         assert!(rel_args.windows(2).any(|w| w == ["--edition", "2024"]));
         assert!(rel_args.contains(&"-Cpanic=abort".to_owned()));
+        assert!(rel_args.contains(&"-Coverflow-checks=off".to_owned()));
+        assert!(rel_args.contains(&"-Cdebug-assertions=off".to_owned()));
         assert!(rel_args.contains(&"-Copt-level=3".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-profile=release-size".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-runtime=external".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-shim-module=./runtime.mjs".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-dts=off".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-source-map=off".to_owned()));
+        assert!(rel_args.contains(&"-Cllvm-args=js-boundary-checks=off".to_owned()));
         assert!(rel_args.contains(&"-Cllvm-args=js-minify=locals".to_owned()));
     }
 

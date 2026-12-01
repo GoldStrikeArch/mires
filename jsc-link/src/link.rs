@@ -62,14 +62,14 @@ mod statics;
 )]
 pub(crate) use chunks::has_discovered_chunks;
 pub(crate) use chunks::is_chunked;
-pub(crate) use emit::{is_namer_name, stub_missing};
+pub(crate) use emit::is_namer_name;
 pub(crate) use facades::{collect_panic_location_context, item_caller_location_def};
 
 use chunks::{resolve_effective_opts, validate_split_output, write_chunks};
 use dedup_items::dedup;
 use emit::{
     build_deployment_manifest, finalize_deployment_manifest, print_units_with_opts, shim_import,
-    PrintedUnit, Unit,
+    stub_missing_checked, PrintedUnit, Unit,
 };
 use facades::{
     byte_string_facades, js_export_facades, refuse_hybrid_strings, track_caller_location_facades,
@@ -113,21 +113,34 @@ pub(crate) fn run_with_test_main(manifest: &Manifest, test_main: Option<&str>) -
     // public symbol — and here it is the difference between a hello-world and all of `core`:
     // `compiler_builtins` marks a few hundred items `#[no_mangle]`, and rooting them would drag in
     // `libm`, `fmt` and the whole panic machinery for a program that never calls any of it.
+    let mut demoted_js_export_crates: BTreeSet<String> = BTreeSet::new();
     for path in &manifest.rlibs {
         let first = items.items.len();
         read_archive_into(&dcx, path, &mut items);
-        for item in &mut items.items[first..] {
-            let promoted_root = item.linkage.exported
-                && opts
-                    .roots
-                    .iter()
-                    .any(|root| root == item.name.as_str() && test_main != Some(root.as_str()));
-            item.linkage.demote();
-            if promoted_root {
-                item.linkage.root = true;
-                item.linkage.exported = true;
-            }
-        }
+        process_rlib_linkage(
+            path,
+            &mut items.items[first..],
+            opts,
+            test_main,
+            &mut demoted_js_export_crates,
+        );
+    }
+    let has_any_export = items.items.iter().any(|item| item.linkage.exported);
+    if opts.modules == Modules::Esm
+        && test_main.is_none()
+        && !has_any_export
+        && !demoted_js_export_crates.is_empty()
+    {
+        let crates: Vec<&str> = demoted_js_export_crates
+            .iter()
+            .map(String::as_str)
+            .collect();
+        dcx.warn(format!(
+            "mires: dependency crate(s) ({}) define #[js_export] items that were not \
+             re-exported; add `reexport = [...]` under `[package.metadata.mires]` or pass \
+             `--reexport <crate>`",
+            crates.join(", "),
+        ));
     }
     drop(read_scope);
     let sources = std::mem::take(&mut items.sources);
@@ -182,6 +195,83 @@ fn emit(
     test_main: Option<&str>,
 ) -> String {
     resolve(dcx, opts, sources, items, "program", path, test_main)
+}
+
+/// Extracts a normalized Rust crate name (`-` → `_`) from an `.rlib` path.
+///
+/// Handles both Cargo-hashed archives (`libfoo_bar-0123abcd.rlib` → `"foo_bar"`) and unhashed
+/// archives (`libfoo_bar.rlib` / `foo_bar.rlib` → `"foo_bar"`).
+fn rlib_crate_name(path: &Path) -> Option<String> {
+    let stem = path.file_stem()?.to_str()?;
+    let without_lib = stem.strip_prefix("lib").unwrap_or(stem);
+    let crate_part = match without_lib.rsplit_once('-') {
+        Some((prefix, suffix))
+            if !prefix.is_empty()
+                && suffix.len() >= 8
+                && suffix.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            prefix
+        }
+        _ => without_lib,
+    };
+    if crate_part.is_empty() {
+        return None;
+    }
+    Some(crate_part.replace('-', "_"))
+}
+
+fn is_builtin_or_mires_crate(name: &str) -> bool {
+    matches!(name, "" | "core" | "alloc" | "std" | "compiler_builtins")
+        || name.starts_with("panic_")
+        || name.starts_with("mires")
+}
+
+fn is_js_export_item(item: &LinkItem) -> bool {
+    mires_marker_abi::export::parse_class_export(item.name.as_str()).is_some()
+        || mires_marker_abi::export::parse_default_export(item.name.as_str()).is_some()
+        || item.dts.is_some()
+        || item.linkage.chunk.is_some()
+}
+
+fn process_rlib_linkage(
+    path: &Path,
+    items: &mut [LinkItem],
+    opts: &Opts,
+    test_main: Option<&str>,
+    demoted_js_export_crates: &mut BTreeSet<String>,
+) {
+    let crate_from_path = rlib_crate_name(path);
+    let reexport_crate = crate_from_path.as_ref().is_some_and(|c| {
+        opts.reexport_crates
+            .iter()
+            .any(|r| r == c || r.replace('-', "_") == *c)
+    });
+    for item in items {
+        if item.linkage.exported && reexport_crate {
+            item.linkage.root = true;
+            item.linkage.exported = true;
+            continue;
+        }
+        let was_js_export = item.linkage.exported && is_js_export_item(item);
+        let promoted_root = item.linkage.exported
+            && opts
+                .roots
+                .iter()
+                .any(|root| root == item.name.as_str() && test_main != Some(root.as_str()));
+        item.linkage.demote();
+        if promoted_root {
+            item.linkage.root = true;
+            item.linkage.exported = true;
+        } else if was_js_export {
+            let crate_name = crate_from_path
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(item.crate_name.as_str());
+            if !is_builtin_or_mires_crate(crate_name) {
+                demoted_js_export_crates.insert(crate_name.to_owned());
+            }
+        }
+    }
 }
 
 // -------------------------------------------------------------------------------------------
@@ -358,7 +448,7 @@ fn resolve(
 
     let analysis = analyze_reachable_graph(dcx, &mut table, conflicts, &effective_opts);
 
-    let stubs = stub_missing(&table, &analysis.reachable);
+    let stubs = stub_missing_checked(dcx, &table, &analysis.reachable);
     let placed = layout(&table, &analysis.reachable);
     let cycles = statics::initialize_cycles(dcx, &placed);
     let mut ordered = statics::print_order(&placed, &cycles);
@@ -3028,5 +3118,293 @@ assert.strictEqual(get_drops(), 2);
         let printed = print_units_with_opts(&dcx, &opts, &BTreeMap::new(), &[unit], false);
         assert_eq!(printed.len(), 1);
         assert!(dcx.errors() > 0, "invalid output path must emit diagnostic");
+    }
+
+    #[test]
+    fn rlib_crate_name_parses_hashed_and_unhashed_archives() {
+        assert_eq!(
+            rlib_crate_name(Path::new("/tmp/deps/libmy_ui-a1b2c3d4e5.rlib")).as_deref(),
+            Some("my_ui")
+        );
+        assert_eq!(
+            rlib_crate_name(Path::new("libfoo_bar-0123abcd.rlib")).as_deref(),
+            Some("foo_bar")
+        );
+        assert_eq!(
+            rlib_crate_name(Path::new("libfoo-bar-0123456789abcdef.rlib")).as_deref(),
+            Some("foo_bar")
+        );
+        assert_eq!(
+            rlib_crate_name(Path::new("libfoo_bar.rlib")).as_deref(),
+            Some("foo_bar")
+        );
+        assert_eq!(
+            rlib_crate_name(Path::new("foo_bar.rlib")).as_deref(),
+            Some("foo_bar")
+        );
+        assert_eq!(
+            rlib_crate_name(Path::new("foo-bar.rlib")).as_deref(),
+            Some("foo_bar")
+        );
+        assert_eq!(
+            rlib_crate_name(Path::new("libmy-crate.rlib")).as_deref(),
+            Some("my_crate")
+        );
+        assert_eq!(
+            rlib_crate_name(Path::new("liblib-0123abcd.rlib")).as_deref(),
+            Some("lib")
+        );
+        assert_eq!(rlib_crate_name(Path::new("lib.rlib")), None);
+    }
+
+    fn make_ar_archive(member_name: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = b"!<arch>\n".to_vec();
+        let header = format!(
+            "{member_name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "0",
+            "0",
+            "0",
+            "100644",
+            data.len(),
+        );
+        assert_eq!(header.len(), 60);
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(data);
+        if data.len() % 2 == 1 {
+            out.push(b'\n');
+        }
+        out
+    }
+
+    fn make_test_rlib_bytes(crate_name: &str, items: &[crate::item::JsItem]) -> Vec<u8> {
+        let obj = crate::item::write_object(
+            "",
+            items,
+            false,
+            crate_name,
+            &crate::item::ObjectIdentity::default(),
+            crate::jir::Interns::new(),
+            &BTreeMap::new(),
+        );
+        make_ar_archive(&format!("{crate_name}.rcgu.o"), &obj)
+    }
+
+    #[test]
+    fn reexport_crates_preserves_dependency_exports_and_chunks_while_demoting_others() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jsc-link-reexport-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let make_fn_item = |name: &str, ret: f64, linkage: Linkage, with_dts: bool| {
+            let mut item = crate::item::JsItem::new(
+                JsName::new(name.to_owned()),
+                ItemKind::Fn,
+                crate::jsast::function(
+                    name,
+                    Vec::new(),
+                    vec![crate::jsast::ret(crate::jsast::num(ret))],
+                ),
+                Vec::new(),
+                linkage,
+                name.to_owned(),
+            );
+            if with_dts {
+                item = item.with_dts(Some(rcgjs_object::dts::Dts {
+                    params: Vec::new(),
+                    ret: "number".to_owned(),
+                    types: BTreeMap::new(),
+                    rust: format!("pub fn {name}() -> i32"),
+                    throws: None,
+                    docs: Vec::new(),
+                }));
+            }
+            item
+        };
+
+        let ui_rlib = dir.join("libmy_ui-a1b2c3d4e5.rlib");
+        let ui_items = vec![
+            make_fn_item(
+                "render_button",
+                1.0,
+                Linkage::exported("render_button".to_owned()),
+                true,
+            ),
+            make_fn_item(
+                "mount_panel",
+                2.0,
+                Linkage::exported("mount_panel".to_owned())
+                    .with_chunk("panel".to_owned(), EntryRole::Island),
+                true,
+            ),
+            make_fn_item("ui_internal", 3.0, Linkage::internal(), false),
+        ];
+        fs::write(&ui_rlib, make_test_rlib_bytes("my_ui", &ui_items)).expect("write ui rlib");
+
+        let other_rlib = dir.join("libother_dep-0123abcd.rlib");
+        let other_items = vec![make_fn_item(
+            "secret_export",
+            99.0,
+            Linkage::exported("secret_export".to_owned()),
+            true,
+        )];
+        fs::write(&other_rlib, make_test_rlib_bytes("other_dep", &other_items))
+            .expect("write other rlib");
+
+        let core_rlib = dir.join("libcore-deadbeef.rlib");
+        let core_items = vec![make_fn_item(
+            "core_export",
+            7.0,
+            Linkage::exported("core_export".to_owned()),
+            true,
+        )];
+        fs::write(&core_rlib, make_test_rlib_bytes("core", &core_items)).expect("write core rlib");
+
+        // 1. With `reexport_crates: ["my_ui"]`, `my_ui`'s exports AND chunk metadata survive,
+        //    while `other_dep` and `core` stay demoted.
+        let out_js = dir.join("app.mjs");
+        let manifest = Manifest {
+            version: crate::manifest::MANIFEST_VERSION,
+            crate_name: "app".to_owned(),
+            crate_type: "cdylib".to_owned(),
+            objects: Vec::new(),
+            rlibs: vec![ui_rlib, other_rlib.clone(), core_rlib.clone()],
+            sources: Vec::new(),
+            mode: Mode::Program {
+                output: Some(out_js.clone()),
+            },
+            opts: Opts {
+                modules: Modules::Esm,
+                runtime: RuntimeMode::None,
+                discover_chunks: DiscoverChunks::Auto,
+                chunk_ext: crate::opts::ChunkExt::Mjs,
+                reexport_crates: vec!["my_ui".to_owned()],
+                ..Opts::default()
+            },
+        };
+        assert_eq!(run(&manifest), 0);
+        let program = fs::read_to_string(&out_js).expect("read linked program");
+        assert!(program.contains("render_button"), "{program}");
+        assert!(program.contains("mount_panel"), "{program}");
+        assert!(!program.contains("secret_export"), "{program}");
+        assert!(!program.contains("core_export"), "{program}");
+        assert!(
+            dir.join("panel.mjs").exists(),
+            "preserved chunk metadata on re-exported rlib item must emit panel.mjs"
+        );
+
+        // 2. Unit test `process_rlib_linkage` demoted-js-export tracking: skips `core`, records
+        //    `other_dep`, and preserves `my_ui` when listed.
+        let mut demoted = BTreeSet::new();
+        let mut opts_none = Opts::default();
+        let mut other_link_items = crate::item::read_object(&crate::item::write_object(
+            "",
+            &other_items,
+            false,
+            "other_dep",
+            &crate::item::ObjectIdentity::default(),
+            crate::jir::Interns::new(),
+            &BTreeMap::new(),
+        ))
+        .unwrap()
+        .unwrap()
+        .items;
+        let mut core_link_items = crate::item::read_object(&crate::item::write_object(
+            "",
+            &core_items,
+            false,
+            "core",
+            &crate::item::ObjectIdentity::default(),
+            crate::jir::Interns::new(),
+            &BTreeMap::new(),
+        ))
+        .unwrap()
+        .unwrap()
+        .items;
+        process_rlib_linkage(
+            &other_rlib,
+            &mut other_link_items,
+            &opts_none,
+            None,
+            &mut demoted,
+        );
+        process_rlib_linkage(
+            &core_rlib,
+            &mut core_link_items,
+            &opts_none,
+            None,
+            &mut demoted,
+        );
+        assert!(!other_link_items[0].linkage.exported);
+        assert!(!core_link_items[0].linkage.exported);
+        assert_eq!(demoted, BTreeSet::from(["other_dep".to_owned()]));
+
+        opts_none.reexport_crates.push("other_dep".to_owned());
+        let mut other_reexp = crate::item::read_object(&crate::item::write_object(
+            "",
+            &other_items,
+            false,
+            "other_dep",
+            &crate::item::ObjectIdentity::default(),
+            crate::jir::Interns::new(),
+            &BTreeMap::new(),
+        ))
+        .unwrap()
+        .unwrap()
+        .items;
+        let mut demoted2 = BTreeSet::new();
+        process_rlib_linkage(
+            &other_rlib,
+            &mut other_reexp,
+            &opts_none,
+            None,
+            &mut demoted2,
+        );
+        assert!(other_reexp[0].linkage.exported);
+        assert!(other_reexp[0].linkage.root);
+        assert!(demoted2.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_reports_link_error_for_unresolved_wasm_bindgen_symbol() {
+        let mut entry = duplicate(
+            "entry",
+            "function entry() { return __wbindgen_throw(0, 0); }\n",
+            Some(1),
+            Some(1),
+        );
+        entry.linkage = Linkage::exported("entry".to_owned());
+        entry
+            .refs
+            .insert(JsName::new("__wbindgen_throw".to_owned()));
+
+        let dcx = Sink::new();
+        let opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+        let text = resolve(
+            &dcx,
+            &opts,
+            &BTreeMap::new(),
+            vec![entry],
+            "program",
+            None,
+            None,
+        );
+        assert_eq!(dcx.errors(), 1);
+        assert!(
+            !text.contains("function __wbindgen_throw("),
+            "must not emit silent runtime stub for wasm-bindgen symbol:\n{text}"
+        );
     }
 }

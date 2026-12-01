@@ -47,7 +47,7 @@ use crate::jir::repr::{
     CellId, Func, Op, OpKind, RAssertMessage, RBlock, RBlockId, RTerm, ValueId,
 };
 use crate::jir::semantic::{
-    BinaryOp, CallSemantic, Callee, ConstTree, DropGlue, GlobalReference, HostPayload, TypeId,
+    CallSemantic, Callee, ConstTree, DropGlue, GlobalReference, HostPayload, TypeId,
 };
 use crate::jir::types::{NominalForm, TypeKind, TypeTable};
 use crate::lower::js::host::ItemIndex;
@@ -3011,19 +3011,10 @@ fn bounded_iterator_step(func: &Func, table: &TypeTable) -> bool {
 
 const SENTINEL_ASSERT_ORIGIN: OriginId = OriginId(u32::MAX - 1);
 
-/// Overflow asserts for wrapping/checked integer ops are skipped by `lower::js::emit`, whereas
-/// every other `OpKind::Assert` resolves its panic lang item from the caller's `summary.deps`.
-fn is_optional_assert(kind: &OpKind) -> bool {
-    matches!(
-        kind,
-        OpKind::Assert {
-            msg: RAssertMessage::Overflow {
-                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl | BinaryOp::Shr,
-                ..
-            },
-            ..
-        }
-    )
+/// Optional overflow checks are dropped at JIR encode time when `-Coverflow-checks=off`, so every
+/// `OpKind::Assert` remaining in JIR is active and resolves its panic lang item from `summary.deps`.
+fn is_optional_assert(_kind: &OpKind) -> bool {
+    false
 }
 
 /// Merges the panic lang-item dependency required by a callee `Assert` into the caller's

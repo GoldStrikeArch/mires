@@ -7,6 +7,8 @@ use crate::string::String;
 use crate::thread::Result;
 
 pub use core_crate::panic::{AssertUnwindSafe, Location, RefUnwindSafe, UnwindSafe};
+#[doc(hidden)]
+pub use core_crate::panic::{panic_2015, panic_2021};
 
 /// Information about a panic passed to a panic hook.
 #[derive(Debug)]

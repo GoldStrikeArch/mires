@@ -419,7 +419,7 @@ impl Crate {
         self
     }
 
-    /// Pass a target `--cfg <SPEC>` (e.g. `"topcoat_client"` or `"mode=\"csr\""`) to `cargo-mires`
+    /// Pass a target `--cfg <SPEC>` (e.g. `"client_mode"` or `"mode=\"csr\""`) to `cargo-mires`
     /// and emit the corresponding `cargo::rustc-check-cfg` directive. Calls accumulate in order.
     #[must_use]
     pub fn cfg(mut self, cfg: impl Into<String>) -> Self {
@@ -457,7 +457,7 @@ impl Crate {
     }
 
     /// Override the external runtime module specifier (`--shim-module`), such as `"./runtime.mjs"`
-    /// or a bare specifier like `"topcoat-dom"` or `"solid-js/web"`.
+    /// or a bare specifier like `"solid-js/web"` or `"@scope/runtime"`.
     #[must_use]
     pub fn shim_module(mut self, specifier: impl Into<String>) -> Self {
         self.shim_module = Some(specifier.into());

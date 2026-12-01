@@ -7,12 +7,13 @@ use rcgjs_object::jir::types::{
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp};
 
 use super::classify::{
-    field_key_str, field_schema, field_wire_key, find_map_entry_option, is_string_key_ty,
-    is_tuple_fields, option_info, variant_wire_name, CodecHostKind, MiresJsHashMapInfo,
+    field_key_str, field_schema, field_wire_key, find_map_entry_option, has_export_schema,
+    is_string_key_ty, is_tuple_fields, option_info, variant_wire_name, CodecHostKind,
+    MiresJsHashMapInfo,
 };
 use super::helpers::{
     assign_obj_prop_stmt, default_field_expr, err_message_expr, has_own_expr, is_plain_object_expr,
-    throw_type_error, MarshalEmitter, MarshalPool,
+    is_uint8_array_expr, throw_type_error, MarshalEmitter, MarshalPool,
 };
 use super::BoundaryCx;
 use crate::lower::js::value;
@@ -186,6 +187,49 @@ impl MarshalEmitter<'_, '_> {
         jsast::call(jsast::arrow_block(vec![v_name], stmts), vec![expr])
     }
 
+    pub(super) fn export_bigint_js_to_rust(&mut self, expr: Expr, signed: bool, bits: u32) -> Expr {
+        let v_name = self.fresh("bi");
+        let v_id = jsast::id(v_name.clone());
+        let ty_name = match (signed, bits) {
+            (false, 64) => "u64",
+            (true, 64) => "i64",
+            (false, 128) => "u128",
+            _ => "i128",
+        };
+        let (min_bi, max_bi) = match (signed, bits) {
+            (false, 64) => (jsast::bigint(0u64), jsast::bigint(u64::MAX)),
+            (true, 64) => (jsast::bigint(i64::MIN), jsast::bigint(i64::MAX)),
+            (false, 128) => (jsast::bigint(0u128), jsast::bigint(u128::MAX)),
+            _ => (jsast::bigint(i128::MIN), jsast::bigint(i128::MAX)),
+        };
+        let bad_type = jsast::binary(
+            BinOp::StrictNe,
+            jsast::unary(UnOp::TypeOf, v_id.clone()),
+            jsast::string("bigint"),
+        );
+        let out_of_range = jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::Lt, v_id.clone(), min_bi),
+            jsast::binary(BinOp::Gt, v_id.clone(), max_bi),
+        );
+        let stmts = vec![
+            jsast::if_(
+                bad_type,
+                vec![throw_type_error(jsast::string(format!(
+                    "expected bigint for {ty_name}"
+                )))],
+            ),
+            jsast::if_(
+                out_of_range,
+                vec![throw_type_error(jsast::string(format!(
+                    "expected {ty_name} bigint in range"
+                )))],
+            ),
+            jsast::ret(v_id),
+        ];
+        jsast::call(jsast::arrow_block(vec![v_name], stmts), vec![expr])
+    }
+
     pub(super) fn codec_float_js_to_rust(&mut self, expr: Expr, bits: u32) -> Expr {
         let v_name = self.fresh("f");
         let v_id = jsast::id(v_name.clone());
@@ -199,7 +243,7 @@ impl MarshalEmitter<'_, '_> {
         } else {
             "expected number for f64"
         };
-        let ret_val = if bits == 32 {
+        let ret_val = if bits == 32 && self.is_json_codec() {
             jsast::fround(v_id)
         } else {
             v_id
@@ -207,6 +251,46 @@ impl MarshalEmitter<'_, '_> {
         let stmts = vec![
             jsast::if_(bad, vec![throw_type_error(jsast::string(msg))]),
             jsast::ret(ret_val),
+        ];
+        jsast::call(jsast::arrow_block(vec![v_name], stmts), vec![expr])
+    }
+
+    pub(super) fn export_char_js_to_rust(&mut self, expr: Expr) -> Expr {
+        let v_name = self.fresh("ch");
+        let v_id = jsast::id(v_name.clone());
+        let bad_type = jsast::binary(
+            BinOp::StrictNe,
+            jsast::unary(UnOp::TypeOf, v_id.clone()),
+            jsast::string("number"),
+        );
+        let not_int = jsast::not(jsast::method_call(
+            jsast::id("Number"),
+            "isInteger",
+            vec![v_id.clone()],
+        ));
+        let out_of_range = jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::Lt, v_id.clone(), jsast::num(0)),
+            jsast::binary(BinOp::Gt, v_id.clone(), jsast::num(0x10_FFFF)),
+        );
+        let is_surrogate = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::Ge, v_id.clone(), jsast::num(0xD800)),
+            jsast::binary(BinOp::Le, v_id.clone(), jsast::num(0xDFFF)),
+        );
+        let invalid = jsast::binary(
+            BinOp::Or,
+            jsast::binary(BinOp::Or, bad_type, not_int),
+            jsast::binary(BinOp::Or, out_of_range, is_surrogate),
+        );
+        let stmts = vec![
+            jsast::if_(
+                invalid,
+                vec![throw_type_error(jsast::string(
+                    "expected Unicode scalar value for char",
+                ))],
+            ),
+            jsast::ret(v_id),
         ];
         jsast::call(jsast::arrow_block(vec![v_name], stmts), vec![expr])
     }
@@ -279,6 +363,18 @@ impl MarshalEmitter<'_, '_> {
                     vec![v_id.clone()],
                 )),
                 "expected array",
+            ),
+            CodecHostKind::Uint8Array => (
+                jsast::not(is_uint8_array_expr(v_id.clone())),
+                "expected Uint8Array",
+            ),
+            CodecHostKind::Fn => (
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::unary(UnOp::TypeOf, v_id.clone()),
+                    jsast::string("function"),
+                ),
+                "expected function",
             ),
         };
         let stmts = vec![
@@ -1329,6 +1425,9 @@ impl MarshalEmitter<'_, '_> {
         let peeled = self.cx.table.peeled(ty);
         let v_name = self.fresh("en");
         let v_id = jsast::id(v_name.clone());
+        let checked = self.is_export_checked();
+        let has_schema = has_export_schema(self.cx, peeled);
+        let wire_is_rust_tag = checked && js_tag.is_none() && !has_schema;
         let mut cases = Vec::with_capacity(variants.len() + 1);
         for (idx, variant) in variants.iter().enumerate() {
             let Some(rust_tag) =
@@ -1336,19 +1435,69 @@ impl MarshalEmitter<'_, '_> {
             else {
                 continue;
             };
-            let wire_vname = variant_wire_name(self.cx, peeled, idx as u32, variant);
-            cases.push(jsast::case(
-                vec![jsast::string(wire_vname)],
-                vec![jsast::ret(rust_tag)],
-            ));
+            let match_val = if wire_is_rust_tag {
+                rust_tag.clone()
+            } else {
+                let wire_vname = variant_wire_name(self.cx, peeled, idx as u32, variant);
+                jsast::string(wire_vname)
+            };
+            cases.push(jsast::case(vec![match_val], vec![jsast::ret(rust_tag)]));
         }
-        cases.push(jsast::default_case(vec![jsast::ret(v_id.clone())]));
-        let disc = match js_tag {
-            Some(tag) => jsast::member(v_id, tag),
-            None => v_id,
+        if !checked {
+            cases.push(jsast::default_case(vec![jsast::ret(v_id.clone())]));
+            let disc = match js_tag {
+                Some(tag) => jsast::member(v_id, tag),
+                None => v_id,
+            };
+            let sw = jsast::switch(disc, cases);
+            return jsast::call(jsast::arrow_block(vec![v_name], vec![sw]), vec![expr]);
+        }
+
+        let mut stmts = Vec::new();
+        let disc = if let Some(tag) = js_tag {
+            let tag_name = self.fresh("tag");
+            let tag_id = jsast::id(tag_name.clone());
+            stmts.push(jsast::if_(
+                jsast::not(is_plain_object_expr(v_id.clone())),
+                vec![throw_type_error(jsast::string("expected object"))],
+            ));
+            stmts.push(jsast::const_(tag_name, jsast::member(v_id, tag)));
+            stmts.push(jsast::if_(
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::unary(UnOp::TypeOf, tag_id.clone()),
+                    jsast::string("string"),
+                ),
+                vec![throw_type_error(jsast::string(format!(
+                    "{tag}: expected string tag `{tag}`"
+                )))],
+            ));
+            tag_id
+        } else {
+            if !wire_is_rust_tag {
+                stmts.push(jsast::if_(
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        jsast::unary(UnOp::TypeOf, v_id.clone()),
+                        jsast::string("string"),
+                    ),
+                    vec![throw_type_error(jsast::string("expected string"))],
+                ));
+            }
+            v_id
         };
-        let sw = jsast::switch(disc, cases);
-        jsast::call(jsast::arrow_block(vec![v_name], vec![sw]), vec![expr])
+        let unknown_msg = jsast::binary(
+            BinOp::Add,
+            jsast::binary(
+                BinOp::Add,
+                jsast::string("unknown variant `"),
+                jsast::call(jsast::id("String"), vec![disc.clone()]),
+            ),
+            jsast::string("`"),
+        );
+        cases.push(jsast::default_case(vec![throw_type_error(unknown_msg)]));
+        stmts.push(jsast::switch(disc, cases));
+        jsast::call(jsast::arrow_block(vec![v_name], stmts), vec![expr])
     }
 }
 

@@ -30,7 +30,46 @@ mod error;
 pub mod prelude;
 
 pub use error::JsError;
-pub use js_macro::js;
+#[doc(hidden)]
+pub use js_macro::__js_checked;
+/// Raw, unchecked inline JavaScript macro escape hatch.
+///
+/// Prefer [`js!`] for safe application code: [`js!`] enforces `Into<JsValue>` on every `#{expr}`
+/// hole and infers a [`JsValue`] return type.
+pub use js_macro::js as js_raw;
+
+/// Embeds a JavaScript expression with explicit `#{expr}` Rust interpolation holes.
+///
+/// Identifiers outside `#{...}` stay verbatim JavaScript (`document`, `console`, `Math`, `class`,
+/// `default`, `obj.#priv`, etc.). Every `#{expr}` hole must implement
+/// [`core::convert::Into`]`<`[`JsValue`]`>` (primitives, `&str`, and host handles such as
+/// [`JsString`], [`JsFn`], [`JsObject`], [`HostBox`], [`Promise`], `#[js_opaque]`, and
+/// `#[js_interface]`), and the macro evaluates to [`JsValue`].
+///
+/// ```no_run
+/// use mires::prelude::*;
+///
+/// fn demo(cb: JsFn<(), ()>, cls: &str, n: i32) -> JsValue {
+///     js!(console.log(#{"ready"}));
+///     js!({ onClick: #{cb}, class: #{cls}, count: #{n + 1} })
+/// }
+/// ```
+///
+/// Owning Rust types such as `String` or `Vec<T>` do not implement `Into<JsValue>` and are
+/// rejected at compile time:
+///
+/// ```compile_fail
+/// use mires::prelude::*;
+///
+/// let owned = String::from("nope");
+/// let _ = js!(console.log(#{owned}));
+/// ```
+#[macro_export]
+macro_rules! js {
+    ($($tt:tt)*) => {
+        $crate::__js_checked!($crate::__export; $($tt)*)
+    };
+}
 pub use mires_js::{
     abort, await_promise, callback, callback0, callback1, callback2, callback3, callback4,
     callback_mut, callback_once, collections, construct, from_json_js, from_json_str,
@@ -663,6 +702,49 @@ mod tests {
                 polled_clone.set(true);
             });
             assert!(polled.get());
+        }
+
+        #[test]
+        fn js_explicit_holes_compile_and_infer_js_value_under_forbid_unsafe() {
+            use crate::prelude::*;
+
+            fn expect_js_value(_: JsValue) {}
+
+            fn check_js_blocks(
+                cb: JsFn<(), ()>,
+                cls: &str,
+                a: i32,
+                b: i32,
+                node: Node,
+                raw: JsValue,
+            ) {
+                let x = js!({ class: #{cls}, count: #{a + b}, ok: #{true} });
+                expect_js_value(x);
+
+                let obj = js!({ onClick: #{cb}, node: #{node}, raw: #{raw}, priv_val: x.#priv });
+                expect_js_value(obj);
+
+                // Statement position needs no `let _: () =`.
+                js!(console.log(#{"hello"}));
+
+                // Raw-string template literal with explicit `#{...}` holes inside `${...}`.
+                let templ = js!(r#"`${#{a}} + ${#{b}}`"#);
+                expect_js_value(templ);
+
+                // Nested `js!` expression inside a `#{...}` hole.
+                let nested = js!({ inner: #{js!({ val: #{a} })} });
+                expect_js_value(nested);
+
+                // Escape hatch raw macro remains available.
+                let _: i32 = crate::js_raw!(1 + 1);
+            }
+            let _keep: fn(JsFn<(), ()>, &str, i32, i32, Node, JsValue) = check_js_blocks;
+        }
+
+        #[test]
+        #[should_panic(expected = "a `js!` block is only available on the mires JS target")]
+        fn js_block_panics_cleanly_on_host() {
+            let _ = crate::prelude::js!(1 + 1);
         }
     }
 

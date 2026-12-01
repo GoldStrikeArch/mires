@@ -2801,6 +2801,57 @@ globalThis.__rt.erase = (p, size, kind) => {
   return out;
 };
 
+// erase_indirect(p, size): `p as *const ()` for a raw pointer to a sized indirect aggregate.
+// Unlike `raw_to_ref` (`&*p`), casting a raw pointer to `*const ()` does not dereference it:
+// null (`0`/`null`), dangling addresses (`4`/`8`, e.g. empty `Vec::as_mut_ptr()` under
+// `-Cdebug-assertions=on` in `NonNull::new_unchecked::precondition_check`), scaled/windowed slots,
+// and slots pointing to uninitialized or one-past-the-end elements (`p.$b[p.$o] === undefined`)
+// must stay valid pointers (preserving `$es` via `erase` when `size > 1`) instead of throwing or
+// turning into `undefined`. Live initialized aggregate elements unwrap to their object reference
+// so `core::fmt` and `note_prefix` see the aggregate object, recording `_boxes` so `addr`,
+// `ptr_eq`, and `thin` recover the original slot.
+globalThis.__rt.erase_indirect = (p, size) => {
+  if (
+    p !== null &&
+    typeof p === "object" &&
+    p.$b !== null &&
+    typeof p.$b === "object" &&
+    p.$s === undefined &&
+    p.$w === undefined
+  ) {
+    const v = p.$b[p.$o];
+    if (v !== null && typeof v === "object") {
+      if (globalThis.__rt._boxes !== null) {
+        const cur = globalThis.__rt._boxes.get(v);
+        if (cur === undefined || cur.$b[cur.$o] !== v) {
+          const slot = size !== undefined && size > 1 && p.$o !== 0
+            ? globalThis.__rt.erase(p, size)
+            : p;
+          globalThis.__rt._boxes.set(v, slot);
+        }
+      }
+      return v;
+    }
+  }
+  return size !== undefined && size > 1 ? globalThis.__rt.erase(p, size) : p;
+};
+
+// erase_array(p, n, es, totalSize): `p as *const ()` for a raw pointer to an indirect `[E; N]`.
+// Keeps null, dangling, scaled, and uninitialized slots intact instead of throwing in `array_ref`.
+globalThis.__rt.erase_array = (p, n, es, totalSize) => {
+  if (
+    p !== null &&
+    typeof p === "object" &&
+    p.$b !== null &&
+    typeof p.$b === "object" &&
+    p.$s === undefined &&
+    (p.$w !== undefined || p.$b[p.$o] !== undefined)
+  ) {
+    return globalThis.__rt.array_ref(p, n, es > 0 ? es : undefined);
+  }
+  return totalSize !== undefined && totalSize > 1 ? globalThis.__rt.erase(p, totalSize) : p;
+};
+
 // scale(p, size): the byte view of a pointer to `size`-wide elements, which is
 // what `as *const u8` produces -- `{ buf, off * size, sc: size }`, a record that
 // is not dereferenceable and exists to be offset in bytes and cast back.

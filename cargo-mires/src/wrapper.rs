@@ -59,6 +59,10 @@ pub struct WrapperConfig {
     pub producer: String,
     pub panic: PanicMode,
     #[serde(default)]
+    pub overflow_checks: bool,
+    #[serde(default)]
+    pub debug_assertions: bool,
+    #[serde(default)]
     pub emit_args: Vec<String>,
     #[serde(default)]
     pub link_args: Vec<String>,
@@ -334,8 +338,14 @@ fn rewrite_build_target(
     out.push(format!("--sysroot={}", cfg.sysroot.display()));
     out.push("-Ccodegen-units=1".to_owned());
     out.push(format!("-Cpanic={}", cfg.panic.as_str()));
-    out.push("-Coverflow-checks=off".to_owned());
-    out.push("-Cdebug-assertions=off".to_owned());
+    out.push(format!(
+        "-Coverflow-checks={}",
+        if cfg.overflow_checks { "on" } else { "off" }
+    ));
+    out.push(format!(
+        "-Cdebug-assertions={}",
+        if cfg.debug_assertions { "on" } else { "off" }
+    ));
     out.push("-Cdebuginfo=0".to_owned());
 
     inject_cfgs(&mut out, &cfg.cfgs);
@@ -716,6 +726,8 @@ mod tests {
             backend: PathBuf::from("/mires/target/release/librustc_codegen_mires.dylib"),
             producer: "0123456789abcdef".repeat(4),
             panic: PanicMode::Unwind,
+            overflow_checks: false,
+            debug_assertions: false,
             emit_args: vec![
                 "js-profile=release-balanced".to_owned(),
                 "js-cleanup=off".to_owned(),
@@ -870,6 +882,39 @@ mod tests {
         assert!(!res
             .args
             .contains(&"-Cllvm-args=js-runtime=inline".to_owned()));
+    }
+
+    #[test]
+    fn dev_mode_enables_overflow_checks_and_debug_assertions_while_release_disables_them() {
+        let mut dev_cfg = sample_config(WrapperMode::Build);
+        dev_cfg.overflow_checks = true;
+        dev_cfg.debug_assertions = true;
+        let args = strs(&[
+            "--crate-name",
+            "my_app",
+            "--crate-type",
+            "cdylib",
+            "--target",
+            "/mires/targets/mires32-unwind.json",
+            "-Coverflow-checks=off",
+            "-C",
+            "debug-assertions=off",
+            "src/lib.rs",
+        ]);
+        let dev_res = rewrite_args(&args, &dev_cfg);
+        assert!(dev_res.args.contains(&"-Coverflow-checks=on".to_owned()));
+        assert!(dev_res.args.contains(&"-Cdebug-assertions=on".to_owned()));
+        assert!(!dev_res.args.contains(&"-Coverflow-checks=off".to_owned()));
+        assert!(!dev_res.args.contains(&"-Cdebug-assertions=off".to_owned()));
+
+        let mut rel_cfg = sample_config(WrapperMode::Build);
+        rel_cfg.overflow_checks = false;
+        rel_cfg.debug_assertions = false;
+        let rel_res = rewrite_args(&args, &rel_cfg);
+        assert!(rel_res.args.contains(&"-Coverflow-checks=off".to_owned()));
+        assert!(rel_res.args.contains(&"-Cdebug-assertions=off".to_owned()));
+        assert!(!rel_res.args.contains(&"-Coverflow-checks=on".to_owned()));
+        assert!(!rel_res.args.contains(&"-Cdebug-assertions=on".to_owned()));
     }
 
     #[test]
@@ -1089,6 +1134,8 @@ mod tests {
     #[test]
     fn wrapper_config_json_round_trips_special_chars_and_validates_modes() {
         let mut cfg = sample_config(WrapperMode::Build);
+        cfg.overflow_checks = true;
+        cfg.debug_assertions = true;
         cfg.sysroot = PathBuf::from("/tmp/path with spaces\nand newline/sysroot");
         cfg.cfgs = vec!["client".to_owned(), "mode=\"csr\"".to_owned()];
         cfg.link_args
@@ -1110,6 +1157,8 @@ mod tests {
             backend: PathBuf::new(),
             producer: String::new(),
             panic: PanicMode::Abort,
+            overflow_checks: false,
+            debug_assertions: false,
             emit_args: Vec::new(),
             link_args: Vec::new(),
             cfgs: vec!["foo".to_owned()],

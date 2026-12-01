@@ -10,9 +10,12 @@
 #![feature(
     alloc_error_handler,
     allocator_api,
+    allow_internal_unstable,
     const_eval_select,
+    const_format_args,
     core_intrinsics,
     custom_test_frameworks,
+    edition_panic,
     lang_items,
     never_type,
     panic_internals,

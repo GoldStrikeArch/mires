@@ -71,6 +71,7 @@ struct PublishedArtifacts {
     manifest: Option<serde_json::Value>,
     chunks: Vec<JsonChunkInfo>,
     external_imports: Vec<String>,
+    local_assets: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -131,7 +132,10 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
             elapsed_secs,
         ),
         MessageFormat::Json => {
-            let dep_files = metadata::collect_dep_files(&ctx, opts);
+            let dep_files = merge_dep_files(
+                metadata::collect_dep_files(&ctx, opts),
+                &published.local_assets,
+            );
             let output = BuildJsonOutput {
                 schema: 1,
                 package: ctx.package.name,
@@ -179,6 +183,7 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
     let target_rustflags =
         build_target_rustflags(existing_rustflags.as_deref(), None, &ctx.config.cfgs);
 
+    let dev_checks = !ctx.config.profile.is_release();
     let wrapper_config_json = WrapperConfig {
         mode: WrapperMode::Check,
         target: toolchain.target_arg.clone(),
@@ -188,6 +193,8 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
         backend: PathBuf::new(),
         producer: String::new(),
         panic: ctx.config.panic,
+        overflow_checks: dev_checks,
+        debug_assertions: dev_checks,
         emit_args: Vec::new(),
         link_args: Vec::new(),
         cfgs: ctx.config.cfgs.clone(),
@@ -253,6 +260,14 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
             "js-source-map={}",
             if config.source_map { "on" } else { "off" }
         ),
+        format!(
+            "js-boundary-checks={}",
+            if config.profile.is_release() {
+                "off"
+            } else {
+                "on"
+            }
+        ),
         format!("js-workspace-root={}", ctx.workspace_root.display()),
         format!("js-discover-chunks={}", config.discover_chunks.as_str()),
         format!("js-chunk-ext={}", config.format.extension()),
@@ -276,6 +291,10 @@ fn build_link_args(ctx: &PackageContext) -> Vec<String> {
         if !config.chunks.is_empty() || config.discover_chunks != DiscoverChunks::Off {
             args.push(format!("js-chunk-shared={shared}"));
         }
+    }
+
+    for crate_name in &config.reexport {
+        args.push(format!("js-reexport-crate={crate_name}"));
     }
 
     args
@@ -392,6 +411,7 @@ fn run_cargo_rustc(
         &ctx.config.cfgs,
     );
 
+    let dev_checks = !ctx.config.profile.is_release();
     let wrapper_config_json = WrapperConfig {
         mode: WrapperMode::Build,
         target: toolchain.target_arg.clone(),
@@ -401,6 +421,8 @@ fn run_cargo_rustc(
         backend: toolchain.dylib_path.clone(),
         producer: toolchain.dylib_sha256.clone(),
         panic: ctx.config.panic,
+        overflow_checks: dev_checks,
+        debug_assertions: dev_checks,
         emit_args: emit_args.to_vec(),
         link_args: link_args.to_vec(),
         cfgs: ctx.config.cfgs.clone(),
@@ -699,6 +721,12 @@ fn publish_artifacts(
         PublishedManifest::default()
     };
 
+    let local_assets = if let Some(ref manifest) = published_manifest.manifest {
+        publish_local_js_assets(manifest, &ctx.package.manifest_dir, out_dir, &mut emitted)?
+    } else {
+        Vec::new()
+    };
+
     let package_json = if ctx.config.npm {
         Some(publish_npm_package_json(
             ctx,
@@ -723,6 +751,7 @@ fn publish_artifacts(
         manifest: published_manifest.manifest,
         chunks: published_manifest.chunks,
         external_imports: published_manifest.external_imports,
+        local_assets,
     })
 }
 
@@ -875,7 +904,7 @@ pub(crate) fn emit_external_runtime(
 
 /// Returns the relative output path when `shim_module` refers to a safe local `./` file to emit.
 ///
-/// Bare external specifiers (e.g. `topcoat-dom`, `solid-js/web`) and invalid or escaping relative
+/// Bare external specifiers (e.g. `solid-js/web`, `@scope/runtime`) and invalid or escaping relative
 /// paths (empty, backslashes, `.`/`..`, or non-normal components) return `None` so local shim
 /// emission is cleanly skipped.
 fn external_shim_relative_path(config: &ResolvedConfig) -> Option<String> {
@@ -1026,7 +1055,7 @@ struct PublishedManifest {
 /// manifest, sorted and deduplicated.
 ///
 /// Inspects every artifact's `imports` map and collects specifiers whose mapped target is
-/// `null`, excluding local `./` chunk and runtime imports.
+/// `null`, excluding relative (`./` / `../`) chunk, runtime, and local asset imports.
 pub fn extract_external_imports(manifest: &serde_json::Value) -> Vec<String> {
     let Some(artifacts) = manifest.get("artifacts").and_then(|v| v.as_object()) else {
         return Vec::new();
@@ -1037,12 +1066,106 @@ pub fn extract_external_imports(manifest: &serde_json::Value) -> Vec<String> {
             continue;
         };
         for (specifier, target) in imports {
-            if target.is_null() && !specifier.is_empty() && !specifier.starts_with("./") {
+            if target.is_null()
+                && !specifier.is_empty()
+                && !specifier.starts_with("./")
+                && !specifier.starts_with("../")
+            {
                 external.insert(specifier.clone());
             }
         }
     }
     external.into_iter().collect()
+}
+
+/// Extract safe relative paths (e.g. `"helper.js"`, `"sub/util.mjs"`) for `./...` imports in
+/// `manifest.artifacts[*].imports` that are not already known emitted files in `out_dir`.
+pub fn extract_local_asset_candidates(
+    manifest: &serde_json::Value,
+    known_emitted: &BTreeSet<String>,
+) -> Vec<String> {
+    let Some(artifacts) = manifest.get("artifacts").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut candidates = BTreeSet::new();
+    for artifact in artifacts.values() {
+        let Some(imports) = artifact.get("imports").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (specifier, target) in imports {
+            if !target.is_null() {
+                continue;
+            }
+            let Some(rel) = external_shim_relative_path_str(specifier) else {
+                continue;
+            };
+            if known_emitted.contains(&rel) || artifacts.contains_key(&rel) {
+                continue;
+            }
+            candidates.insert(rel);
+        }
+    }
+    candidates.into_iter().collect()
+}
+
+fn publish_local_js_assets(
+    manifest: &serde_json::Value,
+    manifest_dir: &Path,
+    out_dir: &Path,
+    emitted: &mut Vec<EmittedFile>,
+) -> Result<Vec<PathBuf>> {
+    let known_emitted: BTreeSet<String> = emitted
+        .iter()
+        .map(|file| file.relative_name.clone())
+        .collect();
+    let candidates = extract_local_asset_candidates(manifest, &known_emitted);
+    let mut local_assets = Vec::new();
+
+    for rel in candidates {
+        let root_candidate = manifest_dir.join(&rel);
+        let src = if root_candidate.is_file() {
+            Some(root_candidate)
+        } else {
+            let src_candidate = manifest_dir.join("src").join(&rel);
+            src_candidate.is_file().then_some(src_candidate)
+        };
+        let Some(src) = src else {
+            continue;
+        };
+
+        let dst = out_dir.join(&rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|err| io_err(format!("failed to create `{}`", parent.display()), err))?;
+        }
+        if !same_existing_file(&src, &dst) {
+            fs::copy(&src, &dst).map_err(|err| {
+                io_err(
+                    format!(
+                        "failed to copy crate-local JS asset `{}` to `{}`",
+                        src.display(),
+                        dst.display()
+                    ),
+                    err,
+                )
+            })?;
+        }
+        let bytes = fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+        emitted.push(EmittedFile {
+            path: dst,
+            relative_name: rel,
+            bytes,
+        });
+        local_assets.push(src);
+    }
+
+    Ok(local_assets)
+}
+
+fn merge_dep_files(base: Vec<PathBuf>, local_assets: &[PathBuf]) -> Vec<PathBuf> {
+    let mut merged: BTreeSet<PathBuf> = base.into_iter().collect();
+    merged.extend(local_assets.iter().cloned());
+    merged.into_iter().collect()
 }
 
 fn publish_manifest_and_chunks(
@@ -1495,6 +1618,7 @@ export function add(a, b) { return a + b; }
                 shared_chunk: None,
                 discover_chunks: DiscoverChunks::Auto,
                 cfgs: Vec::new(),
+                reexport: Vec::new(),
                 message_format: MessageFormat::Human,
             },
         }
@@ -1546,6 +1670,29 @@ export function add(a, b) { return a + b; }
 
         ctx.config.profile = crate::cli::Profile::ReleaseSize;
         assert!(build_link_args(&ctx).contains(&"js-minify=locals".to_owned()));
+    }
+
+    #[test]
+    fn build_link_args_emits_boundary_checks_by_profile_and_reexport_crates() {
+        let mut ctx = sample_context(PathBuf::from("/ws/dist"));
+        ctx.config.profile = crate::cli::Profile::Dev;
+        ctx.config.reexport = vec!["shared_models".to_owned(), "ui_kit".to_owned()];
+
+        let dev_args = build_link_args(&ctx);
+        assert!(dev_args.contains(&"js-boundary-checks=on".to_owned()));
+        assert!(!dev_args.contains(&"js-boundary-checks=off".to_owned()));
+        assert!(dev_args.contains(&"js-reexport-crate=shared_models".to_owned()));
+        assert!(dev_args.contains(&"js-reexport-crate=ui_kit".to_owned()));
+
+        ctx.config.profile = crate::cli::Profile::ReleaseSpeed;
+        let speed_args = build_link_args(&ctx);
+        assert!(speed_args.contains(&"js-boundary-checks=off".to_owned()));
+        assert!(!speed_args.contains(&"js-boundary-checks=on".to_owned()));
+
+        ctx.config.profile = crate::cli::Profile::ReleaseSize;
+        let size_args = build_link_args(&ctx);
+        assert!(size_args.contains(&"js-boundary-checks=off".to_owned()));
+        assert!(!size_args.contains(&"js-boundary-checks=on".to_owned()));
     }
 
     #[test]
@@ -2024,6 +2171,149 @@ export function add(a, b) { return a + b; }
             serialized["external_imports"],
             serde_json::json!(["@org/runtime", "chart.js"])
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_crate_local_js_assets_rejects_traversal_and_tracks_dep_files() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "cargo-mires-local-assets-{}-{nanos}",
+            std::process::id()
+        ));
+        let crate_dir = root.join("my_crate");
+        let deps = root.join("deps");
+        let out_dir = root.join("dist");
+        fs::create_dir_all(crate_dir.join("src/sub")).unwrap();
+        fs::create_dir_all(&deps).unwrap();
+
+        // Crate-root helper takes precedence over src/helper.js; src/sub/util.mjs is resolved via src/ fallback.
+        let root_helper = crate_dir.join("helper.js");
+        let src_helper = crate_dir.join("src/helper.js");
+        let src_util = crate_dir.join("src/sub/util.mjs");
+        let outside_escape = root.join("escape.js");
+        fs::write(&root_helper, "export const FROM = 'root';\n").unwrap();
+        fs::write(&src_helper, "export const FROM = 'src';\n").unwrap();
+        fs::write(&src_util, "export const UTIL = 42;\n").unwrap();
+        fs::write(&outside_escape, "export const SECRET = true;\n").unwrap();
+
+        let primary_js =
+            b"import './helper.js'; import './sub/util.mjs'; export function main() {}\n";
+        let raw_artifact = deps.join("demo-9999");
+        let uplifted = root.join("demo.wasm");
+        let chunk_js = b"export function __island_btn() {}\n";
+        fs::write(&raw_artifact, primary_js).unwrap();
+        fs::write(&uplifted, primary_js).unwrap();
+        fs::write(deps.join("btn.mjs"), chunk_js).unwrap();
+        // Put a crate-local btn.mjs to verify emitted linker chunks are NOT overwritten by local assets.
+        fs::write(crate_dir.join("btn.mjs"), "export const WRONG = 1;\n").unwrap();
+
+        let manifest_json = serde_json::json!({
+            "schema": 2,
+            "entries": {
+                "demo": { "role": "main", "program": "demo-9999", "roots": {} },
+                "btn": { "role": "island", "program": "btn.mjs", "roots": {} }
+            },
+            "artifacts": {
+                "demo-9999": {
+                    "kind": "program",
+                    "bytes": primary_js.len(),
+                    "sha256": "0".repeat(64),
+                    "imports": {
+                        "./helper.js": null,
+                        "./sub/util.mjs": null,
+                        "./missing.js": null,
+                        "./../escape.js": null,
+                        "../escape.js": null,
+                        "./sub/../escape.js": null,
+                        "./a\\b.js": null,
+                        "./demo.mjs": null,
+                        "./btn.mjs": "btn.mjs",
+                        "react": null
+                    }
+                },
+                "btn.mjs": {
+                    "kind": "program",
+                    "bytes": chunk_js.len(),
+                    "sha256": format!("{:x}", Sha256::digest(chunk_js)),
+                    "imports": {
+                        "./helper.js": null
+                    }
+                }
+            }
+        });
+        fs::write(
+            deps.join("demo-9999.artifacts.json"),
+            serde_json::to_vec_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut ctx = sample_context(out_dir.clone());
+        ctx.package.manifest_dir = crate_dir.clone();
+        ctx.config.source_map = false;
+        ctx.config.dts = false;
+        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+
+        let published =
+            publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+        // Both crate-local JS assets were copied to out_dir with expected contents.
+        assert_eq!(
+            fs::read_to_string(out_dir.join("helper.js")).unwrap(),
+            "export const FROM = 'root';\n"
+        );
+        assert_eq!(
+            fs::read_to_string(out_dir.join("sub/util.mjs")).unwrap(),
+            "export const UTIL = 42;\n"
+        );
+        // Emitted chunk was preserved, not overwritten by crate-local file.
+        assert_eq!(fs::read(out_dir.join("btn.mjs")).unwrap(), chunk_js);
+        // Missing and traversal paths were rejected / skipped.
+        assert!(!out_dir.join("missing.js").exists());
+        assert!(!out_dir.join("escape.js").exists());
+
+        // Emitted list records copied local assets.
+        let emitted_names: Vec<&str> = published
+            .emitted
+            .iter()
+            .map(|f| f.relative_name.as_str())
+            .collect();
+        assert!(emitted_names.contains(&"helper.js"));
+        assert!(emitted_names.contains(&"sub/util.mjs"));
+
+        // Source paths are tracked in `local_assets` and merged into `dep_files`.
+        assert_eq!(
+            published.local_assets,
+            vec![root_helper.clone(), src_util.clone()]
+        );
+        let dep_files = merge_dep_files(
+            vec![crate_dir.join("Cargo.toml"), root_helper.clone()],
+            &published.local_assets,
+        );
+        assert_eq!(
+            dep_files,
+            vec![crate_dir.join("Cargo.toml"), root_helper.clone(), src_util]
+        );
+
+        // Relative `./...` and `../...` imports are never reported as external npm packages.
+        assert_eq!(published.external_imports, vec!["react".to_owned()]);
+
+        // Same-file in-place out_dir does not truncate crate-local JS assets.
+        let mut same_dir_ctx = sample_context(crate_dir.clone());
+        same_dir_ctx.package.manifest_dir = crate_dir;
+        same_dir_ctx.config.source_map = false;
+        same_dir_ctx.config.dts = false;
+        let in_place =
+            publish_artifacts(&same_dir_ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+        assert_eq!(
+            fs::read_to_string(&root_helper).unwrap(),
+            "export const FROM = 'root';\n"
+        );
+        assert!(in_place.local_assets.contains(&root_helper));
 
         let _ = fs::remove_dir_all(&root);
     }

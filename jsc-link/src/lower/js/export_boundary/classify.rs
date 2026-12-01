@@ -32,6 +32,10 @@ pub(super) enum WireStyle {
     /// integers, internal `{ TAG: ... }` (or custom `tag_key`) enums.
     #[default]
     Export,
+    /// Dev-mode checked `#[js_export]` style (`opts.boundary_checks = true`): identical wire
+    /// representation to [`Self::Export`], adding JS→Rust runtime type/range guards that throw
+    /// `TypeError` on invalid inputs while keeping Rust→JS outputs unchanged.
+    ExportChecked,
     /// `#[derive(ToJs, FromJs)]` serde-JSON-compatible wire style (`BodySemantic::JsCodec*`).
     JsonCodec,
 }
@@ -57,6 +61,23 @@ impl ConvertMode {
     }
 
     #[inline]
+    pub(super) const fn export_with_checks(
+        dir: Dir,
+        convert_str_refs: bool,
+        boundary_checks: bool,
+    ) -> Self {
+        Self {
+            dir,
+            convert_str_refs,
+            style: if boundary_checks && matches!(dir, Dir::JsToRust) {
+                WireStyle::ExportChecked
+            } else {
+                WireStyle::Export
+            },
+        }
+    }
+
+    #[inline]
     pub(super) const fn json_codec(dir: Dir, convert_str_refs: bool) -> Self {
         Self {
             dir,
@@ -64,14 +85,32 @@ impl ConvertMode {
             style: WireStyle::JsonCodec,
         }
     }
+
+    #[inline]
+    pub(super) const fn is_export(self) -> bool {
+        matches!(self.style, WireStyle::Export | WireStyle::ExportChecked)
+    }
+
+    #[inline]
+    pub(super) const fn is_export_checked_in(self) -> bool {
+        matches!(self.style, WireStyle::ExportChecked) && matches!(self.dir, Dir::JsToRust)
+    }
+
+    #[inline]
+    pub(super) const fn checks_js_inputs(self) -> bool {
+        matches!(self.dir, Dir::JsToRust)
+            && matches!(self.style, WireStyle::JsonCodec | WireStyle::ExportChecked)
+    }
 }
 
-/// Host handle type check emitted on `JsonCodec` input for `JsString`, `JsObject`, and `JsArray`.
+/// Host handle type check emitted on `JsonCodec` or `ExportChecked` input.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum CodecHostKind {
     String,
     Object,
     Array,
+    Uint8Array,
+    Fn,
 }
 
 /// Canonical classification of a top-level `#[js_export]` or `#[js_export] async` return type.
@@ -239,7 +278,6 @@ impl MarshalPlan<'_> {
             Self::Identity
             | Self::StrRef
             | Self::String { .. }
-            | Self::HostHashSet(_)
             | Self::EnumFieldless { .. }
             | Self::CodecUnit
             | Self::CodecBool
@@ -249,15 +287,34 @@ impl MarshalPlan<'_> {
             | Self::CodecChar
             | Self::CodecHostCheck(_)
             | Self::DisposableCallback { .. } => Vec::new(),
+            Self::HostHashSet(info) => {
+                if mode.is_export_checked_in()
+                    && !is_string_key_ty(cx.table, info.elem_ty)
+                    && !cx.table.is_zst(info.elem_ty)
+                {
+                    vec![info.elem_ty]
+                } else {
+                    Vec::new()
+                }
+            }
             Self::MapEntries(info) => match mode.dir {
                 Dir::JsToRust => vec![info.pair_ty],
                 Dir::RustToJs => vec![info.key_ty, info.val_ty],
             },
             Self::SetEntries(info) => vec![info.elem_ty],
-            Self::HostHashMap(info) => (!cx.table.is_zst(info.val_ty))
-                .then_some(info.val_ty)
-                .into_iter()
-                .collect(),
+            Self::HostHashMap(info) => {
+                let mut out = Vec::new();
+                if mode.is_export_checked_in()
+                    && !is_string_key_ty(cx.table, info.key_ty)
+                    && !cx.table.is_zst(info.key_ty)
+                {
+                    out.push(info.key_ty);
+                }
+                if !cx.table.is_zst(info.val_ty) {
+                    out.push(info.val_ty);
+                }
+                out
+            }
             Self::StdHashMap(info) => vec![info.key_ty, info.val_ty],
             Self::StdHashSet(info) => vec![info.map.key_ty],
             Self::Box(info) => (!info.is_zst)
@@ -297,7 +354,9 @@ impl MarshalPlan<'_> {
                 js_tag,
                 ..
             } => {
-                let emit_all = *js_tag != value::TAG || has_export_schema(cx, *ty);
+                let emit_all = *js_tag != value::TAG
+                    || has_export_schema(cx, *ty)
+                    || mode.is_export_checked_in();
                 let mut out = Vec::new();
                 for (v_idx, variant) in variants.iter().enumerate() {
                     let include = emit_all
@@ -513,16 +572,16 @@ pub(super) fn classify<'a>(
     mode: ConvertMode,
 ) -> (TypeId, MarshalPlan<'a>) {
     let key_ty = canonical_key_for(cx, ty, mode.style);
-    if mode.style == WireStyle::Export && (cx.table.is_zst(ty) || cx.table.is_zst(key_ty)) {
+    if mode.is_export() && (cx.table.is_zst(ty) || cx.table.is_zst(key_ty)) {
         return (key_ty, MarshalPlan::Identity);
     }
     let plan = classify_node(cx, key_ty, mode);
     let active = match &plan {
         MarshalPlan::Identity => false,
+        MarshalPlan::EnumNiche { .. } if mode.is_export() => needs_conversion(cx, key_ty, mode),
         MarshalPlan::Tuple(_)
         | MarshalPlan::Array { .. }
         | MarshalPlan::Struct { .. }
-        | MarshalPlan::EnumNiche { .. }
         | MarshalPlan::EnumTagged { .. }
             if mode.style == WireStyle::Export =>
         {
@@ -559,7 +618,7 @@ fn needs_conversion_inner(
     mode: ConvertMode,
     visited: &mut BTreeSet<TypeId>,
 ) -> bool {
-    if mode.style == WireStyle::Export && cx.table.is_zst(ty) {
+    if mode.is_export() && cx.table.is_zst(ty) {
         return false;
     }
     let key_ty = canonical_key_for(cx, ty, mode.style);
@@ -569,6 +628,15 @@ fn needs_conversion_inner(
     let plan = classify_node(cx, key_ty, mode);
     if mode.style == WireStyle::JsonCodec {
         return !plan.is_identity();
+    }
+    if mode.is_export_checked_in() {
+        return match plan {
+            MarshalPlan::Identity => false,
+            MarshalPlan::EnumNiche { payload_ty, .. } => {
+                needs_conversion_inner(cx, payload_ty, mode, visited)
+            }
+            _ => true,
+        };
     }
     match plan {
         MarshalPlan::Identity => false,
@@ -656,7 +724,7 @@ fn int_type_label(
 /// compound containers (`Tuple`, `Array`, `Struct`, `EnumNiche`, `EnumTagged`) callers combine
 /// this with cycle-safe reachability ([`needs_conversion`]) via [`classify`].
 fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) -> MarshalPlan<'a> {
-    if mode.style == WireStyle::Export && cx.table.is_zst(key_ty) {
+    if mode.is_export() && cx.table.is_zst(key_ty) {
         return MarshalPlan::Identity;
     }
     let Some(desc) = cx.table.get(key_ty) else {
@@ -714,22 +782,36 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
                 .map_or(MarshalPlan::Identity, MarshalPlan::Option);
         }
         BoundaryKind::JsString => {
-            return if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust {
+            return if mode.checks_js_inputs() {
                 MarshalPlan::CodecHostCheck(CodecHostKind::String)
             } else {
                 MarshalPlan::Identity
             };
         }
         BoundaryKind::JsObject => {
-            return if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust {
+            return if mode.checks_js_inputs() {
                 MarshalPlan::CodecHostCheck(CodecHostKind::Object)
             } else {
                 MarshalPlan::Identity
             };
         }
         BoundaryKind::JsArray => {
-            return if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust {
+            return if mode.checks_js_inputs() {
                 MarshalPlan::CodecHostCheck(CodecHostKind::Array)
+            } else {
+                MarshalPlan::Identity
+            };
+        }
+        BoundaryKind::JsUint8Array => {
+            return if mode.is_export_checked_in() {
+                MarshalPlan::CodecHostCheck(CodecHostKind::Uint8Array)
+            } else {
+                MarshalPlan::Identity
+            };
+        }
+        BoundaryKind::JsFn => {
+            return if mode.is_export_checked_in() {
+                MarshalPlan::CodecHostCheck(CodecHostKind::Fn)
             } else {
                 MarshalPlan::Identity
             };
@@ -737,8 +819,6 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
         BoundaryKind::BTreeMap
         | BoundaryKind::BTreeSet
         | BoundaryKind::HostAny
-        | BoundaryKind::JsUint8Array
-        | BoundaryKind::JsFn
         | BoundaryKind::Promise
         | BoundaryKind::TypedPromise
         | BoundaryKind::Opaque
@@ -777,11 +857,13 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
         return MarshalPlan::Identity;
     }
     match &desc.kind {
-        TypeKind::Bool if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust => {
-            MarshalPlan::CodecBool
+        TypeKind::Bool if mode.checks_js_inputs() => MarshalPlan::CodecBool,
+        TypeKind::Char if mode.style == WireStyle::JsonCodec || mode.is_export_checked_in() => {
+            MarshalPlan::CodecChar
         }
-        TypeKind::Char if mode.style == WireStyle::JsonCodec => MarshalPlan::CodecChar,
-        TypeKind::Integer { signed, bits } if mode.style == WireStyle::JsonCodec => {
+        TypeKind::Integer { signed, bits }
+            if mode.style == WireStyle::JsonCodec || mode.is_export_checked_in() =>
+        {
             if *bits > 32 {
                 MarshalPlan::CodecBigInt {
                     signed: *signed,
@@ -797,9 +879,7 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
                 MarshalPlan::Identity
             }
         }
-        TypeKind::Float { bits }
-            if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust =>
-        {
+        TypeKind::Float { bits } if mode.checks_js_inputs() => {
             MarshalPlan::CodecFloat { bits: *bits }
         }
         TypeKind::Reference {
@@ -812,17 +892,18 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
                     _ => MarshalPlan::Identity,
                 }
             }
-            Some(PointerForm::Str)
-                if mode.convert_str_refs
-                    || (mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust) =>
-            {
+            Some(PointerForm::Str) if mode.convert_str_refs || mode.checks_js_inputs() => {
                 MarshalPlan::StrRef
             }
             _ => MarshalPlan::Identity,
         },
         TypeKind::Tuple(elems) => {
-            if elems.is_empty() && mode.style == WireStyle::JsonCodec {
-                MarshalPlan::CodecUnit
+            if elems.is_empty() {
+                if mode.style == WireStyle::JsonCodec {
+                    MarshalPlan::CodecUnit
+                } else {
+                    MarshalPlan::Identity
+                }
             } else {
                 MarshalPlan::Tuple(elems)
             }
@@ -888,7 +969,7 @@ fn classify_enum_node<'a>(
         EnumRepr::Number { .. }
         | EnumRepr::Tag { fieldless: true }
         | EnumRepr::IntTag { fieldless: true } => {
-            if has_schema || custom_tag.is_some() {
+            if has_schema || custom_tag.is_some() || style == WireStyle::ExportChecked {
                 MarshalPlan::EnumFieldless {
                     ty: key_ty,
                     repr,

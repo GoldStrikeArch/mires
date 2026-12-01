@@ -101,12 +101,29 @@ impl BoundaryCx<'_> {
 ///
 /// Returns `false` when all parameters and the return type are identity at the JS↔Rust boundary
 /// (so the internal Rust function can be exported directly with zero wrapper bytes).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "unchecked wrapper predicate preserved for tests and callers"
+    )
+)]
 pub fn needs_js_export_wrapper(cx: &BoundaryCx<'_>, sig: &Signature) -> bool {
+    needs_js_export_wrapper_with_checks(cx, sig, false)
+}
+
+/// Like [`needs_js_export_wrapper`], also returning `true` when `boundary_checks` is enabled and
+/// any JS→Rust parameter requires runtime type/range validation.
+pub fn needs_js_export_wrapper_with_checks(
+    cx: &BoundaryCx<'_>,
+    sig: &Signature,
+    boundary_checks: bool,
+) -> bool {
     if sig.abi.spread.is_some() {
         return false;
     }
     let convert_str_refs = cx.converts_str_refs();
-    let in_mode = ConvertMode::export(Dir::JsToRust, convert_str_refs);
+    let in_mode = ConvertMode::export_with_checks(Dir::JsToRust, convert_str_refs, boundary_checks);
     let out_mode = ConvertMode::export(Dir::RustToJs, convert_str_refs);
     let ret_needs = match classify_return(cx, sig.result) {
         ReturnPlan::Result(_) => return true,
@@ -123,7 +140,7 @@ pub fn needs_js_export_wrapper(cx: &BoundaryCx<'_>, sig: &Signature) -> bool {
 /// shared [`MarshalPool`] so cyclic ADTs and reused marshalers are emitted once as named helpers
 /// (`$m_in_N` / `$m_out_N`) across all exports in the module or chunk graph.
 ///
-/// Returns `None` when [`needs_js_export_wrapper`] is `false` (zero wrapper overhead).
+/// Returns `None` when [`needs_js_export_wrapper_with_checks`] is `false` (zero wrapper overhead).
 pub fn build_js_export_wrapper_with_pool(
     cx: &BoundaryCx<'_>,
     export_name: &str,
@@ -132,10 +149,11 @@ pub fn build_js_export_wrapper_with_pool(
     loc_arg: Option<(String, Expr)>,
     pool: &mut MarshalPool,
 ) -> Option<Stmt> {
-    if !needs_js_export_wrapper(cx, sig) {
+    let boundary_checks = pool.boundary_checks();
+    if !needs_js_export_wrapper_with_checks(cx, sig, boundary_checks) {
         return None;
     }
-    let mut emitter = MarshalEmitter::new_wrapper(cx, pool);
+    let mut emitter = MarshalEmitter::new_wrapper_with_checks(cx, pool, boundary_checks);
     let mut params: Vec<String> = (0..sig.arguments.len()).map(|i| format!("a{i}")).collect();
     let mut call_args: Vec<Expr> = params
         .iter()
@@ -176,7 +194,19 @@ pub fn build_js_export_wrapper(
     sig: &Signature,
     loc_arg: Option<(String, Expr)>,
 ) -> Option<Stmt> {
-    let mut pool = MarshalPool::new();
+    build_js_export_wrapper_with_checks(cx, export_name, inner_name, sig, loc_arg, false)
+}
+
+#[cfg(test)]
+pub fn build_js_export_wrapper_with_checks(
+    cx: &BoundaryCx<'_>,
+    export_name: &str,
+    inner_name: &str,
+    sig: &Signature,
+    loc_arg: Option<(String, Expr)>,
+    boundary_checks: bool,
+) -> Option<Stmt> {
+    let mut pool = MarshalPool::new().with_boundary_checks(boundary_checks);
     pool.record_signature(cx, sig);
     let mut decl =
         build_js_export_wrapper_with_pool(cx, export_name, inner_name, sig, loc_arg, &mut pool)?;

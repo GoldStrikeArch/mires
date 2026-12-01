@@ -663,9 +663,10 @@ impl Intrinsic<'_, '_> {
             "is_val_statically_known" | "ub_checks" | "contract_checks" => {
                 Outcome::Value(jsast::boolean(false))
             }
-            // The session's `-Coverflow-checks` is not a link-time fact; the suite compiles with
-            // them off, which is the same assumption `emit.rs`'s optional overflow asserts make.
+            // `backend/src/jir/encode/call.rs` encodes `overflow_checks` as `overflow_checks_on`
+            // when the crate was compiled with `-Coverflow-checks=on`.
             "overflow_checks" => Outcome::Value(jsast::boolean(false)),
+            "overflow_checks_on" => Outcome::Value(jsast::boolean(true)),
             // Dropping a value without running its destructor is a no-op under a collector.
             "forget" => Outcome::Value(jsast::undefined()),
             // The validity queries are `tcx`'s; only the one this schema can answer is answered.

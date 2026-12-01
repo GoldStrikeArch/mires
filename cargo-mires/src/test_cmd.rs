@@ -239,6 +239,7 @@ fn compile_mires_tests(
         "--cfg mires --check-cfg=cfg(mires) --cfg mires_build_fp=\"{build_fp}\""
     ));
 
+    let dev_checks = !profile.is_release();
     let wrapper_config_json = WrapperConfig {
         mode: WrapperMode::Test,
         target: toolchain.target_arg.clone(),
@@ -248,6 +249,8 @@ fn compile_mires_tests(
         backend: toolchain.dylib_path.clone(),
         producer: toolchain.dylib_sha256.clone(),
         panic,
+        overflow_checks: dev_checks,
+        debug_assertions: dev_checks,
         emit_args,
         link_args: link_args.iter().map(|s| (*s).to_owned()).collect(),
         cfgs: Vec::new(),

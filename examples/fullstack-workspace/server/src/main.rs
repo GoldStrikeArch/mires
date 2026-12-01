@@ -1,20 +1,30 @@
 //! Native Rust server binary sharing the exact same `shared` domain types and
 //! validation logic that `client` compiles to JavaScript via `cargo mires`.
 //!
-//! To build the matching browser/Node ES module bundle alongside this server:
+//! `build.rs` compiles `../client` automatically via `mires_build::Crate::new("../client")`
+//! when `cargo-mires` is available and exposes the emitted path in `MIRES_CLIENT_BUNDLE`
+//! (set `MIRES_SKIP_CLIENT_BUILD=1` to skip). You can also build the bundle manually:
 //! ```sh
 //! cargo mires build -p client --release --out-dir dist
 //! ```
-//! You can then serve `dist/client.mjs` directly from an HTTP route (or compile it
-//! automatically from a `build.rs` script via `mires_build::Crate::new("../client")`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use shared::{filter_tasks, summarize_tasks, validate_title, FilterOptions, Priority, TaskItem};
 
 /// Resolves the path where `cargo mires build -p client` publishes the compiled ES module.
-fn client_bundle_path(dist_dir: &Path) -> std::path::PathBuf {
+fn client_bundle_path(dist_dir: &Path) -> PathBuf {
     dist_dir.join("client.mjs")
+}
+
+/// Resolves the compiled client ES module path, preferring the bundle built by `build.rs`
+/// (`MIRES_CLIENT_BUNDLE`) when present on disk and falling back to `dist/client.mjs`.
+fn resolve_client_bundle(built_bundle: Option<&str>, dist_dir: &Path) -> PathBuf {
+    built_bundle
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| client_bundle_path(dist_dir))
 }
 
 fn seed_tasks() -> Result<Vec<TaskItem>, String> {
@@ -58,7 +68,7 @@ fn main() {
         println!("  #{}: {}", entry.tag, entry.count);
     }
 
-    let bundle = client_bundle_path(Path::new("dist"));
+    let bundle = resolve_client_bundle(option_env!("MIRES_CLIENT_BUNDLE"), Path::new("dist"));
     if bundle.is_file() {
         println!(
             "Compiled client bundle ready to serve: {}",
@@ -85,6 +95,14 @@ mod tests {
         assert_eq!(tasks[0].title, "Compile Rust client to ESM");
         assert_eq!(
             client_bundle_path(Path::new("dist")),
+            Path::new("dist/client.mjs")
+        );
+        assert_eq!(
+            resolve_client_bundle(None, Path::new("dist")),
+            Path::new("dist/client.mjs")
+        );
+        assert_eq!(
+            resolve_client_bundle(Some(""), Path::new("dist")),
             Path::new("dist/client.mjs")
         );
     }

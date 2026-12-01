@@ -475,6 +475,7 @@ impl ShimElisionFlags {
         let has = |name: &str| needed.contains(name);
         let elide_rc = !has("retype_rc");
         let elide_boxes = !has("box")
+            && !has("erase_indirect")
             && !has("tail_ref")
             && !has("field_ptr")
             && !has("nv_box_track_slot")

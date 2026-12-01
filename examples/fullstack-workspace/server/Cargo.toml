@@ -6,3 +6,6 @@ publish = false
 
 [dependencies]
 shared = { path = "../shared" }
+
+[build-dependencies]
+mires-build = { path = "../../../mires-build" }

@@ -36,6 +36,7 @@ pub struct MarshalPool {
     reserved: BTreeSet<String>,
     next_in: usize,
     next_out: usize,
+    boundary_checks: bool,
 }
 
 impl MarshalPool {
@@ -52,13 +53,30 @@ impl MarshalPool {
         }
     }
 
+    /// Enables or disables dev-mode JS→Rust runtime boundary checks for `#[js_export]` wrappers
+    /// synthesized with this pool (`opts.boundary_checks`).
+    pub fn with_boundary_checks(mut self, enabled: bool) -> Self {
+        self.boundary_checks = enabled;
+        self
+    }
+
+    /// Whether dev-mode JS→Rust runtime boundary checks are enabled for this pool.
+    #[inline]
+    pub const fn boundary_checks(&self) -> bool {
+        self.boundary_checks
+    }
+
     /// Records every marshaled parameter and return type of `sig` for cycle detection and reuse
     /// counting (Pass 1).
     pub fn record_signature(&mut self, cx: &BoundaryCx<'_>, sig: &Signature) {
         if sig.abi.spread.is_some() {
             return;
         }
-        let in_mode = ConvertMode::export(Dir::JsToRust, cx.converts_str_refs());
+        let in_mode = ConvertMode::export_with_checks(
+            Dir::JsToRust,
+            cx.converts_str_refs(),
+            self.boundary_checks,
+        );
         for &arg_ty in &sig.arguments {
             self.record_type(cx, arg_ty, in_mode);
         }
@@ -216,12 +234,24 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     pub(super) fn new_wrapper(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
+        Self::new_wrapper_with_checks(cx, pool, false)
+    }
+
+    pub(super) fn new_wrapper_with_checks(
+        cx: &'a BoundaryCx<'a>,
+        pool: &'p mut MarshalPool,
+        boundary_checks: bool,
+    ) -> Self {
         Self {
             cx,
             pool,
             next_id: 0,
             convert_str_refs: cx.converts_str_refs(),
-            style: WireStyle::Export,
+            style: if boundary_checks {
+                WireStyle::ExportChecked
+            } else {
+                WireStyle::Export
+            },
         }
     }
 
@@ -250,6 +280,11 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         self.style == WireStyle::JsonCodec
     }
 
+    #[inline]
+    pub(super) fn is_export_checked(&self) -> bool {
+        self.style == WireStyle::ExportChecked
+    }
+
     pub(super) fn needs_js_to_rust_value(&self, ty: TypeId) -> bool {
         needs_conversion(
             self.cx,
@@ -263,13 +298,17 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     pub(super) fn needs_rust_to_js_value(&self, ty: TypeId) -> bool {
+        let style = match self.style {
+            WireStyle::ExportChecked => WireStyle::Export,
+            other => other,
+        };
         needs_conversion(
             self.cx,
             ty,
             ConvertMode {
                 dir: Dir::RustToJs,
                 convert_str_refs: self.convert_str_refs,
-                style: self.style,
+                style,
             },
         )
     }
@@ -305,22 +344,26 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     pub(super) fn convert(&mut self, expr: Expr, ty: TypeId, dir: Dir) -> Expr {
+        let effective_style = match (self.style, dir) {
+            (WireStyle::ExportChecked, Dir::RustToJs) => WireStyle::Export,
+            (style, _) => style,
+        };
         let mode = ConvertMode {
             dir,
             convert_str_refs: self.convert_str_refs,
-            style: self.style,
+            style: effective_style,
         };
         let (key_ty, plan) = classify(self.cx, ty, mode);
         if plan.is_identity() {
             return expr;
         }
-        let key = (key_ty, dir, self.style);
+        let key = (key_ty, dir, effective_style);
         if !self.pool.expanded.contains(&key) {
             self.pool.record_type(self.cx, key_ty, mode);
         }
         if self
             .pool
-            .should_hoist(self.cx, key_ty, &plan, dir, self.style)
+            .should_hoist(self.cx, key_ty, &plan, dir, effective_style)
         {
             if let Some(existing) = self.pool.names.get(&key).cloned() {
                 return jsast::call(jsast::id(existing), vec![expr]);
@@ -335,7 +378,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
                     pool: self.pool,
                     next_id: 0,
                     convert_str_refs: self.convert_str_refs,
-                    style: self.style,
+                    style: effective_style,
                 };
                 helper_emitter.convert_plan(jsast::id("v"), &plan, dir)
             };
@@ -524,6 +567,15 @@ pub(super) fn is_plain_object_expr(v: Expr) -> Expr {
             jsast::binary(BinOp::StrictNe, v.clone(), jsast::null()),
         ),
         jsast::not(jsast::method_call(jsast::id("Array"), "isArray", vec![v])),
+    )
+}
+
+/// `Uint8Array.prototype.isPrototypeOf(v)`.
+pub(super) fn is_uint8_array_expr(v: Expr) -> Expr {
+    jsast::method_call(
+        jsast::member(jsast::id("Uint8Array"), "prototype"),
+        "isPrototypeOf",
+        vec![v],
     )
 }
 

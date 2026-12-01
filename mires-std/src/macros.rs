@@ -3,13 +3,17 @@
 
 /// Panics the current thread.
 #[macro_export]
+#[allow_internal_unstable(const_format_args)]
 macro_rules! panic {
-    () => {
-        $crate::rt::panic_static("explicit panic")
-    };
-    ($($arg:tt)+) => {
-        $crate::rt::panic_fmt_rt($crate::format_args!($($arg)+))
-    };
+    () => ({
+        $crate::rt::panic_static("explicit panic");
+    });
+    ("{}", $arg:expr $(,)?) => ({
+        $crate::rt::panic_display_rt(&$arg);
+    });
+    ($($arg:tt)+) => ({
+        $crate::rt::panic_fmt_rt($crate::core_crate::const_format_args!($($arg)+));
+    });
 }
 
 /// Prints to the standard output.

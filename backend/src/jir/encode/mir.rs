@@ -495,6 +495,26 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 target,
                 unwind,
             } => {
+                // Drop optional arithmetic overflow checks here where the crate's own
+                // `-Coverflow-checks` flag is known, so `jsc-link` can emit every remaining
+                // `Assert` faithfully (enabling dev-mode overflow checks without affecting
+                // release builds or sysroot crates compiled with `-Coverflow-checks=off`).
+                if !self.tcx().sess.overflow_checks()
+                    && matches!(
+                        &**msg,
+                        mir::AssertKind::Overflow(
+                            mir::BinOp::Add
+                                | mir::BinOp::Sub
+                                | mir::BinOp::Mul
+                                | mir::BinOp::Shl
+                                | mir::BinOp::Shr,
+                            _,
+                            _,
+                        )
+                    )
+                {
+                    return Ok(Terminator::Goto(block_id(*target)));
+                }
                 // Phase C spells a failed MIR assert as a call to a track-caller panic lang item.
                 // The Location type is otherwise absent from a producer rlib whose only bounds
                 // checks live in that producer, so preserve its descriptor with the assertion.

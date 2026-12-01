@@ -277,6 +277,8 @@ pub(super) fn print_units_with_opts(
 
         if opts.runtime == RuntimeMode::Inline {
             apply_inline_runtime(dcx, opts, &mut text, &mut starts);
+        } else {
+            check_non_inline_wasm_bindgen_members(dcx, &text);
         }
 
         if let (true, Some(path)) = (opts.source_map, &unit.path) {
@@ -358,6 +360,41 @@ fn rename_unit_items(
         .collect()
 }
 
+/// Returns `true` when `sym` looks like a `wasm-bindgen` FFI symbol (`__wbg_*`, `__wbindgen_*`,
+/// `wbg_*`, or containing `wasm_bindgen`).
+pub(crate) fn is_wasm_bindgen_symbol(sym: &str) -> bool {
+    sym.starts_with("__wbg_")
+        || sym.starts_with("__wbindgen_")
+        || sym.starts_with("wbg_")
+        || sym.contains("wasm_bindgen")
+}
+
+fn format_wasm_bindgen_error(symbols: &BTreeSet<String>) -> String {
+    let list: Vec<&str> = symbols.iter().map(String::as_str).collect();
+    format!(
+        "mires: detected wasm-bindgen symbol(s) ({}). Mires compiles Rust directly to JS without \
+         wasm-bindgen/js-sys/web-sys (even though Cargo targets wasm32). Disable wasm-bindgen \
+         crate features (e.g. `default-features = false`) or use `mires::web` / \
+         `mires::js_bindings!` instead.",
+        list.join(", ")
+    )
+}
+
+pub(crate) fn emit_wasm_bindgen_error(dcx: &Sink, symbols: &BTreeSet<String>) {
+    if !symbols.is_empty() {
+        dcx.err(format_wasm_bindgen_error(symbols));
+    }
+}
+
+fn check_non_inline_wasm_bindgen_members(dcx: &Sink, text: &str) {
+    let helpers = crate::plan::cost::helper_bytes();
+    let wbg: BTreeSet<String> = crate::plan::cost::runtime_members(text)
+        .into_iter()
+        .filter(|member| !helpers.contains_key(member) && is_wasm_bindgen_symbol(member))
+        .collect();
+    emit_wasm_bindgen_error(dcx, &wbg);
+}
+
 fn apply_inline_runtime(dcx: &Sink, opts: &Opts, text: &mut String, starts: &mut [u32]) {
     let members = crate::plan::cost::runtime_members(text);
     if members.is_empty() {
@@ -368,12 +405,18 @@ fn apply_inline_runtime(dcx: &Sink, opts: &Opts, text: &mut String, starts: &mut
         .into_iter()
         .partition(|member| helpers.contains_key(member));
     if !external.is_empty() {
-        let missing: Vec<&str> = external.iter().map(String::as_str).collect();
-        dcx.err(format!(
-            "rustc_codegen_js: `js-runtime=inline` cannot supply external runtime members ({}); \
-             use `js-runtime=external` or `js-runtime=none`",
-            missing.join(", ")
-        ));
+        let (wbg, other): (BTreeSet<_>, BTreeSet<_>) = external
+            .into_iter()
+            .partition(|member| is_wasm_bindgen_symbol(member));
+        emit_wasm_bindgen_error(dcx, &wbg);
+        if !other.is_empty() {
+            let missing: Vec<&str> = other.iter().map(String::as_str).collect();
+            dcx.err(format!(
+                "rustc_codegen_js: `js-runtime=inline` cannot supply external runtime members ({}); \
+                 use `js-runtime=external` or `js-runtime=none`",
+                missing.join(", ")
+            ));
+        }
     }
     if direct.is_empty() {
         return;
@@ -885,6 +928,36 @@ pub(crate) fn stub_missing(
         }
     }
     missing.into_values().collect()
+}
+
+/// Like [`stub_missing`], but reports an actionable link error instead of emitting a silent
+/// runtime stub whenever any unresolved reference matches [`is_wasm_bindgen_symbol`].
+pub(crate) fn stub_missing_checked(
+    dcx: &Sink,
+    table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+) -> Vec<LinkItem> {
+    let mut wbg_missing: BTreeSet<String> = BTreeSet::new();
+    for name in reachable {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        for referenced in &item.refs {
+            if !table.contains_key(referenced) && is_wasm_bindgen_symbol(referenced.as_str()) {
+                wbg_missing.insert(referenced.as_str().to_owned());
+            }
+        }
+    }
+    let mut stubs = Vec::new();
+    for stub in stub_missing(table, reachable) {
+        if is_wasm_bindgen_symbol(stub.name.as_str()) {
+            wbg_missing.insert(stub.name.as_str().to_owned());
+        } else {
+            stubs.push(stub);
+        }
+    }
+    emit_wasm_bindgen_error(dcx, &wbg_missing);
+    stubs
 }
 
 /// Whether `name` has the exact readable-name hash shape produced by `backend::naming`.
@@ -1404,5 +1477,127 @@ assert.strictEqual(helper(), 42);
             "finalize_deployment_manifest must bind dynamic chunk import to counter.mjs"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wasm_bindgen_symbol_classifier_and_diagnostic_message() {
+        assert!(is_wasm_bindgen_symbol("__wbg_log_1234"));
+        assert!(is_wasm_bindgen_symbol("__wbindgen_throw"));
+        assert!(is_wasm_bindgen_symbol("wbg_init"));
+        assert!(is_wasm_bindgen_symbol(
+            "wasm_bindgen$describe$h0123456789abcdef"
+        ));
+        assert!(!is_wasm_bindgen_symbol("alloc"));
+        assert!(!is_wasm_bindgen_symbol("bstr_in"));
+        assert!(!is_wasm_bindgen_symbol("my_helper"));
+
+        let syms = BTreeSet::from(["__wbg_alert".to_owned(), "__wbindgen_throw".to_owned()]);
+        let msg = format_wasm_bindgen_error(&syms);
+        assert!(
+            msg.contains("mires: detected wasm-bindgen symbol(s) (__wbg_alert, __wbindgen_throw)"),
+            "{msg}"
+        );
+        assert!(msg.contains("default-features = false"), "{msg}");
+        assert!(msg.contains("mires::web"), "{msg}");
+        assert!(msg.contains("mires::js_bindings!"), "{msg}");
+    }
+
+    #[test]
+    fn wasm_bindgen_inline_external_and_stubbed_symbols_emit_link_errors() {
+        // 1. Inline runtime mode: `__rt.__wbindgen_throw` reports wasm-bindgen error, and a
+        //    separate non-wbg external member still reports the existing inline runtime error.
+        let wbg_only = make_exported_fn(
+            "call_wbg".to_owned(),
+            "function call_wbg() { return __rt.__wbindgen_throw(1, 2); }\n".to_owned(),
+        );
+        let inline_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::Inline,
+            ..Opts::default()
+        };
+        let dcx_inline = Sink::new();
+        let _ = print_units_with_opts(
+            &dcx_inline,
+            &inline_opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "program".to_owned(),
+                path: None,
+                items: vec![&wbg_only],
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx_inline.errors(), 1);
+
+        let mixed = make_exported_fn(
+            "call_mixed".to_owned(),
+            "function call_mixed() { __rt.__wbg_alert(1); __rt.custom_host(); }\n".to_owned(),
+        );
+        let dcx_mixed = Sink::new();
+        let _ = print_units_with_opts(
+            &dcx_mixed,
+            &inline_opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "program".to_owned(),
+                path: None,
+                items: vec![&mixed],
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(
+            dcx_mixed.errors(),
+            2,
+            "mixed wbg + external runtime members must emit both diagnostics"
+        );
+
+        // 2. External runtime mode also rejects `__rt.__wbg_*` symbols at link time.
+        let ext_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::External,
+            ..Opts::default()
+        };
+        let dcx_ext = Sink::new();
+        let _ = print_units_with_opts(
+            &dcx_ext,
+            &ext_opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "program".to_owned(),
+                path: None,
+                items: vec![&wbg_only],
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx_ext.errors(), 1);
+
+        // 3. Unresolved foreign / namer-shaped wasm-bindgen symbols in `stub_missing_checked`
+        //    report an error instead of emitting silent runtime stubs, while non-wbg dead calls
+        //    keep normal stubbing.
+        let mut caller = make_exported_fn(
+            "entry".to_owned(),
+            "function entry() { return 0; }\n".to_owned(),
+        );
+        caller.refs.insert(JsName::new(
+            "wasm_bindgen$describe$h0123456789abcdef".to_owned(),
+        ));
+        caller.refs.insert(JsName::new("__wbg_new_0".to_owned()));
+        caller
+            .refs
+            .insert(JsName::new("core$dead_helper$h0123456789abcdef".to_owned()));
+        let mut table = BTreeMap::new();
+        table.insert(caller.name.clone(), caller);
+        let reachable = vec![JsName::new("entry".to_owned())];
+        let dcx_stub = Sink::new();
+        let stubs = stub_missing_checked(&dcx_stub, &table, &reachable);
+        assert_eq!(dcx_stub.errors(), 1);
+        assert_eq!(stubs.len(), 1);
+        assert_eq!(stubs[0].name.as_str(), "core$dead_helper$h0123456789abcdef");
     }
 }

@@ -1,5 +1,5 @@
-//! `js!{}`: a JavaScript expression written in Rust source, with the Rust bindings it names
-//! captured.
+//! `js!{}`: a JavaScript expression written in Rust source, with explicit `#{expr}` interpolation
+//! holes for every Rust value crossing into JavaScript.
 //!
 //! Compiled against the real `core` (`21_js_block.core`) because the expansion names
 //! `::core::unreachable!`, and with `js-macro` built for the host (`21_js_block.macro`).
@@ -12,11 +12,10 @@
 //! * the case the macro exists for: an object literal with a key Rust cannot spell as a field
 //!   name. `content-type` is not a Rust identifier and `#[repr(C)]` keys an object by FIELD NAME,
 //!   so a declared interface cannot build this object and a host function had to stand in for it;
-//! * a capture written twice, which is one slot and one argument;
-//! * the object literal shorthand, which is a reference and so a capture, written out in full so
-//!   the key keeps its own name;
-//! * an arrow inside the block, whose parameter is bound by the block and is therefore NOT a
-//!   capture -- the case that makes the analysis need scopes rather than a set of names.
+//! * two explicit holes referencing the same local, producing two ordered slots;
+//! * an arrow inside the block whose parameter stays verbatim JavaScript while `#{kind}` crosses
+//!   into slot 0;
+//! * a verbatim raw-string template literal with explicit `#{expr}` holes inside `${...}`.
 
 #![no_std]
 #![no_main]
@@ -33,24 +32,24 @@ pub fn rust_entry() {
 
     let a = 6;
     let b = 7;
-    print_i32(js! { a * b });
+    print_i32(js! { #{a} * #{b} });
 
     // The motivating shape: an init object with a header name Rust cannot spell.
     let kind = "application/topcoat+json";
     let body = "[\"world\"]";
     let init: &str = js! {
-        ({ method: "POST", headers: { "content-type": kind }, body }).headers["content-type"]
+        ({ method: "POST", headers: { "content-type": #{kind} }, body: #{body} }).headers["content-type"]
     };
     print_str(init);
-    print_str(js! { ({ method: "POST", headers: { "content-type": kind }, body }).body });
+    print_str(js! { ({ method: "POST", headers: { "content-type": #{kind} }, body: #{body} }).body });
 
-    // One capture, named twice: one slot, one argument.
-    print_i32(js! { a + a });
+    // Two explicit holes evaluating the same local: two ordered slots.
+    print_i32(js! { #{a} + #{a} });
 
-    // The arrow's parameter is bound by the block, so only `kind` crosses.
-    print_str(js! { ((s) => s.slice(0, 11))(kind) });
+    // The arrow's parameter stays verbatim JS, so only `#{kind}` crosses.
+    print_str(js! { ((s) => s.slice(0, 11))(#{kind}) });
 
     // A block written verbatim, which is the only way to reach a template literal: Rust's own
     // lexer refuses a backtick before this macro is ever called.
-    print_str(js! { r#"`${a} of ${b}`"# });
+    print_str(js! { r#"`${#{a}} of ${#{b}}`"# });
 }

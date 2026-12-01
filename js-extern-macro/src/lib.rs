@@ -46,6 +46,9 @@ mod codec;
 mod export;
 mod interface;
 mod opaque;
+mod type_bindings;
+
+use type_bindings::{expand_bindings, Bindings};
 
 /// Declares the JavaScript interface a foreign block describes. See the crate docs.
 #[proc_macro_attribute]
@@ -66,9 +69,14 @@ pub fn js_extern(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Declares JavaScript bindings without an unsafe foreign block.
 ///
-/// The optional `module = "..";` header applies to every declaration. Without it, declarations
-/// are rooted at browser globals or at their first argument, following the same rules as
-/// [`js_extern`].
+/// Supports optional block-level `module = "..";` and `crate = <path>;` headers, followed by any
+/// mix of:
+///
+/// - Free `fn` declarations carrying `#[js(..)]` (identical to [`js_extern`]).
+/// - Opaque host handle `type Foo;` / `type Signal<T>;` declarations (expanded via `#[js_opaque]`
+///   semantics with automatic `Clone` / `Copy` and `HostValue`).
+/// - Type-attached inherent `impl Foo { ... }` blocks declaring constructors, instance methods,
+///   getters, setters, indexers, and static methods/getters/setters.
 #[proc_macro]
 pub fn js_bindings(input: TokenStream) -> TokenStream {
     let bindings = syn::parse_macro_input!(input as Bindings);
@@ -164,72 +172,6 @@ pub fn derive_from_js(item: TokenStream) -> TokenStream {
     }
 }
 
-/// A safe JavaScript bindings block.
-struct Bindings {
-    module: String,
-    functions: Vec<BindingFn>,
-}
-
-impl Parse for Bindings {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let module = if input.peek(Ident) && input.peek2(Token![=]) {
-            let key: Ident = input.parse()?;
-            if key != "module" {
-                return Err(syn::Error::new(
-                    key.span(),
-                    "the bindings header is `module = \"..\";`",
-                ));
-            }
-            input.parse::<Token![=]>()?;
-            let value = input.parse::<LitStr>()?.value();
-            input.parse::<Token![;]>()?;
-            value
-        } else {
-            String::new()
-        };
-        let mut functions = Vec::new();
-        while !input.is_empty() {
-            functions.push(input.parse()?);
-        }
-        Ok(Self { module, functions })
-    }
-}
-
-/// One function in a safe bindings block.
-struct BindingFn {
-    attrs: Vec<Attribute>,
-    visibility: Visibility,
-    signature: Signature,
-}
-
-impl Parse for BindingFn {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let attrs = input.call(Attribute::parse_outer)?;
-        let visibility = input.parse()?;
-        let signature = input.parse()?;
-        input.parse::<Token![;]>()?;
-        Ok(Self {
-            attrs,
-            visibility,
-            signature,
-        })
-    }
-}
-
-/// Expands a safe bindings block through the same marker path as [`js_extern`].
-fn expand_bindings(bindings: &Bindings) -> syn::Result<proc_macro2::TokenStream> {
-    let mut out = proc_macro2::TokenStream::new();
-    for function in &bindings.functions {
-        out.extend(marker(
-            &bindings.module,
-            &function.attrs,
-            &function.visibility,
-            &function.signature,
-        )?);
-    }
-    Ok(out)
-}
-
 /// The attribute's own argument: `module = "chart.js"`, or nothing for a global.
 struct ModuleArg {
     module: String,
@@ -261,14 +203,14 @@ impl Parse for ModuleArg {
 }
 
 /// One declaration's `#[js(..)]`: the shape, the JavaScript name it gives, and its flags.
-struct JsAttr {
-    shape: Shape,
-    name: Option<String>,
-    nullable: bool,
-    fallible: bool,
-    global: bool,
-    variadic: bool,
-    module: Option<String>,
+pub(crate) struct JsAttr {
+    pub(crate) shape: Shape,
+    pub(crate) name: Option<String>,
+    pub(crate) nullable: bool,
+    pub(crate) fallible: bool,
+    pub(crate) global: bool,
+    pub(crate) variadic: bool,
+    pub(crate) module: Option<String>,
 }
 
 impl Parse for JsAttr {
@@ -600,6 +542,17 @@ impl<'a> ParsedDecl<'a> {
             )
         })?;
 
+        Self::from_js_attr(module, js, kept_attrs, visibility, signature)
+    }
+
+    /// Constructs a [`ParsedDecl`] from a pre-parsed [`JsAttr`] and extracts parameter slot facts.
+    fn from_js_attr(
+        module: &'a str,
+        js: JsAttr,
+        kept_attrs: Vec<&'a Attribute>,
+        visibility: &'a Visibility,
+        signature: &Signature,
+    ) -> syn::Result<Self> {
         let mut signature = signature.clone();
         let slots = take_slots(&mut signature)?;
         if let Some(variadic) = &signature.variadic {
@@ -625,6 +578,12 @@ impl<'a> ParsedDecl<'a> {
         let signature = &self.signature;
         let ident = &signature.ident;
 
+        if js.variadic && !js.shape.supports_variadic() {
+            return Err(syn::Error::new(
+                ident.span(),
+                "`variadic` applies only to `call`, `new`, `method` or `computed_method`",
+            ));
+        }
         if js.nullable && !js.shape.returns_a_value() {
             return Err(syn::Error::new(
                 ident.span(),
@@ -754,6 +713,35 @@ impl<'a> ParsedDecl<'a> {
     }
 }
 
+/// Emits a placeholder marker function item carrying `descriptor` in its `link_section`.
+fn emit_marker_fn(
+    kept_attrs: &[&Attribute],
+    vis: proc_macro2::TokenStream,
+    signature: &Signature,
+    descriptor: &Descriptor,
+    display_name: &str,
+) -> proc_macro2::TokenStream {
+    let section = descriptor.encode();
+    let unreachable =
+        format!("mires JS binding '{display_name}' is only available on the mires JS target");
+    quote! {
+        #(#kept_attrs)*
+        #[cfg_attr(mires, unsafe(link_section = #section))]
+        #[inline(never)]
+        // The body names none of the parameters and never can: it is a placeholder for an
+        // emission, and the signature is the declaration's own.
+        #[allow(
+            unused_variables,
+            reason = "marker body is a placeholder lowered by rustc_codegen_js"
+        )]
+        #vis #signature {
+            // Never runs: the backend replaces every call by its `link_section`. Reaching this
+            // body means the crate was compiled by a backend that does not know the declaration.
+            ::core::unreachable!(#unreachable)
+        }
+    }
+}
+
 /// Emits the placeholder marker function carrying `descriptor` in its `link_section`.
 ///
 /// Places the marker inside a private module carrying `#[allow(unexpected_cfgs, ...)]` and
@@ -766,11 +754,8 @@ fn emit_marker(
     signature: &Signature,
     descriptor: &Descriptor,
 ) -> proc_macro2::TokenStream {
-    let section = descriptor.encode();
     let ident = &signature.ident;
     let mod_ident = quote::format_ident!("__mires_binding_{ident}");
-    let unreachable =
-        format!("mires JS binding '{ident}' is only available on the mires JS target");
     let inner_vis = match visibility {
         Visibility::Inherited => quote! { pub(super) },
         Visibility::Public(_) => quote! { pub },
@@ -783,6 +768,13 @@ fn emit_marker(
     } else {
         quote! {}
     };
+    let marker_fn = emit_marker_fn(
+        kept_attrs,
+        inner_vis,
+        signature,
+        descriptor,
+        &ident.to_string(),
+    );
     quote! {
         #[allow(
             unexpected_cfgs,
@@ -793,20 +785,7 @@ fn emit_marker(
             #[allow(unused_imports, reason = "brings declaring scope types into marker module")]
             use super::*;
 
-            #(#kept_attrs)*
-            #[cfg_attr(mires, unsafe(link_section = #section))]
-            #[inline(never)]
-            // The body names none of the parameters and never can: it is a placeholder for an
-            // emission, and the signature is the declaration's own.
-            #[allow(
-                unused_variables,
-                reason = "marker body is a placeholder lowered by rustc_codegen_js"
-            )]
-            #inner_vis #signature {
-                // Never runs: the backend replaces every call by its `link_section`. Reaching this
-                // body means the crate was compiled by a backend that does not know the declaration.
-                ::core::unreachable!(#unreachable)
-            }
+            #marker_fn
         }
         #use_allow
         #visibility use #mod_ident::#ident;
@@ -814,7 +793,7 @@ fn emit_marker(
 }
 
 /// One declaration, as the marker function that carries its descriptor.
-fn marker(
+pub(crate) fn marker(
     module: &str,
     attrs: &[Attribute],
     visibility: &Visibility,
@@ -830,6 +809,27 @@ fn marker(
         visibility,
         &cleaned_signature,
         &descriptor,
+    ))
+}
+
+/// Validates a pre-built [`JsAttr`] against `signature` and emits a private marker function item
+/// suitable for embedding inside an inherent `impl` method body.
+pub(crate) fn inline_marker(
+    module: &str,
+    js: JsAttr,
+    signature: &Signature,
+    display_name: &str,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let vis = Visibility::Inherited;
+    let decl = ParsedDecl::from_js_attr(module, js, Vec::new(), &vis, signature)?;
+    let cleaned_signature = decl.signature.clone();
+    let descriptor = decl.into_descriptor()?;
+    Ok(emit_marker_fn(
+        &[],
+        proc_macro2::TokenStream::new(),
+        &cleaned_signature,
+        &descriptor,
+        display_name,
     ))
 }
 
@@ -881,7 +881,7 @@ fn is_js_ident(name: &str) -> bool {
 /// A path is what a walk needs. `instance.data.datasets` is one property read written twice, and
 /// declaring a getter per segment would turn one interface into three for nothing; `Math.max` and
 /// `window.crypto` are the same idea rooted at a global instead.
-fn is_js_name(name: &str) -> bool {
+pub(crate) fn is_js_name(name: &str) -> bool {
     !name.is_empty() && name.split('.').all(is_js_ident)
 }
 

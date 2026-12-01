@@ -2501,22 +2501,8 @@ fn cleanup_target(terminator: &Terminator) -> Option<BlockId> {
         } if !matches!(glue, crate::jir::semantic::DropGlue::None) => Some(*target),
         Terminator::Assert {
             unwind: Unwind::Cleanup(target),
-            message,
             ..
-        } if !matches!(
-            message,
-            AssertMessage::Overflow {
-                op: crate::jir::semantic::BinaryOp::Add
-                    | crate::jir::semantic::BinaryOp::Sub
-                    | crate::jir::semantic::BinaryOp::Mul
-                    | crate::jir::semantic::BinaryOp::Shl
-                    | crate::jir::semantic::BinaryOp::Shr,
-                ..
-            }
-        ) =>
-        {
-            Some(*target)
-        }
+        } => Some(*target),
         _ => None,
     }
 }

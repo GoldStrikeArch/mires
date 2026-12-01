@@ -136,6 +136,13 @@ pub(crate) fn panic_with_fmt(args: crate::fmt::Arguments<'_>) -> ! {
     }
 }
 
+/// Raises a panic with a `Display`-formatted value (single `"{}"` argument).
+#[inline(never)]
+#[cold]
+pub(crate) fn panic_with_display<T: core_crate::fmt::Display>(x: &T) -> ! {
+    panic_with_fmt(core_crate::format_args!("{}", *x))
+}
+
 /// Entry point for panicking with an arbitrary payload (`panic_any`).
 #[inline(never)]
 #[cold]

@@ -3870,6 +3870,9 @@ impl<'a> JsCx<'a> {
     }
 
     /// An `Assert` (`base.rs:707-723`, `857-901`): `if (!cond) { <panic> }`.
+    /// Optional overflow checks from crates compiled with `-Coverflow-checks=off` are already
+    /// dropped at JIR encode time (`backend/src/jir/encode/mir.rs`), so every `Assert` reaching
+    /// `jsc-link` is active and emitted faithfully.
     fn assert_stmts(
         &mut self,
         cond: ValueId,
@@ -3877,18 +3880,6 @@ impl<'a> JsCx<'a> {
         msg: &RAssertMessage,
         track_caller: CallerLocation,
     ) -> Res<Vec<Stmt>> {
-        // `is_optional_overflow_check`: the arithmetic overflow checks rustc emits regardless of
-        // `-Coverflow-checks`, which v1 drops when the session has them off. The link step does
-        // not know the session flag; the suite compiles with them off.
-        if matches!(
-            msg,
-            RAssertMessage::Overflow {
-                op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Shl | BinaryOp::Shr,
-                ..
-            }
-        ) {
-            return Ok(Vec::new());
-        }
         let condition = self.expr_of(cond)?;
         let failed = if expected {
             jsast::not(condition)

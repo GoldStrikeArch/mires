@@ -319,12 +319,12 @@ pub fn rust_entry() {
 
     // `js!` captures and results.
     let o = pick(1);
-    let seen: JsValue = js_macro::js! { globalThis.bstrSee("js opt", o) };
+    let seen: JsValue = js_macro::js! { globalThis.bstrSee("js opt", #{o}) };
     let _ = seen;
     let t = ("é😀", 5u32);
-    let _: JsValue = js_macro::js! { globalThis.bstrSee("js pair", t) };
+    let _: JsValue = js_macro::js! { globalThis.bstrSee("js pair", #{t}) };
     let named = Named { name: "çà", n: 4 };
-    let _: JsValue = js_macro::js! { globalThis.bstrSee("js named", named) };
+    let _: JsValue = js_macro::js! { globalThis.bstrSee("js named", #{named}) };
     let r: Option<&str> = js_macro::js! { ({ TAG: "Some", _0: "résumé" }) };
     match r {
         Some(s) => say(&format!("js result Some {} {s}", s.len())),
@@ -383,8 +383,8 @@ pub fn rust_entry() {
     );
     let mu_init: MaybeUninit<(&'static str, u32)> = MaybeUninit::new(("mué", 9));
     let mu_uninit: MaybeUninit<(&'static str, u32)> = MaybeUninit::uninit();
-    let _: JsValue = js_macro::js! { globalThis.bstrSee("mu-init", mu_init) };
-    let _: JsValue = js_macro::js! { globalThis.bstrSee("mu-uninit", mu_uninit) };
+    let _: JsValue = js_macro::js! { globalThis.bstrSee("mu-init", #{mu_init}) };
+    let _: JsValue = js_macro::js! { globalThis.bstrSee("mu-uninit", #{mu_uninit}) };
     let d16: Deep16 = Some(Some(Some(Some(Some(Some(Some(Some(Some(Some(Some(Some(
         Some(Some(Some(Some("d16😀")))),
     ))))))))))));
@@ -393,7 +393,7 @@ pub fn rust_entry() {
     // C2 closures in js! and callbacks taking/returning str.
     let cap = "cloé";
     let clo = move || cap.len();
-    let _: JsValue = js_macro::js! { globalThis.bstrSee("js-closure", globalThis.JSON.stringify(clo)) };
+    let _: JsValue = js_macro::js! { globalThis.bstrSee("js-closure", globalThis.JSON.stringify(#{clo})) };
     let _ = clo();
     let prefix = "pfx";
     let tcb = typed_cb1(move |s: &'static str| {

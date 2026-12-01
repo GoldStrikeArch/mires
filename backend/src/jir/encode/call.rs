@@ -397,8 +397,14 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         self.core.types.record_type_name(*argument)?;
                     }
                 }
+                let encoded_name =
+                    if name.as_str() == "overflow_checks" && tcx.sess.overflow_checks() {
+                        "overflow_checks_on"
+                    } else {
+                        name.as_str()
+                    };
                 Callee::Intrinsic {
-                    name: self.core.types.str(name.as_str()),
+                    name: self.core.types.str(encoded_name),
                     types,
                     fallback,
                 }

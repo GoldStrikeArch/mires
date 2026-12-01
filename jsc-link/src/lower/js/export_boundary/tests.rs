@@ -18,10 +18,11 @@ use crate::analysis::heap::HeapPlan;
 use super::classify::{classify, classify_return, ConvertMode, Dir, MarshalPlan, ReturnPlan};
 use super::helpers::MarshalEmitter;
 use super::{
-    build_js_export_wrapper, build_js_export_wrapper_with_pool, lower_codec_from_js_body,
-    lower_codec_to_js_body, lower_export_out_body, lower_marshal_from_js_body,
-    lower_marshal_to_js_body, needs_js_export_wrapper, needs_js_to_rust, needs_rust_to_js,
-    BoundaryCx, MarshalPool,
+    build_js_export_wrapper, build_js_export_wrapper_with_checks,
+    build_js_export_wrapper_with_pool, lower_codec_from_js_body, lower_codec_to_js_body,
+    lower_export_out_body, lower_marshal_from_js_body, lower_marshal_to_js_body,
+    needs_js_export_wrapper, needs_js_export_wrapper_with_checks, needs_js_to_rust,
+    needs_rust_to_js, BoundaryCx, MarshalPool,
 };
 
 /// Applies JS↔Rust boundary marshaling to a lowered `BodySemantic::JsExport` function body in
@@ -5816,4 +5817,405 @@ fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_def
         );
         run_node_script(&script);
     }
+}
+
+#[test]
+fn boundary_checks_guards_primitives_collections_and_host_types_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let bool_ty = tt.bool_ty();
+    let i8_ty = tt.int(true, 8);
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let i64_ty = tt.int(true, 64);
+    let u64_ty = tt.int(false, 64);
+    let f32_ty = tt.float_ty(32);
+    let f64_ty = tt.float_ty(64);
+    let char_ty = tt.char_ty();
+    let str_ref = tt.str_ref();
+    let string_ty = tt.string(u8_ty, usize_ty, unit);
+    let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
+    let vec_u8 = tt.vec(u8_ty, usize_ty, unit);
+    let slice_i32 = tt.slice_ref(i32_ty);
+    let slice_u8 = tt.slice_ref(u8_ty);
+    let tup_ty = tt.tuple(vec![i32_ty, bool_ty]);
+    let arr_ty = tt.array_ty(i32_ty, 3);
+    let opt_i32 = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let js_any = tt.host_value(u32_ty);
+    let js_opaque = tt.host_kind(BoundaryKind::Opaque, u32_ty);
+    let js_hostbox = tt.host_kind(BoundaryKind::HostBox, u32_ty);
+    let js_str = tt.host_kind(BoundaryKind::JsString, u32_ty);
+    let js_obj = tt.host_kind(BoundaryKind::JsObject, u32_ty);
+    let js_arr = tt.host_kind(BoundaryKind::JsArray, u32_ty);
+    let js_u8arr = tt.host_kind(BoundaryKind::JsUint8Array, u32_ty);
+    let js_fn = tt.host_kind(BoundaryKind::JsFn, u32_ty);
+
+    let heap_native = HeapPlan {
+        native_vec_enabled: true,
+        native_string_enabled: true,
+        typed_heap_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap_native,
+        bstr: true,
+        fat_str: false,
+    };
+    let cx_utf16_raw = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &HeapPlan::default(),
+        bstr: false,
+        fat_str: false,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    // Unchecked mode keeps zero-wrapper identity fast paths; checked mode skips pure-identity
+    // HostAny/Opaque/HostBox/0-arg exports.
+    let add_sig = mk_sig(vec![i32_ty, i32_ty], i32_ty);
+    let host_sig = mk_sig(vec![js_str, js_obj, js_arr, js_u8arr, js_fn], unit);
+    let passthrough_sig = mk_sig(vec![js_any, js_opaque, js_hostbox], i32_ty);
+    let noop_sig = mk_sig(Vec::new(), unit);
+    assert!(!needs_js_export_wrapper_with_checks(&cx, &add_sig, false));
+    assert!(
+        build_js_export_wrapper_with_checks(&cx, "add", "add$rs", &add_sig, None, false).is_none()
+    );
+    assert!(!needs_js_export_wrapper_with_checks(&cx, &host_sig, false));
+    assert!(!needs_js_export_wrapper_with_checks(
+        &cx,
+        &passthrough_sig,
+        true
+    ));
+    assert!(!needs_js_export_wrapper_with_checks(&cx, &noop_sig, true));
+    assert!(needs_js_export_wrapper_with_checks(&cx, &add_sig, true));
+    assert!(needs_js_export_wrapper_with_checks(&cx, &host_sig, true));
+
+    let specs: Vec<(&str, &str, Signature)> = vec![
+        ("fn_add", "inner_add", add_sig),
+        ("fn_bool", "inner_id", mk_sig(vec![bool_ty], bool_ty)),
+        ("fn_small", "inner_pair", mk_sig(vec![i8_ty, u8_ty], unit)),
+        ("fn_big", "inner_pair", mk_sig(vec![i64_ty, u64_ty], i64_ty)),
+        (
+            "fn_float",
+            "inner_pair",
+            mk_sig(vec![f32_ty, f64_ty], f64_ty),
+        ),
+        ("fn_char", "inner_id", mk_sig(vec![char_ty], char_ty)),
+        ("fn_str", "inner_id", mk_sig(vec![str_ref], str_ref)),
+        ("fn_string", "inner_id", mk_sig(vec![string_ty], string_ty)),
+        ("fn_vec_i32", "inner_id", mk_sig(vec![vec_i32], unit)),
+        ("fn_vec_u8", "inner_id", mk_sig(vec![vec_u8], unit)),
+        ("fn_slice_i32", "inner_id", mk_sig(vec![slice_i32], unit)),
+        ("fn_slice_u8", "inner_id", mk_sig(vec![slice_u8], unit)),
+        ("fn_tup", "inner_id", mk_sig(vec![tup_ty], unit)),
+        ("fn_arr", "inner_id", mk_sig(vec![arr_ty], unit)),
+        ("fn_opt", "inner_id", mk_sig(vec![opt_i32], opt_i32)),
+        ("fn_host", "inner_5", host_sig),
+    ];
+    let mut pool = MarshalPool::new().with_boundary_checks(true);
+    for (_, _, sig) in &specs {
+        pool.record_signature(&cx, sig);
+    }
+    let decls: Vec<Stmt> = specs
+        .iter()
+        .map(|(name, inner, sig)| {
+            build_js_export_wrapper_with_pool(&cx, name, inner, sig, None, &mut pool)
+                .unwrap_or_else(|| panic!("expected checked wrapper for {name}"))
+        })
+        .collect();
+    let mut all_stmts: Vec<Stmt> = pool.take_helpers().into_iter().map(|(_, s)| s).collect();
+    all_stmts.extend(decls);
+
+    let raw_vec_u8_decl = build_js_export_wrapper_with_checks(
+        &cx_utf16_raw,
+        "fn_raw_vec_u8",
+        "inner_id",
+        &mk_sig(vec![vec_u8], unit),
+        None,
+        true,
+    )
+    .expect("checked raw Vec<u8> wrapper");
+    let raw_vec_src = jsast::stmt_to_string(&raw_vec_u8_decl);
+    let program_src = jsast::program_to_string(&all_stmts);
+
+    let script = format!(
+        r#"
+        const __rt = {{
+          bstr_in(s) {{ return s; }},
+          bstr_out(s) {{ return s; }},
+          _blocks: new Map(),
+          _register(buf, size) {{
+            const meta = {{ buf, size, fresh: true }};
+            __rt._blocks.set(buf, meta);
+            return {{ $b: buf, $o: 0 }};
+          }},
+        }};
+        let lastSeen = null;
+        function inner_add(a, b) {{ return (a + b) | 0; }}
+        function inner_id(x) {{ lastSeen = x; return x; }}
+        function inner_pair(a, b) {{ lastSeen = [a, b]; return b; }}
+        function inner_5(a, b, c, d, e) {{ lastSeen = [a, b, c, d, e]; }}
+        {program_src}
+        {raw_vec_src}
+
+        function assertTypeError(fn, label) {{
+          assert.throws(fn, (err) => err instanceof TypeError, `expected TypeError for ${{label}}`);
+        }}
+
+        assert.strictEqual(fn_add(10, 32), 42);
+        assert.strictEqual(fn_add(-2147483648, 0), -2147483648);
+        assertTypeError(() => fn_add("abc", 1), "i32 string");
+        assertTypeError(() => fn_add(1.5, 1), "i32 float");
+        assertTypeError(() => fn_add(NaN, 1), "i32 NaN");
+        assertTypeError(() => fn_add(2147483648, 0), "i32 overflow");
+        assertTypeError(() => fn_add(1n, 0), "i32 bigint");
+
+        assert.strictEqual(fn_bool(true), true);
+        assert.strictEqual(fn_bool(false), false);
+        assertTypeError(() => fn_bool(1), "bool number");
+        assertTypeError(() => fn_bool("true"), "bool string");
+
+        fn_small(-128, 255);
+        fn_small(127, 0);
+        assertTypeError(() => fn_small(128, 0), "i8 overflow");
+        assertTypeError(() => fn_small(0, -1), "u8 negative");
+        assertTypeError(() => fn_small(0, 256), "u8 overflow");
+
+        assert.strictEqual(fn_big(-(1n << 63n), (1n << 64n) - 1n), (1n << 64n) - 1n);
+        assertTypeError(() => fn_big(42, 0n), "i64 number rejected");
+        assertTypeError(() => fn_big(0n, -1n), "u64 negative bigint");
+        assertTypeError(() => fn_big(0n, 1n << 64n), "u64 overflow bigint");
+
+        assert.ok(Object.is(fn_float(-0, -0), -0));
+        assert.ok(Number.isNaN(fn_float(NaN, NaN)));
+        assert.strictEqual(fn_float(Infinity, -Infinity), -Infinity);
+        assertTypeError(() => fn_float("1.5", 0), "f32 string");
+        assertTypeError(() => fn_float(0, null), "f64 null");
+
+        assert.strictEqual(fn_char(0x1f680), 0x1f680);
+        assert.strictEqual(fn_char(0), 0);
+        assertTypeError(() => fn_char("a"), "char string rejected");
+        assertTypeError(() => fn_char(-1), "char negative");
+        assertTypeError(() => fn_char(0xd800), "char surrogate");
+        assertTypeError(() => fn_char(0x110000), "char out of range");
+
+        assert.strictEqual(fn_str("hello"), "hello");
+        assert.strictEqual(fn_string("world"), "world");
+        assertTypeError(() => fn_str(123), "&str number");
+        assertTypeError(() => fn_string(123), "String number");
+
+        fn_vec_i32([1, -2, 3]);
+        assert.deepStrictEqual(Array.from(lastSeen.buf), [1, -2, 3]);
+        assertTypeError(() => fn_vec_i32({{}}), "Vec<i32> object");
+        assertTypeError(() => fn_vec_i32([1, "bad"]), "Vec<i32> bad elem");
+        fn_slice_i32([4, 5]);
+        assert.strictEqual(lastSeen.$l, 2);
+        assertTypeError(() => fn_slice_i32("nope"), "&[i32] string");
+        assertTypeError(() => fn_slice_i32([1.5]), "&[i32] float elem");
+
+        fn_vec_u8(new Uint8Array([0, 128, 255]));
+        assert.ok(lastSeen.buf instanceof Uint8Array);
+        assert.deepStrictEqual(Array.from(lastSeen.buf), [0, 128, 255]);
+        fn_vec_u8([1, 2, 3]);
+        assert.deepStrictEqual(Array.from(lastSeen.buf), [1, 2, 3]);
+        assertTypeError(() => fn_vec_u8({{}}), "Vec<u8> object");
+        assertTypeError(() => fn_vec_u8([0, 256]), "Vec<u8> overflow elem");
+        fn_slice_u8(new Uint8Array([9, 8]));
+        assert.ok(lastSeen.$b instanceof Uint8Array);
+        fn_slice_u8([7, 6]);
+        assert.deepStrictEqual(lastSeen.$b, [7, 6]);
+        assertTypeError(() => fn_slice_u8({{}}), "&[u8] object");
+        assertTypeError(() => fn_slice_u8([-1]), "&[u8] negative elem");
+
+        fn_raw_vec_u8(new Uint8Array([10, 20]));
+        assert.ok(Array.isArray(lastSeen.buf.inner.ptr.$b), "raw Vec<u8> must use plain Array");
+        assert.deepStrictEqual(lastSeen.buf.inner.ptr.$b, [10, 20]);
+        assertTypeError(() => fn_raw_vec_u8("bad"), "raw Vec<u8> string");
+
+        fn_tup([7, true]);
+        assert.deepStrictEqual(lastSeen, [7, true]);
+        assertTypeError(() => fn_tup([7]), "tuple short");
+        assertTypeError(() => fn_tup([7, "yes"]), "tuple bad elem");
+        assertTypeError(() => fn_tup({{}}), "tuple object");
+        fn_arr([1, 2, 3]);
+        assert.deepStrictEqual(lastSeen, [1, 2, 3]);
+        assertTypeError(() => fn_arr([1, 2]), "array wrong len");
+        assertTypeError(() => fn_arr([1, "x", 3]), "array bad elem");
+
+        assert.strictEqual(fn_opt(null), undefined);
+        assert.strictEqual(fn_opt(undefined), undefined);
+        assert.strictEqual(fn_opt(99), 99);
+        assertTypeError(() => fn_opt("99"), "Option<i32> bad inner");
+
+        fn_host("s", {{ a: 1 }}, [1], new Uint8Array([1]), () => 0);
+        assertTypeError(() => fn_host(1, {{}}, [], new Uint8Array(), () => 0), "JsString");
+        assertTypeError(() => fn_host("s", [], [], new Uint8Array(), () => 0), "JsObject array");
+        assertTypeError(() => fn_host("s", {{}}, {{}}, new Uint8Array(), () => 0), "JsArray obj");
+        assertTypeError(() => fn_host("s", {{}}, [], [1], () => 0), "JsUint8Array arr");
+        assertTypeError(() => fn_host("s", {{}}, [], new Uint8Array(), 42), "JsFn number");
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn boundary_checks_guards_structs_and_enums_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let usize_ty = tt.int(false, 32);
+    let string_ty = tt.string(u8_ty, usize_ty, unit);
+    let opt_str = tt.option(string_ty, EnumRepr::Tag { fieldless: false });
+    let point_ty = tt.plain_struct("Point", &[("x", i32_ty), ("label", opt_str)]);
+    let flat_point_ty = tt.plain_struct("FlatPoint", &[("x", i32_ty), ("y", i32_ty)]);
+    let tagged_ev = tt.tagged_enum(
+        EnumRepr::Tag { fieldless: false },
+        None,
+        &[("Idle", &[]), ("Set", &[("val", i32_ty)])],
+    );
+    let custom_ev = tt.tagged_enum(
+        EnumRepr::Tag { fieldless: false },
+        Some("kind"),
+        &[("Off", &[]), ("On", &[("level", u8_ty)])],
+    );
+    let fieldless_str = tt.tagged_enum(
+        EnumRepr::Tag { fieldless: true },
+        None,
+        &[("Low", &[]), ("High", &[])],
+    );
+    let fieldless_num = tt.tagged_enum(
+        EnumRepr::Number {
+            signed: false,
+            bits: 8,
+        },
+        None,
+        &[("Zero", &[]), ("One", &[])],
+    );
+
+    let heap_native = HeapPlan {
+        native_vec_enabled: true,
+        native_string_enabled: true,
+        typed_heap_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap_native,
+        bstr: true,
+        fat_str: false,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    let flat_pt_sig = mk_sig(vec![flat_point_ty], flat_point_ty);
+    let tagged_sig = mk_sig(vec![tagged_ev], tagged_ev);
+    assert!(!needs_js_export_wrapper_with_checks(
+        &cx,
+        &flat_pt_sig,
+        false
+    ));
+    assert!(!needs_js_export_wrapper_with_checks(
+        &cx,
+        &tagged_sig,
+        false
+    ));
+    assert!(needs_js_export_wrapper_with_checks(&cx, &flat_pt_sig, true));
+    assert!(needs_js_export_wrapper_with_checks(&cx, &tagged_sig, true));
+
+    let specs: Vec<(&str, &str, Signature)> = vec![
+        ("fn_point", "inner_id", mk_sig(vec![point_ty], unit)),
+        ("fn_flat_pt", "inner_id", flat_pt_sig),
+        ("fn_tagged", "inner_id", tagged_sig),
+        ("fn_custom", "inner_id", mk_sig(vec![custom_ev], custom_ev)),
+        (
+            "fn_fstr",
+            "inner_id",
+            mk_sig(vec![fieldless_str], fieldless_str),
+        ),
+        (
+            "fn_fnum",
+            "inner_id",
+            mk_sig(vec![fieldless_num], fieldless_num),
+        ),
+    ];
+    let mut pool = MarshalPool::new().with_boundary_checks(true);
+    for (_, _, sig) in &specs {
+        pool.record_signature(&cx, sig);
+    }
+    let decls: Vec<Stmt> = specs
+        .iter()
+        .map(|(name, inner, sig)| {
+            build_js_export_wrapper_with_pool(&cx, name, inner, sig, None, &mut pool)
+                .unwrap_or_else(|| panic!("expected checked wrapper for {name}"))
+        })
+        .collect();
+    let mut all_stmts: Vec<Stmt> = pool.take_helpers().into_iter().map(|(_, s)| s).collect();
+    all_stmts.extend(decls);
+    let program_src = jsast::program_to_string(&all_stmts);
+
+    let script = format!(
+        r#"
+        const __rt = {{
+          bstr_in(s) {{ return s; }},
+          bstr_out(s) {{ return s; }},
+        }};
+        function inner_id(x) {{ return x; }}
+        {program_src}
+
+        function assertTypeError(fn, label) {{
+          assert.throws(fn, (err) => err instanceof TypeError, `expected TypeError for ${{label}}`);
+        }}
+
+        fn_point({{ x: 5, label: "ok" }});
+        fn_point({{ x: 5 }});
+        fn_point({{ x: 5, label: null }});
+        assertTypeError(() => fn_point(null), "struct null");
+        assertTypeError(() => fn_point(undefined), "struct undefined");
+        assertTypeError(() => fn_point([]), "struct array");
+        assertTypeError(() => fn_point({{ x: "5" }}), "struct bad field");
+        assertTypeError(() => fn_point({{ x: 5, label: 123 }}), "struct bad opt field");
+        assert.deepStrictEqual(fn_flat_pt({{ x: 1, y: 2 }}), {{ x: 1, y: 2 }});
+        assertTypeError(() => fn_flat_pt({{ x: 1 }}), "flat struct missing field");
+
+        assert.deepStrictEqual(fn_tagged({{ TAG: "Idle" }}), {{ TAG: "Idle" }});
+        assert.deepStrictEqual(fn_tagged({{ TAG: "Set", val: 12 }}), {{ TAG: "Set", val: 12 }});
+        assertTypeError(() => fn_tagged(null), "tagged enum null");
+        assertTypeError(() => fn_tagged({{ TAG: "Bogus" }}), "tagged enum unknown variant");
+        assertTypeError(() => fn_tagged({{ TAG: 0 }}), "tagged enum non-string tag");
+        assertTypeError(() => fn_tagged({{ TAG: "Set", val: "no" }}), "tagged enum bad payload");
+
+        assert.deepStrictEqual(fn_custom({{ kind: "Off" }}), {{ kind: "Off" }});
+        assert.deepStrictEqual(fn_custom({{ kind: "On", level: 200 }}), {{ kind: "On", level: 200 }});
+        assertTypeError(() => fn_custom({{ kind: "Nope" }}), "custom tag unknown variant");
+        assertTypeError(() => fn_custom({{ kind: "On", level: 300 }}), "custom tag bad u8");
+
+        assert.strictEqual(fn_fstr("Low"), "Low");
+        assertTypeError(() => fn_fstr("Medium"), "fieldless string unknown");
+        assertTypeError(() => fn_fstr(0), "fieldless string number");
+        assert.strictEqual(fn_fnum(0), 0);
+        assert.strictEqual(fn_fnum(1), 1);
+        assertTypeError(() => fn_fnum(2), "fieldless number unknown");
+        assertTypeError(() => fn_fnum("Zero"), "fieldless number string");
+        "#
+    );
+    run_node_script(&script);
 }

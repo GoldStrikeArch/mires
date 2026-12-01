@@ -21,7 +21,10 @@ pub const ISLAND_ENTRY_PREFIX: &str = "__island_";
 pub const DEFAULT_CHUNK_DIR: &str = "chunks";
 /// Default [`shared`](Chunking::shared) chunk name.
 pub const DEFAULT_SHARED_NAME: &str = "shared";
-/// Default [`specifier`](Chunking::specifier) prefix.
+/// Default [`specifier`](Chunking::specifier) prefix for bare chunk import specifiers.
+///
+/// Kept stable for backwards compatibility with existing import maps; override with
+/// [`Chunking::specifier`] to customize the prefix for your application.
 pub const DEFAULT_SPECIFIER_PREFIX: &str = "topcoat-island/";
 
 /// One emitted JavaScript file, named by the chunk it holds.

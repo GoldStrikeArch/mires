@@ -24,5 +24,5 @@ pub fn rust_entry() {
         yield s.len();
     };
     let _ = core::mem::size_of_val(&g);
-    let _: JsValue = js_macro::js! { globalThis.String(g) };
+    let _: JsValue = js_macro::js! { globalThis.String(#{g}) };
 }

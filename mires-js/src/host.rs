@@ -159,6 +159,22 @@ impl HostValue for JsValue {
     }
 }
 
+macro_rules! impl_js_value_from_host {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl From<$ty> for JsValue {
+                fn from(value: $ty) -> Self {
+                    Self::erase(value)
+                }
+            }
+        )*
+    };
+}
+
+impl_js_value_from_host!(
+    bool, char, &str, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64
+);
+
 /// Uses JavaScript addition, including string concatenation and primitive conversion.
 impl core::ops::Add for JsValue {
     type Output = Self;
@@ -1940,6 +1956,40 @@ mod js_fn_mut_tests {
                 a + b + c + d + e + f
             }
             let _keep: fn(&str, &mut Vec<i32>) -> usize = check_borrowed_scopes;
+        }
+
+        #[test]
+        fn js_value_from_host_primitives_and_str_typecheck() {
+            use super::super::JsValue;
+
+            fn check_from_impls(s: &str) -> [JsValue; 17] {
+                [
+                    JsValue::from(true),
+                    JsValue::from('🦀'),
+                    JsValue::from("hi"),
+                    JsValue::from(s),
+                    JsValue::from(1_i8),
+                    JsValue::from(2_i16),
+                    JsValue::from(42_i32),
+                    JsValue::from(4_i64),
+                    JsValue::from(5_i128),
+                    JsValue::from(6_isize),
+                    JsValue::from(7_u8),
+                    JsValue::from(8_u16),
+                    JsValue::from(9_u32),
+                    JsValue::from(10_u64),
+                    JsValue::from(11_u128),
+                    JsValue::from(12_usize),
+                    JsValue::from(1.5_f64),
+                ]
+            }
+
+            fn check_f32() -> JsValue {
+                JsValue::from(0.5_f32)
+            }
+
+            let _keep: fn(&str) -> [JsValue; 17] = check_from_impls;
+            let _keep_f32: fn() -> JsValue = check_f32;
         }
 
         #[test]

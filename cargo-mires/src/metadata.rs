@@ -8,8 +8,8 @@ use std::process::Command;
 use serde::Deserialize;
 
 use crate::cli::{
-    BuildCliOptions, DiscoverChunks, MessageFormat, OutputFormat, PanicMode, Profile, RuntimeMode,
-    TargetSelection,
+    normalize_reexport_crate, BuildCliOptions, DiscoverChunks, MessageFormat, OutputFormat,
+    PanicMode, Profile, RuntimeMode, TargetSelection,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 
@@ -79,6 +79,7 @@ pub struct ResolvedConfig {
     pub shared_chunk: Option<String>,
     pub discover_chunks: DiscoverChunks,
     pub cfgs: Vec<String>,
+    pub reexport: Vec<String>,
     pub message_format: MessageFormat,
 }
 
@@ -109,6 +110,8 @@ pub struct MiresMetadata {
     pub islands: Option<Vec<String>>,
     pub shared_chunk: Option<String>,
     pub discover_chunks: Option<String>,
+    #[serde(default)]
+    pub reexport: Vec<String>,
 }
 
 /// Flexible npm packaging specification in `[package.metadata.mires]`.
@@ -469,6 +472,7 @@ pub fn merge_config(
     )?;
 
     let chunks = collect_chunks(cli, meta)?;
+    let reexport = collect_reexports(cli, meta)?;
     let has_chunking = !chunks.is_empty();
 
     let format = cli.format.or(meta_format).unwrap_or(OutputFormat::Esm);
@@ -543,6 +547,7 @@ pub fn merge_config(
         shared_chunk,
         discover_chunks,
         cfgs: cli.cfgs.clone(),
+        reexport,
         message_format: cli.message_format.unwrap_or(MessageFormat::Human),
     })
 }
@@ -694,6 +699,31 @@ fn upsert_chunk(chunks: &mut Vec<ChunkRequest>, req: ChunkRequest) {
     } else {
         chunks.push(req);
     }
+}
+
+fn collect_reexports(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for raw in &meta.reexport {
+        let normalized = normalize_reexport_crate(raw).ok_or_else(|| {
+            MiresError::Config(format!(
+                "invalid `[package.metadata.mires].reexport` crate name `{raw}`"
+            ))
+        })?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    for raw in &cli.reexport {
+        let normalized = normalize_reexport_crate(raw).ok_or_else(|| {
+            MiresError::Cli(format!(
+                "invalid value `{raw}` for `--reexport` (expected a valid Rust crate name)"
+            ))
+        })?;
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -925,6 +955,7 @@ mod tests {
         assert_eq!(cfg.panic, PanicMode::Abort);
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/target/mires"));
         assert_eq!(cfg.shim_module, "./shim.mjs");
+        assert!(cfg.reexport.is_empty());
     }
 
     #[test]
@@ -943,6 +974,7 @@ mod tests {
             islands: None,
             shared_chunk: None,
             discover_chunks: Some("off".to_owned()),
+            reexport: vec!["shared-models".to_owned(), "ui_kit".to_owned()],
         };
 
         // Metadata beats defaults
@@ -965,8 +997,12 @@ mod tests {
         assert_eq!(cfg.shim_module, "./runtime/rt.mjs");
         assert_eq!(cfg.panic, PanicMode::Unwind);
         assert_eq!(cfg.discover_chunks, DiscoverChunks::Off);
+        assert_eq!(
+            cfg.reexport,
+            vec!["shared_models".to_owned(), "ui_kit".to_owned()]
+        );
 
-        // CLI beats metadata
+        // CLI beats metadata (and merges + deduplicates reexports after `-` -> `_` normalization)
         let cli_override = BuildCliOptions {
             format: Some(OutputFormat::Esm),
             runtime: Some(RuntimeMode::None),
@@ -982,6 +1018,11 @@ mod tests {
             shared_chunk: Some("common".to_owned()),
             message_format: Some(MessageFormat::Json),
             cfgs: vec!["topcoat_client".to_owned()],
+            reexport: vec![
+                "shared_models".to_owned(),
+                "extra-api".to_owned(),
+                "extra_api".to_owned(),
+            ],
             ..Default::default()
         };
         let cfg2 = merge_config(
@@ -1006,6 +1047,14 @@ mod tests {
         assert_eq!(cfg2.shared_chunk.as_deref(), Some("common"));
         assert_eq!(cfg2.message_format, MessageFormat::Json);
         assert_eq!(cfg2.cfgs, vec!["topcoat_client".to_owned()]);
+        assert_eq!(
+            cfg2.reexport,
+            vec![
+                "shared_models".to_owned(),
+                "ui_kit".to_owned(),
+                "extra_api".to_owned(),
+            ]
+        );
     }
 
     #[test]
@@ -1147,7 +1196,8 @@ mod tests {
                             "runtime": "external",
                             "out-dir": "dist",
                             "shim-module": "./rt.mjs",
-                            "npm": true
+                            "npm": true,
+                            "reexport": ["shared-models", "ui_kit"]
                         }
                     }
                 }
@@ -1179,6 +1229,10 @@ mod tests {
         assert_eq!(ctx.config.shim_module, "./rt.mjs");
         assert!(ctx.config.npm);
         assert_eq!(ctx.config.npm_config, ResolvedNpmConfig::default());
+        assert_eq!(
+            ctx.config.reexport,
+            vec!["shared_models".to_owned(), "ui_kit".to_owned()]
+        );
     }
 
     #[test]
@@ -1404,6 +1458,18 @@ mod tests {
         assert!(merge_config(
             &BuildCliOptions::default(),
             &bad_profile,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .is_err());
+
+        let bad_reexport = MiresMetadata {
+            reexport: vec!["123bad".to_owned()],
+            ..Default::default()
+        };
+        assert!(merge_config(
+            &BuildCliOptions::default(),
+            &bad_reexport,
             Path::new("/ws"),
             Path::new("/ws/target"),
         )

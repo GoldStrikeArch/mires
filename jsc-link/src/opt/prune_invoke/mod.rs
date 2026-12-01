@@ -16,7 +16,7 @@ use crate::item::AllocatorProvider;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{CellId, Func, Op, OpKind, RAssertMessage, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
     BinaryOp, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, DropGlue, HostPayload,
     ItemId, UnaryOp, VtableEntry,
@@ -625,19 +625,8 @@ pub(crate) fn classify_op_throw<'a>(
                 },
             }
         }
-        OpKind::Assert { msg, .. } => {
-            if matches!(
-                msg,
-                RAssertMessage::Overflow {
-                    op: BinaryOp::Add
-                        | BinaryOp::Sub
-                        | BinaryOp::Mul
-                        | BinaryOp::Shl
-                        | BinaryOp::Shr,
-                    ..
-                }
-            ) || !has_unwinding_panic()
-            {
+        OpKind::Assert { .. } => {
+            if !has_unwinding_panic() {
                 OpThrow::CannotThrow
             } else {
                 OpThrow::DirectThrow(DirectThrowReason::UnwindingAssert)

@@ -1805,7 +1805,43 @@ impl<'a> JsCx<'a> {
                     return Ok(ptr::slot_buf(value));
                 }
             }
-            let reference = self.raw_to_ref(from, value);
+            // Casting a raw pointer to `*const ()` / `*mut ()` is not a dereference: a raw pointer
+            // to an indirect aggregate or array may be null (`0`), dangling (`4`/`8`, e.g. empty
+            // `Vec::as_mut_ptr()` passed into `NonNull::new_unchecked::precondition_check` under
+            // `-Cdebug-assertions=on`), or point to uninitialized/one-past-the-end storage. Keep
+            // the zero-cost `unwrap_rt_box` fast path for `&x as *const T as *const ()`, and route
+            // general raw pointers through `__rt.erase_indirect` / `__rt.erase_array`.
+            let reference = if self.soa_layout(from).is_none()
+                && table.unsized_tail(from).is_none()
+                && is_slot_pointee(table, from)
+                && table.is_indirect(from)
+            {
+                match unwrap_rt_box(unwrap_offset_cond(value)) {
+                    Ok((prefix, inner)) => sequenced_vec(prefix, inner),
+                    Err(raw) => {
+                        if let Some(TypeKind::Array { element, length }) = value::kind(table, from)
+                        {
+                            let mut args = vec![
+                                raw,
+                                jsast::num(*length as f64),
+                                jsast::num(size_of(table, *element).unwrap_or(0) as f64),
+                            ];
+                            if let Some(total) = size_of(table, from).filter(|&s| s > 1) {
+                                args.push(jsast::num(total as f64));
+                            }
+                            jsast::rt_call("erase_array", args)
+                        } else {
+                            let mut args = vec![raw];
+                            if let Some(size) = size_of(table, from).filter(|&s| s > 1) {
+                                args.push(jsast::num(size as f64));
+                            }
+                            jsast::rt_call("erase_indirect", args)
+                        }
+                    }
+                }
+            } else {
+                self.raw_to_ref(from, value)
+            };
             let reference = if table.unsized_tail(from).is_some()
                 || matches!(value::kind(table, from), Some(TypeKind::Dynamic { .. }))
             {
