@@ -2983,4 +2983,471 @@ mod unit {
         assert!(stats.escaped >= 1);
         assert!(func.verify(&tbl).is_ok());
     }
+
+    #[test]
+    fn invoke_scalarizes_non_unwind_nodes_and_escapes_unwind_crossing_nodes() {
+        let tbl = table();
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 86,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, I32],
+                result: I32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let normal = b.block();
+        let unwind = b.block();
+        let a = b.param(I32, NO_ORIGIN);
+        let c = b.param(I32, NO_ORIGIN);
+
+        // `local_pair` does NOT cross the unwind edge (only used before Invoke and in `normal`).
+        let local_pair = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![a, c],
+            },
+            PAIR,
+            NO_ORIGIN,
+        );
+        // `unwind_pair` IS read inside `unwind`, so it MUST escape across the unwind edge.
+        let unwind_pair = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![c, a],
+            },
+            PAIR,
+            NO_ORIGIN,
+        );
+        let call_res = b.invoke_op(
+            entry,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 0,
+                            local_hash: 999,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: StrId(0),
+                },
+                function: None,
+                args: vec![a],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            I32,
+            NO_ORIGIN,
+            (normal, Vec::new()),
+            (unwind, Vec::new()),
+        );
+        let f0 = b.op(
+            normal,
+            OpKind::Field {
+                base: local_pair,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let sum = b.op(
+            normal,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: f0,
+                r: call_res,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(normal, RTerm::Return(Some(sum)));
+
+        let uf0 = b.op(
+            unwind,
+            OpKind::Field {
+                base: unwind_pair,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(unwind, RTerm::Throw(Some(uf0)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-pea verify");
+        let stats = run(&mut func, &tbl);
+        assert_eq!(stats.objects, 2, "both pairs discovered: {stats:?}");
+        assert_eq!(
+            stats.scalarized, 1,
+            "local_pair must scalarize despite Invoke: {stats:?}"
+        );
+        assert_eq!(
+            stats.escaped, 1,
+            "unwind_pair crossing unwind edge must escape: {stats:?}"
+        );
+        func.verify(&tbl).expect("post-pea verify with Invoke");
+        assert!(
+            func.blocks[unwind].params.is_empty(),
+            "dead virtual node must not add block params to unwind block"
+        );
+    }
+
+    #[test]
+    fn whole_copy_struct_swap_scalarizes_and_preserves_semantics() {
+        let tbl = table();
+        let interns = crate::jir::Interns::default();
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 87,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![I32, I32],
+                result: I32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let x = b.param(I32, NO_ORIGIN);
+        let y = b.param(I32, NO_ORIGIN);
+        let p1 = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![x, y],
+            },
+            PAIR,
+            NO_ORIGIN,
+        );
+        let p2 = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: PAIR,
+                variant: 0,
+                active_field: None,
+                fields: vec![y, x],
+            },
+            PAIR,
+            NO_ORIGIN,
+        );
+        let r1 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(p1),
+                path: Vec::new(),
+                mutable: true,
+            },
+            REF,
+            NO_ORIGIN,
+        );
+        let r2 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(p2),
+                path: Vec::new(),
+                mutable: true,
+            },
+            REF,
+            NO_ORIGIN,
+        );
+        let tmp = b.op(entry, OpKind::Deref(r1), PAIR, NO_ORIGIN);
+        let v2 = b.op(entry, OpKind::Deref(r2), PAIR, NO_ORIGIN);
+        b.effect(entry, OpKind::StoreThrough { ptr: r1, v: v2 }, NO_ORIGIN);
+        b.effect(entry, OpKind::StoreThrough { ptr: r2, v: tmp }, NO_ORIGIN);
+        let a0 = b.op(
+            entry,
+            OpKind::Field {
+                base: p1,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let b0 = b.op(
+            entry,
+            OpKind::Field {
+                base: p2,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let diff = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: a0,
+                r: b0,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Return(Some(diff)));
+
+        let before = b.finish();
+        before.verify(&tbl).expect("pre-pea verify");
+        let mut after = before.clone();
+        let stats = run(&mut after, &tbl);
+        assert!(
+            stats.scalarized >= 2,
+            "swap pairs must scalarize: {stats:?}"
+        );
+        assert_eq!(stats.escaped, 0, "no pair should escape: {stats:?}");
+        after.verify(&tbl).expect("post-pea verify");
+        assert!(
+            !after
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.all_ops())
+                .any(|op| matches!(
+                    op.kind,
+                    OpKind::Aggregate { .. } | OpKind::StoreThrough { .. }
+                )),
+            "all aggregates and StoreThrough ops must vanish"
+        );
+        for (lv, rv) in [(10i32, 3i32), (-7, 42), (0, 0)] {
+            let args = vec![
+                (
+                    rcgjs_interp::Value::Int {
+                        value: i128::from(lv),
+                        bits: 32,
+                        signed: true,
+                    },
+                    None,
+                ),
+                (
+                    rcgjs_interp::Value::Int {
+                        value: i128::from(rv),
+                        bits: 32,
+                        signed: true,
+                    },
+                    None,
+                ),
+            ];
+            let verdict = crate::lower::ssa::check::compare_funcs(
+                &before,
+                &after,
+                &tbl,
+                &interns,
+                &BTreeMap::new(),
+                &args,
+                100,
+            );
+            assert!(
+                matches!(verdict, crate::lower::ssa::check::Verdict::Agree),
+                "swap verdict mismatch for ({lv}, {rv}): {verdict:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn depth_two_field_borrow_scalarizes_when_exclusive_and_escapes_when_shared() {
+        const OUTER: TypeId = TypeId(20);
+        const REF_I32: TypeId = TypeId(21);
+        let mut tbl = table();
+        let outer_field = FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: PAIR,
+            offset: 0,
+        };
+        tbl.insert(descriptor(
+            OUTER,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 88,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: StrId(0),
+                    fields: vec![outer_field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            js(OUTER, vec![outer_field], true),
+        ));
+        tbl.insert(descriptor(
+            REF_I32,
+            TypeKind::Reference {
+                pointee: I32,
+                mutable: true,
+            },
+            js(REF_I32, Vec::new(), false),
+        ));
+
+        let build = |also_read_inner: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 89 + u64::from(also_read_inner),
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![I32, I32],
+                    result: I32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let a = b.param(I32, NO_ORIGIN);
+            let c = b.param(I32, NO_ORIGIN);
+            let inner = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: PAIR,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![a, c],
+                },
+                PAIR,
+                NO_ORIGIN,
+            );
+            let outer = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: OUTER,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![inner],
+                },
+                OUTER,
+                NO_ORIGIN,
+            );
+            let r = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(outer),
+                    path: vec![
+                        Proj::Field { field: 0, ty: PAIR },
+                        Proj::Field { field: 1, ty: I32 },
+                    ],
+                    mutable: true,
+                },
+                REF_I32,
+                NO_ORIGIN,
+            );
+            b.effect(entry, OpKind::StoreThrough { ptr: r, v: a }, NO_ORIGIN);
+            let read_back = b.op(entry, OpKind::Deref(r), I32, NO_ORIGIN);
+            let out = if also_read_inner {
+                let old_inner_f1 = b.op(
+                    entry,
+                    OpKind::Field {
+                        base: inner,
+                        variant: None,
+                        field: 1,
+                    },
+                    I32,
+                    NO_ORIGIN,
+                );
+                b.op(
+                    entry,
+                    OpKind::Binary {
+                        op: BinaryOp::Add,
+                        l: read_back,
+                        r: old_inner_f1,
+                        ty: I32,
+                    },
+                    I32,
+                    NO_ORIGIN,
+                )
+            } else {
+                read_back
+            };
+            b.terminate(entry, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        // Exclusive inner: both inner and outer scalarize cleanly and match interpreter semantics.
+        let interns = crate::jir::Interns::default();
+        let before_ex = build(false);
+        let mut after_ex = before_ex.clone();
+        let stats_ex = run(&mut after_ex, &tbl);
+        assert_eq!(stats_ex.scalarized, 2, "{stats_ex:?}");
+        assert_eq!(stats_ex.escaped, 0, "{stats_ex:?}");
+        after_ex.verify(&tbl).expect("exclusive depth-2 verify");
+        let args = vec![
+            (
+                rcgjs_interp::Value::Int {
+                    value: 7,
+                    bits: 32,
+                    signed: true,
+                },
+                None,
+            ),
+            (
+                rcgjs_interp::Value::Int {
+                    value: 99,
+                    bits: 32,
+                    signed: true,
+                },
+                None,
+            ),
+        ];
+        assert!(matches!(
+            crate::lower::ssa::check::compare_funcs(
+                &before_ex,
+                &after_ex,
+                &tbl,
+                &interns,
+                &BTreeMap::new(),
+                &args,
+                100
+            ),
+            crate::lower::ssa::check::Verdict::Agree
+        ));
+
+        // Shared inner read after mutation through outer: MUST escape to preserve value semantics.
+        let mut after_sh = build(true);
+        let stats_sh = run(&mut after_sh, &tbl);
+        assert_eq!(stats_sh.scalarized, 0, "{stats_sh:?}");
+        assert_eq!(stats_sh.escaped, 2, "{stats_sh:?}");
+        after_sh.verify(&tbl).expect("shared depth-2 verify");
+    }
 }

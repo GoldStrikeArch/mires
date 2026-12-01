@@ -3,36 +3,169 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::jir::repr::{Carrier, CellId, Dominators, Func, OpKind, RBlockId, RTerm, Root, ValueId};
-use crate::jir::semantic::{CastKind, DropGlue, TypeId, UnaryOp};
-use crate::jir::types::{NominalForm, TypeKind};
+use crate::jir::repr::{
+    Carrier, CellId, Dominators, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId,
+};
+use crate::jir::semantic::{CallSemantic, Callee, CastKind, DropGlue, TypeId, UnaryOp};
+use crate::jir::types::{NominalForm, PinnedBoundary, TypeKind};
 use crate::jir::TypeTable;
 use crate::lower::fuse::{op_purity, Purity};
 
 use super::super::cfg::Cfg;
 use super::{substitute, CfgCache};
 
-/// Rewrites redundant same-block chained `OpKind::Copy(v1)` into `OpKind::Move(v1)`.
-///
-/// When `v1` is a non-primitive (`needs_clone`) value with total syntactic use count `1`, defined
-/// in the exact same basic block before `v2 = Copy(v1)`, and `v1` is already a uniquely-owned
-/// fresh value (`Copy(_)` or `Aggregate` whose `needs_clone` fields are themselves single-use,
-/// same-block, uniquely-owned fresh values, or `Move` of one), cloning `v1` again is redundant and
-/// can never create an observable alias.
+/// Whether a by-value Rust call result of type `ty` is guaranteed to be a freshly owned value with
+/// no interior references, raw pointers, unions, or transparent cloning wrappers (`UnsafeCell<T>`).
+fn is_fresh_owned_call_result_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let mut seen = BTreeSet::new();
+    is_fresh_owned_call_result_ty_inner(table, ty, 0, &mut seen)
+}
+
+fn is_fresh_owned_call_result_ty_inner(
+    table: &TypeTable,
+    ty: TypeId,
+    depth: usize,
+    seen: &mut BTreeSet<TypeId>,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(desc) = table.get(ty) else {
+        return false;
+    };
+    if !desc.layout.sized
+        || desc.meta.boundary != PinnedBoundary::None
+        || desc.js.crosses_transparent_union
+    {
+        return false;
+    }
+    if desc.layout.zst {
+        return true;
+    }
+    if let Some(inner) = desc.js.transparent {
+        // Reject transparent wrappers over cloning aggregates (`UnsafeCell<Aggregate>`, etc.);
+        // allow transparent scalar wrappers (`NonZeroU32`, `Wrapping<u32>`).
+        if desc.js.needs_clone {
+            return false;
+        }
+        return is_fresh_owned_call_result_ty_inner(table, inner.ty, depth + 1, seen);
+    }
+    if !seen.insert(ty) {
+        return false;
+    }
+    let ok = match &desc.kind {
+        TypeKind::Bool
+        | TypeKind::Char
+        | TypeKind::Integer { .. }
+        | TypeKind::Float { .. }
+        | TypeKind::Never
+        | TypeKind::FnDef { .. }
+        | TypeKind::FnPtr { .. } => true,
+        TypeKind::Pattern(base) => {
+            is_fresh_owned_call_result_ty_inner(table, *base, depth + 1, seen)
+        }
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .all(|&e| is_fresh_owned_call_result_ty_inner(table, e, depth + 1, seen)),
+        TypeKind::Array { element, .. } => {
+            is_fresh_owned_call_result_ty_inner(table, *element, depth + 1, seen)
+        }
+        TypeKind::Adt {
+            form: NominalForm::Struct | NominalForm::Enum,
+            variants,
+            ..
+        } => variants.iter().all(|v| {
+            v.fields
+                .iter()
+                .all(|f| is_fresh_owned_call_result_ty_inner(table, f.ty, depth + 1, seen))
+        }),
+        TypeKind::Reference { .. }
+        | TypeKind::RawPointer { .. }
+        | TypeKind::Adt {
+            form: NominalForm::Union | NominalForm::Opaque,
+            ..
+        }
+        | TypeKind::Closure { .. }
+        | TypeKind::Coroutine { .. }
+        | TypeKind::CoroutineClosure { .. }
+        | TypeKind::Opaque
+        | TypeKind::Foreign(_)
+        | TypeKind::Dynamic { .. }
+        | TypeKind::Slice(_)
+        | TypeKind::Str => false,
+    };
+    seen.remove(&ty);
+    ok
+}
+
+fn is_fresh_owned_call_kind(kind: &OpKind, res_ty: TypeId, table: &TypeTable) -> bool {
+    let OpKind::Call {
+        callee,
+        semantic,
+        host,
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    host.is_none()
+        && matches!(
+            callee,
+            Callee::Direct { .. } | Callee::Indirect { .. } | Callee::Virtual { .. }
+        )
+        && matches!(semantic, CallSemantic::Ordinary | CallSemantic::Standard(_))
+        && is_fresh_owned_call_result_ty(table, res_ty)
+}
+
+/// Rewrites redundant same-block chained `OpKind::Copy(v1)` into `OpKind::Move(v1)`, and forwards
+/// read-only / copy-only `Copy(src)` uses (both same-block and dominated cross-block when `src` is
+/// provably unmodified and unmoved between the `Copy` and every use).
 pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
     let n_values = func.values.len();
+    let n_blocks = func.blocks.len();
     let mut total_uses = vec![0usize; n_values];
+    let mut pred_count = vec![0usize; n_blocks];
     for block in &func.blocks {
         block.for_each_use(|v| {
             if let Some(slot) = total_uses.get_mut(v.0 as usize) {
                 *slot += 1;
             }
         });
+        for succ in block.term.successors() {
+            if let Some(slot) = pred_count.get_mut(succ.0 as usize) {
+                *slot += 1;
+            }
+        }
     }
 
     let mut changed = false;
     let mut fresh_owned = vec![false; n_values];
     let mut def_in_block: Vec<Option<usize>> = vec![None; n_values];
+    // Seed `RTerm::Invoke { op: Call(..), normal: (n_blk, _) }` results into `n_blk` when `n_blk`
+    // is a private non-entry continuation (`pred_count == 1`), so a single-use `Copy(call_res)` in
+    // the immediate normal continuation behaves identically to a same-block `Call`.
+    for (b_idx, block) in func.blocks.iter().enumerate() {
+        if let RTerm::Invoke {
+            op,
+            normal: (n_blk, _),
+            ..
+        } = &block.term
+        {
+            let nb = n_blk.0 as usize;
+            if nb != 0 && nb != b_idx && pred_count.get(nb).copied() == Some(1) {
+                if let Some(res) = op.result {
+                    let res_def = func.values[res];
+                    if res_def.carrier == Carrier::Baseline
+                        && is_fresh_owned_call_kind(&op.kind, res_def.ty, table)
+                    {
+                        def_in_block[res.0 as usize] = Some(nb);
+                        fresh_owned[res.0 as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+
     for (b_idx, block) in func.blocks.iter_mut().enumerate() {
         for op in &mut block.plain_ops {
             let Some(res) = op.result else {
@@ -105,20 +238,41 @@ pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool
                         fresh_owned[res.0 as usize] = true;
                     }
                 }
+                OpKind::Call { .. } if is_fresh_owned_call_kind(&op.kind, res_def.ty, table) => {
+                    fresh_owned[res.0 as usize] = true;
+                }
                 _ => {}
             }
         }
     }
 
-    // Second pass: read-only non-mutated same-block `Copy(src)` forwarding.
-    // When `res = Copy(src)` is only ever inspected inside the same block by `Discriminant(res)`
-    // and scalar/non-clone `Field(res)` reads before any `Effect` op can mutate `src` (and before
-    // `src` is moved), forward those reads directly to `src` so DCE deletes the redundant clone
-    // (`Object.assign({}, opt)`) without moving `src`.
-    for block in &mut func.blocks {
-        let len = block.plain_ops.len();
-        for i in 0..len {
-            let (res, src) = match (block.plain_ops[i].result, &block.plain_ops[i].kind) {
+    // Second pass: read-only & copy-forwarding non-mutated `Copy(src)` forwarding (same-block and
+    // dominated cross-block).
+    //
+    // Collect exact plain-op use locations per value; any use in a terminator or `Invoke::op` is
+    // excluded from `plain_uses` so `plain_uses[v].len() < total_uses[v]` immediately disqualifies
+    // `v`. Because Pass 2 only mutates `op.kind` in place, `(RBlockId, usize)` coordinates stay
+    // stable across all rewrites.
+    let mut plain_uses: Vec<Vec<(RBlockId, usize)>> = vec![Vec::new(); n_values];
+    for block in &func.blocks {
+        for (op_idx, op) in block.plain_ops.iter().enumerate() {
+            op.kind.for_each_use(|v| {
+                if let Some(list) = plain_uses.get_mut(v.0 as usize) {
+                    list.push((block.id, op_idx));
+                }
+            });
+        }
+    }
+
+    let mut lazy_cfg: Option<Cfg> = None;
+    for b_idx in 0..n_blocks {
+        let def_block = RBlockId(b_idx as u32);
+        let len = func.blocks[def_block].plain_ops.len();
+        for def_idx in 0..len {
+            let (res, src) = match (
+                func.blocks[def_block].plain_ops[def_idx].result,
+                &func.blocks[def_block].plain_ops[def_idx].kind,
+            ) {
                 (Some(res), OpKind::Copy(src)) => (res, *src),
                 _ => continue,
             };
@@ -132,64 +286,249 @@ pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool
                 continue;
             }
             let expected_uses = total_uses.get(res.0 as usize).copied().unwrap_or(0);
-            if expected_uses == 0 {
+            if expected_uses == 0 || plain_uses[res.0 as usize].len() != expected_uses {
                 continue;
             }
-            let mut local_safe_uses = 0usize;
-            let mut last_use_idx = i;
-            let mut unsafe_found = false;
-            for (offset, op) in block.plain_ops[i + 1..].iter().enumerate() {
-                let mut uses_res = false;
-                op.kind.for_each_use(|v| {
-                    if v == res {
-                        uses_res = true;
+
+            let Some(plan) = analyze_copy_forward(
+                func,
+                table,
+                def_block,
+                def_idx,
+                res,
+                src,
+                &total_uses,
+                &plain_uses,
+                &mut lazy_cfg,
+            ) else {
+                continue;
+            };
+
+            let direct_sites = plain_uses[res.0 as usize].clone();
+            for &(ub, ui) in &direct_sites {
+                let op = &mut func.blocks[ub].plain_ops[ui];
+                match &mut op.kind {
+                    OpKind::Discriminant(v) if *v == res => *v = src,
+                    OpKind::Field { base, .. } if *base == res => *base = src,
+                    OpKind::Copy(v) if *v == res => *v = src,
+                    OpKind::Move(v) if *v == res && plan.rewrite_move => {
+                        op.kind = OpKind::Copy(src);
                     }
-                });
-                if uses_res {
-                    let safe_read = match &op.kind {
-                        OpKind::Discriminant(v) if *v == res => true,
-                        OpKind::Field { base, .. } if *base == res => op
-                            .result
-                            .is_some_and(|r| !table.needs_clone(func.values[r].ty)),
-                        _ => false,
-                    };
-                    if !safe_read {
-                        unsafe_found = true;
-                        break;
-                    }
-                    local_safe_uses += 1;
-                    last_use_idx = i + 1 + offset;
-                    if local_safe_uses == expected_uses {
-                        break;
-                    }
-                }
-                if matches!(op.kind, OpKind::Move(v) if v == src) {
-                    unsafe_found = true;
-                    break;
-                }
-                if matches!(op_purity(&op.kind), Purity::Effect)
-                    && !matches!(op.kind, OpKind::Assert { .. })
-                {
-                    unsafe_found = true;
-                    break;
+                    _ => {}
                 }
             }
-            if !unsafe_found && local_safe_uses == expected_uses {
-                for op in &mut block.plain_ops[i + 1..=last_use_idx] {
-                    match &mut op.kind {
-                        OpKind::Discriminant(v) if *v == res => *v = src,
-                        OpKind::Field { base, .. } if *base == res => *base = src,
-                        _ => {}
-                    }
-                }
-                total_uses[res.0 as usize] = 0;
-                total_uses[src.0 as usize] =
-                    total_uses[src.0 as usize].saturating_add(local_safe_uses);
-                changed = true;
-            }
+            plain_uses[res.0 as usize].clear();
+            plain_uses[src.0 as usize].extend(direct_sites);
+            total_uses[res.0 as usize] = 0;
+            total_uses[src.0 as usize] = total_uses[src.0 as usize].saturating_add(expected_uses);
+            changed = true;
         }
     }
     changed
+}
+
+struct CopyForwardPlan {
+    rewrite_move: bool,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "copy forwarding analysis takes precomputed use tables and lazy CFG handle"
+)]
+fn analyze_copy_forward(
+    func: &Func,
+    table: &TypeTable,
+    def_block: RBlockId,
+    def_idx: usize,
+    res: ValueId,
+    src: ValueId,
+    total_uses: &[usize],
+    plain_uses: &[Vec<(RBlockId, usize)>],
+    lazy_cfg: &mut Option<Cfg>,
+) -> Option<CopyForwardPlan> {
+    let mut barrier_sites: Vec<(RBlockId, usize)> = Vec::new();
+    let mut derived_fields: Vec<ValueId> = Vec::new();
+    let mut seen_derived: BTreeSet<ValueId> = BTreeSet::new();
+    let mut move_site: Option<(RBlockId, usize)> = None;
+
+    for &(ub, ui) in &plain_uses[res.0 as usize] {
+        let op = &func.blocks[ub].plain_ops[ui];
+        match &op.kind {
+            OpKind::Discriminant(v) if *v == res => {
+                barrier_sites.push((ub, ui));
+            }
+            OpKind::Copy(v) if *v == res => {
+                barrier_sites.push((ub, ui));
+            }
+            OpKind::Move(v) if *v == res => {
+                if move_site.is_some() {
+                    return None;
+                }
+                move_site = Some((ub, ui));
+                barrier_sites.push((ub, ui));
+            }
+            OpKind::Field { base, .. } if *base == res => {
+                barrier_sites.push((ub, ui));
+                let r = op.result?;
+                if table.needs_clone(func.values[r].ty) && seen_derived.insert(r) {
+                    derived_fields.push(r);
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    // Keep `Move(res) -> Copy(src)` mutually exclusive with derived cloning `Field(res)` chains.
+    if move_site.is_some() && !derived_fields.is_empty() {
+        return None;
+    }
+
+    // Case 2B: any cloning `Field(res)` (and transitive cloning `Field`s) must be strictly
+    // read-only or `Copy`-only, and every use of those derived fields must also be barrier-free
+    // from `(def_block, def_idx)` so `src` cannot be mutated before a derived field is inspected.
+    let mut derived_idx = 0usize;
+    while derived_idx < derived_fields.len() {
+        let fv = derived_fields[derived_idx];
+        derived_idx += 1;
+        let expected = total_uses.get(fv.0 as usize).copied().unwrap_or(0);
+        if plain_uses[fv.0 as usize].len() != expected {
+            return None;
+        }
+        for &(ub, ui) in &plain_uses[fv.0 as usize] {
+            let op = &func.blocks[ub].plain_ops[ui];
+            match &op.kind {
+                OpKind::Discriminant(v) if *v == fv => {
+                    barrier_sites.push((ub, ui));
+                }
+                OpKind::Copy(v) if *v == fv => {
+                    barrier_sites.push((ub, ui));
+                }
+                OpKind::Field { base, .. } if *base == fv => {
+                    barrier_sites.push((ub, ui));
+                    let r = op.result?;
+                    if table.needs_clone(func.values[r].ty) && seen_derived.insert(r) {
+                        derived_fields.push(r);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    let is_barrier = |op: &Op| -> bool {
+        if matches!(op.kind, OpKind::Move(v) if v == src) {
+            return true;
+        }
+        matches!(op_purity(&op.kind), Purity::Effect)
+            && !matches!(
+                op.kind,
+                OpKind::Assert { .. }
+                    | OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    }
+            )
+    };
+
+    // Fast path: all sites are in `def_block` strictly after `def_idx`.
+    let all_same_block = barrier_sites.iter().all(|&(ub, _)| ub == def_block);
+    if all_same_block {
+        let mut max_ui = def_idx;
+        for &(_, ui) in &barrier_sites {
+            if ui <= def_idx {
+                return None;
+            }
+            max_ui = max_ui.max(ui);
+        }
+        if func.blocks[def_block].plain_ops[def_idx + 1..max_ui]
+            .iter()
+            .any(is_barrier)
+        {
+            return None;
+        }
+        return Some(CopyForwardPlan {
+            rewrite_move: move_site.is_some(),
+        });
+    }
+
+    // Cross-block path: verify dominance and exact backward CFG barrier freedom stopping at
+    // `(def_block, def_idx)`.
+    let cfg = lazy_cfg.get_or_insert_with(|| Cfg::of(func));
+    let doms = &cfg.doms;
+    if !doms.is_reachable(def_block) {
+        return None;
+    }
+
+    let n_blocks = func.blocks.len();
+    let mut reach_end = vec![false; n_blocks];
+    let mut reach_start = vec![false; n_blocks];
+    let mut worklist: Vec<RBlockId> = Vec::new();
+
+    for &(ub, ui) in &barrier_sites {
+        if !doms.is_reachable(ub) {
+            return None;
+        }
+        if ub == def_block {
+            if ui <= def_idx {
+                return None;
+            }
+            if func.blocks[def_block].plain_ops[def_idx + 1..ui]
+                .iter()
+                .any(is_barrier)
+            {
+                return None;
+            }
+        } else {
+            if !doms.dominates(def_block, ub) {
+                return None;
+            }
+            if func.blocks[ub].plain_ops[..ui].iter().any(is_barrier) {
+                return None;
+            }
+            if !reach_start[ub.0 as usize] {
+                reach_start[ub.0 as usize] = true;
+                worklist.push(ub);
+            }
+        }
+    }
+
+    while let Some(b) = worklist.pop() {
+        for pred in cfg.reachable_preds(b) {
+            let p_idx = pred.0 as usize;
+            if reach_end[p_idx] {
+                continue;
+            }
+            reach_end[p_idx] = true;
+            if pred == def_block {
+                if func.blocks[def_block]
+                    .all_ops()
+                    .skip(def_idx + 1)
+                    .any(is_barrier)
+                {
+                    return None;
+                }
+            } else {
+                if func.blocks[pred].all_ops().any(is_barrier) {
+                    return None;
+                }
+                if !reach_start[p_idx] {
+                    reach_start[p_idx] = true;
+                    worklist.push(pred);
+                }
+            }
+        }
+    }
+
+    // Never sink `Move(res) -> Copy(src)` into a loop nested below `def_block`.
+    if let Some((move_block, _)) = move_site {
+        if move_block != def_block && reach_end[move_block.0 as usize] {
+            return None;
+        }
+    }
+
+    Some(CopyForwardPlan {
+        rewrite_move: move_site.is_some(),
+    })
 }
 
 /// Deduplicates dominated `UnaryOp::PtrMetadata` reads of the same fat-pointer SSA value.

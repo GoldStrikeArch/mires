@@ -70,9 +70,6 @@ pub struct PeaStats {
 
 /// Scalarizes every non-escaping aggregate of `func`, in place.
 pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
-    if func.has_invoke() {
-        return PeaStats::default();
-    }
     let cfg = Cfg::of(func);
     let analysis = Analysis::of(func, table, &cfg);
     let objects = analysis.nodes.len() as u32;
@@ -159,6 +156,28 @@ fn extend_cell_proj(
     Some((steps, cur_ty))
 }
 
+fn record_cell_alias(
+    func: &Func,
+    table: &TypeTable,
+    res: Option<ValueId>,
+    target: (Vec<CellProjStep>, TypeId),
+    aliases: &mut BTreeMap<ValueId, (Vec<CellProjStep>, TypeId)>,
+    queue: &mut Vec<ValueId>,
+) -> bool {
+    let Some(res) = res else {
+        return true;
+    };
+    let res_def = func.values[res];
+    if res_def.carrier != Carrier::Baseline || table.pointee(res_def.ty) != Some(target.1) {
+        return false;
+    }
+    if let std::collections::btree_map::Entry::Vacant(slot) = aliases.entry(res) {
+        slot.insert(target);
+        queue.push(res);
+    }
+    true
+}
+
 /// Promotes `BorrowView { root: Root::Cell(c), path }` (empty path or pure `Downcast`/`Field`
 /// projections) whose only uses (including `Copy`/`Move` aliases and `[Proj::Deref, ...]`
 /// reborrows/projections) are `Deref`/`StoreThrough` into direct `CellLoad(c)` (+ `Field` chain)
@@ -167,8 +186,6 @@ fn extend_cell_proj(
 ///
 /// Dead `BorrowView` / alias ops are left unused for `dce` to sweep so `Func::verify` stays valid.
 pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
-    use std::collections::btree_map::Entry;
-
     enum CellRewrite {
         Load(CellId),
         ProjectedLoad {
@@ -257,19 +274,23 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                         break;
                     };
                     match &use_op.kind {
-                        OpKind::Copy(src) | OpKind::Move(src) if *src == ptr => {
-                            if let Some(res) = use_op.result {
-                                let res_def = func.values[res];
-                                if res_def.carrier != Carrier::Baseline
-                                    || table.pointee(res_def.ty) != Some(ptr_ty)
-                                {
-                                    ok = false;
-                                    break;
-                                }
-                                if let Entry::Vacant(slot) = aliases.entry(res) {
-                                    slot.insert((ptr_steps.clone(), ptr_ty));
-                                    queue.push(res);
-                                }
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind: CastKind::PtrToPtr | CastKind::Subtype,
+                            v: src,
+                            ..
+                        } if *src == ptr => {
+                            if !record_cell_alias(
+                                func,
+                                table,
+                                use_op.result,
+                                (ptr_steps.clone(), ptr_ty),
+                                &mut aliases,
+                                &mut queue,
+                            ) {
+                                ok = false;
+                                break;
                             }
                         }
                         OpKind::BorrowView {
@@ -281,7 +302,7 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                                 ok = false;
                                 break;
                             };
-                            let Some((next_steps, next_ty)) = (if rest.is_empty() {
+                            let Some(next) = (if rest.is_empty() {
                                 Some((ptr_steps.clone(), ptr_ty))
                             } else {
                                 extend_cell_proj(table, ptr_ty, &ptr_steps, rest)
@@ -289,18 +310,16 @@ pub(crate) fn promote_cell_borrows(func: &mut Func, table: &TypeTable) -> bool {
                                 ok = false;
                                 break;
                             };
-                            if let Some(res) = use_op.result {
-                                let res_def = func.values[res];
-                                if res_def.carrier != Carrier::Baseline
-                                    || table.pointee(res_def.ty) != Some(next_ty)
-                                {
-                                    ok = false;
-                                    break;
-                                }
-                                if let Entry::Vacant(slot) = aliases.entry(res) {
-                                    slot.insert((next_steps, next_ty));
-                                    queue.push(res);
-                                }
+                            if !record_cell_alias(
+                                func,
+                                table,
+                                use_op.result,
+                                next,
+                                &mut aliases,
+                                &mut queue,
+                            ) {
+                                ok = false;
+                                break;
                             }
                         }
                         OpKind::Deref(p) if *p == ptr => {
@@ -848,6 +867,9 @@ struct Analysis {
     view_of: BTreeMap<ValueId, View>,
     /// The node a node's field holds, for the fields that hold one.
     nested: BTreeMap<(NodeId, u32), NodeId>,
+    /// `(child, parent)` links where a `BorrowView` rooted at `parent` stepped through `nested`
+    /// into `child`; `child` and `parent` must agree on escape.
+    view_parent_links: Vec<(NodeId, NodeId)>,
     /// Nodes mutated via `SetField`/`SetDiscriminant` or `StoreThrough` through a tracked view.
     mutated_nodes: BTreeSet<NodeId>,
     escaped: BTreeSet<NodeId>,
@@ -903,6 +925,7 @@ impl Analysis {
             node_of: BTreeMap::new(),
             view_of: BTreeMap::new(),
             nested: BTreeMap::new(),
+            view_parent_links: Vec::new(),
             mutated_nodes: BTreeSet::new(),
             escaped: BTreeSet::new(),
         };
@@ -1037,39 +1060,69 @@ impl Analysis {
             }
         }
         loop {
-            let mut changed = false;
-            // Which node each node's field holds, which is what makes a `Field` read an alias.
-            for block in &func.blocks {
-                for op in block.all_ops() {
-                    let (Some(result), OpKind::Aggregate { fields, .. }) = (op.result, &op.kind)
-                    else {
-                        continue;
-                    };
-                    let Some(&parent) = self.node_of.get(&result) else {
-                        continue;
-                    };
-                    if self.nodes[parent].enum_info.is_some() {
-                        continue;
-                    }
-                    for (index, field) in fields.iter().enumerate() {
-                        if let Some(&child) = self.node_of.get(field) {
-                            changed |= self.nested.insert((parent, index as u32), child).is_none();
+            let mut outer_changed = false;
+            // Phase 1: discover non-BorrowView nodes and populate `self.nested` to a fixpoint so
+            // depth-2 `BorrowView` classification always sees complete nested parent->child edges.
+            loop {
+                let mut changed = false;
+                for block in &func.blocks {
+                    for op in &block.plain_ops {
+                        let (Some(result), OpKind::Aggregate { fields, .. }) =
+                            (op.result, &op.kind)
+                        else {
+                            continue;
+                        };
+                        let Some(&parent) = self.node_of.get(&result) else {
+                            continue;
+                        };
+                        if self.nodes[parent].enum_info.is_some() {
+                            continue;
+                        }
+                        for (index, field) in fields.iter().enumerate() {
+                            if let Some(&child) = self.node_of.get(field) {
+                                changed |=
+                                    self.nested.insert((parent, index as u32), child).is_none();
+                            }
                         }
                     }
                 }
+                for block in &func.blocks {
+                    for op in &block.plain_ops {
+                        if matches!(op.kind, OpKind::BorrowView { .. } | OpKind::Cast { .. }) {
+                            continue;
+                        }
+                        let Some(result) = op.result else {
+                            continue;
+                        };
+                        if self.node_of.contains_key(&result) || self.view_of.contains_key(&result)
+                        {
+                            continue;
+                        }
+                        changed |= self.discover_op(result, block.id, &op.kind, func, table);
+                    }
+                }
+                if !changed {
+                    break;
+                }
+                outer_changed = true;
             }
+            // Phase 2: discover `BorrowView` and pointer `Cast` views now that `self.nested` is
+            // settled for all currently discovered nodes.
             for block in &func.blocks {
-                for op in block.all_ops() {
+                for op in &block.plain_ops {
+                    if !matches!(op.kind, OpKind::BorrowView { .. } | OpKind::Cast { .. }) {
+                        continue;
+                    }
                     let Some(result) = op.result else {
                         continue;
                     };
                     if self.node_of.contains_key(&result) || self.view_of.contains_key(&result) {
                         continue;
                     }
-                    changed |= self.discover_op(result, block.id, &op.kind, func, table);
+                    outer_changed |= self.discover_op(result, block.id, &op.kind, func, table);
                 }
             }
-            if !changed {
+            if !outer_changed {
                 return;
             }
         }
@@ -1244,11 +1297,31 @@ impl Analysis {
                 }
             }
             // Reading through a view of the whole object is the object itself (or a snapshot
-            // node for a multi-variant enum so later `StoreThrough` writes do not alias).
+            // node for a multi-variant enum or non-cloning Copy aggregate so later whole-object
+            // `StoreThrough` writes do not alias the dereferenced snapshot).
             OpKind::Deref(pointer) => match self.view_of.get(pointer).copied() {
                 Some((node, None)) if self.nodes[node].shape == Shape::of(func, result) => {
                     if let Some(info) = self.nodes[node].enum_info.clone() {
                         self.add_enum_node(result, block, ty, info, None, Some(node));
+                    } else if !self.nodes[node]
+                        .fields
+                        .iter()
+                        .any(|f| table.needs_clone(f.ty))
+                        && func.blocks.iter().any(|blk| {
+                            blk.plain_ops.iter().any(|op| {
+                                matches!(op.kind, OpKind::StoreThrough { v, .. } if func.values[v].ty == ty)
+                            })
+                        })
+                    {
+                        let src = self.nodes[node].clone();
+                        self.add_node_with_deref(
+                            result,
+                            block,
+                            src.shape.ty,
+                            src.variant,
+                            src.fields.iter().map(|f| f.ty).collect(),
+                            Some(node),
+                        );
                     } else {
                         self.node_of.insert(result, node);
                     }
@@ -1256,27 +1329,42 @@ impl Analysis {
                 }
                 _ => false,
             },
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype,
+                v,
+                from,
+                to,
+            } => {
+                if let Some(&view) = self.view_of.get(v) {
+                    if table.pointee(*from).is_some() && table.pointee(*from) == table.pointee(*to)
+                    {
+                        self.view_of.insert(result, view);
+                        return true;
+                    }
+                }
+                false
+            }
             OpKind::BorrowView {
                 root: Root::Value(root),
                 path,
                 ..
             } => {
-                let view = if let Some(&node) = self.node_of.get(root) {
-                    match tracked_field(path, &self.nodes[node]) {
-                        Some(field) => (node, field),
+                let (view, parent_link) = if let Some(&node) = self.node_of.get(root) {
+                    match self.resolve_view_path(node, path) {
+                        Some(found) => found,
                         None => return false,
                     }
                 } else if let Some(&(node, field)) = self.view_of.get(root) {
                     match (field, path.split_first()) {
-                        // Through a view of the whole object, the path names the field.
+                        // Through a view of the whole object, the path names the field (depth 1 or 2).
                         (None, Some((Proj::Deref, rest))) => {
-                            match tracked_field(rest, &self.nodes[node]) {
-                                Some(field) => (node, field),
+                            match self.resolve_view_path(node, rest) {
+                                Some(found) => found,
                                 None => return false,
                             }
                         }
                         // A reborrow of a view of one field names the same field.
-                        (Some(_), Some((Proj::Deref, []))) => (node, field),
+                        (Some(_), Some((Proj::Deref, []))) => ((node, field), None),
                         _ => return false,
                     }
                 } else {
@@ -1288,11 +1376,75 @@ impl Analysis {
                 {
                     return false;
                 }
+                if let Some(parent) = parent_link {
+                    self.view_parent_links.push((view.0, parent));
+                }
                 self.view_of.insert(result, view);
                 true
             }
             _ => false,
         }
+    }
+
+    /// Resolves a `BorrowView` projection path rooted at `start_node`, supporting depth-0 (`[]`),
+    /// depth-1 (`[Field]` / `[Downcast, Field]`), and depth-2 paths stepping through a single
+    /// `self.nested` edge into a child node.
+    fn resolve_view_path(
+        &self,
+        start_node: NodeId,
+        path: &[Proj],
+    ) -> Option<(View, Option<NodeId>)> {
+        if let Some(field) = tracked_field(path, &self.nodes[start_node]) {
+            if let Some(f) = field {
+                if self.nodes[start_node].enum_info.is_none() {
+                    if let Some(&child) = self.nested.get(&(start_node, f)) {
+                        return Some(((child, None), Some(start_node)));
+                    }
+                }
+            }
+            return Some(((start_node, field), None));
+        }
+        let node = &self.nodes[start_node];
+        if node.enum_info.is_some() {
+            return None;
+        }
+        let (first_field, rest) = match path {
+            [Proj::Field { field, .. }, rest @ ..] if node.variant == 0 && !rest.is_empty() => {
+                (*field, rest)
+            }
+            [Proj::Downcast { variant: k }, Proj::Field { field, .. }, rest @ ..]
+                if *k == node.variant && !rest.is_empty() =>
+            {
+                (*field, rest)
+            }
+            _ => return None,
+        };
+        let &child = self.nested.get(&(start_node, first_field))?;
+        let child_field = tracked_field(rest, &self.nodes[child])?;
+        Some(((child, child_field), Some(start_node)))
+    }
+
+    fn add_node_with_deref(
+        &mut self,
+        value: ValueId,
+        block: RBlockId,
+        ty: TypeId,
+        variant: u32,
+        fields: Vec<TypeId>,
+        deref_from: Option<NodeId>,
+    ) {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            shape: Shape::baseline(ty),
+            variant,
+            fields: fields.into_iter().map(Shape::baseline).collect(),
+            enum_info: None,
+            def: value,
+            block,
+            copied_from: None,
+            deref_from,
+        });
+        self.node_of.insert(value, id);
     }
 
     fn add_node(
@@ -1352,7 +1504,7 @@ impl Analysis {
     fn decide(&mut self, func: &Func, table: &TypeTable, incoming: &[Vec<&[ValueId]>], cfg: &Cfg) {
         self.collect_mutated_nodes(func);
         let mut constraints = EscapeConstraints::default();
-        self.seed_op_and_term_escapes(func, table, &mut constraints);
+        self.seed_op_and_term_escapes(func, table, cfg, &mut constraints);
         self.unpin_merges_and_loops(func, table, cfg, &mut constraints);
         self.add_param_and_copy_implications(func, table, incoming, &mut constraints);
         let edges = constraints.build_edges();
@@ -1381,15 +1533,132 @@ impl Analysis {
         }
     }
 
+    /// Whether `child` is exclusively owned by `parent`'s defining `Aggregate` (with optional
+    /// `Move` chain) and has no direct reads/borrows outside `parent`. Required before allowing
+    /// in-place mutations on `child` through a depth-2 `BorrowView` rooted at `parent` so value
+    /// semantics (`rcgjs-interp`) and JS object semantics agree.
+    fn child_exclusively_owned_by_parent(
+        &self,
+        func: &Func,
+        child: NodeId,
+        parent: NodeId,
+    ) -> bool {
+        let mut nest_count = 0usize;
+        for (&(p, _), &c) in &self.nested {
+            if c == child {
+                if p != parent {
+                    return false;
+                }
+                nest_count += 1;
+            }
+        }
+        if nest_count != 1 {
+            return false;
+        }
+        let parent_def = self.nodes[parent].def;
+        for block in &func.blocks {
+            let mut bad = false;
+            block.term.for_each_use(|v| {
+                if self.node_of.get(&v) == Some(&child) {
+                    bad = true;
+                }
+            });
+            if bad {
+                return false;
+            }
+            for op in block.all_ops() {
+                let mut uses_child = 0usize;
+                op.kind.for_each_use(|v| {
+                    if self.node_of.get(&v) == Some(&child) {
+                        uses_child += 1;
+                    }
+                });
+                if uses_child == 0 {
+                    continue;
+                }
+                let allowed = match &op.kind {
+                    OpKind::Move(_) if uses_child == 1 => {
+                        op.result.and_then(|r| self.node_of.get(&r)) == Some(&child)
+                    }
+                    OpKind::Aggregate { .. } if uses_child == 1 => op.result == Some(parent_def),
+                    _ => false,
+                };
+                if !allowed {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn can_store_whole_value(
+        &self,
+        target_node: NodeId,
+        v: ValueId,
+        func: &Func,
+        table: &TypeTable,
+    ) -> bool {
+        if self.node_of.contains_key(&v) || self.view_of.contains_key(&v) {
+            return false;
+        }
+        let target = &self.nodes[target_node];
+        target.enum_info.is_none()
+            && target.shape == Shape::of(func, v)
+            && table.variants(target.shape.ty).len() <= 1
+            && !target.fields.iter().any(|f| table.needs_clone(f.ty))
+            && candidates::field_reads_resolve(
+                table,
+                target.shape.ty,
+                target.variant,
+                target.fields.len(),
+            )
+    }
+
     fn seed_op_and_term_escapes(
         &self,
         func: &Func,
         table: &TypeTable,
+        cfg: &Cfg,
         constraints: &mut EscapeConstraints,
     ) {
         for &(node, field) in self.view_of.values() {
             if let Some(field) = field {
                 constraints.unpinned.insert((node, field));
+            }
+        }
+        for &(child, parent) in &self.view_parent_links {
+            constraints.implications.push((child, parent));
+            constraints.implications.push((parent, child));
+            if self.mutated_nodes.contains(&child)
+                && !self.child_exclusively_owned_by_parent(func, child, parent)
+            {
+                constraints.seed_node(child);
+                constraints.seed_node(parent);
+            }
+        }
+        for node in &self.nodes {
+            if let Some(src) = node.deref_from {
+                constraints.unpin_all(src, self.arity(src));
+            }
+        }
+        if func.has_invoke() {
+            let all: BTreeSet<NodeId> = (0..self.nodes.len()).collect();
+            let bwd_live = backward_node_liveness(func, self, cfg, &all);
+            for &id in &cfg.doms.rpo {
+                if let RTerm::Invoke {
+                    unwind: (u_blk, u_args),
+                    ..
+                } = &func.blocks[id].term
+                {
+                    for &arg in u_args {
+                        self.seed(constraints, arg);
+                    }
+                    if let Some(live_at_unwind) = bwd_live.get(u_blk.0 as usize) {
+                        for &node in live_at_unwind {
+                            constraints.seed_node(node);
+                        }
+                    }
+                }
             }
         }
         for block in &func.blocks {
@@ -1410,9 +1679,7 @@ impl Analysis {
                 if let OpKind::StoreThrough { ptr, v } = &op.kind {
                     if let Some(&(target_node, None)) = self.view_of.get(ptr) {
                         if let Some(&src_node) = self.node_of.get(v) {
-                            if self.nodes[target_node].enum_info.is_some()
-                                && self.same_shape(target_node, src_node)
-                            {
+                            if self.same_shape(target_node, src_node) {
                                 if self.nodes[src_node]
                                     .fields
                                     .iter()
@@ -1421,10 +1688,14 @@ impl Analysis {
                                     constraints.seed_node(target_node);
                                     constraints.seed_node(src_node);
                                 } else {
+                                    constraints.unpin_all(target_node, self.arity(target_node));
+                                    constraints.unpin_all(src_node, self.arity(src_node));
                                     constraints.implications.push((target_node, src_node));
                                     constraints.implications.push((src_node, target_node));
                                 }
                             }
+                        } else if self.can_store_whole_value(target_node, *v, func, table) {
+                            constraints.unpin_all(target_node, self.arity(target_node));
                         }
                     }
                 }
@@ -1862,13 +2133,18 @@ impl Analysis {
                     single(*ptr, ok)
                 } else if let Some(&(target_node, None)) = self.view_of.get(ptr) {
                     if let Some(&src_node) = self.node_of.get(v) {
-                        if self.nodes[target_node].enum_info.is_some()
-                            && self.same_shape(target_node, src_node)
+                        if self.same_shape(target_node, src_node)
+                            && !self.nodes[src_node]
+                                .fields
+                                .iter()
+                                .any(|field| table.needs_clone(field.ty))
                         {
                             vec![*ptr, *v]
                         } else {
                             Vec::new()
                         }
+                    } else if self.can_store_whole_value(target_node, *v, func, table) {
+                        vec![*ptr]
                     } else {
                         Vec::new()
                     }
@@ -1906,6 +2182,15 @@ impl Analysis {
                         .collect(),
                 }
             }
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::Subtype,
+                v,
+                ..
+            } => single(
+                *v,
+                op.result
+                    .is_some_and(|result| self.view_of.contains_key(&result)),
+            ),
             // `[u8; N]` to `uN`: the bytes are consumed one at a time, so the array never exists.
             OpKind::Cast {
                 kind: CastKind::Transmute,
@@ -1973,6 +2258,7 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
         live_in: live_nodes(func, analysis, cfg),
         constants: BTreeMap::new(),
         materialized: BTreeMap::new(),
+        invoke_ops: BTreeMap::new(),
         params_added: 0,
     };
     rewriter.run()?;
@@ -1993,11 +2279,89 @@ fn rewrite(func: &Func, table: &TypeTable, analysis: &Analysis, cfg: &Cfg) -> Op
     Some((built, rewriter.params_added))
 }
 
-/// The live-node dataflow: which nodes have field values on entry to each block.
+/// Backward node liveness over `active` nodes: `live_in[b]` contains every `node ∈ active`
+/// defined outside `b` that is used (directly, via a tracked view, or via a nested parent) in `b`
+/// or in a block reachable from `b`.
+fn backward_node_liveness(
+    func: &Func,
+    analysis: &Analysis,
+    cfg: &Cfg,
+    active: &BTreeSet<NodeId>,
+) -> Vec<BTreeSet<NodeId>> {
+    let blocks = func.blocks.len();
+    let mut nested_children: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+    for (&(parent, _), &child) in &analysis.nested {
+        if active.contains(&child) {
+            nested_children.entry(parent).or_default().push(child);
+        }
+    }
+    let mut used: Vec<BTreeSet<NodeId>> = vec![BTreeSet::new(); blocks];
+    let mut defined: Vec<BTreeSet<NodeId>> = vec![BTreeSet::new(); blocks];
+    for &node in active {
+        let bi = analysis.nodes[node].block.0 as usize;
+        if bi < blocks {
+            defined[bi].insert(node);
+        }
+    }
+    for &id in &cfg.doms.rpo {
+        let bi = id.0 as usize;
+        let block = &func.blocks[id];
+        let mut record = |v: ValueId| {
+            if let Some(&n) = analysis.node_of.get(&v) {
+                if active.contains(&n) {
+                    used[bi].insert(n);
+                }
+            }
+            if let Some(&(n, _)) = analysis.view_of.get(&v) {
+                if active.contains(&n) {
+                    used[bi].insert(n);
+                }
+            }
+        };
+        for op in block.all_ops() {
+            op.kind.for_each_use(&mut record);
+        }
+        block.term.for_each_use(record);
+        // Close `used[bi]` under nested children so any parent use keeps its nested children live.
+        let mut work: Vec<NodeId> = used[bi].iter().copied().collect();
+        while let Some(parent) = work.pop() {
+            if let Some(children) = nested_children.get(&parent) {
+                for &child in children {
+                    if used[bi].insert(child) {
+                        work.push(child);
+                    }
+                }
+            }
+        }
+    }
+    let mut live_in: Vec<BTreeSet<NodeId>> = vec![BTreeSet::new(); blocks];
+    loop {
+        let mut changed = false;
+        for &id in cfg.doms.rpo.iter().rev() {
+            let bi = id.0 as usize;
+            let mut next = used[bi].clone();
+            for &succ in &cfg.doms.succs[bi] {
+                next.extend(live_in[succ.0 as usize].iter().copied());
+            }
+            for &def in &defined[bi] {
+                next.remove(&def);
+            }
+            if next != live_in[bi] {
+                live_in[bi] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            return live_in;
+        }
+    }
+}
+
+/// The live-node dataflow: which virtual nodes have field values on entry to each block.
 ///
-/// A forward *must* analysis (intersection over predecessors), which is exactly "created in a
-/// block that dominates this one". It is computed up front so the rewrite knows a loop header's
-/// parameter layout before the latch that feeds it is walked.
+/// Intersects forward dominance ("created in a block that dominates this one") with backward
+/// liveness ("reachable from this block to an actual use"), so dead virtual nodes never acquire
+/// superfluous merge/unwind block parameters.
 fn live_nodes(func: &Func, analysis: &Analysis, cfg: &Cfg) -> Vec<BTreeSet<NodeId>> {
     let blocks = func.blocks.len();
     let all: BTreeSet<NodeId> = (0..analysis.nodes.len())
@@ -2007,7 +2371,7 @@ fn live_nodes(func: &Func, analysis: &Analysis, cfg: &Cfg) -> Vec<BTreeSet<NodeI
     for node in &all {
         created[analysis.nodes[*node].block.0 as usize].insert(*node);
     }
-    let mut live_in: Vec<BTreeSet<NodeId>> = vec![all; blocks];
+    let mut live_in: Vec<BTreeSet<NodeId>> = vec![all.clone(); blocks];
     live_in[0] = BTreeSet::new();
     loop {
         let mut changed = false;
@@ -2035,9 +2399,14 @@ fn live_nodes(func: &Func, analysis: &Analysis, cfg: &Cfg) -> Vec<BTreeSet<NodeI
             }
         }
         if !changed {
-            return live_in;
+            break;
         }
     }
+    let bwd = backward_node_liveness(func, analysis, cfg, &all);
+    for (dom_set, bwd_set) in live_in.iter_mut().zip(&bwd) {
+        dom_set.retain(|node| bwd_set.contains(node));
+    }
+    live_in
 }
 
 struct Rewriter<'a> {
@@ -2063,6 +2432,9 @@ struct Rewriter<'a> {
     /// Per predecessor block, the real object built for a virtual node one of its edges passes
     /// into a real parameter — one `Aggregate` per block however many edges share it.
     materialized: BTreeMap<(RBlockId, NodeId), ValueId>,
+    /// Remapped protected ops for `RTerm::Invoke` blocks, prepared during the RPO op walk so
+    /// their result values are mapped before `normal` successors run.
+    invoke_ops: BTreeMap<RBlockId, Op>,
     params_added: u32,
 }
 
@@ -2300,6 +2672,27 @@ impl Rewriter<'_> {
                 None => self.builder.effect(id, kind, op.origin),
             }
         }
+        if let RTerm::Invoke { op, .. } = &self.old.blocks[id].term {
+            let mut kind = op.kind.clone();
+            self.remap(&mut kind)?;
+            let new_result = match op.result {
+                Some(old_res) => {
+                    let ty = self.old.values[old_res].ty;
+                    let new_res = self.builder.value(ty, op.origin);
+                    self.retain(old_res, new_res);
+                    Some(new_res)
+                }
+                None => None,
+            };
+            self.invoke_ops.insert(
+                id,
+                Op {
+                    result: new_result,
+                    origin: op.origin,
+                    kind,
+                },
+            );
+        }
         Some(())
     }
 
@@ -2526,16 +2919,37 @@ impl Rewriter<'_> {
                     *state.get_mut(&node)?.get_mut(field as usize)? = value;
                 }
                 Some((target_node, None)) => {
-                    let Some(src_node) = self.analysis.live_node(*v) else {
-                        return Some(false);
-                    };
-                    if self.analysis.nodes[target_node].enum_info.is_none()
-                        || !self.analysis.same_shape(target_node, src_node)
-                    {
+                    if let Some(src_node) = self.analysis.live_node(*v) {
+                        if !self.analysis.same_shape(target_node, src_node) {
+                            return Some(false);
+                        }
+                        let new_slots = state.get(&src_node)?.clone();
+                        *state.get_mut(&target_node)? = new_slots;
+                    } else if self.analysis.nodes[target_node].enum_info.is_none() {
+                        let base = self.value(*v)?;
+                        let downcast = self.analysis.nodes[target_node].downcast();
+                        let fields = self.analysis.nodes[target_node].fields.clone();
+                        let new_slots: Vec<FieldVal> = fields
+                            .iter()
+                            .enumerate()
+                            .map(|(field, shape)| {
+                                let read = self.builder.op(
+                                    id,
+                                    OpKind::Field {
+                                        base,
+                                        variant: downcast,
+                                        field: field as u32,
+                                    },
+                                    shape.ty,
+                                    op.origin,
+                                );
+                                FieldVal::Value(read)
+                            })
+                            .collect();
+                        *state.get_mut(&target_node)? = new_slots;
+                    } else {
                         return Some(false);
                     }
-                    let new_slots = state.get(&src_node)?.clone();
-                    *state.get_mut(&target_node)? = new_slots;
                 }
                 None => return Some(false),
             },
@@ -2735,7 +3149,16 @@ impl Rewriter<'_> {
                     .collect::<Option<_>>()?,
                 default: (default.0, self.edge(id, default.0, &default.1)?),
             },
-            RTerm::Invoke { .. } => return None,
+            RTerm::Invoke { normal, unwind, .. } => {
+                let op = self.invoke_ops.remove(&id)?;
+                let normal_args = self.edge(id, normal.0, &normal.1)?;
+                let unwind_args = self.edge(id, unwind.0, &unwind.1)?;
+                RTerm::Invoke {
+                    op: Box::new(op),
+                    normal: (normal.0, normal_args),
+                    unwind: (unwind.0, unwind_args),
+                }
+            }
             RTerm::Return(v) => RTerm::Return(match v {
                 Some(old) => Some(if let Some(new) = self.value(old) {
                     new

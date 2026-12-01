@@ -2003,6 +2003,826 @@ fn elide_redundant_copies_turns_fresh_chain_to_move_and_preserves_aliases() {
 }
 
 #[test]
+fn call_result_fresh_owned_elides_copy_and_rejects_aliased_types() {
+    use crate::jir::interns::BytesId;
+    use crate::jir::repr::Op;
+    use crate::jir::semantic::{CallSemantic, Callee, HostPayload};
+    use crate::jir::types::{FieldDescriptor, FieldKey, TransparentField, VariantDescriptor};
+    use crate::jir::CallerLocation;
+
+    const STRUCT: TypeId = TypeId(7);
+    const REF_I32: TypeId = TypeId(20);
+    const PTR_I32: TypeId = TypeId(21);
+    const STRUCT_WITH_REF: TypeId = TypeId(22);
+    const STRUCT_WITH_PTR: TypeId = TypeId(23);
+    const UNSAFE_CELL_STRUCT: TypeId = TypeId(24);
+    const UNION_STRUCT: TypeId = TypeId(25);
+
+    let mut tbl = signed_and_checked_table();
+    let make_desc = |id, kind, needs_clone, transparent, fields| TypeDescriptor {
+        id,
+        name: None,
+        kind,
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: needs_clone,
+            needs_clone,
+            crosses_transparent_union: false,
+            transparent,
+            peeled: transparent.map_or(id, |t: TransparentField| t.ty),
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields,
+        },
+    };
+    tbl.insert(make_desc(
+        REF_I32,
+        TypeKind::Reference {
+            pointee: I32,
+            mutable: false,
+        },
+        false,
+        None,
+        Vec::new(),
+    ));
+    tbl.insert(make_desc(
+        PTR_I32,
+        TypeKind::RawPointer {
+            pointee: I32,
+            mutable: true,
+        },
+        false,
+        None,
+        Vec::new(),
+    ));
+    let f_ref = FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: REF_I32,
+        offset: 0,
+    };
+    tbl.insert(make_desc(
+        STRUCT_WITH_REF,
+        TypeKind::Tuple(vec![REF_I32]),
+        true,
+        None,
+        vec![f_ref],
+    ));
+    let f_ptr = FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: PTR_I32,
+        offset: 0,
+    };
+    tbl.insert(make_desc(
+        STRUCT_WITH_PTR,
+        TypeKind::Tuple(vec![PTR_I32]),
+        true,
+        None,
+        vec![f_ptr],
+    ));
+    let f_inner = FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: STRUCT,
+        offset: 0,
+    };
+    tbl.insert(make_desc(
+        UNSAFE_CELL_STRUCT,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 240,
+            },
+            args: vec![STRUCT],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: StrId(0),
+                logical_discr: 0,
+                physical_tag: None,
+                fields: vec![f_inner.clone()],
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        true,
+        Some(TransparentField {
+            field: 0,
+            ty: STRUCT,
+        }),
+        vec![f_inner.clone()],
+    ));
+    tbl.insert(make_desc(
+        UNION_STRUCT,
+        TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 241,
+            },
+            args: Vec::new(),
+            form: NominalForm::Union,
+            variants: vec![VariantDescriptor {
+                name: StrId(0),
+                logical_discr: 0,
+                physical_tag: None,
+                fields: vec![f_inner.clone()],
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        true,
+        None,
+        vec![f_inner],
+    ));
+
+    let direct_callee = Callee::Direct {
+        item: ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 900,
+            },
+            instantiation: 0,
+        },
+        link_name: StrId(1),
+    };
+
+    let run_call_copy =
+        |ty: TypeId, callee: Callee, host: Option<HostPayload>, via_invoke: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: 242,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: ty,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let kind = OpKind::Call {
+                callee,
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host,
+            };
+            if via_invoke {
+                let normal = b.block();
+                let unwind = b.block();
+                let res = b.value(ty, NO_ORIGIN);
+                b.terminate(
+                    entry,
+                    RTerm::Invoke {
+                        op: Box::new(Op {
+                            result: Some(res),
+                            origin: NO_ORIGIN,
+                            kind,
+                        }),
+                        normal: (normal, Vec::new()),
+                        unwind: (unwind, Vec::new()),
+                    },
+                );
+                let c = b.op(normal, OpKind::Copy(res), ty, NO_ORIGIN);
+                b.terminate(normal, RTerm::Return(Some(c)));
+                b.terminate(unwind, RTerm::Throw(None));
+            } else {
+                let res = b.op(entry, kind, ty, NO_ORIGIN);
+                let c = b.op(entry, OpKind::Copy(res), ty, NO_ORIGIN);
+                b.terminate(entry, RTerm::Return(Some(c)));
+            }
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre-dce Func::verify");
+            let changed = super::run(&mut func, &tbl);
+            func.verify(&tbl).expect("post-dce Func::verify");
+            let copies = func
+                .blocks
+                .iter()
+                .flat_map(|blk| blk.all_ops())
+                .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+                .count();
+            (changed, copies)
+        };
+
+    // Positive: direct owned value Call (plain op and Invoke normal continuation) -> Move.
+    let (changed, copies) = run_call_copy(STRUCT, direct_callee.clone(), None, false);
+    assert!(changed && copies == 0, "owned Call result must elide Copy");
+    let (changed, copies) = run_call_copy(STRUCT, direct_callee.clone(), None, true);
+    assert!(
+        changed && copies == 0,
+        "owned Invoke Call result in private normal block must elide Copy"
+    );
+
+    // Negative: types containing references, raw pointers, UnsafeCell-shaped transparent clone
+    // wrappers, unions, Runtime callees, and Host calls MUST keep Copy.
+    for (label, ty, callee, host) in [
+        ("ref field", STRUCT_WITH_REF, direct_callee.clone(), None),
+        (
+            "raw ptr field",
+            STRUCT_WITH_PTR,
+            direct_callee.clone(),
+            None,
+        ),
+        (
+            "transparent needs_clone",
+            UNSAFE_CELL_STRUCT,
+            direct_callee.clone(),
+            None,
+        ),
+        ("union", UNION_STRUCT, direct_callee.clone(), None),
+        (
+            "runtime callee",
+            STRUCT,
+            Callee::Runtime {
+                member: StrId(2),
+                sysroot: true,
+            },
+            None,
+        ),
+        (
+            "host call",
+            STRUCT,
+            direct_callee,
+            Some(HostPayload::Block(BytesId(0))),
+        ),
+    ] {
+        let (_, copies) = run_call_copy(ty, callee, host, false);
+        assert_eq!(copies, 1, "{label} must NOT mark Call result fresh_owned");
+    }
+}
+
+#[test]
+fn cross_block_readonly_copy_forwarding_and_barrier_soundness() {
+    use crate::jir::semantic::{CallSemantic, Callee};
+    use crate::jir::types::{EnumRepr, FieldDescriptor, FieldKey, VariantDescriptor};
+    use crate::jir::CallerLocation;
+
+    const STRUCT: TypeId = TypeId(7);
+    const OUTER: TypeId = TypeId(30);
+    const ENUM_TY: TypeId = TypeId(31);
+
+    let mut tbl = signed_and_checked_table();
+    let f_inner = FieldDescriptor {
+        key: FieldKey::Index(0),
+        ty: STRUCT,
+        offset: 0,
+    };
+    tbl.insert(TypeDescriptor {
+        id: OUTER,
+        name: None,
+        kind: TypeKind::Tuple(vec![STRUCT]),
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: OUTER,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: vec![f_inner],
+        },
+    });
+    tbl.insert(TypeDescriptor {
+        id: ENUM_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 250,
+            },
+            args: Vec::new(),
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: StrId(1),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    fields: Vec::new(),
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+                VariantDescriptor {
+                    name: StrId(2),
+                    logical_discr: 1,
+                    physical_tag: None,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: I32,
+                        offset: 0,
+                    }],
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                },
+            ],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ENUM_TY,
+            unsized_tail: None,
+            enum_repr: Some(EnumRepr::Tag { fieldless: false }),
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let effect_call = OpKind::Call {
+        callee: Callee::Direct {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 901,
+                },
+                instantiation: 0,
+            },
+            link_name: StrId(9),
+        },
+        function: None,
+        args: Vec::new(),
+        track_caller: CallerLocation::None,
+        semantic: CallSemantic::Ordinary,
+        host: None,
+    };
+
+    // Positive A: Cross-block Switch inspection (`Discriminant` in entry, scalar `Field` in b1,
+    // `Copy` in b2) eliminates the outer `Copy(src)`, leaving 0 copies on b1 and 1 copy on b2.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 251,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![ENUM_TY],
+                result: ENUM_TY,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let b1 = b.block();
+        let b2 = b.block();
+        let src = b.param(ENUM_TY, NO_ORIGIN);
+        let c = b.op(entry, OpKind::Copy(src), ENUM_TY, NO_ORIGIN);
+        let d = b.op(entry, OpKind::Discriminant(c), I32, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: d,
+                scrut_ty: I32,
+                cases: vec![(1, b1, Vec::new())],
+                default: (b2, Vec::new()),
+            },
+        );
+        let f = b.op(
+            b1,
+            OpKind::Field {
+                base: c,
+                variant: Some(1),
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let out1 = b.op(
+            b1,
+            OpKind::Aggregate {
+                ty: ENUM_TY,
+                variant: 1,
+                active_field: None,
+                fields: vec![f],
+            },
+            ENUM_TY,
+            NO_ORIGIN,
+        );
+        b.terminate(b1, RTerm::Return(Some(out1)));
+        let c2 = b.op(b2, OpKind::Copy(c), ENUM_TY, NO_ORIGIN);
+        b.terminate(b2, RTerm::Return(Some(c2)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verify");
+        assert!(super::run(&mut func, &tbl));
+        func.verify(&tbl).expect("post-dce verify");
+        let entry_copies = func.blocks[entry]
+            .all_ops()
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        let total_copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            entry_copies, 0,
+            "entry Copy(src) must be forwarded and deleted"
+        );
+        assert_eq!(total_copies, 1, "only b2 should keep a single Copy(src)");
+    }
+
+    // Positive B (Case 2B): `outer_copy = Copy(src)` -> cross-block `inner = Field(outer_copy, 0)`
+    // -> `Copy(inner)` forwards `outer_copy` to `src` and deletes `outer_copy`.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 252,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![OUTER, I32],
+                result: STRUCT,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let b1 = b.block();
+        let b2 = b.block();
+        let src = b.param(OUTER, NO_ORIGIN);
+        let cond = b.param(I32, NO_ORIGIN);
+        let outer_copy = b.op(entry, OpKind::Copy(src), OUTER, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: I32,
+                cases: vec![(0, b1, Vec::new())],
+                default: (b2, Vec::new()),
+            },
+        );
+        let inner = b.op(
+            b1,
+            OpKind::Field {
+                base: outer_copy,
+                variant: None,
+                field: 0,
+            },
+            STRUCT,
+            NO_ORIGIN,
+        );
+        let inner_copy = b.op(b1, OpKind::Copy(inner), STRUCT, NO_ORIGIN);
+        b.terminate(b1, RTerm::Return(Some(inner_copy)));
+        let fallback = b.op(
+            b2,
+            OpKind::Aggregate {
+                ty: STRUCT,
+                variant: 0,
+                active_field: None,
+                fields: vec![cond],
+            },
+            STRUCT,
+            NO_ORIGIN,
+        );
+        b.terminate(b2, RTerm::Return(Some(fallback)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verify");
+        assert!(super::run(&mut func, &tbl));
+        func.verify(&tbl).expect("post-dce verify");
+        assert_eq!(
+            func.blocks[entry]
+                .all_ops()
+                .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+                .count(),
+            0,
+            "outer Copy must be eliminated via Case 2B derived field forwarding"
+        );
+        assert_eq!(
+            func.blocks[b1]
+                .all_ops()
+                .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+                .count(),
+            1,
+            "inner Copy must remain in b1"
+        );
+    }
+
+    // Positive C: `Move(res)` on one Switch arm sinks `Copy(src)` off entry onto that arm only.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 253,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![STRUCT, I32],
+                result: STRUCT,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let b1 = b.block();
+        let b2 = b.block();
+        let src = b.param(STRUCT, NO_ORIGIN);
+        let cond = b.param(I32, NO_ORIGIN);
+        let c = b.op(entry, OpKind::Copy(src), STRUCT, NO_ORIGIN);
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: cond,
+                scrut_ty: I32,
+                cases: vec![(1, b1, Vec::new())],
+                default: (b2, Vec::new()),
+            },
+        );
+        let m = b.op(b1, OpKind::Move(c), STRUCT, NO_ORIGIN);
+        b.terminate(b1, RTerm::Return(Some(m)));
+        let fresh = b.op(
+            b2,
+            OpKind::Aggregate {
+                ty: STRUCT,
+                variant: 0,
+                active_field: None,
+                fields: vec![cond],
+            },
+            STRUCT,
+            NO_ORIGIN,
+        );
+        b.terminate(b2, RTerm::Return(Some(fresh)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verify");
+        assert!(super::run(&mut func, &tbl));
+        func.verify(&tbl).expect("post-dce verify");
+        assert_eq!(
+            func.blocks[entry]
+                .all_ops()
+                .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+                .count(),
+            0,
+            "entry Copy must sink to b1"
+        );
+        assert_eq!(
+            func.blocks[b1]
+                .all_ops()
+                .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+                .count(),
+            1,
+            "b1 Move must become Copy(src)"
+        );
+    }
+
+    // Negative A: Intervening Effect between Copy and cross-block Field MUST keep Copy.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 254,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![STRUCT],
+                result: I32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let b1 = b.block();
+        let src = b.param(STRUCT, NO_ORIGIN);
+        let c = b.op(entry, OpKind::Copy(src), STRUCT, NO_ORIGIN);
+        b.effect(entry, effect_call.clone(), NO_ORIGIN);
+        b.terminate(entry, RTerm::Goto(b1, Vec::new()));
+        let f = b.op(
+            b1,
+            OpKind::Field {
+                base: c,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(b1, RTerm::Return(Some(f)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verify");
+        super::run(&mut func, &tbl);
+        func.verify(&tbl).expect("post-dce verify");
+        let copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            copies, 1,
+            "Effect barrier must block cross-block Copy forwarding"
+        );
+    }
+
+    // Negative B: Intervening Move(src) between Copy and cross-block Field MUST keep Copy.
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 255,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![STRUCT],
+                result: I32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let b1 = b.block();
+        let src = b.param(STRUCT, NO_ORIGIN);
+        let c = b.op(entry, OpKind::Copy(src), STRUCT, NO_ORIGIN);
+        let moved = b.op(entry, OpKind::Move(src), STRUCT, NO_ORIGIN);
+        let moved_f = b.op(
+            entry,
+            OpKind::Field {
+                base: moved,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Goto(b1, Vec::new()));
+        let f = b.op(
+            b1,
+            OpKind::Field {
+                base: c,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        let sum = b.op(
+            b1,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: moved_f,
+                r: f,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(b1, RTerm::Return(Some(sum)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verify");
+        super::run(&mut func, &tbl);
+        func.verify(&tbl).expect("post-dce verify");
+        let copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            copies, 1,
+            "Move(src) barrier must block cross-block Copy forwarding"
+        );
+    }
+
+    // Negative C (Loop-backedge Effect): `c = Copy(src)` before loop; loop reads `Field(c)` FIRST,
+    // THEN executes an `Effect` before jumping back to the loop header. On iteration 2 the `Effect`
+    // lies on a path from `Copy(src)` to `Field(c)`, so forwarding MUST be rejected!
+    {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 256,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![STRUCT, I32],
+                result: I32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let header = b.block();
+        let latch = b.block();
+        let exit = b.block();
+        let src = b.param(STRUCT, NO_ORIGIN);
+        let n = b.param(I32, NO_ORIGIN);
+        let c = b.op(entry, OpKind::Copy(src), STRUCT, NO_ORIGIN);
+        b.terminate(entry, RTerm::Goto(header, vec![n]));
+
+        let count = b.block_param(header, I32, NO_ORIGIN);
+        let read_c = b.op(
+            header,
+            OpKind::Field {
+                base: c,
+                variant: None,
+                field: 0,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: count,
+                scrut_ty: I32,
+                cases: vec![(0, exit, vec![read_c])],
+                default: (latch, Vec::new()),
+            },
+        );
+
+        b.effect(latch, effect_call, NO_ORIGIN);
+        let one = b.op(latch, constant(1), I32, NO_ORIGIN);
+        let next_count = b.op(
+            latch,
+            OpKind::Binary {
+                op: BinaryOp::Sub,
+                l: count,
+                r: one,
+                ty: I32,
+            },
+            I32,
+            NO_ORIGIN,
+        );
+        b.terminate(latch, RTerm::Goto(header, vec![next_count]));
+
+        let exit_val = b.block_param(exit, I32, NO_ORIGIN);
+        b.terminate(exit, RTerm::Return(Some(exit_val)));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre-dce verify");
+        super::run(&mut func, &tbl);
+        func.verify(&tbl).expect("post-dce verify");
+        let copies: usize = func
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.all_ops())
+            .filter(|op| matches!(op.kind, OpKind::Copy(_)))
+            .count();
+        assert_eq!(
+            copies, 1,
+            "loop-backedge Effect after read must block cross-block Copy forwarding"
+        );
+    }
+}
+
+#[test]
 fn const_ref_null_niche_deref_and_discriminant_fold() {
     use crate::jir::types::{EnumRepr, FieldDescriptor, FieldKey, PointerForm, VariantDescriptor};
 

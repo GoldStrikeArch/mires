@@ -790,18 +790,77 @@ fn try_lower_slice_sort(
         }
     };
     let is_indirect = input.table.is_indirect(*elem_ty);
-    let call = jsast::rt_call(
-        "slice_sort",
+    let body = if let Some(ctor) = int_typed_array_ctor(elem_desc).filter(|_| {
+        func.sig
+            .arguments
+            .get(1)
+            .is_some_and(|&cmp_ty| is_standard_partial_ord_lt(input, cmp_ty))
+    }) {
+        // Unboxed integer TypedArray fast path: `TypedArray.prototype.sort()` uses numerical
+        // ascending order in C++/Torque, which is 100% spec-identical to Rust `Ord::cmp` for all
+        // 8/16/32-bit signed and unsigned integer TypedArrays (no NaN / -0). Plain JS arrays or
+        // mismatched buffer views fall back cleanly to `__rt.slice_sort`.
+        let v_off = jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF);
+        let fast_cond = jsast::binary(
+            jsast::BinOp::And,
+            jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![jsast::id("_b")]),
+            jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::member(jsast::id("_b"), "constructor"),
+                jsast::id(ctor),
+            ),
+        );
+        let fast_sort = jsast::method_call(
+            jsast::method_call(
+                jsast::id("_b"),
+                "subarray",
+                vec![
+                    v_off.clone(),
+                    jsast::binary(jsast::BinOp::Add, v_off.clone(), jsast::id("_l")),
+                ],
+            ),
+            "sort",
+            Vec::new(),
+        );
+        let fallback = jsast::rt_call(
+            "slice_sort",
+            vec![
+                jsast::id("_b"),
+                v_off,
+                jsast::id("_l"),
+                jsast::id("_is_less"),
+                jsast::id(cmp_name),
+                jsast::boolean(is_indirect),
+            ],
+        );
         vec![
-            jsast::member(jsast::id("_v"), rcgjs_object::ptr::BUF),
-            jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF),
-            jsast::member(jsast::id("_v"), rcgjs_object::ptr::LEN),
-            jsast::id("_is_less"),
-            jsast::id(cmp_name),
-            jsast::boolean(is_indirect),
-        ],
-    );
-    let decl = jsast::function(input.name.as_str(), params, vec![jsast::expr_stmt(call)]);
+            jsast::let_("_l", jsast::member(jsast::id("_v"), rcgjs_object::ptr::LEN)),
+            jsast::if_(
+                jsast::binary(jsast::BinOp::Lt, jsast::id("_l"), jsast::num(2.0)),
+                vec![jsast::ret_void()],
+            ),
+            jsast::let_("_b", jsast::member(jsast::id("_v"), rcgjs_object::ptr::BUF)),
+            jsast::if_(
+                fast_cond,
+                vec![jsast::expr_stmt(fast_sort), jsast::ret_void()],
+            ),
+            jsast::expr_stmt(fallback),
+        ]
+    } else {
+        let call = jsast::rt_call(
+            "slice_sort",
+            vec![
+                jsast::member(jsast::id("_v"), rcgjs_object::ptr::BUF),
+                jsast::member(jsast::id("_v"), rcgjs_object::ptr::OFF),
+                jsast::member(jsast::id("_v"), rcgjs_object::ptr::LEN),
+                jsast::id("_is_less"),
+                jsast::id(cmp_name),
+                jsast::boolean(is_indirect),
+            ],
+        );
+        vec![jsast::expr_stmt(call)]
+    };
+    let decl = jsast::function(input.name.as_str(), params, body);
     finish(
         input,
         decl,
@@ -813,6 +872,88 @@ fn try_lower_slice_sort(
         std::collections::BTreeMap::new(),
     )
     .map(Some)
+}
+
+/// Returns the matching JavaScript integer TypedArray constructor for bare primitive 8/16/32-bit
+/// Rust integers (`i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `isize`, `usize`). Deliberately does NOT
+/// peel transparent newtypes (which may define custom `Ord`) and excludes floats (`-0`/`NaN`) and
+/// 64/128-bit BigInt integers.
+fn int_typed_array_ctor(desc: &rcgjs_object::jir::types::TypeDescriptor) -> Option<&'static str> {
+    use rcgjs_object::jir::types::TypeKind;
+    if desc.js.transparent.is_some() || desc.layout.zst || !desc.layout.sized {
+        return None;
+    }
+    match desc.kind {
+        TypeKind::Integer {
+            signed: false,
+            bits: 8,
+        } => Some("Uint8Array"),
+        TypeKind::Integer {
+            signed: true,
+            bits: 8,
+        } => Some("Int8Array"),
+        TypeKind::Integer {
+            signed: false,
+            bits: 16,
+        } => Some("Uint16Array"),
+        TypeKind::Integer {
+            signed: true,
+            bits: 16,
+        } => Some("Int16Array"),
+        TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        } => Some("Uint32Array"),
+        TypeKind::Integer {
+            signed: true,
+            bits: 32,
+        } => Some("Int32Array"),
+        _ => None,
+    }
+}
+
+/// Checks whether `cmp_arg_ty` (`&mut F` in `slice::sort::{stable,unstable}::sort<T, F>`) is a
+/// zero-sized `FnDef` resolving directly to `core::cmp::PartialOrd::lt` (or its primitive impl in
+/// `core::cmp::impls`), ruling out closures, function pointers, and custom comparators.
+fn is_standard_partial_ord_lt(
+    input: &LowerInput<'_>,
+    cmp_arg_ty: rcgjs_object::jir::semantic::TypeId,
+) -> bool {
+    use rcgjs_object::jir::types::TypeKind;
+    let Some(TypeKind::Reference {
+        pointee: fn_ty,
+        mutable: true,
+    }) = input.table.get(cmp_arg_ty).map(|d| &d.kind)
+    else {
+        return false;
+    };
+    let Some(f_desc) = input.table.get(*fn_ty) else {
+        return false;
+    };
+    if !f_desc.layout.zst {
+        return false;
+    }
+    let TypeKind::FnDef {
+        instance: Some(direct),
+        ..
+    } = &f_desc.kind
+    else {
+        return false;
+    };
+    if let Some(entry) = input.items.get(&direct.item) {
+        if !entry.is_core {
+            return false;
+        }
+    }
+    let Some(link_name) = input.interns.str(direct.link_name) else {
+        return false;
+    };
+    let stem = match link_name.rsplit_once("$h") {
+        Some((head, hex)) if hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()) => head,
+        _ => link_name,
+    };
+    stem == "core$cmp$PartialOrd$lt"
+        || (stem.starts_with("core$cmp$impls$") && stem.ends_with("$lt"))
 }
 
 /// A `static`: `let NAME = <value>`, boxed as `[value]` when the type is direct
@@ -939,12 +1080,14 @@ fn finish(
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
     let decl = if input.opts.applies(OptimizerPass::Sroa) {
+        let speed_priority = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
         crate::profile::time("finish.sroa", || {
-            rcgjs_object::sroa::optimize_jir_for(
+            rcgjs_object::sroa::optimize_jir_for_speed(
                 decl,
                 input.opts.optimizer,
                 input.opts.ecma_target,
                 input.opts.str_repr,
+                speed_priority,
             )
         })
     } else {
@@ -1049,4 +1192,514 @@ fn mentioned_names(body: &[Stmt]) -> HashSet<String> {
         });
     }
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    use rcgjs_object::jir::interns::{Interns, SigId};
+    use rcgjs_object::jir::origin::{CallerLocation, OriginId};
+    use rcgjs_object::jir::repr::{FuncBuilder, OpKind, RTerm};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, Body, CallSemantic, Callee, DefinitionId, DirectItemRef, ItemId, Signature,
+        StandardOperation, TypeId,
+    };
+    use rcgjs_object::jir::summary::ItemSummary;
+    use rcgjs_object::jir::types::{
+        FieldDescriptor, FieldKey, JsFacts, LayoutFacts, NominalForm, TransparentField,
+        TypeDescriptor, TypeKind, TypeMeta, VariantDescriptor,
+    };
+    use rcgjs_object::opts::Opts;
+
+    use crate::lower::js::host::{DropGlueIndex, ItemEntry, ItemIndex};
+    use crate::lower::js::unsize::VtableIndex;
+    use crate::lower::{CallRetargets, NestedClone};
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "constructs self-contained JIR fixtures covering positive and negative slice_sort cases"
+    )]
+    fn slice_sort_emits_typed_array_fast_path_for_primitive_ints_and_rejects_others() {
+        const UNIT: TypeId = TypeId(1);
+        const ELEM: TypeId = TypeId(2);
+        const SLICE: TypeId = TypeId(3);
+        const MUT_SLICE: TypeId = TypeId(4);
+        const CMP_FN: TypeId = TypeId(5);
+        const MUT_CMP_FN: TypeId = TypeId(6);
+        const INNER_I32: TypeId = TypeId(7);
+
+        let base_js = |id| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+
+        let run_case = |elem_desc: TypeDescriptor,
+                        cmp_kind: TypeKind,
+                        cmp_zst: bool,
+                        is_core: bool,
+                        cmp_item: ItemId,
+                        cmp_link: &str|
+         -> String {
+            let mut interns = Interns::new();
+            let cmp_str = interns.intern_str(cmp_link);
+            let sort_cmp_str = interns.intern_str("rcgjs_sort_cmp$h0123456789abcdef");
+
+            interns.intern_type(TypeDescriptor {
+                id: UNIT,
+                name: None,
+                kind: TypeKind::Tuple(Vec::new()),
+                layout: LayoutFacts {
+                    sized: true,
+                    zst: true,
+                    one_zst: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(UNIT),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: INNER_I32,
+                name: None,
+                kind: TypeKind::Integer {
+                    signed: true,
+                    bits: 32,
+                },
+                layout: LayoutFacts {
+                    sized: true,
+                    size: Some(4),
+                    align: Some(4),
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(INNER_I32),
+            });
+            interns.intern_type(elem_desc);
+            interns.intern_type(TypeDescriptor {
+                id: SLICE,
+                name: None,
+                kind: TypeKind::Slice(ELEM),
+                layout: LayoutFacts {
+                    sized: false,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(SLICE),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: MUT_SLICE,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: SLICE,
+                    mutable: true,
+                },
+                layout: LayoutFacts {
+                    sized: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(MUT_SLICE),
+            });
+            let fn_kind = match cmp_kind {
+                TypeKind::FnDef { def, sig, .. } => TypeKind::FnDef {
+                    def,
+                    sig,
+                    instance: Some(DirectItemRef {
+                        item: cmp_item,
+                        link_name: cmp_str,
+                    }),
+                },
+                other => other,
+            };
+            interns.intern_type(TypeDescriptor {
+                id: CMP_FN,
+                name: None,
+                kind: fn_kind,
+                layout: LayoutFacts {
+                    sized: true,
+                    zst: cmp_zst,
+                    one_zst: cmp_zst,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(CMP_FN),
+            });
+            interns.intern_type(TypeDescriptor {
+                id: MUT_CMP_FN,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: CMP_FN,
+                    mutable: true,
+                },
+                layout: LayoutFacts {
+                    sized: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_js(MUT_CMP_FN),
+            });
+
+            let sort_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            };
+            let sort_cmp_item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 2,
+                },
+                instantiation: 0,
+            };
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![MUT_SLICE, MUT_CMP_FN],
+                result: UNIT,
+            };
+            let mut b = FuncBuilder::new(sort_item, sig.clone());
+            let entry = FuncBuilder::ENTRY;
+            let _v = b.param(MUT_SLICE, OriginId(0));
+            let _f = b.param(MUT_CMP_FN, OriginId(0));
+            b.effect(
+                entry,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: sort_cmp_item,
+                        link_name: sort_cmp_str,
+                    },
+                    function: None,
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::SliceSortCmp),
+                    host: None,
+                },
+                OriginId(0),
+            );
+            b.terminate(entry, RTerm::Return(None));
+            let func = b.finish();
+
+            let mut items: ItemIndex = BTreeMap::new();
+            items.insert(
+                cmp_item,
+                ItemEntry {
+                    name: cmp_link.to_owned(),
+                    params: 2,
+                    abi_known: true,
+                    result: None,
+                    arguments: Vec::new(),
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            let name = JsName::new("test_sort".to_owned());
+            let summary = ItemSummary {
+                key: rcgjs_object::jir::summary::SemanticKey {
+                    link_name: name.as_str().to_owned(),
+                    item: Some(sort_item),
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: rcgjs_object::jir::summary::Availability::Available,
+                deps: Vec::new(),
+                abi: Some(sig.abi),
+                physical: None,
+                kind: rcgjs_object::object::ItemKind::Fn,
+                linkage: rcgjs_object::item::Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: rcgjs_object::object::BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: rcgjs_object::jir::summary::ItemClass::default(),
+            };
+            let body = Body {
+                item: sort_item,
+                signature: sig,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Standard(StandardOperation::SliceSort),
+            };
+            let opts = Opts::default();
+            let drop_glue = DropGlueIndex::default();
+            let vtables = VtableIndex::default();
+            let call_retargets = CallRetargets::default();
+            let input = LowerInput {
+                name: &name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: &drop_glue,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: true,
+                call_retargets: &call_retargets,
+                bigints: None,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+                heap: None,
+                nested_clone: NestedClone::default(),
+                fat_str: false,
+            };
+            let lowered = try_lower_slice_sort(&input, &func, None)
+                .expect("lowering succeeds")
+                .expect("slice_sort produces lowered item");
+            jsast::stmt_to_string(&lowered.decl)
+        };
+
+        let cmp_item = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 50,
+            },
+            instantiation: 0,
+        };
+        let fn_def = TypeKind::FnDef {
+            def: cmp_item.definition,
+            sig: SigId(0),
+            instance: None,
+        };
+        let int_desc = |signed, bits| TypeDescriptor {
+            id: ELEM,
+            name: None,
+            kind: TypeKind::Integer { signed, bits },
+            layout: LayoutFacts {
+                sized: true,
+                size: Some(u64::from(bits / 8)),
+                align: Some(u64::from(bits / 8)),
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_js(ELEM),
+        };
+
+        // Positive: all 8/16/32-bit signed and unsigned integer slices with core PartialOrd::lt.
+        for (signed, bits, ctor, link) in [
+            (
+                false,
+                8,
+                "Uint8Array",
+                "core$cmp$impls$_impl_1$lt$h0123456789abcdef",
+            ),
+            (
+                true,
+                8,
+                "Int8Array",
+                "core$cmp$impls$_impl_2$lt$h0123456789abcdef",
+            ),
+            (
+                false,
+                16,
+                "Uint16Array",
+                "core$cmp$impls$_impl_3$lt$h0123456789abcdef",
+            ),
+            (
+                true,
+                16,
+                "Int16Array",
+                "core$cmp$impls$_impl_4$lt$h0123456789abcdef",
+            ),
+            (
+                false,
+                32,
+                "Uint32Array",
+                "core$cmp$PartialOrd$lt$h0123456789abcdef",
+            ),
+            (
+                true,
+                32,
+                "Int32Array",
+                "core$cmp$impls$_impl_5$lt$h0123456789abcdef",
+            ),
+        ] {
+            let js = run_case(
+                int_desc(signed, bits),
+                fn_def.clone(),
+                true,
+                true,
+                cmp_item,
+                link,
+            );
+            assert!(
+                js.contains(&format!("constructor === {ctor}"))
+                    && js.contains("ArrayBuffer.isView(_b)")
+                    && js.contains(".subarray(_v.$o, _v.$o + _l).sort()")
+                    && js.contains("__rt.slice_sort("),
+                "expected {ctor} fast path with fallback, got:\n{js}"
+            );
+        }
+
+        // Negative 1: f64 must NOT emit Float64Array.sort (NaN / -0 semantics).
+        let f64_desc = TypeDescriptor {
+            id: ELEM,
+            name: None,
+            kind: TypeKind::Float { bits: 64 },
+            layout: LayoutFacts {
+                sized: true,
+                size: Some(8),
+                align: Some(8),
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_js(ELEM),
+        };
+        let js_f64 = run_case(
+            f64_desc,
+            fn_def.clone(),
+            true,
+            true,
+            cmp_item,
+            "core$cmp$PartialOrd$lt$h0123456789abcdef",
+        );
+        assert!(
+            !js_f64.contains("subarray"),
+            "f64 must stay on __rt.slice_sort:\n{js_f64}"
+        );
+
+        // Negative 2: u64 must NOT emit BigUint64Array fast path.
+        let js_u64 = run_case(
+            int_desc(false, 64),
+            fn_def.clone(),
+            true,
+            true,
+            cmp_item,
+            "core$cmp$PartialOrd$lt$h0123456789abcdef",
+        );
+        assert!(
+            !js_u64.contains("subarray"),
+            "u64 must stay on __rt.slice_sort:\n{js_u64}"
+        );
+
+        // Negative 3: transparent newtype over i32 (may have custom Ord) must NOT take fast path.
+        let rev_desc = TypeDescriptor {
+            id: ELEM,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 77,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: rcgjs_object::jir::interns::StrId(0),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: INNER_I32,
+                        offset: 0,
+                    }],
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                sized: true,
+                size: Some(4),
+                align: Some(4),
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: INNER_I32,
+                }),
+                peeled: INNER_I32,
+                ..base_js(ELEM)
+            },
+        };
+        let js_rev = run_case(
+            rev_desc,
+            fn_def.clone(),
+            true,
+            true,
+            cmp_item,
+            "core$cmp$PartialOrd$lt$h0123456789abcdef",
+        );
+        assert!(
+            !js_rev.contains("subarray"),
+            "transparent newtype must stay on __rt.slice_sort:\n{js_rev}"
+        );
+
+        // Negative 4: custom Closure comparator on i32 must NOT take fast path.
+        let closure_kind = TypeKind::Closure {
+            def: DefinitionId {
+                crate_id: 0,
+                local_hash: 88,
+            },
+            upvars: Vec::new(),
+            fn_pointer_shim: None,
+        };
+        let js_closure = run_case(
+            int_desc(true, 32),
+            closure_kind,
+            true,
+            false,
+            cmp_item,
+            "my_crate$closure$h0123456789abcdef",
+        );
+        assert!(
+            !js_closure.contains("subarray"),
+            "custom closure comparator must stay on __rt.slice_sort:\n{js_closure}"
+        );
+
+        // Negative 5: non-core FnDef or PartialOrd::gt must NOT take fast path.
+        let js_non_core = run_case(
+            int_desc(true, 32),
+            fn_def.clone(),
+            true,
+            false,
+            cmp_item,
+            "core$cmp$PartialOrd$lt$h0123456789abcdef",
+        );
+        assert!(
+            !js_non_core.contains("subarray"),
+            "non-core FnDef must stay on __rt.slice_sort:\n{js_non_core}"
+        );
+        let js_gt = run_case(
+            int_desc(true, 32),
+            fn_def,
+            true,
+            true,
+            cmp_item,
+            "core$cmp$impls$_impl_5$gt$h0123456789abcdef",
+        );
+        assert!(
+            !js_gt.contains("subarray"),
+            "PartialOrd::gt must stay on __rt.slice_sort:\n{js_gt}"
+        );
+    }
 }

@@ -41,6 +41,18 @@ pub fn analyze_jir_for(
     target: EcmaTarget,
     str_repr: StrRepr,
 ) -> Analysis {
+    analyze_jir_for_speed(decl, mode, target, str_repr, false)
+}
+
+/// Runs the finished-AST rewrite for a JIR-lowered declaration with explicit speed-priority loop
+/// allocation policy and reports whether the declaration changed.
+pub fn analyze_jir_for_speed(
+    decl: Stmt,
+    mode: OptimizerMode,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+    speed_priority: bool,
+) -> Analysis {
     if mode == OptimizerMode::Off {
         return Analysis {
             decl,
@@ -49,7 +61,7 @@ pub fn analyze_jir_for(
     }
 
     let original = decl.clone();
-    let decl = optimize_jir_for(decl, mode, target, str_repr);
+    let decl = optimize_jir_for_speed(decl, mode, target, str_repr, speed_priority);
     let changed = decl != original;
     Analysis { decl, changed }
 }
@@ -65,6 +77,23 @@ pub fn optimize_jir_for(
     mode: OptimizerMode,
     target: EcmaTarget,
     str_repr: StrRepr,
+) -> Stmt {
+    optimize_jir_for_speed(decl, mode, target, str_repr, false)
+}
+
+/// Runs the finished-AST rewrite for a JIR-lowered declaration with explicit speed-priority loop
+/// allocation policy.
+///
+/// When `speed_priority` is `true` (`release-speed`), any round that strictly lowers `in_loop`
+/// allocation count is accepted as long as compact size stays within `+512` bytes of the current
+/// best, so eliminating one hot-loop allocation still wins even while other loop allocations
+/// remain.
+pub fn optimize_jir_for_speed(
+    decl: Stmt,
+    mode: OptimizerMode,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+    speed_priority: bool,
 ) -> Stmt {
     if mode == OptimizerMode::Off {
         return decl;
@@ -100,12 +129,18 @@ pub fn optimize_jir_for(
         });
         let (best_decl, best_cost) = best.as_mut().expect("best initialized with start_cost");
         let next_cost = sroa_cost(&rewritten, target, str_repr);
-        if next_cost.compact < best_cost.compact
-            || (next_cost.in_loop == 0
-                && sc.in_loop > 0
-                && next_cost.compact <= sc.compact.saturating_add(256)
-                && best_cost.in_loop > 0)
-        {
+        let accepted = if speed_priority {
+            (next_cost.in_loop < best_cost.in_loop
+                && next_cost.compact <= best_cost.compact.saturating_add(512))
+                || (next_cost.in_loop <= best_cost.in_loop && next_cost.compact < best_cost.compact)
+        } else {
+            next_cost.compact < best_cost.compact
+                || (next_cost.in_loop == 0
+                    && sc.in_loop > 0
+                    && next_cost.compact <= sc.compact.saturating_add(256)
+                    && best_cost.in_loop > 0)
+        };
+        if accepted {
             *best_decl = rewritten.clone();
             *best_cost = next_cost;
         }
@@ -440,6 +475,7 @@ fn forward_stable_aliases_in_place(
     if facts.opaque || facts.aliases.is_empty() {
         return false;
     }
+    facts.shadowed.extend(collect_try_catch_opaque(body));
     let needs_field_shapes = facts
         .aliases
         .values()
@@ -512,7 +548,10 @@ fn forward_stable_aliases_in_place(
                     continue;
                 };
                 if !stable_roots.contains(&canonical.root)
-                    || !private_shapes.contains_key(&canonical.root)
+                    || !matches!(
+                        private_shapes.get(&canonical.root),
+                        Some(RawShape::Object(_))
+                    )
                     || !uses[&canonical.root]
                         .written
                         .iter()
@@ -710,9 +749,16 @@ impl Visit for AliasFacts {
                 self.shadowed.extend(params.iter().cloned());
                 self.visit_stmts(body);
             }
-            // A throw can expose a prefix of the assignments, and the catch binding can shadow
-            // an outer alias. The straight-line alias proof does not cover either obligation.
-            Stmt::Raw(_) | Stmt::TryCatch { .. } => self.opaque = true,
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                self.shadowed.insert(binding.clone());
+                self.visit_stmts(body);
+                self.visit_stmts(handler);
+            }
+            Stmt::Raw(_) => self.opaque = true,
             _ => walk_stmt(self, stmt),
         }
     }
@@ -791,9 +837,7 @@ impl VisitMut for AliasRewriter<'_> {
     }
 
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
-        if !matches!(stmt, Stmt::TryCatch { .. }) {
-            walk_stmt_mut(self, stmt);
-        }
+        walk_stmt_mut(self, stmt);
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
@@ -843,42 +887,95 @@ fn rewrite_alias_stmts_in_place(
     rewriter.changed
 }
 
+/// Maximum fixed array literal length eligible for JS-AST SROA (`[T; 1..=10]`).
+const MAX_ARRAY_LEN: usize = 10;
+
+/// Maximum fixed array length for copied array components (`x = y`).
+const MAX_EXTENDED_ARRAY_COPY_LEN: usize = 4;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AggregateKind {
+    Object,
+    Array,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RawShape {
+    Object(Vec<String>),
+    Array(usize),
+}
+
+impl RawShape {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Object(fields) => fields.is_empty(),
+            Self::Array(len) => *len == 0,
+        }
+    }
+}
+
 /// What one function-scoped local is used for, as far as splitting it is concerned.
 #[derive(Default)]
 struct LocalUse {
-    /// The field names of each whole-value assignment, in the order the literal writes them.
+    /// Whether this local has been used as an object aggregate or a fixed-length array aggregate.
+    /// Mixing the two marks the local opaque.
+    kind: Option<AggregateKind>,
+    /// The field names of each whole-value object assignment, in the order the literal writes them.
     written: Vec<Vec<String>>,
+    /// The lengths of each whole-value fixed-length array assignment.
+    written_array_lens: Vec<usize>,
     /// Other locals assigned to this local as a whole value. A connected group can be split
     /// together, turning the copy into one assignment per lane.
     copies: BTreeSet<String>,
     /// Other locals compared with this one by `__rt.ptr_eq`. Pointer identity is the scalar
     /// `buf`/`off`/`sc` tuple, so a connected record group can compare those lanes directly.
     pointer_eq: BTreeSet<String>,
-    /// Whether an object assignment reads the previous value of this local one field at a time.
+    /// Whether a literal assignment reads the previous value of this local one lane at a time.
     /// This is safe to split, but belongs to the bounded small-product extension rather than the
     /// historical same-literal rule.
     self_update: bool,
-    /// The field names read or written through the local.
+    /// The field names read or written through an object local.
     fields: BTreeSet<String>,
-    /// Whether a field of the local is assigned in place: `local.field = ...` or
-    /// `local.field op= ...`. Splitting turns a whole-local copy into one copy per lane, which
-    /// means the same as the JavaScript assignment only while the shared object is never
-    /// changed in place.
+    /// Constant integer indices read or written through an array local.
+    array_indices: BTreeSet<usize>,
+    /// Whether a field/element of the local is assigned in place: `local.field = ...`,
+    /// `local[k] = ...`, or compound assignments. Splitting turns a whole-local copy into one copy
+    /// per lane, which means the same as the JavaScript assignment only while the shared object is
+    /// never changed in place.
     stores_field: bool,
-    /// Whether the local is used in any way that is not one whole-value assignment or one field.
+    /// Whether the local is used in any way that is not one whole-value assignment or one lane.
     opaque: bool,
 }
 
-/// Splits a function's local aggregates into one local per field.
+impl LocalUse {
+    fn note_kind(&mut self, kind: AggregateKind) {
+        match self.kind {
+            None => self.kind = Some(kind),
+            Some(existing) if existing == kind => {}
+            Some(_) => self.opaque = true,
+        }
+    }
+}
+
+/// Extracts an exact constant integer array index in `0..MAX_ARRAY_LEN`.
+fn const_array_index(expr: &Expr) -> Option<usize> {
+    let Expr::Num(n) = expr else {
+        return None;
+    };
+    if !n.is_finite() || *n < 0.0 || n.fract() != 0.0 || *n >= MAX_ARRAY_LEN as f64 {
+        return None;
+    }
+    Some(*n as usize)
+}
+
+/// Splits a function's local aggregates into one local per field/element.
 ///
-/// A local qualifies when every assignment to it is one object literal statement, all of those
-/// literals write the same fields in the same order, and every other mention of it is one field of
-/// that set. Assigning the fields one after another in the literal's own order then evaluates the
-/// same expressions in the same order and leaves the same values readable under the same
-/// conditions, with no object built.
+/// A local qualifies when every assignment to it is one object or fixed-length array literal
+/// statement, all of those literals have a compatible shape, and every other mention of it is one
+/// field/constant-index of that shape. Assigning the lanes one after another in literal order then
+/// evaluates the same expressions in the same order and leaves the same values readable under the
+/// same conditions, with no object or array built.
 ///
-/// A literal that mentions the local it is assigned to is rejected: the object would read the
-/// previous value's fields, and separate assignments would already have overwritten some of them.
 /// Only locals declared directly in the function body are considered, so a split never moves a
 /// binding out of the block it belongs to.
 #[cfg(test)]
@@ -903,32 +1000,47 @@ fn split_locals_in_place(
     if uses.is_empty() {
         return false;
     }
-    for stmt in body.iter() {
-        collect_stmt(stmt, &mut uses);
-    }
+    collect_stmts(body, &mut uses);
 
     let shapes = split_shapes(&uses, allow_extended);
-    if shapes.values().all(Vec::is_empty) {
+    if shapes.values().all(RawShape::is_empty) {
         return false;
     }
     let mut allocated = identifiers(body);
-    let mut split: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for (local, fields) in shapes {
-        if fields.is_empty() {
+    let mut split: Split = BTreeMap::new();
+    for (local, shape) in shapes {
+        if shape.is_empty() {
             continue;
         }
-        let names = fields
-            .iter()
-            .map(|field| {
-                let mut candidate = format!("{local}${field}");
-                while allocated.contains(&candidate) {
-                    candidate.push('$');
-                }
-                allocated.insert(candidate.clone());
-                (field.clone(), candidate)
-            })
-            .collect();
-        split.insert(local, names);
+        match shape {
+            RawShape::Object(fields) => {
+                let names = fields
+                    .iter()
+                    .map(|field| {
+                        let mut candidate = format!("{local}${field}");
+                        while allocated.contains(&candidate) {
+                            candidate.push('$');
+                        }
+                        allocated.insert(candidate.clone());
+                        (field.clone(), candidate)
+                    })
+                    .collect();
+                split.insert(local, SplitShape::Object(names));
+            }
+            RawShape::Array(len) => {
+                let names = (0..len)
+                    .map(|idx| {
+                        let mut candidate = format!("{local}${idx}");
+                        while allocated.contains(&candidate) {
+                            candidate.push('$');
+                        }
+                        allocated.insert(candidate.clone());
+                        candidate
+                    })
+                    .collect();
+                split.insert(local, SplitShape::Array(names));
+            }
+        }
     }
     if split.is_empty() {
         return false;
@@ -947,24 +1059,27 @@ fn split_locals_in_place(
     true
 }
 
-/// The lane fields of every splittable local.
+/// The lane shapes of every splittable local.
 ///
 /// Whole-local copies and pointer equality connect records whose split must agree. A component
-/// is eligible only when all of its locals are otherwise field-only and at least one assignment
-/// constructs an object literal. Variant objects may omit payload fields: a missing property and
-/// an `undefined` lane are observationally equal under the field-only proof.
+/// is eligible only when all of its locals are otherwise lane-only and at least one assignment
+/// constructs an object or fixed-length array literal. Variant objects may omit payload fields: a
+/// missing property and an `undefined` lane are observationally equal under the field-only proof.
 ///
 /// A whole-local assignment `x = y` does not copy anything: it makes `x` a second name for the
-/// object `y` holds, and that is how the lowering spells a reference (`&mut S` is the object
+/// object/array `y` holds, and that is how the lowering spells a reference (`&mut S` is the object
 /// itself), so an in-place store through one name is visible through the other. The split
 /// turns that assignment into one copy per lane, which is the same thing only while the shared
-/// object is never changed in place. A component in which a local on either side of a copy also
-/// stores a field is therefore kept whole.
+/// aggregate is never changed in place. A component in which a local on either side of a copy also
+/// stores a field/element is therefore kept whole.
 fn split_shapes(
     uses: &BTreeMap<String, LocalUse>,
     allow_extended: bool,
-) -> BTreeMap<String, Vec<String>> {
-    if !uses.values().any(|u| !u.opaque && !u.written.is_empty()) {
+) -> BTreeMap<String, RawShape> {
+    if !uses
+        .values()
+        .any(|u| !u.opaque && (!u.written.is_empty() || !u.written_array_lens.is_empty()))
+    {
         return BTreeMap::new();
     }
     let aliased: BTreeSet<&String> = uses
@@ -1007,11 +1122,71 @@ fn split_shapes(
             }
         }
         if component.iter().any(|name| uses[name].opaque)
-            || !component.iter().any(|name| !uses[name].written.is_empty())
             || component
                 .iter()
                 .any(|name| uses[name].stores_field && aliased.contains(name))
         {
+            continue;
+        }
+        let has_object = component
+            .iter()
+            .any(|name| uses[name].kind == Some(AggregateKind::Object));
+        let has_array = component
+            .iter()
+            .any(|name| uses[name].kind == Some(AggregateKind::Array));
+        if has_object && has_array {
+            continue;
+        }
+        if has_array {
+            if component
+                .iter()
+                .any(|name| !uses[name].pointer_eq.is_empty())
+            {
+                continue;
+            }
+            let mut agreed_len: Option<usize> = None;
+            let mut mixed_len = false;
+            for name in &component {
+                for &len in &uses[name].written_array_lens {
+                    match agreed_len {
+                        None => agreed_len = Some(len),
+                        Some(prev) if prev == len => {}
+                        Some(_) => {
+                            mixed_len = true;
+                            break;
+                        }
+                    }
+                }
+                if mixed_len {
+                    break;
+                }
+            }
+            let Some(len) = agreed_len else {
+                continue;
+            };
+            if mixed_len || len == 0 || len > MAX_ARRAY_LEN {
+                continue;
+            }
+            if component
+                .iter()
+                .any(|name| uses[name].array_indices.iter().any(|&idx| idx >= len))
+            {
+                continue;
+            }
+            let historical = component.len() == 1
+                && uses[&component[0]].copies.is_empty()
+                && !uses[&component[0]].self_update;
+            let extended_ok =
+                allow_extended && (component.len() == 1 || len <= MAX_EXTENDED_ARRAY_COPY_LEN);
+            if !historical && !extended_ok {
+                continue;
+            }
+            for name in component {
+                out.insert(name, RawShape::Array(len));
+            }
+            continue;
+        }
+        if !component.iter().any(|name| !uses[name].written.is_empty()) {
             continue;
         }
         let mut fields = BTreeSet::new();
@@ -1035,7 +1210,7 @@ fn split_shapes(
             continue;
         }
         for name in component {
-            out.insert(name, fields.clone());
+            out.insert(name, RawShape::Object(fields.clone()));
         }
     }
     out
@@ -1141,15 +1316,334 @@ fn identifiers(body: &[Stmt]) -> BTreeSet<String> {
     names
 }
 
+/// Identifies locals that must stay opaque because of `Stmt::TryCatch` exception boundaries:
+/// - any catch parameter binding (shadows outer locals of the same name),
+/// - any local mentioned inside a `catch` handler (or redeclared inside `try`/`catch`),
+/// - any local written inside a `try` body that may be read after the `TryCatch` (including
+///   subsequent iterations of an enclosing loop, or fallthrough cases of an enclosing switch).
+///
+/// Locals whose entire lifetime is strictly before, strictly after, read-only across, or strictly
+/// inside one non-looping `try` body are left unflagged and remain eligible for scalarization and
+/// alias forwarding.
+fn collect_try_catch_opaque(stmts: &[Stmt]) -> BTreeSet<String> {
+    if !stmts_contain_try_catch(stmts) {
+        return BTreeSet::new();
+    }
+    let mut opaque = BTreeSet::new();
+    let mut after = BTreeSet::new();
+    walk_try_catch_block(stmts, &mut after, &mut opaque);
+    opaque
+}
+
+fn stmts_contain_try_catch(stmts: &[Stmt]) -> bool {
+    struct Finder(bool);
+    impl Visit for Finder {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.0 {
+                return;
+            }
+            if matches!(stmt, Stmt::TryCatch { .. }) {
+                self.0 = true;
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.0 {
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut finder = Finder(false);
+    finder.visit_stmts(stmts);
+    finder.0
+}
+
+fn collect_expr_reads(expr: &Expr, out: &mut BTreeSet<String>) {
+    struct Reader<'a>(&'a mut BTreeSet<String>);
+    impl Visit for Reader<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(name) => {
+                    self.0.insert(name.clone());
+                }
+                Expr::Assign(target, value) => {
+                    if !matches!(target.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(target);
+                    }
+                    self.visit_expr(value);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    Reader(out).visit_expr(expr);
+}
+
+fn collect_stmt_reads(stmt: &Stmt, out: &mut BTreeSet<String>) {
+    struct Reader<'a>(&'a mut BTreeSet<String>);
+    impl Visit for Reader<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::TryCatch {
+                    body,
+                    binding,
+                    handler,
+                } => {
+                    self.visit_stmts(body);
+                    let mut handler_reads = BTreeSet::new();
+                    Reader(&mut handler_reads).visit_stmts(handler);
+                    handler_reads.remove(binding);
+                    self.0.extend(handler_reads);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(name) => {
+                    self.0.insert(name.clone());
+                }
+                Expr::Assign(target, value) => {
+                    if !matches!(target.as_ref(), Expr::Ident(_)) {
+                        self.visit_expr(target);
+                    }
+                    self.visit_expr(value);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    Reader(out).visit_stmt(stmt);
+}
+
+fn collect_stmts_reads(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        collect_stmt_reads(stmt, out);
+    }
+}
+
+fn target_root_ident(mut target: &Expr) -> Option<&str> {
+    loop {
+        match target {
+            Expr::Ident(name) => return Some(name),
+            Expr::Member(obj, _) | Expr::Index(obj, _) => target = obj,
+            _ => return None,
+        }
+    }
+}
+
+fn collect_writes_in_stmts(stmts: &[Stmt]) -> BTreeSet<String> {
+    struct Writer(BTreeSet<String>);
+    impl Visit for Writer {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(name, Some(init)) => {
+                    self.0.insert(name.clone());
+                    self.visit_expr(init);
+                }
+                Stmt::Lets(decls) => {
+                    for (name, init) in decls {
+                        if let Some(init) = init {
+                            self.0.insert(name.clone());
+                            self.visit_expr(init);
+                        }
+                    }
+                }
+                Stmt::Const(name, init) => {
+                    self.0.insert(name.clone());
+                    self.visit_expr(init);
+                }
+                _ => walk_stmt(self, stmt),
+            }
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Assign(target, _) | Expr::CompoundAssign(_, target, _) => {
+                    if let Some(root) = target_root_ident(target) {
+                        self.0.insert(root.to_owned());
+                    }
+                    walk_expr(self, expr);
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut writer = Writer(BTreeSet::new());
+    writer.visit_stmts(stmts);
+    writer.0
+}
+
+fn collect_all_idents_and_bindings(stmts: &[Stmt], out: &mut BTreeSet<String>) {
+    for stmt in stmts {
+        jsast::visit_idents(stmt, &mut |ident| {
+            out.insert(ident.to_owned());
+        });
+        jsast::visit_bindings(stmt, &mut |binding| {
+            out.insert(binding.to_owned());
+        });
+    }
+}
+
+fn walk_try_catch_expr(expr: &Expr, after: &BTreeSet<String>, opaque: &mut BTreeSet<String>) {
+    struct ArrowWalker<'a> {
+        after: &'a BTreeSet<String>,
+        opaque: &'a mut BTreeSet<String>,
+    }
+    impl Visit for ArrowWalker<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Arrow(_, ArrowBody::Block(body)) = expr {
+                let mut arrow_after = self.after.clone();
+                collect_stmts_reads(body, &mut arrow_after);
+                walk_try_catch_block(body, &mut arrow_after, self.opaque);
+                return;
+            }
+            walk_expr(self, expr);
+        }
+    }
+    ArrowWalker { after, opaque }.visit_expr(expr);
+}
+
+fn walk_try_catch_block(
+    stmts: &[Stmt],
+    after: &mut BTreeSet<String>,
+    opaque: &mut BTreeSet<String>,
+) {
+    for stmt in stmts.iter().rev() {
+        match stmt {
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                opaque.insert(binding.clone());
+                collect_all_idents_and_bindings(handler, opaque);
+                for inner in body {
+                    jsast::visit_bindings(inner, &mut |b| {
+                        opaque.insert(b.to_owned());
+                    });
+                }
+                let written_in_try = collect_writes_in_stmts(body);
+                for name in &written_in_try {
+                    if after.contains(name) {
+                        opaque.insert(name.clone());
+                    }
+                }
+                let mut handler_after = after.clone();
+                walk_try_catch_block(handler, &mut handler_after, opaque);
+                let mut body_after = after.clone();
+                let mut handler_reads = BTreeSet::new();
+                collect_stmts_reads(handler, &mut handler_reads);
+                handler_reads.remove(binding);
+                body_after.extend(handler_reads.iter().cloned());
+                walk_try_catch_block(body, &mut body_after, opaque);
+                after.extend(body_after);
+                after.extend(handler_reads);
+            }
+            Stmt::If(test, then_branch, else_branch) => {
+                let mut then_after = after.clone();
+                walk_try_catch_block(then_branch, &mut then_after, opaque);
+                let mut else_after = after.clone();
+                if let Some(else_branch) = else_branch {
+                    walk_try_catch_block(else_branch, &mut else_after, opaque);
+                }
+                walk_try_catch_expr(test, after, opaque);
+                after.extend(then_after);
+                after.extend(else_after);
+                collect_expr_reads(test, after);
+            }
+            Stmt::Switch(disc, cases) => {
+                let mut case_after = after.clone();
+                for case in cases.iter().rev() {
+                    walk_try_catch_block(&case.body, &mut case_after, opaque);
+                    for test in &case.tests {
+                        walk_try_catch_expr(test, &case_after, opaque);
+                        collect_expr_reads(test, &mut case_after);
+                    }
+                }
+                walk_try_catch_expr(disc, &case_after, opaque);
+                collect_expr_reads(disc, &mut case_after);
+                *after = case_after;
+            }
+            Stmt::LoopForever(_, body) => {
+                let mut loop_after = after.clone();
+                collect_stmts_reads(body, &mut loop_after);
+                walk_try_catch_block(body, &mut loop_after, opaque);
+                *after = loop_after;
+            }
+            Stmt::While(test, body) => {
+                let mut loop_after = after.clone();
+                collect_expr_reads(test, &mut loop_after);
+                collect_stmts_reads(body, &mut loop_after);
+                walk_try_catch_block(body, &mut loop_after, opaque);
+                walk_try_catch_expr(test, &loop_after, opaque);
+                *after = loop_after;
+            }
+            Stmt::Labeled(_, inner) => {
+                walk_try_catch_block(std::slice::from_ref(inner.as_ref()), after, opaque);
+            }
+            Stmt::Block(inner) => {
+                walk_try_catch_block(inner, after, opaque);
+            }
+            Stmt::FunctionDecl { body, .. } => {
+                let mut fn_after = after.clone();
+                collect_stmts_reads(body, &mut fn_after);
+                walk_try_catch_block(body, &mut fn_after, opaque);
+                collect_stmt_reads(stmt, after);
+            }
+            Stmt::ExprStmt(expr) | Stmt::Throw(expr) | Stmt::Const(_, expr) => {
+                walk_try_catch_expr(expr, after, opaque);
+                collect_stmt_reads(stmt, after);
+            }
+            Stmt::Let(_, Some(expr)) | Stmt::Return(Some(expr)) => {
+                walk_try_catch_expr(expr, after, opaque);
+                collect_stmt_reads(stmt, after);
+            }
+            Stmt::Lets(decls) => {
+                for (_, init) in decls {
+                    if let Some(expr) = init {
+                        walk_try_catch_expr(expr, after, opaque);
+                    }
+                }
+                collect_stmt_reads(stmt, after);
+            }
+            Stmt::Let(_, None)
+            | Stmt::Return(None)
+            | Stmt::Continue(_)
+            | Stmt::Break(_)
+            | Stmt::Import { .. }
+            | Stmt::Comment(_)
+            | Stmt::Raw(_)
+            | Stmt::Loc(_) => {}
+        }
+    }
+}
+
 struct UseCollector<'a>(&'a mut BTreeMap<String, LocalUse>);
 
 impl Visit for UseCollector<'_> {
     fn visit_stmt(&mut self, stmt: &Stmt) {
         // Verbatim JavaScript may name anything, so nothing in this function can be split.
-        if matches!(stmt, Stmt::Raw(_) | Stmt::TryCatch { .. }) {
+        if matches!(stmt, Stmt::Raw(_)) {
             for use_ in self.0.values_mut() {
                 use_.opaque = true;
             }
+            return;
+        }
+        if let Stmt::TryCatch {
+            body,
+            binding,
+            handler,
+        } = stmt
+        {
+            if let Some(use_) = self.0.get_mut(binding) {
+                use_.opaque = true;
+            }
+            self.visit_stmts(body);
+            self.visit_stmts(handler);
             return;
         }
         walk_stmt(self, stmt);
@@ -1162,21 +1656,36 @@ impl Visit for UseCollector<'_> {
                     use_.opaque = true;
                 }
             }
-            // One named field of the local, which a split turns into one local of its own.
+            // One named field of an object local, which a split turns into one local of its own.
             Expr::Member(obj, key) => {
                 if let Expr::Ident(name) = obj.as_ref() {
                     if let Some(use_) = self.0.get_mut(name) {
+                        use_.note_kind(AggregateKind::Object);
                         use_.fields.insert(key.clone());
                         return;
                     }
                 }
                 self.visit_expr(obj);
             }
+            // One constant integer element of a fixed-length array local.
+            Expr::Index(obj, idx) => {
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if let Some(use_) = self.0.get_mut(name) {
+                        if let Some(k) = const_array_index(idx) {
+                            use_.note_kind(AggregateKind::Array);
+                            use_.array_indices.insert(k);
+                            return;
+                        }
+                    }
+                }
+                walk_expr(self, expr);
+            }
             Expr::Call(callee, args) if pointer_eq_args(callee, args).is_some() => {
                 let (left, right) = pointer_eq_args(callee, args).expect("matched above");
                 if self.0.contains_key(left) && self.0.contains_key(right) {
                     for (name, peer) in [(left, right), (right, left)] {
                         let use_ = self.0.get_mut(name).expect("checked above");
+                        use_.note_kind(AggregateKind::Object);
                         use_.fields.extend(
                             [crate::ptr::BUF, crate::ptr::OFF, crate::ptr::SCALE]
                                 .into_iter()
@@ -1221,32 +1730,35 @@ impl Visit for UseCollector<'_> {
     }
 }
 
-fn collect_stmt(stmt: &Stmt, uses: &mut BTreeMap<String, LocalUse>) {
-    UseCollector(uses).visit_stmt(stmt);
-}
-
 fn collect_stmts(stmts: &[Stmt], uses: &mut BTreeMap<String, LocalUse>) {
     UseCollector(uses).visit_stmts(stmts);
+    for name in collect_try_catch_opaque(stmts) {
+        if let Some(use_) = uses.get_mut(&name) {
+            use_.opaque = true;
+        }
+    }
 }
 
 fn collect_expr(expr: &Expr, uses: &mut BTreeMap<String, LocalUse>) {
     UseCollector(uses).visit_expr(expr);
 }
 
-/// Records that `target`, the left-hand side of an assignment, changes one field of a local in
-/// place. A store into a field's own object (`local.field.inner = ...`) is not one: every lane
-/// copy of `local.field` still names that object.
+/// Records that `target`, the left-hand side of an assignment, changes one field/element of a
+/// local in place. A store into a field's own object (`local.field.inner = ...` or
+/// `local[0][1] = ...`) is not one: every lane copy still names that inner object.
 fn note_field_store(target: &Expr, uses: &mut BTreeMap<String, LocalUse>) {
-    if let Expr::Member(object, _) = target {
-        if let Expr::Ident(name) = object.as_ref() {
-            if let Some(use_) = uses.get_mut(name) {
-                use_.stores_field = true;
-            }
+    let object = match target {
+        Expr::Member(object, _) | Expr::Index(object, _) => object.as_ref(),
+        _ => return,
+    };
+    if let Expr::Ident(name) = object {
+        if let Some(use_) = uses.get_mut(name) {
+            use_.stores_field = true;
         }
     }
 }
 
-/// Records an object construction or whole-local copy that a split can rewrite.
+/// Records an object/array construction or whole-local copy that a split can rewrite.
 fn collect_whole_assignment(
     target: &Expr,
     value: &Expr,
@@ -1262,6 +1774,7 @@ fn collect_whole_assignment(
         Expr::Object(entries) => {
             let mentions_self = entries.iter().any(|(_, value)| mentions(value, name));
             let use_ = uses.get_mut(name).expect("checked above");
+            use_.note_kind(AggregateKind::Object);
             if mentions_self
                 && !entries
                     .iter()
@@ -1275,6 +1788,30 @@ fn collect_whole_assignment(
             }
             for (_, value) in entries {
                 collect_expr(value, uses);
+            }
+            true
+        }
+        Expr::Array(elems)
+            if !elems.is_empty()
+                && elems.len() <= MAX_ARRAY_LEN
+                && !elems.iter().any(|elem| matches!(elem, Expr::Spread(_))) =>
+        {
+            let mentions_self = elems.iter().any(|elem| mentions(elem, name));
+            let use_ = uses.get_mut(name).expect("checked above");
+            use_.note_kind(AggregateKind::Array);
+            if mentions_self
+                && !elems
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, elem)| reads_only_own_index(elem, name, idx))
+            {
+                use_.opaque = true;
+            } else {
+                use_.self_update |= mentions_self;
+                use_.written_array_lens.push(elems.len());
+            }
+            for elem in elems {
+                collect_expr(elem, uses);
             }
             true
         }
@@ -1334,6 +1871,47 @@ fn reads_only_own_field(expr: &Expr, name: &str, field: &str) -> bool {
     c.ok
 }
 
+/// Whether every read of `name` in `expr` is `name[index]` for this assignment's own `index`.
+fn reads_only_own_index(expr: &Expr, name: &str, index: usize) -> bool {
+    struct Check<'a> {
+        name: &'a str,
+        index: usize,
+        ok: bool,
+    }
+    impl Visit for Check<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if !self.ok {
+                return;
+            }
+            match expr {
+                Expr::Ident(candidate) => {
+                    if candidate == self.name {
+                        self.ok = false;
+                    }
+                }
+                Expr::Index(object, key) if matches!(object.as_ref(), Expr::Ident(candidate) if candidate == self.name) => {
+                    if const_array_index(key) != Some(self.index) {
+                        self.ok = false;
+                    }
+                }
+                Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Arrow(..) | Expr::Raw(_) => {
+                    if mentions(expr, self.name) {
+                        self.ok = false;
+                    }
+                }
+                _ => walk_expr(self, expr),
+            }
+        }
+    }
+    let mut c = Check {
+        name,
+        index,
+        ok: true,
+    };
+    c.visit_expr(expr);
+    c.ok
+}
+
 /// The two local operands of a runtime pointer equality call.
 fn pointer_eq_args<'a>(callee: &'a Expr, args: &'a [Expr]) -> Option<(&'a str, &'a str)> {
     let Expr::Member(object, method) = callee else {
@@ -1350,28 +1928,65 @@ fn pointer_eq_args<'a>(callee: &'a Expr, args: &'a [Expr]) -> Option<(&'a str, &
 
 /// Whether `expr` mentions `name` at all.
 fn mentions(expr: &Expr, name: &str) -> bool {
-    let mut uses = BTreeMap::from([(name.to_owned(), LocalUse::default())]);
-    collect_expr(expr, &mut uses);
-    let use_ = &uses[name];
-    use_.opaque || !use_.fields.is_empty()
+    struct Finder<'a> {
+        name: &'a str,
+        found: bool,
+    }
+    impl Visit for Finder<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.found {
+                return;
+            }
+            if let Expr::Ident(candidate) = expr {
+                if candidate == self.name {
+                    self.found = true;
+                }
+                return;
+            }
+            walk_expr(self, expr);
+        }
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.found {
+                return;
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+    let mut finder = Finder { name, found: false };
+    finder.visit_expr(expr);
+    finder.found
 }
 
-type Split = BTreeMap<String, Vec<(String, String)>>;
+enum SplitShape {
+    Object(Vec<(String, String)>),
+    Array(Vec<String>),
+}
+
+impl SplitShape {
+    fn scalar_decls(&self) -> Vec<(String, Option<Expr>)> {
+        match self {
+            Self::Object(fields) => fields
+                .iter()
+                .map(|(_, scalar)| (scalar.clone(), None))
+                .collect(),
+            Self::Array(scalars) => scalars
+                .iter()
+                .map(|scalar| (scalar.clone(), None))
+                .collect(),
+        }
+    }
+}
+
+type Split = BTreeMap<String, SplitShape>;
 
 struct SplitApplier<'a>(&'a Split);
 
 impl VisitMut for SplitApplier<'_> {
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
         match stmt {
-            Stmt::TryCatch { .. } => {}
             Stmt::Let(name, _) => {
-                if let Some(fields) = self.0.get(name) {
-                    *stmt = Stmt::Lets(
-                        fields
-                            .iter()
-                            .map(|(_, scalar)| (scalar.clone(), None))
-                            .collect(),
-                    );
+                if let Some(shape) = self.0.get(name) {
+                    *stmt = Stmt::Lets(shape.scalar_decls());
                 } else {
                     walk_stmt_mut(self, stmt);
                 }
@@ -1380,10 +1995,7 @@ impl VisitMut for SplitApplier<'_> {
                 let expanded = std::mem::take(declarations)
                     .into_iter()
                     .flat_map(|(name, init)| match self.0.get(&name) {
-                        Some(fields) => fields
-                            .iter()
-                            .map(|(_, scalar)| (scalar.clone(), None))
-                            .collect(),
+                        Some(shape) => shape.scalar_decls(),
                         None => {
                             let init = init.map(|mut init| {
                                 self.visit_expr_mut(&mut init);
@@ -1403,7 +2015,7 @@ impl VisitMut for SplitApplier<'_> {
         match expr {
             Expr::Member(obj, key) => {
                 if let Expr::Ident(name) = obj.as_ref() {
-                    if let Some(fields) = self.0.get(name) {
+                    if let Some(SplitShape::Object(fields)) = self.0.get(name) {
                         let scalar = fields
                             .iter()
                             .find(|(field, _)| *field == *key)
@@ -1415,9 +2027,22 @@ impl VisitMut for SplitApplier<'_> {
                 }
                 self.visit_expr_mut(obj);
             }
+            Expr::Index(obj, idx) => {
+                if let Expr::Ident(name) = obj.as_ref() {
+                    if let Some(SplitShape::Array(scalars)) = self.0.get(name) {
+                        let k = const_array_index(idx)
+                            .expect("every array index read was validated in split_shapes");
+                        *expr = jsast::id(scalars[k].clone());
+                        return;
+                    }
+                }
+                walk_expr_mut(self, expr);
+            }
             Expr::Call(callee, args) => {
                 if let Some((left, right)) = pointer_eq_args(callee, args) {
-                    if self.0.contains_key(left) && self.0.contains_key(right) {
+                    if matches!(self.0.get(left), Some(SplitShape::Object(_)))
+                        && matches!(self.0.get(right), Some(SplitShape::Object(_)))
+                    {
                         *expr = [crate::ptr::BUF, crate::ptr::OFF, crate::ptr::SCALE]
                             .into_iter()
                             .map(|field| {
@@ -1451,24 +2076,27 @@ fn apply_expr(mut expr: Expr, split: &Split) -> Expr {
     expr
 }
 
-/// One field lane of a split local.
+/// One field lane of a split object local.
 fn split_field_expr(name: &str, field: &str, split: &Split) -> Expr {
-    split
-        .get(name)
-        .and_then(|fields| fields.iter().find(|(candidate, _)| candidate == field))
-        .map(|(_, scalar)| jsast::id(scalar.clone()))
-        .unwrap_or_else(jsast::undefined)
+    match split.get(name) {
+        Some(SplitShape::Object(fields)) => fields
+            .iter()
+            .find(|(candidate, _)| candidate == field)
+            .map(|(_, scalar)| jsast::id(scalar.clone()))
+            .unwrap_or_else(jsast::undefined),
+        _ => jsast::undefined(),
+    }
 }
 
-/// Rewrites `local = { ... }` and `local = other` as lane assignments.
+/// Rewrites `local = { ... }`, `local = [...]`, and `local = other` as lane assignments.
 fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> {
     let Expr::Ident(name) = target else {
         return None;
     };
-    let fields = split.get(name)?;
+    let shape = split.get(name)?;
     let mut writes = Vec::new();
-    match value {
-        Expr::Object(entries) => {
+    match (shape, value) {
+        (SplitShape::Object(fields), Expr::Object(entries)) => {
             for (key, value) in entries {
                 let scalar = fields
                     .iter()
@@ -1486,9 +2114,9 @@ fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> 
                 }
             }
         }
-        Expr::Ident(source) => {
+        (SplitShape::Object(fields), Expr::Ident(source)) => {
             for (field, scalar) in fields {
-                let value = if split.contains_key(source) {
+                let value = if matches!(split.get(source), Some(SplitShape::Object(_))) {
                     split_field_expr(source, field, split)
                 } else {
                     jsast::member(jsast::id(source.clone()), field.clone())
@@ -1496,9 +2124,31 @@ fn split_assignment(target: &Expr, value: &Expr, split: &Split) -> Option<Expr> 
                 writes.push(jsast::assign(jsast::id(scalar.clone()), value));
             }
         }
+        (SplitShape::Array(scalars), Expr::Array(elems)) => {
+            debug_assert_eq!(scalars.len(), elems.len());
+            for (scalar, elem) in scalars.iter().zip(elems) {
+                writes.push(jsast::assign(
+                    jsast::id(scalar.clone()),
+                    apply_expr(elem.clone(), split),
+                ));
+            }
+        }
+        (SplitShape::Array(scalars), Expr::Ident(source)) => {
+            for (idx, scalar) in scalars.iter().enumerate() {
+                let value = match split.get(source) {
+                    Some(SplitShape::Array(src_scalars)) => jsast::id(src_scalars[idx].clone()),
+                    _ => jsast::index(jsast::id(source.clone()), jsast::num(idx as f64)),
+                };
+                writes.push(jsast::assign(jsast::id(scalar.clone()), value));
+            }
+        }
         _ => return None,
     }
-    Some(Expr::Seq(writes))
+    if writes.len() == 1 {
+        Some(writes.pop().expect("single lane write"))
+    } else {
+        Some(Expr::Seq(writes))
+    }
 }
 
 #[cfg(test)]
@@ -2454,5 +3104,452 @@ mod tests {
         assert!(split_ana.changed);
         let printed = split_opt.to_string();
         assert!(!printed.contains("{ x:"), "{printed}");
+    }
+
+    #[test]
+    fn fixed_length_array_literal_and_nested_boxes_split() {
+        // Simple 2-tuple `[a, b]`
+        let printed = split(
+            &["t"],
+            &["a", "b"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("t"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                Stmt::Return(Some(jsast::binary(
+                    BinOp::Add,
+                    jsast::index(jsast::id("t"), jsast::num(0.0)),
+                    jsast::index(jsast::id("t"), jsast::num(1.0)),
+                ))),
+            ],
+        );
+        assert!(printed.contains("let t$0, t$1;"), "{printed}");
+        assert!(printed.contains("t$0 = a, t$1 = b;"), "{printed}");
+        assert!(printed.contains("return t$0 + t$1;"), "{printed}");
+
+        // Triple-nested closure boxes (`ar = [[a]]; aq = [[[ar[0][0]]], undefined]`) peel across rounds
+        let nested = jsast::function(
+            "nested",
+            vec!["a".to_owned()],
+            vec![
+                Stmt::Lets(vec![("ar".to_owned(), None), ("aq".to_owned(), None)]),
+                jsast::assign_stmt(
+                    jsast::id("ar"),
+                    jsast::array(vec![jsast::array(vec![jsast::id("a")])]),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("aq"),
+                    jsast::array(vec![
+                        jsast::array(vec![jsast::array(vec![jsast::index(
+                            jsast::index(jsast::id("ar"), jsast::num(0.0)),
+                            jsast::num(0.0),
+                        )])]),
+                        jsast::undefined(),
+                    ]),
+                ),
+                jsast::ret(jsast::index(
+                    jsast::index(
+                        jsast::index(jsast::id("aq"), jsast::num(0.0)),
+                        jsast::num(0.0),
+                    ),
+                    jsast::num(0.0),
+                )),
+            ],
+        );
+        let opt = optimize_jir_for_speed(
+            nested,
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+            true,
+        )
+        .to_string();
+        assert!(
+            !opt.contains('['),
+            "all nested array boxes must peel away: {opt}"
+        );
+        assert!(opt.contains("return a;"), "{opt}");
+
+        // Small `[T; 10]` stack array splits cleanly
+        let elems: Vec<Expr> = (0..10).map(|i| jsast::num(f64::from(i))).collect();
+        let printed_10 = split(
+            &["arr"],
+            &[],
+            vec![
+                jsast::assign_stmt(jsast::id("arr"), jsast::array(elems)),
+                Stmt::Return(Some(jsast::binary(
+                    BinOp::Add,
+                    jsast::index(jsast::id("arr"), jsast::num(0.0)),
+                    jsast::index(jsast::id("arr"), jsast::num(9.0)),
+                ))),
+            ],
+        );
+        assert!(printed_10.contains("arr$0 = 0"), "{printed_10}");
+        assert!(printed_10.contains("arr$9 = 9"), "{printed_10}");
+        assert!(printed_10.contains("return arr$0 + arr$9;"), "{printed_10}");
+    }
+
+    #[test]
+    fn array_sroa_disqualifies_unsound_shapes() {
+        // 1. `.length` access
+        let len_used = split(
+            &["v"],
+            &["a", "b"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                Stmt::Return(Some(jsast::member(jsast::id("v"), "length"))),
+            ],
+        );
+        assert!(len_used.contains("v = [a, b];"), "{len_used}");
+
+        // 2. Dynamic index `v[i]`
+        let dyn_idx = split(
+            &["v"],
+            &["a", "b", "i"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::id("i")))),
+            ],
+        );
+        assert!(dyn_idx.contains("v = [a, b];"), "{dyn_idx}");
+
+        // 3. Mixed lengths across assignments
+        let mixed = split(
+            &["v"],
+            &["c", "a", "b"],
+            vec![
+                Stmt::If(
+                    jsast::id("c"),
+                    vec![jsast::assign_stmt(
+                        jsast::id("v"),
+                        jsast::array(vec![jsast::id("a")]),
+                    )],
+                    Some(vec![jsast::assign_stmt(
+                        jsast::id("v"),
+                        jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                    )]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(0.0)))),
+            ],
+        );
+        assert!(mixed.contains("v = [a];"), "{mixed}");
+        assert!(mixed.contains("v = [a, b];"), "{mixed}");
+
+        // 4. Spread element
+        let spread = split(
+            &["v"],
+            &["xs"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![Expr::Spread(Box::new(jsast::id("xs")))]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(0.0)))),
+            ],
+        );
+        assert!(spread.contains("[...xs]"), "{spread}");
+
+        // 5. Cross-index self-update `v = [v[1], v[0]]`
+        let cross = split(
+            &["v"],
+            &["a", "b"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![
+                        jsast::index(jsast::id("v"), jsast::num(1.0)),
+                        jsast::index(jsast::id("v"), jsast::num(0.0)),
+                    ]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(0.0)))),
+            ],
+        );
+        assert!(cross.contains("v = [v[1], v[0]];"), "{cross}");
+
+        // 6. Store through an aliased array copy `s = v; s[0] = 9; return v[0];`
+        let aliased_store = split(
+            &["v", "s"],
+            &["a", "b"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                jsast::assign_stmt(jsast::id("s"), jsast::id("v")),
+                jsast::assign_stmt(
+                    jsast::index(jsast::id("s"), jsast::num(0.0)),
+                    jsast::num(9.0),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(0.0)))),
+            ],
+        );
+        assert!(aliased_store.contains("v = [a, b];"), "{aliased_store}");
+        assert!(aliased_store.contains("s[0] = 9;"), "{aliased_store}");
+
+        // 7. Out-of-bounds constant index `v[2]` on 2-element array
+        let oob = split(
+            &["v"],
+            &["a", "b"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(2.0)))),
+            ],
+        );
+        assert!(oob.contains("v = [a, b];"), "{oob}");
+
+        // 8. Own-lane array self-update `v = [v[0] + 1, v[1] + 2]` IS allowed
+        let own_update = split(
+            &["v"],
+            &["a", "b"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::index(jsast::id("v"), jsast::num(0.0)),
+                            jsast::num(1.0),
+                        ),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::index(jsast::id("v"), jsast::num(1.0)),
+                            jsast::num(2.0),
+                        ),
+                    ]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(0.0)))),
+            ],
+        );
+        assert!(own_update.contains("v$0 = v$0 + 1"), "{own_update}");
+        assert!(own_update.contains("v$1 = v$1 + 2"), "{own_update}");
+    }
+
+    #[test]
+    fn speed_priority_accepts_partial_loop_allocation_reduction() {
+        // Loop contains BOTH an un-splittable escaping allocation `escape({ k: i })` AND a
+        // splittable tuple `t = [a, b]` whose split slightly increases compact byte length.
+        let make_decl = || {
+            jsast::function(
+                "hot",
+                vec!["n".to_owned(), "a".to_owned(), "b".to_owned()],
+                vec![
+                    Stmt::Lets(vec![
+                        ("t".to_owned(), None),
+                        ("u".to_owned(), None),
+                        ("i".to_owned(), Some(jsast::num(0.0))),
+                    ]),
+                    Stmt::While(
+                        jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                        vec![
+                            Stmt::ExprStmt(jsast::call(
+                                jsast::id("escape"),
+                                vec![jsast::object(vec![("k".to_owned(), jsast::id("i"))])],
+                            )),
+                            jsast::assign_stmt(
+                                jsast::id("t"),
+                                jsast::array(vec![
+                                    jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("i")),
+                                    jsast::binary(BinOp::Add, jsast::id("b"), jsast::id("i")),
+                                ]),
+                            ),
+                            jsast::assign_stmt(jsast::id("u"), jsast::id("t")),
+                            jsast::assign_stmt(jsast::id("t"), jsast::id("u")),
+                            jsast::assign_stmt(
+                                jsast::id("a"),
+                                jsast::index(jsast::id("t"), jsast::num(0.0)),
+                            ),
+                            jsast::assign_stmt(
+                                jsast::id("b"),
+                                jsast::index(jsast::id("t"), jsast::num(1.0)),
+                            ),
+                            jsast::assign_stmt(
+                                jsast::id("i"),
+                                jsast::binary(BinOp::Add, jsast::id("i"), jsast::num(1.0)),
+                            ),
+                        ],
+                    ),
+                    jsast::ret(jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("b"))),
+                ],
+            )
+        };
+        let speed_out = optimize_jir_for_speed(
+            make_decl(),
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+            true,
+        );
+        let size_out = optimize_jir_for_speed(
+            make_decl(),
+            OptimizerMode::On,
+            EcmaTarget::Es2018,
+            StrRepr::Bytes,
+            false,
+        );
+        assert_eq!(FreshAllocations::of(&speed_out).in_loop, 1, "{speed_out}");
+        assert!(
+            FreshAllocations::of(&speed_out).in_loop < FreshAllocations::of(&make_decl()).in_loop,
+            "speed_priority must eliminate splittable loop tuple even when another loop alloc remains: {speed_out}"
+        );
+        assert!(
+            FreshAllocations::of(&size_out).in_loop >= FreshAllocations::of(&speed_out).in_loop
+        );
+    }
+
+    #[test]
+    fn try_catch_scoped_opacity_splits_safe_locals_and_preserves_observed_writes() {
+        // 1. Safe locals: before try, after try, read-only across try, strictly inside try.
+        let safe_printed = split(
+            &["before", "across", "inside", "after", "ok"],
+            &["a", "b"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("before"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("across"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                Stmt::ExprStmt(jsast::call(
+                    jsast::id("sink"),
+                    vec![jsast::index(jsast::id("before"), jsast::num(0.0))],
+                )),
+                Stmt::TryCatch {
+                    body: vec![
+                        jsast::assign_stmt(
+                            jsast::id("inside"),
+                            jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                        ),
+                        Stmt::ExprStmt(jsast::call(
+                            jsast::id("may_throw"),
+                            vec![jsast::index(jsast::id("inside"), jsast::num(1.0))],
+                        )),
+                        jsast::assign_stmt(jsast::id("ok"), jsast::num(1.0)),
+                    ],
+                    binding: "e".to_owned(),
+                    handler: vec![jsast::assign_stmt(jsast::id("ok"), jsast::num(0.0))],
+                },
+                jsast::assign_stmt(
+                    jsast::id("after"),
+                    jsast::array(vec![
+                        jsast::index(jsast::id("across"), jsast::num(0.0)),
+                        jsast::id("ok"),
+                    ]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("after"), jsast::num(0.0)))),
+            ],
+        );
+        assert!(
+            !safe_printed.contains('['),
+            "all 4 safe arrays must split: {safe_printed}"
+        );
+
+        // 2. Unsafe: read in catch handler MUST stay whole.
+        let read_in_catch = split(
+            &["v"],
+            &[],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::num(1.0), jsast::num(2.0)]),
+                ),
+                Stmt::TryCatch {
+                    body: vec![jsast::assign_stmt(
+                        jsast::id("v"),
+                        jsast::array(vec![
+                            jsast::call(jsast::id("f"), vec![]),
+                            jsast::call(jsast::id("g"), vec![]),
+                        ]),
+                    )],
+                    binding: "e".to_owned(),
+                    handler: vec![Stmt::Return(Some(jsast::index(
+                        jsast::id("v"),
+                        jsast::num(0.0),
+                    )))],
+                },
+                Stmt::Return(Some(jsast::num(0.0))),
+            ],
+        );
+        assert!(read_in_catch.contains("v = [f(), g()];"), "{read_in_catch}");
+
+        // 3. Unsafe: written inside try AND read after try MUST stay whole.
+        let written_try_read_after = split(
+            &["v"],
+            &[],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::num(1.0), jsast::num(2.0)]),
+                ),
+                Stmt::TryCatch {
+                    body: vec![jsast::assign_stmt(
+                        jsast::id("v"),
+                        jsast::array(vec![
+                            jsast::call(jsast::id("f"), vec![]),
+                            jsast::call(jsast::id("g"), vec![]),
+                        ]),
+                    )],
+                    binding: "e".to_owned(),
+                    handler: Vec::new(),
+                },
+                Stmt::Return(Some(jsast::index(jsast::id("v"), jsast::num(0.0)))),
+            ],
+        );
+        assert!(
+            written_try_read_after.contains("v = [f(), g()];"),
+            "{written_try_read_after}"
+        );
+
+        // 4. Unsafe: written inside try inside a loop where subsequent iteration reads v.
+        let loop_try = split(
+            &["v"],
+            &["cond"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("v"),
+                    jsast::array(vec![jsast::num(1.0), jsast::num(2.0)]),
+                ),
+                Stmt::While(
+                    jsast::id("cond"),
+                    vec![Stmt::TryCatch {
+                        body: vec![
+                            Stmt::ExprStmt(jsast::call(
+                                jsast::id("use"),
+                                vec![jsast::index(jsast::id("v"), jsast::num(0.0))],
+                            )),
+                            jsast::assign_stmt(
+                                jsast::id("v"),
+                                jsast::array(vec![
+                                    jsast::call(jsast::id("f"), vec![]),
+                                    jsast::call(jsast::id("g"), vec![]),
+                                ]),
+                            ),
+                        ],
+                        binding: "e".to_owned(),
+                        handler: Vec::new(),
+                    }],
+                ),
+            ],
+        );
+        assert!(loop_try.contains("v = [f(), g()];"), "{loop_try}");
     }
 }
