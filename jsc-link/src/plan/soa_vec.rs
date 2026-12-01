@@ -527,7 +527,11 @@ fn audit_live_items<V>(
             || opts.roots.iter().any(|r| r == name.as_str())
             || matches!(
                 item.jir.body.as_ref().map(|b| b.semantic),
-                Some(BodySemantic::JsExportOut)
+                Some(
+                    BodySemantic::JsExportOut
+                        | BodySemantic::JsMarshalToJs
+                        | BodySemantic::JsMarshalFromJs,
+                )
             )
         {
             let mut mentioned = BTreeSet::new();

@@ -39,9 +39,9 @@
 use std::collections::BTreeMap;
 
 use rcgjs_object::jir::decline::OpClass;
-use rcgjs_object::jir::repr::{Op, OpKind, ValueId};
+use rcgjs_object::jir::repr::{Carrier, Op, OpKind, ValueId};
 use rcgjs_object::jir::semantic::{Callee, DefinitionId, HostPayload, ItemId, TypeId};
-use rcgjs_object::jir::types::TypeKind;
+use rcgjs_object::jir::types::{PointerForm, TypeKind, TypeTable};
 use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
 use rcgjs_object::ptr;
 
@@ -61,7 +61,10 @@ const CAPTURED_ENVIRONMENT: &str = "$c";
 /// Whether a host marker has a safe Rust body that optimizer modes may replace
 /// (v1 `host.rs::is_async_marker`).
 pub fn is_async_marker(marker: &str) -> bool {
-    matches!(marker, "spawn" | "futurepromise" | "futurenativepromise")
+    matches!(
+        marker,
+        "spawn" | "spawnscoped" | "futurepromise" | "futurenativepromise"
+    )
 }
 
 /// Whether a `Callee::Direct` link name is one of the marker functions W9 intercepts.
@@ -195,6 +198,12 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
     if is_async_marker(marker) {
         return future_driver(cx, op, marker, args);
     }
+    if super::host_box::is_marker(marker) {
+        return super::host_box::lower_marker(cx, op, marker, args);
+    }
+    if super::module_ops::is_marker(marker) {
+        return super::module_ops::lower_marker(cx, op, marker, args);
+    }
 
     let wrong = |what: &str| {
         Err(decline(
@@ -214,13 +223,14 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
     // The markers that read a closure rather than a value come first: their argument is a Rust
     // closure environment and what the host is handed is a thunk that calls its body.
     match marker {
-        "callback0" | "callback1" | "callback2" | "callback3" | "callback4" | "promise"
-        | "localwaker" | "microtask" | "task" => {
+        "callback0" | "callback1" | "callback2" | "callback3" | "callback4" | "callbackmut"
+        | "promise" | "localwaker" | "microtask" | "task" => {
             let [closure] = args else {
                 return wrong("takes one closure");
             };
             let (setup, arrow, _) = closure_thunk(cx, *closure)?;
             let value = match marker {
+                "callbackmut" => jsast::rt_call("cb_mut", vec![arrow]),
                 "promise" => jsast::new(jsast::id("Promise"), vec![arrow]),
                 "localwaker" => jsast::rt_call("host_local_waker", vec![arrow]),
                 "microtask" => jsast::rt_call("microtask", vec![arrow]),
@@ -229,13 +239,54 @@ fn host_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Re
             };
             return Ok(super::ptr::sequenced(setup, value));
         }
+        "callbackonce" | "callbackdisposable" => {
+            let [closure] = args else {
+                return wrong("takes one closure");
+            };
+            let (setup, arrow, drop) = closure_thunk_and_drop(cx, *closure, true)?;
+            let mut arguments = vec![arrow];
+            arguments.extend(drop);
+            let rt_name = match marker {
+                "callbackonce" => "cb_once",
+                "callbackdisposable" => "cb_disposable",
+                _ => unreachable!(),
+            };
+            return Ok(super::ptr::sequenced(
+                setup,
+                jsast::rt_call(rt_name, arguments),
+            ));
+        }
+        "callbackscoped" | "callbackscopedmut" | "callbackscopedonce" => {
+            let [closure, scope] = args else {
+                return wrong("takes a closure and a scope closure");
+            };
+            let (setup_f, f_arrow, _) = closure_thunk(cx, *closure)?;
+            // `scope` receives the wrapped JS callback and returns `Out` straight back to Rust
+            // (`return scope(wrapped)`), so its result never crosses the JS host boundary.
+            let (setup_scope, scope_arrow, _) = closure_thunk_with(cx, *scope, false, false)?;
+            let rt_name = match marker {
+                "callbackscoped" => "cb_scoped",
+                "callbackscopedmut" => "cb_scoped_mut",
+                "callbackscopedonce" => "cb_scoped_once",
+                _ => unreachable!(),
+            };
+            let call = jsast::rt_call(rt_name, vec![f_arrow, scope_arrow]);
+            let mut seq = Vec::with_capacity(3);
+            seq.extend(setup_f);
+            seq.extend(setup_scope);
+            if seq.is_empty() {
+                return Ok(call);
+            }
+            seq.push(call);
+            return Ok(jsast::seq(seq));
+        }
         "try" => {
             let [closure] = args else {
                 return wrong("takes one closure");
             };
-            let (setup, arrow, _) = closure_thunk(cx, *closure)?;
+            let (setup, arrow, drop) = closure_thunk_and_drop(cx, *closure, false)?;
             let mut arguments = vec![arrow];
-            arguments.extend(closure_drop(cx, *closure)?);
+            arguments.extend(drop);
             return Ok(super::ptr::sequenced(
                 setup,
                 jsast::rt_call("host_try", arguments),
@@ -378,6 +429,30 @@ pub(super) fn closure_thunk_with(
     convert_params_in: bool,
     convert_result_out: bool,
 ) -> Res<(Option<Expr>, Expr, Expr)> {
+    let (setup, _, arrow, call) =
+        closure_thunk_parts(cx, closure, convert_params_in, convert_result_out)?;
+    Ok((setup, arrow, call))
+}
+
+/// Lowers a closure argument into `(setup, arrow, drop)`, sharing any hoisted environment temp
+/// between the invocation thunk and its drop callback (and snapshotting loop-reused environments
+/// for escaping callbacks when `snapshot_drop_in_cycle` is set).
+fn closure_thunk_and_drop(
+    cx: &mut JsCx<'_>,
+    closure: ValueId,
+    snapshot_drop_in_cycle: bool,
+) -> Res<(Option<Expr>, Expr, Option<Expr>)> {
+    let (setup, environment, arrow, _) = closure_thunk_parts(cx, closure, true, true)?;
+    let drop = closure_drop_with_env(cx, closure, environment.as_ref(), snapshot_drop_in_cycle)?;
+    Ok((setup, arrow, drop))
+}
+
+fn closure_thunk_parts(
+    cx: &mut JsCx<'_>,
+    closure: ValueId,
+    convert_params_in: bool,
+    convert_result_out: bool,
+) -> Res<(Option<Expr>, Option<Expr>, Expr, Expr)> {
     let ty = cx.ty_of(closure)?;
     let (name, arity, param_tys, result_ty, has_environment) =
         closure_item(cx, ty, convert_params_in, convert_result_out)?;
@@ -429,7 +504,7 @@ pub(super) fn closure_thunk_with(
     let call = convert_result(jsast::call(jsast::id(name.clone()), raw_arguments))?;
 
     let arrow = match environment.clone().filter(|_| function_has_cycle(cx)) {
-        Some(environment) => {
+        Some(captured) => {
             let mut arguments = Vec::with_capacity(arity + 1);
             arguments.push(jsast::id(CAPTURED_ENVIRONMENT));
             arguments.extend(convert_params()?);
@@ -437,18 +512,18 @@ pub(super) fn closure_thunk_with(
             let inner = jsast::arrow(params, inner_call);
             jsast::call(
                 jsast::arrow(vec![CAPTURED_ENVIRONMENT.to_owned()], inner),
-                vec![environment],
+                vec![captured],
             )
         }
         None => {
             let mut arguments = Vec::with_capacity(arity + 1);
-            arguments.extend(environment);
+            arguments.extend(environment.clone());
             arguments.extend(convert_params()?);
             let arrow_call = convert_result(jsast::call(jsast::id(name), arguments))?;
             jsast::arrow(params, arrow_call)
         }
     };
-    Ok((setup, arrow, call))
+    Ok((setup, environment, arrow, call))
 }
 
 /// Whether this function's control flow graph has a cycle at all.
@@ -629,17 +704,36 @@ fn glue_of(cx: &JsCx<'_>, ty: TypeId) -> Res<Option<String>> {
 
 /// The one-shot drop callback of a closure a host marker takes ownership of, or `None` when its
 /// drop glue is empty (v1 `host.rs::host_closure_drop`).
-fn closure_drop(cx: &mut JsCx<'_>, closure: ValueId) -> Res<Option<Expr>> {
+fn closure_drop_with_env(
+    cx: &mut JsCx<'_>,
+    closure: ValueId,
+    environment: Option<&Expr>,
+    snapshot_in_cycle: bool,
+) -> Res<Option<Expr>> {
     let Some(glue) = glue_of(cx, cx.ty_of(closure)?)? else {
         return Ok(None);
     };
+    let target = match environment {
+        Some(expr) => expr.clone(),
+        None => cx.expr_of(closure)?,
+    };
+    if snapshot_in_cycle && function_has_cycle(cx) {
+        let inner = jsast::arrow(
+            Vec::new(),
+            jsast::call(jsast::id(glue), vec![jsast::id(CAPTURED_ENVIRONMENT)]),
+        );
+        return Ok(Some(jsast::call(
+            jsast::arrow(vec![CAPTURED_ENVIRONMENT.to_owned()], inner),
+            vec![target],
+        )));
+    }
     Ok(Some(jsast::arrow(
         Vec::new(),
-        jsast::call(jsast::id(glue), vec![cx.expr_of(closure)?]),
+        jsast::call(jsast::id(glue), vec![target]),
     )))
 }
 
-/// `spawn`/`spawnowner`/the Promise terminals: the monomorphic poller backed by native
+/// `spawn`/`spawnscoped`/the Promise terminals: the monomorphic poller backed by native
 /// JavaScript task state (v1 `host.rs::codegen_future_driver`/`codegen_future_promise`).
 ///
 /// The poller and the drop callback are the concrete future's own: `poll_once::<F>` /
@@ -648,13 +742,28 @@ fn closure_drop(cx: &mut JsCx<'_>, closure: ValueId) -> Res<Option<Expr>> {
 fn future_driver(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res<Expr> {
     let promise = matches!(marker, "futurepromise" | "futurenativepromise");
     let native = marker == "futurenativepromise";
-    let [future] = args else {
-        return Err(decline(
-            OpClass::Host,
-            format!("`{HOST_PREFIX}{marker}` takes one future"),
-        ));
+    let (future, scoped_args) = match marker {
+        "spawnscoped" => {
+            let [future, defer, owner, run, cleanup] = args else {
+                return Err(decline(
+                    OpClass::Host,
+                    format!(
+                        "`{HOST_PREFIX}{marker}` takes five arguments (future, defer, owner, run, cleanup)"
+                    ),
+                ));
+            };
+            (*future, Some((*defer, *owner, *run, *cleanup)))
+        }
+        _ => {
+            let [future] = args else {
+                return Err(decline(
+                    OpClass::Host,
+                    format!("`{HOST_PREFIX}{marker}` takes one future"),
+                ));
+            };
+            (*future, None)
+        }
     };
-    let future = *future;
     let helper = match &op.kind {
         OpKind::Call {
             host: Some(payload),
@@ -705,14 +814,25 @@ fn future_driver(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> 
             vec![future, poll, drop],
         ));
     }
-    let arguments = vec![
-        future,
-        poll,
-        drop,
-        jsast::boolean(false),
-        jsast::undefined(),
-        jsast::undefined(),
-    ];
+    let arguments = match scoped_args {
+        Some((defer, owner, run, cleanup)) => vec![
+            future,
+            poll,
+            drop,
+            cx.expr_of(defer)?,
+            cx.expr_of(owner)?,
+            cx.expr_of(run)?,
+            cx.expr_of(cleanup)?,
+        ],
+        None => vec![
+            future,
+            poll,
+            drop,
+            jsast::boolean(false),
+            jsast::undefined(),
+            jsast::undefined(),
+        ],
+    };
     Ok(jsast::rt_call("host_spawn", arguments))
 }
 
@@ -843,6 +963,105 @@ fn walk(root: Expr, steps: &[&str]) -> Expr {
     })
 }
 
+/// If `ty` (after peeling transparent wrappers) is a Rust slice reference (`&[T]` or `&mut [T]`),
+/// returns its element type `T`.
+fn variadic_slice_elem(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = table.peeled(ty);
+    let TypeKind::Reference { pointee, .. } = table.get(peeled)?.kind else {
+        return None;
+    };
+    let TypeKind::Slice(elem) = table.get(table.peeled(pointee))?.kind else {
+        return None;
+    };
+    Some(elem)
+}
+
+/// Whether `ty` (after peeling transparent wrappers) is a zero-length Rust array `[T; 0]` or a
+/// reference to one (`&[T; 0]` / `&mut [T; 0]`), whose JS value is erased to `undefined` and must
+/// therefore be materialized as `[]` before spreading.
+fn is_zero_len_array_arg(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    let Some(desc) = table.get(peeled) else {
+        return false;
+    };
+    match desc.kind {
+        TypeKind::Array { length: 0, .. } => true,
+        TypeKind::Reference { pointee, .. } => matches!(
+            table.get(table.peeled(pointee)).map(|d| &d.kind),
+            Some(TypeKind::Array { length: 0, .. })
+        ),
+        _ => false,
+    }
+}
+
+/// Validates a variadic trailing argument and, when it is a Rust slice reference `&[T]` /
+/// `&mut [T]`, returns its element type `T` after checking its carrier and pointer form.
+fn classify_variadic_slice(cx: &JsCx<'_>, last_val: ValueId) -> Res<Option<TypeId>> {
+    let last_ty = cx.ty_of(last_val)?;
+    let Some(elem_ty) = variadic_slice_elem(cx.table, last_ty) else {
+        return Ok(None);
+    };
+    let carrier = cx
+        .func
+        .values
+        .get(last_val)
+        .map_or(Carrier::Baseline, |v| v.carrier);
+    if !matches!(carrier, Carrier::Baseline | Carrier::SliceView) {
+        return Err(decline(
+            OpClass::Host,
+            "a `#[js_extern]` `variadic` slice argument has an unsupported carrier",
+        ));
+    }
+    let peeled = cx.table.peeled(last_ty);
+    if cx
+        .table
+        .pointer_form(peeled)
+        .is_some_and(|form| form != PointerForm::FatSlice)
+    {
+        return Err(decline(
+            OpClass::Host,
+            "a `#[js_extern]` `variadic` slice argument has an unsupported pointer form",
+        ));
+    }
+    Ok(Some(elem_ty))
+}
+
+/// Converts a captured `{ $b, $o, $l }` fat slice expression into a JS array (or TypedArray)
+/// ready for `...` spreading, converting `&str`-reaching elements under `js-str=bytes` or
+/// selective `fat_str`.
+fn variadic_slice_array(cx: &JsCx<'_>, slice: Expr, elem_ty: TypeId) -> Res<Expr> {
+    let arr = jsast::method_call(
+        ptr::slot_buf(slice.clone()),
+        "slice",
+        vec![
+            ptr::slot_off(slice.clone()),
+            jsast::binary(
+                BinOp::Add,
+                ptr::slot_off(slice.clone()),
+                ptr::slot_len(slice),
+            ),
+        ],
+    );
+    if cx.str_host_mode().is_some() && crate::lower::bstr::reaches_str(cx.table, elem_ty) {
+        let elem_param = "$s";
+        let elem_id = jsast::id(elem_param);
+        let converted = crossing(
+            cx,
+            elem_ty,
+            elem_id.clone(),
+            crate::lower::bstr::Crossing::Out,
+        )?;
+        if converted != elem_id {
+            return Ok(jsast::method_call(
+                arr,
+                "map",
+                vec![jsast::arrow(vec![elem_param.to_owned()], converted)],
+            ));
+        }
+    }
+    Ok(arr)
+}
+
 /// Lowers a call to a `#[js_extern]` declaration (v1 `js_extern.rs::codegen_js_extern`).
 fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<Expr> {
     let text = std::str::from_utf8(bytes)
@@ -860,15 +1079,64 @@ fn js_extern(cx: &mut JsCx<'_>, op: &Op, bytes: &[u8], args: &[ValueId]) -> Res<
             ),
         ));
     }
+    if descriptor.variadic {
+        if !descriptor.shape.supports_variadic() {
+            return Err(decline(
+                OpClass::Host,
+                "a `#[js_extern]` `variadic` declaration requires a call, construction, method or \
+                 computed method shape",
+            ));
+        }
+        if args.len() <= required {
+            return Err(decline(
+                OpClass::Host,
+                "a `#[js_extern]` `variadic` declaration requires at least one trailing argument \
+                 to spread",
+            ));
+        }
+    }
+
+    let variadic_slice = if descriptor.variadic {
+        let last_val = *args.last().expect("checked args.len() > required");
+        classify_variadic_slice(cx, last_val)?
+    } else {
+        None
+    };
+
+    let last_idx = args.len().saturating_sub(1);
     let lowered: Vec<Expr> = args
         .iter()
-        .map(|arg| {
+        .enumerate()
+        .map(|(index, arg)| {
             let expr = cx.expr_of(*arg)?;
-            host_argument(cx, *arg, expr)
+            // A variadic Rust slice `&[T]` is sliced into a fresh JS array below; element-level
+            // `bstr` / `fat_str` conversion runs directly on that sliced array instead of wrapping
+            // the `{ $b, $o, $l }` fat pointer in a throwaway Proxy membrane.
+            if variadic_slice.is_some() && index == last_idx {
+                Ok(expr)
+            } else {
+                host_argument(cx, *arg, expr)
+            }
         })
         .collect::<Res<Vec<Expr>>>()?;
-    let (setup, arguments) = rcgjs_object::evaluation::OperandEvaluation::Materialize
+    let (mut setup, mut arguments) = rcgjs_object::evaluation::OperandEvaluation::Materialize
         .capture(lowered, |value| cx.temp(value));
+
+    if descriptor.variadic {
+        let last_val = *args.last().expect("checked args.len() > required");
+        let last_ty = cx.ty_of(last_val)?;
+        let last_expr = arguments.pop().expect("checked args.len() > required");
+        let spread_target = if let Some(elem_ty) = variadic_slice {
+            let slice = cx.bind_temp_if_needed(last_expr, &mut setup);
+            variadic_slice_array(cx, slice, elem_ty)?
+        } else if is_zero_len_array_arg(cx.table, last_ty) {
+            jsast::array(Vec::new())
+        } else {
+            last_expr
+        };
+        arguments.push(jsast::spread(spread_target));
+    }
+
     js_extern_value(cx, op, &descriptor, required, &arguments).and_then(|value| {
         super::call::Lowered::Value(setup, value)
             .into_expr()
@@ -1337,3 +1605,1522 @@ pub type DropGlueIndex = BTreeMap<TypeId, String>;
 
 /// The empty drop-glue index a [`JsCx`] built without a driver carries.
 pub static EMPTY_DROP_GLUE: &DropGlueIndex = &BTreeMap::new();
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::CallerLocation;
+    use rcgjs_object::jir::repr::{FuncBuilder, RBlockId, RTerm};
+    use rcgjs_object::jir::semantic::{
+        AbiSignature, CallSemantic, DirectItemRef, InlineHint, Signature,
+    };
+    use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
+    use rcgjs_object::jir::types::{JsFacts, LayoutFacts, TypeDescriptor, TypeMeta};
+    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
+    use rcgjs_object::opts::{OptimizerMode, Opts};
+
+    use crate::lower::js::ProgramPlans;
+    use crate::lower::plan::{Plan, NO_ORIGIN};
+
+    fn def(n: u64) -> DefinitionId {
+        DefinitionId {
+            crate_id: 1,
+            local_hash: n,
+        }
+    }
+
+    fn item(n: u64) -> ItemId {
+        ItemId {
+            definition: def(n),
+            instantiation: u128::from(n),
+        }
+    }
+
+    fn type_desc(
+        id: TypeId,
+        kind: TypeKind,
+        is_indirect: bool,
+        needs_drop: bool,
+    ) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(4),
+                unsized_prefix: None,
+                align: Some(4),
+                sized: true,
+                zst: false,
+                one_zst: false,
+                needs_drop,
+                has_own_drop: false,
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    fn empty_summary() -> ItemSummary {
+        ItemSummary {
+            key: SemanticKey {
+                link_name: "test_fn".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        }
+    }
+
+    #[test]
+    fn is_async_marker_recognizes_spawnscoped() {
+        assert!(is_async_marker("spawn"));
+        assert!(is_async_marker("spawnscoped"));
+        assert!(is_async_marker("futurepromise"));
+        assert!(is_async_marker("futurenativepromise"));
+        assert!(!is_async_marker("invoke"));
+        assert!(!is_async_marker("callback0"));
+    }
+
+    #[test]
+    fn spawnscoped_lowers_to_host_spawn_with_owner_hooks() {
+        const UNIT: TypeId = TypeId(1);
+        const BOOL: TypeId = TypeId(2);
+        const JS_VAL: TypeId = TypeId(3);
+        const INDIRECT_FUT: TypeId = TypeId(4);
+        const DIRECT_FUT: TypeId = TypeId(5);
+
+        let mut interns = Interns::default();
+        interns.intern_type(type_desc(UNIT, TypeKind::Tuple(Vec::new()), true, false));
+        interns.intern_type(type_desc(BOOL, TypeKind::Bool, false, false));
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            INDIRECT_FUT,
+            TypeKind::Tuple(Vec::new()),
+            true,
+            true,
+        ));
+        interns.intern_type(type_desc(
+            DIRECT_FUT,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        ));
+
+        let section = interns.intern_str("rcgjs.host.spawnscoped");
+        let marker_link = interns.intern_str("host_spawn_scoped");
+        let poll_key = interns.intern_str("poll_once");
+        let poll_link = interns.intern_str("poll_once_f");
+
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(INDIRECT_FUT, "drop_future_f".to_owned());
+
+        let cases = [
+            (
+                INDIRECT_FUT,
+                "__rt.host_spawn(fut, ($s, $w) => poll_once_f($s.future, $w), ($s) => drop_future_f($s.future), defer, owner, run, cleanup)",
+            ),
+            (
+                DIRECT_FUT,
+                "__rt.host_spawn(fut, ($s, $w) => poll_once_f({ $b: $s, $o: \"future\" }, $w), undefined, defer, owner, run, cleanup)",
+            ),
+        ];
+
+        for (future_ty, expected) in cases {
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 5,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![future_ty, BOOL, JS_VAL, JS_VAL, JS_VAL],
+                result: UNIT,
+            };
+            let mut b = FuncBuilder::new(item(1), sig);
+            let p_fut = b.param(future_ty, NO_ORIGIN);
+            let p_defer = b.param(BOOL, NO_ORIGIN);
+            let p_owner = b.param(JS_VAL, NO_ORIGIN);
+            let p_run = b.param(JS_VAL, NO_ORIGIN);
+            let p_cleanup = b.param(JS_VAL, NO_ORIGIN);
+            let _call = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(2),
+                        link_name: marker_link,
+                    },
+                    function: None,
+                    args: vec![p_fut, p_defer, p_owner, p_run, p_cleanup],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: Some(HostPayload::Marker {
+                        section,
+                        def: def(2),
+                        helpers: vec![(
+                            poll_key,
+                            DirectItemRef {
+                                item: item(3),
+                                link_name: poll_link,
+                            },
+                        )],
+                    }),
+                },
+                UNIT,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let func = b.finish();
+            let op = func.blocks[RBlockId(0)]
+                .all_ops()
+                .next()
+                .expect("spawnscoped call op");
+
+            let mut plan = Plan::default();
+            for (v, name) in [
+                (p_fut, "fut"),
+                (p_defer, "defer"),
+                (p_owner, "owner"),
+                (p_run, "run"),
+                (p_cleanup, "cleanup"),
+            ] {
+                plan.names.insert(v, name.to_owned());
+            }
+
+            let summary = empty_summary();
+            let opts_off = Opts::default();
+            let cx_off = JsCx::new(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts_off,
+                &summary,
+                None,
+            );
+            assert!(
+                !intercepts(&cx_off, op),
+                "spawnscoped must not intercept when FuturePoller is disabled"
+            );
+
+            let opts_on = Opts {
+                optimizer: OptimizerMode::On,
+                ..Opts::default()
+            };
+            let mut cx = JsCx::with_plans(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts_on,
+                &summary,
+                ProgramPlans {
+                    drop_glue: &drop_glue,
+                    ..ProgramPlans::default()
+                },
+            );
+            assert!(
+                intercepts(&cx, op),
+                "spawnscoped must intercept when FuturePoller is enabled"
+            );
+            let expr = lower_call(&mut cx, op).expect("spawnscoped lowering should succeed");
+            assert_eq!(jsast::expr_to_string(&expr), expected);
+        }
+    }
+
+    #[test]
+    fn spawnscoped_declines_wrong_arity() {
+        const UNIT: TypeId = TypeId(1);
+        const DIRECT_FUT: TypeId = TypeId(2);
+
+        let mut interns = Interns::default();
+        interns.intern_type(type_desc(UNIT, TypeKind::Tuple(Vec::new()), true, false));
+        interns.intern_type(type_desc(
+            DIRECT_FUT,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        ));
+        let section = interns.intern_str("rcgjs.host.spawnscoped");
+        let marker_link = interns.intern_str("host_spawn_scoped");
+        let poll_key = interns.intern_str("poll_once");
+        let poll_link = interns.intern_str("poll_once_f");
+
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 1,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![DIRECT_FUT],
+            result: UNIT,
+        };
+        let mut b = FuncBuilder::new(item(1), sig);
+        let p_fut = b.param(DIRECT_FUT, NO_ORIGIN);
+        let _call = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(2),
+                    link_name: marker_link,
+                },
+                function: None,
+                args: vec![p_fut],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: Some(HostPayload::Marker {
+                    section,
+                    def: def(2),
+                    helpers: vec![(
+                        poll_key,
+                        DirectItemRef {
+                            item: item(3),
+                            link_name: poll_link,
+                        },
+                    )],
+                }),
+            },
+            UNIT,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let op = func.blocks[RBlockId(0)].all_ops().next().expect("call op");
+        let mut plan = Plan::default();
+        plan.names.insert(p_fut, "fut".to_owned());
+
+        let summary = empty_summary();
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            ..Opts::default()
+        };
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+        let err = lower_call(&mut cx, op).expect_err("wrong arity must decline");
+        assert!(err.to_string().contains("five arguments"), "{err}");
+    }
+
+    fn closure_entry(
+        name: &str,
+        params: usize,
+        arguments: Vec<TypeId>,
+        result: TypeId,
+    ) -> ItemEntry {
+        ItemEntry {
+            name: name.to_owned(),
+            params,
+            abi_known: true,
+            result: Some(result),
+            arguments,
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: None,
+        }
+    }
+
+    #[test]
+    fn callback_once_mut_and_disposable_lower_to_unified_runtime_helpers() {
+        const JS_VAL: TypeId = TypeId(10);
+        const CL_NO_DROP: TypeId = TypeId(11);
+        const CL_DROP: TypeId = TypeId(12);
+
+        let mut interns = Interns::default();
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            CL_NO_DROP,
+            TypeKind::Closure {
+                def: def(11),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            CL_DROP,
+            TypeKind::Closure {
+                def: def(12),
+                upvars: vec![JS_VAL],
+                fn_pointer_shim: None,
+            },
+            true,
+            true,
+        ));
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            item(11),
+            closure_entry("cl_no_drop", 2, vec![CL_NO_DROP, JS_VAL], JS_VAL),
+        );
+        items.insert(
+            item(12),
+            closure_entry("cl_drop", 2, vec![CL_DROP, JS_VAL], JS_VAL),
+        );
+        let mut drop_glue = DropGlueIndex::new();
+        drop_glue.insert(CL_DROP, "drop_cl".to_owned());
+
+        let cases = [
+            (
+                "rcgjs.host.callbackonce",
+                CL_NO_DROP,
+                false,
+                "__rt.cb_once(($a0) => cl_no_drop(cl, $a0))",
+            ),
+            (
+                "rcgjs.host.callbackonce",
+                CL_DROP,
+                false,
+                "__rt.cb_once(($a0) => cl_drop(cl, $a0), () => drop_cl(cl))",
+            ),
+            (
+                "rcgjs.host.callbackonce",
+                CL_DROP,
+                true,
+                "__rt.cb_once((($c) => ($a0) => cl_drop($c, $a0))(cl), (($c) => () => drop_cl($c))(cl))",
+            ),
+            (
+                "rcgjs.host.callbackmut",
+                CL_NO_DROP,
+                false,
+                "__rt.cb_mut(($a0) => cl_no_drop(cl, $a0))",
+            ),
+            (
+                "rcgjs.host.callbackmut",
+                CL_DROP,
+                true,
+                "__rt.cb_mut((($c) => ($a0) => cl_drop($c, $a0))(cl))",
+            ),
+            (
+                "rcgjs.host.callbackdisposable",
+                CL_NO_DROP,
+                false,
+                "__rt.cb_disposable(($a0) => cl_no_drop(cl, $a0))",
+            ),
+            (
+                "rcgjs.host.callbackdisposable",
+                CL_DROP,
+                false,
+                "__rt.cb_disposable(($a0) => cl_drop(cl, $a0), () => drop_cl(cl))",
+            ),
+            (
+                "rcgjs.host.callbackdisposable",
+                CL_DROP,
+                true,
+                "__rt.cb_disposable((($c) => ($a0) => cl_drop($c, $a0))(cl), (($c) => () => drop_cl($c))(cl))",
+            ),
+        ];
+
+        let summary = empty_summary();
+        let opts = Opts::default();
+        for (section_name, cl_ty, with_cycle, expected) in cases {
+            let section = interns.intern_str(section_name);
+            let link = interns.intern_str("marker_fn");
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![cl_ty],
+                result: JS_VAL,
+            };
+            let mut b = FuncBuilder::new(item(100), sig);
+            let p_cl = b.param(cl_ty, NO_ORIGIN);
+            let _ = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(101),
+                        link_name: link,
+                    },
+                    function: None,
+                    args: vec![p_cl],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: Some(HostPayload::Marker {
+                        section,
+                        def: def(101),
+                        helpers: Vec::new(),
+                    }),
+                },
+                JS_VAL,
+                NO_ORIGIN,
+            );
+            if with_cycle {
+                let loop_bb = b.block();
+                b.terminate(FuncBuilder::ENTRY, RTerm::Goto(loop_bb, Vec::new()));
+                b.terminate(loop_bb, RTerm::Goto(loop_bb, Vec::new()));
+            } else {
+                b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            }
+            let func = b.finish();
+            let op = func.blocks[RBlockId(0)]
+                .all_ops()
+                .next()
+                .expect("closure call op");
+            let mut plan = Plan::default();
+            plan.names.insert(p_cl, "cl".to_owned());
+            let mut cx = JsCx::with_plans(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                ProgramPlans {
+                    items: &items,
+                    drop_glue: &drop_glue,
+                    ..ProgramPlans::default()
+                },
+            );
+            assert!(intercepts(&cx, op), "{section_name} must intercept");
+            let expr = lower_call(&mut cx, op).expect("closure marker lowering should succeed");
+            assert_eq!(
+                jsast::expr_to_string(&expr),
+                expected,
+                "case {section_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn callback_scoped_markers_lower_and_preserve_scope_return_under_bytes_str() {
+        const JS_VAL: TypeId = TypeId(20);
+        const STR_TY: TypeId = TypeId(21);
+        const REF_STR: TypeId = TypeId(22);
+        const CL_F: TypeId = TypeId(23);
+        const CL_SCOPE: TypeId = TypeId(24);
+
+        let mut interns = Interns::default();
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(STR_TY, TypeKind::Str, true, false));
+        interns.intern_type(type_desc(
+            REF_STR,
+            TypeKind::Reference {
+                pointee: STR_TY,
+                mutable: false,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            CL_F,
+            TypeKind::Closure {
+                def: def(23),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            CL_SCOPE,
+            TypeKind::Closure {
+                def: def(24),
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+            true,
+            false,
+        ));
+
+        let mut items = ItemIndex::new();
+        items.insert(
+            item(23),
+            closure_entry("cl_f", 2, vec![CL_F, JS_VAL], JS_VAL),
+        );
+        items.insert(
+            item(24),
+            closure_entry("cl_scope", 2, vec![CL_SCOPE, JS_VAL], REF_STR),
+        );
+
+        let summary = empty_summary();
+        let opts_bytes = Opts {
+            str_repr: rcgjs_object::opts::StrRepr::Bytes,
+            ..Opts::default()
+        };
+
+        let cases = [
+            (
+                "rcgjs.host.callbackscoped",
+                "__rt.cb_scoped(($a0) => cl_f(f_env, $a0), ($a0) => cl_scope(s_env, $a0))",
+            ),
+            (
+                "rcgjs.host.callbackscopedmut",
+                "__rt.cb_scoped_mut(($a0) => cl_f(f_env, $a0), ($a0) => cl_scope(s_env, $a0))",
+            ),
+            (
+                "rcgjs.host.callbackscopedonce",
+                "__rt.cb_scoped_once(($a0) => cl_f(f_env, $a0), ($a0) => cl_scope(s_env, $a0))",
+            ),
+        ];
+
+        for (section_name, expected) in cases {
+            let section = interns.intern_str(section_name);
+            let link = interns.intern_str("scoped_marker");
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![CL_F, CL_SCOPE],
+                result: REF_STR,
+            };
+            let mut b = FuncBuilder::new(item(200), sig);
+            let p_f = b.param(CL_F, NO_ORIGIN);
+            let p_scope = b.param(CL_SCOPE, NO_ORIGIN);
+            let _ = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(201),
+                        link_name: link,
+                    },
+                    function: None,
+                    args: vec![p_f, p_scope],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: Some(HostPayload::Marker {
+                        section,
+                        def: def(201),
+                        helpers: Vec::new(),
+                    }),
+                },
+                REF_STR,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let func = b.finish();
+            let op = func.blocks[RBlockId(0)]
+                .all_ops()
+                .next()
+                .expect("scoped call op");
+            let mut plan = Plan::default();
+            plan.names.insert(p_f, "f_env".to_owned());
+            plan.names.insert(p_scope, "s_env".to_owned());
+            let mut cx = JsCx::with_plans(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts_bytes,
+                &summary,
+                ProgramPlans {
+                    items: &items,
+                    ..ProgramPlans::default()
+                },
+            );
+            let expr = lower_call(&mut cx, op).expect("scoped marker lowering should succeed");
+            assert_eq!(
+                jsast::expr_to_string(&expr),
+                expected,
+                "case {section_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn new_callback_markers_decline_wrong_arity() {
+        const JS_VAL: TypeId = TypeId(30);
+        let mut interns = Interns::default();
+        interns.intern_type(type_desc(
+            JS_VAL,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            false,
+            false,
+        ));
+        let summary = empty_summary();
+        let opts = Opts::default();
+
+        for (section_name, arg_count, needle) in [
+            ("rcgjs.host.callbackonce", 0usize, "takes one closure"),
+            ("rcgjs.host.callbackmut", 2usize, "takes one closure"),
+            ("rcgjs.host.callbackdisposable", 0usize, "takes one closure"),
+            (
+                "rcgjs.host.callbackscoped",
+                1usize,
+                "takes a closure and a scope closure",
+            ),
+            (
+                "rcgjs.host.callbackscopedmut",
+                1usize,
+                "takes a closure and a scope closure",
+            ),
+            (
+                "rcgjs.host.callbackscopedonce",
+                0usize,
+                "takes a closure and a scope closure",
+            ),
+        ] {
+            let section = interns.intern_str(section_name);
+            let link = interns.intern_str("bad_marker");
+            let sig = Signature {
+                abi: AbiSignature {
+                    parameters: arg_count as u16,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![JS_VAL; arg_count],
+                result: JS_VAL,
+            };
+            let mut b = FuncBuilder::new(item(300), sig);
+            let args: Vec<ValueId> = (0..arg_count).map(|_| b.param(JS_VAL, NO_ORIGIN)).collect();
+            let _ = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(301),
+                        link_name: link,
+                    },
+                    function: None,
+                    args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: Some(HostPayload::Marker {
+                        section,
+                        def: def(301),
+                        helpers: Vec::new(),
+                    }),
+                },
+                JS_VAL,
+                NO_ORIGIN,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            let func = b.finish();
+            let op = func.blocks[RBlockId(0)].all_ops().next().expect("call op");
+            let plan = Plan::default();
+            let mut cx = JsCx::new(
+                &func,
+                &plan,
+                &interns.types,
+                &interns,
+                &opts,
+                &summary,
+                None,
+            );
+            let err = lower_call(&mut cx, op).expect_err("wrong arity must decline");
+            assert!(err.to_string().contains(needle), "{section_name}: {err}");
+        }
+    }
+
+    struct VariadicTypeIds {
+        js_val: TypeId,
+        js_array: TypeId,
+        str_ty: TypeId,
+        ref_str: TypeId,
+        ref_slice_js_val: TypeId,
+        ref_slice_str: TypeId,
+        wrapped_slice_js_val: TypeId,
+        arr2_js_val: TypeId,
+        arr0_js_val: TypeId,
+        bad_ptr_slice: TypeId,
+    }
+
+    fn variadic_interns() -> (Interns, VariadicTypeIds) {
+        use rcgjs_object::jir::types::{NominalForm, TransparentField};
+
+        let ids = VariadicTypeIds {
+            js_val: TypeId(40),
+            js_array: TypeId(41),
+            str_ty: TypeId(42),
+            ref_str: TypeId(43),
+            ref_slice_js_val: TypeId(45),
+            ref_slice_str: TypeId(47),
+            wrapped_slice_js_val: TypeId(48),
+            arr2_js_val: TypeId(49),
+            arr0_js_val: TypeId(50),
+            bad_ptr_slice: TypeId(51),
+        };
+        const SLICE_JS_VAL: TypeId = TypeId(44);
+        const SLICE_STR: TypeId = TypeId(46);
+
+        let mut interns = Interns::default();
+        interns.intern_type(type_desc(
+            ids.js_val,
+            TypeKind::Adt {
+                def: def(40),
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: Vec::new(),
+                niche: None,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(
+            ids.js_array,
+            TypeKind::Adt {
+                def: def(41),
+                form: NominalForm::Struct,
+                args: vec![ids.js_val],
+                variants: Vec::new(),
+                niche: None,
+            },
+            false,
+            false,
+        ));
+        interns.intern_type(type_desc(ids.str_ty, TypeKind::Str, true, false));
+        let mut ref_str_desc = type_desc(
+            ids.ref_str,
+            TypeKind::Reference {
+                pointee: ids.str_ty,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        ref_str_desc.js.pointer_form = Some(PointerForm::Str);
+        interns.intern_type(ref_str_desc);
+
+        interns.intern_type(type_desc(
+            SLICE_JS_VAL,
+            TypeKind::Slice(ids.js_val),
+            true,
+            false,
+        ));
+        let mut ref_slice_js = type_desc(
+            ids.ref_slice_js_val,
+            TypeKind::Reference {
+                pointee: SLICE_JS_VAL,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        ref_slice_js.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.intern_type(ref_slice_js);
+
+        interns.intern_type(type_desc(
+            SLICE_STR,
+            TypeKind::Slice(ids.ref_str),
+            true,
+            false,
+        ));
+        let mut ref_slice_s = type_desc(
+            ids.ref_slice_str,
+            TypeKind::Reference {
+                pointee: SLICE_STR,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        ref_slice_s.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.intern_type(ref_slice_s);
+
+        let mut wrapped = type_desc(
+            ids.wrapped_slice_js_val,
+            TypeKind::Adt {
+                def: def(48),
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: Vec::new(),
+                niche: None,
+            },
+            false,
+            false,
+        );
+        wrapped.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: ids.ref_slice_js_val,
+        });
+        wrapped.js.peeled = ids.ref_slice_js_val;
+        interns.intern_type(wrapped);
+
+        interns.intern_type(type_desc(
+            ids.arr2_js_val,
+            TypeKind::Array {
+                element: ids.js_val,
+                length: 2,
+            },
+            true,
+            false,
+        ));
+        let mut arr0 = type_desc(
+            ids.arr0_js_val,
+            TypeKind::Array {
+                element: ids.js_val,
+                length: 0,
+            },
+            false,
+            false,
+        );
+        arr0.layout.zst = true;
+        arr0.layout.size = Some(0);
+        interns.intern_type(arr0);
+
+        let mut bad_ptr = type_desc(
+            ids.bad_ptr_slice,
+            TypeKind::Reference {
+                pointee: SLICE_JS_VAL,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        bad_ptr.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(bad_ptr);
+
+        (interns, ids)
+    }
+
+    struct ExternCaseOpts<'a> {
+        opts: &'a Opts,
+        fat_str: bool,
+        last_carrier: Option<Carrier>,
+    }
+
+    impl<'a> ExternCaseOpts<'a> {
+        fn plain(opts: &'a Opts) -> Self {
+            Self {
+                opts,
+                fat_str: false,
+                last_carrier: None,
+            }
+        }
+    }
+
+    fn lower_extern_case(
+        interns: &mut Interns,
+        descriptor_body: &str,
+        params: &[(&str, TypeId)],
+        result_ty: TypeId,
+        case_opts: ExternCaseOpts<'_>,
+    ) -> Res<String> {
+        let bytes = interns.intern_bytes(descriptor_body.as_bytes());
+        let link = interns.intern_str("extern_marker");
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: params.len() as u16,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: params.iter().map(|(_, ty)| *ty).collect(),
+            result: result_ty,
+        };
+        let mut b = FuncBuilder::new(item(400), sig);
+        let mut args = Vec::with_capacity(params.len());
+        let mut plan = Plan::default();
+        for (name, ty) in params {
+            let v = b.param(*ty, NO_ORIGIN);
+            plan.names.insert(v, (*name).to_owned());
+            args.push(v);
+        }
+        let _ = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(401),
+                    link_name: link,
+                },
+                function: None,
+                args: args.clone(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host,
+                host: Some(HostPayload::Extern(bytes)),
+            },
+            result_ty,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let mut func = b.finish();
+        if let (Some(carrier), Some(last)) = (case_opts.last_carrier, args.last()) {
+            func.values[*last].carrier = carrier;
+        }
+        let op = func.blocks[RBlockId(0)]
+            .all_ops()
+            .next()
+            .expect("extern call op");
+        let summary = empty_summary();
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            interns,
+            case_opts.opts,
+            &summary,
+            ProgramPlans {
+                fat_str: case_opts.fat_str,
+                ..ProgramPlans::default()
+            },
+        );
+        lower_call(&mut cx, op).map(|expr| jsast::expr_to_string(&expr))
+    }
+
+    fn lower_variadic_side_effect_slice(
+        interns: &mut Interns,
+        ids: &VariadicTypeIds,
+        opts: &Opts,
+    ) -> String {
+        let bytes_once = interns.intern_bytes(b"3.cv.-.0,11.collectArgs");
+        let link_once = interns.intern_str("extern_once");
+        let sig_once = Signature {
+            abi: AbiSignature {
+                parameters: 0,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: Vec::new(),
+            result: ids.js_val,
+        };
+        let mut b = FuncBuilder::new(item(410), sig_once);
+        let getter_v = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(411),
+                    link_name: interns.intern_str("getSlice"),
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            ids.ref_slice_js_val,
+            NO_ORIGIN,
+        );
+        let _ = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item(412),
+                    link_name: link_once,
+                },
+                function: None,
+                args: vec![getter_v],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Host,
+                host: Some(HostPayload::Extern(bytes_once)),
+            },
+            ids.js_val,
+            NO_ORIGIN,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func_once = b.finish();
+        let op_once = func_once.blocks[RBlockId(0)]
+            .all_ops()
+            .nth(1)
+            .expect("second op");
+        let mut plan_once = Plan::default();
+        plan_once.inline.insert(getter_v);
+        let summary = empty_summary();
+        let mut cx_once = JsCx::new(
+            &func_once,
+            &plan_once,
+            &interns.types,
+            interns,
+            opts,
+            &summary,
+            None,
+        );
+        cx_once.cache_expr(getter_v, jsast::call(jsast::id("getSlice"), Vec::new()));
+        jsast::expr_to_string(&lower_call(&mut cx_once, op_once).unwrap())
+    }
+
+    #[test]
+    fn js_extern_variadic_lowers_all_call_shapes_and_argument_kinds() {
+        let (mut interns, ids) = variadic_interns();
+        let opts_utf16 = Opts {
+            str_repr: rcgjs_object::opts::StrRepr::Utf16,
+            ..Opts::default()
+        };
+        let opts_bytes = Opts {
+            str_repr: rcgjs_object::opts::StrRepr::Bytes,
+            ..Opts::default()
+        };
+        let react_create_element = format!(
+            "{}(tag, props, ...children.$b.slice(children.$o, children.$o + children.$l))",
+            rcgjs_object::host::extern_import_name("react", "createElement")
+        );
+
+        type VariadicCase<'a> = (&'a str, Vec<(&'a str, TypeId)>, ExternCaseOpts<'a>, String);
+        let cases: Vec<VariadicCase<'_>> = vec![
+            (
+                "3.cv.-.0,13.createElement",
+                vec![
+                    ("tag", ids.ref_str),
+                    ("props", ids.js_val),
+                    ("children", ids.ref_slice_js_val),
+                ],
+                ExternCaseOpts::plain(&opts_utf16),
+                "createElement(tag, props, ...children.$b.slice(children.$o, children.$o + children.$l))".to_owned(),
+            ),
+            (
+                "3.cv.-.0,11.console.log",
+                vec![("args", ids.ref_slice_js_val)],
+                ExternCaseOpts {
+                    opts: &opts_utf16,
+                    fat_str: false,
+                    last_carrier: Some(Carrier::SliceView),
+                },
+                "console.log(...args.$b.slice(args.$o, args.$o + args.$l))".to_owned(),
+            ),
+            (
+                "3.cv.-.5,13.reactcreateElement",
+                vec![
+                    ("tag", ids.ref_str),
+                    ("props", ids.js_val),
+                    ("children", ids.wrapped_slice_js_val),
+                ],
+                ExternCaseOpts::plain(&opts_utf16),
+                react_create_element,
+            ),
+            (
+                "3.cv.-.0,13.createElement",
+                vec![
+                    ("tag", ids.ref_str),
+                    ("props", ids.js_val),
+                    ("children", ids.js_array),
+                ],
+                ExternCaseOpts::plain(&opts_utf16),
+                "createElement(tag, props, ...children)".to_owned(),
+            ),
+            (
+                "3.cv.-.0,1.f",
+                vec![("items", ids.arr2_js_val)],
+                ExternCaseOpts::plain(&opts_utf16),
+                "f(...items)".to_owned(),
+            ),
+            (
+                "3.cv.-.0,1.f",
+                vec![("items", ids.arr0_js_val)],
+                ExternCaseOpts::plain(&opts_utf16),
+                "f(...[])".to_owned(),
+            ),
+            (
+                "3.sv.-.0,4.push",
+                vec![("arr", ids.js_val), ("items", ids.js_array)],
+                ExternCaseOpts::plain(&opts_utf16),
+                "arr.push(...items)".to_owned(),
+            ),
+            (
+                "3.sv.-.0,6.splice",
+                vec![
+                    ("arr", ids.js_val),
+                    ("start", ids.js_val),
+                    ("items", ids.ref_slice_js_val),
+                ],
+                ExternCaseOpts::plain(&opts_utf16),
+                "arr.splice(start, ...items.$b.slice(items.$o, items.$o + items.$l))".to_owned(),
+            ),
+            (
+                "3.nv.-.0,3.Foo",
+                vec![("a", ids.js_val), ("rest", ids.ref_slice_js_val)],
+                ExternCaseOpts::plain(&opts_utf16),
+                "new Foo(a, ...rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
+            ),
+            (
+                "3.nv.-.0,3.Foo",
+                vec![("a", ids.js_val), ("rest", ids.js_val)],
+                ExternCaseOpts::plain(&opts_utf16),
+                "new Foo(a, ...rest)".to_owned(),
+            ),
+            (
+                "3.mv.-.0,0.",
+                vec![
+                    ("obj", ids.js_val),
+                    ("k", ids.ref_str),
+                    ("a", ids.js_val),
+                    ("rest", ids.ref_slice_js_val),
+                ],
+                ExternCaseOpts::plain(&opts_utf16),
+                "obj[k](a, ...rest.$b.slice(rest.$o, rest.$o + rest.$l))".to_owned(),
+            ),
+            (
+                "3.mv.-.0,0.",
+                vec![
+                    ("obj", ids.js_val),
+                    ("k", ids.ref_str),
+                    ("rest", ids.js_array),
+                ],
+                ExternCaseOpts::plain(&opts_utf16),
+                "obj[k](...rest)".to_owned(),
+            ),
+            (
+                "3.cv.-.0,13.createElement",
+                vec![
+                    ("tag", ids.ref_str),
+                    ("props", ids.js_val),
+                    ("children", ids.ref_slice_str),
+                ],
+                ExternCaseOpts::plain(&opts_bytes),
+                "$t0 = __rt.bstr_out(tag), createElement($t0, props, ...children.$b.slice(children.$o, children.$o + children.$l).map(($s) => __rt.bstr_out($s)))".to_owned(),
+            ),
+            (
+                "3.cv.-.0,6.concat",
+                vec![("parts", ids.ref_slice_str)],
+                ExternCaseOpts {
+                    opts: &opts_utf16,
+                    fat_str: true,
+                    last_carrier: None,
+                },
+                "concat(...parts.$b.slice(parts.$o, parts.$o + parts.$l).map(($s) => __rt.fstr_out($s)))".to_owned(),
+            ),
+        ];
+
+        for (desc, params, case_opts, expected) in cases {
+            assert_eq!(
+                lower_extern_case(&mut interns, desc, &params, ids.js_val, case_opts).unwrap(),
+                expected,
+                "descriptor {desc}"
+            );
+        }
+    }
+
+    #[test]
+    fn js_extern_variadic_declines_missing_trailing_arg_or_invalid_slice() {
+        let (mut interns, ids) = variadic_interns();
+        let opts = Opts::default();
+
+        for (desc, params) in [
+            ("3.cv.-.0,1.f", vec![]),
+            ("3.nv.-.0,3.Foo", vec![]),
+            ("3.sv.-.0,4.push", vec![("arr", ids.js_val)]),
+            ("3.mv.-.0,0.", vec![("obj", ids.js_val), ("k", ids.ref_str)]),
+        ] {
+            let err = lower_extern_case(
+                &mut interns,
+                desc,
+                &params,
+                ids.js_val,
+                ExternCaseOpts::plain(&opts),
+            )
+            .expect_err("variadic without trailing arg must decline");
+            assert!(
+                err.to_string()
+                    .contains("at least one trailing argument to spread"),
+                "{desc}: {err}"
+            );
+        }
+
+        let err_carrier = lower_extern_case(
+            &mut interns,
+            "3.cv.-.0,1.f",
+            &[("rest", ids.ref_slice_js_val)],
+            ids.js_val,
+            ExternCaseOpts {
+                opts: &opts,
+                fat_str: false,
+                last_carrier: Some(Carrier::Virtual),
+            },
+        )
+        .expect_err("unsupported slice carrier must decline");
+        assert!(
+            err_carrier.to_string().contains("unsupported carrier"),
+            "{err_carrier}"
+        );
+
+        let err_form = lower_extern_case(
+            &mut interns,
+            "3.cv.-.0,1.f",
+            &[("rest", ids.bad_ptr_slice)],
+            ids.js_val,
+            ExternCaseOpts::plain(&opts),
+        )
+        .expect_err("unsupported slice pointer form must decline");
+        assert!(
+            err_form.to_string().contains("unsupported pointer form"),
+            "{err_form}"
+        );
+    }
+
+    #[test]
+    fn js_extern_variadic_executes_correctly_in_node() {
+        use test_node::Node;
+
+        const RUNTIME: &str = include_str!("../../../../runtime/shim.js");
+
+        let (mut interns, ids) = variadic_interns();
+        let opts_utf16 = Opts {
+            str_repr: rcgjs_object::opts::StrRepr::Utf16,
+            ..Opts::default()
+        };
+        let opts_bytes = Opts {
+            str_repr: rcgjs_object::opts::StrRepr::Bytes,
+            ..Opts::default()
+        };
+
+        let js_call_slice = lower_extern_case(
+            &mut interns,
+            "3.cv.-.0,13.createElement",
+            &[
+                ("tag", ids.ref_str),
+                ("props", ids.js_val),
+                ("children", ids.ref_slice_js_val),
+            ],
+            ids.js_val,
+            ExternCaseOpts::plain(&opts_utf16),
+        )
+        .unwrap();
+        let js_call_array = lower_extern_case(
+            &mut interns,
+            "3.cv.-.0,13.createElement",
+            &[
+                ("tag", ids.ref_str),
+                ("props", ids.js_val),
+                ("children", ids.js_array),
+            ],
+            ids.js_val,
+            ExternCaseOpts::plain(&opts_utf16),
+        )
+        .unwrap();
+        let js_method = lower_extern_case(
+            &mut interns,
+            "3.sv.-.0,4.push",
+            &[("arr", ids.js_val), ("items", ids.ref_slice_js_val)],
+            ids.js_val,
+            ExternCaseOpts::plain(&opts_utf16),
+        )
+        .unwrap();
+        let js_new = lower_extern_case(
+            &mut interns,
+            "3.nv.-.0,3.Foo",
+            &[("a", ids.js_val), ("rest", ids.ref_slice_js_val)],
+            ids.js_val,
+            ExternCaseOpts::plain(&opts_utf16),
+        )
+        .unwrap();
+        let js_computed = lower_extern_case(
+            &mut interns,
+            "3.mv.-.0,0.",
+            &[
+                ("obj", ids.js_val),
+                ("k", ids.ref_str),
+                ("a", ids.js_val),
+                ("rest", ids.ref_slice_js_val),
+            ],
+            ids.js_val,
+            ExternCaseOpts::plain(&opts_utf16),
+        )
+        .unwrap();
+        let js_bstr = lower_extern_case(
+            &mut interns,
+            "3.cv.-.0,13.createElement",
+            &[
+                ("tag", ids.ref_str),
+                ("props", ids.js_val),
+                ("children", ids.ref_slice_str),
+            ],
+            ids.js_val,
+            ExternCaseOpts::plain(&opts_bytes),
+        )
+        .unwrap();
+        let js_fstr = lower_extern_case(
+            &mut interns,
+            "3.cv.-.0,11.collectArgs",
+            &[("parts", ids.ref_slice_str)],
+            ids.js_val,
+            ExternCaseOpts {
+                opts: &opts_utf16,
+                fat_str: true,
+                last_carrier: None,
+            },
+        )
+        .unwrap();
+        let js_once = lower_variadic_side_effect_slice(&mut interns, &ids, &opts_utf16);
+        assert_eq!(
+            js_once,
+            "$t0 = getSlice(), collectArgs(...$t0.$b.slice($t0.$o, $t0.$o + $t0.$l))"
+        );
+
+        let script = format!(
+            r#"'use strict';
+{RUNTIME}
+const assert = require('node:assert/strict');
+function createElement(tag, props, ...children) {{
+  return {{ tag, props, children }};
+}}
+function collectArgs(...args) {{
+  return args;
+}}
+class Foo {{
+  constructor(a, ...rest) {{
+    this.a = a;
+    this.rest = rest;
+  }}
+}}
+
+// 1. Shape::Call with &[JsValue] (non-zero $o and empty slice) + JsArray
+{{
+  const tag = "div";
+  const props = {{ id: "root" }};
+  let children = {{ $b: ["skip", "c1", "c2", "tail"], $o: 1, $l: 2 }};
+  assert.deepEqual({js_call_slice}, {{ tag: "div", props, children: ["c1", "c2"] }});
+  children = {{ $b: ["ignored"], $o: 0, $l: 0 }};
+  assert.deepEqual({js_call_slice}, {{ tag: "div", props, children: [] }});
+}}
+{{
+  const tag = "span";
+  const props = null;
+  const children = ["a", 2, true];
+  assert.deepEqual({js_call_array}, {{ tag: "span", props: null, children: ["a", 2, true] }});
+}}
+
+// 2. Shape::Method with &[JsValue]
+{{
+  const arr = [1];
+  const items = {{ $b: [0, 2, 3, 4, 99], $o: 1, $l: 3 }};
+  const len = {js_method};
+  assert.equal(len, 4);
+  assert.deepEqual(arr, [1, 2, 3, 4]);
+}}
+
+// 3. Shape::New with &[JsValue]
+{{
+  const a = "head";
+  const rest = {{ $b: ["pad", 10, 20, "pad"], $o: 1, $l: 2 }};
+  const inst = {js_new};
+  assert.ok(inst instanceof Foo);
+  assert.equal(inst.a, "head");
+  assert.deepEqual(inst.rest, [10, 20]);
+}}
+
+// 4. Shape::ComputedMethod with &[JsValue]
+{{
+  const obj = {{
+    tag: "receiver",
+    combine(a, ...rest) {{
+      return [this.tag, a, ...rest];
+    }},
+  }};
+  const k = "combine";
+  const a = 1;
+  const rest = {{ $b: [9, 2, 3, 9], $o: 1, $l: 2 }};
+  assert.deepEqual({js_computed}, ["receiver", 1, 2, 3]);
+}}
+
+// 5. &[&str] under js-str=bytes (non-ASCII UTF-8 byte strings decoded via __rt.bstr_out)
+{{
+  let $t0;
+  const tag = "d\xc3\xa9v";
+  const props = {{}};
+  const children = {{ $b: ["pad", "caf\xc3\xa9", "\xf0\x9f\xa6\x80", "pad"], $o: 1, $l: 2 }};
+  assert.deepEqual(({js_bstr}), {{ tag: "dév", props, children: ["café", "🦀"] }});
+}}
+
+// 6. &[&str] under selective fat_str (decoded via __rt.fstr_out)
+{{
+  const enc = new TextEncoder();
+  const s1 = enc.encode("xxcaféyy");
+  const s2 = enc.encode("🦀");
+  const parts = {{
+    $b: [
+      {{ $b: new Uint8Array(0), $o: 0, $l: 0 }},
+      {{ $b: s1, $o: 2, $l: 5 }},
+      {{ $b: s2, $o: 0, $l: s2.length }},
+    ],
+    $o: 1,
+    $l: 2,
+  }};
+  assert.deepEqual(({js_fstr}), ["café", "🦀"]);
+}}
+
+// 7. Side-effecting slice expression runs exactly once
+{{
+  let $t0;
+  let calls = 0;
+  function getSlice() {{
+    calls += 1;
+    return {{ $b: ["skip", 7, 8, "tail"], $o: 1, $l: 2 }};
+  }}
+  assert.deepEqual(({js_once}), [7, 8]);
+  assert.equal(calls, 1);
+}}
+console.log("VARIADIC_EXTERN_NODE_OK");
+"#
+        );
+
+        let output = test_node::run(Node::Stdin(&script)).expect("node execution failed");
+        assert!(
+            output.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "VARIADIC_EXTERN_NODE_OK"
+        );
+    }
+}

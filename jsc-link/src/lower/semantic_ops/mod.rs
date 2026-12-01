@@ -592,7 +592,9 @@ pub fn support_of(
         BodySemantic::Ordinary
         | BodySemantic::PanicImpl
         | BodySemantic::JsExport
-        | BodySemantic::JsExportOut => Err(SemanticDecline::NotAStandardOperation),
+        | BodySemantic::JsExportOut
+        | BodySemantic::JsMarshalToJs
+        | BodySemantic::JsMarshalFromJs => Err(SemanticDecline::NotAStandardOperation),
     }
 }
 

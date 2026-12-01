@@ -243,7 +243,9 @@ fn map_kv<'a>(
         BodySemantic::Ordinary
         | BodySemantic::PanicImpl
         | BodySemantic::JsExport
-        | BodySemantic::JsExportOut => {
+        | BodySemantic::JsExportOut
+        | BodySemantic::JsMarshalToJs
+        | BodySemantic::JsMarshalFromJs => {
             return Err(SemanticDecline::NotAStandardOperation);
         }
     };

@@ -32,6 +32,9 @@
 //!   recursive field/element marshaling when any constituent requires conversion.
 //! - `BodySemantic::JsExportOut` (`link_section = "rcgjs.export.out.v1"`): direct Rust→JS return
 //!   marshaling helper for `#[js_export] async fn`.
+//! - `BodySemantic::JsMarshalToJs` (`link_section = "rcgjs.export.tojs.v1"`) and
+//!   `BodySemantic::JsMarshalFromJs` (`link_section = "rcgjs.export.fromjs.v1"`): compiler-driven
+//!   `MarshalPool` intrinsics backing `mires::marshal_to_js` / `marshal_from_js`.
 
 mod classify;
 mod emit_in;
@@ -40,9 +43,13 @@ mod helpers;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
+
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::semantic::Signature;
-use rcgjs_object::jir::types::{TypeId, TypeTable};
+use rcgjs_object::jir::types::{
+    BoundaryKind, PinnedBoundary, PointerForm, TypeId, TypeKind, TypeTable,
+};
 use rcgjs_object::jsast::{self, Expr, Stmt};
 
 use crate::analysis::heap::HeapPlan;
@@ -201,7 +208,7 @@ pub fn lower_export_out_body(cx: &BoundaryCx<'_>, param_name: &str, value_ty: Ty
     }
     let mut pool = MarshalPool::new();
     pool.record_return(cx, value_ty);
-    let mut stmts = {
+    let stmts = {
         let mut emitter = MarshalEmitter::new_export_out(cx, &mut pool);
         match classify_return(cx, value_ty) {
             ReturnPlan::Result(res) => emitter.result_return_stmts(jsast::id(param_name), &res),
@@ -212,6 +219,162 @@ pub fn lower_export_out_body(cx: &BoundaryCx<'_>, param_name: &str, value_ty: Ty
             ReturnPlan::Value(_) => vec![jsast::ret(jsast::id(param_name))],
         }
     };
+    prepend_helpers(&mut pool, stmts)
+}
+
+/// Lowers the complete body of an internal `BodySemantic::JsMarshalToJs` intrinsic
+/// (`link_section = "rcgjs.export.tojs.v1"`, `fn __mires_marshal_to_js<T: ?Sized>(value: &T) -> JsValue`).
+///
+/// Unlike [`lower_export_out_body`], top-level `Result<T, E>` is marshaled directly as a tagged
+/// value (`{ TAG: "Ok", _0: ... } | { TAG: "Err", _0: ... }`) rather than throwing on `Err`.
+/// Shared references `&T` are transparently unwrapped according to their [`PointerForm`]
+/// (`Slot` dereferences `$p0.$b[$p0.$o]`, `Thin` forwards `$p0` at `T`, while `&str` and `&[T]`
+/// marshal directly), ZST values return `undefined`, and any cyclic or shared helpers are hoisted
+/// at the top of the function body.
+pub fn lower_marshal_to_js_body(
+    cx: &BoundaryCx<'_>,
+    param_name: &str,
+    value_ty: TypeId,
+) -> Vec<Stmt> {
+    let Some((raw_expr, target_ty)) = unwrap_shared_ref_for_marshal(cx, param_name, value_ty)
+    else {
+        return vec![jsast::ret(jsast::undefined())];
+    };
+    let mut pool = MarshalPool::with_reserved([param_name.to_owned()]);
+    pool.record_type(
+        cx,
+        target_ty,
+        ConvertMode {
+            dir: Dir::RustToJs,
+            convert_str_refs: cx.converts_str_refs(),
+        },
+    );
+    let stmts = {
+        let mut emitter = MarshalEmitter::new_export_out(cx, &mut pool);
+        let expr = if emitter.needs_rust_to_js_value(target_ty) {
+            emitter.rust_to_js(raw_expr, target_ty)
+        } else {
+            raw_expr
+        };
+        vec![jsast::ret(expr)]
+    };
+    prepend_helpers(&mut pool, stmts)
+}
+
+/// Lowers the complete body of an internal `BodySemantic::JsMarshalFromJs` intrinsic
+/// (`link_section = "rcgjs.export.fromjs.v1"`, `fn __mires_marshal_from_js<T>(value: JsValue) -> T`).
+///
+/// - ZST return types (`()`) emit `return undefined;`.
+/// - Identity types emit bare `return $p0;`.
+/// - All other types (structs, enums, `Result`, `Option`, `Vec`, `String`, `Box`, cyclic ADTs,
+///   host maps/sets, tuples, arrays) convert `param_name` via [`MarshalPool`] in `Dir::JsToRust`,
+///   hoisting any cyclic or shared `$m_in_N` helpers at the top of the body.
+pub fn lower_marshal_from_js_body(
+    cx: &BoundaryCx<'_>,
+    param_name: &str,
+    ret_ty: TypeId,
+) -> Vec<Stmt> {
+    if cx.table.is_zst(ret_ty) {
+        return vec![jsast::ret(jsast::undefined())];
+    }
+    let mut pool = MarshalPool::with_reserved([param_name.to_owned()]);
+    pool.record_type(
+        cx,
+        ret_ty,
+        ConvertMode {
+            dir: Dir::JsToRust,
+            convert_str_refs: cx.converts_str_refs(),
+        },
+    );
+    let stmts = {
+        let mut emitter = MarshalEmitter::new_wrapper(cx, &mut pool);
+        let expr = if emitter.needs_js_to_rust_value(ret_ty) {
+            emitter.js_to_rust(jsast::id(param_name), ret_ty)
+        } else {
+            jsast::id(param_name)
+        };
+        vec![jsast::ret(expr)]
+    };
+    prepend_helpers(&mut pool, stmts)
+}
+
+/// Unwraps outer shared reference layers (`&T`, `&&T`, ...) passed to `marshal_to_js` into the
+/// underlying value expression and target Rust type, returning `None` when the target is a ZST.
+fn unwrap_shared_ref_for_marshal(
+    cx: &BoundaryCx<'_>,
+    param_name: &str,
+    value_ty: TypeId,
+) -> Option<(Expr, TypeId)> {
+    let mut expr = jsast::id(param_name);
+    let mut ty = value_ty;
+    let mut seen = BTreeSet::new();
+    let mut slot_depth = 0usize;
+    while seen.insert(ty) {
+        if cx.table.is_zst(ty) {
+            return None;
+        }
+        let Some(desc) = cx.table.get(ty) else {
+            break;
+        };
+        if desc.meta.boundary_kind != BoundaryKind::None
+            || desc.meta.boundary == PinnedBoundary::Host
+            || desc.js.crosses_transparent_union
+        {
+            break;
+        }
+        if let TypeKind::Pattern(inner) = desc.kind {
+            ty = inner;
+            continue;
+        }
+        if let Some(transparent) = desc.js.transparent {
+            ty = transparent.ty;
+            continue;
+        }
+        let TypeKind::Reference {
+            pointee,
+            mutable: false,
+        } = desc.kind
+        else {
+            break;
+        };
+        match cx.table.pointer_form(ty) {
+            Some(PointerForm::Slot) => {
+                if cx.table.is_zst(pointee) {
+                    return None;
+                }
+                expr = match cx.table.get(cx.table.peeled(pointee)).map(|d| &d.kind) {
+                    Some(TypeKind::Array { length, .. }) => {
+                        jsast::rt_call("read_array", vec![expr, jsast::num(*length as f64)])
+                    }
+                    _ if matches!(expr, Expr::Ident(_)) => rcgjs_object::ptr::slot_element(expr),
+                    _ => {
+                        let tmp = format!("$ms{slot_depth}");
+                        slot_depth += 1;
+                        let tmp_id = jsast::id(tmp.clone());
+                        jsast::call(
+                            jsast::arrow(vec![tmp], rcgjs_object::ptr::slot_element(tmp_id)),
+                            vec![expr],
+                        )
+                    }
+                };
+                ty = pointee;
+            }
+            Some(PointerForm::Thin) => {
+                if cx.table.is_zst(pointee) {
+                    return None;
+                }
+                ty = pointee;
+            }
+            _ => break,
+        }
+    }
+    if cx.table.is_zst(ty) {
+        return None;
+    }
+    Some((expr, ty))
+}
+
+fn prepend_helpers(pool: &mut MarshalPool, mut stmts: Vec<Stmt>) -> Vec<Stmt> {
     let helpers = pool.take_helpers();
     if helpers.is_empty() {
         return stmts;

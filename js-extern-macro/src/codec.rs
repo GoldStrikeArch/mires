@@ -1,5 +1,6 @@
 //! `#[derive(ToJs)]` and `#[derive(FromJs)]` zero-`serde` JS-native codec derives.
 
+use mires_marker_abi::export::RenameRule;
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{
@@ -10,83 +11,11 @@ use syn::{
     GenericParam, Generics, Ident, LitStr, Path, Token, Variant,
 };
 
-use crate::export::{rt_support_path, to_camel_case};
-
-/// Case conversion rule accepted by `#[js(rename_all = "..")]`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CaseRule {
-    Camel,
-    Snake,
-    Pascal,
-    Kebab,
-    ScreamingSnake,
-}
-
-impl CaseRule {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "camelCase" => Some(Self::Camel),
-            "snake_case" => Some(Self::Snake),
-            "PascalCase" => Some(Self::Pascal),
-            "kebab-case" => Some(Self::Kebab),
-            "SCREAMING_SNAKE_CASE" => Some(Self::ScreamingSnake),
-            _ => None,
-        }
-    }
-
-    fn apply(self, ident: &str) -> String {
-        match self {
-            Self::Camel => to_camel_case(&to_snake_case(ident)),
-            Self::Snake => to_snake_case(ident),
-            Self::Pascal => to_pascal_case(ident),
-            Self::Kebab => to_snake_case(ident).replace('_', "-"),
-            Self::ScreamingSnake => to_snake_case(ident).to_ascii_uppercase(),
-        }
-    }
-}
-
-fn to_snake_case(ident: &str) -> String {
-    let mut out = String::with_capacity(ident.len() + 4);
-    let chars: Vec<char> = ident.chars().collect();
-    for (i, &ch) in chars.iter().enumerate() {
-        if ch.is_ascii_uppercase() {
-            if i > 0 {
-                let prev = chars[i - 1];
-                let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
-                if prev != '_' && (prev.is_ascii_lowercase() || prev.is_ascii_digit() || next_lower)
-                {
-                    out.push('_');
-                }
-            }
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-fn to_pascal_case(ident: &str) -> String {
-    let mut out = String::with_capacity(ident.len());
-    let mut upper_next = true;
-    for ch in ident.chars() {
-        if ch == '_' {
-            upper_next = true;
-            continue;
-        }
-        if upper_next {
-            out.push(ch.to_ascii_uppercase());
-            upper_next = false;
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
+use crate::export::rt_support_path;
 
 #[derive(Default)]
 struct ContainerOpts {
-    rename_all: Option<CaseRule>,
+    rename_all: Option<RenameRule>,
     tag: Option<(Span, String)>,
     crate_path: Option<Path>,
 }
@@ -94,7 +23,7 @@ struct ContainerOpts {
 #[derive(Default)]
 struct VariantOpts {
     rename: Option<String>,
-    rename_all: Option<CaseRule>,
+    rename_all: Option<RenameRule>,
 }
 
 #[derive(Default)]
@@ -160,7 +89,7 @@ fn parse_container_opts(attrs: &[Attribute]) -> syn::Result<ContainerOpts> {
                             "duplicate `rename_all` in `#[js(..)]`",
                         ));
                     }
-                    let rule = CaseRule::parse(&val.value()).ok_or_else(|| {
+                    let rule = RenameRule::parse(&val.value()).ok_or_else(|| {
                         syn::Error::new(
                             val.span(),
                             format!(
@@ -231,7 +160,7 @@ fn parse_variant_opts(attrs: &[Attribute]) -> syn::Result<VariantOpts> {
                             "duplicate `rename_all` in `#[js(..)]`",
                         ));
                     }
-                    let rule = CaseRule::parse(&val.value()).ok_or_else(|| {
+                    let rule = RenameRule::parse(&val.value()).ok_or_else(|| {
                         syn::Error::new(
                             val.span(),
                             format!("unknown `rename_all` rule `{}`", val.value()),
@@ -309,7 +238,7 @@ fn parse_field_opts(attrs: &[Attribute]) -> syn::Result<FieldOpts> {
     Ok(opts)
 }
 
-fn field_js_name(ident: &Ident, opts: &FieldOpts, rename_all: Option<CaseRule>) -> String {
+fn field_js_name(ident: &Ident, opts: &FieldOpts, rename_all: Option<RenameRule>) -> String {
     if let Some(rename) = &opts.rename {
         return rename.clone();
     }
@@ -321,7 +250,7 @@ fn field_js_name(ident: &Ident, opts: &FieldOpts, rename_all: Option<CaseRule>) 
     }
 }
 
-fn variant_js_name(ident: &Ident, opts: &VariantOpts, rename_all: Option<CaseRule>) -> String {
+fn variant_js_name(ident: &Ident, opts: &VariantOpts, rename_all: Option<RenameRule>) -> String {
     if let Some(rename) = &opts.rename {
         return rename.clone();
     }
@@ -444,7 +373,7 @@ fn expand_struct_to_js(
 
 fn expand_named_fields_to_js(
     fields: &FieldsNamed,
-    rename_all: Option<CaseRule>,
+    rename_all: Option<RenameRule>,
     rt: &TokenStream,
     bound_locals: bool,
 ) -> syn::Result<TokenStream> {
@@ -554,7 +483,7 @@ fn expand_struct_from_js(
 
 fn expand_named_fields_from_js(
     fields: &FieldsNamed,
-    rename_all: Option<CaseRule>,
+    rename_all: Option<RenameRule>,
     rt: &TokenStream,
 ) -> syn::Result<Vec<TokenStream>> {
     let mut inits = Vec::with_capacity(fields.named.len());
@@ -680,7 +609,7 @@ fn expand_enum_to_js(
 
 fn expand_external_variant_to_js(
     variant: &Variant,
-    container_rename: Option<CaseRule>,
+    container_rename: Option<RenameRule>,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
     let vopts = parse_variant_opts(&variant.attrs)?;
@@ -725,7 +654,7 @@ fn expand_external_variant_to_js(
 
 fn expand_tagged_enum_to_js(
     data: &DataEnum,
-    container_rename: Option<CaseRule>,
+    container_rename: Option<RenameRule>,
     tag: &str,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
@@ -870,7 +799,7 @@ fn expand_enum_from_js(
 fn expand_tagged_enum_from_js(
     ident: &Ident,
     data: &DataEnum,
-    container_rename: Option<CaseRule>,
+    container_rename: Option<RenameRule>,
     tag: &str,
     rt: &TokenStream,
 ) -> syn::Result<TokenStream> {
@@ -1013,5 +942,62 @@ mod tests {
         assert!(derive_both(r#"pub union Raw { a: u32, b: f32 }"#)
             .unwrap_err()
             .contains("not supported on unions"));
+    }
+
+    #[test]
+    fn shared_rename_rule_matches_marker_abi_across_all_five_conventions() {
+        let cases = [
+            ("camelCase", RenameRule::CamelCase, "orderId", "setQuery"),
+            ("snake_case", RenameRule::SnakeCase, "order_id", "set_query"),
+            ("PascalCase", RenameRule::PascalCase, "OrderId", "SetQuery"),
+            ("kebab-case", RenameRule::KebabCase, "order-id", "set-query"),
+            (
+                "SCREAMING_SNAKE_CASE",
+                RenameRule::ScreamingSnakeCase,
+                "ORDER_ID",
+                "SET_QUERY",
+            ),
+        ];
+        for (raw, expected_rule, expected_field, expected_variant) in cases {
+            assert_eq!(RenameRule::parse(raw), Some(expected_rule));
+            assert_eq!(expected_rule.apply("order_id"), expected_field);
+            assert_eq!(expected_rule.apply("SetQuery"), expected_variant);
+
+            let struct_src = format!(
+                r#"
+                #[js(rename_all = "{raw}")]
+                pub struct Payload {{
+                    pub order_id: u32,
+                }}
+                "#
+            );
+            let (s_to, s_from) = derive_both(&struct_src).unwrap();
+            assert!(
+                s_to.contains(&format!("\"{expected_field}\"")),
+                "{raw}: {s_to}"
+            );
+            assert!(
+                s_from.contains(&format!("\"{expected_field}\"")),
+                "{raw}: {s_from}"
+            );
+
+            let enum_src = format!(
+                r#"
+                #[js(tag = "kind", rename_all = "{raw}")]
+                pub enum Event {{
+                    SetQuery {{ #[js(rename = "q")] query_text: String }},
+                }}
+                "#
+            );
+            let (e_to, e_from) = derive_both(&enum_src).unwrap();
+            assert!(
+                e_to.contains(&format!("\"{expected_variant}\"")),
+                "{raw}: {e_to}"
+            );
+            assert!(
+                e_from.contains(&format!("\"{expected_variant}\"")),
+                "{raw}: {e_from}"
+            );
+        }
     }
 }

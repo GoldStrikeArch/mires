@@ -634,7 +634,12 @@ impl<'a> EnumBoundaryScanner<'a> {
         let is_js_boundary_item = item.linkage.exported
             || item.kind == ItemKind::Import
             || item.dts.is_some()
-            || body.semantic == BodySemantic::JsExportOut;
+            || matches!(
+                body.semantic,
+                BodySemantic::JsExportOut
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs
+            );
         let item_is_offered = self.offered_set.contains(item.name.as_str());
         if is_js_boundary_item {
             self.walk_signature_both(body, interns);
@@ -889,14 +894,120 @@ impl<'a> EnumBoundaryScanner<'a> {
         }
     }
 
+    fn resolve_offered_closure(
+        &self,
+        ty: TypeId,
+        check_drop: bool,
+    ) -> Option<(&'a Body, &'a Interns)> {
+        let closure_peeled = peel_global(ty, self.global_types);
+        let closure_desc = self.global_types.get(&closure_peeled)?;
+        let TypeKind::Closure { def, .. } = closure_desc.kind else {
+            return None;
+        };
+        let closure_item_id = ItemId {
+            definition: def,
+            instantiation: closure_peeled.0,
+        };
+        let &closure_name = self.items_by_id.get(&closure_item_id)?;
+        if !self.offered_set.contains(closure_name) {
+            return None;
+        }
+        let closure_item = self.table.get(closure_name)?;
+        let (Some(c_body), Some(c_interns)) =
+            (closure_item.jir.body.as_ref(), closure_item.jir.interns())
+        else {
+            return None;
+        };
+        if check_drop && closure_desc.layout.needs_drop {
+            let &glue_name = self.drop_glue_by_ty.get(&closure_peeled)?;
+            if !self.offered_set.contains(glue_name) {
+                return None;
+            }
+        }
+        Some((c_body, c_interns))
+    }
+
+    fn is_offered_module_init_callee(&self, ty: TypeId, interns: &Interns) -> bool {
+        let peeled = peel_global(ty, self.global_types);
+        let Some(desc) = lookup_desc(peeled, &interns.types, self.global_types) else {
+            return false;
+        };
+        match &desc.kind {
+            TypeKind::Closure { upvars, .. } => {
+                upvars.iter().all(|&u| is_zst_global(u, self.global_types))
+                    && self.resolve_offered_closure(ty, false).is_some()
+            }
+            TypeKind::FnDef { def, instance, .. } => {
+                let item_id = instance.map(|direct| direct.item).unwrap_or(ItemId {
+                    definition: *def,
+                    instantiation: peeled.0,
+                });
+                let target_name = self.items_by_id.get(&item_id).copied().or_else(|| {
+                    interns.types.get(peeled).and_then(|local_desc| {
+                        let TypeKind::FnDef {
+                            instance: Some(direct),
+                            ..
+                        } = &local_desc.kind
+                        else {
+                            return None;
+                        };
+                        interns.str(direct.link_name)
+                    })
+                });
+                target_name.is_some_and(|name| self.offered_set.contains(name))
+            }
+            _ => false,
+        }
+    }
+
     /// Handles closure-taking and async-driver `rcgjs.host.*` markers whose JS host wrappers store
     /// a Rust closure environment or coroutine future opaquely without inspecting its captured
     /// fields or saved locals.
     fn handle_opaque_host_marker(&mut self, marker: &str, call: &Call, interns: &Interns) -> bool {
-        // 1. Closure-taking markers: JS receives `(...$a) => body(env, ...$a)`.
+        // 0. Module-level constant hoisting (`init`, `once`) and dynamic chunk loading
+        // (`importchunk`). `init`/`once` invoke an offered zero-capture Rust initializer whose
+        // return value flows directly back to Rust without crossing the JS host boundary.
+        if matches!(marker, "init" | "once") && call.arguments.len() == 1 {
+            return self.is_offered_module_init_callee(call.arguments[0].ty, interns);
+        }
+        if marker == "importchunk" && call.arguments.len() == 1 {
+            self.walk_both(call.arguments[0].ty, interns);
+            self.walk_both(call.destination.ty, interns);
+            return true;
+        }
+
+        // 1a. Scoped two-closure markers: JS receives `(f, scope)` and returns `scope(wrapped)`
+        // verbatim back to the offered Rust caller without inspecting `Out`.
+        if matches!(
+            marker,
+            "callbackscoped" | "callbackscopedmut" | "callbackscopedonce"
+        ) && call.arguments.len() == 2
+        {
+            let Some((f_body, f_interns)) =
+                self.resolve_offered_closure(call.arguments[0].ty, false)
+            else {
+                return false;
+            };
+            let Some((s_body, s_interns)) =
+                self.resolve_offered_closure(call.arguments[1].ty, false)
+            else {
+                return false;
+            };
+            for &inp in f_body.signature.arguments.iter().skip(1) {
+                self.walk_both(inp, f_interns);
+            }
+            self.walk_both(f_body.signature.result, f_interns);
+            for &inp in s_body.signature.arguments.iter().skip(1) {
+                self.walk_both(inp, s_interns);
+            }
+            return true;
+        }
+
+        // 1b. Single-closure markers: JS receives `(...$a) => body(env, ...$a)`.
         let closure_idx = match marker {
-            "callback0" | "callback1" | "callback2" | "callback3" | "callback4" | "promise"
-            | "localwaker" | "microtask" | "task" | "try"
+            "callback0" | "callback1" | "callback2" | "callback3" | "callback4"
+            | "callbackonce" | "callbackmut" | "callbackdisposable" | "promise" | "localwaker"
+            | "microtask" | "task" | "try"
                 if call.arguments.len() == 1 =>
             {
                 Some(0usize)
@@ -905,39 +1016,12 @@ impl<'a> EnumBoundaryScanner<'a> {
             _ => None,
         };
         if let Some(c_idx) = closure_idx {
-            let closure_peeled = peel_global(call.arguments[c_idx].ty, self.global_types);
-            let Some(closure_desc) = self.global_types.get(&closure_peeled) else {
-                return false;
-            };
-            let TypeKind::Closure { def, .. } = closure_desc.kind else {
-                return false;
-            };
-            let closure_item_id = ItemId {
-                definition: def,
-                instantiation: closure_peeled.0,
-            };
-            let Some(&closure_name) = self.items_by_id.get(&closure_item_id) else {
-                return false;
-            };
-            if !self.offered_set.contains(closure_name) {
-                return false;
-            }
-            let Some(closure_item) = self.table.get(closure_name) else {
-                return false;
-            };
-            let (Some(c_body), Some(c_interns)) =
-                (closure_item.jir.body.as_ref(), closure_item.jir.interns())
+            let check_drop = matches!(marker, "try" | "callbackonce" | "callbackdisposable");
+            let Some((c_body, c_interns)) =
+                self.resolve_offered_closure(call.arguments[c_idx].ty, check_drop)
             else {
                 return false;
             };
-            if marker == "try" && closure_desc.layout.needs_drop {
-                let Some(&glue_name) = self.drop_glue_by_ty.get(&closure_peeled) else {
-                    return false;
-                };
-                if !self.offered_set.contains(glue_name) {
-                    return false;
-                }
-            }
 
             for (i, arg) in call.arguments.iter().enumerate() {
                 if i != c_idx {
@@ -957,6 +1041,7 @@ impl<'a> EnumBoundaryScanner<'a> {
             "futurepromise" | "futurenativepromise" => (true, 1usize),
             "spawn" => (false, 1usize),
             "spawnowner" | "spawnowner.v2" => (false, 2usize),
+            "spawnscoped" => (false, 5usize),
             _ => return false,
         };
         if !self.opts.applies(OptimizerPass::FuturePoller) || call.arguments.len() != expected_args
@@ -3805,6 +3890,484 @@ mod tests {
         assert_eq!(
             updated_cgu2.enum_repr(t_opt_zst),
             Some(EnumRepr::Tag { fieldless: false })
+        );
+    }
+
+    #[test]
+    fn unified_closure_markers_preserve_internal_enum_specialization_and_protect_unoffered_drop() {
+        let mut interns = Interns::default();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_cb_once = interns.intern_str("rcgjs.host.callbackonce");
+        let s_cb_mut = interns.intern_str("rcgjs.host.callbackmut");
+        let s_cb_disp = interns.intern_str("rcgjs.host.callbackdisposable");
+        let s_cb_scoped = interns.intern_str("rcgjs.host.callbackscopedmut");
+
+        let t_u32 = TypeId(10);
+        let t_js = TypeId(11);
+        let t_opt_once = TypeId(20);
+        let t_opt_mut = TypeId(21);
+        let t_opt_disp = TypeId(22);
+        let t_opt_scoped_cap = TypeId(23);
+        let t_opt_scoped_out = TypeId(24);
+        let t_cl_once = TypeId(30);
+        let t_cl_mut = TypeId(31);
+        let t_cl_disp = TypeId(32);
+        let t_cl_scoped_f = TypeId(33);
+        let t_cl_scoped_s = TypeId(34);
+
+        let mk_closure = |id: TypeId, def_hash: u64, upvars: Vec<TypeId>, needs_drop: bool| {
+            let mut desc = TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Closure {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: def_hash,
+                    },
+                    upvars,
+                    fn_pointer_shim: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(4),
+                    align: Some(4),
+                    sized: true,
+                    needs_drop,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js: base_facts(id),
+            };
+            desc.js.is_indirect = true;
+            desc
+        };
+
+        for desc in [
+            u32_desc(t_u32),
+            js_value_desc(t_js),
+            option_desc(t_opt_once, t_u32, s_none, s_some, s_f0),
+            option_desc(t_opt_mut, t_u32, s_none, s_some, s_f0),
+            option_desc(t_opt_disp, t_u32, s_none, s_some, s_f0),
+            option_desc(t_opt_scoped_cap, t_u32, s_none, s_some, s_f0),
+            option_desc(t_opt_scoped_out, t_u32, s_none, s_some, s_f0),
+            mk_closure(t_cl_once, 30, vec![t_opt_once], true),
+            mk_closure(t_cl_mut, 31, vec![t_opt_mut], false),
+            mk_closure(t_cl_disp, 32, vec![t_opt_disp], true),
+            mk_closure(t_cl_scoped_f, 33, vec![t_opt_scoped_cap], false),
+            mk_closure(t_cl_scoped_s, 34, Vec::new(), false),
+        ] {
+            interns.types.insert(desc);
+        }
+        let shared = Arc::new(interns);
+
+        let mk_fn = |name: &str, def_hash: u64, inst: u128, args: Vec<TypeId>, result: TypeId| {
+            let mut item = dummy_item(name, shared.clone(), result, false);
+            let body = item.jir.body.as_mut().unwrap();
+            body.item = ItemId {
+                definition: rcgjs_object::jir::semantic::DefinitionId {
+                    crate_id: 1,
+                    local_hash: def_hash,
+                },
+                instantiation: inst,
+            };
+            body.signature.arguments = args;
+            body.signature.result = result;
+            item
+        };
+        let mk_glue = |name: &str, def_hash: u64, ty: TypeId| {
+            let mut item = mk_fn(name, def_hash, ty.0, vec![ty], t_u32);
+            item.jir.body.as_mut().unwrap().semantic = BodySemantic::DropGlue(ty);
+            item
+        };
+        let mk_marker_call = |id: u32,
+                              section: rcgjs_object::jir::interns::StrId,
+                              args: Vec<TypeId>,
+                              dest: TypeId| {
+            BasicBlock {
+                id: BlockId(id),
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Call(Call {
+                    function: dummy_operand(t_u32),
+                    callee: Callee::Direct {
+                        item: ItemId {
+                            definition: rcgjs_object::jir::semantic::DefinitionId {
+                                crate_id: 1,
+                                local_hash: 900 + u64::from(id),
+                            },
+                            instantiation: u128::from(id),
+                        },
+                        link_name: section,
+                    },
+                    semantic: CallSemantic::Ordinary,
+                    arguments: args.into_iter().map(dummy_operand).collect(),
+                    destination: dummy_place(dest),
+                    target: Some(BlockId(id + 1)),
+                    unwind: Unwind::Continue,
+                    track_caller: crate::jir::origin::CallerLocation::None,
+                    host: Some(HostPayload::Marker {
+                        section,
+                        def: rcgjs_object::jir::semantic::DefinitionId {
+                            crate_id: 1,
+                            local_hash: 900 + u64::from(id),
+                        },
+                        helpers: Vec::new(),
+                    }),
+                }),
+            }
+        };
+
+        let mut main = mk_fn("main_closures", 1, 1, Vec::new(), t_u32);
+        main.jir.body.as_mut().unwrap().kind = rcgjs_object::jir::semantic::BodyKind::Function {
+            locals: Vec::new().into(),
+            blocks: vec![
+                mk_marker_call(0, s_cb_once, vec![t_cl_once], t_js),
+                mk_marker_call(1, s_cb_mut, vec![t_cl_mut], t_js),
+                mk_marker_call(2, s_cb_disp, vec![t_cl_disp], t_js),
+                mk_marker_call(
+                    3,
+                    s_cb_scoped,
+                    vec![t_cl_scoped_f, t_cl_scoped_s],
+                    t_opt_scoped_out,
+                ),
+                BasicBlock {
+                    id: BlockId(4),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]
+            .into(),
+        };
+
+        let items = [
+            ("main_closures", main),
+            (
+                "cl_once_drop",
+                mk_fn("cl_once_drop", 30, t_cl_once.0, vec![t_cl_once, t_js], t_js),
+            ),
+            ("drop_cl_once", mk_glue("drop_cl_once", 40, t_cl_once)),
+            (
+                "cl_mut",
+                mk_fn("cl_mut", 31, t_cl_mut.0, vec![t_cl_mut, t_js], t_js),
+            ),
+            (
+                "cl_disp",
+                mk_fn("cl_disp", 32, t_cl_disp.0, vec![t_cl_disp, t_js], t_js),
+            ),
+            ("drop_cl_disp", mk_glue("drop_cl_disp", 42, t_cl_disp)),
+            (
+                "cl_scoped_f",
+                mk_fn(
+                    "cl_scoped_f",
+                    33,
+                    t_cl_scoped_f.0,
+                    vec![t_cl_scoped_f, t_js],
+                    t_js,
+                ),
+            ),
+            (
+                "cl_scoped_s",
+                mk_fn(
+                    "cl_scoped_s",
+                    34,
+                    t_cl_scoped_s.0,
+                    vec![t_cl_scoped_s, t_js],
+                    t_opt_scoped_out,
+                ),
+            ),
+        ];
+
+        let mut table = BTreeMap::new();
+        let mut reachable = Vec::new();
+        for (name, item) in items {
+            let js_name = JsName::new(name.to_owned());
+            reachable.push(js_name.clone());
+            table.insert(js_name, item);
+        }
+        // Offer everything except `drop_cl_disp` to verify both positive specialization and
+        // conservative protection when a drop-glue item falls back to v1.
+        let offered: Vec<JsName> = reachable
+            .iter()
+            .filter(|n| n.as_str() != "drop_cl_disp")
+            .cloned()
+            .collect();
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
+        let null_niche = Some(&EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        });
+        assert_eq!(
+            plan.decisions.get(&t_opt_once),
+            null_niche,
+            "offered callbackonce closure + drop glue must keep NullNiche on captured enum"
+        );
+        assert_eq!(
+            plan.decisions.get(&t_opt_mut),
+            null_niche,
+            "offered callbackmut closure must keep NullNiche on captured enum"
+        );
+        assert!(
+            !plan.decisions.contains_key(&t_opt_disp),
+            "callbackdisposable with non-offered drop glue must conservatively protect captured enum"
+        );
+        assert_eq!(
+            plan.decisions.get(&t_opt_scoped_cap),
+            null_niche,
+            "offered callbackscopedmut closures must keep NullNiche on captured enum"
+        );
+        assert_eq!(
+            plan.decisions.get(&t_opt_scoped_out),
+            null_niche,
+            "offered callbackscopedmut must keep NullNiche on opaque Out return enum"
+        );
+    }
+
+    fn make_zst_callable_desc(
+        id: TypeId,
+        def_hash: u64,
+        fn_def_link: Option<rcgjs_object::jir::interns::StrId>,
+    ) -> TypeDescriptor {
+        let def = DefinitionId {
+            crate_id: 1,
+            local_hash: def_hash,
+        };
+        let kind = match fn_def_link {
+            Some(link_name) => TypeKind::FnDef {
+                def,
+                sig: rcgjs_object::jir::interns::SigId(0),
+                instance: Some(rcgjs_object::jir::semantic::DirectItemRef {
+                    item: ItemId {
+                        definition: def,
+                        instantiation: id.0,
+                    },
+                    link_name,
+                }),
+            },
+            None => TypeKind::Closure {
+                def,
+                upvars: Vec::new(),
+                fn_pointer_shim: None,
+            },
+        };
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                sized: true,
+                zst: true,
+                one_zst: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(id),
+        }
+    }
+
+    #[test]
+    fn module_ops_markers_preserve_internal_enums_and_protect_unoffered_inits() {
+        let mut interns = Interns::default();
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_f0 = interns.intern_str("_0");
+        let s_init = interns.intern_str("rcgjs.host.init");
+        let s_once = interns.intern_str("rcgjs.host.once");
+        let s_import_chunk = interns.intern_str("rcgjs.host.importchunk");
+        let s_fn_link = interns.intern_str("fn_once_offered");
+
+        let (t_u32, t_js, t_str, t_ref_str) = (TypeId(10), TypeId(11), TypeId(12), TypeId(13));
+        let (t_opt_init, t_opt_once_fn, t_opt_unoffered) = (TypeId(20), TypeId(21), TypeId(22));
+        let (t_cl_init, t_fn_once, t_cl_unoffered) = (TypeId(30), TypeId(31), TypeId(32));
+
+        let str_desc = TypeDescriptor {
+            id: t_str,
+            name: None,
+            kind: TypeKind::Str,
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: base_facts(t_str),
+        };
+        let ref_str_desc = TypeDescriptor {
+            id: t_ref_str,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: t_str,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_ref_str),
+        };
+
+        for desc in [
+            u32_desc(t_u32),
+            js_value_desc(t_js),
+            str_desc,
+            ref_str_desc,
+            option_desc(t_opt_init, t_u32, s_none, s_some, s_f0),
+            option_desc(t_opt_once_fn, t_u32, s_none, s_some, s_f0),
+            option_desc(t_opt_unoffered, t_u32, s_none, s_some, s_f0),
+            make_zst_callable_desc(t_cl_init, 30, None),
+            make_zst_callable_desc(t_fn_once, 31, Some(s_fn_link)),
+            make_zst_callable_desc(t_cl_unoffered, 32, None),
+        ] {
+            interns.types.insert(desc);
+        }
+        let shared = Arc::new(interns);
+
+        let mk_fn = |name: &str, def_hash: u64, inst: u128, args: Vec<TypeId>, result: TypeId| {
+            let mut item = dummy_item(name, shared.clone(), result, false);
+            let body = item.jir.body.as_mut().unwrap();
+            body.item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: def_hash,
+                },
+                instantiation: inst,
+            };
+            body.signature.arguments = args;
+            body.signature.result = result;
+            item
+        };
+        let mk_call = |id: u32,
+                       section: rcgjs_object::jir::interns::StrId,
+                       arg: TypeId,
+                       dest: TypeId| BasicBlock {
+            id: BlockId(id),
+            cleanup: false,
+            statements: Vec::new(),
+            terminator: Terminator::Call(Call {
+                function: dummy_operand(t_u32),
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 1,
+                            local_hash: 950 + u64::from(id),
+                        },
+                        instantiation: u128::from(id),
+                    },
+                    link_name: section,
+                },
+                semantic: CallSemantic::Ordinary,
+                arguments: vec![dummy_operand(arg)],
+                destination: dummy_place(dest),
+                target: Some(BlockId(id + 1)),
+                unwind: Unwind::Continue,
+                track_caller: crate::jir::origin::CallerLocation::None,
+                host: Some(HostPayload::Marker {
+                    section,
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 950 + u64::from(id),
+                    },
+                    helpers: Vec::new(),
+                }),
+            }),
+        };
+
+        let mut main = mk_fn("main_module_ops", 1, 1, Vec::new(), t_u32);
+        main.jir.body.as_mut().unwrap().kind = rcgjs_object::jir::semantic::BodyKind::Function {
+            locals: Vec::new().into(),
+            blocks: vec![
+                mk_call(0, s_init, t_cl_init, t_opt_init),
+                mk_call(1, s_once, t_fn_once, t_opt_once_fn),
+                mk_call(2, s_once, t_cl_unoffered, t_opt_unoffered),
+                mk_call(3, s_import_chunk, t_ref_str, t_js),
+                BasicBlock {
+                    id: BlockId(4),
+                    cleanup: false,
+                    statements: Vec::new(),
+                    terminator: Terminator::Return,
+                },
+            ]
+            .into(),
+        };
+
+        let items = [
+            ("main_module_ops", main),
+            (
+                "cl_init_offered",
+                mk_fn(
+                    "cl_init_offered",
+                    30,
+                    t_cl_init.0,
+                    vec![t_cl_init],
+                    t_opt_init,
+                ),
+            ),
+            (
+                "fn_once_offered",
+                mk_fn(
+                    "fn_once_offered",
+                    31,
+                    t_fn_once.0,
+                    Vec::new(),
+                    t_opt_once_fn,
+                ),
+            ),
+            (
+                "cl_once_unoffered",
+                mk_fn(
+                    "cl_once_unoffered",
+                    32,
+                    t_cl_unoffered.0,
+                    vec![t_cl_unoffered],
+                    t_opt_unoffered,
+                ),
+            ),
+        ];
+
+        let mut table = BTreeMap::new();
+        let mut reachable = Vec::new();
+        for (name, item) in items {
+            let js_name = JsName::new(name.to_owned());
+            reachable.push(js_name.clone());
+            table.insert(js_name, item);
+        }
+        let offered: Vec<JsName> = reachable
+            .iter()
+            .filter(|n| n.as_str() != "cl_once_unoffered")
+            .cloned()
+            .collect();
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
+        let null_niche = Some(&EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        });
+        assert_eq!(
+            plan.decisions.get(&t_opt_init),
+            null_niche,
+            "offered init closure must keep NullNiche on internal return enum"
+        );
+        assert_eq!(
+            plan.decisions.get(&t_opt_once_fn),
+            null_niche,
+            "offered once FnDef must keep NullNiche on internal return enum"
+        );
+        assert!(
+            !plan.decisions.contains_key(&t_opt_unoffered),
+            "unoffered once closure must conservatively protect its return enum"
         );
     }
 }

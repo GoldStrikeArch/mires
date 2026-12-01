@@ -1,6 +1,8 @@
 //! DOM Event types and removable event listener handles.
 
+use alloc::rc::Rc;
 use alloc::string::{String, ToString};
+use core::cell::Cell;
 use mires::{js_bindings, js_opaque, HostHandle, JsFn, JsValue};
 
 use crate::dom::Element;
@@ -34,12 +36,40 @@ pub struct KeyboardEvent(pub HostHandle);
 #[derive(Clone, Copy)]
 pub struct InputEvent(pub HostHandle);
 
+struct DisposableListenerGuard {
+    target: JsValue,
+    event_type: String,
+    callback: JsFn<(Event,), ()>,
+    disposed: Cell<bool>,
+}
+
+impl DisposableListenerGuard {
+    fn dispose_now(&self) {
+        if self.disposed.replace(true) {
+            return;
+        }
+        target_remove_event_listener(self.target, &self.event_type, self.callback);
+        self.callback.dispose_handle();
+    }
+}
+
+impl Drop for DisposableListenerGuard {
+    fn drop(&mut self) {
+        self.dispose_now();
+    }
+}
+
 /// Handle returned when attaching a DOM event listener via `.on(...)`, allowing explicit removal.
+///
+/// Listeners created with [`EventListener::attach_disposable`] also detach and deterministically
+/// dispose their Rust closure captures when [`remove`](Self::remove) is called or when the last
+/// cloned handle is dropped.
 #[derive(Clone)]
 pub struct EventListener {
     target: JsValue,
     event_type: String,
     callback: JsFn<(Event,), ()>,
+    disposable: Option<Rc<DisposableListenerGuard>>,
 }
 
 impl EventListener {
@@ -49,7 +79,65 @@ impl EventListener {
             target,
             event_type: event_type.to_string(),
             callback,
+            disposable: None,
         }
+    }
+
+    /// Attaches a DOM event listener backed by a disposable JavaScript callback whose captured
+    /// Rust closure is deterministically released when [`remove`](Self::remove) is called or when
+    /// the last cloned handle is dropped.
+    #[must_use]
+    pub fn attach_disposable(
+        target: JsValue,
+        event_type: &str,
+        handler: impl FnMut(Event) + 'static,
+    ) -> Self {
+        let disposable = JsFn::<(Event,), ()>::new_disposable_mut(handler);
+        let callback = disposable.as_fn();
+        target_add_event_listener(target, event_type, callback);
+        let _ = disposable.forget();
+        let event_type = event_type.to_string();
+        let guard = Rc::new(DisposableListenerGuard {
+            target,
+            event_type: event_type.clone(),
+            callback,
+            disposed: Cell::new(false),
+        });
+        Self {
+            target,
+            event_type,
+            callback,
+            disposable: Some(guard),
+        }
+    }
+
+    /// Attaches a non-`'static` DOM event listener for the synchronous duration of `scope`,
+    /// removing it automatically before returning or unwinding.
+    pub fn on_scoped<Out>(
+        target: JsValue,
+        event_type: &str,
+        handler: impl FnMut(Event),
+        scope: impl FnOnce() -> Out,
+    ) -> Out {
+        JsFn::<(Event,), ()>::with_scoped_mut(handler, |callback| {
+            struct RemoveOnDrop<'a> {
+                target: JsValue,
+                event_type: &'a str,
+                callback: JsFn<(Event,), ()>,
+            }
+            impl Drop for RemoveOnDrop<'_> {
+                fn drop(&mut self) {
+                    target_remove_event_listener(self.target, self.event_type, self.callback);
+                }
+            }
+            target_add_event_listener(target, event_type, callback);
+            let _guard = RemoveOnDrop {
+                target,
+                event_type,
+                callback,
+            };
+            scope()
+        })
     }
 
     /// Returns the underlying typed JavaScript listener callback.
@@ -58,10 +146,26 @@ impl EventListener {
         self.callback
     }
 
-    /// Removes this listener from its target (`target.removeEventListener(type, listener)`).
+    /// Removes this listener from its target (`target.removeEventListener(type, listener)`),
+    /// disposing its closure captures if attached via [`attach_disposable`](Self::attach_disposable).
     pub fn remove(self) {
-        target_remove_event_listener(self.target, &self.event_type, self.callback);
+        if let Some(guard) = &self.disposable {
+            guard.dispose_now();
+        } else {
+            target_remove_event_listener(self.target, &self.event_type, self.callback);
+        }
     }
+}
+
+/// Attaches a non-`'static` DOM event listener for the synchronous duration of `scope`, removing it
+/// automatically before returning or unwinding.
+pub fn on_scoped<Out>(
+    target: JsValue,
+    event_type: &str,
+    handler: impl FnMut(Event),
+    scope: impl FnOnce() -> Out,
+) -> Out {
+    EventListener::on_scoped(target, event_type, handler, scope)
 }
 
 impl Event {
@@ -522,4 +626,38 @@ js_bindings! {
 
     #[js(get = "isComposing")]
     fn input_ev_is_composing(ev: InputEvent) -> bool;
+}
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests {
+    use super::{on_scoped, Event, EventListener};
+    use mires::JsValue;
+
+    #[test]
+    fn event_listener_disposable_and_scoped_apis_compile_under_forbid_unsafe() {
+        fn check_all(target: JsValue) {
+            let mut count = 0_usize;
+            let listener = EventListener::attach_disposable(target, "click", move |_ev: Event| {
+                count += 1;
+                let _ = count;
+            });
+            let cloned = listener.clone();
+            let _cb = cloned.callback();
+            listener.remove();
+            drop(cloned);
+
+            let mut local_hits = 0_usize;
+            let result = on_scoped(
+                target,
+                "custom",
+                |_ev: Event| {
+                    local_hits += 1;
+                },
+                || 42_usize,
+            );
+            let _ = (local_hits, result);
+        }
+        let _keep: fn(JsValue) = check_all;
+    }
 }

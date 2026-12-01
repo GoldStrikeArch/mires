@@ -1,6 +1,8 @@
 //! JS → Rust value marshaling driven exhaustively by [`MarshalPlan`].
 
-use rcgjs_object::jir::types::{AllocatorIdentity, FieldDescriptor, TypeId};
+use rcgjs_object::jir::types::{
+    AllocatorIdentity, EnumRepr, FieldDescriptor, TypeId, VariantDescriptor,
+};
 use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
 
 use super::classify::{
@@ -45,9 +47,12 @@ impl MarshalEmitter<'_, '_> {
             MarshalPlan::EnumNiche { repr, payload_ty } => {
                 self.enum_niche_convert(expr, *repr, *payload_ty, Dir::JsToRust)
             }
-            MarshalPlan::EnumTagged { ty, repr, variants } => {
-                self.enum_tagged_convert(expr, *ty, *repr, variants, Dir::JsToRust)
-            }
+            MarshalPlan::EnumTagged {
+                ty,
+                repr,
+                variants,
+                js_tag,
+            } => self.enum_tagged_js_to_rust(expr, *ty, *repr, variants, js_tag),
         }
     }
 
@@ -658,6 +663,55 @@ impl MarshalEmitter<'_, '_> {
             vec![expr],
         )
     }
+
+    fn enum_tagged_js_to_rust(
+        &mut self,
+        expr: Expr,
+        ty: TypeId,
+        repr: EnumRepr,
+        variants: &[VariantDescriptor],
+        js_tag: &str,
+    ) -> Expr {
+        if js_tag == value::TAG {
+            return self.enum_tagged_convert(expr, ty, repr, variants, Dir::JsToRust);
+        }
+        let peeled = self.cx.table.peeled(ty);
+        let v_name = self.fresh("en");
+        let v_id = jsast::id(v_name.clone());
+        let mut cases = Vec::with_capacity(variants.len() + 1);
+        for (idx, variant) in variants.iter().enumerate() {
+            let Some(rust_tag) =
+                value::variant_tag(self.cx.table, self.cx.interns, peeled, idx as u32)
+            else {
+                continue;
+            };
+            let js_case_tag = value::tag_literal(self.cx.interns, variant);
+            let mut entries = Vec::with_capacity(variant.fields.len() + 1);
+            entries.push((value::TAG.to_owned(), rust_tag));
+            for field in &variant.fields {
+                let Some(key) = field_key_str(self.cx.interns, field.key) else {
+                    continue;
+                };
+                let val = if self.cx.table.is_zst(field.ty) {
+                    jsast::undefined()
+                } else {
+                    let raw = jsast::member(v_id.clone(), key.clone());
+                    self.js_to_rust(raw, field.ty)
+                };
+                entries.push((key, val));
+            }
+            cases.push(jsast::case(
+                vec![js_case_tag],
+                vec![jsast::ret(jsast::object(entries))],
+            ));
+        }
+        if cases.is_empty() {
+            return expr;
+        }
+        cases.push(jsast::default_case(vec![jsast::ret(v_id.clone())]));
+        let sw = jsast::switch(jsast::member(v_id, js_tag), cases);
+        jsast::call(jsast::arrow_block(vec![v_name], vec![sw]), vec![expr])
+    }
 }
 
 /// Converts a JS `Map`, plain string-keyed object (when `string_key`), iterable of `[k, v]` pairs,
@@ -682,4 +736,421 @@ fn map_entries_array_expr(v: Expr, string_key: bool) -> Expr {
         jsast::method_call(jsast::id("Array"), "from", vec![safe_iter])
     };
     jsast::cond(is_map, from_map, fallback)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, Signature};
+    use rcgjs_object::jir::types::{
+        BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts,
+        NominalForm, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+    };
+
+    use super::super::classify::{classify, ConvertMode, Dir, MarshalPlan};
+    use super::super::{build_js_export_wrapper, needs_js_to_rust, needs_rust_to_js, BoundaryCx};
+    use crate::analysis::heap::HeapPlan;
+
+    fn mk_u32(interns: &mut Interns, id: u128) -> TypeId {
+        let ty = TypeId(id);
+        interns.intern_type(TypeDescriptor {
+            id: ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: false,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        ty
+    }
+
+    fn mk_option_u32(interns: &mut Interns, id: u128, inner: TypeId) -> TypeId {
+        let ty = TypeId(id);
+        let s_none = interns.intern_str("None");
+        let s_some = interns.intern_str("Some");
+        let s_0 = interns.intern_str("_0");
+        interns.intern_type(TypeDescriptor {
+            id: ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: vec![inner],
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(s_0),
+                            ty: inner,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                boundary_kind: BoundaryKind::Option,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ty,
+                unsized_tail: None,
+                enum_repr: Some(EnumRepr::Tag { fieldless: false }),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        ty
+    }
+
+    fn mk_tagged_enum(
+        interns: &mut Interns,
+        id: u128,
+        repr: EnumRepr,
+        tag_key: Option<&str>,
+        variants: &[(&str, &[(&str, TypeId)])],
+    ) -> TypeId {
+        let ty = TypeId(id);
+        let tag_key = tag_key.map(|t| interns.intern_str(t));
+        let vds: Vec<VariantDescriptor> = variants
+            .iter()
+            .enumerate()
+            .map(|(idx, (vname, fields))| VariantDescriptor {
+                name: interns.intern_str(vname),
+                fields: fields
+                    .iter()
+                    .enumerate()
+                    .map(|(fi, (fname, fty))| FieldDescriptor {
+                        key: FieldKey::Name(interns.intern_str(fname)),
+                        ty: *fty,
+                        offset: (fi * 4) as u64,
+                    })
+                    .collect(),
+                logical_discr: idx as i128,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            })
+            .collect();
+        interns.intern_type(TypeDescriptor {
+            id: ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants: vds,
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                tag_key,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ty,
+                unsized_tail: None,
+                enum_repr: Some(repr),
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        ty
+    }
+
+    fn mk_struct(interns: &mut Interns, id: u128, name: &str, fields: &[(&str, TypeId)]) -> TypeId {
+        let ty = TypeId(id);
+        let s_name = interns.intern_str(name);
+        let fds: Vec<FieldDescriptor> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, (fname, fty))| FieldDescriptor {
+                key: FieldKey::Name(interns.intern_str(fname)),
+                ty: *fty,
+                offset: (i * 4) as u64,
+            })
+            .collect();
+        interns.intern_type(TypeDescriptor {
+            id: ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_name,
+                    fields: fds.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: fds,
+            },
+        });
+        ty
+    }
+
+    fn run_node(script: &str) {
+        let out = Command::new("node")
+            .arg("-e")
+            .arg(format!("const assert = require('assert');\n{script}\n"))
+            .output()
+            .expect("node executable must be available");
+        assert!(
+            out.status.success(),
+            "node failed:\n{script}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    #[test]
+    fn custom_tag_enum_with_identity_fields_requires_conversion_and_roundtrips() {
+        let mut interns = Interns::new();
+        let u32_ty = mk_u32(&mut interns, 1);
+        let custom_ev = mk_tagged_enum(
+            &mut interns,
+            2,
+            EnumRepr::Tag { fieldless: false },
+            Some("kind"),
+            &[("Cancelled", &[]), ("Submitted", &[("orderId", u32_ty)])],
+        );
+        let default_ev = mk_tagged_enum(
+            &mut interns,
+            3,
+            EnumRepr::Tag { fieldless: false },
+            None,
+            &[("Cancelled", &[]), ("Submitted", &[("orderId", u32_ty)])],
+        );
+        let explicit_tag_ev = mk_tagged_enum(
+            &mut interns,
+            4,
+            EnumRepr::Tag { fieldless: false },
+            Some("TAG"),
+            &[("Cancelled", &[]), ("Submitted", &[("orderId", u32_ty)])],
+        );
+        let envelope = mk_struct(&mut interns, 5, "Envelope", &[("event", custom_ev)]);
+
+        let heap = HeapPlan::default();
+        let cx = BoundaryCx {
+            table: &interns.types,
+            interns: &interns,
+            heap: &heap,
+            bstr: false,
+            fat_str: false,
+        };
+
+        assert!(needs_js_to_rust(&cx, custom_ev));
+        assert!(needs_rust_to_js(&cx, custom_ev));
+        assert!(needs_js_to_rust(&cx, envelope));
+        assert!(needs_rust_to_js(&cx, envelope));
+
+        // Default `tag_key: None` and `"TAG"` keep zero wrapper overhead when fields are identity.
+        assert!(!needs_js_to_rust(&cx, default_ev));
+        assert!(!needs_rust_to_js(&cx, default_ev));
+        assert!(!needs_js_to_rust(&cx, explicit_tag_ev));
+        assert!(!needs_rust_to_js(&cx, explicit_tag_ev));
+
+        let in_mode = ConvertMode {
+            dir: Dir::JsToRust,
+            convert_str_refs: false,
+        };
+        assert!(matches!(
+            classify(&cx, custom_ev, in_mode).1,
+            MarshalPlan::EnumTagged { js_tag: "kind", .. }
+        ));
+
+        let sig = Signature {
+            arguments: vec![custom_ev],
+            result: custom_ev,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let wrapper = build_js_export_wrapper(&cx, "handle_event", "inner_event", &sig, None)
+            .expect("custom tag enum must emit wrapper");
+        let printed = format!("{wrapper}");
+        assert!(printed.contains(".kind"), "{printed}");
+        assert!(printed.contains("TAG:"), "{printed}");
+
+        run_node(&format!(
+            r#"
+            const observed = [];
+            function inner_event(ev) {{
+              observed.push(ev);
+              return ev;
+            }}
+            {printed}
+            assert.deepStrictEqual(handle_event({{ kind: "Cancelled" }}), {{ kind: "Cancelled" }});
+            assert.deepStrictEqual(
+              handle_event({{ kind: "Submitted", orderId: 42 }}),
+              {{ kind: "Submitted", orderId: 42 }}
+            );
+            assert.deepStrictEqual(observed, [
+              {{ TAG: "Cancelled" }},
+              {{ TAG: "Submitted", orderId: 42 }},
+            ]);
+            "#
+        ));
+    }
+
+    #[test]
+    fn custom_tag_enum_handles_int_tag_and_converting_fields_in_node() {
+        let mut interns = Interns::new();
+        let u32_ty = mk_u32(&mut interns, 10);
+        let opt_u32 = mk_option_u32(&mut interns, 11, u32_ty);
+        let ev_ty = mk_tagged_enum(
+            &mut interns,
+            12,
+            EnumRepr::IntTag { fieldless: false },
+            Some("kind"),
+            &[
+                ("Idle", &[]),
+                ("Count", &[("n", u32_ty)]),
+                ("Note", &[("value", opt_u32)]),
+            ],
+        );
+        let heap = HeapPlan::default();
+        let cx = BoundaryCx {
+            table: &interns.types,
+            interns: &interns,
+            heap: &heap,
+            bstr: false,
+            fat_str: false,
+        };
+        let sig = Signature {
+            arguments: vec![ev_ty],
+            result: ev_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        };
+        let wrapper = build_js_export_wrapper(&cx, "roundtrip", "inner_rt", &sig, None)
+            .expect("custom IntTag enum must emit wrapper");
+        let printed = format!("{wrapper}");
+
+        run_node(&format!(
+            r#"
+            const observed = [];
+            function inner_rt(v) {{
+              observed.push(v);
+              return v;
+            }}
+            {printed}
+            assert.deepStrictEqual(roundtrip({{ kind: "Idle" }}), {{ kind: "Idle" }});
+            assert.deepStrictEqual(roundtrip({{ kind: "Count", n: 7 }}), {{ kind: "Count", n: 7 }});
+            assert.deepStrictEqual(
+              roundtrip({{ kind: "Note", value: 99 }}),
+              {{ kind: "Note", value: 99 }}
+            );
+            assert.deepStrictEqual(
+              roundtrip({{ kind: "Note" }}),
+              {{ kind: "Note", value: undefined }}
+            );
+            assert.deepStrictEqual(observed, [
+              {{ TAG: 0 }},
+              {{ TAG: 1, n: 7 }},
+              {{ TAG: 2, value: {{ TAG: "Some", _0: 99 }} }},
+              {{ TAG: 2, value: {{ TAG: "None" }} }},
+            ]);
+            "#
+        ));
+    }
 }

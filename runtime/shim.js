@@ -10590,3 +10590,184 @@ globalThis.__rt.js_throw_error = (msg) => { throw new Error(msg); };
 globalThis.__rt.js_now_ms = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
 globalThis.__rt.js_epoch_ms = () => Date.now();
 globalThis.__rt.js_catch_unwind = (fn, arg) => { try { return { ok: true, value: fn(arg) }; } catch (e) { if (__rt.is_abort(e)) throw e; return { ok: false, error: e }; } };
+
+// Wave 2: Unified closure bridge, HostBox direct GC handles, and class FinalizationRegistry.
+// Append below, do not reorder.
+globalThis.__rt._drop_fr = () => {
+  const key = Symbol.for("rustc_codegen_js.drop-fr.v1");
+  let reg = globalThis[key];
+  if (reg === undefined) {
+    reg = typeof FinalizationRegistry === "function"
+      ? new FinalizationRegistry((held) => {
+          if (typeof held === "function") held();
+          else if (held && typeof held.f === "function") held.f(held.p);
+        })
+      : null;
+    globalThis[key] = reg;
+  }
+  return reg;
+};
+globalThis.__rt.cb_once = (fn, drop) => {
+  let done = false;
+  const f = (...a) => {
+    if (done) throw new Error("mires FnOnce callback was already invoked");
+    done = true;
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null && drop !== undefined) reg.unregister(f);
+    try {
+      return fn(...a);
+    } finally {
+      if (drop !== undefined) drop();
+    }
+  };
+  if (drop !== undefined) {
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null) reg.register(f, drop, f);
+  }
+  return f;
+};
+globalThis.__rt.cb_mut = (fn) => {
+  let busy = false;
+  return (...a) => {
+    if (busy) throw new Error("mires FnMut callback re-entrantly invoked");
+    busy = true;
+    try {
+      return fn(...a);
+    } finally {
+      busy = false;
+    }
+  };
+};
+globalThis.__rt.cb_disposable = (fn, drop) => {
+  let dead = false;
+  let busy = false;
+  const f = (...a) => {
+    if (dead) throw new Error("mires callback was already disposed");
+    if (busy) throw new Error("mires callback re-entrantly invoked");
+    busy = true;
+    try {
+      return fn(...a);
+    } finally {
+      busy = false;
+    }
+  };
+  f.dispose = () => {
+    if (dead) return;
+    if (busy) throw new Error("mires callback cannot be disposed while running");
+    dead = true;
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null && drop !== undefined) reg.unregister(f);
+    if (drop !== undefined) drop();
+  };
+  if (drop !== undefined) {
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null) reg.register(f, drop, f);
+  }
+  return f;
+};
+globalThis.__rt.cb_scoped = (fn, scope) => {
+  let dead = false;
+  const wrapped = (...a) => {
+    if (dead) throw new Error("mires scoped callback invoked after scope ended");
+    return fn(...a);
+  };
+  try {
+    return scope(wrapped);
+  } finally {
+    dead = true;
+  }
+};
+globalThis.__rt.cb_scoped_mut = (fn, scope) => {
+  let dead = false;
+  let busy = false;
+  const wrapped = (...a) => {
+    if (dead) throw new Error("mires scoped callback invoked after scope ended");
+    if (busy) throw new Error("mires scoped FnMut callback re-entrantly invoked");
+    busy = true;
+    try {
+      return fn(...a);
+    } finally {
+      busy = false;
+    }
+  };
+  try {
+    return scope(wrapped);
+  } finally {
+    dead = true;
+  }
+};
+globalThis.__rt.cb_scoped_once = (fn, scope) => {
+  let dead = false;
+  let done = false;
+  const wrapped = (...a) => {
+    if (dead) throw new Error("mires scoped callback invoked after scope ended");
+    if (done) throw new Error("mires scoped FnOnce callback was already invoked");
+    done = true;
+    return fn(...a);
+  };
+  try {
+    return scope(wrapped);
+  } finally {
+    dead = true;
+  }
+};
+globalThis.__rt.box_new = (val, drop) => {
+  const cell = { $v: val, $b: 0, $d: drop };
+  if (drop !== undefined) {
+    const reg = globalThis.__rt._drop_fr();
+    if (reg !== null) reg.register(cell, { f: drop, p: val }, cell);
+  }
+  return cell;
+};
+globalThis.__rt.box_ref = (cell, fn) => {
+  if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");
+  if (cell.$b < 0) throw new Error("mires HostBox is already mutably borrowed");
+  cell.$b += 1;
+  try {
+    return fn(cell);
+  } finally {
+    cell.$b -= 1;
+  }
+};
+globalThis.__rt.box_mut = (cell, fn) => {
+  if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");
+  if (cell.$b !== 0) throw new Error("mires HostBox is already borrowed");
+  cell.$b = -1;
+  try {
+    return fn(cell);
+  } finally {
+    cell.$b = 0;
+  }
+};
+globalThis.__rt.box_take = (cell) => {
+  if (cell.$b === -2) return { ok: false, value: undefined };
+  if (cell.$b !== 0) throw new Error("mires HostBox cannot be taken while borrowed");
+  cell.$b = -2;
+  const reg = globalThis.__rt._drop_fr();
+  if (reg !== null && cell.$d !== undefined) reg.unregister(cell);
+  const v = cell.$v;
+  cell.$v = undefined;
+  cell.$d = undefined;
+  return { ok: true, value: v };
+};
+globalThis.__rt.box_drop = (cell) => {
+  if (cell.$b === -2) return;
+  if (cell.$b !== 0) throw new Error("mires HostBox cannot be dropped while borrowed");
+  cell.$b = -2;
+  const reg = globalThis.__rt._drop_fr();
+  const d = cell.$d;
+  const v = cell.$v;
+  if (reg !== null && d !== undefined) reg.unregister(cell);
+  cell.$v = undefined;
+  cell.$d = undefined;
+  if (d !== undefined) d(v);
+};
+globalThis.__rt.box_alive = (cell) => cell !== null && cell !== undefined && cell.$b !== -2;
+globalThis.__rt.cls_reg = (obj, drop, ptr) => {
+  const reg = globalThis.__rt._drop_fr();
+  if (reg !== null) reg.register(obj, { f: drop, p: ptr }, obj);
+};
+globalThis.__rt.cls_unreg = (obj) => {
+  const reg = globalThis.__rt._drop_fr();
+  if (reg !== null) reg.unregister(obj);
+};

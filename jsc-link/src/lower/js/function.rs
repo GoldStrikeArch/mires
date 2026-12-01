@@ -88,8 +88,11 @@ pub fn lower_with_plans(
     if let Some(lowered) = try_lower_noop_drop_glue(input, func) {
         return Ok(lowered);
     }
-    if input.body.semantic == BodySemantic::JsExportOut {
-        return lower_js_export_out(input, func);
+    match input.body.semantic {
+        BodySemantic::JsExportOut => return lower_js_export_out(input, func),
+        BodySemantic::JsMarshalToJs => return lower_js_marshal_to_js(input, func),
+        BodySemantic::JsMarshalFromJs => return lower_js_marshal_from_js(input, func),
+        _ => {}
     }
     if input.body.semantic
         == BodySemantic::Standard(rcgjs_object::jir::semantic::StandardOperation::SliceSort)
@@ -148,16 +151,12 @@ fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<Lower
     })
 }
 
-/// Directly lowers an internal `BodySemantic::JsExportOut` helper (`link_section =
-/// "rcgjs.export.out.v1"`) emitted by `#[js_export] async fn`, replacing its dummy MIR body with
-/// Rust→JS return marshaling (and `Result` unwrap/throw) before any MIR lowering runs.
-fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
-    let Some(&value_ty) = func.sig.arguments.first() else {
-        return Err(decline(
-            OpClass::Other,
-            "BodySemantic::JsExportOut function must take one argument",
-        ));
-    };
+/// Shared lowering driver for single-argument compiler-synthesized boundary marshaling helpers
+/// (`BodySemantic::{JsExportOut, JsMarshalToJs, JsMarshalFromJs}`).
+fn lower_boundary_helper(
+    input: &LowerInput<'_>,
+    build_body: impl FnOnce(&super::export_boundary::BoundaryCx<'_>, &str) -> Vec<Stmt>,
+) -> Result<LoweredItem, Decline> {
     let default_heap = crate::analysis::heap::HeapPlan::default();
     let boundary = super::export_boundary::BoundaryCx {
         table: input.table,
@@ -167,7 +166,7 @@ fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredIte
         fat_str: input.fat_str,
     };
     let param = "$p0".to_owned();
-    let body = super::export_boundary::lower_export_out_body(&boundary, &param, value_ty);
+    let body = build_body(&boundary, &param);
     let decl = jsast::function(input.name.as_str(), vec![param], body);
     finish(
         input,
@@ -179,6 +178,52 @@ fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredIte
         &HashSet::new(),
         std::collections::BTreeMap::new(),
     )
+}
+
+/// Directly lowers an internal `BodySemantic::JsExportOut` helper (`link_section =
+/// "rcgjs.export.out.v1"`) emitted by `#[js_export] async fn`, replacing its dummy MIR body with
+/// Rust→JS return marshaling (and `Result` unwrap/throw) before any MIR lowering runs.
+fn lower_js_export_out(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+    let Some(&value_ty) = func.sig.arguments.first() else {
+        return Err(decline(
+            OpClass::Other,
+            "BodySemantic::JsExportOut function must take one argument",
+        ));
+    };
+    lower_boundary_helper(input, |boundary, param| {
+        super::export_boundary::lower_export_out_body(boundary, param, value_ty)
+    })
+}
+
+/// Directly lowers an internal `BodySemantic::JsMarshalToJs` intrinsic (`link_section =
+/// "rcgjs.export.tojs.v1"`) backing `mires::marshal_to_js`, replacing its dummy MIR body with
+/// Rust→JS value marshaling via `MarshalPool` (preserving `Result<T, E>` as a tagged value).
+fn lower_js_marshal_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+    let Some(&value_ty) = func.sig.arguments.first() else {
+        return Err(decline(
+            OpClass::Other,
+            "BodySemantic::JsMarshalToJs function must take one argument",
+        ));
+    };
+    lower_boundary_helper(input, |boundary, param| {
+        super::export_boundary::lower_marshal_to_js_body(boundary, param, value_ty)
+    })
+}
+
+/// Directly lowers an internal `BodySemantic::JsMarshalFromJs` intrinsic (`link_section =
+/// "rcgjs.export.fromjs.v1"`) backing `mires::marshal_from_js`, replacing its dummy MIR body with
+/// JS→Rust value marshaling via `MarshalPool`.
+fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+    if func.sig.arguments.is_empty() {
+        return Err(decline(
+            OpClass::Other,
+            "BodySemantic::JsMarshalFromJs function must take one argument",
+        ));
+    }
+    let ret_ty = func.sig.result;
+    lower_boundary_helper(input, |boundary, param| {
+        super::export_boundary::lower_marshal_from_js_body(boundary, param, ret_ty)
+    })
 }
 
 fn build_js_cx<'a>(

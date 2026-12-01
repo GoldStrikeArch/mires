@@ -103,6 +103,8 @@ fn compute_reachable_items(
                     | BodySemantic::PanicImpl
                     | BodySemantic::JsExport
                     | BodySemantic::JsExportOut
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs
             )
         ) || matches!(
             semantic,

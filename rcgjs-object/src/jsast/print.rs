@@ -489,6 +489,10 @@ impl Printer {
             }
             Expr::Object(entries) => self.object_expr(entries),
             Expr::Array(items) => self.array_expr(items),
+            Expr::Spread(inner) => {
+                self.out.push_str("...");
+                self.expr(inner, PREC_ASSIGN);
+            }
             Expr::Arrow(params, body) => self.arrow_expr(params, body),
             Expr::Seq(items) => self.seq_expr(items),
             Expr::Raw(text) => self.out.push_str(text),

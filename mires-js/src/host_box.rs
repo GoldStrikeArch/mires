@@ -1,0 +1,650 @@
+//! Direct JavaScript-heap-owned boxes (`HostBox<T>`) for storing arbitrary Rust values
+//! inside JS runtimes (such as SolidJS signals or React state) with zero boundary serialization.
+//!
+//! # Semantics
+//!
+//! A [`HostBox<T>`] is a shared, dynamically borrow-checked cell holding `Option<T>`:
+//!
+//! - On the `mires` JavaScript target (`cfg(mires)`), `HostBox<T>` is `#[repr(transparent)]`
+//!   over a [`HostHandle`](crate::HostHandle) pointing directly to a GC-managed JS cell
+//!   `{ $v: val, $b: 0, $d: drop }`. Cloning a `HostBox<T>` copies the JS reference; when `T` has
+//!   an observable `Drop` implementation, the cell is registered with a `FinalizationRegistry` so
+//!   JS garbage collection releases `T` if [`drop_now`](HostBox::drop_now) or
+//!   [`take`](HostBox::take) is never called.
+//! - On native targets (`cfg(not(mires))`), `HostBox<T>` is backed by
+//!   `alloc::rc::Rc<core::cell::RefCell<Option<T>>>`, preserving identical shared-handle,
+//!   dynamic borrow-checking, and deterministic drop semantics under `cargo test`.
+
+#[cfg(not(mires))]
+use alloc::rc::Rc;
+#[cfg(not(mires))]
+use core::cell::RefCell;
+#[cfg(mires)]
+use core::marker::PhantomData;
+
+#[cfg(mires)]
+use crate::HostHandle;
+use crate::JsValue;
+
+/// A shared, dynamically borrow-checked box owning a Rust value `T` directly on the JavaScript
+/// heap (or in an `Rc<RefCell<Option<T>>>` on native host targets).
+///
+/// Cloning a `HostBox<T>` creates another handle to the same underlying cell without cloning `T`.
+/// Access to the inner value is checked dynamically: multiple concurrent [`with_ref`](Self::with_ref)
+/// borrows are allowed, while [`with_mut`](Self::with_mut), [`take`](Self::take), and
+/// [`drop_now`](Self::drop_now) require exclusive access and panic / throw if the cell is currently
+/// borrowed.
+#[cfg(mires)]
+#[repr(transparent)]
+pub struct HostBox<T> {
+    handle: HostHandle,
+    _marker: PhantomData<T>,
+}
+
+/// A shared, dynamically borrow-checked box owning a Rust value `T` directly on the JavaScript
+/// heap (or in an `Rc<RefCell<Option<T>>>` on native host targets).
+///
+/// Cloning a `HostBox<T>` creates another handle to the same underlying cell without cloning `T`.
+/// Access to the inner value is checked dynamically: multiple concurrent [`with_ref`](Self::with_ref)
+/// borrows are allowed, while [`with_mut`](Self::with_mut), [`take`](Self::take), and
+/// [`drop_now`](Self::drop_now) require exclusive access and panic / throw if the cell is currently
+/// borrowed.
+#[cfg(not(mires))]
+pub struct HostBox<T> {
+    inner: Rc<RefCell<Option<T>>>,
+}
+
+impl<T> Clone for HostBox<T> {
+    fn clone(&self) -> Self {
+        #[cfg(mires)]
+        {
+            Self {
+                handle: self.handle,
+                _marker: PhantomData,
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            Self {
+                inner: Rc::clone(&self.inner),
+            }
+        }
+    }
+}
+
+impl<T: Default> Default for HostBox<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
+
+impl<T> HostBox<T> {
+    /// Moves `value` into a fresh JS-heap-owned cell.
+    ///
+    /// On the `mires` target, when `T` needs dropping, the cell is registered with a
+    /// `FinalizationRegistry` so `Drop` runs if the cell is garbage-collected without an explicit
+    /// [`drop_now`](Self::drop_now) or [`take`](Self::take).
+    #[must_use]
+    pub fn new(value: T) -> Self {
+        #[cfg(mires)]
+        {
+            host_box_new(value)
+        }
+        #[cfg(not(mires))]
+        {
+            Self {
+                inner: Rc::new(RefCell::new(Some(value))),
+            }
+        }
+    }
+
+    /// Borrows the contained value immutably for the duration of `f`.
+    ///
+    /// Multiple nested or concurrent `with_ref` calls are permitted.
+    ///
+    /// # Panics
+    ///
+    /// Panics (or throws a JS `Error` on the `mires` target) if the box is currently mutably
+    /// borrowed, or if its value has already been taken or dropped.
+    pub fn with_ref<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        #[cfg(mires)]
+        {
+            let mut slot = Some(f);
+            host_box_ref(self.clone(), |val: &T| {
+                let f = slot
+                    .take()
+                    .expect("mires HostBox::with_ref closure already consumed");
+                f(val)
+            })
+        }
+        #[cfg(not(mires))]
+        {
+            let guard = self
+                .inner
+                .try_borrow()
+                .expect("mires HostBox is already mutably borrowed");
+            let value = guard
+                .as_ref()
+                .expect("mires HostBox value was already taken or dropped");
+            f(value)
+        }
+    }
+
+    /// Borrows the contained value mutably for the duration of `f`.
+    ///
+    /// # Panics
+    ///
+    /// Panics (or throws a JS `Error` on the `mires` target) if the box is already borrowed
+    /// (immutably or mutably), or if its value has already been taken or dropped.
+    pub fn with_mut<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        #[cfg(mires)]
+        {
+            let mut slot = Some(f);
+            host_box_mut(self.clone(), |val: &mut T| {
+                let f = slot
+                    .take()
+                    .expect("mires HostBox::with_mut closure already consumed");
+                f(val)
+            })
+        }
+        #[cfg(not(mires))]
+        {
+            let mut guard = self
+                .inner
+                .try_borrow_mut()
+                .expect("mires HostBox is already borrowed");
+            let value = guard
+                .as_mut()
+                .expect("mires HostBox value was already taken or dropped");
+            f(value)
+        }
+    }
+
+    /// Takes ownership of the contained value, leaving the box empty.
+    ///
+    /// Returns `None` if the value was already taken or dropped. On the `mires` target, taking
+    /// unregisters the cell from the `FinalizationRegistry` so the caller now owns `T`'s drop
+    /// lifecycle.
+    ///
+    /// # Panics
+    ///
+    /// Panics (or throws a JS `Error` on the `mires` target) if the box is currently borrowed.
+    #[must_use]
+    pub fn take(&self) -> Option<T> {
+        #[cfg(mires)]
+        {
+            host_box_take(self.clone())
+        }
+        #[cfg(not(mires))]
+        {
+            self.inner
+                .try_borrow_mut()
+                .expect("mires HostBox cannot be taken while borrowed")
+                .take()
+        }
+    }
+
+    /// Consumes this handle and returns the contained value.
+    ///
+    /// # Panics
+    ///
+    /// Panics (or throws a JS `Error` on the `mires` target) if the box is currently borrowed or
+    /// its value was already taken or dropped.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.take()
+            .expect("mires HostBox value was already taken or dropped")
+    }
+
+    /// Deterministically runs `Drop` for the contained value if the box is still alive.
+    ///
+    /// This operation is idempotent: calling `drop_now` on an already taken or dropped box is a
+    /// no-op.
+    ///
+    /// # Panics
+    ///
+    /// Panics (or throws a JS `Error` on the `mires` target) if the box is currently borrowed.
+    pub fn drop_now(&self) {
+        #[cfg(mires)]
+        {
+            host_box_drop(self.clone());
+        }
+        #[cfg(not(mires))]
+        {
+            // Release the `RefMut` guard before running `Drop` so `is_alive()` inside `T::drop`
+            // observes `false` rather than a borrow panic, matching `__rt.box_drop`.
+            let value = self
+                .inner
+                .try_borrow_mut()
+                .expect("mires HostBox cannot be dropped while borrowed")
+                .take();
+            drop(value);
+        }
+    }
+
+    /// Returns `true` if this box still holds a value (has neither been taken nor dropped).
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        #[cfg(mires)]
+        {
+            host_box_alive(self.clone())
+        }
+        #[cfg(not(mires))]
+        {
+            match self.inner.try_borrow() {
+                Ok(guard) => guard.is_some(),
+                // An active mutable borrow can only exist while the box holds a value.
+                Err(_) => true,
+            }
+        }
+    }
+
+    /// Clones and returns the contained value without taking ownership from the box.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the box is mutably borrowed or no longer alive.
+    #[must_use]
+    pub fn get_cloned(&self) -> T
+    where
+        T: Clone,
+    {
+        self.with_ref(Clone::clone)
+    }
+
+    /// Replaces the contained value with `value`, returning the previous value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the box is currently borrowed or no longer alive.
+    pub fn set(&self, value: T) -> T {
+        self.with_mut(|slot| core::mem::replace(slot, value))
+    }
+
+    /// Erases this box handle to an opaque [`JsValue`] suitable for passing into JS frameworks
+    /// (such as SolidJS signals or React state).
+    ///
+    /// # Panics
+    ///
+    /// Always panics on native (`cfg(not(mires))`) targets.
+    #[must_use]
+    pub fn as_value(&self) -> JsValue {
+        #[cfg(mires)]
+        {
+            self.handle.as_value()
+        }
+        #[cfg(not(mires))]
+        {
+            panic!("HostBox::as_value is only available on the mires JS target")
+        }
+    }
+
+    /// Re-wraps an opaque [`JsValue`] previously obtained from [`HostBox::as_value`] without
+    /// runtime type verification.
+    ///
+    /// # Panics
+    ///
+    /// Always panics on native (`cfg(not(mires))`) targets.
+    #[must_use]
+    pub fn from_value_unchecked(value: JsValue) -> Self {
+        #[cfg(mires)]
+        {
+            Self {
+                handle: HostHandle::from_value(value),
+                _marker: PhantomData,
+            }
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = value;
+            panic!("HostBox::from_value_unchecked is only available on the mires JS target")
+        }
+    }
+}
+
+impl<T> From<HostBox<T>> for JsValue {
+    fn from(value: HostBox<T>) -> Self {
+        value.as_value()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `mires` target markers lowered by `jsc-link/src/lower/js/host_box.rs`
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host box marker link_section lowered by rustc_codegen_js"
+)]
+#[unsafe(link_section = "rcgjs.host.boxnew")]
+#[inline(never)]
+fn host_box_new<T>(value: T) -> HostBox<T> {
+    // Calling `drop(value)` before `unreachable!` forces rustc's monomorphization collector to
+    // emit `drop_in_place::<T>` even if `T` is never dropped on the Rust stack.
+    drop(value);
+    unreachable!("mires-js HostBox markers are only meaningful to rustc_codegen_js")
+}
+
+#[cfg(mires)]
+#[inline(never)]
+fn dummy_ref<'a, T: 'a>(_witness: &'a ()) -> &'a T {
+    unreachable!("mires-js HostBox markers are only meaningful to rustc_codegen_js")
+}
+
+#[cfg(mires)]
+#[inline(never)]
+fn dummy_mut<'a, T: 'a>(_witness: &'a mut ()) -> &'a mut T {
+    unreachable!("mires-js HostBox markers are only meaningful to rustc_codegen_js")
+}
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host box marker link_section lowered by rustc_codegen_js"
+)]
+#[unsafe(link_section = "rcgjs.host.boxref")]
+#[inline(never)]
+fn host_box_ref<T, R, F>(cell: HostBox<T>, mut f: F) -> R
+where
+    F: FnMut(&T) -> R,
+{
+    let _ = cell;
+    let witness = ();
+    f(dummy_ref(&witness))
+}
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host box marker link_section lowered by rustc_codegen_js"
+)]
+#[unsafe(link_section = "rcgjs.host.boxmut")]
+#[inline(never)]
+fn host_box_mut<T, R, F>(cell: HostBox<T>, mut f: F) -> R
+where
+    F: FnMut(&mut T) -> R,
+{
+    let _ = cell;
+    let mut witness = ();
+    f(dummy_mut(&mut witness))
+}
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host box marker link_section lowered by rustc_codegen_js"
+)]
+#[unsafe(link_section = "rcgjs.host.boxtake")]
+#[inline(never)]
+fn host_box_take<T>(cell: HostBox<T>) -> Option<T> {
+    let _ = cell;
+    None
+}
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host box marker link_section lowered by rustc_codegen_js"
+)]
+#[unsafe(link_section = "rcgjs.host.boxdrop")]
+#[inline(never)]
+fn host_box_drop<T>(cell: HostBox<T>) {
+    let _ = cell;
+}
+
+#[cfg(mires)]
+#[allow(
+    unsafe_code,
+    reason = "host box marker link_section lowered by rustc_codegen_js"
+)]
+#[unsafe(link_section = "rcgjs.host.boxalive")]
+#[inline(never)]
+fn host_box_alive<T>(cell: HostBox<T>) -> bool {
+    let _ = cell;
+    false
+}
+
+#[cfg(all(not(mires), test))]
+mod tests {
+    use alloc::rc::Rc;
+    use alloc::string::String;
+    use alloc::vec;
+    use core::cell::Cell;
+
+    use super::HostBox;
+
+    struct DropCounter {
+        id: u32,
+        drops: Rc<Cell<usize>>,
+    }
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.drops.set(self.drops.get() + 1);
+        }
+    }
+
+    #[test]
+    fn basic_lifecycle_clone_ref_mut_set_get_cloned_and_take() {
+        let b1 = HostBox::new(vec![1_i32, 2, 3]);
+        let b2 = b1.clone();
+        assert!(b1.is_alive());
+        assert!(b2.is_alive());
+
+        // Shared borrows can nest across cloned handles.
+        let sum = b1.with_ref(|v1| b2.with_ref(|v2| v1.iter().sum::<i32>() + v2.len() as i32));
+        assert_eq!(sum, 9);
+
+        // Mutation through one handle is visible through all clones.
+        b2.with_mut(|v| {
+            assert!(b1.is_alive());
+            v.push(4);
+        });
+        assert_eq!(b1.get_cloned(), vec![1, 2, 3, 4]);
+
+        let prev = b1.set(vec![10, 20]);
+        assert_eq!(prev, vec![1, 2, 3, 4]);
+        assert_eq!(b2.get_cloned(), vec![10, 20]);
+
+        // Taking empties the cell for every clone; subsequent take returns None.
+        let taken = b2.take();
+        assert_eq!(taken, Some(vec![10, 20]));
+        assert!(!b1.is_alive());
+        assert!(!b2.is_alive());
+        assert_eq!(b1.take(), None);
+        assert_eq!(b2.take(), None);
+    }
+
+    #[test]
+    fn into_inner_and_default_work() {
+        let d: HostBox<String> = HostBox::default();
+        assert_eq!(d.get_cloned(), "");
+        let _ = d.set(String::from("hello"));
+        assert_eq!(d.into_inner(), "hello");
+    }
+
+    #[test]
+    fn drop_now_is_idempotent_and_runs_drop_once() {
+        let drops = Rc::new(Cell::new(0));
+        let b1 = HostBox::new(DropCounter {
+            id: 7,
+            drops: Rc::clone(&drops),
+        });
+        let b2 = b1.clone();
+        assert_eq!(b1.with_ref(|d| d.id), 7);
+        assert_eq!(drops.get(), 0);
+
+        b1.drop_now();
+        assert_eq!(drops.get(), 1);
+        assert!(!b1.is_alive());
+        assert!(!b2.is_alive());
+
+        // Second drop_now and dropping handles must not run Drop again.
+        b2.drop_now();
+        drop(b1);
+        drop(b2);
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn drop_now_marks_box_dead_before_running_destructor() {
+        use core::cell::RefCell;
+
+        struct SelfObservingDrop {
+            drops: Rc<Cell<usize>>,
+            self_box: Rc<RefCell<Option<HostBox<SelfObservingDrop>>>>,
+            observed_alive: Rc<Cell<Option<bool>>>,
+        }
+
+        impl Drop for SelfObservingDrop {
+            fn drop(&mut self) {
+                self.drops.set(self.drops.get() + 1);
+                if let Some(handle) = self.self_box.borrow().as_ref() {
+                    self.observed_alive.set(Some(handle.is_alive()));
+                }
+            }
+        }
+
+        let drops = Rc::new(Cell::new(0));
+        let observed = Rc::new(Cell::new(None));
+        let self_box = Rc::new(RefCell::new(None));
+        let b = HostBox::new(SelfObservingDrop {
+            drops: Rc::clone(&drops),
+            self_box: Rc::clone(&self_box),
+            observed_alive: Rc::clone(&observed),
+        });
+        *self_box.borrow_mut() = Some(b.clone());
+        assert!(b.is_alive());
+        b.drop_now();
+        // Break the test cycle after drop_now so Rc refcounts clean up cleanly.
+        *self_box.borrow_mut() = None;
+        assert_eq!(drops.get(), 1);
+        assert_eq!(observed.get(), Some(false));
+        assert!(!b.is_alive());
+    }
+
+    #[test]
+    fn drop_runs_when_last_host_handle_drops_without_take_or_drop_now() {
+        let drops = Rc::new(Cell::new(0));
+        {
+            let b1 = HostBox::new(DropCounter {
+                id: 9,
+                drops: Rc::clone(&drops),
+            });
+            let b2 = b1.clone();
+            drop(b1);
+            assert_eq!(drops.get(), 0);
+            drop(b2);
+        }
+        assert_eq!(drops.get(), 1);
+    }
+
+    #[test]
+    fn zst_host_box_tracks_alive_and_taken_state() {
+        let z = HostBox::new(());
+        assert!(z.is_alive());
+        z.with_ref(|()| {});
+        z.with_mut(|()| {});
+        assert_eq!(z.take(), Some(()));
+        assert!(!z.is_alive());
+        assert_eq!(z.take(), None);
+        z.drop_now();
+    }
+
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn reentrant_with_mut_inside_with_ref_panics() {
+        let b = HostBox::new(1_i32);
+        b.with_ref(|_| {
+            b.with_mut(|x| *x += 1);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "already mutably borrowed")]
+    fn reentrant_with_ref_inside_with_mut_panics() {
+        let b = HostBox::new(1_i32);
+        b.with_mut(|_| {
+            let _ = b.with_ref(|x| *x);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "already borrowed")]
+    fn reentrant_with_mut_inside_with_mut_panics() {
+        let b = HostBox::new(1_i32);
+        b.with_mut(|_| {
+            b.with_mut(|x| *x += 1);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be taken while borrowed")]
+    fn take_while_borrowed_panics() {
+        let b = HostBox::new(1_i32);
+        b.with_ref(|_| {
+            let _ = b.take();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot be dropped while borrowed")]
+    fn drop_now_while_borrowed_panics() {
+        let b = HostBox::new(1_i32);
+        b.with_mut(|_| {
+            b.drop_now();
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "already taken or dropped")]
+    fn with_ref_after_take_panics() {
+        let b = HostBox::new(1_i32);
+        assert_eq!(b.take(), Some(1));
+        let _ = b.with_ref(|x| *x);
+    }
+
+    #[test]
+    #[should_panic(expected = "already taken or dropped")]
+    fn into_inner_after_drop_now_panics() {
+        let b = HostBox::new(1_i32);
+        b.drop_now();
+        let _ = b.into_inner();
+    }
+
+    #[test]
+    #[should_panic(expected = "only available on the mires JS target")]
+    fn as_value_panics_on_native_host() {
+        let b = HostBox::new(1_i32);
+        let _ = b.as_value();
+    }
+
+    #[test]
+    #[should_panic(expected = "only available on the mires JS target")]
+    fn from_value_unchecked_panics_on_native_host() {
+        let _b: HostBox<i32> = HostBox::from_value_unchecked(crate::JsValue::from_raw(0));
+    }
+
+    #[test]
+    fn non_static_closures_and_fn_once_captures_work() {
+        let b = HostBox::new(10_i32);
+        let mut outside = 5_i32;
+        b.with_ref(|x| outside += *x);
+        assert_eq!(outside, 15);
+
+        let owned = String::from("moved");
+        let len = b.with_mut(move |x| {
+            *x += owned.len() as i32;
+            drop(owned);
+            *x
+        });
+        assert_eq!(len, 15);
+
+        fn add_one(x: &i32) -> i32 {
+            *x + 1
+        }
+        let fp: fn(&i32) -> i32 = add_one;
+        assert_eq!(b.with_ref(fp), 16);
+    }
+}

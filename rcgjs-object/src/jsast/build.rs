@@ -131,6 +131,11 @@ pub fn raw_expr(text: impl Into<String>) -> Expr {
     Expr::Raw(text.into())
 }
 
+/// Spread element (`...expr`) for call, `new`, or array argument lists.
+pub fn spread(expr: Expr) -> Expr {
+    Expr::Spread(Box::new(expr))
+}
+
 /// `obj.name`, with a property read out of an object literal folded away.
 ///
 /// `{ buf: xs, off: 0 }.buf` is `xs`. The fold exists for the pointer model: a `&mut` to a local
@@ -200,6 +205,7 @@ pub fn is_droppable(expr: &Expr) -> bool {
         | Expr::New(..)
         | Expr::Assign(..)
         | Expr::CompoundAssign(..)
+        | Expr::Spread(..)
         | Expr::Raw(_) => false,
     }
 }

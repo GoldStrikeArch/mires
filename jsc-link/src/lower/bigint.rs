@@ -378,7 +378,9 @@ impl Hoist<'_> {
                 };
                 true
             }
-            Expr::Member(object, _) | Expr::Unary(_, object) => self.expr(object, guarded),
+            Expr::Member(object, _) | Expr::Unary(_, object) | Expr::Spread(object) => {
+                self.expr(object, guarded)
+            }
             Expr::Binary(BinOp::And | BinOp::Or, left, right) => {
                 let guarded = self.expr(left, guarded);
                 self.expr(right, guarded);

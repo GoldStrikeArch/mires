@@ -17,6 +17,10 @@ pub(crate) mod sealed {
     pub trait Sealed {}
     pub trait SealedCallback<Args, R> {}
     pub trait SealedMutCallback<Args, R> {}
+    pub trait SealedOnceCallback<Args, R> {}
+    pub trait SealedScopedCallback<Args, R> {}
+    pub trait SealedScopedMutCallback<Args, R> {}
+    pub trait SealedScopedOnceCallback<Args, R> {}
     pub trait SealedArgs {}
 }
 
@@ -349,10 +353,14 @@ pub trait IntoJsCallback<Args, R>: sealed::SealedCallback<Args, R> + 'static {
     /// Lowers this closure into a host JavaScript function value.
     #[doc(hidden)]
     fn into_js_callback(self) -> JsValue;
+
+    /// Lowers this closure into a disposable host JavaScript function value.
+    #[doc(hidden)]
+    fn into_js_disposable_callback(self) -> JsValue;
 }
 
 macro_rules! impl_into_js_callback {
-    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+    ($cb:ident, $disposable_cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
         impl<F, $($ty,)* R> sealed::SealedCallback<($($ty,)*), R> for F
         where
             F: Fn($($ty),*) -> R + 'static,
@@ -370,15 +378,26 @@ macro_rules! impl_into_js_callback {
             fn into_js_callback(self) -> JsValue {
                 $cb(move |$($arg),*| self($($arg.read()),*).into_js_value())
             }
+
+            fn into_js_disposable_callback(self) -> JsValue {
+                $disposable_cb(move |$($arg: JsValue),*| self($($arg.read()),*).into_js_value())
+            }
         }
     };
 }
 
-impl_into_js_callback!(callback0);
-impl_into_js_callback!(callback1, a0: A0);
-impl_into_js_callback!(callback2, a0: A0, a1: A1);
-impl_into_js_callback!(callback3, a0: A0, a1: A1, a2: A2);
-impl_into_js_callback!(callback4, a0: A0, a1: A1, a2: A2, a3: A3);
+impl_into_js_callback!(callback0, host_callback_disposable0);
+impl_into_js_callback!(callback1, host_callback_disposable1, a0: A0);
+impl_into_js_callback!(callback2, host_callback_disposable2, a0: A0, a1: A1);
+impl_into_js_callback!(callback3, host_callback_disposable3, a0: A0, a1: A1, a2: A2);
+impl_into_js_callback!(
+    callback4,
+    host_callback_disposable4,
+    a0: A0,
+    a1: A1,
+    a2: A2,
+    a3: A3
+);
 
 /// Converts a typed Rust closure taking 0 to 4 [`HostValue`] arguments into a JavaScript callback.
 ///
@@ -399,16 +418,20 @@ where
 /// Converts a mutable Rust closure (`FnMut`) taking 0 to 4 [`HostValue`] arguments and returning
 /// `()` or a [`HostValue`] into a JavaScript callback.
 ///
-/// Captures are guarded by [`core::cell::RefCell`] so re-entrant JavaScript calls panic rather than
-/// aliasing `&mut`. This trait is sealed.
-pub trait IntoJsMutCallback<Args, R>: sealed::SealedMutCallback<Args, R> {
-    /// Boxes `self` behind a [`core::cell::RefCell`] and converts it into a host callback.
+/// Re-entrant JavaScript calls are rejected at the host boundary by a 1-bit JS re-entrancy guard
+/// (`__rt.cb_mut`) rather than aliasing `&mut`. This trait is sealed.
+pub trait IntoJsMutCallback<Args, R>: sealed::SealedMutCallback<Args, R> + 'static {
+    /// Converts `self` into a re-entrancy-guarded host callback.
     #[doc(hidden)]
     fn into_js_mut_callback(self) -> JsValue;
+
+    /// Converts `self` into a disposable, re-entrancy-guarded host callback.
+    #[doc(hidden)]
+    fn into_js_disposable_mut_callback(self) -> JsValue;
 }
 
 macro_rules! impl_into_js_mut_callback {
-    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+    ($cb:ident, $disposable_cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
         impl<F, $($ty,)* R> sealed::SealedMutCallback<($($ty,)*), R> for F
         where
             F: FnMut($($ty),*) -> R + 'static,
@@ -423,29 +446,287 @@ macro_rules! impl_into_js_mut_callback {
             $($ty: HostValue,)*
             R: HostReturn,
         {
-            fn into_js_mut_callback(self) -> JsValue {
-                let cell = core::cell::RefCell::new(self);
-                $cb(move |$($arg),*| (cell.borrow_mut())($($arg.read()),*).into_js_value())
+            fn into_js_mut_callback(mut self) -> JsValue {
+                $cb(move |$($arg: JsValue),*| self($($arg.read()),*).into_js_value())
+            }
+
+            fn into_js_disposable_mut_callback(mut self) -> JsValue {
+                $disposable_cb(move |$($arg: JsValue),*| self($($arg.read()),*).into_js_value())
             }
         }
     };
 }
 
-impl_into_js_mut_callback!(callback0);
-impl_into_js_mut_callback!(callback1, a0: A0);
-impl_into_js_mut_callback!(callback2, a0: A0, a1: A1);
-impl_into_js_mut_callback!(callback3, a0: A0, a1: A1, a2: A2);
-impl_into_js_mut_callback!(callback4, a0: A0, a1: A1, a2: A2, a3: A3);
+impl_into_js_mut_callback!(host_callback_mut0, host_callback_disposable0);
+impl_into_js_mut_callback!(host_callback_mut1, host_callback_disposable1, a0: A0);
+impl_into_js_mut_callback!(host_callback_mut2, host_callback_disposable2, a0: A0, a1: A1);
+impl_into_js_mut_callback!(
+    host_callback_mut3,
+    host_callback_disposable3,
+    a0: A0,
+    a1: A1,
+    a2: A2
+);
+impl_into_js_mut_callback!(
+    host_callback_mut4,
+    host_callback_disposable4,
+    a0: A0,
+    a1: A1,
+    a2: A2,
+    a3: A3
+);
 
 /// Converts a mutable Rust closure (`FnMut`) taking 0 to 4 [`HostValue`] arguments into a
-/// JavaScript callback, guarding mutable captures with [`core::cell::RefCell`] against re-entrant
-/// invocation.
+/// JavaScript callback, guarding mutable captures with a host re-entrancy check.
 #[must_use]
 pub fn callback_mut<Args, R, F>(f: F) -> JsValue
 where
     F: IntoJsMutCallback<Args, R>,
 {
     f.into_js_mut_callback()
+}
+
+/// Converts a one-shot Rust closure (`FnOnce`) taking 0 to 4 [`HostValue`] arguments and returning
+/// `()` or a [`HostValue`] into a JavaScript callback.
+///
+/// The host wrapper invokes the closure at most once, throws on a second or re-entrant call, and
+/// releases captured Rust state deterministically on invocation (or via `FinalizationRegistry` if
+/// garbage-collected without being invoked). This trait is sealed.
+pub trait IntoJsOnceCallback<Args, R>: sealed::SealedOnceCallback<Args, R> + 'static {
+    /// Lowers this one-shot closure into a host JavaScript function value.
+    #[doc(hidden)]
+    fn into_js_once_callback(self) -> JsValue;
+}
+
+macro_rules! impl_into_js_once_callback {
+    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<F, $($ty,)* R> sealed::SealedOnceCallback<($($ty,)*), R> for F
+        where
+            F: FnOnce($($ty),*) -> R + 'static,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+        }
+
+        impl<F, $($ty,)* R> IntoJsOnceCallback<($($ty,)*), R> for F
+        where
+            F: FnOnce($($ty),*) -> R + 'static,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+            fn into_js_once_callback(self) -> JsValue {
+                let mut slot = Some(self);
+                $cb(move |$($arg: JsValue),*| match slot.take() {
+                    Some(func) => func($($arg.read()),*).into_js_value(),
+                    None => JsValue::undefined(),
+                })
+            }
+        }
+    };
+}
+
+impl_into_js_once_callback!(host_callback_once0);
+impl_into_js_once_callback!(host_callback_once1, a0: A0);
+impl_into_js_once_callback!(host_callback_once2, a0: A0, a1: A1);
+impl_into_js_once_callback!(host_callback_once3, a0: A0, a1: A1, a2: A2);
+impl_into_js_once_callback!(host_callback_once4, a0: A0, a1: A1, a2: A2, a3: A3);
+
+/// Converts a one-shot Rust closure (`FnOnce`) taking 0 to 4 [`HostValue`] arguments into a
+/// JavaScript callback with deterministic cleanup on call (and `FinalizationRegistry` fallback).
+#[must_use]
+pub fn callback_once<Args, R, F>(f: F) -> JsValue
+where
+    F: IntoJsOnceCallback<Args, R>,
+{
+    f.into_js_once_callback()
+}
+
+/// A non-`'static` shared closure (`Fn`) usable for the synchronous duration of [`with_scoped_fn`].
+///
+/// This trait is sealed and implemented for `Fn(...) -> R` closures taking 0 to 4 [`HostValue`]
+/// arguments and returning any [`HostReturn`].
+pub trait IntoScopedJsCallback<Args, R>: sealed::SealedScopedCallback<Args, R> {
+    /// Runs `scope` with a JavaScript callback backed by `self`, invalidating it before returning.
+    #[doc(hidden)]
+    fn with_scoped_js_callback<Out>(self, scope: impl FnOnce(JsFn<Args, R>) -> Out) -> Out;
+}
+
+macro_rules! impl_into_scoped_js_callback {
+    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<F, $($ty,)* R> sealed::SealedScopedCallback<($($ty,)*), R> for F
+        where
+            F: Fn($($ty),*) -> R,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+        }
+
+        impl<F, $($ty,)* R> IntoScopedJsCallback<($($ty,)*), R> for F
+        where
+            F: Fn($($ty),*) -> R,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+            fn with_scoped_js_callback<Out>(
+                self,
+                scope: impl FnOnce(JsFn<($($ty,)*), R>) -> Out,
+            ) -> Out {
+                let mut scope_slot = Some(scope);
+                $cb(
+                    |$($arg: JsValue),*| self($($arg.read()),*).into_js_value(),
+                    |raw: JsValue| match scope_slot.take() {
+                        Some(run) => run(JsFn::from_callback_value(raw)),
+                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                    },
+                )
+            }
+        }
+    };
+}
+
+impl_into_scoped_js_callback!(host_callback_scoped0);
+impl_into_scoped_js_callback!(host_callback_scoped1, a0: A0);
+impl_into_scoped_js_callback!(host_callback_scoped2, a0: A0, a1: A1);
+impl_into_scoped_js_callback!(host_callback_scoped3, a0: A0, a1: A1, a2: A2);
+impl_into_scoped_js_callback!(host_callback_scoped4, a0: A0, a1: A1, a2: A2, a3: A3);
+
+/// A non-`'static` mutable closure (`FnMut`) usable for the synchronous duration of
+/// [`with_scoped_fn_mut`].
+///
+/// This trait is sealed and implemented for `FnMut(...) -> R` closures taking 0 to 4 [`HostValue`]
+/// arguments and returning any [`HostReturn`].
+pub trait IntoScopedJsMutCallback<Args, R>: sealed::SealedScopedMutCallback<Args, R> {
+    /// Runs `scope` with a re-entrancy-guarded JavaScript callback backed by `self`, invalidating
+    /// it before returning.
+    #[doc(hidden)]
+    fn with_scoped_js_mut_callback<Out>(self, scope: impl FnOnce(JsFn<Args, R>) -> Out) -> Out;
+}
+
+macro_rules! impl_into_scoped_js_mut_callback {
+    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<F, $($ty,)* R> sealed::SealedScopedMutCallback<($($ty,)*), R> for F
+        where
+            F: FnMut($($ty),*) -> R,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+        }
+
+        impl<F, $($ty,)* R> IntoScopedJsMutCallback<($($ty,)*), R> for F
+        where
+            F: FnMut($($ty),*) -> R,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+            fn with_scoped_js_mut_callback<Out>(
+                mut self,
+                scope: impl FnOnce(JsFn<($($ty,)*), R>) -> Out,
+            ) -> Out {
+                let mut scope_slot = Some(scope);
+                $cb(
+                    |$($arg: JsValue),*| self($($arg.read()),*).into_js_value(),
+                    |raw: JsValue| match scope_slot.take() {
+                        Some(run) => run(JsFn::from_callback_value(raw)),
+                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                    },
+                )
+            }
+        }
+    };
+}
+
+impl_into_scoped_js_mut_callback!(host_callback_scoped_mut0);
+impl_into_scoped_js_mut_callback!(host_callback_scoped_mut1, a0: A0);
+impl_into_scoped_js_mut_callback!(host_callback_scoped_mut2, a0: A0, a1: A1);
+impl_into_scoped_js_mut_callback!(host_callback_scoped_mut3, a0: A0, a1: A1, a2: A2);
+impl_into_scoped_js_mut_callback!(host_callback_scoped_mut4, a0: A0, a1: A1, a2: A2, a3: A3);
+
+/// A non-`'static` one-shot closure (`FnOnce`) usable for the synchronous duration of
+/// [`with_scoped_fn_once`].
+///
+/// This trait is sealed and implemented for `FnOnce(...) -> R` closures taking 0 to 4
+/// [`HostValue`] arguments and returning any [`HostReturn`].
+pub trait IntoScopedJsOnceCallback<Args, R>: sealed::SealedScopedOnceCallback<Args, R> {
+    /// Runs `scope` with a one-shot JavaScript callback backed by `self`, invalidating it before
+    /// returning.
+    #[doc(hidden)]
+    fn with_scoped_js_once_callback<Out>(self, scope: impl FnOnce(JsFn<Args, R>) -> Out) -> Out;
+}
+
+macro_rules! impl_into_scoped_js_once_callback {
+    ($cb:ident $(, $arg:ident: $ty:ident)* $(,)?) => {
+        impl<F, $($ty,)* R> sealed::SealedScopedOnceCallback<($($ty,)*), R> for F
+        where
+            F: FnOnce($($ty),*) -> R,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+        }
+
+        impl<F, $($ty,)* R> IntoScopedJsOnceCallback<($($ty,)*), R> for F
+        where
+            F: FnOnce($($ty),*) -> R,
+            $($ty: HostValue,)*
+            R: HostReturn,
+        {
+            fn with_scoped_js_once_callback<Out>(
+                self,
+                scope: impl FnOnce(JsFn<($($ty,)*), R>) -> Out,
+            ) -> Out {
+                let mut f_slot = Some(self);
+                let mut scope_slot = Some(scope);
+                $cb(
+                    |$($arg: JsValue),*| match f_slot.take() {
+                        Some(func) => func($($arg.read()),*).into_js_value(),
+                        None => JsValue::undefined(),
+                    },
+                    |raw: JsValue| match scope_slot.take() {
+                        Some(run) => run(JsFn::from_callback_value(raw)),
+                        None => unreachable!("mires scoped callback scope invoked more than once"),
+                    },
+                )
+            }
+        }
+    };
+}
+
+impl_into_scoped_js_once_callback!(host_callback_scoped_once0);
+impl_into_scoped_js_once_callback!(host_callback_scoped_once1, a0: A0);
+impl_into_scoped_js_once_callback!(host_callback_scoped_once2, a0: A0, a1: A1);
+impl_into_scoped_js_once_callback!(host_callback_scoped_once3, a0: A0, a1: A1, a2: A2);
+impl_into_scoped_js_once_callback!(host_callback_scoped_once4, a0: A0, a1: A1, a2: A2, a3: A3);
+
+/// Exposes a non-`'static` `Fn` closure to synchronous JavaScript for the duration of `scope`.
+///
+/// The [`JsFn`] passed to `scope` is invalidated in a `finally` block before `with_scoped_fn`
+/// returns or unwinds, so any retained JS reference throws if invoked after the scope ends, while
+/// `f` stays on the Rust stack and drops normally.
+pub fn with_scoped_fn<Args, R, F, Out>(f: F, scope: impl FnOnce(JsFn<Args, R>) -> Out) -> Out
+where
+    F: IntoScopedJsCallback<Args, R>,
+{
+    f.with_scoped_js_callback(scope)
+}
+
+/// Exposes a non-`'static` `FnMut` closure to synchronous JavaScript for the duration of `scope`.
+///
+/// Guards against both re-entrant invocation and invocation after `scope` returns or unwinds.
+pub fn with_scoped_fn_mut<Args, R, F, Out>(f: F, scope: impl FnOnce(JsFn<Args, R>) -> Out) -> Out
+where
+    F: IntoScopedJsMutCallback<Args, R>,
+{
+    f.with_scoped_js_mut_callback(scope)
+}
+
+/// Exposes a non-`'static` `FnOnce` closure to synchronous JavaScript for the duration of `scope`.
+///
+/// Guards against multiple/re-entrant invocation and invocation after `scope` returns or unwinds;
+/// if never called inside `scope`, `f` is still dropped normally on the Rust stack.
+pub fn with_scoped_fn_once<Args, R, F, Out>(f: F, scope: impl FnOnce(JsFn<Args, R>) -> Out) -> Out
+where
+    F: IntoScopedJsOnceCallback<Args, R>,
+{
+    f.with_scoped_js_once_callback(scope)
 }
 
 /// A Rust return type accepted when invoking a [`JsFn`] from Rust: either `()` (ignoring the
@@ -543,14 +824,84 @@ impl<Args, Ret> JsFn<Args, Ret> {
     /// Creates a typed JavaScript callback from a mutable Rust closure (`FnMut`) taking 0 to 4
     /// [`HostValue`] arguments and returning `()` or a [`HostValue`].
     ///
-    /// Captures are guarded by [`core::cell::RefCell`] so re-entrant JavaScript dispatch cannot
-    /// alias `&mut` references.
+    /// Re-entrant JavaScript dispatch is rejected at the host boundary by a 1-bit re-entrancy
+    /// guard (`__rt.cb_mut`).
     #[must_use]
     pub fn new_mut<F>(f: F) -> Self
     where
         F: IntoJsMutCallback<Args, Ret>,
     {
         Self::from_callback_value(f.into_js_mut_callback())
+    }
+
+    /// Creates a typed one-shot JavaScript callback from a `FnOnce` Rust closure taking 0 to 4
+    /// [`HostValue`] arguments and returning `()` or a [`HostValue`].
+    ///
+    /// Invoking the callback runs `f` once and immediately releases its captures; a second or
+    /// re-entrant invocation throws in JavaScript. If never called, captured Rust resources are
+    /// released when the JS function is garbage-collected via `FinalizationRegistry`.
+    #[must_use]
+    pub fn new_once<F>(f: F) -> Self
+    where
+        F: IntoJsOnceCallback<Args, Ret>,
+    {
+        Self::from_callback_value(f.into_js_once_callback())
+    }
+
+    /// Creates a [`DisposableCallback`] from a shared `Fn` closure whose captured Rust state is
+    /// deterministically released when disposed or dropped.
+    #[must_use]
+    pub fn new_disposable<F>(f: F) -> DisposableCallback<Args, Ret>
+    where
+        F: IntoJsCallback<Args, Ret>,
+    {
+        DisposableCallback::new(f)
+    }
+
+    /// Creates a [`DisposableCallback`] from a mutable `FnMut` closure whose captured Rust state
+    /// is deterministically released when disposed or dropped.
+    #[must_use]
+    pub fn new_disposable_mut<F>(f: F) -> DisposableCallback<Args, Ret>
+    where
+        F: IntoJsMutCallback<Args, Ret>,
+    {
+        DisposableCallback::new_mut(f)
+    }
+
+    /// Exposes a non-`'static` `Fn` closure to synchronous JavaScript for the duration of `scope`.
+    pub fn with_scoped<F, Out>(f: F, scope: impl FnOnce(Self) -> Out) -> Out
+    where
+        F: IntoScopedJsCallback<Args, Ret>,
+    {
+        with_scoped_fn(f, scope)
+    }
+
+    /// Exposes a non-`'static` `FnMut` closure to synchronous JavaScript for the duration of
+    /// `scope`.
+    pub fn with_scoped_mut<F, Out>(f: F, scope: impl FnOnce(Self) -> Out) -> Out
+    where
+        F: IntoScopedJsMutCallback<Args, Ret>,
+    {
+        with_scoped_fn_mut(f, scope)
+    }
+
+    /// Exposes a non-`'static` `FnOnce` closure to synchronous JavaScript for the duration of
+    /// `scope`.
+    pub fn with_scoped_once<F, Out>(f: F, scope: impl FnOnce(Self) -> Out) -> Out
+    where
+        F: IntoScopedJsOnceCallback<Args, Ret>,
+    {
+        with_scoped_fn_once(f, scope)
+    }
+
+    /// Invokes `.dispose()` on a disposable callback handle obtained via
+    /// [`DisposableCallback::forget`] (no-op on native host builds).
+    #[doc(hidden)]
+    pub fn dispose_handle(self) {
+        #[cfg(mires)]
+        {
+            js_callback_dispose(self.as_value());
+        }
     }
 
     fn from_callback_value(value: JsValue) -> Self {
@@ -643,6 +994,108 @@ impl<Args, Ret> TryFrom<JsValue> for JsFn<Args, Ret> {
     fn try_from(value: JsValue) -> Result<Self, Self::Error> {
         value.try_read()
     }
+}
+
+/// An owned JavaScript callback handle that deterministically disposes its captured Rust closure
+/// when dropped or when [`dispose`](Self::dispose) is called.
+///
+/// Dropping a `DisposableCallback` invokes `f.dispose()` on the host `__rt.cb_disposable` wrapper,
+/// marking the callback dead (future JS calls throw), unregistering its `FinalizationRegistry`
+/// fallback, and immediately running the closure's Rust `Drop` glue. Call
+/// [`forget`](Self::forget) to transfer ownership permanently to JavaScript without disposing on
+/// Rust drop.
+pub struct DisposableCallback<Args, Ret = ()> {
+    func: JsFn<Args, Ret>,
+    active: bool,
+}
+
+impl<Args, Ret> DisposableCallback<Args, Ret> {
+    /// Creates a disposable callback from a shared `Fn` closure taking 0 to 4 [`HostValue`]
+    /// arguments and returning `()` or a [`HostValue`].
+    #[must_use]
+    pub fn new<F>(f: F) -> Self
+    where
+        F: IntoJsCallback<Args, Ret>,
+    {
+        Self {
+            func: JsFn::from_callback_value(f.into_js_disposable_callback()),
+            active: true,
+        }
+    }
+
+    /// Creates a disposable callback from a mutable `FnMut` closure taking 0 to 4 [`HostValue`]
+    /// arguments and returning `()` or a [`HostValue`].
+    #[must_use]
+    pub fn new_mut<F>(f: F) -> Self
+    where
+        F: IntoJsMutCallback<Args, Ret>,
+    {
+        Self {
+            func: JsFn::from_callback_value(f.into_js_disposable_mut_callback()),
+            active: true,
+        }
+    }
+
+    /// Returns a typed [`JsFn`] handle referring to this callback.
+    #[must_use]
+    pub fn as_fn(&self) -> JsFn<Args, Ret> {
+        self.func
+    }
+
+    /// Erases this callback handle to an opaque [`JsValue`].
+    #[must_use]
+    pub fn as_value(&self) -> JsValue {
+        self.func.as_value()
+    }
+
+    /// Disposes this callback immediately, releasing its captured Rust state.
+    pub fn dispose(mut self) {
+        self.dispose_inner();
+    }
+
+    /// Transfers ownership of this callback to JavaScript without disposing it on Rust drop,
+    /// returning the underlying [`JsFn`].
+    #[must_use]
+    pub fn forget(mut self) -> JsFn<Args, Ret> {
+        self.active = false;
+        self.func
+    }
+
+    fn dispose_inner(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        #[cfg(mires)]
+        {
+            js_callback_dispose(self.func.as_value());
+        }
+    }
+}
+
+impl<Args, Ret> Drop for DisposableCallback<Args, Ret> {
+    fn drop(&mut self) {
+        self.dispose_inner();
+    }
+}
+
+#[cfg(test)]
+impl<Args, Ret> DisposableCallback<Args, Ret> {
+    pub(crate) fn from_raw_for_test(raw: u32) -> Self {
+        Self {
+            func: JsFn {
+                handle: crate::HostHandle::from_raw(raw),
+                _marker: core::marker::PhantomData,
+            },
+            active: true,
+        }
+    }
+}
+
+#[cfg(mires)]
+crate::js_bindings! {
+    #[js(method = "dispose")]
+    fn js_callback_dispose(callback: JsValue);
 }
 
 /// Converts a Rust closure with no arguments into a JavaScript callback.
@@ -900,6 +1353,280 @@ host_callback_marker!(
     JsValue => JsValue::undefined()
 );
 
+macro_rules! host_callback_mut_marker {
+    ($name:ident $(, $arg_ty:ty => $dummy:expr)* $(,)?) => {
+        #[cfg_attr(
+            mires,
+            allow(
+                unsafe_code,
+                reason = "host marker link_section lowered by rustc_codegen_js"
+            )
+        )]
+        #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callbackmut"))]
+        #[inline(never)]
+        fn $name<F>(mut f: F) -> JsValue
+        where
+            F: FnMut($($arg_ty),*) -> JsValue,
+        {
+            #[cfg(mires)]
+            {
+                let result = f($($dummy),*);
+                core::mem::forget(f);
+                result
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = &mut f;
+                unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+            }
+        }
+    };
+}
+
+host_callback_mut_marker!(host_callback_mut0);
+host_callback_mut_marker!(host_callback_mut1, JsValue => JsValue::undefined());
+host_callback_mut_marker!(
+    host_callback_mut2,
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_mut_marker!(
+    host_callback_mut3,
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_mut_marker!(
+    host_callback_mut4,
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+
+macro_rules! host_callback_drop_marker {
+    ($name:ident, $section:literal $(, $arg_ty:ty => $dummy:expr)* $(,)?) => {
+        #[cfg_attr(
+            mires,
+            allow(
+                unsafe_code,
+                reason = "host marker link_section lowered by rustc_codegen_js"
+            )
+        )]
+        #[cfg_attr(mires, unsafe(link_section = $section))]
+        #[inline(never)]
+        fn $name<F>(mut f: F) -> JsValue
+        where
+            F: FnMut($($arg_ty),*) -> JsValue,
+        {
+            #[cfg(mires)]
+            {
+                // Intentionally drop `f` (do NOT `mem::forget`) so rustc monomorphizes `DropGlue(F)`
+                // for `__rt.cb_once` / `__rt.cb_disposable` cleanup callbacks.
+                f($($dummy),*)
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = &mut f;
+                unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+            }
+        }
+    };
+}
+
+host_callback_drop_marker!(host_callback_once0, "rcgjs.host.callbackonce");
+host_callback_drop_marker!(
+    host_callback_once1,
+    "rcgjs.host.callbackonce",
+    JsValue => JsValue::undefined()
+);
+host_callback_drop_marker!(
+    host_callback_once2,
+    "rcgjs.host.callbackonce",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_drop_marker!(
+    host_callback_once3,
+    "rcgjs.host.callbackonce",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_drop_marker!(
+    host_callback_once4,
+    "rcgjs.host.callbackonce",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+
+host_callback_drop_marker!(host_callback_disposable0, "rcgjs.host.callbackdisposable");
+host_callback_drop_marker!(
+    host_callback_disposable1,
+    "rcgjs.host.callbackdisposable",
+    JsValue => JsValue::undefined()
+);
+host_callback_drop_marker!(
+    host_callback_disposable2,
+    "rcgjs.host.callbackdisposable",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_drop_marker!(
+    host_callback_disposable3,
+    "rcgjs.host.callbackdisposable",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_drop_marker!(
+    host_callback_disposable4,
+    "rcgjs.host.callbackdisposable",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+
+macro_rules! host_callback_scoped_fn_marker {
+    ($name:ident $(, $arg_ty:ty => $dummy:expr)* $(,)?) => {
+        #[cfg_attr(
+            mires,
+            allow(
+                unsafe_code,
+                reason = "host marker link_section lowered by rustc_codegen_js"
+            )
+        )]
+        #[cfg_attr(mires, unsafe(link_section = "rcgjs.host.callbackscoped"))]
+        #[inline(never)]
+        fn $name<F, S, Out>(f: F, mut scope: S) -> Out
+        where
+            F: Fn($($arg_ty),*) -> JsValue,
+            S: FnMut(JsValue) -> Out,
+        {
+            #[cfg(mires)]
+            {
+                let _ = f($($dummy),*);
+                scope(JsValue::undefined())
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = (f, &mut scope);
+                unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+            }
+        }
+    };
+}
+
+host_callback_scoped_fn_marker!(host_callback_scoped0);
+host_callback_scoped_fn_marker!(host_callback_scoped1, JsValue => JsValue::undefined());
+host_callback_scoped_fn_marker!(
+    host_callback_scoped2,
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_scoped_fn_marker!(
+    host_callback_scoped3,
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_scoped_fn_marker!(
+    host_callback_scoped4,
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+
+macro_rules! host_callback_scoped_mut_marker {
+    ($name:ident, $section:literal $(, $arg_ty:ty => $dummy:expr)* $(,)?) => {
+        #[cfg_attr(
+            mires,
+            allow(
+                unsafe_code,
+                reason = "host marker link_section lowered by rustc_codegen_js"
+            )
+        )]
+        #[cfg_attr(mires, unsafe(link_section = $section))]
+        #[inline(never)]
+        fn $name<F, S, Out>(mut f: F, mut scope: S) -> Out
+        where
+            F: FnMut($($arg_ty),*) -> JsValue,
+            S: FnMut(JsValue) -> Out,
+        {
+            #[cfg(mires)]
+            {
+                let _ = f($($dummy),*);
+                scope(JsValue::undefined())
+            }
+            #[cfg(not(mires))]
+            {
+                let _ = (&mut f, &mut scope);
+                unreachable!("mires-js host markers are only meaningful to rustc_codegen_js")
+            }
+        }
+    };
+}
+
+host_callback_scoped_mut_marker!(host_callback_scoped_mut0, "rcgjs.host.callbackscopedmut");
+host_callback_scoped_mut_marker!(
+    host_callback_scoped_mut1,
+    "rcgjs.host.callbackscopedmut",
+    JsValue => JsValue::undefined()
+);
+host_callback_scoped_mut_marker!(
+    host_callback_scoped_mut2,
+    "rcgjs.host.callbackscopedmut",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_scoped_mut_marker!(
+    host_callback_scoped_mut3,
+    "rcgjs.host.callbackscopedmut",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_scoped_mut_marker!(
+    host_callback_scoped_mut4,
+    "rcgjs.host.callbackscopedmut",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+
+host_callback_scoped_mut_marker!(host_callback_scoped_once0, "rcgjs.host.callbackscopedonce");
+host_callback_scoped_mut_marker!(
+    host_callback_scoped_once1,
+    "rcgjs.host.callbackscopedonce",
+    JsValue => JsValue::undefined()
+);
+host_callback_scoped_mut_marker!(
+    host_callback_scoped_once2,
+    "rcgjs.host.callbackscopedonce",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_scoped_mut_marker!(
+    host_callback_scoped_once3,
+    "rcgjs.host.callbackscopedonce",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+host_callback_scoped_mut_marker!(
+    host_callback_scoped_once4,
+    "rcgjs.host.callbackscopedonce",
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined(),
+    JsValue => JsValue::undefined()
+);
+
 marker!(
     host_invoke(function: JsValue, this: JsValue, arguments: &[JsValue]) -> JsValue,
     "rcgjs.host.invoke"
@@ -1088,5 +1815,144 @@ mod js_fn_mut_tests {
             });
         };
         let _ = check_all;
+    }
+
+    #[forbid(unsafe_code)]
+    mod unified_closure_bridge_tests {
+        use alloc::string::String;
+        use alloc::vec::Vec;
+
+        use super::super::{
+            callback_once, with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once,
+            DisposableCallback, JsFn,
+        };
+
+        #[test]
+        fn callback_once_and_js_fn_new_once_compile_for_zero_to_four_args() {
+            let check_all = || {
+                let owned0 = String::from("zero");
+                let _f0: JsFn<(), usize> = JsFn::new_once(move || owned0.len());
+
+                let owned1 = Vec::from([1_i32, 2, 3]);
+                let _f1: JsFn<(i32,), i32> = JsFn::new_once(move |x: i32| {
+                    let sum: i32 = owned1.into_iter().sum();
+                    sum + x
+                });
+
+                let owned2 = String::from("two");
+                let _f2: JsFn<(i32, i32), ()> = JsFn::new_once(move |a: i32, b: i32| {
+                    let _ = (owned2, a + b);
+                });
+
+                let owned3 = String::from("three");
+                let _cb3 = callback_once::<(i32, i32, i32), i32, _>(move |a, b, c| {
+                    let n = owned3.len() as i32;
+                    a + b + c + n
+                });
+
+                let owned4 = String::from("four");
+                let _f4: JsFn<(i32, i32, i32, i32), i32> = JsFn::new_once(move |a, b, c, d| {
+                    let n = owned4.len() as i32;
+                    a + b + c + d + n
+                });
+            };
+            let _ = check_all;
+        }
+
+        #[test]
+        fn disposable_callback_apis_compile_and_round_trip_on_host() {
+            let check_all = || {
+                let d0: DisposableCallback<(), i32> = DisposableCallback::new(|| 1_i32);
+                let _fn0: JsFn<(), i32> = d0.as_fn();
+                let _val0 = d0.as_value();
+                d0.dispose();
+
+                let mut hits = 0_i32;
+                let d1: DisposableCallback<(i32,), i32> =
+                    DisposableCallback::new_mut(move |delta: i32| {
+                        hits += delta;
+                        hits
+                    });
+                let _leaked: JsFn<(i32,), i32> = d1.forget();
+
+                let d2 = JsFn::<(i32, i32), ()>::new_disposable(|_a: i32, _b: i32| {});
+                drop(d2);
+
+                let mut acc = 0_i32;
+                let d3 = JsFn::<(i32, i32, i32), i32>::new_disposable_mut(move |a, b, c| {
+                    acc += a + b + c;
+                    acc
+                });
+                d3.dispose();
+            };
+            let _ = check_all;
+
+            let cb = DisposableCallback::<(i32,), ()>::from_raw_for_test(42);
+            assert_eq!(cb.as_value().raw(), 42);
+            assert_eq!(cb.as_fn().as_value().raw(), 42);
+            let leaked = cb.forget();
+            assert_eq!(leaked.as_value().raw(), 42);
+
+            let cb2 = DisposableCallback::<(), ()>::from_raw_for_test(99);
+            cb2.dispose();
+            let cb3 = DisposableCallback::<(), ()>::from_raw_for_test(100);
+            drop(cb3);
+        }
+
+        #[test]
+        fn non_static_scoped_closures_compile_under_forbid_unsafe() {
+            fn check_borrowed_scopes(prefix: &str, out_buf: &mut Vec<i32>) -> usize {
+                let base = prefix.len() as i32;
+                let a = with_scoped_fn(
+                    |x: i32| x + base,
+                    |cb: JsFn<(i32,), i32>| cb.call1(10) as usize,
+                );
+                let mut total = 0_i32;
+                with_scoped_fn_mut(
+                    |x: i32, y: i32| {
+                        total += x + y + base;
+                        out_buf.push(total);
+                    },
+                    |cb| {
+                        cb.call2(1, 2);
+                    },
+                );
+                let b = total as usize;
+                let owned = String::from(prefix);
+                let c = with_scoped_fn_once(
+                    |x: i32, y: i32, z: i32| {
+                        let len = owned.len() as i32;
+                        x + y + z + len
+                    },
+                    |cb| cb.call3(1, 2, 3) as usize,
+                );
+                let d = JsFn::<(), i32>::with_scoped(|| base, |cb| cb.call0() as usize);
+                let mut counter = 0_i32;
+                let e = JsFn::<(i32, i32, i32, i32), i32>::with_scoped_mut(
+                    |w, x, y, z| {
+                        counter += w + x + y + z + base;
+                        counter
+                    },
+                    |cb| cb.call4(1, 2, 3, 4) as usize,
+                );
+                let owned2 = String::from(prefix);
+                let f = JsFn::<(), usize>::with_scoped_once(move || owned2.len(), |cb| cb.call0());
+                a + b + c + d + e + f
+            }
+            let _keep: fn(&str, &mut Vec<i32>) -> usize = check_borrowed_scopes;
+        }
+
+        #[test]
+        #[should_panic(expected = "mires-js host markers are only meaningful to rustc_codegen_js")]
+        fn callback_once_panics_cleanly_on_host() {
+            let _ = callback_once(|| {});
+        }
+
+        #[test]
+        #[should_panic(expected = "mires-js host markers are only meaningful to rustc_codegen_js")]
+        fn with_scoped_fn_panics_cleanly_on_host() {
+            let local = 7_i32;
+            with_scoped_fn(|| local, |_cb| ());
+        }
     }
 }

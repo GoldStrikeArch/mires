@@ -283,6 +283,9 @@ pub struct TypeMeta {
     pub allocator: AllocatorIdentity,
     pub iterator: IteratorIdentity,
     pub boundary_kind: BoundaryKind,
+    /// Optional custom JavaScript discriminant property name for tagged enums
+    /// (`#[js_export(tag = "kind")]` / `EXPORT_TAG_CONST_NAME`). `None` uses the default `"TAG"`.
+    pub tag_key: Option<StrId>,
 }
 
 impl Default for TypeMeta {
@@ -294,6 +297,7 @@ impl Default for TypeMeta {
             allocator: AllocatorIdentity::NotApplicable,
             iterator: IteratorIdentity::None,
             boundary_kind: BoundaryKind::None,
+            tag_key: None,
         }
     }
 }

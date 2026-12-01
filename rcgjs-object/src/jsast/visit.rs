@@ -294,7 +294,7 @@ impl<'ast, F: FnMut(&str)> FreeIdentVisitor<'_, 'ast, F> {
                     self.expr(arg);
                 }
             }
-            Expr::Unary(_, operand) => self.expr(operand),
+            Expr::Unary(_, operand) | Expr::Spread(operand) => self.expr(operand),
             Expr::Binary(_, lhs, rhs)
             | Expr::Assign(lhs, rhs)
             | Expr::CompoundAssign(_, lhs, rhs) => {
@@ -409,7 +409,7 @@ pub fn walk_stmt<V: Visit>(visitor: &mut V, stmt: &Stmt) {
 /// Visits every child of `expr` using `visitor`.
 pub fn walk_expr<V: Visit>(visitor: &mut V, expr: &Expr) {
     match expr {
-        Expr::Member(obj, _) | Expr::Unary(_, obj) => visitor.visit_expr(obj),
+        Expr::Member(obj, _) | Expr::Unary(_, obj) | Expr::Spread(obj) => visitor.visit_expr(obj),
         Expr::Index(a, b)
         | Expr::Binary(_, a, b)
         | Expr::Assign(a, b)
@@ -532,7 +532,7 @@ pub fn try_walk_stmt<V: TryVisit>(visitor: &mut V, stmt: &Stmt) -> ControlFlow<V
 /// Visits every child of `expr` using short-circuiting `visitor`.
 pub fn try_walk_expr<V: TryVisit>(visitor: &mut V, expr: &Expr) -> ControlFlow<V::Break> {
     match expr {
-        Expr::Member(obj, _) | Expr::Unary(_, obj) => visitor.visit_expr(obj),
+        Expr::Member(obj, _) | Expr::Unary(_, obj) | Expr::Spread(obj) => visitor.visit_expr(obj),
         Expr::Index(a, b)
         | Expr::Binary(_, a, b)
         | Expr::Assign(a, b)
@@ -760,7 +760,9 @@ pub fn walk_stmt_mut<V: VisitMut>(visitor: &mut V, stmt: &mut Stmt) {
 /// Mutably visits every child of `expr` using `visitor`.
 pub fn walk_expr_mut<V: VisitMut>(visitor: &mut V, expr: &mut Expr) {
     match expr {
-        Expr::Member(obj, _) | Expr::Unary(_, obj) => visitor.visit_expr_mut(obj),
+        Expr::Member(obj, _) | Expr::Unary(_, obj) | Expr::Spread(obj) => {
+            visitor.visit_expr_mut(obj)
+        }
         Expr::Index(a, b)
         | Expr::Binary(_, a, b)
         | Expr::Assign(a, b)

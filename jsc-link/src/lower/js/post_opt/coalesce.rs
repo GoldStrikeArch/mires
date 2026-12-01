@@ -549,7 +549,7 @@ impl<'a> LivenessScan<'a> {
                 self.walk_expr(i, live);
                 self.walk_expr(o, live);
             }
-            Expr::Member(o, _) | Expr::Unary(_, o) => self.walk_expr(o, live),
+            Expr::Member(o, _) | Expr::Unary(_, o) | Expr::Spread(o) => self.walk_expr(o, live),
             Expr::Call(c, args) | Expr::New(c, args) => {
                 for a in args.iter().rev() {
                     self.walk_expr(a, live);

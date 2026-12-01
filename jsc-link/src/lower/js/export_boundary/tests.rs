@@ -19,7 +19,8 @@ use super::classify::{classify, classify_return, ConvertMode, Dir, MarshalPlan, 
 use super::helpers::MarshalEmitter;
 use super::{
     build_js_export_wrapper, build_js_export_wrapper_with_pool, lower_export_out_body,
-    needs_js_export_wrapper, needs_js_to_rust, needs_rust_to_js, BoundaryCx, MarshalPool,
+    lower_marshal_from_js_body, lower_marshal_to_js_body, needs_js_export_wrapper,
+    needs_js_to_rust, needs_rust_to_js, BoundaryCx, MarshalPool,
 };
 
 /// Applies JS↔Rust boundary marshaling to a lowered `BodySemantic::JsExport` function body in
@@ -779,6 +780,39 @@ impl TestTypes {
                 pointer_form: None,
                 byte_element: false,
                 fields,
+            },
+        })
+    }
+
+    fn shared_ref(&mut self, pointee: TypeId, form: PointerForm) -> TypeId {
+        let id = self.id();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: Some(form),
+                byte_element: false,
+                fields: Vec::new(),
             },
         })
     }
@@ -3910,4 +3944,491 @@ fn host_hashmap_and_hashset_nested_in_struct_option_and_hoisted_pool_in_node() {
          assert.ok(fsOut instanceof Set && Array.from(fsOut).join(',') === 'p,q');\n",
     );
     run_node_script(&script);
+}
+
+#[test]
+fn marshal_to_js_handles_thin_and_slot_refs_and_preserves_result_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let usize_ty = tt.int(false, 32);
+    let str_ref = tt.str_ref();
+    let slice_i32 = tt.slice_ref(i32_ty);
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
+    let vec_str = tt.vec(str_ty, usize_ty, unit);
+    let user_ty = tt.plain_struct("User", &[("name", str_ty), ("scores", vec_i32)]);
+    let opt_niche = tt.option(
+        i32_ty,
+        EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+    let opt_tag = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let res_str_i32 = tt.result(str_ty, i32_ty);
+    let box_i32 = tt.box_ty(i32_ty);
+
+    let ref_i32 = tt.shared_ref(i32_ty, PointerForm::Slot);
+    let ref_unit = tt.shared_ref(unit, PointerForm::Slot);
+    let ref_opt_niche = tt.shared_ref(opt_niche, PointerForm::Slot);
+    let ref_box_i32 = tt.shared_ref(box_i32, PointerForm::Slot);
+    let ref_str_ref = tt.shared_ref(str_ref, PointerForm::Slot);
+    let ref_opt_tag = tt.shared_ref(opt_tag, PointerForm::Thin);
+    let ref_res_thin = tt.shared_ref(res_str_i32, PointerForm::Thin);
+    let ref_res_slot = tt.shared_ref(res_str_i32, PointerForm::Slot);
+    let ref_str = tt.shared_ref(str_ty, PointerForm::Thin);
+    let ref_vec = tt.shared_ref(vec_str, PointerForm::Thin);
+    let ref_user = tt.shared_ref(user_ty, PointerForm::Thin);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    let emit_fn = |name: &str, ty: TypeId| -> String {
+        let body = lower_marshal_to_js_body(&cx, "$p0", ty);
+        jsast::stmt_to_string(&jsast::function(name, vec!["$p0".to_owned()], body))
+    };
+
+    let fn_i32 = emit_fn("tojs_i32", ref_i32);
+    let fn_unit = emit_fn("tojs_unit", ref_unit);
+    let fn_opt_niche = emit_fn("tojs_opt_niche", ref_opt_niche);
+    let fn_box = emit_fn("tojs_box", ref_box_i32);
+    let fn_str_ref = emit_fn("tojs_str_ref", str_ref);
+    let fn_ref_str_ref = emit_fn("tojs_ref_str_ref", ref_str_ref);
+    let fn_slice = emit_fn("tojs_slice", slice_i32);
+    let fn_opt_tag = emit_fn("tojs_opt_tag", ref_opt_tag);
+    let fn_res_thin = emit_fn("tojs_res_thin", ref_res_thin);
+    let fn_res_slot = emit_fn("tojs_res_slot", ref_res_slot);
+    let fn_str = emit_fn("tojs_str", ref_str);
+    let fn_vec = emit_fn("tojs_vec", ref_vec);
+    let fn_user = emit_fn("tojs_user", ref_user);
+
+    assert!(fn_i32.contains("$p0.$b[$p0.$o]"), "{fn_i32}");
+    assert!(fn_unit.contains("return undefined;"), "{fn_unit}");
+    assert!(!fn_unit.contains("$b"), "ZST ref must not deref: {fn_unit}");
+    assert!(
+        !fn_res_thin.contains("throw "),
+        "marshal_to_js must NOT throw on Result::Err:\n{fn_res_thin}"
+    );
+    assert!(
+        !fn_res_slot.contains("throw "),
+        "marshal_to_js must NOT throw on Result::Err:\n{fn_res_slot}"
+    );
+
+    let js = format!(
+        "{fn_i32}\n{fn_unit}\n{fn_opt_niche}\n{fn_box}\n{fn_str_ref}\n{fn_ref_str_ref}\n\
+         {fn_slice}\n{fn_opt_tag}\n{fn_res_thin}\n{fn_res_slot}\n{fn_str}\n{fn_vec}\n{fn_user}\n\
+         const mkStr = (s) => {{ const b = __rt.bstr_in(s); return {{ s: b, cap: b.length }}; }};\n\
+         assert.strictEqual(tojs_i32({{ $b: [42], $o: 0 }}), 42);\n\
+         assert.strictEqual(tojs_unit(1), undefined);\n\
+         assert.strictEqual(tojs_opt_niche({{ $b: [null], $o: 0 }}), undefined);\n\
+         assert.strictEqual(tojs_opt_niche({{ $b: [7], $o: 0 }}), 7);\n\
+         assert.strictEqual(tojs_box({{ $b: [{{ $b: [99], $o: 0 }}], $o: 0 }}), 99);\n\
+         assert.strictEqual(tojs_str_ref(__rt.bstr_in('héllo')), 'héllo');\n\
+         assert.strictEqual(tojs_ref_str_ref({{ $b: [__rt.bstr_in('wörld')], $o: 0 }}), 'wörld');\n\
+         assert.deepStrictEqual(tojs_slice({{ $b: new Int32Array([3, 4, 5]), $o: 1, $l: 2 }}), [4, 5]);\n\
+         assert.strictEqual(tojs_opt_tag({{ TAG: 'None' }}), undefined);\n\
+         assert.strictEqual(tojs_opt_tag({{ TAG: 'Some', _0: mkStr('hi') }}), 'hi');\n\
+         assert.deepStrictEqual(tojs_res_thin({{ TAG: 'Ok', _0: mkStr('good') }}), {{ TAG: 'Ok', _0: 'good' }});\n\
+         assert.deepStrictEqual(tojs_res_thin({{ TAG: 'Err', _0: 500 }}), {{ TAG: 'Err', _0: 500 }});\n\
+         assert.deepStrictEqual(tojs_res_slot({{ $b: [{{ TAG: 'Ok', _0: mkStr('slot') }}], $o: 0 }}), {{ TAG: 'Ok', _0: 'slot' }});\n\
+         assert.strictEqual(tojs_str(mkStr('rust')), 'rust');\n\
+         assert.deepStrictEqual(tojs_vec({{ buf: [mkStr('a'), mkStr('b')], len: 2 }}), ['a', 'b']);\n\
+         assert.deepStrictEqual(\n\
+           tojs_user({{ name: mkStr('Ada'), scores: {{ buf: new Int32Array([10, 20]), len: 2 }} }}),\n\
+           {{ name: 'Ada', scores: [10, 20] }}\n\
+         );\n"
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn marshal_from_js_roundtrips_structs_vec_string_option_result_and_cyclic_box_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let usize_ty = tt.int(false, 32);
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let vec_i32 = tt.vec(i32_ty, usize_ty, unit);
+    let vec_str = tt.vec(str_ty, usize_ty, unit);
+    let opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let res_str_vec = tt.result(str_ty, vec_i32);
+    let record_ty = tt.plain_struct(
+        "Record",
+        &[
+            ("title", str_ty),
+            ("tags", vec_str),
+            ("note", opt_str),
+            ("status", res_str_vec),
+        ],
+    );
+    let ref_record = tt.shared_ref(record_ty, PointerForm::Thin);
+
+    // Cyclic struct `struct Node { label: String, next: Option<Box<Node>> }`.
+    let node_id = tt.id();
+    let node_def = tt.def();
+    let box_node = tt.box_ty(node_id);
+    let opt_box_node = tt.option(
+        box_node,
+        EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+    let s_node = tt.interns.intern_str("Node");
+    let s_label = tt.interns.intern_str("label");
+    let s_next = tt.interns.intern_str("next");
+    let node_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(s_label),
+            ty: str_ty,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(s_next),
+            ty: opt_box_node,
+            offset: 12,
+        },
+    ];
+    tt.insert(TypeDescriptor {
+        id: node_id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: node_def,
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: s_node,
+                fields: node_fields.clone(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(16),
+            align: Some(4),
+            sized: true,
+            needs_drop: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: node_id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: node_fields,
+        },
+    });
+    let ref_node = tt.shared_ref(node_id, PointerForm::Thin);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    let fn_unit_in = jsast::stmt_to_string(&jsast::function(
+        "fromjs_unit",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body(&cx, "$p0", unit),
+    ));
+    let fn_i32_in = jsast::stmt_to_string(&jsast::function(
+        "fromjs_i32",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body(&cx, "$p0", i32_ty),
+    ));
+    let fn_rec_in = jsast::stmt_to_string(&jsast::function(
+        "fromjs_record",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body(&cx, "$p0", record_ty),
+    ));
+    let fn_rec_out = jsast::stmt_to_string(&jsast::function(
+        "tojs_record",
+        vec!["$p0".to_owned()],
+        lower_marshal_to_js_body(&cx, "$p0", ref_record),
+    ));
+    let fn_node_in = jsast::stmt_to_string(&jsast::function(
+        "fromjs_node",
+        vec!["$p0".to_owned()],
+        lower_marshal_from_js_body(&cx, "$p0", node_id),
+    ));
+    let fn_node_out = jsast::stmt_to_string(&jsast::function(
+        "tojs_node",
+        vec!["$p0".to_owned()],
+        lower_marshal_to_js_body(&cx, "$p0", ref_node),
+    ));
+
+    assert!(fn_unit_in.contains("return undefined;"), "{fn_unit_in}");
+    assert!(fn_i32_in.contains("return $p0;"), "{fn_i32_in}");
+    assert!(
+        fn_node_in.contains("function $m_in_0("),
+        "cyclic Box ADT must hoist $m_in_0 helper:\n{fn_node_in}"
+    );
+    assert!(
+        fn_node_out.contains("function $m_out_0("),
+        "cyclic Box ADT must hoist $m_out_0 helper:\n{fn_node_out}"
+    );
+
+    let js = format!(
+        "{fn_unit_in}\n{fn_i32_in}\n{fn_rec_in}\n{fn_rec_out}\n{fn_node_in}\n{fn_node_out}\n\
+         assert.strictEqual(fromjs_unit(123), undefined);\n\
+         assert.strictEqual(fromjs_i32(-17), -17);\n\
+         const recOk = {{ title: 'α', tags: ['one', 'twö'], note: 'memo', status: {{ TAG: 'Ok', _0: 'done' }} }};\n\
+         const rustRecOk = fromjs_record(recOk);\n\
+         assert.strictEqual(__rt.bstr_out(rustRecOk.title.s), 'α');\n\
+         assert.strictEqual(rustRecOk.tags.len, 2);\n\
+         assert.strictEqual(rustRecOk.note.TAG, 'Some');\n\
+         assert.strictEqual(rustRecOk.status.TAG, 'Ok');\n\
+         assert.deepStrictEqual(tojs_record(rustRecOk), recOk);\n\
+         const recErr = {{ title: 'β', tags: [], note: undefined, status: {{ TAG: 'Err', _0: [4, 5] }} }};\n\
+         const rustRecErr = fromjs_record(recErr);\n\
+         assert.strictEqual(rustRecErr.note.TAG, 'None');\n\
+         assert.strictEqual(rustRecErr.status.TAG, 'Err');\n\
+         assert.ok(rustRecErr.status._0.buf instanceof Int32Array);\n\
+         assert.deepStrictEqual(tojs_record(rustRecErr), recErr);\n\
+         // Depth-15 cyclic linked list via Box<Node>\n\
+         let list = {{ label: 'leaf', next: undefined }};\n\
+         for (let i = 14; i >= 0; i--) list = {{ label: 'n' + i, next: list }};\n\
+         const rustList = fromjs_node(list);\n\
+         assert.strictEqual(__rt.bstr_out(rustList.label.s), 'n0');\n\
+         assert.strictEqual(rustList.next.$o, 0);\n\
+         assert.deepStrictEqual(tojs_node(rustList), list);\n"
+    );
+    run_node_script(&js);
+}
+
+#[test]
+fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{
+        BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, CallSemantic, Callee, Constant,
+        Local, LocalId, LocalRole, Operand, OperandKind, Place, Terminator, Unwind,
+    };
+
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let payload_ty = tt.plain_struct("Payload", &[("msg", str_ty), ("code", i32_ty)]);
+    let ref_payload = tt.shared_ref(payload_ty, PointerForm::Thin);
+    let ref_i32 = tt.shared_ref(i32_ty, PointerForm::Slot);
+    let js_val = tt.host_value(u32_ty);
+    let dummy_callee = tt.interns.intern_str("never_emit_marshal_dummy");
+
+    let make_body = |semantic: BodySemantic, arg_ty: TypeId, ret_ty: TypeId, hash: u64| -> Body {
+        Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 1,
+            },
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                    Local {
+                        id: LocalId(0),
+                        role: LocalRole::Return,
+                        ty: ret_ty,
+                    },
+                    Local {
+                        id: LocalId(1),
+                        role: LocalRole::Argument,
+                        ty: arg_ty,
+                    },
+                ]),
+                blocks: rcgjs_object::index_vec::IndexVec::from(vec![
+                    BasicBlock {
+                        id: BlockId(0),
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Call(Call {
+                            function: Operand {
+                                ty: unit,
+                                kind: OperandKind::Constant(Constant::ZeroSized),
+                            },
+                            callee: Callee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 200,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: dummy_callee,
+                            },
+                            semantic: CallSemantic::Ordinary,
+                            arguments: Vec::new(),
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: ret_ty,
+                            },
+                            target: Some(BlockId(1)),
+                            unwind: Unwind::Continue,
+                            track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                            host: None,
+                        }),
+                    },
+                    BasicBlock {
+                        id: BlockId(1),
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    },
+                ]),
+            },
+            semantic,
+            signature: Signature {
+                arguments: vec![arg_ty],
+                result: ret_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    inline: rcgjs_object::jir::semantic::InlineHint::Never,
+                    ..AbiSignature::default()
+                },
+            },
+        }
+    };
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let opts = crate::opts::Opts::default();
+
+    let lower_case = |fn_name: &str, body: &Body| {
+        let name = JsName::new(fn_name.to_owned());
+        let summary = rcgjs_object::jir::summary::ItemSummary {
+            key: rcgjs_object::jir::summary::SemanticKey {
+                link_name: name.as_str().to_owned(),
+                item: Some(body.item),
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: rcgjs_object::jir::summary::Availability::Available,
+            deps: Vec::new(),
+            abi: Some(body.signature.abi),
+            physical: None,
+            kind: rcgjs_object::object::ItemKind::Fn,
+            linkage: rcgjs_object::object::Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: rcgjs_object::object::BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: rcgjs_object::jir::summary::ItemClass::empty(),
+        };
+        let input = crate::lower::LowerInput {
+            name: &name,
+            body,
+            origins: None,
+            table: &tt.interns.types,
+            interns: &tt.interns,
+            opts: &opts,
+            summary: &summary,
+            items: crate::lower::js::host::EMPTY_ITEMS,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+            spills: &[],
+            abi: None,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            bigints: None,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: Some(&heap),
+            nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
+            final_lowering: true,
+        };
+        crate::lower::lower_item(&input).expect("marshal intrinsic lowers cleanly")
+    };
+
+    let tojs_struct = lower_case(
+        "__mires_marshal_to_js$struct",
+        &make_body(BodySemantic::JsMarshalToJs, ref_payload, js_val, 101),
+    );
+    let tojs_struct_js = jsast::stmt_to_string(&tojs_struct.decl);
+    assert!(
+        !tojs_struct_js.contains("never_emit_marshal_dummy"),
+        "{tojs_struct_js}"
+    );
+    assert!(!tojs_struct.refs.contains("never_emit_marshal_dummy"));
+    assert!(tojs_struct.refs.contains("__rt"), "{:?}", tojs_struct.refs);
+    assert!(
+        tojs_struct_js.contains("__rt.bstr_out($p0.msg.s)"),
+        "{tojs_struct_js}"
+    );
+
+    let tojs_slot = lower_case(
+        "__mires_marshal_to_js$i32",
+        &make_body(BodySemantic::JsMarshalToJs, ref_i32, js_val, 102),
+    );
+    let tojs_slot_js = jsast::stmt_to_string(&tojs_slot.decl);
+    assert!(
+        tojs_slot_js.contains("return $p0.$b[$p0.$o];"),
+        "{tojs_slot_js}"
+    );
+    assert!(tojs_slot.refs.is_empty(), "{:?}", tojs_slot.refs);
+
+    let fromjs_struct = lower_case(
+        "__mires_marshal_from_js$struct",
+        &make_body(BodySemantic::JsMarshalFromJs, js_val, payload_ty, 103),
+    );
+    let fromjs_struct_js = jsast::stmt_to_string(&fromjs_struct.decl);
+    assert!(
+        !fromjs_struct_js.contains("never_emit_marshal_dummy"),
+        "{fromjs_struct_js}"
+    );
+    assert!(!fromjs_struct.refs.contains("never_emit_marshal_dummy"));
+    assert!(
+        fromjs_struct.refs.contains("__rt"),
+        "{:?}",
+        fromjs_struct.refs
+    );
+    assert!(
+        fromjs_struct_js.contains("__rt.bstr_in("),
+        "{fromjs_struct_js}"
+    );
 }

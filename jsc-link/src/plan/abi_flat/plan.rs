@@ -1875,7 +1875,13 @@ fn canonical_clone_allowed(
         && !func.sig.abi.caller_location
         && !matches!(
             semantic,
-            Some(BodySemantic::DropGlue(_) | BodySemantic::JsExport | BodySemantic::JsExportOut)
+            Some(
+                BodySemantic::DropGlue(_)
+                    | BodySemantic::JsExport
+                    | BodySemantic::JsExportOut
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs,
+            )
         )
         && !matches!(
             semantic,
@@ -1910,7 +1916,13 @@ pub(super) fn refuses(
     }
     if matches!(
         semantic,
-        Some(BodySemantic::DropGlue(_) | BodySemantic::JsExport | BodySemantic::JsExportOut)
+        Some(
+            BodySemantic::DropGlue(_)
+                | BodySemantic::JsExport
+                | BodySemantic::JsExportOut
+                | BodySemantic::JsMarshalToJs
+                | BodySemantic::JsMarshalFromJs,
+        )
     ) {
         return Some(BoundaryDecline::NonCallReference);
     }

@@ -1127,6 +1127,7 @@ mod tests {
                 shape: Shape::Method,
                 return_kind: ReturnKind::Plain,
                 root_spec: RootSpec::Default,
+                variadic: false,
                 name: "write".to_owned(),
                 slots: BTreeMap::from([(DSlot::Parameter(0), facts)]),
             };

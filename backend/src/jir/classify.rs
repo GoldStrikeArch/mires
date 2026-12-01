@@ -1123,7 +1123,21 @@ pub(crate) fn type_meta<'tcx>(
         allocator,
         iterator: iterator_identity(tcx, ty),
         boundary_kind,
+        // Interned into `TypeMeta::tag_key` by `TypeCx::type_id` via `enum_tag_key`.
+        tag_key: None,
     }
+}
+
+/// Resolves an explicit custom JS discriminant property name (`#[js_export(tag = "..")]` /
+/// `__MIRES_EXPORT_TAG`) for an enum type `ty`, returning `None` for non-enums or default `"TAG"`.
+pub(crate) fn enum_tag_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<String> {
+    let ty::Adt(def, _) = ty.kind() else {
+        return None;
+    };
+    if !def.is_enum() {
+        return None;
+    }
+    crate::naming::export_enum_tag(tcx, def.did())
 }
 
 /// Whether `ty` is a host-boundary type: either any ADT defined in `mires_js` or any

@@ -511,6 +511,20 @@ fn replicated_imports(
                 wanted.insert(referenced.clone());
             }
         }
+        if item.linkage.exported
+            && matches!(
+                rcgjs_object::dts::parse_class_export(export_name_of(item)),
+                Some((_, rcgjs_object::dts::ClassExportOp::Drop))
+            )
+        {
+            let shim = JsName::new(super::SHIM_NAMESPACE.to_owned());
+            if table
+                .get(&shim)
+                .is_some_and(|item| item.kind == ItemKind::Import)
+            {
+                wanted.insert(shim);
+            }
+        }
     }
     wanted
 }

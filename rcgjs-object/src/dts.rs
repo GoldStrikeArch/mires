@@ -53,12 +53,16 @@ pub struct Dts {
 // -------------------------------------------------------------------------------------------
 
 pub use mires_marker_abi::export::{
-    encode_class_export, parse_class_export, ClassExportOp, CLASS_EXPORT_PREFIX,
+    encode_class_export, encode_default_export, parse_class_export, parse_default_export,
+    ClassExportOp, CLASS_EXPORT_PREFIX, DEFAULT_EXPORT_PREFIX,
 };
 
 #[derive(Default)]
 struct ClassDts<'a> {
+    is_default: bool,
     ctor: Option<(&'a Dts, &'a BTreeMap<String, String>)>,
+    getters: Vec<(&'a str, &'a Dts, &'a BTreeMap<String, String>)>,
+    setters: Vec<(&'a str, &'a Dts, &'a BTreeMap<String, String>)>,
     methods: Vec<(&'a str, &'a Dts, &'a BTreeMap<String, String>)>,
     static_members: Vec<(&'a str, &'a Dts, &'a BTreeMap<String, String>, bool)>,
     has_drop: bool,
@@ -78,6 +82,27 @@ fn format_params(params: &[DtsParam], renames: &BTreeMap<String, String>) -> Str
         })
         .collect::<Vec<String>>()
         .join(", ")
+}
+
+/// Formats the single value parameter of a TypeScript `set` accessor.
+///
+/// TypeScript forbids optional `?` syntax on setter parameters (`TS1051`), so an optional
+/// `Option<T>` parameter renders as `name: T | undefined` instead of `name?: T`.
+fn format_setter_param(params: &[DtsParam], renames: &BTreeMap<String, String>) -> String {
+    let Some(param) = params.first() else {
+        return "value: unknown".to_owned();
+    };
+    let ty = rename_ts_type_idents(&param.ty, renames);
+    let name = crate::jsast::sanitize_ident(&param.name);
+    if param.optional {
+        if ty == "undefined" || ty.ends_with(" | undefined") {
+            format!("{name}: {ty}")
+        } else {
+            format!("{name}: {ty} | undefined")
+        }
+    } else {
+        format!("{name}: {ty}")
+    }
 }
 
 fn push_jsdoc(
@@ -401,7 +426,7 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
     }
 
     let mut classes: BTreeMap<&str, ClassDts<'_>> = BTreeMap::new();
-    let mut free_fns: Vec<(&str, &Dts, &BTreeMap<String, String>)> = Vec::new();
+    let mut free_fns: Vec<(&str, bool, &Dts, &BTreeMap<String, String>)> = Vec::new();
     for (item, renames) in items.iter().zip(&per_item_renames) {
         if !item.linkage.exported {
             continue;
@@ -411,8 +436,13 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
             .fixed_name
             .as_deref()
             .unwrap_or_else(|| item.name.as_str());
-        if let Some((class_name, op)) = parse_class_export(name) {
+        if let Some((raw_class_name, op)) = parse_class_export(name) {
+            let (class_name, is_default) = match parse_default_export(raw_class_name) {
+                Some(stripped) => (stripped, true),
+                None => (raw_class_name, false),
+            };
             let entry = classes.entry(class_name).or_default();
+            entry.is_default |= is_default;
             match op {
                 ClassExportOp::Drop => entry.has_drop = true,
                 ClassExportOp::Ctor => {
@@ -435,11 +465,25 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
                         entry.static_members.push((method, dts, renames, false));
                     }
                 }
+                ClassExportOp::Getter(prop) => {
+                    if let Some(dts) = &item.dts {
+                        entry.getters.push((prop, dts, renames));
+                    }
+                }
+                ClassExportOp::Setter(prop) => {
+                    if let Some(dts) = &item.dts {
+                        entry.setters.push((prop, dts, renames));
+                    }
+                }
             }
             continue;
         }
         if let Some(dts) = &item.dts {
-            free_fns.push((name, dts, renames));
+            let (fn_name, is_default) = match parse_default_export(name) {
+                Some(stripped) => (stripped, true),
+                None => (name, false),
+            };
+            free_fns.push((fn_name, is_default, dts, renames));
         }
     }
 
@@ -448,13 +492,16 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
     if !free_fns.is_empty() || classes.is_empty() {
         out.push('\n');
     }
-    for (name, dts, renames) in free_fns {
+    for (name, is_default, dts, renames) in free_fns {
         let params = format_params(&dts.params, renames);
         let ret = rename_ts_type_idents(&dts.ret, renames);
         push_jsdoc(&mut out, "", dts, renames, true);
-        out.push_str(&format!(
-            "export declare function {name}({params}): {ret};\n"
-        ));
+        let prefix = if is_default {
+            "export default function"
+        } else {
+            "export declare function"
+        };
+        out.push_str(&format!("{prefix} {name}({params}): {ret};\n"));
     }
 
     if classes.values().any(|cls| cls.has_drop) {
@@ -469,12 +516,17 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
 
     for (class_name, cls) in classes {
         out.push('\n');
+        let decl_prefix = if cls.is_default {
+            "export default class"
+        } else {
+            "export declare class"
+        };
         if cls.has_drop {
             out.push_str(&format!(
-                "export declare class {class_name} extends __MiresDisposableBase {{\n"
+                "{decl_prefix} {class_name} extends __MiresDisposableBase {{\n"
             ));
         } else {
-            out.push_str(&format!("export declare class {class_name} {{\n"));
+            out.push_str(&format!("{decl_prefix} {class_name} {{\n"));
         }
         if let Some((ctor, renames)) = cls.ctor {
             push_jsdoc(&mut out, "  ", ctor, renames, false);
@@ -482,6 +534,16 @@ pub fn module_dts(label: &str, items: &[&crate::item::LinkItem]) -> String {
                 "  constructor({});\n",
                 format_params(&ctor.params, renames)
             ));
+        }
+        for (prop, dts, renames) in cls.getters {
+            push_jsdoc(&mut out, "  ", dts, renames, false);
+            let ret = rename_ts_type_idents(&dts.ret, renames);
+            out.push_str(&format!("  get {prop}(): {ret};\n"));
+        }
+        for (prop, dts, renames) in cls.setters {
+            push_jsdoc(&mut out, "  ", dts, renames, false);
+            let param = format_setter_param(dts.params.get(1..).unwrap_or(&[]), renames);
+            out.push_str(&format!("  set {prop}({param});\n"));
         }
         for (method, dts, renames) in cls.methods {
             push_jsdoc(&mut out, "  ", dts, renames, false);
@@ -1138,6 +1200,230 @@ export declare class Counter extends __MiresDisposableBase {
         assert_eq!(
             format_params(&decoded.params, &BTreeMap::new()),
             "id: number, _class?: string"
+        );
+    }
+
+    #[test]
+    fn module_dts_emits_export_default_for_functions_and_classes() {
+        use crate::item::{ItemKind, JsName, LinkItem, Linkage};
+
+        let make_item = |name: String, dts: Option<Dts>| LinkItem {
+            name: JsName::new(name.clone()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: Default::default(),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(name.clone()),
+            debug_path: name,
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: Default::default(),
+            dts,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+
+        let default_fn = make_item(
+            encode_default_export("renderApp"),
+            Some(Dts {
+                params: vec![param("title", "string"), opt_param("dark", "boolean")],
+                ret: "string".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(&str, Option<bool>) -> Result<String, String>".to_owned(),
+                throws: Some("string".to_owned()),
+                docs: vec!["Renders the application shell.".to_owned()],
+            }),
+        );
+        let named_fn = make_item(
+            "version".to_owned(),
+            Some(Dts {
+                params: Vec::new(),
+                ret: "string".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn() -> String".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+
+        let fn_dts = module_dts("entry", &[&default_fn, &named_fn]);
+        assert!(
+            !fn_dts.contains(DEFAULT_EXPORT_PREFIX),
+            "default wire prefix must not leak into .d.ts:\n{fn_dts}"
+        );
+        assert!(
+            fn_dts.contains(
+                "/**\n * Renders the application shell.\n *\n * `fn(&str, Option<bool>) -> Result<String, String>`\n * @throws {string}\n */\nexport default function renderApp(title: string, dark?: boolean): string;\n"
+            ),
+            "{fn_dts}"
+        );
+        assert!(
+            fn_dts.contains("export declare function version(): string;\n"),
+            "{fn_dts}"
+        );
+
+        let wire_app = encode_default_export("App");
+        let app_drop = make_item(encode_class_export(&wire_app, ClassExportOp::Drop), None);
+        let app_ctor = make_item(
+            encode_class_export(&wire_app, ClassExportOp::Ctor),
+            Some(Dts {
+                params: vec![param("initial", "number")],
+                ret: "number".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(i32) -> u32".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let app_render = make_item(
+            encode_class_export(&wire_app, ClassExportOp::Method("render")),
+            Some(Dts {
+                params: vec![param("__mires_self", "number")],
+                ret: "string".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(u32) -> String".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let app_from_zero = make_item(
+            encode_class_export(&wire_app, ClassExportOp::StaticCtor("fromZero")),
+            Some(Dts {
+                params: Vec::new(),
+                ret: "number".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn() -> u32".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+
+        let class_dts = module_dts(
+            "app",
+            &[&app_drop, &app_ctor, &app_render, &app_from_zero, &named_fn],
+        );
+        assert!(
+            !class_dts.contains(DEFAULT_EXPORT_PREFIX) && !class_dts.contains(CLASS_EXPORT_PREFIX),
+            "wire prefixes must not leak into class .d.ts:\n{class_dts}"
+        );
+        assert!(
+            class_dts.contains(
+                "export default class App extends __MiresDisposableBase {\n  \
+                 constructor(initial: number);\n  \
+                 render(): string;\n  \
+                 static fromZero(): App;\n  \
+                 free(): void;\n}\n"
+            ),
+            "{class_dts}"
+        );
+        assert!(
+            class_dts.contains("export declare function version(): string;\n"),
+            "{class_dts}"
+        );
+
+        // Drop-less default class emits `export default class Name {`.
+        let wire_bare = encode_default_export("Bare");
+        let bare_static = make_item(
+            encode_class_export(&wire_bare, ClassExportOp::StaticMethod("ping")),
+            Some(Dts {
+                params: Vec::new(),
+                ret: "void".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn()".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let bare_dts = module_dts("bare", &[&bare_static]);
+        assert!(
+            bare_dts.contains("export default class Bare {\n  static ping(): void;\n}\n"),
+            "{bare_dts}"
+        );
+    }
+
+    #[test]
+    fn module_dts_emits_class_getters_and_setters_with_jsdoc_and_safe_params() {
+        use crate::item::{ItemKind, JsName, LinkItem, Linkage};
+
+        let make_item = |name: String, dts: Option<Dts>| LinkItem {
+            name: JsName::new(name.clone()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: Default::default(),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(name.clone()),
+            debug_path: name,
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: Default::default(),
+            dts,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+
+        let drop_fn = make_item(encode_class_export("Counter", ClassExportOp::Drop), None);
+        let get_count = make_item(
+            encode_class_export("Counter", ClassExportOp::Getter("count")),
+            Some(Dts {
+                params: vec![param("__mires_self", "number")],
+                ret: "number".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(u32) -> i32".to_owned(),
+                throws: None,
+                docs: vec!["Current counter value.".to_owned()],
+            }),
+        );
+        let set_count = make_item(
+            encode_class_export("Counter", ClassExportOp::Setter("count")),
+            Some(Dts {
+                params: vec![param("__mires_self", "number"), param("value", "number")],
+                ret: "void".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(u32, i32)".to_owned(),
+                throws: None,
+                docs: vec!["Updates the counter value.".to_owned()],
+            }),
+        );
+        let set_label = make_item(
+            encode_class_export("Counter", ClassExportOp::Setter("label")),
+            Some(Dts {
+                params: vec![
+                    param("__mires_self", "number"),
+                    opt_param("class", "string"),
+                ],
+                ret: "void".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(u32, Option<String>)".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+
+        let text = module_dts("demo", &[&drop_fn, &get_count, &set_count, &set_label]);
+        assert!(!text.contains("__mires_cls$"), "{text}");
+        let expected = "\
+export declare class Counter extends __MiresDisposableBase {
+  /**
+   * Current counter value.
+   *
+   * `fn(u32) -> i32`
+   */
+  get count(): number;
+  /**
+   * Updates the counter value.
+   *
+   * `fn(u32, i32)`
+   */
+  set count(value: number);
+  set label(_class: string | undefined);
+  free(): void;
+}
+";
+        assert!(
+            text.contains(expected),
+            "expected getter/setter class .d.ts:\n{expected}\ngot:\n{text}"
         );
     }
 }

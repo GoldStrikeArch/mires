@@ -194,6 +194,13 @@ pub enum BodySemantic {
     /// An internal return-marshaling helper emitted for `#[js_export] async fn`
     /// (`link_section = "rcgjs.export.out.v1"`), lowered directly to Rust→JS value conversion.
     JsExportOut,
+    /// Compiler-driven `Rust -> JsValue` marshaling intrinsic
+    /// (`link_section = "rcgjs.export.tojs.v1"`), lowered through `MarshalPool` without
+    /// unwrapping `Result<T, E>` to a JS throw.
+    JsMarshalToJs,
+    /// Compiler-driven `JsValue -> Rust` marshaling intrinsic
+    /// (`link_section = "rcgjs.export.fromjs.v1"`), lowered through `MarshalPool`.
+    JsMarshalFromJs,
 }
 
 /// Standard-library operation families eligible for native representation analysis.

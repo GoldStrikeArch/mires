@@ -14,6 +14,7 @@ use crate::item::{
     prologue, write_program, ItemKind, ItemMap, JsName, LinkItem, Linkage, FORMAT_VERSION,
 };
 use crate::jsast;
+use crate::jslex::TokenKind;
 use crate::opts::{Modules, Opts, RuntimeMode};
 
 use super::chunks::chunk_registration;
@@ -271,7 +272,7 @@ pub(super) fn print_units_with_opts(
         text.push_str(&synthesize_classes(opts, unit, &renames));
         // After the rename, so that the clause is written once, out of the names that survived it,
         // and never scanned as if it were an item's code.
-        text.push_str(&export_clause(opts, unit, &renames));
+        text.push_str(&export_clause(dcx, opts, unit, &renames));
         text.push_str(&chunk_registration(opts, unit, &renames));
 
         if opts.runtime == RuntimeMode::Inline {
@@ -438,10 +439,15 @@ fn artifact_records(
             program.items.insert(root_identity(item));
         }
         if item.linkage.exported {
-            if let Some((class_name, _)) =
-                rcgjs_object::dts::parse_class_export(export_name_of(item))
-            {
-                program.exports.insert(class_name.to_owned());
+            let export_name = export_name_of(item);
+            if let Some((raw_class_name, _)) = rcgjs_object::dts::parse_class_export(export_name) {
+                if rcgjs_object::dts::parse_default_export(raw_class_name).is_some() {
+                    program.exports.insert("default".to_owned());
+                } else {
+                    program.exports.insert(raw_class_name.to_owned());
+                }
+            } else if rcgjs_object::dts::parse_default_export(export_name).is_some() {
+                program.exports.insert("default".to_owned());
             } else {
                 program.exports.insert(
                     renames
@@ -450,7 +456,8 @@ fn artifact_records(
                         .unwrap_or_else(|| item.name.to_string()),
                 );
             }
-        } else if unit.exports.contains(item.name.as_str()) {
+        }
+        if unit.exports.contains(item.name.as_str()) {
             program.exports.insert(
                 renames
                     .get(item.name.as_str())
@@ -458,6 +465,9 @@ fn artifact_records(
                     .unwrap_or_else(|| item.name.to_string()),
             );
         }
+    }
+    for spec in collect_dynamic_relative_imports(text) {
+        program.imports.entry(spec).or_insert(None);
     }
     if opts.runtime != RuntimeMode::Inline {
         let members = crate::plan::cost::runtime_members(text);
@@ -515,6 +525,45 @@ fn artifact_records(
     artifacts
 }
 
+/// Scans emitted JavaScript for static relative dynamic imports (`import("./<file>")` or
+/// `import('./<file>')`) so `ArtifactManifest` binds dynamically loaded chunks automatically.
+fn collect_dynamic_relative_imports(text: &str) -> BTreeSet<String> {
+    #[derive(Clone, Copy)]
+    enum State<'a> {
+        Idle,
+        AfterImport,
+        AfterOpenParen,
+        AfterSpecifier(&'a str),
+    }
+
+    let mut out = BTreeSet::new();
+    let mut state = State::Idle;
+    let mut prev_is_dot = false;
+    crate::jslex::for_each_non_trivia_token(text, |tok, slice| {
+        state = match (state, tok.kind, slice) {
+            (State::AfterImport, TokenKind::Punct, "(") => State::AfterOpenParen,
+            (State::AfterOpenParen, TokenKind::String, lit) => State::AfterSpecifier(lit),
+            (State::AfterSpecifier(lit), TokenKind::Punct, ")" | ",") => {
+                if let Some(unquoted) = lit
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| lit.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                {
+                    if unquoted.len() > 2 && unquoted.starts_with("./") && !unquoted.contains('\\')
+                    {
+                        out.insert(unquoted.to_owned());
+                    }
+                }
+                State::Idle
+            }
+            (_, TokenKind::Ident, "import") if !prev_is_dot => State::AfterImport,
+            _ => State::Idle,
+        };
+        prev_is_dot = tok.kind == TokenKind::Punct && matches!(slice, "." | "?.");
+    });
+    out
+}
+
 /// The `import * as __rt from "..."` an ES module program calls the runtime shim through.
 ///
 /// Synthesized here rather than by codegen, because it belongs to the program and not to any one
@@ -567,7 +616,60 @@ pub(super) fn export_name_of(item: &LinkItem) -> &str {
         .unwrap_or_else(|| item.name.as_str())
 }
 
-/// The trailing `export { .. };` naming the items the module exposes. Empty in script mode.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum DefaultExport<'a> {
+    Class(&'a str),
+    Item {
+        local_ident: &'a str,
+        local_name: &'a str,
+    },
+}
+
+impl<'a> DefaultExport<'a> {
+    fn local_binding(self) -> &'a str {
+        match self {
+            Self::Class(class_name) => class_name,
+            Self::Item { local_ident, .. } => local_ident,
+        }
+    }
+
+    fn display_name(self) -> &'a str {
+        match self {
+            Self::Class(class_name) => class_name,
+            Self::Item { local_name, .. } => local_name,
+        }
+    }
+
+    fn conflict_key(self) -> (bool, &'a str) {
+        (matches!(self, Self::Class(_)), self.display_name())
+    }
+}
+
+fn record_default_export<'a>(
+    dcx: &Sink,
+    unit_label: &str,
+    default_export: &mut Option<DefaultExport<'a>>,
+    reported_conflicts: &mut BTreeSet<(bool, &'a str)>,
+    candidate: DefaultExport<'a>,
+) {
+    match *default_export {
+        None => *default_export = Some(candidate),
+        Some(prev) if prev == candidate => {}
+        Some(prev) => {
+            if reported_conflicts.insert(candidate.conflict_key()) {
+                dcx.err(format!(
+                    "duplicate default export in `{unit_label}`: both `{}` and `{}` are marked \
+                     `#[js_export(default)]`",
+                    prev.display_name(),
+                    candidate.display_name(),
+                ));
+            }
+        }
+    }
+}
+
+/// The trailing `export { .. };` naming the items the module exposes. Empty in script mode (except
+/// attaching `globalThis.<name>` for a default-exported free function when unambiguous).
 ///
 /// One clause at the end rather than an `export` keyword on each declaration, for the same reason
 /// the import is synthesized here: an item's text must not depend on the module mode.
@@ -576,32 +678,86 @@ pub(super) fn export_name_of(item: &LinkItem) -> &str {
 /// A name another chunk imports is a different case: it is internal to the program and gets
 /// shortened like any other, so the clause is written out of `renames` rather than out of the
 /// items, which is what makes the two ends of a cross-chunk import agree.
-fn export_clause(opts: &Opts, unit: &Unit<'_>, renames: &BTreeMap<String, String>) -> String {
-    if opts.modules != Modules::Esm {
-        return String::new();
-    }
+fn export_clause(
+    dcx: &Sink,
+    opts: &Opts,
+    unit: &Unit<'_>,
+    renames: &BTreeMap<String, String>,
+) -> String {
     let mut names: BTreeSet<&str> = BTreeSet::new();
+    let mut default_export: Option<DefaultExport<'_>> = None;
+    let mut reported_conflicts: BTreeSet<(bool, &str)> = BTreeSet::new();
+
     for item in &unit.items {
         if !item.linkage.exported {
             continue;
         }
-        if let Some((class_name, _)) = rcgjs_object::dts::parse_class_export(export_name_of(item)) {
-            names.insert(class_name);
+        let raw_export = export_name_of(item);
+        if let Some((raw_class_name, _)) = rcgjs_object::dts::parse_class_export(raw_export) {
+            if let Some(class_name) = rcgjs_object::dts::parse_default_export(raw_class_name) {
+                record_default_export(
+                    dcx,
+                    &unit.label,
+                    &mut default_export,
+                    &mut reported_conflicts,
+                    DefaultExport::Class(class_name),
+                );
+            } else {
+                names.insert(raw_class_name);
+            }
+        } else if let Some(local_name) = rcgjs_object::dts::parse_default_export(raw_export) {
+            let exported = item.name.as_str();
+            let local_ident = renames.get(exported).map_or(exported, String::as_str);
+            record_default_export(
+                dcx,
+                &unit.label,
+                &mut default_export,
+                &mut reported_conflicts,
+                DefaultExport::Item {
+                    local_ident,
+                    local_name,
+                },
+            );
         } else {
             let exported = item.name.as_str();
             names.insert(renames.get(exported).map_or(exported, String::as_str));
         }
     }
+
+    if opts.modules != Modules::Esm {
+        if let Some(DefaultExport::Item {
+            local_ident,
+            local_name,
+        }) = default_export
+        {
+            if !names.contains(local_name) {
+                return match opts.minify.is_enabled() {
+                    true => format!(
+                        "if(typeof globalThis!==\"undefined\")globalThis.{local_name}={local_ident};\n"
+                    ),
+                    false => format!(
+                        "if (typeof globalThis !== \"undefined\") globalThis.{local_name} = {local_ident};\n"
+                    ),
+                };
+            }
+        }
+        return String::new();
+    }
+
     for exported in &unit.exports {
         names.insert(renames.get(*exported).map_or(*exported, String::as_str));
     }
-    if names.is_empty() {
+    let default_spec = default_export.map(|def| format!("{} as default", def.local_binding()));
+    let mut specs: Vec<&str> = names.into_iter().collect();
+    if let Some(spec) = default_spec.as_deref() {
+        specs.push(spec);
+    }
+    if specs.is_empty() {
         return String::new();
     }
-    let names: Vec<&str> = names.into_iter().collect();
     match opts.minify.is_enabled() {
-        true => format!("export{{{}}};\n", names.join(",")),
-        false => format!("export {{ {} }};\n", names.join(", ")),
+        true => format!("export{{{}}};\n", specs.join(",")),
+        false => format!("export {{ {} }};\n", specs.join(", ")),
     }
 }
 
@@ -770,4 +926,483 @@ pub(crate) fn is_namer_name(name: &str) -> bool {
         return false;
     }
     parts.all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use rcgjs_object::dts::{encode_class_export, encode_default_export, ClassExportOp};
+
+    fn make_exported_fn(name: String, js: String) -> LinkItem {
+        LinkItem {
+            name: JsName::new(name.clone()),
+            kind: ItemKind::Fn,
+            js,
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(name.clone()),
+            debug_path: name,
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        }
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "jsc-link-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    #[test]
+    fn default_export_fn_emits_esm_minified_script_and_manifest_exports() {
+        let dir = temp_dir("default-fn");
+        let sym = encode_default_export("greet");
+        let default_fn = make_exported_fn(
+            sym.clone(),
+            format!("function {sym}(who) {{ return \"hi \" + who; }}\n"),
+        );
+        let helper_fn = make_exported_fn(
+            "helper".to_owned(),
+            "function helper() { return 7; }\n".to_owned(),
+        );
+
+        let esm_path = dir.join("entry.mjs");
+        let esm_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let unit = Unit {
+            label: "entry".to_owned(),
+            path: Some(esm_path.clone()),
+            items: vec![&default_fn, &helper_fn],
+            exports: BTreeSet::new(),
+            entry: None,
+        };
+        let printed = print_units_with_opts(&dcx, &esm_opts, &BTreeMap::new(), &[unit], false);
+        assert_eq!(dcx.errors(), 0);
+        let esm_text = &printed[0].text;
+        assert!(
+            esm_text.contains("export { helper, __mires_default$greet as default };\n"),
+            "{esm_text}"
+        );
+        assert_eq!(
+            printed[0].artifacts["entry.mjs"].exports,
+            BTreeSet::from(["default".to_owned(), "helper".to_owned()])
+        );
+        fs::write(&esm_path, esm_text).expect("write esm");
+
+        // Minified ESM keeps valid `as default` syntax.
+        let min_path = dir.join("entry.min.mjs");
+        let min_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            minify: crate::opts::MinifyMode::All,
+            ..Opts::default()
+        };
+        let dcx_m = Sink::new();
+        let min_unit = Unit {
+            label: "entry".to_owned(),
+            path: Some(min_path.clone()),
+            items: vec![&default_fn, &helper_fn],
+            exports: BTreeSet::new(),
+            entry: None,
+        };
+        let min_printed =
+            print_units_with_opts(&dcx_m, &min_opts, &BTreeMap::new(), &[min_unit], false);
+        assert_eq!(dcx_m.errors(), 0);
+        let min_text = &min_printed[0].text;
+        assert!(
+            min_text.contains("export{helper,__mires_default$greet as default};\n"),
+            "{min_text}"
+        );
+        fs::write(&min_path, min_text).expect("write min esm");
+
+        let runner = dir.join("check.mjs");
+        fs::write(
+            &runner,
+            "\
+import assert from 'node:assert';
+import greet, { helper } from './entry.mjs';
+import greetMin, { helper as helperMin } from './entry.min.mjs';
+assert.strictEqual(greet('world'), 'hi world');
+assert.strictEqual(helper(), 7);
+assert.strictEqual(greetMin('min'), 'hi min');
+assert.strictEqual(helperMin(), 7);
+",
+        )
+        .expect("write runner");
+        let out = Command::new("node").arg(&runner).output().expect("node");
+        assert!(
+            out.status.success(),
+            "node ESM default fn failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+
+        // Script mode attaches globalThis.<local_name> without emitting ESM export syntax.
+        let script_opts = Opts {
+            modules: Modules::Script,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+        let dcx_s = Sink::new();
+        let script_unit = Unit {
+            label: "entry".to_owned(),
+            path: None,
+            items: vec![&default_fn, &helper_fn],
+            exports: BTreeSet::new(),
+            entry: None,
+        };
+        let script_printed = print_units_with_opts(
+            &dcx_s,
+            &script_opts,
+            &BTreeMap::new(),
+            &[script_unit],
+            false,
+        );
+        assert_eq!(dcx_s.errors(), 0);
+        let script_text = &script_printed[0].text;
+        assert!(!script_text.contains("export "), "{script_text}");
+        assert!(
+            script_text.contains("globalThis.greet = __mires_default$greet;"),
+            "{script_text}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_export_class_emits_clean_class_esm_script_and_manifest_exports() {
+        let dir = temp_dir("default-cls");
+        let wire_cls = encode_default_export("App");
+        let drop_sym = encode_class_export(&wire_cls, ClassExportOp::Drop);
+        let ctor_sym = encode_class_export(&wire_cls, ClassExportOp::Ctor);
+        let get_sym = encode_class_export(&wire_cls, ClassExportOp::Method("value"));
+        let from_sym = encode_class_export(&wire_cls, ClassExportOp::StaticCtor("fromZero"));
+
+        let state = LinkItem {
+            name: JsName::new("__slots".to_owned()),
+            kind: ItemKind::Static,
+            js: "let __slots = [];\n".to_owned(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: Linkage::internal(),
+            debug_path: "__slots".to_owned(),
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: ItemMap::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+        let cls_drop = make_exported_fn(
+            drop_sym.clone(),
+            format!("function {drop_sym}(p) {{ __slots[p] = null; }}\n"),
+        );
+        let cls_ctor = make_exported_fn(
+            ctor_sym.clone(),
+            format!("function {ctor_sym}(v) {{ __slots.push(v); return __slots.length - 1; }}\n"),
+        );
+        let cls_get = make_exported_fn(
+            get_sym.clone(),
+            format!("function {get_sym}(p) {{ return __slots[p]; }}\n"),
+        );
+        let cls_from = make_exported_fn(
+            from_sym.clone(),
+            format!("function {from_sym}() {{ __slots.push(0); return __slots.length - 1; }}\n"),
+        );
+        let helper_fn = make_exported_fn(
+            "helper".to_owned(),
+            "function helper() { return 42; }\n".to_owned(),
+        );
+
+        let items = vec![
+            &state, &cls_drop, &cls_ctor, &cls_get, &cls_from, &helper_fn,
+        ];
+        let esm_path = dir.join("app.mjs");
+        let esm_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let printed = print_units_with_opts(
+            &dcx,
+            &esm_opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "app".to_owned(),
+                path: Some(esm_path.clone()),
+                items: items.clone(),
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx.errors(), 0);
+        let esm_text = &printed[0].text;
+        assert!(esm_text.contains("class App {\n"), "{esm_text}");
+        assert!(!esm_text.contains("class __mires_default$"), "{esm_text}");
+        assert!(
+            esm_text.contains("export { helper, App as default };\n"),
+            "{esm_text}"
+        );
+        assert_eq!(
+            printed[0].artifacts["app.mjs"].exports,
+            BTreeSet::from(["default".to_owned(), "helper".to_owned()])
+        );
+        fs::write(&esm_path, esm_text).expect("write app.mjs");
+
+        let runner = dir.join("check_cls.mjs");
+        fs::write(
+            &runner,
+            "\
+import assert from 'node:assert';
+import App, { helper } from './app.mjs';
+const a = new App(10);
+assert.ok(a instanceof App);
+assert.strictEqual(a.value(), 10);
+a.free();
+assert.throws(() => a.value(), /App was already freed/);
+const z = App.fromZero();
+assert.ok(z instanceof App);
+assert.strictEqual(z.value(), 0);
+z.free();
+assert.strictEqual(helper(), 42);
+",
+        )
+        .expect("write runner");
+        let out = Command::new("node").arg(&runner).output().expect("node");
+        assert!(
+            out.status.success(),
+            "node ESM default class failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+
+        // Script + minified mode attaches globalThis.App = App without ESM export clause.
+        let script_opts = Opts {
+            modules: Modules::Script,
+            runtime: RuntimeMode::None,
+            minify: crate::opts::MinifyMode::All,
+            ..Opts::default()
+        };
+        let dcx_s = Sink::new();
+        let script_printed = print_units_with_opts(
+            &dcx_s,
+            &script_opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "app".to_owned(),
+                path: None,
+                items,
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx_s.errors(), 0);
+        let script_text = &script_printed[0].text;
+        assert!(script_text.contains("class App{"), "{script_text}");
+        assert!(script_text.contains("globalThis.App=App;"), "{script_text}");
+        assert!(!script_text.contains("export{"), "{script_text}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_default_exports_emit_diagnostic_and_single_default_clause() {
+        let fn_a_sym = encode_default_export("alpha");
+        let fn_b_sym = encode_default_export("beta");
+        let fn_a = make_exported_fn(fn_a_sym.clone(), format!("function {fn_a_sym}() {{}}\n"));
+        let fn_b = make_exported_fn(fn_b_sym.clone(), format!("function {fn_b_sym}() {{}}\n"));
+
+        let wire_a = encode_default_export("AppA");
+        let wire_b = encode_default_export("AppB");
+        let cls_a_drop = make_exported_fn(
+            encode_class_export(&wire_a, ClassExportOp::Drop),
+            "function __a_drop() {}\n".to_owned(),
+        );
+        let cls_a_ctor = make_exported_fn(
+            encode_class_export(&wire_a, ClassExportOp::Ctor),
+            "function __a_ctor() {}\n".to_owned(),
+        );
+        let cls_b_drop = make_exported_fn(
+            encode_class_export(&wire_b, ClassExportOp::Drop),
+            "function __b_drop() {}\n".to_owned(),
+        );
+        let cls_b_ctor = make_exported_fn(
+            encode_class_export(&wire_b, ClassExportOp::Ctor),
+            "function __b_ctor() {}\n".to_owned(),
+        );
+
+        let esm_opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+
+        // 1. Two default functions -> 1 error, only 1 `as default`.
+        let dcx1 = Sink::new();
+        let out1 = print_units_with_opts(
+            &dcx1,
+            &esm_opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "dup_fns".to_owned(),
+                path: None,
+                items: vec![&fn_a, &fn_b],
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx1.errors(), 1);
+        assert_eq!(out1[0].text.matches("as default").count(), 1);
+
+        // 2. Two multi-method default classes -> 1 error (not duplicated per method), 1 `as default`.
+        let dcx2 = Sink::new();
+        let out2 = print_units_with_opts(
+            &dcx2,
+            &esm_opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "dup_cls".to_owned(),
+                path: None,
+                items: vec![&cls_a_drop, &cls_a_ctor, &cls_b_drop, &cls_b_ctor],
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx2.errors(), 1);
+        assert_eq!(out2[0].text.matches("as default").count(), 1);
+
+        // 3. Default class + default function -> 1 error, 1 `as default`.
+        let dcx3 = Sink::new();
+        let out3 = print_units_with_opts(
+            &dcx3,
+            &esm_opts,
+            &BTreeMap::new(),
+            &[Unit {
+                label: "dup_mixed".to_owned(),
+                path: None,
+                items: vec![&cls_a_drop, &cls_a_ctor, &fn_a],
+                exports: BTreeSet::new(),
+                entry: None,
+            }],
+            false,
+        );
+        assert_eq!(dcx3.errors(), 1);
+        assert_eq!(out3[0].text.matches("as default").count(), 1);
+    }
+
+    #[test]
+    fn collect_dynamic_relative_imports_and_binds_in_deployment_manifest() {
+        let sample = r#"
+            // import("./commented.mjs")
+            /* import('./block_comment.js') */
+            const literal = 'import("./in_string.mjs")';
+            obj.import("./method_call.mjs");
+            obj?.import('./opt_chain.mjs');
+            function load(name) {
+                import("node:fs");
+                import("../parent.mjs");
+                import("./" + name + ".mjs");
+                import("./counter.mjs");
+                return import('./widget.js').then(() => import("./nested/lazy.mjs", { with: {} }));
+            }
+        "#;
+        let found = collect_dynamic_relative_imports(sample);
+        assert_eq!(
+            found,
+            BTreeSet::from([
+                "./counter.mjs".to_owned(),
+                "./nested/lazy.mjs".to_owned(),
+                "./widget.js".to_owned(),
+            ])
+        );
+
+        let dir = temp_dir("dynamic-import-manifest");
+        let entry_path = dir.join("entry.mjs");
+        let counter_path = dir.join("counter.mjs");
+        let load_fn = make_exported_fn(
+            "load_counter".to_owned(),
+            "function load_counter() { return import(\"./counter.mjs\"); }\n".to_owned(),
+        );
+        let counter_fn = make_exported_fn(
+            "inc".to_owned(),
+            "function inc(x) { return x + 1; }\n".to_owned(),
+        );
+        let opts = Opts {
+            modules: Modules::Esm,
+            runtime: RuntimeMode::None,
+            ..Opts::default()
+        };
+        let dcx = Sink::new();
+        let units = vec![
+            Unit {
+                label: "entry".to_owned(),
+                path: Some(entry_path.clone()),
+                items: vec![&load_fn],
+                exports: BTreeSet::new(),
+                entry: None,
+            },
+            Unit {
+                label: "counter".to_owned(),
+                path: Some(counter_path),
+                items: vec![&counter_fn],
+                exports: BTreeSet::new(),
+                entry: None,
+            },
+        ];
+        let printed = print_units_with_opts(&dcx, &opts, &BTreeMap::new(), &units, false);
+        assert_eq!(dcx.errors(), 0);
+        assert_eq!(
+            printed[0].artifacts["entry.mjs"]
+                .imports
+                .get("./counter.mjs"),
+            Some(&None),
+            "artifact_records must record static dynamic import before finalization"
+        );
+
+        let mut deployment = build_deployment_manifest(
+            &opts,
+            &units[0],
+            &printed,
+            "entry",
+            Some(&entry_path),
+            false,
+        );
+        for unit in &printed[1..] {
+            deployment.artifacts.extend(unit.artifacts.clone());
+        }
+        finalize_deployment_manifest(&dcx, &entry_path, &mut deployment);
+        assert_eq!(dcx.errors(), 0);
+        assert_eq!(
+            deployment.artifacts["entry.mjs"]
+                .imports
+                .get("./counter.mjs"),
+            Some(&Some("counter.mjs".to_owned())),
+            "finalize_deployment_manifest must bind dynamic chunk import to counter.mjs"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

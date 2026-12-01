@@ -185,6 +185,24 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         if super::is_js_export_out_fn(self.tcx(), self.instance) {
             return Ok(BodySemantic::JsExportOut);
         }
+        if let ty::InstanceKind::Item(def_id) = self.instance.def {
+            if matches!(
+                self.tcx().def_kind(def_id),
+                rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+            ) {
+                if let Some(section) = self.tcx().codegen_fn_attrs(def_id).link_section {
+                    match section.as_str() {
+                        mires_marker_abi::export::EXPORT_TO_JS_SECTION => {
+                            return Ok(BodySemantic::JsMarshalToJs);
+                        }
+                        mires_marker_abi::export::EXPORT_FROM_JS_SECTION => {
+                            return Ok(BodySemantic::JsMarshalFromJs);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         Ok(BodySemantic::Ordinary)
     }
 

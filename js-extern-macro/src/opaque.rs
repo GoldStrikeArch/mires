@@ -7,7 +7,7 @@ use syn::{
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
-    Attribute, Fields, Ident, Item, LitStr, Path, PathArguments, Token, Type,
+    Attribute, Fields, Ident, Item, LitStr, Path, PathArguments, Token, Type, TypePath,
 };
 
 use crate::export::{rt_support_path, unwrap_type_group};
@@ -15,13 +15,35 @@ use crate::export::{rt_support_path, unwrap_type_group};
 /// Arguments parsed from `#[js_opaque(..)]`.
 struct OpaqueAttr {
     ts: Option<String>,
+    extends: Vec<TypePath>,
     crate_path: Option<Path>,
 }
 
 /// One entry inside `#[js_opaque(..)]`.
 enum OpaqueEntry {
     Ts(Span, String),
+    Extends(Vec<TypePath>),
     Crate(Span, Path),
+}
+
+/// Parses a single base type path inside `extends = <TypePath>` or `extends(<TypePath>, ..)`.
+fn parse_extends_base(input: ParseStream<'_>, fallback_span: Span) -> syn::Result<TypePath> {
+    if input.is_empty() || input.peek(Token![,]) {
+        return Err(syn::Error::new(
+            fallback_span,
+            "expected a Rust type path in `extends`, e.g. `#[js_opaque(extends = Element)]`",
+        ));
+    }
+    if input.peek(LitStr) {
+        let lit: LitStr = input.parse()?;
+        return Err(syn::Error::new(
+            lit.span(),
+            "`extends` expects a Rust type path, not a string literal, \
+             e.g. `#[js_opaque(extends = Element)]`",
+        ));
+    }
+    let base: TypePath = input.parse()?;
+    Ok(base)
 }
 
 impl Parse for OpaqueEntry {
@@ -54,11 +76,52 @@ impl Parse for OpaqueEntry {
                 let lit: LitStr = input.parse()?;
                 Ok(Self::Ts(lit.span(), lit.value()))
             }
+            "extends" => {
+                if input.peek(Token![=]) {
+                    let eq = input.parse::<Token![=]>()?;
+                    if input.peek(syn::token::Paren) {
+                        let content;
+                        let paren = syn::parenthesized!(content in input);
+                        return Err(syn::Error::new(
+                            paren.span.join(),
+                            "use `extends(Base1, Base2)` without `=` for multiple base types",
+                        ));
+                    }
+                    let base = parse_extends_base(input, eq.span())?;
+                    Ok(Self::Extends(vec![base]))
+                } else if input.peek(syn::token::Paren) {
+                    let content;
+                    let paren = syn::parenthesized!(content in input);
+                    let mut bases = Vec::new();
+                    while !content.is_empty() {
+                        bases.push(parse_extends_base(&content, paren.span.join())?);
+                        if content.is_empty() {
+                            break;
+                        }
+                        content.parse::<Token![,]>()?;
+                    }
+                    if bases.is_empty() {
+                        return Err(syn::Error::new(
+                            paren.span.join(),
+                            "`extends(..)` in `#[js_opaque(..)]` requires at least one base type, \
+                             e.g. `#[js_opaque(extends(Element, Node))]`",
+                        ));
+                    }
+                    Ok(Self::Extends(bases))
+                } else {
+                    Err(syn::Error::new(
+                        key.span(),
+                        "`extends` in `#[js_opaque(..)]` requires a base type or parenthesized \
+                         list, e.g. `#[js_opaque(extends = Element)]` or \
+                         `#[js_opaque(extends(Element, Node))]`",
+                    ))
+                }
+            }
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
-                    "unknown `#[js_opaque]` argument `{other}`; expected `ts = \"..\"` or \
-                     `crate = <path>`"
+                    "unknown `#[js_opaque]` argument `{other}`; expected `ts = \"..\"`, \
+                     `extends = <Type>`, `extends(<Type>, ..)`, or `crate = <path>`"
                 ),
             )),
         }
@@ -68,6 +131,8 @@ impl Parse for OpaqueEntry {
 impl Parse for OpaqueAttr {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut ts = None;
+        let mut extends = Vec::new();
+        let mut seen_extends = Vec::<String>::new();
         let mut crate_path = None;
 
         for entry in Punctuated::<OpaqueEntry, Token![,]>::parse_terminated(input)? {
@@ -88,6 +153,19 @@ impl Parse for OpaqueAttr {
                     }
                     ts = Some(value);
                 }
+                OpaqueEntry::Extends(bases) => {
+                    for base in bases {
+                        let key = quote!(#base).to_string();
+                        if seen_extends.contains(&key) {
+                            return Err(syn::Error::new(
+                                base.span(),
+                                "duplicate base type in `extends` of `#[js_opaque(..)]`",
+                            ));
+                        }
+                        seen_extends.push(key);
+                        extends.push(base);
+                    }
+                }
                 OpaqueEntry::Crate(span, path) => {
                     if crate_path.is_some() {
                         return Err(syn::Error::new(
@@ -100,7 +178,11 @@ impl Parse for OpaqueAttr {
             }
         }
 
-        Ok(Self { ts, crate_path })
+        Ok(Self {
+            ts,
+            extends,
+            crate_path,
+        })
     }
 }
 
@@ -154,6 +236,43 @@ fn check_existing_repr(attrs: &[Attribute]) -> syn::Result<bool> {
         })?;
     }
     Ok(has_transparent)
+}
+
+/// Emits zero-cost safe `From<Self> for Base` upcast impls for each `extends` base type.
+fn emit_extends_impls(
+    ident: &Ident,
+    generics: &syn::Generics,
+    extends: &[TypePath],
+) -> syn::Result<Vec<TokenStream>> {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let mut impls = Vec::with_capacity(extends.len());
+    for base in extends {
+        if base.qself.is_none() && base.path.is_ident(ident) {
+            return Err(syn::Error::new(
+                base.span(),
+                format!("`#[js_opaque]` type `{ident}` cannot extend itself"),
+            ));
+        }
+        let needs_angle_brackets = base.qself.is_some()
+            || base
+                .path
+                .segments
+                .iter()
+                .any(|seg| !matches!(seg.arguments, PathArguments::None));
+        let from_call = if needs_angle_brackets {
+            quote! { <#base>::from_value_unchecked(value.as_value()) }
+        } else {
+            quote! { #base::from_value_unchecked(value.as_value()) }
+        };
+        impls.push(quote! {
+            impl #impl_generics ::core::convert::From<#ident #ty_generics> for #base #where_clause {
+                fn from(value: #ident #ty_generics) -> Self {
+                    #from_call
+                }
+            }
+        });
+    }
+    Ok(impls)
 }
 
 /// Entry point for `#[js_opaque]`.
@@ -239,6 +358,8 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
         (quote! {}, quote! {})
     };
 
+    let extends_impls = emit_extends_impls(ident, &item_struct.generics, &args.extends)?;
+
     Ok(quote! {
         #repr_attr
         #item_struct
@@ -261,6 +382,8 @@ pub(crate) fn expand_opaque(attr: TokenStream, item: TokenStream) -> syn::Result
                 value.as_value()
             }
         }
+
+        #(#extends_impls)*
 
         #host_value_impl
     })
@@ -354,6 +477,79 @@ mod tests {
     }
 
     #[test]
+    fn js_opaque_extends_single_and_multiple_bases() {
+        let single = expand_str(
+            r#"ts = "HTMLInputElement", extends = Element"#,
+            "pub struct HtmlInputElement(HostHandle);",
+        )
+        .unwrap();
+        syn::parse_file(&single).expect("single extends expansion parses as valid Rust");
+        assert!(!single.contains("unsafe"), "{single}");
+        assert!(
+            single.contains(r#"pub const __MIRES_TS_TYPE : & 'static str = "HTMLInputElement" ;"#),
+            "{single}"
+        );
+        assert!(
+            single.contains(
+                "impl :: core :: convert :: From < HtmlInputElement > for Element { fn from (value : HtmlInputElement) -> Self { Element :: from_value_unchecked (value . as_value ()) } }"
+            ),
+            "{single}"
+        );
+
+        let multi = expand_str(
+            r#"ts = "HTMLInputElement", extends(Element, crate::dom::Node,)"#,
+            "pub struct HtmlInputElement(HostHandle);",
+        )
+        .unwrap();
+        syn::parse_file(&multi).expect("multi extends expansion parses as valid Rust");
+        assert!(!multi.contains("unsafe"), "{multi}");
+        assert!(
+            multi.contains(
+                "impl :: core :: convert :: From < HtmlInputElement > for Element { fn from (value : HtmlInputElement) -> Self { Element :: from_value_unchecked (value . as_value ()) } }"
+            ),
+            "{multi}"
+        );
+        assert!(
+            multi.contains(
+                "impl :: core :: convert :: From < HtmlInputElement > for crate :: dom :: Node { fn from (value : HtmlInputElement) -> Self { crate :: dom :: Node :: from_value_unchecked (value . as_value ()) } }"
+            ),
+            "{multi}"
+        );
+
+        let repeated = expand_str(
+            "extends = Element, extends = Node",
+            "pub struct HtmlInputElement(HostHandle);",
+        )
+        .unwrap();
+        syn::parse_file(&repeated).expect("repeated extends expansion parses as valid Rust");
+        assert!(
+            repeated.contains("From < HtmlInputElement > for Element"),
+            "{repeated}"
+        );
+        assert!(
+            repeated.contains("From < HtmlInputElement > for Node"),
+            "{repeated}"
+        );
+    }
+
+    #[test]
+    fn js_opaque_extends_generic_base_uses_angle_bracket_path() {
+        let expanded = expand_str(
+            r#"ts = "WritableSignal<T>", extends = ReadSignal<T>, crate = mires_js"#,
+            "pub struct WritableSignal<T>(mires_js::HostHandle, PhantomData<T>) where T: 'static;",
+        )
+        .unwrap();
+        syn::parse_file(&expanded).expect("generic extends expansion parses as valid Rust");
+        assert!(!expanded.contains("unsafe"), "{expanded}");
+        assert!(
+            expanded.contains(
+                "impl < T > :: core :: convert :: From < WritableSignal < T > > for ReadSignal < T > where T : 'static { fn from (value : WritableSignal < T >) -> Self { < ReadSignal < T > > :: from_value_unchecked (value . as_value ()) } }"
+            ),
+            "{expanded}"
+        );
+    }
+
+    #[test]
     fn js_opaque_rejects_invalid_items_and_arguments() {
         for (attr, item, expected) in [
             ("", "pub fn foo() {}", "only be applied to tuple structs"),
@@ -403,6 +599,76 @@ mod tests {
                 "crate = a, crate = b",
                 "pub struct Node(HostHandle);",
                 "duplicate `crate`",
+            ),
+            (
+                "extends",
+                "pub struct HtmlInputElement(HostHandle);",
+                "requires a base type or parenthesized list",
+            ),
+            (
+                "extends =",
+                "pub struct HtmlInputElement(HostHandle);",
+                "expected a Rust type path",
+            ),
+            (
+                r#"extends = "Element""#,
+                "pub struct HtmlInputElement(HostHandle);",
+                "not a string literal",
+            ),
+            (
+                "extends = (Element, Node)",
+                "pub struct HtmlInputElement(HostHandle);",
+                "without `=` for multiple base types",
+            ),
+            (
+                "extends()",
+                "pub struct HtmlInputElement(HostHandle);",
+                "requires at least one base type",
+            ),
+            (
+                "extends(,)",
+                "pub struct HtmlInputElement(HostHandle);",
+                "expected a Rust type path",
+            ),
+            (
+                r#"extends(Element, "Node")"#,
+                "pub struct HtmlInputElement(HostHandle);",
+                "not a string literal",
+            ),
+            (
+                "extends(Element Node)",
+                "pub struct HtmlInputElement(HostHandle);",
+                "expected `,`",
+            ),
+            (
+                "extends(Element, Element)",
+                "pub struct HtmlInputElement(HostHandle);",
+                "duplicate base type",
+            ),
+            (
+                "extends = Element, extends = Element",
+                "pub struct HtmlInputElement(HostHandle);",
+                "duplicate base type",
+            ),
+            (
+                "extends = Node",
+                "pub struct Node(HostHandle);",
+                "cannot extend itself",
+            ),
+            (
+                "extends[Element]",
+                "pub struct HtmlInputElement(HostHandle);",
+                "requires a base type or parenthesized list",
+            ),
+            (
+                "extends = &Element",
+                "pub struct HtmlInputElement(HostHandle);",
+                "expected identifier",
+            ),
+            (
+                "extends = Fn(i32) -> i32",
+                "pub struct HtmlInputElement(HostHandle);",
+                "expected `,`",
             ),
             (
                 "foo = \"bar\"",

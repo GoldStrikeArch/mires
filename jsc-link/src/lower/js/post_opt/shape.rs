@@ -1417,7 +1417,11 @@ fn is_droppable_align_expr(expr: &Expr) -> bool {
             is_pure_ptr_align_mask_call(expr)
                 || (is_pure_math_callee(callee) && args.iter().all(is_droppable_align_expr))
         }
-        Expr::New(..) | Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Raw(_) => false,
+        Expr::New(..)
+        | Expr::Assign(..)
+        | Expr::CompoundAssign(..)
+        | Expr::Spread(..)
+        | Expr::Raw(_) => false,
     }
 }
 

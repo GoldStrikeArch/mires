@@ -531,7 +531,7 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
         args: &[rustc_span::Spanned<mir::Operand<'tcx>>],
     ) -> Vec<(StrId, DirectItemRef)> {
         let (helper, argument) = match marker_name {
-            "spawn" => ("poll_once", 0),
+            "spawn" | "spawnscoped" => ("poll_once", 0),
             "futurepromise" | "futurenativepromise" => ("poll_result", 0),
             _ => return Vec::new(),
         };
@@ -668,8 +668,8 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
     }
 
     /// Records closure/fn bodies and drop glue referenced by `rcgjs.host.*` markers (`callback*`,
-    /// `try`, `spawn`, `futurepromise`, `futurenativepromise`, `promise`, `microtask`, `task`,
-    /// `settled`, `localwaker`).
+    /// `try`, `spawn`, `spawnscoped`, `futurepromise`, `futurenativepromise`, `promise`,
+    /// `microtask`, `task`, `settled`, `localwaker`).
     fn record_host_marker_refs(&mut self, args: &[rustc_span::Spanned<mir::Operand<'tcx>>]) {
         let tcx = self.tcx();
         for arg in args {

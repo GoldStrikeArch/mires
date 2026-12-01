@@ -486,6 +486,23 @@ pub(crate) fn export_field_rename(
     lookup_export_field_rename(&encoded, is_enum, variant, field)
 }
 
+/// Looks up an explicit JS discriminant property name for an enum `def_id` from
+/// `__MIRES_EXPORT_TAG` (`#[js_export(tag = "..")]`).
+///
+/// Returns `None` when absent, empty, or equal to the default internal discriminant key `"TAG"`.
+pub(crate) fn export_enum_tag(tcx: TyCtxt<'_>, def_id: DefId) -> Option<String> {
+    let tag = eval_str_const(tcx, def_id, mires_marker_abi::export::EXPORT_TAG_CONST_NAME)?;
+    normalize_export_enum_tag(tag)
+}
+
+fn normalize_export_enum_tag(tag: String) -> Option<String> {
+    if tag.is_empty() || tag == crate::value::TAG {
+        None
+    } else {
+        Some(tag)
+    }
+}
+
 fn lookup_export_field_rename(
     encoded: &str,
     is_enum: bool,
@@ -584,6 +601,20 @@ mod tests {
         assert_eq!(
             readable_ident("a::b", "k"),
             format!("a$b$h{:016x}", fnv1a64("k"))
+        );
+    }
+
+    #[test]
+    fn normalize_export_enum_tag_rejects_empty_and_default_tag() {
+        assert_eq!(normalize_export_enum_tag(String::new()), None);
+        assert_eq!(normalize_export_enum_tag("TAG".to_owned()), None);
+        assert_eq!(
+            normalize_export_enum_tag("kind".to_owned()),
+            Some("kind".to_owned())
+        );
+        assert_eq!(
+            normalize_export_enum_tag("type".to_owned()),
+            Some("type".to_owned())
         );
     }
 }

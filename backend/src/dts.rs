@@ -541,30 +541,9 @@ fn ts_type<'tcx>(
                 }
             }
             if boundary_kind == BoundaryKind::Opaque {
-                if let Some(opaque) = opaque_handle(tcx, def.did()) {
-                    return match opaque {
-                        OpaqueTs::Explicit(ts) => ts,
-                        OpaqueTs::Branded(preferred) => {
-                            let existing_same_def = state.name_owners.get(&preferred).is_some_and(
-                                |owner| {
-                                    matches!(owner.kind(), ty::Adt(d, _) if d.did() == def.did())
-                                },
-                            );
-                            let name = if existing_same_def {
-                                preferred
-                            } else {
-                                state.claim_name(ty, preferred)
-                            };
-                            state.types.insert(
-                                name.clone(),
-                                DtsTypeDecl {
-                                    exported: is_js_export,
-                                    body: format!("{{ readonly __{name}: unique symbol }}"),
-                                },
-                            );
-                            name
-                        }
-                    };
+                if let Some(ts) = render_opaque_ts(state, ty, def.did(), args, depth, is_js_export)
+                {
+                    return ts;
                 }
             }
             match def.is_enum() {
@@ -574,6 +553,262 @@ fn ts_type<'tcx>(
         }
         _ => "unknown".to_owned(),
     }
+}
+
+/// Renders a `#[js_opaque]` ADT's TypeScript representation, substituting concrete generic type
+/// arguments into explicit `ts = "..."` templates and disambiguating generic branded handles.
+fn render_opaque_ts<'tcx>(
+    state: &mut DtsState<'tcx>,
+    ty: Ty<'tcx>,
+    def_id: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+    depth: u32,
+    is_js_export: bool,
+) -> Option<String> {
+    let opaque = opaque_handle(state.tcx, def_id)?;
+    let type_args: Vec<Ty<'tcx>> = args.types().collect();
+    match opaque {
+        OpaqueTs::Explicit(template) => {
+            if type_args.is_empty() {
+                // Structural object types (such as those synthesized by `#[js_interface]`) are
+                // emitted as named exported TypeScript aliases on `#[js_export]` boundaries so TS
+                // consumers can `import type { CounterProps }` cleanly instead of repeating inline
+                // object shapes at every call site.
+                if is_js_export && template.starts_with('{') && template.ends_with('}') {
+                    let (name, already_registered) = state.resolve_nominal_name(ty, true);
+                    if !already_registered {
+                        state.types.insert(
+                            name.clone(),
+                            DtsTypeDecl {
+                                exported: true,
+                                body: template,
+                            },
+                        );
+                    }
+                    return Some(name);
+                }
+                return Some(template);
+            }
+            let param_names = opaque_type_param_names(state.tcx, def_id, args);
+            let mut rendered: Vec<Option<String>> = vec![None; type_args.len()];
+            let result = substitute_opaque_ts_with(&template, &param_names, |idx| {
+                if let Some(existing) = &rendered[idx] {
+                    return existing.clone();
+                }
+                let ts = ts_type(state, type_args[idx], depth + 1, is_js_export);
+                rendered[idx] = Some(ts.clone());
+                ts
+            });
+            Some(result)
+        }
+        OpaqueTs::Branded(preferred) => {
+            let name = if type_args.is_empty() {
+                let existing_same_def = state.name_owners.get(&preferred).is_some_and(
+                    |owner| matches!(owner.kind(), ty::Adt(d, _) if d.did() == def_id),
+                );
+                let chosen = if existing_same_def {
+                    preferred
+                } else {
+                    state.claim_name(ty, preferred)
+                };
+                state.resolved_names.insert(ty, chosen.clone());
+                chosen
+            } else {
+                let (chosen, already_registered) = state.resolve_nominal_name(ty, is_js_export);
+                if already_registered {
+                    return Some(chosen);
+                }
+                chosen
+            };
+            state.types.insert(
+                name.clone(),
+                DtsTypeDecl {
+                    exported: is_js_export,
+                    body: format!("{{ readonly __{name}: unique symbol }}"),
+                },
+            );
+            Some(name)
+        }
+    }
+}
+
+/// Collects the Rust generic type parameter names on `def_id`, aligned 1-to-1 with `args.types()`.
+fn opaque_type_param_names<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def_id: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Vec<String> {
+    let generics = tcx.generics_of(def_id);
+    let mut names = Vec::new();
+    for (idx, arg) in args.iter().enumerate() {
+        if matches!(arg.kind(), ty::GenericArgKind::Type(_)) {
+            let name = if idx < generics.count() {
+                let param = generics.param_at(idx, tcx);
+                if matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
+                    param.name.as_str().to_owned()
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Substitutes positional placeholders (`{0}`, `{1}`, …) and standalone Rust type-parameter
+/// identifiers inside an explicit `#[js_opaque(ts = "...")]` template in a single lexical pass.
+///
+/// Identifiers inside string/template literals (`"..."`, `'...'`, `` `...` ``), member/namespace
+/// segments preceded by `.` (such as `JSX.Element`), and property/parameter keys followed by `:`
+/// or `?:` (outside conditional-type `? T :` branches) are left untouched.
+fn substitute_opaque_ts_with<S: AsRef<str>>(
+    template: &str,
+    param_names: &[S],
+    mut render: impl FnMut(usize) -> String,
+) -> String {
+    let bytes = template.as_bytes();
+    let len = template.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        let ch = template[i..].chars().next().expect("i < template.len()");
+        // String / template literals: copy verbatim (respecting backslash escapes).
+        if matches!(ch, '"' | '\'' | '`') {
+            let quote = ch as u8;
+            let start = i;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                    if i < len {
+                        let escaped = template[i..].chars().next().expect("i < len");
+                        i += escaped.len_utf8();
+                    }
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                let next = template[i..].chars().next().expect("i < len");
+                i += next.len_utf8();
+            }
+            out.push_str(&template[start..i]);
+            continue;
+        }
+
+        // Positional placeholder `{0}`, `{1}`, ...
+        if ch == '{' {
+            if let Some((idx, end)) = parse_positional_placeholder(template, i) {
+                if idx < param_names.len() {
+                    out.push_str(&render(idx));
+                    i = end;
+                    continue;
+                }
+            }
+            out.push('{');
+            i += 1;
+            continue;
+        }
+
+        // Numeric literal token (e.g. `1n`, `0xff`, `1e5`): copy verbatim so suffixes like `n` or
+        // `x` are never misread as standalone generic parameter identifiers.
+        if ch.is_ascii_digit() {
+            let start = i;
+            while i < len {
+                let c = bytes[i];
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push_str(&template[start..i]);
+            continue;
+        }
+
+        // TypeScript identifier token.
+        if is_ts_ident_start(ch) {
+            let start = i;
+            i += ch.len_utf8();
+            while i < len {
+                let next = template[i..].chars().next().expect("i < len");
+                if is_ts_ident_continue(next) {
+                    i += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let ident = &template[start..i];
+            if !is_protected_ts_ident(template, start, i) {
+                if let Some(param_idx) = param_names
+                    .iter()
+                    .position(|name| !name.as_ref().is_empty() && name.as_ref() == ident)
+                {
+                    out.push_str(&render(param_idx));
+                    continue;
+                }
+            }
+            out.push_str(ident);
+            continue;
+        }
+
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Parses a `{<digits>}` positional placeholder starting at `open_brace`, returning `(index, end)`.
+fn parse_positional_placeholder(template: &str, open_brace: usize) -> Option<(usize, usize)> {
+    let bytes = template.as_bytes();
+    let mut j = open_brace + 1;
+    let digits_start = j;
+    while j < bytes.len() && bytes[j].is_ascii_digit() {
+        j += 1;
+    }
+    if j == digits_start || j >= bytes.len() || bytes[j] != b'}' {
+        return None;
+    }
+    let idx = template[digits_start..j].parse::<usize>().ok()?;
+    Some((idx, j + 1))
+}
+
+/// Whether the identifier token at `start..end` is in a non-type-reference position (member segment
+/// after `.`, or property/parameter/label key before `:` or `?:`) and must not be substituted.
+fn is_protected_ts_ident(template: &str, start: usize, end: usize) -> bool {
+    let before = template[..start].trim_end();
+    // Member / namespace access like `JSX.Element` or `Ns.T` (but NOT rest/spread `...T`).
+    if before.ends_with('.') && !before.ends_with("..") {
+        return true;
+    }
+    let after = template[end..].trim_start();
+    // Optional property / parameter / tuple-label key like `{ T?: string }` or `(T?: number) => void`.
+    if after
+        .strip_prefix('?')
+        .is_some_and(|rest| rest.trim_start().starts_with(':'))
+    {
+        return true;
+    }
+    // Property / parameter / tuple-label key like `{ T: string }` or `(T: number) => void`,
+    // while still substituting conditional-type true branches like `Cond ? T : U`.
+    if after.starts_with(':') && !before.ends_with('?') {
+        return true;
+    }
+    false
+}
+
+fn is_ts_ident_start(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_alphabetic()
+}
+
+fn is_ts_ident_continue(ch: char) -> bool {
+    ch == '_' || ch == '$' || ch.is_alphanumeric()
 }
 
 /// Evaluates `#[js_opaque]`'s hidden `__MIRES_TS_TYPE: &'static str` associated constant on
@@ -670,12 +905,27 @@ fn ts_field_name(
     if let Some(renamed) =
         crate::naming::export_field_rename(tcx, def_id, is_enum, variant, field_idx)
     {
-        return renamed;
+        return format_ts_prop_key(&renamed);
     }
     if is_js_export {
-        crate::naming::Namer::field_name(variant, field_idx)
+        format_ts_prop_key(&crate::naming::Namer::field_name(variant, field_idx))
     } else {
         variant.fields[field_idx].name.as_str().to_owned()
+    }
+}
+
+/// Formats a TypeScript object property name, quoting keys that are not plain JS identifiers
+/// (for example `kebab-case` names such as `"first-name"`).
+fn format_ts_prop_key(name: &str) -> String {
+    let mut bytes = name.bytes();
+    let is_plain_ident = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'));
+    if is_plain_ident {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
     }
 }
 
@@ -725,6 +975,9 @@ fn ts_enum<'tcx>(
     );
 
     let fieldless = matches!(repr, EnumRepr::Tag { fieldless: true });
+    let custom_tag = is_js_export
+        .then(|| crate::naming::export_enum_tag(tcx, def.did()))
+        .flatten();
     let arms: Vec<String> = def
         .variants()
         .iter()
@@ -735,7 +988,11 @@ fn ts_enum<'tcx>(
             if fieldless {
                 return format!("\"{}\"", variant.name);
             }
-            let mut members = vec![format!("{TAG}: \"{}\"", variant.name)];
+            let mut members = vec![format_enum_tag_member(
+                custom_tag.as_deref(),
+                variant.name.as_str(),
+                is_js_export,
+            )];
             members.extend(variant.fields.iter_enumerated().map(|(field_idx, field)| {
                 let rust_field_ty =
                     tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, args));
@@ -761,6 +1018,25 @@ fn ts_enum<'tcx>(
         },
     );
     name
+}
+
+/// Formats the discriminant property member of a tagged enum variant for `.d.mts`.
+///
+/// On `#[js_export]` boundaries (`is_js_export == true`), a custom `#[js_export(tag = "..")]`
+/// key overrides `"TAG"`; raw exports (`is_js_export == false`) always keep `"TAG"`.
+fn format_enum_tag_member(
+    custom_tag: Option<&str>,
+    variant_name: &str,
+    is_js_export: bool,
+) -> String {
+    let tag_prop = if is_js_export {
+        custom_tag
+            .filter(|tag| !tag.is_empty() && *tag != TAG)
+            .unwrap_or(TAG)
+    } else {
+        TAG
+    };
+    format!("{tag_prop}: \"{variant_name}\"")
 }
 
 /// Converts an arbitrary Rust identifier or path string into a PascalCase TypeScript fragment.
@@ -829,5 +1105,176 @@ fn ts_name<'tcx>(_tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
     match out.chars().next().is_some_and(|c| c.is_ascii_digit()) || out.is_empty() {
         true => format!("T{out}"),
         false => out,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn substitute_opaque_ts(template: &str, params: &[(&str, &str)]) -> String {
+        let names: Vec<&str> = params.iter().map(|(name, _)| *name).collect();
+        substitute_opaque_ts_with(template, &names, |idx| params[idx].1.to_owned())
+    }
+
+    #[test]
+    fn substitutes_named_and_positional_opaque_type_params() {
+        assert_eq!(
+            substitute_opaque_ts("Signal<T>", &[("T", "number")]),
+            "Signal<number>"
+        );
+        assert_eq!(
+            substitute_opaque_ts("Record<K, V>", &[("K", "string"), ("V", "User")]),
+            "Record<string, User>"
+        );
+        assert_eq!(
+            substitute_opaque_ts("Accessor<{0}>", &[("T", "number")]),
+            "Accessor<number>"
+        );
+        assert_eq!(
+            substitute_opaque_ts("Map<{0}, {1}>", &[("K", "string"), ("V", "boolean")]),
+            "Map<string, boolean>"
+        );
+        assert_eq!(
+            substitute_opaque_ts("Pair<{0}, V>", &[("K", "string"), ("V", "number")]),
+            "Pair<string, number>"
+        );
+        assert_eq!(
+            substitute_opaque_ts("[() => T, (next: T) => void]", &[("T", "User")]),
+            "[() => User, (next: User) => void]"
+        );
+    }
+
+    #[test]
+    fn preserves_longer_identifiers_member_paths_and_string_literals() {
+        // Substring `T` inside `HTMLElement` or identifier-adjacent tokens must remain untouched.
+        assert_eq!(
+            substitute_opaque_ts("HTMLElement", &[("T", "number")]),
+            "HTMLElement"
+        );
+        assert_eq!(
+            substitute_opaque_ts("$T | T$ | _T | T_ | T1 | T", &[("T", "number")]),
+            "$T | T$ | _T | T_ | T1 | number"
+        );
+        // Member / namespace segment after `.` must remain untouched.
+        assert_eq!(
+            substitute_opaque_ts("JSX.Element", &[("Element", "number")]),
+            "JSX.Element"
+        );
+        assert_eq!(
+            substitute_opaque_ts("Ns.T | T", &[("T", "string")]),
+            "Ns.T | string"
+        );
+        // String / template literals must remain untouched, including escaped quotes.
+        assert_eq!(substitute_opaque_ts("\"T\"", &[("T", "number")]), "\"T\"");
+        assert_eq!(
+            substitute_opaque_ts(
+                "Record<\"T\", T> | 'T' | `T` | \"a\\\"T\" | \"{0}\"",
+                &[("T", "number")]
+            ),
+            "Record<\"T\", number> | 'T' | `T` | \"a\\\"T\" | \"{0}\""
+        );
+        // Numeric literal suffixes must not match parameter names.
+        assert_eq!(
+            substitute_opaque_ts("1n | 0xff | n", &[("n", "string"), ("x", "boolean")]),
+            "1n | 0xff | string"
+        );
+    }
+
+    #[test]
+    fn preserves_property_keys_while_substituting_types_and_conditionals() {
+        assert_eq!(
+            substitute_opaque_ts(
+                "{ T: T; K?: V; readonly V: K }",
+                &[("T", "number"), ("K", "string"), ("V", "boolean")]
+            ),
+            "{ T: number; K?: boolean; readonly V: string }"
+        );
+        assert_eq!(
+            substitute_opaque_ts("(T: T, K?: K) => T", &[("T", "number"), ("K", "string")]),
+            "(T: number, K?: string) => number"
+        );
+        assert_eq!(
+            substitute_opaque_ts(
+                "T extends string ? T : U",
+                &[("T", "string"), ("U", "number")]
+            ),
+            "string extends string ? string : number"
+        );
+        assert_eq!(
+            substitute_opaque_ts("[...T]", &[("T", "string[]")]),
+            "[...string[]]"
+        );
+    }
+
+    #[test]
+    fn single_pass_prevents_double_substitution_and_keeps_out_of_bounds_placeholders() {
+        // Substituting `T` -> `U` must not subsequently replace that `U` with `number`.
+        assert_eq!(
+            substitute_opaque_ts("Foo<T, U>", &[("T", "U"), ("U", "number")]),
+            "Foo<U, number>"
+        );
+        assert_eq!(
+            substitute_opaque_ts("Pair<{0}, U>", &[("T", "U"), ("U", "number")]),
+            "Pair<U, number>"
+        );
+        // Out-of-bounds positional placeholders stay verbatim; object `{0: T}` is not a placeholder.
+        assert_eq!(
+            substitute_opaque_ts("Pair<{0}, {2}>", &[("T", "string"), ("U", "number")]),
+            "Pair<string, {2}>"
+        );
+        assert_eq!(
+            substitute_opaque_ts("{0: T}", &[("T", "number")]),
+            "{0: number}"
+        );
+    }
+
+    #[test]
+    fn lazy_renderer_only_evaluates_referenced_params() {
+        let mut calls = Vec::new();
+        let out = substitute_opaque_ts_with("HTMLElement", &["T"], |idx| {
+            calls.push(idx);
+            "number".to_owned()
+        });
+        assert_eq!(out, "HTMLElement");
+        assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn custom_enum_tag_applies_only_to_js_exports() {
+        assert_eq!(
+            format_enum_tag_member(Some("kind"), "Submitted", true),
+            "kind: \"Submitted\""
+        );
+        assert_eq!(
+            format_enum_tag_member(Some("type"), "Cancelled", true),
+            "type: \"Cancelled\""
+        );
+        // Default / absent / empty / "TAG" fall back to `"TAG"`.
+        assert_eq!(
+            format_enum_tag_member(None, "Submitted", true),
+            "TAG: \"Submitted\""
+        );
+        assert_eq!(
+            format_enum_tag_member(Some(""), "Submitted", true),
+            "TAG: \"Submitted\""
+        );
+        assert_eq!(
+            format_enum_tag_member(Some("TAG"), "Submitted", true),
+            "TAG: \"Submitted\""
+        );
+        // Raw exports always keep `"TAG"`, ignoring custom tag metadata.
+        assert_eq!(
+            format_enum_tag_member(Some("kind"), "Submitted", false),
+            "TAG: \"Submitted\""
+        );
+    }
+
+    #[test]
+    fn ts_prop_key_quotes_kebab_case_and_keeps_plain_identifiers_bare() {
+        assert_eq!(format_ts_prop_key("count"), "count");
+        assert_eq!(format_ts_prop_key("$val_0"), "$val_0");
+        assert_eq!(format_ts_prop_key("first-name"), "\"first-name\"");
+        assert_eq!(format_ts_prop_key("x-api-key"), "\"x-api-key\"");
     }
 }

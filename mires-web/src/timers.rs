@@ -55,15 +55,7 @@ impl AnimationFrameHandle {
 
 /// Schedules a one-shot callback after `ms` milliseconds (`setTimeout`).
 pub fn set_timeout(ms: u32, handler: impl FnOnce() + 'static) -> TimeoutHandle {
-    let mut slot = Some(handler);
-    TimeoutHandle(js_set_timeout(
-        JsFn::new_mut(move || {
-            if let Some(f) = slot.take() {
-                f();
-            }
-        }),
-        ms,
-    ))
+    TimeoutHandle(js_set_timeout(JsFn::new_once(handler), ms))
 }
 
 /// Schedules a repeating callback every `ms` milliseconds (`setInterval`).
@@ -74,12 +66,7 @@ pub fn set_interval(ms: u32, handler: impl FnMut() + 'static) -> IntervalHandle 
 /// Schedules a one-shot animation frame callback (`requestAnimationFrame`), receiving the frame
 /// timestamp in milliseconds.
 pub fn request_animation_frame(handler: impl FnOnce(f64) + 'static) -> AnimationFrameHandle {
-    let mut slot = Some(handler);
-    AnimationFrameHandle(js_request_animation_frame(JsFn::new_mut(move |ts| {
-        if let Some(f) = slot.take() {
-            f(ts);
-        }
-    })))
+    AnimationFrameHandle(js_request_animation_frame(JsFn::new_once(handler)))
 }
 
 /// Schedules an animation frame callback accepting a reusable `FnMut(f64)` closure.
@@ -89,12 +76,7 @@ pub fn request_animation_frame_mut(handler: impl FnMut(f64) + 'static) -> Animat
 
 /// Queues a one-shot microtask (`queueMicrotask`).
 pub fn queue_microtask(handler: impl FnOnce() + 'static) {
-    let mut slot = Some(handler);
-    js_queue_microtask(JsFn::new_mut(move || {
-        if let Some(f) = slot.take() {
-            f();
-        }
-    }));
+    js_queue_microtask(JsFn::new_once(handler));
 }
 
 /// Asynchronously sleeps for `ms` milliseconds using a host `Promise` + `setTimeout`.
@@ -141,4 +123,31 @@ js_bindings! {
 
     #[js(global, call = "performance.now")]
     fn js_performance_now() -> f64;
+}
+
+#[cfg(test)]
+#[forbid(unsafe_code)]
+mod tests {
+    use alloc::string::String;
+
+    use super::{queue_microtask, request_animation_frame, set_timeout};
+
+    #[test]
+    fn one_shot_timers_accept_fn_once_under_forbid_unsafe() {
+        fn check_all() {
+            let owned1 = String::from("timeout");
+            let _t = set_timeout(16, move || {
+                drop(owned1);
+            });
+            let owned2 = String::from("raf");
+            let _r = request_animation_frame(move |ts: f64| {
+                let _ = (owned2, ts);
+            });
+            let owned3 = String::from("microtask");
+            queue_microtask(move || {
+                drop(owned3);
+            });
+        }
+        let _keep: fn() = check_all;
+    }
 }

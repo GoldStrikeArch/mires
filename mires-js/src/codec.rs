@@ -209,10 +209,53 @@ impl JsObject {
         T::from_js(self.get(key)).map_err(|err| JsDecodeError::with_field(key, err))
     }
 
+    /// Wraps a [`JsValue`] as a [`JsObject`] without performing a runtime type check.
+    #[must_use]
+    pub fn from_value_unchecked(value: JsValue) -> Self {
+        Self {
+            handle: HostHandle::from_value(value),
+        }
+    }
+
+    /// Defines an enumerable, configurable reactive getter property on this object
+    /// (`Object.defineProperty(self, key, { get, enumerable: true, configurable: true })`).
+    ///
+    /// Ideal for constructing reactive props objects (such as SolidJS component props) without
+    /// eagerly evaluating signals.
+    pub fn define_getter<T: HostValue, F: crate::IntoJsCallback<(), T>>(
+        &self,
+        key: &str,
+        getter: F,
+    ) {
+        let descriptor = Self::new();
+        let _ = descriptor.set("get", crate::callback::<(), T, F>(getter));
+        let _ = descriptor.set("enumerable", JsValue::erase(true));
+        let _ = descriptor.set("configurable", JsValue::erase(true));
+        object_define_property(self.as_value(), key, descriptor.as_value());
+    }
+
+    /// Sets property `key` to `value` and returns `self` for fluent builder chaining.
+    #[must_use]
+    pub fn with_prop(self, key: &str, value: JsValue) -> Self {
+        let _ = self.set(key, value);
+        self
+    }
+
+    /// Defines a reactive getter for property `key` and returns `self` for fluent builder chaining.
+    #[must_use]
+    pub fn with_getter<T: HostValue, F: crate::IntoJsCallback<(), T>>(
+        self,
+        key: &str,
+        getter: F,
+    ) -> Self {
+        self.define_getter(key, getter);
+        self
+    }
+
     /// Erases this object handle to an opaque [`JsValue`].
     #[must_use]
     pub fn as_value(self) -> JsValue {
-        JsValue::erase(self)
+        self.handle.as_value()
     }
 }
 
@@ -712,6 +755,9 @@ js_bindings! {
     #[js(call = "Reflect.deleteProperty")]
     fn reflect_delete(target: JsValue, key: &str) -> bool;
 
+    #[js(call = "Object.defineProperty")]
+    fn object_define_property(target: JsValue, key: &str, descriptor: JsValue);
+
     #[js(call = "Object.prototype.hasOwnProperty.call")]
     fn object_has_own(target: JsValue, key: &str) -> bool;
 
@@ -757,5 +803,165 @@ mod tests {
         s.clear();
         push_usize_decimal(&mut s, 987_654_321);
         assert_eq!(s, "987654321");
+    }
+
+    #[forbid(unsafe_code)]
+    mod forbid_unsafe_js_interface_and_getters {
+        use crate::{HostHandle, HostValue, JsFn, JsObject, JsString, JsValue};
+
+        #[crate::js_interface(rename_all = "camelCase", crate = crate)]
+        pub struct CounterProps {
+            /// Initial counter value.
+            pub initial_count: i32,
+            pub label: Option<JsString>,
+            pub on_change: JsFn<(i32,), ()>,
+            #[js(rename = "data-id")]
+            pub data_id: JsString,
+            #[js(mutable)]
+            pub count: i32,
+            #[js(readonly)]
+            pub id: JsString,
+            #[js(mutable, rename = "aria-label")]
+            pub aria_label: Option<JsString>,
+            #[js(mutable, rename = "data-step")]
+            pub data_step: i32,
+            pub on_reset: Option<JsFn<(), ()>>,
+            pub r#type: JsString,
+        }
+
+        #[crate::js_interface(ts = "MutableConfig", rename_all = "camelCase", mutable, crate = crate)]
+        #[repr(transparent)]
+        #[derive(Clone, Copy)]
+        pub struct MutableConfig {
+            pub max_items: u32,
+            #[js(readonly)]
+            pub fixed_tag: JsString,
+            pub note: Option<JsString>,
+        }
+
+        #[test]
+        fn js_object_getters_and_js_interface_compile_and_round_trip_under_forbid_unsafe() {
+            fn assert_host_value<T: HostValue + Copy + Clone>() {}
+            assert_host_value::<JsObject>();
+            assert_host_value::<CounterProps>();
+            assert_host_value::<MutableConfig>();
+
+            assert_eq!(
+                core::mem::size_of::<CounterProps>(),
+                core::mem::size_of::<HostHandle>()
+            );
+            assert_eq!(
+                core::mem::size_of::<MutableConfig>(),
+                core::mem::size_of::<HostHandle>()
+            );
+
+            assert_eq!(
+                CounterProps::__MIRES_TS_TYPE,
+                r#"{ readonly initialCount: number; readonly label?: string; readonly onChange: (arg0: number) => void; readonly "data-id": string; count: number; readonly id: string; "aria-label"?: string; "data-step": number; readonly onReset?: () => void; readonly type: string }"#
+            );
+            assert_eq!(MutableConfig::__MIRES_TS_TYPE, "MutableConfig");
+
+            // Handle round-trip on native host tests (zero-copy transparent representation).
+            let raw = JsValue::from_raw(42);
+            let props = CounterProps::from_value_unchecked(raw);
+            assert_eq!(props.as_value().raw(), 42);
+            assert_eq!(JsValue::from(props).raw(), 42);
+            assert_eq!(props.as_object().as_value().raw(), 42);
+
+            let obj = JsObject::from_value_unchecked(raw);
+            assert_eq!(obj.as_value().raw(), 42);
+
+            // Compile-time type check for `JsObject::{define_getter, with_prop, with_getter}`
+            // and `#[js_interface]` lazy getters, setters, and getter-capable builders.
+            fn check_reactive_surfaces(props: CounterProps, config: MutableConfig) {
+                let obj = JsObject::new()
+                    .with_prop("static", JsValue::erase(1_i32))
+                    .with_getter("count", || 7_i32);
+                obj.define_getter("title", || JsString::new("hello"));
+
+                let _n: i32 = props.initial_count();
+                let _lbl: Option<JsString> = props.label();
+                let _cb: JsFn<(i32,), ()> = props.on_change();
+                let _did: JsString = props.data_id();
+                let _cur: i32 = props.count();
+                let _id: JsString = props.id();
+                let _aria: Option<JsString> = props.aria_label();
+                let _step: i32 = props.data_step();
+                let _reset: Option<JsFn<(), ()>> = props.on_reset();
+                let _ty: JsString = props.r#type();
+                props.set_count(99);
+                props.set_aria_label(Some(JsString::new("counter")));
+                props.set_aria_label(None);
+                props.set_data_step(5);
+
+                let _built: CounterProps = CounterProps::builder()
+                    .initial_count(1)
+                    .initial_count_getter(|| 2_i32)
+                    .label(Some(JsString::new("hi")))
+                    .label_getter(|| None)
+                    .on_change(JsFn::new(|_next: i32| {}))
+                    .on_change_getter(|| JsFn::new(|_next: i32| {}))
+                    .data_id(JsString::new("c-1"))
+                    .data_id_getter(|| JsString::new("c-2"))
+                    .count(0)
+                    .count_getter(|| 3_i32)
+                    .id(JsString::new("id-1"))
+                    .aria_label(None)
+                    .aria_label_getter(|| Some(JsString::new("live")))
+                    .data_step(1)
+                    .data_step_getter(|| 2_i32)
+                    .on_reset(Some(JsFn::new(|| {})))
+                    .on_reset_getter(|| None)
+                    .r#type(JsString::new("button"))
+                    .type_getter(|| JsString::new("submit"))
+                    .build();
+
+                let _max: u32 = config.max_items();
+                config.set_max_items(10);
+                let _tag: JsString = config.fixed_tag();
+                let _note: Option<JsString> = config.note();
+                config.set_note(None);
+
+                let _cfg: MutableConfig = MutableConfigBuilder::default()
+                    .max_items_getter(|| 5_u32)
+                    .fixed_tag(JsString::new("v1"))
+                    .note_getter(|| Some(JsString::new("ok")))
+                    .build();
+            }
+            let _keep: fn(CounterProps, MutableConfig) = check_reactive_surfaces;
+        }
+
+        #[test]
+        #[should_panic(expected = "is only available on the mires JS target")]
+        fn js_object_define_getter_panics_cleanly_on_host() {
+            let obj = JsObject::from_value_unchecked(JsValue::from_raw(1));
+            obj.define_getter("count", || 1_i32);
+        }
+
+        #[test]
+        #[should_panic(
+            expected = "mires JS interface property 'CounterProps.initialCount' is only available on the mires JS target"
+        )]
+        fn js_interface_getter_panics_cleanly_on_host() {
+            let props = CounterProps::from_value_unchecked(JsValue::from_raw(1));
+            let _ = props.initial_count();
+        }
+
+        #[test]
+        fn js_interface_works_inside_function_scope() {
+            #[crate::js_interface(rename_all = "camelCase", crate = crate)]
+            struct LocalProps {
+                item_count: i32,
+            }
+
+            assert_eq!(
+                LocalProps::__MIRES_TS_TYPE,
+                "{ readonly itemCount: number }"
+            );
+            let local = LocalProps::from_value_unchecked(JsValue::from_raw(9));
+            assert_eq!(local.as_value().raw(), 9);
+            let _check: fn(&LocalProps) -> i32 = LocalProps::item_count;
+            let _builder_check: fn() -> LocalPropsBuilder = LocalProps::builder;
+        }
     }
 }

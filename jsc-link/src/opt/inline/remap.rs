@@ -1000,6 +1000,7 @@ impl Remap<'_> {
                 .ok_or(InlineDecline::TypeUnavailable)?
                 .clone();
             ty.name = ty.name.map(|id| self.string(id)).transpose()?;
+            ty.meta.tag_key = ty.meta.tag_key.map(|id| self.string(id)).transpose()?;
             match &mut ty.kind {
                 TypeKind::Tuple(fields) | TypeKind::CoroutineClosure { upvars: fields, .. } => {
                     for ty in fields {

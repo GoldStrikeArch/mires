@@ -314,6 +314,7 @@ fn hash_expr(expr: &Expr, state: &mut impl Hasher) {
             std::mem::discriminant(op).hash(state);
             hash_expr(operand, state);
         }
+        Expr::Spread(operand) => hash_expr(operand, state),
         Expr::Binary(op, left, right) => {
             std::mem::discriminant(op).hash(state);
             hash_expr(left, state);
@@ -470,7 +471,7 @@ impl Walker<'_> {
                     self.expr(argument);
                 }
             }
-            Expr::Unary(_, operand) => self.expr(operand),
+            Expr::Unary(_, operand) | Expr::Spread(operand) => self.expr(operand),
             Expr::Binary(_, left, right)
             | Expr::Assign(left, right)
             | Expr::CompoundAssign(_, left, right) => {

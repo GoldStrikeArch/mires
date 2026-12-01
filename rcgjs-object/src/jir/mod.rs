@@ -39,7 +39,8 @@ mod tests;
 /// | 25 | Seam 5: `CastKind::DynUpcast { slot }` for explicit `dyn` supertrait upcasting and `SourceFactId::{FORWARD, NOT_TRACKED}` explicit caller-location sentinels on `Call::track_caller`. |
 /// | 26 | Root 3: canonical `BoundaryKind` in `TypeMeta` unifying `.d.mts` synthesis and JS↔Rust boundary marshaling (`Box<T>`, `HashSet`, `BTreeSet`, `JsSetEntries`, `JsBTreeSetEntries`, and all host/std boundary types). |
 /// | 27 | Stage 3 type-level invariants: `InlineHint` enum on `AbiSignature`, `CallerLocation` enum replacing `SourceFactId` magic sentinels, `BodyKind::Function { locals, blocks }` eliminating illegal empty-CFG states on `Static`/`Vtable`, and generic `AssertMessage<V>`. |
-pub const JIR_SCHEMA: u16 = 27;
+/// | 28 | Wave 2 boundary unifications: `BodySemantic::{JsMarshalToJs, JsMarshalFromJs}` for compiler-driven `MarshalPool` intrinsics (`mires::marshal_to_js` / `marshal_from_js`) and `TypeMeta::tag_key` for custom enum discriminant tag keys (`#[js_export(tag = "...")]`). |
+pub const JIR_SCHEMA: u16 = 28;
 
 use serde::{Deserialize, Serialize};
 

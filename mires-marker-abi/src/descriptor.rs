@@ -140,6 +140,15 @@ impl Shape {
         !matches!(self, Shape::Set | Shape::IndexSet)
     }
 
+    /// Whether the shape accepts a variadic trailing argument list (`...rest`).
+    #[must_use]
+    pub const fn supports_variadic(self) -> bool {
+        matches!(
+            self,
+            Shape::Call | Shape::New | Shape::Method | Shape::ComputedMethod
+        )
+    }
+
     /// How many arguments the shape spends beyond the receiver: none, the value a setter writes,
     /// the key an index reads, or the key and the value together.
     #[must_use]
@@ -491,6 +500,8 @@ pub enum DecodeErrorKind {
     ConflictingReturnFlags,
     /// Both the `g` (global) flag and a non-empty module specifier were present.
     ConflictingGlobalAndModule,
+    /// The `v` (variadic) flag appeared on a shape that does not pass an argument list.
+    VariadicOnNonCall(Shape),
     /// A slot entry contained no fact letters.
     InvalidSlotEntry(String),
     /// A slot key was neither `*` nor a decimal parameter index.
@@ -539,6 +550,11 @@ impl fmt::Display for DecodeErrorKind {
             Self::ConflictingGlobalAndModule => {
                 f.write_str("`g` flag and a module specifier name two different roots")
             }
+            Self::VariadicOnNonCall(shape) => write!(
+                f,
+                "`v` (variadic) flag is not valid on shape `{}`",
+                shape.letter()
+            ),
             Self::InvalidSlotEntry(entry) => write!(f, "`{entry}` is not a slot entry"),
             Self::InvalidSlotKey(key) => write!(f, "`{key}` is not a slot key"),
             Self::InvalidSlotFact(letter) => write!(f, "`{letter}` is not a slot fact"),
@@ -597,6 +613,8 @@ pub struct Descriptor {
     pub return_kind: ReturnKind,
     /// Whether the declaration specifies a global root, a module specifier, or neither.
     pub root_spec: RootSpec,
+    /// Whether the final passed argument is spread into the JS call (`...rest`).
+    pub variadic: bool,
     /// The dotted path the operation walks, from wherever [`Descriptor::root`] roots it. Empty for
     /// an index straight off its receiver.
     pub name: String,
@@ -705,6 +723,9 @@ impl Descriptor {
         if self.return_kind == ReturnKind::Fallible {
             flags.push('f');
         }
+        if self.variadic {
+            flags.push('v');
+        }
         if flags.is_empty() {
             flags.push('-');
         }
@@ -760,7 +781,7 @@ impl Descriptor {
             return Err(wrap(DecodeErrorKind::TooFewFields));
         };
 
-        let (shape, return_kind, global) = decode_kind_and_flags(kind).map_err(wrap)?;
+        let (shape, return_kind, global, variadic) = decode_kind_and_flags(kind).map_err(wrap)?;
         let slots = decode_slots(slots_field).map_err(wrap)?;
         let (module, name) = decode_payload(lengths, payload).map_err(wrap)?;
 
@@ -775,6 +796,7 @@ impl Descriptor {
             shape,
             return_kind,
             root_spec,
+            variadic,
             name: name.to_owned(),
             slots,
         })
@@ -797,7 +819,7 @@ fn decode_version(body: &str) -> Result<(u32, &str), DecodeErrorKind> {
 }
 
 /// Decodes `<shape><flags>`, rejecting empty, duplicate, conflicting, or malformed flags.
-fn decode_kind_and_flags(kind: &str) -> Result<(Shape, ReturnKind, bool), DecodeErrorKind> {
+fn decode_kind_and_flags(kind: &str) -> Result<(Shape, ReturnKind, bool, bool), DecodeErrorKind> {
     let mut letters = kind.chars();
     let shape = letters
         .next()
@@ -809,12 +831,13 @@ fn decode_kind_and_flags(kind: &str) -> Result<(Shape, ReturnKind, bool), Decode
         return Err(DecodeErrorKind::EmptyFlags);
     }
     if flags == "-" {
-        return Ok((shape, ReturnKind::Plain, false));
+        return Ok((shape, ReturnKind::Plain, false, false));
     }
 
     let mut nullable = false;
     let mut global = false;
     let mut fallible = false;
+    let mut variadic = false;
     for flag in flags.chars() {
         match flag {
             'n' => {
@@ -835,6 +858,15 @@ fn decode_kind_and_flags(kind: &str) -> Result<(Shape, ReturnKind, bool), Decode
                 }
                 fallible = true;
             }
+            'v' => {
+                if variadic {
+                    return Err(DecodeErrorKind::DuplicateFlag('v'));
+                }
+                if !shape.supports_variadic() {
+                    return Err(DecodeErrorKind::VariadicOnNonCall(shape));
+                }
+                variadic = true;
+            }
             other => return Err(DecodeErrorKind::InvalidFlag(other)),
         }
     }
@@ -845,7 +877,7 @@ fn decode_kind_and_flags(kind: &str) -> Result<(Shape, ReturnKind, bool), Decode
         (false, true) => ReturnKind::Fallible,
         (false, false) => ReturnKind::Plain,
     };
-    Ok((shape, return_kind, global))
+    Ok((shape, return_kind, global, variadic))
 }
 
 /// Decodes the `<slots>` field into an ordered, duplicate-free map.
@@ -916,6 +948,7 @@ mod tests {
             shape,
             return_kind: ReturnKind::Plain,
             root_spec,
+            variadic: false,
             name: name.to_owned(),
             slots: BTreeMap::new(),
         }
@@ -956,13 +989,21 @@ mod tests {
                     RootSpec::Global,
                     RootSpec::Module("chart.js".to_owned()),
                 ] {
-                    round_trip(&Descriptor {
-                        shape,
-                        return_kind,
-                        root_spec,
-                        name: "Chart".to_owned(),
-                        slots: BTreeMap::new(),
-                    });
+                    let variadic_values: &[bool] = if shape.supports_variadic() {
+                        &[false, true]
+                    } else {
+                        &[false]
+                    };
+                    for &variadic in variadic_values {
+                        round_trip(&Descriptor {
+                            shape,
+                            return_kind,
+                            root_spec: root_spec.clone(),
+                            variadic,
+                            name: "Chart".to_owned(),
+                            slots: BTreeMap::new(),
+                        });
+                    }
                 }
             }
         }

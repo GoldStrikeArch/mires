@@ -283,6 +283,8 @@ pub enum Expr {
     Object(Vec<(String, Expr)>),
     /// An array literal.
     Array(Vec<Expr>),
+    /// Spread element (`...expr`) inside call/new argument lists or array literals.
+    Spread(Box<Expr>),
     /// An arrow function.
     Arrow(Vec<String>, ArrowBody),
     /// A comma expression.
@@ -321,7 +323,9 @@ impl Expr {
             Expr::Member(..) | Expr::Index(..) | Expr::Call(..) | Expr::New(..) => PREC_CALL,
             Expr::Unary(..) => PREC_UNARY,
             Expr::Binary(op, ..) => op.prec(),
-            Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Arrow(..) => PREC_ASSIGN,
+            Expr::Assign(..) | Expr::CompoundAssign(..) | Expr::Arrow(..) | Expr::Spread(..) => {
+                PREC_ASSIGN
+            }
             Expr::Cond(..) => PREC_COND,
             Expr::Seq(_) => PREC_SEQ,
             Expr::Raw(_) => PREC_SEQ,

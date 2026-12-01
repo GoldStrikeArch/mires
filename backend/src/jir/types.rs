@@ -136,7 +136,12 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
 
         let kind = self.kind(ty)?;
         let layout = self.layout_facts(ty);
-        let meta = crate::jir::classify::type_meta(tcx, ty, &mut self.cgu.boundary_kinds_mut());
+        let mut meta = crate::jir::classify::type_meta(tcx, ty, &mut self.cgu.boundary_kinds_mut());
+        if let Some(tag) = crate::jir::classify::enum_tag_key(tcx, ty) {
+            if tag != crate::value::TAG {
+                meta.tag_key = Some(self.str(&tag));
+            }
+        }
         let js = self.js_facts(ty, &kind)?;
         self.interns.types.replace(TypeDescriptor {
             id,

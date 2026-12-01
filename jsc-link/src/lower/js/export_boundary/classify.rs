@@ -15,6 +15,7 @@ use rcgjs_object::jir::types::{
 use rcgjs_object::jsast::{self, Expr};
 
 use super::BoundaryCx;
+use crate::lower::js::value;
 
 /// Conversion direction across the JS↔Rust export boundary.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -88,11 +89,13 @@ pub(super) enum MarshalPlan<'a> {
     /// conversion.
     EnumNiche { repr: EnumRepr, payload_ty: TypeId },
     /// Tagged nominal enum (`Tag` / `IntTag`, non-fieldless) where at least one variant has a
-    /// converting field (includes non-top-level `Result<T, E>`).
+    /// converting field (includes non-top-level `Result<T, E>`), or where a custom JS discriminant
+    /// tag key (`#[js_export(tag = "..")]`) differs from internal `"TAG"`.
     EnumTagged {
         ty: TypeId,
         repr: EnumRepr,
         variants: &'a [VariantDescriptor],
+        js_tag: &'a str,
     },
 }
 
@@ -326,6 +329,7 @@ pub(super) fn classify<'a>(
         | MarshalPlan::StdHashSet(_)
         | MarshalPlan::HostHashMap(_)
         | MarshalPlan::HostHashSet(_) => true,
+        MarshalPlan::EnumTagged { js_tag, .. } if *js_tag != value::TAG => true,
         MarshalPlan::Tuple(_)
         | MarshalPlan::Array { .. }
         | MarshalPlan::Struct { .. }
@@ -384,11 +388,16 @@ fn needs_conversion_inner(
         MarshalPlan::EnumNiche { payload_ty, .. } => {
             needs_conversion_inner(cx, payload_ty, mode, visited)
         }
-        MarshalPlan::EnumTagged { variants, .. } => variants.iter().any(|v| {
-            v.fields
-                .iter()
-                .any(|f| needs_conversion_inner(cx, f.ty, mode, visited))
-        }),
+        MarshalPlan::EnumTagged {
+            variants, js_tag, ..
+        } => {
+            js_tag != value::TAG
+                || variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|f| needs_conversion_inner(cx, f.ty, mode, visited))
+                })
+        }
     }
 }
 
@@ -532,10 +541,18 @@ fn classify_enum_node<'a>(
             MarshalPlan::EnumNiche { repr, payload_ty }
         }
         EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false } => {
+            let js_tag = cx
+                .table
+                .get(key_ty)
+                .and_then(|d| d.meta.tag_key)
+                .and_then(|id| cx.interns.str(id))
+                .filter(|tag| !tag.is_empty())
+                .unwrap_or(value::TAG);
             MarshalPlan::EnumTagged {
                 ty: key_ty,
                 repr,
                 variants,
+                js_tag,
             }
         }
     }

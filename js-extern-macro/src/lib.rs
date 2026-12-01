@@ -44,6 +44,7 @@ use syn::{
 
 mod codec;
 mod export;
+mod interface;
 mod opaque;
 
 /// Declares the JavaScript interface a foreign block describes. See the crate docs.
@@ -115,6 +116,20 @@ pub fn js_export(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn js_opaque(attr: TokenStream, item: TokenStream) -> TokenStream {
     match opaque::expand_opaque(attr.into(), item.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+/// Declares a zero-allocation typed JavaScript object/props view over `HostHandle`.
+///
+/// Generates a `#[repr(transparent)]` wrapper around `HostHandle` with lazy property getter
+/// methods (preserving fine-grained reactivity in frameworks like SolidJS and zero-copy object
+/// identity in React), optional mutable setters, a getter-capable builder, and automatic
+/// `#[js_export]` / `.d.mts` TypeScript interface support.
+#[proc_macro_attribute]
+pub fn js_interface(attr: TokenStream, item: TokenStream) -> TokenStream {
+    match interface::expand_interface(attr.into(), item.into()) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
@@ -252,6 +267,7 @@ struct JsAttr {
     nullable: bool,
     fallible: bool,
     global: bool,
+    variadic: bool,
     module: Option<String>,
 }
 
@@ -262,6 +278,7 @@ impl Parse for JsAttr {
         let mut nullable = false;
         let mut fallible = false;
         let mut global = None;
+        let mut variadic = None;
         let mut module = None;
 
         for entry in Punctuated::<JsEntry, Token![,]>::parse_terminated(input)? {
@@ -291,6 +308,12 @@ impl Parse for JsAttr {
                     }
                     global = Some(span);
                 }
+                JsEntry::Variadic(span) => {
+                    if variadic.is_some() {
+                        return Err(syn::Error::new(span, "duplicate `variadic` in `#[js(..)]`"));
+                    }
+                    variadic = Some(span);
+                }
                 JsEntry::Module(span, value) => {
                     if module.is_some() {
                         return Err(syn::Error::new(span, "duplicate `module` in `#[js(..)]`"));
@@ -306,6 +329,14 @@ impl Parse for JsAttr {
                  `set`, `index`, `index_set` or `has`",
             )
         })?;
+        if let Some(span) = variadic {
+            if !shape.supports_variadic() {
+                return Err(syn::Error::new(
+                    span,
+                    "`variadic` applies only to `call`, `new`, `method` or `computed_method`",
+                ));
+            }
+        }
         // The two name a root each, so a declaration carrying both says two things and means one.
         // `global` on its own is what clears a block's module; see [`ParsedDecl::into_descriptor`].
         if let (Some(span), Some((_, module))) = (global, &module) {
@@ -322,6 +353,7 @@ impl Parse for JsAttr {
             nullable,
             fallible,
             global: global.is_some(),
+            variadic: variadic.is_some(),
             module: module.map(|(_, value)| value),
         })
     }
@@ -334,12 +366,41 @@ enum JsEntry {
     Nullable(proc_macro2::Span),
     Fallible(proc_macro2::Span),
     Global(proc_macro2::Span),
+    Variadic(proc_macro2::Span),
     Module(proc_macro2::Span, String),
 }
 
 impl Parse for JsEntry {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let key: Ident = input.parse()?;
+        match key.to_string().as_str() {
+            "nullable" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(key.span(), "`nullable` takes no value"));
+                }
+                return Ok(JsEntry::Nullable(key.span()));
+            }
+            "fallible" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(key.span(), "`fallible` takes no value"));
+                }
+                return Ok(JsEntry::Fallible(key.span()));
+            }
+            "global" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(key.span(), "`global` takes no value"));
+                }
+                return Ok(JsEntry::Global(key.span()));
+            }
+            "variadic" => {
+                if input.peek(Token![=]) {
+                    return Err(syn::Error::new(key.span(), "`variadic` takes no value"));
+                }
+                return Ok(JsEntry::Variadic(key.span()));
+            }
+            _ => {}
+        }
+
         let value = if input.peek(Token![=]) {
             input.parse::<Token![=]>()?;
             Some(input.parse::<LitStr>()?.value())
@@ -357,24 +418,6 @@ impl Parse for JsEntry {
             "index_set" => Shape::IndexSet,
             "has" => Shape::Has,
             "computed_method" => Shape::ComputedMethod,
-            "nullable" => {
-                if value.is_some() {
-                    return Err(syn::Error::new(key.span(), "`nullable` takes no value"));
-                }
-                return Ok(JsEntry::Nullable(key.span()));
-            }
-            "fallible" => {
-                if value.is_some() {
-                    return Err(syn::Error::new(key.span(), "`fallible` takes no value"));
-                }
-                return Ok(JsEntry::Fallible(key.span()));
-            }
-            "global" => {
-                if value.is_some() {
-                    return Err(syn::Error::new(key.span(), "`global` takes no value"));
-                }
-                return Ok(JsEntry::Global(key.span()));
-            }
             "module" => {
                 let value = value.ok_or_else(|| {
                     syn::Error::new(key.span(), "`module` takes a module specifier")
@@ -653,6 +696,7 @@ impl<'a> ParsedDecl<'a> {
             shape: js.shape,
             return_kind,
             root_spec,
+            variadic: js.variadic,
             name,
             slots: self.slots,
         };
@@ -687,13 +731,19 @@ impl<'a> ParsedDecl<'a> {
             ));
         }
         let passed = arguments - required;
+        if js.variadic && passed == 0 {
+            return Err(syn::Error::new(
+                signature.inputs.span(),
+                "`#[js(variadic)]` requires at least one trailing argument to spread",
+            ));
+        }
         if js.shape == Shape::Has && passed != 0 {
             return Err(syn::Error::new(
                 signature.inputs.span(),
                 "a `has` declaration takes only its receiver and key",
             ));
         }
-        if js.shape == Shape::ComputedMethod && passed > 2 {
+        if js.shape == Shape::ComputedMethod && !js.variadic && passed > 2 {
             return Err(syn::Error::new(
                 signature.inputs.span(),
                 "a `computed_method` declaration takes at most two method arguments",
@@ -1416,6 +1466,164 @@ mod tests {
             );
             let error = descriptor("", &source).expect_err("it is refused");
             assert!(error.contains(why), "`{attr}` reported `{error}`");
+        }
+    }
+
+    #[test]
+    fn variadic_encodes_on_call_new_method_and_computed_method() {
+        for (module, source, expected) in [
+            (
+                "",
+                r#"unsafe extern "C" { #[js(call = "console.log", variadic)] fn log(args: &[JsValue]); }"#,
+                "rcgjs.ext.3.cv.-.0,11.console.log",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(module = "react", call = "createElement", variadic)] fn create_element(tag: &str, props: JsValue, children: &[JsValue]) -> JsValue; }"#,
+                "rcgjs.ext.3.cv.-.5,13.reactcreateElement",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(method = "push", variadic)] fn array_push(arr: JsValue, items: JsArray<JsValue>) -> usize; }"#,
+                "rcgjs.ext.3.sv.-.0,4.push",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(method = "splice", variadic)] fn splice(arr: JsValue, start: usize, delete: usize, items: &[JsValue]) -> JsValue; }"#,
+                "rcgjs.ext.3.sv.-.0,6.splice",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(new = "Array", variadic)] fn new_array(items: &[JsValue]) -> JsValue; }"#,
+                "rcgjs.ext.3.nv.-.0,5.Array",
+            ),
+            (
+                "pkg",
+                r#"unsafe extern "C" { #[js(new = "Widget", variadic)] fn new_widget(name: &str, opts: &[JsValue]) -> JsValue; }"#,
+                "rcgjs.ext.3.nv.-.3,6.pkgWidget",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(computed_method, variadic)] fn invoke(obj: JsValue, key: &str, rest: &[JsValue]) -> JsValue; }"#,
+                "rcgjs.ext.3.mv.-.0,0.",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(computed_method, variadic)] fn invoke_many(obj: JsValue, key: &str, a: u32, b: u32, rest: &[JsValue]) -> JsValue; }"#,
+                "rcgjs.ext.3.mv.-.0,0.",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(call = "find", nullable, variadic)] fn find(args: &[JsValue]) -> Option<JsValue>; }"#,
+                "rcgjs.ext.3.cnv.-.0,4.find",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(call = "run", fallible, variadic)] fn run(args: &[JsValue]) -> Result<JsValue, JsValue>; }"#,
+                "rcgjs.ext.3.cfv.-.0,3.run",
+            ),
+            (
+                "pkg",
+                r#"unsafe extern "C" { #[js(global, method = "console.log", variadic)] fn glog(args: &[JsValue]); }"#,
+                "rcgjs.ext.3.sgv.-.0,11.console.log",
+            ),
+            (
+                "",
+                r#"unsafe extern "C" { #[js(global, computed_method = "window", variadic)] fn ginvoke(key: &str, args: &[JsValue]) -> JsValue; }"#,
+                "rcgjs.ext.3.mgv.-.0,6.window",
+            ),
+        ] {
+            let encoded = descriptor(module, source).expect("valid variadic declaration");
+            assert_eq!(encoded, expected, "{source}");
+            let body = encoded
+                .strip_prefix(mires_marker_abi::descriptor::PREFIX)
+                .expect("descriptor prefix");
+            let decoded = Descriptor::decode(body).expect("descriptor decodes cleanly");
+            assert!(decoded.variadic, "{source}");
+        }
+
+        // Also verify `js_bindings!` accepts `variadic` cleanly.
+        let bindings: Bindings = syn::parse_str(
+            r#"
+                #[js(call = "console.log", variadic)]
+                fn console_log(args: &[JsValue]);
+
+                #[js(module = "react", call = "createElement", variadic)]
+                fn create_element(tag: &str, props: JsValue, children: &[JsValue]) -> JsValue;
+
+                #[js(method = "push", variadic)]
+                fn array_push(arr: JsValue, items: JsArray<JsValue>) -> usize;
+
+                #[js(new = "Array", variadic)]
+                fn new_array(items: &[JsValue]) -> JsValue;
+            "#,
+        )
+        .unwrap();
+        let text = expand_bindings(&bindings).unwrap().to_string();
+        assert!(text.contains("rcgjs.ext.3.cv.-.0,11.console.log"), "{text}");
+        assert!(
+            text.contains("rcgjs.ext.3.cv.-.5,13.reactcreateElement"),
+            "{text}"
+        );
+        assert!(text.contains("rcgjs.ext.3.sv.-.0,4.push"), "{text}");
+        assert!(text.contains("rcgjs.ext.3.nv.-.0,5.Array"), "{text}");
+    }
+
+    #[test]
+    fn variadic_is_refused_on_non_call_shapes() {
+        for (attr, params) in [
+            (r#"get = "x", variadic"#, "obj: JsValue"),
+            (r#"set = "x", variadic"#, "obj: JsValue, v: JsValue"),
+            ("index, variadic", "obj: JsValue, k: usize"),
+            ("index_set, variadic", "obj: JsValue, k: usize, v: JsValue"),
+            ("has, variadic", "obj: JsValue, k: &str"),
+        ] {
+            let source =
+                format!(r#"unsafe extern "C" {{ #[js({attr})] fn f({params}) -> JsValue; }}"#);
+            let error = descriptor("", &source).expect_err("non-call variadic is refused");
+            assert!(
+                error.contains("`variadic` applies only to"),
+                "`{attr}` reported `{error}`"
+            );
+        }
+    }
+
+    #[test]
+    fn variadic_rejects_duplicate_and_value_arguments() {
+        for (attr, why) in [
+            (r#"call = "f", variadic, variadic"#, "duplicate `variadic`"),
+            (
+                r#"call = "f", variadic = "true""#,
+                "`variadic` takes no value",
+            ),
+            (
+                r#"call = "f", variadic = true"#,
+                "`variadic` takes no value",
+            ),
+        ] {
+            let source =
+                format!(r#"unsafe extern "C" {{ #[js({attr})] fn f(args: &[JsValue]); }}"#);
+            let error = descriptor("", &source).expect_err("invalid variadic attr is refused");
+            assert!(error.contains(why), "`{attr}` reported `{error}`");
+        }
+    }
+
+    #[test]
+    fn variadic_requires_a_trailing_argument_to_spread() {
+        for source in [
+            r#"unsafe extern "C" { #[js(call = "f", variadic)] fn f(); }"#,
+            r#"unsafe extern "C" { #[js(new = "Array", variadic)] fn new_array() -> JsValue; }"#,
+            r#"unsafe extern "C" { #[js(method = "m", variadic)] fn m(recv: JsValue); }"#,
+            r#"unsafe extern "C" { #[js(global, method = "console.log", variadic)] fn log(); }"#,
+            r#"unsafe extern "C" { #[js(module = "pkg", method = "Api.call", variadic)] fn call(); }"#,
+            r#"unsafe extern "C" { #[js(computed_method, variadic)] fn cm(recv: JsValue, key: &str); }"#,
+            r#"unsafe extern "C" { #[js(global, computed_method = "window", variadic)] fn gcm(key: &str); }"#,
+        ] {
+            let error = descriptor("", source).expect_err("variadic without trailing arg refused");
+            assert!(
+                error.contains("at least one trailing argument to spread"),
+                "`{source}` reported `{error}`"
+            );
         }
     }
 }

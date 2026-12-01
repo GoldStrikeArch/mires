@@ -212,7 +212,7 @@ fn expr_is_pure_until_last_str_bytes(
         Expr::Array(items) | Expr::Seq(items) => items
             .iter()
             .all(|x| expr_is_pure_until_last_str_bytes(x, target, remaining, policy)),
-        Expr::Raw(_) => false,
+        Expr::Spread(_) | Expr::Raw(_) => false,
     }
 }
 
@@ -712,6 +712,7 @@ fn is_strictly_pure_expr(expr: &Expr) -> bool {
         | Expr::New(..)
         | Expr::Assign(..)
         | Expr::CompoundAssign(..)
+        | Expr::Spread(..)
         | Expr::Raw(_) => false,
     }
 }

@@ -895,7 +895,7 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
 
 #[test]
 fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 27);
+    assert_eq!(super::JIR_SCHEMA, 28);
 
     let mut table = TypeTable::new();
     let i32_desc = scalar(

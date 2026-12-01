@@ -33,13 +33,19 @@ pub use error::JsError;
 pub use js_macro::js;
 pub use mires_js::{
     abort, await_promise, callback, callback0, callback1, callback2, callback3, callback4,
-    callback_mut, collections, construct, from_json_js, from_json_str, future_to_promise, invoke,
-    js_bindings, js_exception_message, js_export, js_extern, js_opaque, json_parse, json_parse_js,
-    json_stringify, spawn_local, spawn_local_catch, throw_value, to_json_js, to_json_string,
-    try_host, web, yield_task, FromJs, HostCallReturn, HostHandle, HostReturn, HostValue,
-    IntoJsCallback, IntoJsMutCallback, JsArray, JsBTreeMapEntries, JsBTreeSetEntries,
-    JsDecodeError, JsFn, JsFnArgs, JsMapEntries, JsObject, JsSetEntries, JsString, JsUint8Array,
-    JsValue, Promise, PromiseFuture, ToJs, TypedPromise, YieldTask,
+    callback_mut, callback_once, collections, construct, from_json_js, from_json_str,
+    future_to_promise, import_chunk, import_chunk_typed, invoke, js_bindings, js_exception_message,
+    js_export, js_extern, js_init, js_interface, js_once, js_opaque, json_parse, json_parse_js,
+    json_stringify, marshal_from_js, marshal_from_js_unchecked, marshal_from_json,
+    marshal_from_json_js, marshal_to_js, marshal_to_json, marshal_to_json_js, spawn_local,
+    spawn_local_catch, spawn_local_scoped, spawn_local_scoped_catch, throw_value, to_json_js,
+    to_json_string, try_host, web, with_scoped_fn, with_scoped_fn_mut, with_scoped_fn_once,
+    yield_task, DisposableCallback, FromJs, HostBox, HostCallReturn, HostHandle, HostReturn,
+    HostValue, IntoJsCallback, IntoJsMutCallback, IntoJsOnceCallback, IntoScopedJsCallback,
+    IntoScopedJsMutCallback, IntoScopedJsOnceCallback, JsArray, JsBTreeMapEntries,
+    JsBTreeSetEntries, JsDecodeError, JsFn, JsFnArgs, JsMapEntries, JsObject, JsSetEntries,
+    JsString, JsUint8Array, JsValue, Promise, PromiseFuture, SpawnScope, ToJs, TypedPromise,
+    YieldTask,
 };
 
 /// Internal handle slab backing `#[js_export] impl` JavaScript classes.
@@ -440,6 +446,137 @@ mod tests {
         #[crate::js_opaque(ts = "Signal<T>")]
         pub struct Signal<T>(crate::HostHandle, core::marker::PhantomData<T>);
 
+        #[crate::js_opaque(ts = "Element", extends = Node)]
+        #[derive(Clone, Copy)]
+        pub struct Element(crate::HostHandle);
+
+        #[js_export(tag = "kind", rename_all = "camelCase")]
+        #[derive(Debug, PartialEq, Eq)]
+        pub enum TaggedAction {
+            Reset,
+            UpdateValue { next_value: i32 },
+        }
+
+        #[js_export]
+        pub struct Wave2Store {
+            count: i32,
+        }
+
+        #[js_export(rename_all = "camelCase")]
+        impl Wave2Store {
+            pub fn new(count: i32) -> Self {
+                Self { count }
+            }
+
+            #[js_export(getter)]
+            pub fn count(&self) -> i32 {
+                self.count
+            }
+
+            #[js_export(setter)]
+            pub fn set_count(&mut self, next: i32) {
+                self.count = next;
+            }
+        }
+
+        #[test]
+        fn wave2_apis_compile_and_run_under_forbid_unsafe() {
+            use crate::prelude::*;
+
+            // `HostBox<T>` native host behavior
+            let boxed = HostBox::new(String::from("mires"));
+            assert!(boxed.is_alive());
+            assert_eq!(boxed.with_ref(String::len), 5);
+            boxed.with_mut(|s| s.push('!'));
+            assert_eq!(boxed.get_cloned(), "mires!");
+            assert_eq!(boxed.take(), Some(String::from("mires!")));
+            assert!(!boxed.is_alive());
+
+            // `#[js_export(getter)]` / `#[js_export(setter)]` and `#[js_export(tag = "kind")]`
+            let mut store = Wave2Store::new(10);
+            assert_eq!(store.count(), 10);
+            store.set_count(42);
+            assert_eq!(store.count(), 42);
+            assert_eq!(TaggedAction::__MIRES_EXPORT_TAG, "kind");
+
+            // `#[js_opaque(extends = Node)]` safe conversion
+            fn upcast(el: Element) -> Node {
+                el.into()
+            }
+            let _keep_upcast: fn(Element) -> Node = upcast;
+
+            // Closure bridge + MarshalPool intrinsics type-check cleanly under `forbid(unsafe_code)`
+            fn check_wave2_surfaces(raw: JsValue) {
+                let _once_val: JsValue = callback_once(|x: i32| x + 1);
+                let _once_fn: JsFn<(i32,), i32> = JsFn::new_once(|x: i32| x + 1);
+                let _disp: DisposableCallback<(i32,), ()> = DisposableCallback::new(|_x: i32| {});
+                let mut local = 0i32;
+                with_scoped_fn_mut(
+                    |delta: i32| {
+                        local += delta;
+                    },
+                    |_f: JsFn<(i32,), ()>| {},
+                );
+                let _ = local;
+                let _ = marshal_to_js(&TaggedAction::UpdateValue { next_value: 7 });
+                let _ = marshal_from_js::<TaggedAction>(raw);
+                let _ = marshal_to_json(&TaggedAction::Reset);
+                let _ = marshal_from_json::<TaggedAction>("{\"kind\":\"Reset\"}");
+            }
+            let _keep_surfaces: fn(JsValue) = check_wave2_surfaces;
+        }
+
+        #[crate::js_interface(rename_all = "camelCase")]
+        pub struct Wave3Props {
+            pub count: i32,
+            pub label: Option<crate::JsString>,
+            #[js(rename = "data-id")]
+            pub data_id: crate::JsString,
+            #[js(mutable)]
+            pub step: i32,
+        }
+
+        #[test]
+        fn wave3_apis_compile_and_run_under_forbid_unsafe() {
+            use crate::prelude::*;
+
+            // `js_init` and `js_once` run directly on native host
+            assert_eq!(js_init(|| 123_i32), 123);
+            assert_eq!(js_once(|| 456_u64), 456);
+
+            // `#[js_interface]` emits TypeScript interface shape automatically
+            assert!(Wave3Props::__MIRES_TS_TYPE.contains("readonly count: number"));
+            assert!(Wave3Props::__MIRES_TS_TYPE.contains("readonly label?: string"));
+            assert!(Wave3Props::__MIRES_TS_TYPE.contains("readonly \"data-id\": string"));
+            assert!(Wave3Props::__MIRES_TS_TYPE.contains("step: number"));
+
+            js_bindings! {
+                #[js(call = "Math.max", variadic)]
+                fn variadic_max(nums: &[f64]) -> f64;
+            }
+
+            // Type-check `Wave3Props`, builder + getters, variadic binding, and `import_chunk*`
+            fn check_wave3_surfaces(props: Wave3Props) {
+                let _c: i32 = props.count();
+                let _l: Option<JsString> = props.label();
+                let _id: JsString = props.data_id();
+                props.set_step(2);
+                let _built: Wave3Props = Wave3Props::builder()
+                    .count_getter(|| 1)
+                    .label_getter(|| None)
+                    .data_id(JsString::new("a"))
+                    .step(3)
+                    .build();
+                let _obj = JsObject::new()
+                    .with_prop("a", JsValue::erase(1_i32))
+                    .with_getter("b", || 2_i32);
+                let _m: f64 = variadic_max(&[1.0, 2.0, 3.0]);
+                let _p: Promise = import_chunk("counter");
+                let _tp: TypedPromise<JsValue> = import_chunk_typed("counter");
+            }
+            let _keep_wave3: fn(Wave3Props) = check_wave3_surfaces;
+        }
+
         #[derive(crate::ToJs, crate::FromJs, Debug, PartialEq, Eq)]
         #[js(rename_all = "camelCase")]
         pub struct RpcOrder<T> {
@@ -471,6 +608,62 @@ mod tests {
 
         #[derive(crate::ToJs, crate::FromJs, Debug, PartialEq, Eq)]
         pub struct EmptyMarker;
+
+        #[test]
+        fn spawn_scope_and_spawn_local_scoped_compile_and_run_under_forbid_unsafe() {
+            use alloc::rc::Rc;
+            use core::cell::Cell;
+
+            use crate::prelude::*;
+
+            fn assert_copy<T: Copy>() {}
+            assert_copy::<SpawnScope>();
+            assert!(core::mem::size_of::<SpawnScope>() > 0);
+
+            type RunWithOwnerFn = JsFn<(JsValue, JsFn<(), ()>), ()>;
+            type OnCleanupFn = JsFn<(JsFn<(), ()>,), ()>;
+
+            // Type-check `SpawnScope`, `spawn_local_scoped`, and `spawn_local_scoped_catch`
+            // (both via `crate::prelude::*` and crate root) under `#[forbid(unsafe_code)]`.
+            fn check_scoped(
+                owner: JsValue,
+                run_with_owner: RunWithOwnerFn,
+                on_cleanup: Option<OnCleanupFn>,
+            ) {
+                let scope = SpawnScope {
+                    owner,
+                    run_with_owner,
+                    on_cleanup,
+                    defer: false,
+                };
+                let deferred = crate::SpawnScope {
+                    on_cleanup: None,
+                    defer: true,
+                    ..scope
+                };
+                spawn_local_scoped(async {}, scope);
+                crate::spawn_local_scoped(async {}, deferred);
+                spawn_local_scoped_catch(
+                    async { Err::<(), JsError>(JsError::new("scoped failure")) },
+                    scope,
+                    |_err| {},
+                );
+                crate::spawn_local_scoped_catch(
+                    async { Ok::<(), JsError>(()) },
+                    deferred,
+                    |_err| {},
+                );
+            }
+            let _keep: fn(JsValue, RunWithOwnerFn, Option<OnCleanupFn>) = check_scoped;
+
+            // Exercise the native host synchronous fallback that `spawn_local_scoped` delegates to.
+            let polled = Rc::new(Cell::new(false));
+            let polled_clone = Rc::clone(&polled);
+            spawn_local(async move {
+                polled_clone.set(true);
+            });
+            assert!(polled.get());
+        }
     }
 
     #[test]

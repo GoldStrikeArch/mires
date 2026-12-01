@@ -13,6 +13,14 @@ pub const RAW_CHUNK_PREFIX: &str = "rcgjs.chunk.v1.";
 /// Internal `link_section` emitted for the return-marshaling helper of `#[js_export] async fn`.
 pub const EXPORT_OUT_SECTION: &str = "rcgjs.export.out.v1";
 
+/// Internal `link_section` emitted for compiler-driven `mires::marshal_to_js` (`Rust -> JsValue`)
+/// helpers lowered directly through `MarshalPool`.
+pub const EXPORT_TO_JS_SECTION: &str = "rcgjs.export.tojs.v1";
+
+/// Internal `link_section` emitted for compiler-driven `mires::marshal_from_js` (`JsValue -> Rust`)
+/// helpers lowered directly through `MarshalPool`.
+pub const EXPORT_FROM_JS_SECTION: &str = "rcgjs.export.fromjs.v1";
+
 /// Hidden associated constant name emitted by `#[js_opaque]` to convey a TypeScript type spelling
 /// across crate boundaries to `backend/src/dts.rs`.
 pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
@@ -22,8 +30,21 @@ pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
 /// crate boundaries to `backend/src/{naming,value,const_raw,dts}.rs`.
 pub const EXPORT_FIELDS_CONST_NAME: &str = "__MIRES_EXPORT_FIELDS";
 
+/// Hidden associated constant name emitted by `#[js_export(tag = "..")]` on enums to convey a
+/// custom JavaScript discriminant property name across crate boundaries to
+/// `backend/src/{naming,dts,jir/classify}.rs` and `jsc-link` boundary marshaling.
+pub const EXPORT_TAG_CONST_NAME: &str = "__MIRES_EXPORT_TAG";
+
 /// Prefix on exported symbol names synthesized by `#[js_export] impl ClassName`.
 pub const CLASS_EXPORT_PREFIX: &str = "__mires_cls$";
+
+/// Prefix on exported symbol names that should be emitted as the ES module `default` export.
+///
+/// Free functions encode as `__mires_default$<local_name>`. Default-exported classes
+/// (`#[js_export(default)] impl ClassName`) pass `encode_default_export(class_name)` into
+/// [`encode_class_export`], producing `__mires_cls$<len>$__mires_default$<ClassName>$<op>`, which
+/// [`parse_class_export`] round-trips unchanged via its length-prefixed `$` encoding.
+pub const DEFAULT_EXPORT_PREFIX: &str = "__mires_default$";
 
 /// ECMAScript strict-mode reserved words (sorted for binary search).
 ///
@@ -99,6 +120,10 @@ pub enum ClassExportOp<'a> {
     StaticCtor(&'a str),
     /// Plain static method (`__static$<method>`).
     StaticMethod(&'a str),
+    /// Instance property getter (`__get$<prop>`).
+    Getter(&'a str),
+    /// Instance property setter (`__set$<prop>`).
+    Setter(&'a str),
 }
 
 fn needs_method_escape(method: &str) -> bool {
@@ -107,6 +132,8 @@ fn needs_method_escape(method: &str) -> bool {
         || method.starts_with("__take$")
         || method.starts_with("__static_ctor$")
         || method.starts_with("__static$")
+        || method.starts_with("__get$")
+        || method.starts_with("__set$")
         || method.starts_with("__m$")
 }
 
@@ -158,6 +185,16 @@ pub fn encode_class_export(class_name: &str, op: ClassExportOp<'_>) -> String {
             assert!(!method.is_empty(), "invalid empty JS method name");
             out.push_str("__static$");
             out.push_str(method);
+        }
+        ClassExportOp::Getter(prop) => {
+            assert!(!prop.is_empty(), "invalid empty JS getter name");
+            out.push_str("__get$");
+            out.push_str(prop);
+        }
+        ClassExportOp::Setter(prop) => {
+            assert!(!prop.is_empty(), "invalid empty JS setter name");
+            out.push_str("__set$");
+            out.push_str(prop);
         }
     }
     out
@@ -216,6 +253,16 @@ pub fn parse_class_export(name: &str) -> Option<(&str, ClassExportOp<'_>)> {
             return None;
         }
         ClassExportOp::StaticMethod(method)
+    } else if let Some(prop) = op.strip_prefix("__get$") {
+        if prop.is_empty() {
+            return None;
+        }
+        ClassExportOp::Getter(prop)
+    } else if let Some(prop) = op.strip_prefix("__set$") {
+        if prop.is_empty() {
+            return None;
+        }
+        ClassExportOp::Setter(prop)
     } else if let Some(method) = op.strip_prefix("__m$") {
         if method.is_empty() {
             return None;
@@ -225,6 +272,179 @@ pub fn parse_class_export(name: &str) -> Option<(&str, ClassExportOp<'_>)> {
         ClassExportOp::Method(op)
     };
     Some((class_name, kind))
+}
+
+/// Shared casing convention accepted by both `#[js_export(rename_all = "..")]` and
+/// `#[derive(ToJs, FromJs)] #[js(rename_all = "..")]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenameRule {
+    CamelCase,
+    SnakeCase,
+    PascalCase,
+    KebabCase,
+    ScreamingSnakeCase,
+}
+
+impl RenameRule {
+    /// Parses a casing rule from its attribute string spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "camelCase" => Some(Self::CamelCase),
+            "snake_case" => Some(Self::SnakeCase),
+            "PascalCase" => Some(Self::PascalCase),
+            "kebab-case" => Some(Self::KebabCase),
+            "SCREAMING_SNAKE_CASE" => Some(Self::ScreamingSnakeCase),
+            _ => None,
+        }
+    }
+
+    /// Canonical attribute string spelling of this casing rule.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CamelCase => "camelCase",
+            Self::SnakeCase => "snake_case",
+            Self::PascalCase => "PascalCase",
+            Self::KebabCase => "kebab-case",
+            Self::ScreamingSnakeCase => "SCREAMING_SNAKE_CASE",
+        }
+    }
+
+    /// Converts a Rust identifier (snake_case or PascalCase, stripping any leading `r#`) into
+    /// this casing convention.
+    #[must_use]
+    pub fn apply(self, ident: &str) -> String {
+        let clean = ident.strip_prefix("r#").unwrap_or(ident);
+        if self == Self::CamelCase && clean.contains('_') {
+            return snake_to_camel_preserving_edges(clean);
+        }
+        let words = split_ident_words(clean);
+        if words.is_empty() {
+            return clean.to_owned();
+        }
+        match self {
+            Self::CamelCase => {
+                let mut out = String::new();
+                for (idx, word) in words.iter().enumerate() {
+                    if idx == 0 {
+                        out.push_str(&word.to_ascii_lowercase());
+                    } else {
+                        push_title_word(&mut out, word);
+                    }
+                }
+                out
+            }
+            Self::PascalCase => {
+                let mut out = String::new();
+                for word in &words {
+                    push_title_word(&mut out, word);
+                }
+                out
+            }
+            Self::SnakeCase => words
+                .iter()
+                .map(|w| w.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("_"),
+            Self::KebabCase => words
+                .iter()
+                .map(|w| w.to_ascii_lowercase())
+                .collect::<Vec<_>>()
+                .join("-"),
+            Self::ScreamingSnakeCase => words
+                .iter()
+                .map(|w| w.to_ascii_uppercase())
+                .collect::<Vec<_>>()
+                .join("_"),
+        }
+    }
+}
+
+fn snake_to_camel_preserving_edges(stripped: &str) -> String {
+    let leading = stripped.bytes().take_while(|&b| b == b'_').count();
+    let rest = &stripped[leading..];
+    if rest.is_empty() {
+        return stripped.to_owned();
+    }
+    let trailing = rest.bytes().rev().take_while(|&b| b == b'_').count();
+    let core = &rest[..rest.len() - trailing];
+
+    let mut out = String::with_capacity(stripped.len());
+    out.push_str(&stripped[..leading]);
+    let mut first_segment = true;
+    for part in core.split('_') {
+        if part.is_empty() {
+            continue;
+        }
+        if first_segment {
+            out.push_str(part);
+            first_segment = false;
+        } else {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+    }
+    out.push_str(&rest[rest.len() - trailing..]);
+    out
+}
+
+fn split_ident_words(ident: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    for segment in ident.split(['_', '-']) {
+        if segment.is_empty() {
+            continue;
+        }
+        let bytes = segment.as_bytes();
+        let mut start = 0usize;
+        for i in 1..bytes.len() {
+            let prev = bytes[i - 1];
+            let curr = bytes[i];
+            let next_lower = bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase);
+            let split = (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+                || (prev.is_ascii_digit() && curr.is_ascii_uppercase())
+                || (prev.is_ascii_uppercase() && curr.is_ascii_uppercase() && next_lower);
+            if split {
+                words.push(&segment[start..i]);
+                start = i;
+            }
+        }
+        words.push(&segment[start..]);
+    }
+    words
+}
+
+fn push_title_word(out: &mut String, word: &str) {
+    let mut chars = word.chars();
+    if let Some(first) = chars.next() {
+        out.push(first.to_ascii_uppercase());
+        out.push_str(&chars.as_str().to_ascii_lowercase());
+    }
+}
+
+/// Encodes a JavaScript local identifier as a default-export wire symbol.
+///
+/// # Panics
+///
+/// Panics if `local_name` is empty.
+#[must_use]
+pub fn encode_default_export(local_name: &str) -> String {
+    assert!(
+        !local_name.is_empty(),
+        "invalid empty JS default export name"
+    );
+    format!("{DEFAULT_EXPORT_PREFIX}{local_name}")
+}
+
+/// Parses a default-export wire symbol produced by [`encode_default_export`], returning the
+/// underlying JavaScript local identifier.
+#[must_use]
+pub fn parse_default_export(name: &str) -> Option<&str> {
+    name.strip_prefix(DEFAULT_EXPORT_PREFIX)
+        .filter(|s| !s.is_empty())
 }
 
 /// Deployment role declared on an attribute-discovered chunk entry point.
@@ -682,5 +902,124 @@ mod tests {
                 "expected `{non_reserved}` not to be reserved"
             );
         }
+    }
+
+    #[test]
+    fn round_trips_default_exports_and_rejects_empty_or_unprefixed() {
+        for local_name in ["app", "renderMarkdown", "App", "Foo$Bar", "$Widget"] {
+            let encoded = encode_default_export(local_name);
+            assert!(
+                encoded.starts_with(DEFAULT_EXPORT_PREFIX),
+                "missing default prefix: {encoded}"
+            );
+            assert!(
+                encoded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')),
+                "default export symbol must remain a valid JS identifier: {encoded}"
+            );
+            assert_eq!(parse_default_export(&encoded), Some(local_name));
+        }
+
+        for non_default in [
+            "",
+            "app",
+            "default",
+            "__mires_default$",
+            "__mires_cls$App$new",
+        ] {
+            assert_eq!(
+                parse_default_export(non_default),
+                None,
+                "`{non_default}` must not parse as a default export"
+            );
+        }
+    }
+
+    #[test]
+    fn round_trips_default_exported_classes_for_all_ops() {
+        for class_name in ["App", "Foo$Bar", "$Widget"] {
+            let wire_class = encode_default_export(class_name);
+            for op in [
+                ClassExportOp::Drop,
+                ClassExportOp::Ctor,
+                ClassExportOp::Method("render"),
+                ClassExportOp::Method("$get"),
+                ClassExportOp::Method("new"),
+                ClassExportOp::Method("__drop"),
+                ClassExportOp::ConsumingMethod("intoHtml"),
+                ClassExportOp::StaticCtor("fromSeed"),
+                ClassExportOp::StaticMethod("version"),
+                ClassExportOp::Getter("count"),
+                ClassExportOp::Setter("count"),
+            ] {
+                let encoded = encode_class_export(&wire_class, op);
+                assert!(
+                    encoded
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')),
+                    "default class symbol must remain a valid JS identifier: {encoded}"
+                );
+                let (raw_class, parsed_op) =
+                    parse_class_export(&encoded).expect("default class symbol parses");
+                assert_eq!(parsed_op, op);
+                assert_eq!(parse_default_export(raw_class), Some(class_name));
+            }
+        }
+    }
+
+    #[test]
+    fn round_trips_getter_setter_and_reserved_accessor_prefixes() {
+        for class_name in ["Counter", "Foo$Bar"] {
+            for op in [
+                ClassExportOp::Getter("value"),
+                ClassExportOp::Setter("value"),
+                ClassExportOp::Getter("$count"),
+                ClassExportOp::Setter("$count"),
+                ClassExportOp::Method("__get$sneaky"),
+                ClassExportOp::Method("__set$sneaky"),
+            ] {
+                let encoded = encode_class_export(class_name, op);
+                assert_eq!(parse_class_export(&encoded), Some((class_name, op)));
+            }
+        }
+        assert_eq!(parse_class_export("__mires_cls$Counter$__get$"), None);
+        assert_eq!(parse_class_export("__mires_cls$Counter$__set$"), None);
+    }
+
+    #[test]
+    fn rename_rule_supports_all_five_casing_conventions() {
+        for (raw, expected) in [
+            ("camelCase", RenameRule::CamelCase),
+            ("snake_case", RenameRule::SnakeCase),
+            ("PascalCase", RenameRule::PascalCase),
+            ("kebab-case", RenameRule::KebabCase),
+            ("SCREAMING_SNAKE_CASE", RenameRule::ScreamingSnakeCase),
+        ] {
+            assert_eq!(RenameRule::parse(raw), Some(expected));
+            assert_eq!(expected.as_str(), raw);
+        }
+        assert_eq!(RenameRule::parse("unknown"), None);
+
+        assert_eq!(RenameRule::CamelCase.apply("user_id"), "userId");
+        assert_eq!(RenameRule::CamelCase.apply("OrderCreated"), "orderCreated");
+        assert_eq!(
+            RenameRule::CamelCase.apply("_leading_name_"),
+            "_leadingName_"
+        );
+        assert_eq!(RenameRule::SnakeCase.apply("OrderCreated"), "order_created");
+        assert_eq!(RenameRule::SnakeCase.apply("HTTPResponse"), "http_response");
+        assert_eq!(RenameRule::PascalCase.apply("user_name"), "UserName");
+        assert_eq!(RenameRule::KebabCase.apply("OrderCreated"), "order-created");
+        assert_eq!(RenameRule::KebabCase.apply("user_name"), "user-name");
+        assert_eq!(
+            RenameRule::ScreamingSnakeCase.apply("order_created"),
+            "ORDER_CREATED"
+        );
+        assert_eq!(
+            RenameRule::ScreamingSnakeCase.apply("OrderCreated"),
+            "ORDER_CREATED"
+        );
+        assert_eq!(RenameRule::CamelCase.apply("r#type_id"), "typeId");
     }
 }

@@ -348,6 +348,7 @@ fn indexed_reads_in_order(expr: &Expr, param: &str, reads: &mut Vec<usize>) -> b
         | Expr::CompoundAssign(..)
         | Expr::Cond(..)
         | Expr::Arrow(..)
+        | Expr::Spread(..)
         | Expr::Raw(_) => false,
     }
 }

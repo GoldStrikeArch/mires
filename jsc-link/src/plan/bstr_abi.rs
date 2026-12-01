@@ -990,6 +990,8 @@ fn bstr_semantic_allowed(semantic: Option<BodySemantic>) -> bool {
                 | BodySemantic::PanicImpl
                 | BodySemantic::JsExport
                 | BodySemantic::JsExportOut
+                | BodySemantic::JsMarshalToJs
+                | BodySemantic::JsMarshalFromJs
         )
     ) && !matches!(
         semantic,
