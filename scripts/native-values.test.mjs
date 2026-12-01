@@ -1892,3 +1892,412 @@ test("lazy _flatten_views and _flatten_view_of preserve fast paths until _flatte
   assert.equal(flat2.$b, flat.$b);
   assert.equal(frt.ptr_eq({ $b: flat.$b, $o: 2 }, { $b: rows, $o: 1 }), true);
 });
+
+test("v6 Track 1A: _view_sym per-view tagging keeps plain fast paths live alongside active exotic views", () => {
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = {
+    console, Buffer, Uint8Array, Int8Array, Uint16Array, Int16Array,
+    Uint32Array, Int32Array, Float32Array, Float64Array, BigInt64Array, BigUint64Array,
+    DataView, ArrayBuffer, TextEncoder, TextDecoder,
+  };
+  vm.runInNewContext(shimSrc, ctx);
+  const rt = ctx.__rt;
+
+  // Activate _bv and materialize every exotic view kind in the same realm.
+  rt._bv_enable;
+  const u8 = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const u32 = new Uint32Array([0x11223344, 0x55667788, 0x99aabbcc, 0xddeeff00]);
+  const arr = [10, 20, 30, 40, 50, 60];
+  const rows = [[1, 2], [3, 4], [5, 6]];
+  const obj = { a: 42, b: 99 };
+  const dagPod = [4, ["s", [], [0, "a", 0, 4]]];
+  const dagElem = [1, ["s", [], [0, "a", 0, 1]]];
+  const podArr = [{ a: 1 }, { a: 2 }];
+
+  const evTyped = rt._element_view(u8, 1, 4, 1);
+  const evArrSmall = rt._element_view(arr, 1, 2, 4);
+  const evArrProxy = rt._element_view(arr, 1, 4, 4);
+  const evPlain = rt._element_view(u8, 0, u8.length, 1);
+  const chunkTyped = rt.chunk_slice({ $b: u8, $o: 0, $w: 2 }, 4, 2).$b;
+  const chunkTypedSub = chunkTyped[0];
+  const chunkArr = rt.chunk_slice({ $b: arr, $o: 0, $w: 2 }, 3, 2).$b;
+  const flatView = rt._flatten_view(rows, 2);
+  const fieldView = rt._field_view(obj, "a");
+  const bvTyped = rt._byte_view(u32, 4, "u32", false);
+  const bvProxy = rt._byte_view([1, 2], 4, "u32", false);
+  const signTyped = rt.byte_sign({ $b: u8, $o: 0 }, true).$b;
+  const signArr = rt.byte_sign({ $b: arr, $o: 0 }, true).$b;
+  const scalarTyped = rt._scalar_view({ $b: u8, $o: 0 }, 4, "u32").$b;
+  const scalarDv = rt._scalar_view({ $b: u8, $o: 1 }, 4, "u32").$b;
+  const scalarArr = rt._scalar_view({ $b: arr, $o: 0 }, 2, "u16").$b;
+  const podView = rt.pod_view({ $b: [1, 2], $o: 0 }, (x) => x, (x) => x).$b;
+  const podStride = rt.pod_stride_view(
+    { $b: [1, 2], $o: 0 }, 4, 4, () => new Uint8Array(4), () => 0, () => new Uint8Array(4), () => 0,
+  ).$b;
+  const podByte = rt._pod_byte_view(podArr, 4, dagPod, false);
+  const podUnbyte = rt.pod_unbyte_view({ $b: u8, $o: 0 }, 4, dagPod).$b;
+  const podByteArr = rt.pod_byte_array_view({ $b: podArr, $o: 0 }, 4, dagPod, false).$b;
+  const podByteArrEl = podByteArr[0];
+  const podElem = rt._pod_elem_view(podArr, 1, dagElem);
+  const podUnelem = rt.pod_unelem_view({ $b: arr, $o: 0 }, 1, dagElem).$b;
+  const podElemArr = rt.pod_elem_array_view({ $b: podArr, $o: 0 }, 1, dagElem).$b;
+  const podElemArrEl = podElemArr[0];
+  const prefixNs = rt._bv.prefix_ns({ $b: [obj], $o: 0 }, 4).$b;
+  const rawSplit = rt.alloc(32, 1);
+  rawSplit.$b[24] = 0x80;
+  rt.byte_slice_ref({ $b: rawSplit.$b, $o: 24, $l: 8 }, false);
+  const sp = rt._split_init(rawSplit.$b, rt._blk_get(rawSplit.$b), 8, 8, undefined, 0);
+  assert.ok(sp !== undefined);
+
+  const nonProxyViews = [evTyped, evArrSmall, chunkTypedSub, fieldView, bvTyped, signTyped, scalarTyped, scalarArr, prefixNs, sp.buf];
+  const allViews = [
+    ...nonProxyViews,
+    evArrProxy, chunkTyped, chunkArr, flatView, bvProxy, signArr, scalarDv,
+    podView, podStride, podByte, podUnbyte, podByteArr, podByteArrEl,
+    podElem, podUnelem, podElemArr, podElemArrEl,
+  ];
+  for (const v of allViews) {
+    assert.equal(v[rt._view_sym], 1);
+  }
+  for (const v of nonProxyViews) {
+    // Non-enumerable symbol: invisible to Object.assign and Object.keys
+    const assigned = Object.assign({}, v);
+    assert.equal(assigned[rt._view_sym], undefined);
+  }
+  // Plain buffers and user structs must NEVER carry _view_sym
+  assert.equal(evPlain, u8);
+  for (const plain of [u8, u32, arr, rows, obj, rawSplit.$b]) {
+    assert.equal(plain[rt._view_sym], undefined);
+  }
+
+  // Boxed _element_view must still unwrap accurately in _addr_resolve / addr!
+  const boxedEv = rt.box(evArrProxy);
+  assert.equal(rt.addr(boxedEv, 4), rt.addr({ $b: arr, $o: 1 }, 4));
+  const boxedSub = rt.box(evTyped);
+  assert.equal(rt.addr(boxedSub, 1), rt.addr({ $b: u8, $o: 1 }, 1));
+
+  // slice_from_parts & byte_slice_ref work on both plain buffers AND byte views when _bv is active
+  const plainSlice = rt.slice_from_parts({ $b: u8, $o: 2 }, 4, 1);
+  assert.equal(plainSlice.$b, u8);
+  assert.equal(plainSlice.$o, 2);
+  assert.equal(plainSlice.$l, 4);
+  const signedBvSlice = rt.slice_from_parts({ $b: bvTyped, $o: 0 }, 4, -1);
+  assert.ok(signedBvSlice.$b instanceof Int8Array);
+  assert.equal(signedBvSlice.$b[0], 0x44);
+  const heapByte = rt.alloc(16, 1);
+  assert.equal(rt._blk_get(heapByte.$b).fresh, true);
+  rt.byte_slice_ref({ $b: heapByte.$b, $o: 0, $l: 16 }, false);
+  assert.equal(rt._blk_get(heapByte.$b).fresh, false);
+  // Freed byte_slice_ref still aborts for non-zero len and allows zero len
+  rt.dealloc(heapByte, 16, 1);
+  assert.equal(rt.byte_slice_ref({ $b: heapByte.$b, $o: 0, $l: 0 }, false).$l, 0);
+  assert.throws(() => rt.byte_slice_ref({ $b: heapByte.$b, $o: 0, $l: 4 }, false), /has been freed/);
+
+  // copy_nonoverlapping / copy / compare_bytes / write_bytes / bstr_copy_to / bstr_cmp_ptr on byte-heap Arrays & Uint8Array
+  const hDst = rt.alloc(16, 1);
+  const roSrc = rt.bstr_bytes("Hello, TOML 123!");
+  rt.copy_nonoverlapping(hDst, roSrc, 16);
+  assert.equal(rt._blk_get(hDst.$b).fresh, false);
+  assert.equal(rt.compare_bytes(hDst, roSrc, 16), 0);
+  assert.equal(rt.compare_bytes(roSrc, hDst, 16), 0);
+  assert.equal(rt.bstr_cmp_ptr("Hello, TOML 123!", 0, hDst, 16), 0);
+  assert.ok(rt.bstr_cmp_ptr("Hello, TOML 124!", 0, hDst, 16) > 0);
+  const u8Out = new Uint8Array(16);
+  rt.copy_nonoverlapping({ $b: u8Out, $o: 0 }, hDst, 16);
+  assert.equal(rt.compare_bytes({ $b: u8Out, $o: 0 }, roSrc, 16), 0);
+
+  // bstr_copy_to into fresh byte-heap Array clears fresh flag and writes exact bytes
+  const hStr = rt.alloc(12, 1);
+  assert.equal(rt._blk_get(hStr.$b).fresh, true);
+  rt.bstr_copy_to("serde_yaml!!", 0, hStr, 12);
+  assert.equal(rt._blk_get(hStr.$b).fresh, false);
+  assert.equal(rt.bstr_cmp_ptr("serde_yaml!!", 0, hStr, 12), 0);
+
+  // write_bytes into byte-heap Array & Uint8Array, while still refusing retyped non-scalar blocks
+  rt.write_bytes(hStr, 0x2a, 12);
+  assert.deepEqual(Array.from(hStr.$b.slice(0, 12)), new Array(12).fill(0x2a));
+  const zBlock = rt.alloc_zeroed(16, 4);
+  rt.unscale(zBlock, 4, () => ({ x: 0 }));
+  assert.throws(() => rt.write_bytes(zBlock, 1, 4), /non-scalar/);
+
+  // Scaled matching TypedArray fast path in compare_bytes (Uint16Array, Uint32Array, Int32Array, Float64Array, BigInt64Array)
+  const a16 = new Uint16Array([100, 200, 300, 400]);
+  const b16 = new Uint16Array([100, 200, 301, 400]);
+  assert.equal(rt.compare_bytes({ $b: a16, $o: 0, $s: 2 }, { $b: b16, $o: 0, $s: 2 }, 4), 0);
+  assert.ok(rt.compare_bytes({ $b: a16, $o: 0, $s: 2 }, { $b: b16, $o: 0, $s: 2 }, 8) < 0);
+  assert.ok(rt.compare_bytes({ $b: b16, $o: 4, $s: 2 }, { $b: a16, $o: 4, $s: 2 }, 4) > 0);
+  const a32 = new Int32Array([-10, 0, 10]);
+  const b32 = new Int32Array([-10, 0, 5]);
+  assert.ok(rt.compare_bytes({ $b: a32, $o: 0, $s: 4 }, { $b: b32, $o: 0, $s: 4 }, 12) > 0);
+  const a64 = new BigInt64Array([BigInt(-5), BigInt(10)]);
+  const b64 = new BigInt64Array([BigInt(-5), BigInt(20)]);
+  assert.ok(rt.compare_bytes({ $b: a64, $o: 0, $s: 8 }, { $b: b64, $o: 0, $s: 8 }, 16) < 0);
+  // Unaligned byte offset/count still aborts cleanly via slow path
+  assert.throws(() => rt.compare_bytes({ $b: a16, $o: 1, $s: 2 }, { $b: b16, $o: 1, $s: 2 }, 2), /compare_bytes/);
+
+  // Exotic views still route to slow path accurately (e.g. copy through byte_view / _element_view / _flatten_view)
+  const wSrc = new Uint32Array([0x04030201]);
+  const wBv = rt.scale_scalar({ $b: wSrc, $o: 0 }, 4, "u32");
+  const dstBytes = new Uint8Array(4);
+  rt.copy_nonoverlapping({ $b: dstBytes, $o: 0 }, wBv, 4);
+  assert.deepEqual(Array.from(dstBytes), [1, 2, 3, 4]);
+  assert.equal(rt.compare_bytes({ $b: dstBytes, $o: 0 }, wBv, 4), 0);
+
+  rt.dealloc(hDst, 16, 1);
+  rt.dealloc(hStr, 12, 1);
+  rt.dealloc(rawSplit, 32, 1);
+});
+
+test("v6 Track 1A: _bstr_is_ascii Buffer.byteLength, bstr_bytes promotion/_bsub_prop reset, bstr_bytes_const, and bstr_sub*", () => {
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const jobs = [];
+  const ctxWithBuf = {
+    console, Buffer, Uint8Array, queueMicrotask: (fn) => jobs.push(fn),
+  };
+  vm.runInNewContext(shimSrc, ctxWithBuf);
+  const r = ctxWithBuf.__rt;
+
+  const ctxNoBuf = { console, Uint8Array };
+  vm.runInNewContext(shimSrc, ctxNoBuf);
+  const rNoBuf = ctxNoBuf.__rt;
+
+  // 1. _bstr_is_ascii & _bstr_is_ascii_range agree with & without Buffer on long strings, lone surrogates, astral chars
+  const asciiCases = [
+    ["a".repeat(129), true],
+    ["\x00".repeat(256), true],
+    ["\x7f".repeat(256), true],
+    ["\x80" + "a".repeat(200), false],
+    ["a".repeat(100) + "\x80" + "a".repeat(100), false],
+    ["a".repeat(200) + "\x80", false],
+    ["a".repeat(200) + "\ud800", false],
+    ["\udc00" + "a".repeat(200), false],
+    ["a".repeat(100) + "\udc00\ud800" + "a".repeat(100), false],
+    ["a".repeat(200) + "😀", false],
+    ["a".repeat(200) + "\u07ff", false],
+    ["a".repeat(200) + "\uffff", false],
+  ];
+  for (const [str, expected] of asciiCases) {
+    assert.equal(r._bstr_is_ascii(str), expected);
+    assert.equal(rNoBuf._bstr_is_ascii(str), expected);
+    assert.equal(r._bstr_is_ascii_range(str, 0, str.length), expected);
+    assert.equal(rNoBuf._bstr_is_ascii_range(str, 0, str.length), expected);
+  }
+  const mixedRange = "é" + "a".repeat(200) + "é";
+  assert.equal(r._bstr_is_ascii_range(mixedRange, 1, 200), true);
+  assert.equal(r._bstr_is_ascii_range(mixedRange, 0, 201), false);
+  assert.equal(r._bstr_is_ascii_range(mixedRange, 1, 201), false);
+
+  // 2. bstr_bytes promotion into long ring + _bsub_prop reset on microtask clear
+  assert.equal(r._bsub_prop, null);
+  let doc = "";
+  for (let i = 0; i < 300; i++) doc += String.fromCharCode(48 + (i % 70));
+  const docRec = r.bstr_bytes(doc);
+  assert.notEqual(r._bsub_prop, null);
+  // Evict doc from the 4-slot _bsub_* ring with 4 long subslices, then hit memo.map -> promotes back into ring
+  const l1 = r.bstr_sub_from(doc, 10, () => { throw new Error("fail"); });
+  const l2 = r.bstr_sub_from(doc, 20, () => { throw new Error("fail"); });
+  const l3 = r.bstr_sub_from(doc, 30, () => { throw new Error("fail"); });
+  const l4 = r.bstr_sub_from(doc, 40, () => { throw new Error("fail"); });
+  assert.equal(r.bstr_bytes(l1).$b, docRec.$b);
+  assert.equal(r.bstr_bytes(l4).$b, docRec.$b);
+  // Calling bstr_bytes(doc) hits memo.map and promotes doc into _bsub_*
+  assert.equal(r.bstr_bytes(doc), docRec);
+  assert.equal(l2.length, 280);
+  assert.equal(l3.length, 270);
+  // Flush microtask: clears rings + memo.map AND resets _bsub_prop back to null!
+  while (jobs.length > 0) jobs.shift()();
+  assert.equal(r._bsub_prop, null);
+  // Short-string-only cache also resets _bsub_prop and ring indices cleanly
+  r.bstr_bytes("tok-a");
+  assert.notEqual(r._bsub_prop, null);
+  while (jobs.length > 0) jobs.shift()();
+  assert.equal(r._bsub_prop, null);
+  const tokB = r.bstr_bytes("tok-b");
+  assert.equal(r.bstr_bytes("tok-b"), tokB);
+  const subTok = r.bstr_sub("tok-b", 1, 4, () => { throw new Error("fail"); });
+  assert.equal(subTok, "ok-");
+  assert.equal(r.bstr_bytes(subTok).$b, tokB.$b);
+  assert.equal(r.bstr_bytes(subTok).$o, 1);
+
+  // 3. bstr_sub* fast paths (start === 0, end === len, full range) & fail callback dispatch
+  assert.equal(r.bstr_sub_from("hello", 0, () => "bad"), "hello");
+  assert.equal(r.bstr_sub_to("hello", 5, () => "bad"), "hello");
+  assert.equal(r.bstr_sub("hello", 0, 5, () => "bad"), "hello");
+  assert.equal(r.bstr_sub("hello", 1, 4, () => "bad"), "ell");
+  assert.equal(r.bstr_sub_from("hello", 2, () => "bad"), "llo");
+  assert.equal(r.bstr_sub_to("hello", 3, () => "bad"), "hel");
+  // UTF-8 continuation byte boundary failure invokes fail callback with or without loc
+  const utf8Hi = r.bstr_in("é!"); // 0xc3 0xa9 0x21
+  assert.equal(r.bstr_sub(utf8Hi, 0, 1, () => "err-thunk"), "err-thunk");
+  assert.deepEqual(
+    r.bstr_sub(utf8Hi, 0, 1, (s, a, b, loc) => [s, a, b, loc], "L1"),
+    [utf8Hi, 0, 1, "L1"],
+  );
+  assert.deepEqual(
+    r.bstr_sub_from(utf8Hi, 1, (s, a, b, loc) => [s, a, b, loc], "L2"),
+    [utf8Hi, 1, 3, "L2"],
+  );
+  assert.deepEqual(
+    r.bstr_sub_to(utf8Hi, 1, (s, a, b, loc) => [s, a, b, loc], "L3"),
+    [utf8Hi, 0, 1, "L3"],
+  );
+
+  // 4. bstr_bytes_const caches read-only static views and detaches safely via detach_str_memo
+  const c0 = r.bstr_bytes_const("");
+  assert.equal(c0.$l, 0);
+  const c1 = r.bstr_bytes_const("static-key");
+  assert.equal(r.bstr_bytes_const("static-key"), c1);
+  const cLong = "k".repeat(120);
+  const c2 = r.bstr_bytes_const(cLong);
+  assert.equal(r.bstr_bytes_const(cLong), c2);
+  assert.equal(c2.$b[0], 107);
+  const det = r.detach_str_memo(c1);
+  assert.notEqual(det.$b, c1.$b);
+  det.$b[0] = 0x58;
+  assert.equal(c1.$b[0], 0x73);
+});
+
+test("v6 Track 1A: addr_diff matches (addr(a,1) - addr(b,1)) >>> 0 across all pointer shapes without minting", () => {
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = {
+    console, Uint8Array, Int8Array, Uint16Array, Uint32Array, Int32Array, Float64Array, DataView, ArrayBuffer,
+  };
+  vm.runInNewContext(shimSrc, ctx);
+  const rt = ctx.__rt;
+  rt._bv_enable;
+
+  // Same-buffer plain Uint8Array and Array must NOT mint synthetic addresses in _addrs
+  const u8 = new Uint8Array(64);
+  const arr = new Array(32).fill(0);
+  const u32 = new Uint32Array(16);
+  const heap = rt.alloc(32, 1);
+  assert.equal(rt.addr_diff({ $b: u8, $o: 40 }, { $b: u8, $o: 10 }), 30);
+  assert.equal(rt.addr_diff({ $b: u8, $o: 10 }, { $b: u8, $o: 40 }), (-30) >>> 0);
+  assert.equal(rt._addrs.has(u8), false, "addr_diff must not mint _addrs for plain Uint8Array");
+  assert.equal(rt.addr_diff({ $b: arr, $o: 12 }, { $b: arr, $o: 3 }), 9);
+  assert.equal(rt._addrs.has(arr), false, "addr_diff must not mint _addrs for plain Array");
+  assert.equal(rt.addr_diff({ $b: heap.$b, $o: 20 }, { $b: heap.$b, $o: 5 }), 15);
+  assert.equal(rt._addrs.has(heap.$b), false, "addr_diff must not mint _addrs for byte-heap Array");
+  assert.equal(rt.addr_diff({ $b: u32, $o: 16, $s: 4 }, { $b: u32, $o: 4, $s: 4 }), 12);
+  assert.equal(rt._addrs.has(u32), false, "addr_diff must not mint _addrs for same-scale TypedArray");
+
+  // Exhaustive equivalence check against ((addr(a, 1) >>> 0) - (addr(b, 1) >>> 0)) >>> 0
+  const evSub = rt._element_view(u8, 4, 16, 1);
+  const evArr = rt._element_view(arr, 2, 8, 4);
+  const boxedEv = rt.box(evArr);
+  const dang = rt._dangling(8);
+  const bv = rt.scale_scalar({ $b: u32, $o: 0 }, 4, "u32");
+  const rows = [[1, 2], [3, 4]];
+  const flat = rt._flatten_view(rows, 2);
+  const obj = { first: 1, second: 2 };
+  const pref = rt.prefix({ $b: [obj], $o: 0 }, "first", 8);
+
+  const pairs = [
+    [{ $b: u8, $o: 25 }, { $b: u8, $o: 7 }],
+    [{ $b: u8, $o: 0 }, { $b: u8, $o: 5 }],
+    [{ $b: u8, $o: -3 }, { $b: u8, $o: 2 }],
+    [{ $b: arr, $o: 9 }, { $b: arr, $o: 1 }],
+    [{ $b: heap.$b, $o: 16 }, { $b: heap.$b, $o: 4 }],
+    [{ $b: u32, $o: 12, $s: 4 }, { $b: u32, $o: 4, $s: 4 }],
+    [{ $b: u8, $o: 8, $es: 4 }, { $b: u8, $o: 2, $es: 4 }],
+    [{ $b: u8, $o: 8, $w: 4 }, { $b: u8, $o: 0 }],
+    [{ $b: evSub, $o: 6 }, { $b: u8, $o: 4 }],
+    [{ $b: evArr, $o: 3 }, { $b: evArr, $o: 1 }],
+    [boxedEv, { $b: arr, $o: 2 }],
+    [{ $b: dang.$b, $o: 10 }, dang],
+    [{ $b: bv.$b, $o: 8 }, { $b: bv.$b, $o: 2 }],
+    [{ $b: flat, $o: 3 }, { $b: flat, $o: 1 }],
+    [pref, { $b: [obj], $o: 0 }],
+    [1024, 512],
+    [null, null],
+    [undefined, undefined],
+    [{ $b: u8, $o: 1 }, { $b: arr, $o: 1 }],
+  ];
+  for (const [a, b] of pairs) {
+    const got = rt.addr_diff(a, b);
+    const exp = (((rt.addr(a, 1) >>> 0) - (rt.addr(b, 1) >>> 0)) >>> 0);
+    assert.equal(got, exp);
+  }
+  rt.dealloc(heap, 32, 1);
+});
+
+test("v6 Track 1A: fmt_float_fixed non-BigInt fast path matches exact round-half-to-even and slice_sort reuses scratch refs", () => {
+  const shimSrc = readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8");
+  const ctx = {
+    console, Uint8Array, Uint32Array, Int32Array, Float64Array, DataView, ArrayBuffer,
+  };
+  vm.runInNewContext(shimSrc, ctx);
+  const rt = ctx.__rt;
+
+  // 1. fmt_float_fixed ties, boundary values, near-ties, signPlus, -0, non-finite
+  const exactCases = [
+    [NaN, 2, false, "NaN"],
+    [Infinity, 2, false, "inf"],
+    [Infinity, 2, true, "+inf"],
+    [-Infinity, 2, false, "-inf"],
+    [0, 0, false, "0"],
+    [-0, 0, false, "-0"],
+    [-0, 2, false, "-0.00"],
+    [0, 2, true, "+0.00"],
+    [0.5, 0, false, "0"],
+    [1.5, 0, false, "2"],
+    [2.5, 0, false, "2"],
+    [3.5, 0, false, "4"],
+    [1.25, 1, false, "1.2"],
+    [1.75, 1, false, "1.8"],
+    [0.005, 2, false, "0.01"], // binary64(0.005) > 0.005
+    [9.9995, 3, false, "9.999"], // binary64(9.9995) = 9.99949999999999938... < 9.9995
+    [9.9996, 3, false, "10.000"],
+    [3.14159, 2, false, "3.14"],
+    [3.14159, 2, true, "+3.14"],
+    [-12345.6789, 3, false, "-12345.679"],
+    // High-magnitude exact halfway tie at prec=6 where scaled > 2^53 (must fall back to BigInt -> round half to even)
+    [(2 ** 45 + 1) * 2 ** -7, 6, false, "274877906944.007812"],
+    [(2 ** 45 + 3) * 2 ** -7, 6, false, "274877906944.023438"],
+  ];
+  for (const [val, prec, sp, exp] of exactCases) {
+    assert.equal(rt.fmt_float_fixed(val, prec, sp), exp, `fmt_float_fixed(${val}, ${prec}, ${sp})`);
+  }
+
+  // 2. slice_sort (!isIndirect) with Int32Array + 2 scratch refs: TypedArray, plain Array, stability, off>0, panic safety, re-entrancy
+  const u32 = new Uint32Array([99, 5, 1, 8, 3, 2, 7, 4, 6, 0, 11, 10, 15, 12, 14, 13, 19, 16, 18, 17, 77]);
+  const cmpU32 = (_fn, a, b) => a.$b[a.$o] < b.$b[b.$o];
+  rt.slice_sort(u32, 1, 19, null, cmpU32, false);
+  assert.equal(u32[0], 99);
+  assert.equal(u32[20], 77);
+  assert.deepEqual(Array.from(u32.slice(1, 20)), [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+
+  // Stability on plain Array with !isIndirect (e.g. packed tuples / direct values)
+  const items = [];
+  for (let i = 0; i < 40; i++) items.push({ key: i % 5, id: i });
+  rt.slice_sort(items, 0, items.length, null, (_fn, a, b) => a.$b[a.$o].key < b.$b[b.$o].key, false);
+  for (let i = 1; i < items.length; i++) {
+    assert.ok(
+      items[i - 1].key < items[i].key ||
+        (items[i - 1].key === items[i].key && items[i - 1].id < items[i].id),
+      "slice_sort (!isIndirect) must preserve stability",
+    );
+  }
+
+  // Panic safety: throwing comparator leaves buf completely untouched
+  const orig = new Uint32Array([9, 3, 7, 1, 5, 2, 8, 4, 6, 0, 11, 10, 15, 12, 14, 13, 19, 16, 18, 17]);
+  const snap = orig.slice();
+  let calls = 0;
+  assert.throws(() => {
+    rt.slice_sort(orig, 0, orig.length, null, (_fn, a, b) => {
+      if (++calls === 25) throw new Error("boom");
+      return a.$b[a.$o] < b.$b[b.$o];
+    }, false);
+  }, /boom/);
+  assert.deepEqual(Array.from(orig), Array.from(snap));
+
+  // Re-entrancy: nested slice_sort inside comparator must not clobber outer scratch refs
+  const outer = new Uint32Array([4, 2, 5, 1, 3]);
+  const inner = new Uint32Array([30, 10, 20]);
+  rt.slice_sort(outer, 0, outer.length, null, (_fn, a, b) => {
+    rt.slice_sort(inner, 0, inner.length, null, cmpU32, false);
+    return a.$b[a.$o] < b.$b[b.$o];
+  }, false);
+  assert.deepEqual(Array.from(outer), [1, 2, 3, 4, 5]);
+  assert.deepEqual(Array.from(inner), [10, 20, 30]);
+});

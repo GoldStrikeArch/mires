@@ -541,6 +541,9 @@ impl ShimElisionFlags {
         if elide_blocks || !has("_split_init") {
             null_flags.insert("_split_of");
         }
+        if !has("bstr_bytes") {
+            null_flags.insert("_bsub_prop");
+        }
 
         Self {
             elide_rc,
@@ -2751,6 +2754,62 @@ export { demo as demo, a as a, b as b, };
             .status()
             .expect("spawn node");
         assert!(status.success(), "pruned inline prelude failed in node");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v6_track_1a_addr_diff_bstr_bytes_const_and_bsub_prop_pruning() {
+        let dir = temp_dir("v6_track_1a");
+        // 1. Minified `bstr_sub` without `bstr_bytes` must prune `_bsub_prop`.
+        let sub_only = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&["bstr_sub", "bstr_sub_from"]),
+            RuntimeFormat::EsmModule,
+            true,
+        )
+        .expect("emit minified bstr_sub shim");
+        assert!(
+            !sub_only.names.iter().any(|n| n == "_bsub_prop"),
+            "expected `_bsub_prop` to be pruned when `bstr_bytes` is absent: {:?}",
+            sub_only.names
+        );
+
+        // 2. `addr_diff` and `bstr_bytes_const` minify and execute cleanly in Node.
+        let emitted = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&["addr_diff", "bstr_bytes_const", "detach_str_memo"]),
+            RuntimeFormat::InlinePrelude,
+            true,
+        )
+        .expect("emit minified v6 helpers");
+        assert!(
+            !emitted.names.iter().any(|n| n == "_bstr_memo"),
+            "`bstr_bytes_const` must not pull `_bstr_memo`: {:?}",
+            emitted.names
+        );
+        let check_path = dir.join("check.mjs");
+        fs::write(
+            &check_path,
+            format!(
+                "{}\n\
+                 const buf = new Uint8Array(16);\n\
+                 if (__rt.addr_diff({{ $b: buf, $o: 12 }}, {{ $b: buf, $o: 3 }}) !== 9) throw new Error('addr_diff failed');\n\
+                 const c = __rt.bstr_bytes_const('hello');\n\
+                 if (c.$l !== 5 || c.$b[0] !== 104) throw new Error('bstr_bytes_const failed');\n\
+                 const det = __rt.detach_str_memo(c);\n\
+                 if (det.$b === c.$b) throw new Error('detach_str_memo failed');\n",
+                emitted.source,
+            ),
+        )
+        .expect("write check.mjs");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(
+            status.success(),
+            "v6 track 1a inline prelude failed in node"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
