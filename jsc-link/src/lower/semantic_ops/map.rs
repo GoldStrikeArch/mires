@@ -648,6 +648,14 @@ pub(super) fn btree_map_clear(
     _refs: &mut BTreeSet<JsName>,
 ) -> Result<Vec<Stmt>, SemanticDecline> {
     map_kv(cx)?;
+    // On drop, `map_kv` has already proven `V` has no user-defined `Drop`, and the host GC
+    // reclaims the unreachable `Map` without needing an O(N) `clear()` walk.
+    if matches!(
+        cx.semantic,
+        BodySemantic::DropGlue(_) | BodySemantic::Standard(StandardOperation::BTreeMapDrop)
+    ) {
+        return Ok(vec![jsast::ret_void()]);
+    }
     Ok(vec![
         jsast::expr_stmt(jsast::method_call(receiver(), "clear", vec![])),
         jsast::ret_void(),
@@ -713,9 +721,25 @@ pub(super) fn btree_map_insert(
     let (none_idx, some_idx, some_field) =
         option_layout(cx, ExpectedOptionPayload::Value(v_desc.id))?;
     let key = emit_key_expr(&owned_key_lowering(cx, k_desc)?, helpers);
+    let unused_result_cond = jsast::binary(
+        BinOp::Gt,
+        jsast::member(jsast::id("arguments"), "length"),
+        jsast::num(3),
+    );
     if v_desc.js.is_indirect {
         Ok(vec![
             jsast::const_("$nmk", key),
+            jsast::if_(
+                unused_result_cond,
+                vec![
+                    jsast::expr_stmt(jsast::method_call(
+                        receiver(),
+                        "set",
+                        vec![jsast::id("$nmk"), jsast::id("$native2")],
+                    )),
+                    jsast::ret_void(),
+                ],
+            ),
             jsast::const_(
                 "$nmp",
                 jsast::method_call(receiver(), "get", vec![jsast::id("$nmk")]),
@@ -734,6 +758,17 @@ pub(super) fn btree_map_insert(
     } else {
         Ok(vec![
             jsast::const_("$nmk", key),
+            jsast::if_(
+                unused_result_cond,
+                vec![
+                    jsast::expr_stmt(jsast::method_call(
+                        receiver(),
+                        "set",
+                        vec![jsast::id("$nmk"), jsast::array(vec![jsast::id("$native2")])],
+                    )),
+                    jsast::ret_void(),
+                ],
+            ),
             jsast::const_(
                 "$nmp",
                 jsast::method_call(receiver(), "get", vec![jsast::id("$nmk")]),
@@ -774,8 +809,24 @@ pub(super) fn btree_map_remove(
     } else {
         jsast::index(jsast::id("$nmp"), jsast::num(0))
     };
+    let unused_result_cond = jsast::binary(
+        BinOp::Gt,
+        jsast::member(jsast::id("arguments"), "length"),
+        jsast::num(2),
+    );
     Ok(vec![
         jsast::const_("$nmk", key),
+        jsast::if_(
+            unused_result_cond,
+            vec![
+                jsast::expr_stmt(jsast::method_call(
+                    receiver(),
+                    "delete",
+                    vec![jsast::id("$nmk")],
+                )),
+                jsast::ret_void(),
+            ],
+        ),
         jsast::const_(
             "$nmp",
             jsast::method_call(receiver(), "get", vec![jsast::id("$nmk")]),
@@ -791,4 +842,321 @@ pub(super) fn btree_map_remove(
         )),
         jsast::ret(some_expr(cx, some_idx, some_field, payload)?),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::semantic::{AbiSignature, DefinitionId, Signature};
+    use crate::jir::types::{
+        FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeMeta, VariantDescriptor,
+    };
+
+    fn mk_desc(id: u128, kind: TypeKind, size: u64, is_indirect: bool) -> TypeDescriptor {
+        let tid = TypeId(id);
+        let int = match kind {
+            TypeKind::Integer { signed, bits } => Some(IntFacts {
+                signed,
+                bits,
+                repr: if bits > 32 {
+                    IntRepr::BigInt
+                } else {
+                    IntRepr::Number
+                },
+            }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(size),
+                align: Some(size.max(1)),
+                sized: true,
+                zst: size == 0,
+                ..LayoutFacts::default()
+            },
+            js: JsFacts {
+                int,
+                is_indirect,
+                needs_clone: is_indirect,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                is_primitive_enum: false,
+                unsized_tail: None,
+                byte_element: false,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+            meta: TypeMeta::default(),
+        }
+    }
+
+    fn build_map_fixture(indirect_val: bool) -> (Interns, TypeId, TypeId, TypeId, TypeId, TypeId) {
+        let mut interns = Interns::new();
+        let none_name = interns.intern_str("None");
+        let some_name = interns.intern_str("Some");
+        let f0 = interns.intern_str("_0");
+        let fx = interns.intern_str("x");
+
+        let unit = TypeId(1);
+        let u32_ty = TypeId(2);
+        let val_ty = TypeId(3);
+        let map_ty = TypeId(4);
+        let mut_map_ref = TypeId(5);
+        let opt_val = TypeId(6);
+        let _key_ref = TypeId(7);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            false,
+        ));
+        if indirect_val {
+            interns.types.insert(mk_desc(
+                3,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 2,
+                        local_hash: 11,
+                    },
+                    form: NominalForm::Struct,
+                    args: Vec::new(),
+                    variants: vec![VariantDescriptor {
+                        name: fx,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(fx),
+                            ty: u32_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                4,
+                true,
+            ));
+        } else {
+            interns.types.insert(mk_desc(
+                3,
+                TypeKind::Integer {
+                    signed: false,
+                    bits: 32,
+                },
+                4,
+                false,
+            ));
+        }
+        let mut map_desc = mk_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                form: NominalForm::Struct,
+                args: vec![u32_ty, val_ty],
+                variants: Vec::new(),
+                niche: None,
+            },
+            24,
+            true,
+        );
+        map_desc.meta.candidate = RepresentationCandidate::BTreeMap;
+        map_desc.meta.allocator = AllocatorIdentity::Global;
+        interns.types.insert(map_desc);
+
+        let mut mut_ref = mk_desc(
+            5,
+            TypeKind::Reference {
+                pointee: map_ty,
+                mutable: true,
+            },
+            4,
+            false,
+        );
+        mut_ref.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+        interns.types.insert(mut_ref);
+
+        let mut opt_desc = mk_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 77,
+                },
+                form: NominalForm::Enum,
+                args: vec![val_ty],
+                variants: vec![
+                    VariantDescriptor {
+                        name: none_name,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: some_name,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Name(f0),
+                            ty: val_ty,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            8,
+            true,
+        );
+        opt_desc.js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+        interns.types.insert(opt_desc);
+
+        let mut kref = mk_desc(
+            7,
+            TypeKind::Reference {
+                pointee: u32_ty,
+                mutable: false,
+            },
+            4,
+            false,
+        );
+        kref.js.pointer_form = Some(crate::jir::types::PointerForm::Slot);
+        interns.types.insert(kref);
+
+        (interns, unit, u32_ty, val_ty, mut_map_ref, opt_val)
+    }
+
+    fn render_stmts(stmts: Vec<Stmt>) -> String {
+        jsast::stmt_to_string(&jsast::function("f", vec![], stmts))
+    }
+
+    #[test]
+    fn btree_map_clear_elides_map_clear_on_drop_only() {
+        let (interns, unit, _, _, mut_map_ref, _) = build_map_fixture(false);
+        let sig = Signature {
+            arguments: vec![mut_map_ref],
+            result: unit,
+            abi: AbiSignature::default(),
+        };
+        for (semantic, expect_clear) in [
+            (BodySemantic::Standard(StandardOperation::BTreeMapClear), true),
+            (BodySemantic::Standard(StandardOperation::BTreeMapDrop), false),
+            (BodySemantic::DropGlue(TypeId(4)), false),
+        ] {
+            let cx = LowerCx {
+                semantic,
+                sig: &sig,
+                table: &interns.types,
+                interns: &interns,
+                element_glue: None,
+                native_string_enabled: false,
+                native_vec_enabled: false,
+                fat_str: false,
+            };
+            let mut helpers = BTreeSet::new();
+            let mut refs = BTreeSet::new();
+            let js = render_stmts(
+                btree_map_clear(&cx, Some(Carrier::NativeMap), &mut helpers, &mut refs)
+                    .expect("lower btree_map_clear"),
+            );
+            assert_eq!(
+                js.contains(".clear()"),
+                expect_clear,
+                "unexpected clear emission for {semantic:?}:\n{js}"
+            );
+        }
+    }
+
+    #[test]
+    fn btree_map_insert_and_remove_emit_unused_result_fast_paths() {
+        for indirect_val in [false, true] {
+            let (interns, _, u32_ty, val_ty, mut_map_ref, opt_val) =
+                build_map_fixture(indirect_val);
+            let insert_sig = Signature {
+                arguments: vec![mut_map_ref, u32_ty, val_ty],
+                result: opt_val,
+                abi: AbiSignature::default(),
+            };
+            let insert_cx = LowerCx {
+                semantic: BodySemantic::Standard(StandardOperation::BTreeMapInsert),
+                sig: &insert_sig,
+                table: &interns.types,
+                interns: &interns,
+                element_glue: None,
+                native_string_enabled: false,
+                native_vec_enabled: false,
+                fat_str: false,
+            };
+            let mut helpers = BTreeSet::new();
+            let mut refs = BTreeSet::new();
+            let insert_js = render_stmts(
+                btree_map_insert(&insert_cx, Some(Carrier::NativeMap), &mut helpers, &mut refs)
+                    .expect("lower btree_map_insert"),
+            );
+            assert!(
+                insert_js.contains("arguments.length > 3"),
+                "expected unused-result insert guard (indirect={indirect_val}):\n{insert_js}"
+            );
+            let guard_pos = insert_js.find("arguments.length > 3").unwrap();
+            let get_pos = insert_js.find(".get($nmk)").unwrap();
+            assert!(
+                guard_pos < get_pos,
+                "unused-result guard must precede map.get($nmk):\n{insert_js}"
+            );
+
+            let remove_sig = Signature {
+                arguments: vec![mut_map_ref, TypeId(7)],
+                result: opt_val,
+                abi: AbiSignature::default(),
+            };
+            let remove_cx = LowerCx {
+                semantic: BodySemantic::Standard(StandardOperation::BTreeMapRemove),
+                sig: &remove_sig,
+                table: &interns.types,
+                interns: &interns,
+                element_glue: None,
+                native_string_enabled: false,
+                native_vec_enabled: false,
+                fat_str: false,
+            };
+            let remove_js = render_stmts(
+                btree_map_remove(&remove_cx, Some(Carrier::NativeMap), &mut helpers, &mut refs)
+                    .expect("lower btree_map_remove"),
+            );
+            assert!(
+                remove_js.contains("arguments.length > 2"),
+                "expected unused-result remove guard:\n{remove_js}"
+            );
+            let del_pos = remove_js
+                .find(".delete($nmk)")
+                .or_else(|| remove_js.find("[\"delete\"]($nmk)"))
+                .unwrap_or_else(|| panic!("expected delete call in:\n{remove_js}"));
+            let rget_pos = remove_js
+                .find(".get($nmk)")
+                .unwrap_or_else(|| panic!("expected get call in:\n{remove_js}"));
+            assert!(
+                del_pos < rget_pos,
+                "unused-result delete fast path must precede map.get($nmk):\n{remove_js}"
+            );
+        }
+    }
 }

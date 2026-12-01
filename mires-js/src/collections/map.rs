@@ -18,25 +18,34 @@ struct MapEntry<V> {
 
 /// Takes and drops every stored value in `vals`, using a drop guard so remaining entries are still
 /// dropped if a destructor unwinds.
+///
+/// Uses an explicit index instead of `slice::split_first` to avoid allocating a fresh fat-slice
+/// descriptor on every iteration, and forgets the guard on the normal non-unwinding path.
 fn drop_entry_slice<V>(vals: &[&MapEntry<V>]) {
     struct DropGuard<'a, V> {
-        remaining: &'a [&'a MapEntry<V>],
+        vals: &'a [&'a MapEntry<V>],
+        index: usize,
     }
 
     impl<V> Drop for DropGuard<'_, V> {
         fn drop(&mut self) {
-            while let Some((&entry, rest)) = self.remaining.split_first() {
-                self.remaining = rest;
-                drop(entry.value.take());
+            let len = self.vals.len();
+            while self.index < len {
+                let i = self.index;
+                self.index = i + 1;
+                drop(self.vals[i].value.take());
             }
         }
     }
 
-    let mut guard = DropGuard { remaining: vals };
-    while let Some((&entry, rest)) = guard.remaining.split_first() {
-        guard.remaining = rest;
-        drop(entry.value.take());
+    let mut guard = DropGuard { vals, index: 0 };
+    let len = vals.len();
+    while guard.index < len {
+        let i = guard.index;
+        guard.index = i + 1;
+        drop(guard.vals[i].value.take());
     }
+    core::mem::forget(guard);
 }
 
 /// A hash map that is a host `Map`.
@@ -56,9 +65,23 @@ pub struct HashMap<K, V> {
 }
 
 impl<K, V> HashMap<K, V> {
-    /// Takes and drops every stored `V` value (when `V` needs drop) and optionally clears the
-    /// underlying host `Map`.
-    fn drop_entries(&mut self, clear_map: bool) {
+    /// Takes and drops every stored `V` value (when `V` needs drop) without clearing the map.
+    fn drop_values_only(&mut self) {
+        if core::mem::needs_drop::<V>() && raw::map_len(self.raw) != 0 {
+            #[allow(
+                unsafe_code,
+                reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
+            )]
+            // SAFETY: Every value in `self.raw` is a `MapEntry<V>`, and `&mut self` guarantees
+            // exclusive access with no other live references to entries.
+            let vals = unsafe { raw::map_values::<MapEntry<V>>(self.raw) };
+            drop_entry_slice(vals);
+        }
+    }
+
+    /// Takes and drops every stored `V` value (when `V` needs drop) and clears the underlying
+    /// host `Map`, using a drop guard so the map is still cleared if a destructor unwinds.
+    fn clear_entries(&mut self) {
         if core::mem::needs_drop::<V>() {
             if raw::map_len(self.raw) == 0 {
                 return;
@@ -66,21 +89,15 @@ impl<K, V> HashMap<K, V> {
 
             struct ClearGuard {
                 raw: RawMap,
-                clear_map: bool,
             }
 
             impl Drop for ClearGuard {
                 fn drop(&mut self) {
-                    if self.clear_map {
-                        raw::map_clear(self.raw);
-                    }
+                    raw::map_clear(self.raw);
                 }
             }
 
-            let _clear = ClearGuard {
-                raw: self.raw,
-                clear_map,
-            };
+            let _clear = ClearGuard { raw: self.raw };
             #[allow(
                 unsafe_code,
                 reason = "calls host JS Map FFI seam; invariants documented in SAFETY comment below"
@@ -91,7 +108,7 @@ impl<K, V> HashMap<K, V> {
             // no longer live.
             let vals = unsafe { raw::map_values::<MapEntry<V>>(self.raw) };
             drop_entry_slice(vals);
-        } else if clear_map {
+        } else {
             raw::map_clear(self.raw);
         }
     }
@@ -99,7 +116,7 @@ impl<K, V> HashMap<K, V> {
 
 impl<K, V> Drop for HashMap<K, V> {
     fn drop(&mut self) {
-        self.drop_entries(false);
+        self.drop_values_only();
     }
 }
 
@@ -127,7 +144,7 @@ impl<K: MapKey, V> HashMap<K, V> {
 
     /// Removes every entry, dropping all stored values.
     pub fn clear(&mut self) {
-        self.drop_entries(true);
+        self.clear_entries();
     }
 
     /// Inserts a value, returning the one the key held before.
@@ -285,9 +302,10 @@ impl<'a, K: MapKey, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K::Class, &'a V);
 
     fn next(&mut self) -> Option<(&'a K::Class, &'a V)> {
-        while self.index < self.keys.len() {
+        let len = self.keys.len().min(self.vals.len());
+        while self.index < len {
             let i = self.index;
-            self.index += 1;
+            self.index = i + 1;
             #[allow(
                 unsafe_code,
                 reason = "reads MapEntry Cell under shared &HashMap borrow held by Iter"
@@ -378,6 +396,54 @@ mod tests {
         assert_eq!(*log.borrow(), alloc::vec![1, 2, 3]);
         // Entries are now empty, so a second pass is a no-op (no double-drop).
         drop_entry_slice(&[&e0, &e1, &e2]);
+        assert_eq!(*log.borrow(), alloc::vec![1, 2, 3]);
+        // Empty slice is a no-op.
+        drop_entry_slice::<Track<'_>>(&[]);
+    }
+
+    #[test]
+    fn drop_entry_slice_unwinds_and_still_drops_remaining_entries() {
+        struct MaybePanic<'a> {
+            id: u32,
+            panic_on_drop: bool,
+            log: &'a RefCell<Vec<u32>>,
+        }
+
+        impl Drop for MaybePanic<'_> {
+            fn drop(&mut self) {
+                self.log.borrow_mut().push(self.id);
+                if self.panic_on_drop {
+                    panic!("drop boom");
+                }
+            }
+        }
+
+        let log = RefCell::new(Vec::new());
+        let e0 = MapEntry {
+            value: Cell::new(Some(MaybePanic {
+                id: 1,
+                panic_on_drop: false,
+                log: &log,
+            })),
+        };
+        let e1 = MapEntry {
+            value: Cell::new(Some(MaybePanic {
+                id: 2,
+                panic_on_drop: true,
+                log: &log,
+            })),
+        };
+        let e2 = MapEntry {
+            value: Cell::new(Some(MaybePanic {
+                id: 3,
+                panic_on_drop: false,
+                log: &log,
+            })),
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop_entry_slice(&[&e0, &e1, &e2]);
+        }));
+        assert!(res.is_err());
         assert_eq!(*log.borrow(), alloc::vec![1, 2, 3]);
     }
 }

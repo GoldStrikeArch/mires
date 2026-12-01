@@ -150,8 +150,60 @@ impl JsCx<'_> {
             (Callee::Direct { item, .. }, Some(abi)) => abi.call_signature(*item),
             _ => None,
         };
-        let (arguments, owned_virtual_receiver) =
-            self.lower_call_arguments(callee, args, *track_caller, physical)?;
+
+        // Unwrap redundant inlined thin/slice pointer casts (e.g. `*mut T as *mut u8` ->
+        // `__rt.scale`) directly before `__rt.dealloc`, since `dealloc` unwraps views directly.
+        let unwrapped_args_buf;
+        let effective_args: &[ValueId] = match callee {
+            Callee::Runtime { member, .. }
+                if self.interns.str(*member) == Some("dealloc") && !args.is_empty() =>
+            {
+                let unwrapped = self.unwrap_dealloc_ptr(args[0]);
+                if unwrapped != args[0] {
+                    let mut buf = args.to_vec();
+                    buf[0] = unwrapped;
+                    unwrapped_args_buf = buf;
+                    &unwrapped_args_buf
+                } else {
+                    args
+                }
+            }
+            _ => args,
+        };
+
+        let (mut arguments, owned_virtual_receiver) =
+            self.lower_call_arguments(callee, effective_args, *track_caller, physical)?;
+
+        // When a committed `NativeMap` `BTreeMap::{insert,remove}` call discards its `Option<V>`
+        // return value, append a trailing sentinel argument so `semantic_ops/map.rs` skips the
+        // dead pre-`map.get(k)` lookup and `Option` construction. Baseline `BTreeMap` bodies
+        // ignore extra trailing JS arguments (guarded by `physical.is_none()` and exact arity).
+        if self.opts.is_optimized()
+            && self.nested_clone.map
+            && physical.is_none()
+            && !track_caller.is_tracked()
+        {
+            if let Callee::Direct { item, .. } = callee {
+                let expected_arity = match semantic {
+                    CallSemantic::Standard(StandardOperation::BTreeMapInsert) => Some(3),
+                    CallSemantic::Standard(StandardOperation::BTreeMapRemove) => Some(2),
+                    _ => None,
+                };
+                if let Some(arity) = expected_arity {
+                    let result_unused = op.result.is_none_or(|r| {
+                        self.name_of(r).is_none()
+                            && !self.is_inline(r)
+                            && self.virtual_sentinel(r).is_none()
+                    });
+                    let callee_ok = self.items.get(item).is_some_and(|entry| {
+                        entry.abi_known && !entry.caller_location && entry.params == arity
+                    });
+                    if result_unused && callee_ok && arguments.len() == arity {
+                        arguments.push(jsast::num(1));
+                    }
+                }
+            }
+        }
 
         match callee {
             Callee::Direct { item, link_name } => {
@@ -161,7 +213,9 @@ impl JsCx<'_> {
                 jsast::id(self.link_name(*symbol)?),
                 arguments,
             ))),
-            Callee::Runtime { member, .. } => self.emit_runtime_call(op, *member, args, arguments),
+            Callee::Runtime { member, .. } => {
+                self.emit_runtime_call(op, *member, effective_args, arguments)
+            }
             Callee::Indirect { .. } => {
                 let Some(function) = function else {
                     return Err(decline(

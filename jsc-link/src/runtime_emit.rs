@@ -465,6 +465,7 @@ fn emit_full_shim_from(index: &ShimIndex, module: bool, minify: bool) -> Emitted
 
 struct ShimElisionFlags {
     elide_rc: bool,
+    elide_tail_ref_boxes: bool,
     elide_boxes: bool,
     elide_blocks: bool,
     null_flags: BTreeSet<&'static str>,
@@ -474,20 +475,36 @@ impl ShimElisionFlags {
     fn from_needed(needed: &BTreeSet<String>) -> Self {
         let has = |name: &str| needed.contains(name);
         let elide_rc = !has("retype_rc");
+        let elide_tail_ref_boxes = elide_rc
+            && !has("box")
+            && !has("_addr_resolve")
+            && !has("resolve_addr")
+            && !has("ptr_eq")
+            && !has("dyn_from_raw")
+            && !has("erase_indirect")
+            && !has("_bv_enable")
+            && !has("_extract_field_back")
+            && !has("unproject_field")
+            && !has("unproject_field_or");
         let elide_boxes = !has("box")
             && !has("erase_indirect")
-            && !has("tail_ref")
+            && (!has("tail_ref") || elide_tail_ref_boxes)
             && !has("field_ptr")
             && !has("nv_box_track_slot")
             && !has("nv_box_track_arr")
             && !has("nv_zeroed_arr_fn_tracked")
             && !has("nv_zeroed_arr_fn_tracked_p")
             && !has("t_box_new_tracked")
+            && !has("t_box_new_blk_tracked")
             && !has("t_alloc_arr")
             && !has("t_alloc_z")
             && !has("_put_tracked")
             && (!has("tail_slice") || elide_rc);
-        let elide_blocks = !has("_register");
+        let elide_blocks = !has("_register")
+            && !has("t_box_new_blk")
+            && !has("t_box_new_blk_tracked")
+            && !has("t_alloc_ta_blk")
+            && !has("t_alloc_arr_blk");
 
         let mut null_flags = BTreeSet::new();
         if elide_boxes {
@@ -538,6 +555,9 @@ impl ShimElisionFlags {
         if !has("byte_sign") {
             null_flags.insert("_sign_view_of");
         }
+        if !has("_scalar_view") {
+            null_flags.insert("_scalar_view_of");
+        }
         if elide_blocks || !has("_split_init") {
             null_flags.insert("_split_of");
         }
@@ -547,6 +567,7 @@ impl ShimElisionFlags {
 
         Self {
             elide_rc,
+            elide_tail_ref_boxes,
             elide_boxes,
             elide_blocks,
             null_flags,
@@ -568,6 +589,10 @@ fn prepare_member_stmt(
         }
         "_flatten_view_of" if flags.null_flags.contains("_flatten_view_of") => {
             "globalThis.__rt._flatten_view_of = null;".to_owned()
+        }
+        "tail_ref" if flags.elide_tail_ref_boxes => {
+            "globalThis.__rt.tail_ref = (p) => { const slot = p.$p; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m }; };"
+                .to_owned()
         }
         "tail_slice" if flags.elide_rc => {
             "globalThis.__rt.tail_slice = (record, key, len) => ({ $b: record[key], $o: 0, $l: len });"
@@ -1125,6 +1150,10 @@ fn render_shim(
             }
             "_flatten_view_of" if flags.null_flags.contains("_flatten_view_of") => {
                 "const $rt__flatten_view_of = null;".to_owned()
+            }
+            "tail_ref" if flags.elide_tail_ref_boxes => {
+                "let $rt_tail_ref = (p) => { const slot = p.$p; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m }; };"
+                    .to_owned()
             }
             "tail_slice" if flags.elide_rc => {
                 "let $rt_tail_slice = (record, key, len) => ({ $b: record[key], $o: 0, $l: len });"
@@ -2809,6 +2838,140 @@ export { demo as demo, a as a, b as b, };
         assert!(
             status.success(),
             "v6 track 1a inline prelude failed in node"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v6_track_2c_tail_ref_elision_and_typed_blk_helpers_execute_in_node() {
+        let dir = temp_dir("v6_track_2c");
+
+        // 1. `tail_ref` without any `_boxes` readers elides `_boxes.set` and `_boxes`.
+        let tail_only = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&["tail_ref", "tail_slice"]),
+            RuntimeFormat::EsmModule,
+            true,
+        )
+        .expect("emit tail_ref without _boxes readers");
+        assert!(
+            !tail_only.names.iter().any(|n| n == "_boxes"),
+            "expected `_boxes` to be pruned for tail_ref without readers: {:?}",
+            tail_only.names
+        );
+        assert!(
+            !tail_only.source.contains(".set("),
+            "expected specialized tail_ref to omit WeakMap.set:\n{}",
+            tail_only.source
+        );
+
+        // 2. `tail_ref` WITH a `_boxes` reader (`ptr_eq` or `retype_rc`) keeps `_boxes` alive.
+        let tail_with_rc = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&["retype_rc", "tail_ref", "tail_slice"]),
+            RuntimeFormat::EsmModule,
+            true,
+        )
+        .expect("emit tail_ref with retype_rc");
+        assert!(
+            tail_with_rc.names.iter().any(|n| n == "_boxes"),
+            "expected `_boxes` to stay live when retype_rc is present"
+        );
+        assert!(
+            !tail_with_rc.source.contains("const $rt__boxes = null;"),
+            "expected `_boxes` not to be nulled when retype_rc is present"
+        );
+
+        // 3. `t_box_new_blk` / `t_alloc_ta_blk` / `t_alloc_arr_blk` keep `_blocks` alive
+        //    while allowing `_boxes` to elide, and `dealloc` prunes unused `_scalar_view_of`.
+        let blk_untracked = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&[
+                "t_box_new_blk",
+                "t_alloc_ta_blk",
+                "t_alloc_arr_blk",
+                "t_realloc_ta_checked",
+                "t_dealloc_maybe",
+                "dealloc",
+            ]),
+            RuntimeFormat::InlinePrelude,
+            true,
+        )
+        .expect("emit untracked t_*_blk helpers");
+        assert!(
+            blk_untracked.names.iter().any(|n| n == "_blocks"),
+            "t_*_blk helpers must keep `_blocks` alive"
+        );
+        assert!(
+            !blk_untracked.source.contains("const $rt__blocks = null;"),
+            "t_*_blk helpers must not null `_blocks`"
+        );
+        assert!(
+            !blk_untracked.names.iter().any(|n| n == "_boxes"),
+            "untracked t_*_blk helpers must not retain `_boxes`: {:?}",
+            blk_untracked.names
+        );
+        assert!(
+            !blk_untracked.names.iter().any(|n| n == "_scalar_view_of"),
+            "dealloc/t_dealloc_maybe without `_scalar_view` must prune `_scalar_view_of`: {:?}",
+            blk_untracked.names
+        );
+
+        // 4. `t_box_new_blk_tracked` keeps BOTH `_blocks` and `_boxes` alive and runs in Node.
+        let blk_tracked = emit_minimal_shim_from(
+            runtime_shim::shim(),
+            &set(&[
+                "t_box_new_blk",
+                "t_box_new_blk_tracked",
+                "t_alloc_ta_blk",
+                "t_alloc_arr_blk",
+                "t_realloc_ta_checked",
+                "t_dealloc_maybe",
+                "dealloc",
+                "ptr_eq",
+            ]),
+            RuntimeFormat::InlinePrelude,
+            true,
+        )
+        .expect("emit tracked t_*_blk helpers");
+        assert!(
+            blk_tracked.names.iter().any(|n| n == "_boxes"),
+            "t_box_new_blk_tracked must retain `_boxes`"
+        );
+        assert!(
+            !blk_tracked.source.contains("const $rt__boxes = null;"),
+            "t_box_new_blk_tracked must not null `_boxes`"
+        );
+        let check_path = dir.join("check.mjs");
+        fs::write(
+            &check_path,
+            format!(
+                "{}\n\
+                 const b1 = __rt.t_box_new_blk(42, 4, 'u32');\n\
+                 if (b1.$b[0] !== 42) throw new Error('t_box_new_blk value');\n\
+                 __rt.t_dealloc_maybe(b1);\n\
+                 const obj = {{ a: 7 }};\n\
+                 const b2 = __rt.t_box_new_blk_tracked(obj, 8);\n\
+                 if (!__rt.ptr_eq(b2, obj)) throw new Error('t_box_new_blk_tracked ptr_eq');\n\
+                 __rt.dealloc(b2, 8, 8);\n\
+                 const ta = __rt.t_alloc_ta_blk(4, 4, 'u32');\n\
+                 ta.$b[0] = 99;\n\
+                 const grown = __rt.t_realloc_ta_checked(ta, 4, 8, 4);\n\
+                 if (grown.$b[0] !== 99 || grown.$b.length !== 8) throw new Error('t_realloc_ta_checked');\n\
+                 __rt.dealloc(grown, 32, 4);\n\
+                 const arr = __rt.t_alloc_arr_blk(2, 1, 1, undefined, true);\n\
+                 __rt.t_dealloc_maybe(arr);\n",
+                blk_tracked.source,
+            ),
+        )
+        .expect("write check.mjs");
+        let status = std::process::Command::new("node")
+            .arg(&check_path)
+            .status()
+            .expect("spawn node");
+        assert!(
+            status.success(),
+            "v6 track 2c inline prelude failed in node"
         );
         let _ = fs::remove_dir_all(&dir);
     }

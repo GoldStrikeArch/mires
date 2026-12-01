@@ -848,6 +848,20 @@ globalThis.__rt.tpl_caller = () => `${localHelper()}`;
             assert_no_leaks(seed, BYTE_VIEW_HELPERS);
             assert_no_leaks(seed, GENERAL_HEAP_HELPERS);
         }
+        for seed in [
+            "t_box_new_blk",
+            "t_box_new_blk_tracked",
+            "t_alloc_ta_blk",
+            "t_alloc_arr_blk",
+        ] {
+            assert_no_leaks(seed, UTF16_HELPERS);
+            assert_no_leaks(seed, BSTR_CODECS);
+            assert_no_leaks(seed, BYTE_VIEW_HELPERS);
+            assert_no_leaks(seed, &["alloc", "dealloc", "realloc", "_addrs"]);
+            if seed != "t_box_new_blk_tracked" {
+                assert_no_leaks(seed, &["_boxes"]);
+            }
+        }
     }
 
     fn has_non_abort_throw(source: &str) -> bool {

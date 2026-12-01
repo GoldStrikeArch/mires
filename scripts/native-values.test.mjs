@@ -2301,3 +2301,187 @@ test("v6 Track 1A: fmt_float_fixed non-BigInt fast path matches exact round-half
   assert.deepEqual(Array.from(outer), [1, 2, 3, 4, 5]);
   assert.deepEqual(Array.from(inner), [10, 20, 30]);
 });
+
+test("v6 Track 2C: t_*_blk helpers, t_realloc_ta_checked _blk preservation, dealloc/t_dealloc_maybe view unwrapping, and lazy _scalar_view_of", () => {
+  // 1. Fresh context verifies `_scalar_views` and `_scalar_view_of` start null until `_scalar_view` is called.
+  const freshCtx = { console };
+  vm.runInNewContext(readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8"), freshCtx);
+  const frt = freshCtx.__rt;
+  assert.equal(frt._scalar_views, null);
+  assert.equal(frt._scalar_view_of, null);
+
+  // 2. t_box_new_blk (scalar u32) registers _blk with sk="u32", aliases scale_scalar(), and deallocs cleanly.
+  const bScalar = frt.t_box_new_blk(0x11223344, 4, "u32");
+  assert.equal(bScalar.$b[0], 0x11223344);
+  assert.equal(frt._blk_get(bScalar.$b).es, 4);
+  assert.equal(frt._blk_get(bScalar.$b).sk, "u32");
+  assert.equal(frt._blk_get(bScalar.$b).fresh, false);
+  const bv = frt.scale_scalar(bScalar, 4, "u32");
+  assert.equal(bv.$b[0], 0x44);
+  assert.equal(bv.$b[3], 0x11);
+  // dealloc directly on the byte view unwraps cleanly without unscale
+  frt.dealloc(bv, 4, 4);
+  assert.equal(frt._blk_get(bScalar.$b), undefined);
+  assert.equal(bScalar.$b[frt._freed], true);
+  // Also verify dealloc directly on a scaled `$s` pointer
+  const bScaled = frt.t_box_new_blk(0x55667788, 4, "u32");
+  frt.dealloc(frt.scale(bScaled, 4), 4, 4);
+  assert.equal(frt._blk_get(bScaled.$b), undefined);
+
+  // 3. t_box_new_blk with ind1=true preserves live JS Array across unscale_1_ind.
+  const indObj = { v: 7 };
+  const bInd1 = frt.t_box_new_blk(indObj, 1, undefined, true);
+  assert.equal(frt._blk_get(bInd1.$b).ind1, true);
+  const unscaledInd1 = frt.unscale_1_ind(bInd1, () => ({ v: 0 }));
+  assert.equal(unscaledInd1.$b, bInd1.$b);
+  assert.equal(unscaledInd1.$b[0], indObj);
+  frt.t_dealloc_maybe(bInd1);
+  assert.equal(frt._blk_get(bInd1.$b), undefined);
+
+  // 4. t_box_new_blk_tracked registers both _blk and _boxes.
+  const trackedObj = { a: 1, b: 2 };
+  const bTracked = frt.t_box_new_blk_tracked(trackedObj, 8);
+  assert.equal(frt._boxes.get(trackedObj), bTracked);
+  assert.equal(frt.ptr_eq(bTracked, trackedObj), true);
+  frt.dealloc(bTracked, 8, 8);
+  assert.equal(frt._blk_get(bTracked.$b), undefined);
+
+  // 5. t_alloc_ta_blk / t_alloc_arr_blk cap === 0 return dangling aligned pointers (not heap blocks).
+  const dTa = frt.t_alloc_ta_blk(0, 4, "u32");
+  assert.equal(frt.addr(dTa, 4), 4);
+  assert.equal(frt._blk_get(dTa.$b), undefined);
+  const dArr = frt.t_alloc_arr_blk(0, 16, 8);
+  assert.equal(frt.addr(dArr, 16), 8);
+  assert.equal(frt._blk_get(dArr.$b), undefined);
+
+  // 6. t_alloc_ta_blk + t_realloc_ta_checked preserves _blk across TypedArray growth!
+  const ta = frt.t_alloc_ta_blk(4, 4, "u32");
+  assert.equal(ta.$b.constructor.name, "Uint32Array");
+  ta.$b[0] = 10; ta.$b[3] = 40;
+  const taGrown = frt.t_realloc_ta_checked(ta, 4, 8, 4);
+  assert.equal(taGrown.$b.constructor.name, "Uint32Array");
+  assert.equal(taGrown.$b.length, 8);
+  assert.equal(taGrown.$b[0], 10);
+  assert.equal(taGrown.$b[3], 40);
+  assert.equal(ta.$b[frt._freed], true);
+  assert.equal(frt._blk_get(taGrown.$b).bytes, 32);
+  frt.dealloc(taGrown, 32, 4);
+  assert.equal(frt._blk_get(taGrown.$b), undefined);
+
+  // 7. dealloc & t_dealloc_maybe unwrap _scalar_view, _sign_view (TypedArray + Array Proxy),
+  //    _element_view, _flatten_view, and $pr prefix wrappers directly (and release minted addrs).
+  // 7a. _scalar_view over t_alloc_ta_blk(u8)
+  const u8Blk = frt.t_alloc_ta_blk(16, 0);
+  const scView = frt.unscale_scalar(u8Blk, 4, () => 0, "u32");
+  assert.notEqual(frt._scalar_view_of, null);
+  frt.dealloc(scView, 16, 1);
+  assert.equal(frt._blk_get(u8Blk.$b), undefined);
+
+  // 7b. _sign_view Proxy over plain heap Array releases minted address on dealloc!
+  const plainBytes = frt.alloc(8, 1);
+  const mintedAddr = frt.addr(plainBytes, 1);
+  const signedProxy = frt.byte_sign(plainBytes, true);
+  assert.notEqual(signedProxy.$b, plainBytes.$b);
+  frt.dealloc(signedProxy, 8, 1);
+  assert.equal(frt._blk_get(plainBytes.$b), undefined);
+  assert.equal(plainBytes.$b[frt._freed], true);
+  const recycled = frt.alloc(8, 1);
+  assert.equal(frt.addr(recycled, 1), mintedAddr, "dealloc via sign-view Proxy must release minted address");
+  frt.dealloc(recycled, 8, 1);
+
+  // 7c. _sign_view over TypedArray + t_dealloc_maybe
+  const u8Sign = frt.t_alloc_ta_blk(8, 0);
+  const i8View = frt.byte_sign(u8Sign, true);
+  frt.t_dealloc_maybe(i8View);
+  assert.equal(frt._blk_get(u8Sign.$b), undefined);
+
+  // 7d. $pr prefix wrapper + _element_view + non-heap fast-return
+  const arrBlk = frt.t_alloc_arr_blk(4, 8, 8);
+  const elemView = { $b: frt._element_view(arrBlk.$b, 0, 2, 8), $o: 0 };
+  frt.t_dealloc_maybe({ $pr: elemView, $ps: 8 });
+  assert.equal(frt._blk_get(arrBlk.$b), undefined);
+  // Plain non-heap pointer is a silent no-op in t_dealloc_maybe.
+  frt.t_dealloc_maybe({ $b: [1, 2, 3], $o: 0 });
+
+  // 8. retype_rc eagerly registers hdr in _boxes and tail_ref tolerates _boxes === null.
+  const rcRaw = frt.alloc(16, 4);
+  const rcFat = frt.retype_rc(rcRaw, () => ({ strong: 1, weak: 1 }), 4, 2);
+  assert.equal(frt._boxes.get(rcFat.$p.$b[0]), rcFat.$p);
+  frt.dealloc(rcFat.$p, 16, 4);
+  const nullBoxCtx = { console };
+  vm.runInNewContext(readFileSync(new URL("../runtime/shim.js", import.meta.url), "utf8"), nullBoxCtx);
+  nullBoxCtx.__rt._boxes = null;
+  const hdr = { strong: 1 };
+  const tr = nullBoxCtx.__rt.tail_ref({ $p: { $b: [hdr], $o: 0 }, $m: 3 });
+  assert.equal(tr.$p, hdr);
+  assert.equal(tr.$m, 3);
+});
+
+test("v6 Track 2C: zero-alloc small-slice slice_sort (!isIndirect, len <= 16) preserves stability, interior mutability, re-entrancy, and permutation on throw", () => {
+  const cmpNum = (_fn, a, b) => a.$b[a.$o] < b.$b[b.$o];
+
+  // 1. All boundary lengths (3..=17) on TypedArray and plain Array with non-zero off + sentinels.
+  for (const len of [3, 4, 5, 8, 15, 16, 17]) {
+    const vals = Array.from({ length: len }, (_, i) => ((i * 7 + 3) % len));
+    const ta = new Uint32Array([777, ...vals, 888]);
+    rt.slice_sort(ta, 1, len, null, cmpNum, false);
+    assert.equal(ta[0], 777);
+    assert.equal(ta[len + 1], 888);
+    assert.deepEqual(Array.from(ta.slice(1, len + 1)), [...vals].sort((x, y) => x - y));
+
+    // Already-sorted and reverse-sorted slices.
+    rt.slice_sort(ta, 1, len, null, cmpNum, false);
+    assert.deepEqual(Array.from(ta.slice(1, len + 1)), [...vals].sort((x, y) => x - y));
+    const rev = new Int32Array([999, ...Array.from({ length: len }, (_, i) => len - i), -999]);
+    rt.slice_sort(rev, 1, len, null, cmpNum, false);
+    assert.equal(rev[0], 999);
+    assert.equal(rev[len + 1], -999);
+    assert.deepEqual(Array.from(rev.slice(1, len + 1)), Array.from({ length: len }, (_, i) => i + 1));
+
+    // Stability on plain Array with duplicate keys.
+    const pad = { key: -1, id: -1 };
+    const objs = Array.from({ length: len }, (_, i) => ({ key: (len - i) % 4, id: i }));
+    const arr = [pad, ...objs, pad];
+    rt.slice_sort(arr, 1, len, null, (_fn, a, b) => a.$b[a.$o].key < b.$b[b.$o].key, false);
+    assert.equal(arr[0], pad);
+    assert.equal(arr[len + 1], pad);
+    for (let i = 2; i <= len; i++) {
+      const p = arr[i - 1], c = arr[i];
+      assert.ok(p.key < c.key || (p.key === c.key && p.id < c.id), `unstable at len=${len}, i=${i}`);
+    }
+  }
+
+  // 2. Interior mutability through comparator refs persists after rotation.
+  const cells = [
+    { k: 3, touches: 0 },
+    { k: 1, touches: 0 },
+    { k: 2, touches: 0 },
+    { k: 1, touches: 0 },
+  ];
+  rt.slice_sort(cells, 0, cells.length, null, (_fn, a, b) => {
+    a.$b[a.$o].touches += 1;
+    b.$b[b.$o].touches += 1;
+    return a.$b[a.$o].k < b.$b[b.$o].k;
+  }, false);
+  assert.deepEqual(cells.map((c) => c.k), [1, 1, 2, 3]);
+  assert.ok(cells.every((c) => c.touches > 0));
+
+  // 3. Throwing comparator at every comparison step keeps buf[off..off+len] an exact valid permutation.
+  const base = [99, 7, 2, 6, 1, 5, 3, 4, 0, 88];
+  const expectedMultiset = base.slice(1, 9).sort((x, y) => x - y);
+  for (let throwAt = 1; throwAt <= 20; throwAt++) {
+    const buf = base.slice();
+    let seen = 0;
+    try {
+      rt.slice_sort(buf, 1, 8, null, (_fn, a, b) => {
+        if (++seen === throwAt) throw new Error("mid-throw");
+        return a.$b[a.$o] < b.$b[b.$o];
+      }, false);
+    } catch (e) {
+      assert.match(String(e), /mid-throw/);
+    }
+    assert.equal(buf[0], 99);
+    assert.equal(buf[9], 88);
+    assert.deepEqual(buf.slice(1, 9).sort((x, y) => x - y), expectedMultiset, `corrupted permutation at throwAt=${throwAt}`);
+  }
+});
