@@ -352,8 +352,8 @@ impl<'a> LaneDriver<'a> {
         );
         self.indexes.byte_views = byte_views;
         self.indexes.heap = heap;
-        let pre_repr_native_string = self.indexes.heap.native_string_enabled;
-        let pre_repr_native_vec = self.indexes.heap.native_vec_enabled;
+        let mut pre_repr_native_string = self.indexes.heap.native_string_enabled;
+        let mut pre_repr_native_vec = self.indexes.heap.native_vec_enabled;
 
         // Phase B1: whole-type native container lowering (`Box<T, Global>` drop-glue elision and
         // order-unobserved `BTreeMap<K, V, Global>` -> JS `Map`).
@@ -420,6 +420,61 @@ impl<'a> LaneDriver<'a> {
             funcs.extend(excluded);
         }
         let pre_refresh_heap = self.indexes.heap.clone();
+        if repr_ran && (!pre_repr_native_string || !pre_repr_native_vec) {
+            // Post-repr Phase O (`allow_std_post_repr = true`) can inline and prune cold stdlib
+            // fallback paths (e.g. `from_iter_in_place` -> `needs_realloc() == false` ->
+            // `Global::shrink_impl_runtime`), unlocking `native_string_enabled` /
+            // `native_vec_enabled`. Re-emit `repr.bodies` against the upgraded `HeapPlan` when
+            // that happens so native bodies and lowered items stay in lockstep instead of clamping
+            // the post-O upgrade back down to the stale pre-repr flags.
+            let (_, post_o_heap) = refresh_heap_analyses(
+                &work_table,
+                &funcs,
+                &repr.bodies,
+                self.opts,
+                &stage_a.enum_plan,
+                self.indexes.fat_str,
+            );
+            let upgraded = (post_o_heap.native_string_enabled && !pre_repr_native_string)
+                || (post_o_heap.native_vec_enabled && !pre_repr_native_vec);
+            if upgraded {
+                let repr_live = crate::analysis::heap::filter_live_for_repr(
+                    &work_table,
+                    &funcs,
+                    &self.live,
+                    self.opts,
+                    &post_o_heap,
+                );
+                let repr_cx = crate::plan::native_types::ReprCx {
+                    opts: self.opts,
+                    drop_glue: &self.indexes.drop_glue,
+                    heap: &post_o_heap,
+                };
+                let new_repr = crate::profile::time("lane.B1.native_types.post_o", || {
+                    crate::plan::native_types::plan_and_commit(
+                        &work_table,
+                        &funcs,
+                        &repr_live,
+                        &repr_cx,
+                    )
+                });
+                let (_, verify_heap) = refresh_heap_analyses(
+                    &work_table,
+                    &funcs,
+                    &new_repr.bodies,
+                    self.opts,
+                    &stage_a.enum_plan,
+                    self.indexes.fat_str,
+                );
+                if verify_heap.native_string_enabled == post_o_heap.native_string_enabled
+                    && verify_heap.native_vec_enabled == post_o_heap.native_vec_enabled
+                {
+                    repr = new_repr;
+                    pre_repr_native_string = post_o_heap.native_string_enabled;
+                    pre_repr_native_vec = post_o_heap.native_vec_enabled;
+                }
+            }
+        }
         self.refresh_heap_post_repr(
             &work_table,
             &funcs,

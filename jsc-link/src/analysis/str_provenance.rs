@@ -31,7 +31,9 @@ use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
 use rcgjs_object::jir::repr::{CellId, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{BinaryOp, Callee, CastKind, ConstTree, UnaryOp};
-use rcgjs_object::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{
+    FieldKey, NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+};
 
 use crate::analysis::byte_views::{
     collect_reachable_items, collect_std_crate_ids, reachable_blocks,
@@ -310,6 +312,59 @@ fn is_std_adt(table: &TypeTable, ty: TypeId, std_crate_ids: &BTreeSet<u64>) -> b
         return false;
     };
     matches!(&desc.kind, TypeKind::Adt { def, .. } if std_crate_ids.contains(&def.crate_id))
+}
+
+/// Whether `(ty, field_idx)` is the private `template` field of `core::fmt::Arguments`.
+///
+/// In Rust 1.99, `core::fmt::Arguments::from_str(s)` packs `s.as_ptr()` into `Arguments.template`
+/// and `(s.len() << 1) | 1` into `Arguments.args`, and MIR inlining exposes this struct literal at
+/// `write!`/`writeln!` call sites targeting `&mut dyn fmt::Write`. Passing `Arguments` to
+/// `fmt::Write::write_fmt` only reads the template bytes sequentially (reconstructing a `&str` for
+/// `write_str`) and does NOT observe string address provenance; any concrete `impl fmt::Write`
+/// that observes `as_ptr()` on `write_str`'s argument is analyzed directly via the vtable.
+/// Meanwhile, the `args` field (field 1) still propagates taint so formatting a pointer such as
+/// `write!(dyn_writer, "{:p}", s.as_ptr())` continues to fail closed (`fat_str = true`).
+fn is_fmt_arguments_template_field(
+    table: &TypeTable,
+    interns: &Interns,
+    ty: TypeId,
+    field_idx: usize,
+    std_crate_ids: &BTreeSet<u64>,
+) -> bool {
+    if field_idx != 0 {
+        return false;
+    }
+    let Some(desc) = table.get(table.peeled(ty)) else {
+        return false;
+    };
+    let TypeKind::Adt {
+        def,
+        form: NominalForm::Struct,
+        variants,
+        ..
+    } = &desc.kind
+    else {
+        return false;
+    };
+    if !std_crate_ids.contains(&def.crate_id) {
+        return false;
+    }
+    if let Some(name) = desc.name.and_then(|id| interns.str(id)) {
+        if !name.contains("Arguments") {
+            return false;
+        }
+    }
+    let [variant] = variants.as_slice() else {
+        return false;
+    };
+    let [f0, f1] = variant.fields.as_slice() else {
+        return false;
+    };
+    let field_name = |key: FieldKey| match key {
+        FieldKey::Name(id) => interns.str(id),
+        _ => None,
+    };
+    field_name(f0.key) == Some("template") && field_name(f1.key) == Some("args")
 }
 
 fn is_const_str_ref(table: &TypeTable, ty: TypeId) -> bool {
@@ -910,11 +965,20 @@ fn propagate_summary_taint(
                             }
                         }
                     }
-                    OpKind::SetField { base, v, .. } => {
-                        let next = val_taint[base.0 as usize].join(val_taint[v.0 as usize]);
-                        if next != val_taint[base.0 as usize] {
-                            val_taint[base.0 as usize] = next;
-                            changed = true;
+                    OpKind::SetField { base, field, v, .. } => {
+                        let base_ty = func.values[*base].ty;
+                        if !is_fmt_arguments_template_field(
+                            ty_table,
+                            interns,
+                            base_ty,
+                            *field as usize,
+                            std_crate_ids,
+                        ) {
+                            let next = val_taint[base.0 as usize].join(val_taint[v.0 as usize]);
+                            if next != val_taint[base.0 as usize] {
+                                val_taint[base.0 as usize] = next;
+                                changed = true;
+                            }
                         }
                     }
                     _ => {}
@@ -969,10 +1033,19 @@ fn propagate_summary_taint(
                     }
                     OpKind::Aggregate { ty, fields, .. } => {
                         // Propagate parameter taints across fields; do not carry `StrBytes` into
-                        // user-defined ADTs (e.g. `SliceRead`).
+                        // user-defined ADTs (e.g. `SliceRead`) or `core::fmt::Arguments.template`.
                         let allow_str_bytes = is_str_bytes_carrier(ty_table, *ty, std_crate_ids);
                         let mut acc = ParamTaint::NONE;
-                        for f in fields {
+                        for (idx, f) in fields.iter().enumerate() {
+                            if is_fmt_arguments_template_field(
+                                ty_table,
+                                interns,
+                                *ty,
+                                idx,
+                                std_crate_ids,
+                            ) {
+                                continue;
+                            }
                             let ft = val_taint[f.0 as usize];
                             if ft.kind == ParamKind::StrBytes
                                 && !ft.local_str_raw
@@ -1605,11 +1678,20 @@ fn propagate_demand_taint(
                             }
                         }
                     }
-                    OpKind::SetField { base, v, .. } => {
-                        let next = val_taint[base.0 as usize].join(val_taint[v.0 as usize]);
-                        if next != val_taint[base.0 as usize] {
-                            val_taint[base.0 as usize] = next;
-                            changed = true;
+                    OpKind::SetField { base, field, v, .. } => {
+                        let base_ty = func.values[*base].ty;
+                        if !is_fmt_arguments_template_field(
+                            ty_table,
+                            interns,
+                            base_ty,
+                            *field as usize,
+                            std_crate_ids,
+                        ) {
+                            let next = val_taint[base.0 as usize].join(val_taint[v.0 as usize]);
+                            if next != val_taint[base.0 as usize] {
+                                val_taint[base.0 as usize] = next;
+                                changed = true;
+                            }
                         }
                     }
                     _ => {}
@@ -1665,17 +1747,27 @@ fn propagate_demand_taint(
                     }
                     OpKind::Aggregate { ty, fields, .. } => {
                         // Propagate `StrRaw` through any aggregate (tuples, NonNull, Option, user
-                        // structs). Propagate `StrBytes` ONLY through stdlib ADTs (`NonNull`,
-                        // `slice::Iter`, `Chars`, `Option`, `Result`) and tuples/slices — NOT
-                        // user structs (such as `serde_json::SliceRead`), where a single
-                        // `s.as_bytes()` view is stored once and parsed internally.
+                        // structs) except `core::fmt::Arguments.template`. Propagate `StrBytes`
+                        // ONLY through stdlib ADTs (`NonNull`, `slice::Iter`, `Chars`, `Option`,
+                        // `Result`) and tuples/slices — NOT user structs (such as
+                        // `serde_json::SliceRead`), where a single `s.as_bytes()` view is stored
+                        // once and parsed internally.
                         let allow_str_bytes = is_std_adt(ty_table, *ty, std_crate_ids)
                             || matches!(
                                 value::kind(ty_table, ty_table.peeled(*ty)),
                                 Some(TypeKind::Tuple(_) | TypeKind::Array { .. })
                             );
                         let mut acc = DemandTaint::None;
-                        for f in fields {
+                        for (idx, f) in fields.iter().enumerate() {
+                            if is_fmt_arguments_template_field(
+                                ty_table,
+                                interns,
+                                *ty,
+                                idx,
+                                std_crate_ids,
+                            ) {
+                                continue;
+                            }
                             let ft = val_taint[f.0 as usize];
                             if ft.is_str_raw_or_multi() || (allow_str_bytes && ft.is_tainted()) {
                                 acc = acc.join(ft);
@@ -2057,7 +2149,8 @@ mod tests {
         AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, DefinitionId, ItemId, Signature,
     };
     use rcgjs_object::jir::types::{
-        IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm, PointerForm, TypeDescriptor, TypeMeta,
+        FieldDescriptor, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm, PointerForm,
+        TypeDescriptor, TypeMeta, VariantDescriptor,
     };
 
     struct FixtureBuilder {
@@ -3147,5 +3240,175 @@ mod tests {
             ),
         ];
         assert!(!run_program(items, StrProvenanceMode::Auto));
+    }
+
+    fn build_fmt_arguments_test(args_crate_id: u64, taint_args_field: bool) -> bool {
+        let mut fb = FixtureBuilder::new();
+        let template_key = fb.interns.intern_str("template");
+        let args_key = fb.interns.intern_str("args");
+        let variant_name = fb.interns.intern_str("Arguments");
+        let mut args_desc = make_desc(
+            20,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: args_crate_id,
+                    local_hash: 42,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: vec![VariantDescriptor {
+                    name: variant_name,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(template_key),
+                            ty: fb.ptr_u8_ty,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(args_key),
+                            ty: fb.ptr_u8_ty,
+                            offset: 4,
+                        },
+                    ],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            Some(8),
+            None,
+            None,
+            true,
+        );
+        args_desc.name = Some(fb.interns.intern_str("core::fmt::Arguments"));
+        let args_ty = TypeId(20);
+        fb.interns.types.insert(args_desc);
+
+        // Register crate_id = 1 as stdlib (`core`) via a reachable dummy core item.
+        let core_noop_sym = fb.interns.intern_str("core_noop");
+        let core_noop = make_func(
+            1,
+            10,
+            vec![],
+            fb.unit_ty,
+            vec![],
+            vec![],
+            RTerm::Return(None),
+        );
+
+        let (template_field, args_field) = if taint_args_field {
+            (ValueId(1), ValueId(2))
+        } else {
+            (ValueId(2), ValueId(1))
+        };
+        let main_fn = make_func(
+            99,
+            1,
+            vec![fb.ref_str_ty, fb.ptr_u8_ty],
+            fb.unit_ty,
+            vec![fb.ptr_u8_ty, args_ty, fb.unit_ty, fb.unit_ty],
+            vec![
+                op(
+                    Some(2),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(0),
+                        from: fb.ref_str_ty,
+                        to: fb.ptr_u8_ty,
+                    },
+                ),
+                op(
+                    Some(3),
+                    OpKind::Aggregate {
+                        ty: args_ty,
+                        variant: 0,
+                        active_field: None,
+                        fields: vec![template_field, args_field],
+                    },
+                ),
+                op(
+                    Some(4),
+                    OpKind::Call {
+                        callee: Callee::Direct {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 10,
+                                },
+                                instantiation: 1,
+                            },
+                            link_name: core_noop_sym,
+                        },
+                        function: None,
+                        args: vec![],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                        host: None,
+                    },
+                ),
+                op(
+                    Some(5),
+                    OpKind::Call {
+                        callee: Callee::Virtual {
+                            slot: 3,
+                            receiver: fb.ptr_u8_ty,
+                        },
+                        function: None,
+                        args: vec![ValueId(1), ValueId(3)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Ordinary,
+                        host: None,
+                    },
+                ),
+            ],
+            RTerm::Return(None),
+        );
+        let items = vec![
+            fb.make_item(
+                "main",
+                "user",
+                99,
+                1,
+                Linkage::exported("main".into()),
+                &["core_noop"],
+                main_fn,
+            ),
+            fb.make_item(
+                "core_noop",
+                "core",
+                1,
+                10,
+                Linkage::internal(),
+                &[],
+                core_noop,
+            ),
+        ];
+        run_program(items, StrProvenanceMode::Auto)
+    }
+
+    #[test]
+    fn fmt_arguments_from_str_to_dyn_write_does_not_trigger() {
+        assert!(
+            !build_fmt_arguments_test(1, false),
+            "core::fmt::Arguments::from_str template pointer passed to dyn fmt::Write must not force fat_str"
+        );
+    }
+
+    #[test]
+    fn fmt_arguments_with_str_raw_in_args_field_still_triggers() {
+        assert!(
+            build_fmt_arguments_test(1, true),
+            "StrRaw passed via core::fmt::Arguments.args (e.g. write!(w, \"{{:p}}\", s.as_ptr())) must fail closed"
+        );
+    }
+
+    #[test]
+    fn user_struct_named_arguments_still_triggers() {
+        assert!(
+            build_fmt_arguments_test(99, false),
+            "non-stdlib struct with template/args fields must still fail closed"
+        );
     }
 }
