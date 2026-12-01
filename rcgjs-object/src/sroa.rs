@@ -486,7 +486,7 @@ fn forward_stable_aliases_in_place(
             .map(|local| (local.clone(), LocalUse::default()))
             .collect();
         collect_stmts(body, &mut uses);
-        let private_shapes = split_shapes(&uses, true);
+        let private_shapes = split_shapes(body, &uses, true);
         (uses, private_shapes)
     } else {
         (BTreeMap::new(), BTreeMap::new())
@@ -826,17 +826,75 @@ struct AliasRewriter<'a> {
     changed: bool,
 }
 
+impl AliasRewriter<'_> {
+    fn is_alias_assign(&self, expr: &Expr) -> bool {
+        matches!(
+            expr,
+            Expr::Assign(target, _)
+                if matches!(target.as_ref(), Expr::Ident(name) if self.aliases.contains_key(name))
+        )
+    }
+
+    /// Rewrites an expression whose value is discarded (`Stmt::ExprStmt`), dropping pure alias
+    /// assignments rather than replacing them with `undefined`. Returns `true` if the entire
+    /// statement can be deleted.
+    fn rewrite_discarded_expr(&mut self, expr: &mut Expr) -> bool {
+        if self.is_alias_assign(expr) {
+            self.changed = true;
+            return true;
+        }
+        if let Expr::Seq(items) = expr {
+            let mut kept = Vec::with_capacity(items.len());
+            let mut dropped_any = false;
+            for mut item in std::mem::take(items) {
+                if self.rewrite_discarded_expr(&mut item) {
+                    dropped_any = true;
+                } else {
+                    kept.push(item);
+                }
+            }
+            if dropped_any {
+                self.changed = true;
+            }
+            match kept.len() {
+                0 => return true,
+                1 => {
+                    *expr = kept.pop().expect("the sequence has one item");
+                    self.changed = true;
+                }
+                _ => *items = kept,
+            }
+            return false;
+        }
+        self.visit_expr_mut(expr);
+        false
+    }
+}
+
 impl VisitMut for AliasRewriter<'_> {
     fn visit_block_mut(&mut self, stmts: &mut Vec<Stmt>) {
-        self.visit_stmts_mut(stmts);
-        let before = stmts.len();
-        stmts.retain(|stmt| !matches!(stmt, Stmt::ExprStmt(Expr::Undefined)));
-        if stmts.len() != before {
-            self.changed = true;
+        let mut out = Vec::with_capacity(stmts.len());
+        for mut stmt in std::mem::take(stmts) {
+            if let Stmt::ExprStmt(expr) = &mut stmt {
+                if self.rewrite_discarded_expr(expr) {
+                    continue;
+                }
+                out.push(stmt);
+                continue;
+            }
+            self.visit_stmt_mut(&mut stmt);
+            out.push(stmt);
         }
+        *stmts = out;
     }
 
     fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if let Stmt::ExprStmt(expr) = stmt {
+            if self.rewrite_discarded_expr(expr) {
+                *stmt = Stmt::Block(Vec::new());
+            }
+            return;
+        }
         walk_stmt_mut(self, stmt);
     }
 
@@ -850,24 +908,39 @@ impl VisitMut for AliasRewriter<'_> {
                     *expr = path_expr(path);
                 }
             }
-            Expr::Assign(target, _) if matches!(target.as_ref(), Expr::Ident(name) if self.aliases.contains_key(name)) =>
-            {
-                self.changed = true;
-                *expr = Expr::Undefined;
+            // In value position (e.g. `Math.imul($t = cur$0, x)`), an assignment evaluates to its
+            // assigned value, NOT `undefined`; substitute the forwarded canonical path directly.
+            Expr::Assign(target, _) => {
+                if let Expr::Ident(name) = target.as_ref() {
+                    if let Some(path) = self.aliases.get(name) {
+                        self.changed = true;
+                        *expr = path_expr(path);
+                        return;
+                    }
+                }
+                walk_expr_mut(self, expr);
             }
             Expr::Seq(items) => {
-                for item in items.iter_mut() {
-                    self.visit_expr_mut(item);
+                if items.is_empty() {
+                    return;
                 }
-                let before = items.len();
-                items.retain(|item| !matches!(item, Expr::Undefined));
-                if items.len() != before || items.len() <= 1 {
+                let last_idx = items.len() - 1;
+                let mut kept = Vec::with_capacity(items.len());
+                for (idx, mut item) in std::mem::take(items).into_iter().enumerate() {
+                    if idx < last_idx {
+                        if self.rewrite_discarded_expr(&mut item) {
+                            continue;
+                        }
+                    } else {
+                        self.visit_expr_mut(&mut item);
+                    }
+                    kept.push(item);
+                }
+                if kept.len() == 1 {
                     self.changed = true;
-                }
-                match items.len() {
-                    0 => *expr = Expr::Undefined,
-                    1 => *expr = items.pop().expect("the sequence has one item"),
-                    _ => {}
+                    *expr = kept.pop().expect("the sequence has one item");
+                } else {
+                    *items = kept;
                 }
             }
             _ => walk_expr_mut(self, expr),
@@ -914,6 +987,37 @@ impl RawShape {
     }
 }
 
+/// Source expression written to a pointer record's `$b` lane.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum BufSource {
+    /// `peer.$b` (if `peer` belongs to the same `pointer_eq` component it preserves the buffer).
+    PeerBuf(String),
+    /// Bare identifier `x` (e.g. `bytes`).
+    Ident(String),
+    /// Property access `x.prop` (e.g. `slice.$b`).
+    Member(String, String),
+    /// Any other expression (call, literal, computed index, etc.).
+    Opaque,
+}
+
+fn classify_buf_source(expr: &Expr) -> BufSource {
+    match expr {
+        Expr::Ident(name) => BufSource::Ident(name.clone()),
+        Expr::Member(obj, prop) => {
+            if let Expr::Ident(root) = obj.as_ref() {
+                if prop == crate::ptr::BUF {
+                    BufSource::PeerBuf(root.clone())
+                } else {
+                    BufSource::Member(root.clone(), prop.clone())
+                }
+            } else {
+                BufSource::Opaque
+            }
+        }
+        _ => BufSource::Opaque,
+    }
+}
+
 /// What one function-scoped local is used for, as far as splitting it is concerned.
 #[derive(Default)]
 struct LocalUse {
@@ -922,6 +1026,8 @@ struct LocalUse {
     kind: Option<AggregateKind>,
     /// The field names of each whole-value object assignment, in the order the literal writes them.
     written: Vec<Vec<String>>,
+    /// The `$b` buffer sources observed in whole-value object assignments to this local.
+    written_bufs: Vec<BufSource>,
     /// The lengths of each whole-value fixed-length array assignment.
     written_array_lens: Vec<usize>,
     /// Other locals assigned to this local as a whole value. A connected group can be split
@@ -943,6 +1049,8 @@ struct LocalUse {
     /// per lane, which means the same as the JavaScript assignment only while the shared object is
     /// never changed in place.
     stores_field: bool,
+    /// Whether the `$b` lane of this local is directly assigned in place (`local.$b = ...`).
+    stores_buf: bool,
     /// Whether the local is used in any way that is not one whole-value assignment or one lane.
     opaque: bool,
 }
@@ -1002,11 +1110,12 @@ fn split_locals_in_place(
     }
     collect_stmts(body, &mut uses);
 
-    let shapes = split_shapes(&uses, allow_extended);
+    let shapes = split_shapes(body, &uses, allow_extended);
     if shapes.values().all(RawShape::is_empty) {
         return false;
     }
     let mut allocated = identifiers(body);
+    allocated.extend(params.iter().cloned());
     let mut split: Split = BTreeMap::new();
     for (local, shape) in shapes {
         if shape.is_empty() {
@@ -1073,6 +1182,7 @@ fn split_locals_in_place(
 /// aggregate is never changed in place. A component in which a local on either side of a copy also
 /// stores a field/element is therefore kept whole.
 fn split_shapes(
+    body: &[Stmt],
     uses: &BTreeMap<String, LocalUse>,
     allow_extended: bool,
 ) -> BTreeMap<String, RawShape> {
@@ -1082,6 +1192,7 @@ fn split_shapes(
     {
         return BTreeMap::new();
     }
+    let mut buf_writes: Option<BufWriteSummary> = None;
     let aliased: BTreeSet<&String> = uses
         .iter()
         .flat_map(|(name, use_)| {
@@ -1206,7 +1317,10 @@ fn split_shapes(
             && uses[&component[0]].pointer_eq.is_empty()
             && !uses[&component[0]].self_update
             && historical_shape(&uses[&component[0]]).is_some();
-        if !historical && (!allow_extended || !small_extended_shape(&component, &fields, uses)) {
+        if !historical
+            && (!allow_extended
+                || !small_extended_shape(&component, &fields, uses, body, &mut buf_writes))
+        {
             continue;
         }
         for name in component {
@@ -1235,10 +1349,152 @@ fn historical_shape(use_: &LocalUse) -> Option<&[String]> {
 /// `TAG` discriminant; an untagged product must write every lane on every construction. This keeps
 /// broad records on the historical path and avoids trading one allocation for large amounts of
 /// repeated lane code.
+/// Tracks variable writes and loop-nested writes so `pointer_eq` folding only assumes two
+/// pointer records share one underlying JS backing object when every non-component `$b` write
+/// reads the exact same immutable binding or immutable `(root, prop)` pair.
+#[derive(Default)]
+struct BufWriteSummary {
+    writes: BTreeMap<String, usize>,
+    written_in_loop: BTreeSet<String>,
+    mutated_props: BTreeSet<(String, String)>,
+}
+
+impl BufWriteSummary {
+    fn collect(body: &[Stmt]) -> Self {
+        struct Collector {
+            summary: BufWriteSummary,
+            loop_depth: usize,
+        }
+        impl Collector {
+            fn note_var_write(&mut self, name: &str) {
+                *self.summary.writes.entry(name.to_owned()).or_default() += 1;
+                if self.loop_depth > 0 {
+                    self.summary.written_in_loop.insert(name.to_owned());
+                }
+            }
+            fn note_lhs(&mut self, lhs: &Expr) {
+                match lhs {
+                    Expr::Ident(n) => self.note_var_write(n),
+                    Expr::Member(obj, prop) => {
+                        if let Expr::Ident(root) = obj.as_ref() {
+                            self.summary
+                                .mutated_props
+                                .insert((root.clone(), prop.clone()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        impl Visit for Collector {
+            fn visit_stmt(&mut self, stmt: &Stmt) {
+                match stmt {
+                    Stmt::Let(n, Some(init)) | Stmt::Const(n, init) => {
+                        self.note_var_write(n);
+                        self.visit_expr(init);
+                    }
+                    Stmt::Lets(decls) => {
+                        for (n, init) in decls {
+                            if let Some(init) = init {
+                                self.note_var_write(n);
+                                self.visit_expr(init);
+                            }
+                        }
+                    }
+                    Stmt::TryCatch {
+                        body,
+                        binding,
+                        handler,
+                    } => {
+                        self.note_var_write(binding);
+                        self.visit_stmts(body);
+                        self.visit_stmts(handler);
+                    }
+                    Stmt::While(test, body) => {
+                        self.loop_depth += 1;
+                        self.visit_expr(test);
+                        self.visit_stmts(body);
+                        self.loop_depth -= 1;
+                    }
+                    Stmt::LoopForever(_, body) => {
+                        self.loop_depth += 1;
+                        self.visit_stmts(body);
+                        self.loop_depth -= 1;
+                    }
+                    Stmt::FunctionDecl { .. } => {}
+                    _ => walk_stmt(self, stmt),
+                }
+            }
+            fn visit_expr(&mut self, expr: &Expr) {
+                match expr {
+                    Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                        self.note_lhs(lhs);
+                        self.visit_expr(lhs);
+                        self.visit_expr(rhs);
+                    }
+                    Expr::Arrow(_, _) => {}
+                    _ => walk_expr(self, expr),
+                }
+            }
+        }
+        let mut c = Collector {
+            summary: BufWriteSummary::default(),
+            loop_depth: 0,
+        };
+        c.visit_stmts(body);
+        c.summary
+    }
+
+    fn is_single_immutable_var(&self, name: &str) -> bool {
+        let count = self.writes.get(name).copied().unwrap_or(0);
+        count == 0 || (count == 1 && !self.written_in_loop.contains(name))
+    }
+}
+
+fn pointer_eq_buffers_safe(
+    component: &[String],
+    uses: &BTreeMap<String, LocalUse>,
+    summary: &BufWriteSummary,
+) -> bool {
+    let comp_set: BTreeSet<&str> = component.iter().map(String::as_str).collect();
+    let mut external_buf: Option<(String, Option<String>)> = None;
+    for name in component {
+        let use_ = &uses[name];
+        if use_.stores_buf {
+            return false;
+        }
+        for src in &use_.written_bufs {
+            let key = match src {
+                BufSource::PeerBuf(peer) if comp_set.contains(peer.as_str()) => continue,
+                BufSource::PeerBuf(root) => (root.clone(), Some(crate::ptr::BUF.to_owned())),
+                BufSource::Ident(root) => (root.clone(), None),
+                BufSource::Member(root, prop) => (root.clone(), Some(prop.clone())),
+                BufSource::Opaque => return false,
+            };
+            if !summary.is_single_immutable_var(&key.0) {
+                return false;
+            }
+            if let Some(prop) = &key.1 {
+                if summary.mutated_props.contains(&(key.0.clone(), prop.clone())) {
+                    return false;
+                }
+            }
+            match &external_buf {
+                None => external_buf = Some(key),
+                Some(prev) if *prev == key => {}
+                Some(_) => return false,
+            }
+        }
+    }
+    external_buf.is_some()
+}
+
 fn small_extended_shape(
     component: &[String],
     fields: &[String],
     uses: &BTreeMap<String, LocalUse>,
+    body: &[Stmt],
+    buf_writes: &mut Option<BufWriteSummary>,
 ) -> bool {
     let pointer_or_slice = fields.iter().any(|field| field == crate::ptr::BUF)
         && fields.iter().any(|field| field == crate::ptr::OFF)
@@ -1249,22 +1505,29 @@ fn small_extended_shape(
             )
         });
     if pointer_or_slice {
-        // Two scaled byte-view pointers (`$s`) compared with `__rt.ptr_eq` can alias the same
-        // heap block through different JS buffers/scales (e.g. a raw `Uint8Array` with `$s:
-        // undefined` vs a retyped `typed` array with `$s: 8`). Rewriting `__rt.ptr_eq` into
-        // `$b === $b && $o === $o && $s === $s` returns `false` on equal pointers, so keep
-        // scaled `ptr_eq` components whole and let `__rt.ptr_eq` resolve block identity.
+        // Two pointer records compared with `__rt.ptr_eq` can alias the same Rust address through
+        // different JS backing objects — either scaled byte-views (`$s`) or Proxy windows such as
+        // `__rt.array_ref` / `__rt.pod_elem_view` (e.g. `mid.as_ptr() == &arr[1]`). Rewriting
+        // `__rt.ptr_eq` into `$b === $b && $o === $o && $s === $s` is sound only when no `$s` is
+        // present and every non-component `$b` across the component provably comes from the exact
+        // same immutable backing object.
         let has_pointer_eq = component
             .iter()
             .any(|name| !uses[name].pointer_eq.is_empty());
-        let written_has_sc = component.iter().any(|name| {
-            uses[name]
-                .written
-                .iter()
-                .any(|w| w.iter().any(|f| f == crate::ptr::SCALE))
-        });
-        if has_pointer_eq && written_has_sc {
-            return false;
+        if has_pointer_eq {
+            let written_has_sc = component.iter().any(|name| {
+                uses[name]
+                    .written
+                    .iter()
+                    .any(|w| w.iter().any(|f| f == crate::ptr::SCALE))
+            });
+            if written_has_sc {
+                return false;
+            }
+            let summary = buf_writes.get_or_insert_with(|| BufWriteSummary::collect(body));
+            if !pointer_eq_buffers_safe(component, uses, summary) {
+                return false;
+            }
         }
         return true;
     }
@@ -1307,12 +1570,43 @@ fn declared_locals(body: &[Stmt]) -> BTreeSet<String> {
 }
 
 fn identifiers(body: &[Stmt]) -> BTreeSet<String> {
+    struct BindingCollector<'a>(&'a mut BTreeSet<String>);
+    impl Visit for BindingCollector<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(name, _) | Stmt::Const(name, _) => {
+                    self.0.insert(name.clone());
+                }
+                Stmt::Lets(decls) => {
+                    for (name, _) in decls {
+                        self.0.insert(name.clone());
+                    }
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.0.insert(binding.clone());
+                }
+                Stmt::FunctionDecl { name, params, .. } => {
+                    self.0.insert(name.clone());
+                    self.0.extend(params.iter().cloned());
+                }
+                _ => {}
+            }
+            walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Arrow(params, _) = expr {
+                self.0.extend(params.iter().cloned());
+            }
+            walk_expr(self, expr);
+        }
+    }
     let mut names = BTreeSet::new();
     for stmt in body {
         jsast::visit_idents(stmt, &mut |ident| {
             names.insert(ident.to_owned());
         });
     }
+    BindingCollector(&mut names).visit_stmts(body);
     names
 }
 
@@ -1747,13 +2041,17 @@ fn collect_expr(expr: &Expr, uses: &mut BTreeMap<String, LocalUse>) {
 /// local in place. A store into a field's own object (`local.field.inner = ...` or
 /// `local[0][1] = ...`) is not one: every lane copy still names that inner object.
 fn note_field_store(target: &Expr, uses: &mut BTreeMap<String, LocalUse>) {
-    let object = match target {
-        Expr::Member(object, _) | Expr::Index(object, _) => object.as_ref(),
+    let (object, is_buf) = match target {
+        Expr::Member(object, prop) => (object.as_ref(), prop == crate::ptr::BUF),
+        Expr::Index(object, _) => (object.as_ref(), false),
         _ => return,
     };
     if let Expr::Ident(name) = object {
         if let Some(use_) = uses.get_mut(name) {
             use_.stores_field = true;
+            if is_buf {
+                use_.stores_buf = true;
+            }
         }
     }
 }
@@ -1785,6 +2083,9 @@ fn collect_whole_assignment(
                 use_.self_update |= mentions_self;
                 use_.written
                     .push(entries.iter().map(|(key, _)| key.clone()).collect());
+                if let Some((_, buf_val)) = entries.iter().find(|(key, _)| key == crate::ptr::BUF) {
+                    use_.written_bufs.push(classify_buf_source(buf_val));
+                }
             }
             for (_, value) in entries {
                 collect_expr(value, uses);
@@ -3551,5 +3852,119 @@ mod tests {
             ],
         );
         assert!(loop_try.contains("v = [f(), g()];"), "{loop_try}");
+    }
+
+    #[test]
+    fn value_position_alias_assignment_substitutes_source_not_undefined() {
+        // Repro for `117_overflow_arith`: `m = [$t26 = Math.imul($t25 = cur[0], x), $t26 !== $t25 * x]`
+        // after round-1 splits `cur` into `cur$0`/`cur$1` must substitute `cur$0` (NOT `undefined`)
+        // in `Math.imul(...)`.
+        let decl = Stmt::FunctionDecl {
+            name: "f".to_owned(),
+            params: vec!["a".to_owned(), "x".to_owned()],
+            body: vec![
+                Stmt::Lets(
+                    ["cur", "m", "$t25", "$t26"]
+                        .map(|n| (n.to_owned(), None))
+                        .to_vec(),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("cur"),
+                    jsast::array(vec![
+                        jsast::binary(BinOp::Add, jsast::id("a"), jsast::id("x")),
+                        jsast::boolean(false),
+                    ]),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("m"),
+                    jsast::array(vec![
+                        jsast::assign(
+                            jsast::id("$t26"),
+                            jsast::imul(
+                                jsast::assign(
+                                    jsast::id("$t25"),
+                                    jsast::index(jsast::id("cur"), jsast::num(0.0)),
+                                ),
+                                jsast::id("x"),
+                            ),
+                        ),
+                        jsast::binary(
+                            BinOp::StrictNe,
+                            jsast::id("$t26"),
+                            jsast::binary(BinOp::Mul, jsast::id("$t25"), jsast::id("x")),
+                        ),
+                    ]),
+                ),
+                Stmt::Return(Some(jsast::index(jsast::id("m"), jsast::num(0.0)))),
+            ],
+        };
+        let printed = analyze_jir(decl, OptimizerMode::On).decl.to_string();
+        assert!(
+            !printed.contains("undefined"),
+            "value-position alias assignment must never produce `undefined`: {printed}"
+        );
+        assert!(
+            printed.contains("Math.imul(cur$0, x)"),
+            "expected forwarded source inside Math.imul: {printed}"
+        );
+    }
+
+    #[test]
+    fn split_avoids_colliding_with_unreferenced_declared_local() {
+        // Repro for `441_slice_rotate_vecdeque`: an unused `tmp$1` already declared in `let`
+        // must be reserved in `allocated` so splitting `tmp` does not emit duplicate `let tmp$1`.
+        let printed = split(
+            &["tmp", "tmp$1"],
+            &["a", "b"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("tmp"),
+                    jsast::array(vec![jsast::id("a"), jsast::id("b")]),
+                ),
+                Stmt::Return(Some(jsast::binary(
+                    BinOp::Add,
+                    jsast::index(jsast::id("tmp"), jsast::num(0.0)),
+                    jsast::index(jsast::id("tmp"), jsast::num(1.0)),
+                ))),
+            ],
+        );
+        assert!(
+            printed.contains("tmp$1$"),
+            "split lane must disambiguate against unreferenced `let tmp$1`: {printed}"
+        );
+    }
+
+    #[test]
+    fn distinct_buffer_pointer_eq_keeps_rt_ptr_eq_call() {
+        // Repro for `417_array_subslice_mut_aliasing`: comparing pointers backed by two distinct
+        // JS buffers (`c = __rt.array_ref(...)` vs `a`) must NOT fold to `c === a && 0 === 1`.
+        let printed = split(
+            &["p", "q"],
+            &["a", "c"],
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("p"),
+                    jsast::object(vec![
+                        ("$b".to_owned(), jsast::id("c")),
+                        ("$o".to_owned(), jsast::num(0.0)),
+                    ]),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("q"),
+                    jsast::object(vec![
+                        ("$b".to_owned(), jsast::id("a")),
+                        ("$o".to_owned(), jsast::num(1.0)),
+                    ]),
+                ),
+                Stmt::Return(Some(jsast::rt_call(
+                    "ptr_eq",
+                    vec![jsast::id("p"), jsast::id("q")],
+                ))),
+            ],
+        );
+        assert!(
+            printed.contains("__rt.ptr_eq(p, q)"),
+            "distinct-buffer ptr_eq must keep __rt.ptr_eq call: {printed}"
+        );
     }
 }
