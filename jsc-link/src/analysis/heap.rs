@@ -694,6 +694,7 @@ fn same_scalar_ptr_family(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
 enum IdFreeUse<'a> {
     Op(&'a rcgjs_object::jir::repr::Op),
     EdgeArg(ValueId),
+    Return,
     Escape,
 }
 
@@ -707,7 +708,9 @@ struct IdFreeFnUses<'a> {
 fn check_identity_free_param(
     f: &IdFreeFnUses<'_>,
     seed: ValueId,
-    ok_map: &BTreeMap<JsName, u64>,
+    id_free_map: &BTreeMap<JsName, u64>,
+    ret_ok_map: &BTreeMap<JsName, u64>,
+    allow_return: bool,
 ) -> bool {
     let ty_table = &f.interns.types;
     let mut seen_vals = BTreeSet::new();
@@ -720,9 +723,17 @@ fn check_identity_free_param(
         for &use_site in &f.val_uses[v.0 as usize] {
             match use_site {
                 IdFreeUse::EdgeArg(param) => queue.push(param),
+                IdFreeUse::Return => {
+                    if !allow_return {
+                        return false;
+                    }
+                }
                 IdFreeUse::Escape => return false,
                 IdFreeUse::Op(op) => match &op.kind {
-                    OpKind::Copy(_) | OpKind::Move(_) | OpKind::Materialize(_) => {
+                    OpKind::Copy(_)
+                    | OpKind::Move(_)
+                    | OpKind::Materialize(_)
+                    | OpKind::Convert { .. } => {
                         let Some(r) = op.result else { return false };
                         queue.push(r);
                     }
@@ -734,6 +745,7 @@ fn check_identity_free_param(
                         }
                     }
                     OpKind::StoreThrough { ptr, v: val } if *ptr == v && *val != v => {}
+                    OpKind::SetField { base, v: val, .. } if *base == v && *val != v => {}
                     OpKind::CellStore { cell, v: val } if *val == v => {
                         if seen_cells.insert(*cell) {
                             for &cop in &f.cell_uses[cell.0 as usize] {
@@ -775,6 +787,7 @@ fn check_identity_free_param(
                                     | Proj::ConstantIndex { .. }
                                     | Proj::Subslice { .. }
                                     | Proj::Field { .. }
+                                    | Proj::Downcast { .. }
                             )
                         }) =>
                     {
@@ -798,7 +811,11 @@ fn check_identity_free_param(
                     OpKind::Intrinsic { name, .. }
                         if f.interns.str(*name) == Some("ptr_metadata") => {}
                     OpKind::Cast {
-                        kind: CastKind::PointerCoercion | CastKind::PtrToPtr,
+                        kind:
+                            CastKind::PointerCoercion
+                            | CastKind::PtrToPtr
+                            | CastKind::Transmute
+                            | CastKind::Subtype,
                         from,
                         to,
                         ..
@@ -806,10 +823,18 @@ fn check_identity_free_param(
                         let Some(r) = op.result else { return false };
                         queue.push(r);
                     }
+                    OpKind::Cast {
+                        kind: CastKind::Subtype,
+                        ..
+                    } => {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
                     OpKind::Drop {
                         glue: DropGlue::None,
                         ..
-                    } => {}
+                    }
+                    | OpKind::Discriminant(_) => {}
                     OpKind::Call {
                         callee: Callee::Direct { link_name, .. },
                         host: None,
@@ -819,14 +844,28 @@ fn check_identity_free_param(
                         let Some(callee_str) = f.interns.str(*link_name) else {
                             return false;
                         };
-                        let Some(&callee_mask) = ok_map.get(callee_str) else {
-                            return false;
-                        };
+                        let id_mask = id_free_map.get(callee_str).copied().unwrap_or(0);
+                        let ret_mask = ret_ok_map.get(callee_str).copied().unwrap_or(0);
+                        let mut flows_to_ret = false;
                         for (arg_idx, arg) in args.iter().enumerate() {
-                            if *arg == v
-                                && (arg_idx >= 64 || (callee_mask & (1u64 << arg_idx)) == 0)
-                            {
+                            if *arg != v {
+                                continue;
+                            }
+                            if arg_idx >= 64 {
                                 return false;
+                            }
+                            let bit = 1u64 << arg_idx;
+                            if (id_mask & bit) != 0 {
+                                // Callee neither observes identity nor returns the param.
+                            } else if (ret_mask & bit) != 0 {
+                                flows_to_ret = true;
+                            } else {
+                                return false;
+                            }
+                        }
+                        if flows_to_ret {
+                            if let Some(r) = op.result {
+                                queue.push(r);
                             }
                         }
                     }
@@ -844,7 +883,8 @@ fn compute_identity_free_array_params(
     reachable_jir: &BTreeSet<JsName>,
 ) -> BTreeMap<JsName, u64> {
     let mut fns: BTreeMap<JsName, IdFreeFnUses<'_>> = BTreeMap::new();
-    let mut ok: BTreeMap<JsName, u64> = BTreeMap::new();
+    let mut id_free: BTreeMap<JsName, u64> = BTreeMap::new();
+    let mut ret_ok: BTreeMap<JsName, u64> = BTreeMap::new();
 
     for name in reachable_jir {
         let Some(item) = table.get(name) else {
@@ -914,7 +954,10 @@ fn compute_identity_free_array_params(
                     push_edge(&mut val_uses, normal.0, &normal.1);
                     push_edge(&mut val_uses, unwind.0, &unwind.1);
                 }
-                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                RTerm::Return(Some(v)) => {
+                    val_uses[v.0 as usize].push(IdFreeUse::Return);
+                }
+                RTerm::Throw(Some(v)) => {
                     val_uses[v.0 as usize].push(IdFreeUse::Escape);
                 }
                 RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
@@ -925,7 +968,8 @@ fn compute_identity_free_array_params(
         } else {
             (1u64 << n_params) - 1
         };
-        ok.insert(name.clone(), init_mask);
+        id_free.insert(name.clone(), init_mask);
+        ret_ok.insert(name.clone(), init_mask);
         fns.insert(
             name.clone(),
             IdFreeFnUses {
@@ -939,25 +983,37 @@ fn compute_identity_free_array_params(
 
     loop {
         let mut changed = false;
-        let names: Vec<JsName> = ok.keys().cloned().collect();
+        let names: Vec<JsName> = fns.keys().cloned().collect();
         for name in names {
-            let cur_mask = ok[&name];
-            if cur_mask == 0 {
+            let cur_id = id_free.get(&name).copied().unwrap_or(0);
+            let cur_ret = ret_ok.get(&name).copied().unwrap_or(0);
+            if cur_id == 0 && cur_ret == 0 {
                 continue;
             }
             let f = &fns[&name];
-            let mut next_mask = cur_mask;
+            let mut next_id = cur_id;
+            let mut next_ret = cur_ret;
             let n_params = f.func.params.len().min(64);
             for i in 0..n_params {
-                if (cur_mask & (1u64 << i)) != 0
-                    && !check_identity_free_param(f, f.func.params[i], &ok)
+                let bit = 1u64 << i;
+                if (cur_ret & bit) != 0
+                    && !check_identity_free_param(f, f.func.params[i], &id_free, &ret_ok, true)
                 {
-                    next_mask &= !(1u64 << i);
+                    next_ret &= !bit;
+                    next_id &= !bit;
+                    changed = true;
+                } else if (cur_id & bit) != 0
+                    && !check_identity_free_param(f, f.func.params[i], &id_free, &ret_ok, false)
+                {
+                    next_id &= !bit;
                     changed = true;
                 }
             }
-            if next_mask != cur_mask {
-                ok.insert(name, next_mask);
+            if next_id != cur_id {
+                id_free.insert(name.clone(), next_id);
+            }
+            if next_ret != cur_ret {
+                ret_ok.insert(name, next_ret);
             }
         }
         if !changed {
@@ -965,8 +1021,8 @@ fn compute_identity_free_array_params(
         }
     }
 
-    ok.retain(|_, mask| *mask != 0);
-    ok
+    id_free.retain(|_, mask| *mask != 0);
+    id_free
 }
 
 #[derive(Clone, Copy)]

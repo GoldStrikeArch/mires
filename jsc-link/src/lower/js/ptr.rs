@@ -3664,12 +3664,10 @@ impl<'a> JsCx<'a> {
                 }
                 let is_raw_to_arr_ref = match &op.kind {
                     OpKind::BorrowView {
-                        root: Root::Value(v),
+                        root: Root::Value(_),
                         path,
                         ..
-                    } if matches!(path.as_slice(), [Proj::Deref]) => {
-                        value::is_raw(table, table.peeled(func.values[*v].ty))
-                    }
+                    } if matches!(path.first(), Some(Proj::Deref)) => true,
                     OpKind::Cast {
                         kind: CastKind::Transmute,
                         from,
@@ -3697,10 +3695,33 @@ impl<'a> JsCx<'a> {
                     PtrUseSite::EdgeArg(param) => queue.push(*param),
                     PtrUseSite::Escape => return false,
                     PtrUseSite::Op(op) => match &op.kind {
-                        OpKind::Copy(_) | OpKind::Move(_) => {
+                        OpKind::Copy(_)
+                        | OpKind::Move(_)
+                        | OpKind::Materialize(_)
+                        | OpKind::Convert { .. }
+                        | OpKind::Aggregate { .. } => {
                             let Some(r) = op.result else { return false };
                             queue.push(r);
                         }
+                        OpKind::Field { base, .. } if *base == v => {
+                            if let Some(r) = op.result {
+                                let r_ty = table.peeled(func.values[r].ty);
+                                if !table.is_zst(r_ty)
+                                    && !matches!(
+                                        value::kind(table, r_ty),
+                                        Some(
+                                            TypeKind::Integer { .. }
+                                                | TypeKind::Float { .. }
+                                                | TypeKind::Bool
+                                                | TypeKind::Char
+                                        )
+                                    )
+                                {
+                                    queue.push(r);
+                                }
+                            }
+                        }
+                        OpKind::Discriminant(_) => {}
                         OpKind::Deref(p) if *p == v => {}
                         OpKind::StoreThrough { ptr, v: val } if *ptr == v && *val != v => {}
                         OpKind::Unary {
