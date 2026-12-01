@@ -87,11 +87,11 @@ const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_024;
 const SPEED_INLINE_HINT_FOOTPRINT: u64 = 448;
 const SPEED_INLINE_ALWAYS_FOOTPRINT: u64 = 640;
 /// Hard megafunction caller size ceiling under `ReleaseSpeed`: keeps hot callers (e.g. `long`'s
-/// dispatch/arithmetic drivers) under V8 TurboFan's bytecode/register-spilling cliff while still
-/// permitting `speed_tiny_exempt` tiny leaves past the cap.
-const SPEED_CALLER_CAP: u64 = 10_240;
+/// dispatch/arithmetic drivers) under V8 TurboFan's bytecode/register-spilling cliff while giving
+/// hot parsers/scanners (`marked`, `diff`, `pulldown-cmark`) room to inline hot helpers.
+const SPEED_CALLER_CAP: u64 = 20_480;
 /// Modest extra ceiling reserved for hot-loop leaves and tiny leaves before hitting the hard wall.
-const SPEED_HOT_LOOP_CALLER_CAP: u64 = 12_288;
+const SPEED_HOT_LOOP_CALLER_CAP: u64 = 24_576;
 const SPEED_BUDGET_FLOOR: u64 = 24_576;
 
 /// Why a candidate call site was not inlined.
@@ -461,7 +461,7 @@ impl CostModel {
                     || ((input.callee_func.sig.abi.inline.wants_inline()
                         || input.site.has_track_caller)
                         && input.callee_bytes <= 384)));
-        const SPEED_SOLE_RECURSIVE_FOOTPRINT: u64 = 2_560;
+        const SPEED_SOLE_RECURSIVE_FOOTPRINT: u64 = 1_024;
         let speed_sole_loop = self.speed
             && input.is_sole
             && ((input.in_loop && input.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT)
@@ -4270,9 +4270,9 @@ mod v6_2d_tests {
     #[test]
     fn megafunction_caller_cap_blocks_bloating_past_speed_cap() {
         let cost = CostModel::new(true, 100_000);
-        // A 9 KB caller has `caller_limit` capped at `SPEED_CALLER_CAP` (10_240 B), NOT 32 KB.
-        assert_eq!(cost.caller_limit(9_000), SPEED_CALLER_CAP);
+        // A 15 KB caller has `caller_limit` capped at `SPEED_CALLER_CAP` (20_480 B), NOT 32 KB.
         assert_eq!(cost.caller_limit(15_000), SPEED_CALLER_CAP);
-        const { assert!(SPEED_CALLER_CAP <= 12_288) };
+        assert_eq!(cost.caller_limit(25_000), SPEED_CALLER_CAP);
+        const { assert!(SPEED_CALLER_CAP <= 24_576) };
     }
 }

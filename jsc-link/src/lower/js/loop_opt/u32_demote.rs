@@ -335,8 +335,10 @@ fn collect_demote_candidates(body: &[Stmt], params: &[String]) -> Option<DemoteC
     // MIR-known `&mut [u32; N]` / `&mut [u32]` params (and their local `.$b` extractions), which
     // may be backed by either `Uint32Array` or plain JS `Array` and therefore require both
     // bit32-only read verification and a cold `!ArrayBuffer.isView(p)` exit guard if demoted.
+    // Skip when the function has many `return`/`throw` exits (e.g. bounds-checked `sha256` blocks)
+    // to avoid duplicating exit normalization loops across dozens of cold `throw` sites.
     let mut guarded_u32_cands: HashSet<String> = HashSet::new();
-    if !shadowed_globals.contains("ArrayBuffer") {
+    if !shadowed_globals.contains("ArrayBuffer") && count_fn_exits(body) <= 4 {
         for p in u32_slice_params {
             if param_set.contains(p.as_str()) && !forbidden.contains(&p) && !writes.contains_key(&p)
             {
@@ -1023,6 +1025,25 @@ impl VisitMut for DemoteRewriter<'_> {
 /// On `Uint32Array` (the hot path), `ArrayBuffer.isView(p)` is true and this compiles to a single
 /// predicted not-taken branch; on a plain JS `Array`, negative `Int32` stores are normalized back
 /// to unsigned `u32` before returning to the caller.
+fn count_fn_exits(body: &[Stmt]) -> usize {
+    struct ExitCounter(usize);
+    impl Visit for ExitCounter {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Return(_) | Stmt::Throw(_) => {
+                    self.0 += 1;
+                }
+                Stmt::FunctionDecl { .. } => {}
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, _: &Expr) {}
+    }
+    let mut c = ExitCounter(0);
+    c.visit_stmts(body);
+    c.0
+}
+
 fn insert_plain_array_u32_exit_guards(
     body: &mut [Stmt],
     guarded_names: &[String],
