@@ -639,6 +639,8 @@ impl<'a> EnumBoundaryScanner<'a> {
                 BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
                     | BodySemantic::JsMarshalFromJs
+                    | BodySemantic::JsCodecToJs
+                    | BodySemantic::JsCodecFromJs
             );
         let item_is_offered = self.offered_set.contains(item.name.as_str());
         if is_js_boundary_item {

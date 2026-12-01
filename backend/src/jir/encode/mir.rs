@@ -1,11 +1,14 @@
 //! Function-level MIR -> JIR-S encoding: bodies, blocks, statements, rvalues, terminators,
 //! operands, places, and pure MIR-to-JIR enum conversions.
 
+use mires_marker_abi::export::ExportFieldFlags;
+use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_hir::def_id::DefId;
 use rustc_hir::LangItem;
 use rustc_middle::mir;
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::print::with_no_trimmed_paths;
-use rustc_middle::ty::{self, Instance, Ty};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 use rustc_span::Symbol;
 
 use rcgjs_object::index_vec::IndexVec;
@@ -18,6 +21,7 @@ use rcgjs_object::jir::semantic::{
     Rvalue, Signature, SpreadArgument, Statement, StatementKind, TerminateReason, Terminator,
     UnaryOp, Unwind,
 };
+use rcgjs_object::jir::types::BoundaryKind;
 
 use super::call::MarkerSection;
 use super::origins::{local_names, resolve_caller_location_span};
@@ -43,7 +47,16 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             MarkerSection::Extern(descriptor) => Some(descriptor),
             _ => None,
         };
-        let local_count = if host_body.is_some() {
+        let derived_codec = if host_body.is_none()
+            && mir.arg_count == 1
+            && mir.spread_arg.is_none()
+            && !self.instance.def.requires_caller_location(tcx)
+        {
+            self.detect_derived_codec()
+        } else {
+            None
+        };
+        let local_count = if host_body.is_some() || derived_codec.is_some() {
             mir.arg_count + 1
         } else {
             mir.local_decls.len()
@@ -84,10 +97,33 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
             result: locals[mir::RETURN_PLACE.as_usize()].ty,
             abi: self.abi_signature()?,
         };
-        let semantic = self.body_semantic()?;
+        let semantic = if let Some((codec_semantic, self_ty)) = derived_codec {
+            // Ensure `Self` and its transitive descriptors/export schemas are interned even if the
+            // signature carries `&Self` or `Result<Self, JsDecodeError>`.
+            self.core.types.type_id(self_ty)?;
+            codec_semantic
+        } else {
+            self.body_semantic()?
+        };
 
         let blocks = if let Some(descriptor) = host_body {
             self.host_function_body(descriptor)?
+        } else if derived_codec.is_some() {
+            // Minimal valid 1-block stub CFG: link-time `MarshalPool` synthesizes the entire
+            // `ToJs`/`FromJs` body from `Interns::types` and `Interns::export_schemas` without
+            // leaking `JsObject`/`JsArray`/`JsDecodeError` helper references into `.o` dependencies.
+            let origin = self.origin(
+                OriginKind::Terminator,
+                mir.basic_blocks[mir::START_BLOCK].terminator().source_info,
+                None,
+            );
+            self.core.origins.push_terminator(origin);
+            vec![BasicBlock {
+                id: BlockId(0),
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Unreachable,
+            }]
         } else {
             let mut blocks = Vec::with_capacity(mir.basic_blocks.len());
             for (block, data) in mir.basic_blocks.iter_enumerated() {
@@ -197,6 +233,12 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                         }
                         mires_marker_abi::export::EXPORT_FROM_JS_SECTION => {
                             return Ok(BodySemantic::JsMarshalFromJs);
+                        }
+                        mires_marker_abi::export::CODEC_TO_JS_SECTION => {
+                            return Ok(BodySemantic::JsCodecToJs);
+                        }
+                        mires_marker_abi::export::CODEC_FROM_JS_SECTION => {
+                            return Ok(BodySemantic::JsCodecFromJs);
                         }
                         _ => {}
                     }
@@ -778,6 +820,223 @@ impl<'a, 'tcx> FnEncoder<'a, 'tcx> {
                 }
             }
             _ => {}
+        }
+    }
+    /// Detects an eligible `#[derive(ToJs)]` or `#[derive(FromJs)]` trait impl method whose body
+    /// can be replaced directly by link-time `MarshalPool` (`BodySemantic::{JsCodecToJs, JsCodecFromJs}`).
+    fn detect_derived_codec(&self) -> Option<(BodySemantic, Ty<'tcx>)> {
+        let tcx = self.tcx();
+        let ty::InstanceKind::Item(def_id) = self.instance.def else {
+            return None;
+        };
+        let associated = tcx.opt_associated_item(def_id)?;
+        let ty::AssocContainer::TraitImpl(Ok(trait_item)) = associated.container else {
+            return None;
+        };
+        let trait_def = tcx.parent(trait_item);
+        if tcx.crate_name(trait_def.krate).as_str() != "mires_js" {
+            return None;
+        }
+        let (semantic, dir) = match (
+            tcx.item_name(trait_def).as_str(),
+            tcx.item_name(def_id).as_str(),
+        ) {
+            ("ToJs", "to_js") => (BodySemantic::JsCodecToJs, CodecDir::ToJs),
+            ("FromJs", "from_js") => (BodySemantic::JsCodecFromJs, CodecDir::FromJs),
+            _ => return None,
+        };
+        let self_ty = tcx.normalize_erasing_regions(
+            typing_env(),
+            tcx.type_of(tcx.parent(def_id))
+                .instantiate(tcx, self.instance.args),
+        );
+        let mut boundary_cache = self.core.cgu.boundary_kinds_mut();
+        if is_marshal_codec_eligible(tcx, self_ty, dir, &mut boundary_cache) {
+            Some((semantic, self_ty))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CodecDir {
+    ToJs,
+    FromJs,
+}
+
+fn has_derived_codec(tcx: TyCtxt<'_>, def_id: DefId, dir: CodecDir) -> bool {
+    match dir {
+        CodecDir::ToJs => crate::naming::has_derived_to_js(tcx, def_id),
+        CodecDir::FromJs => crate::naming::has_derived_from_js(tcx, def_id),
+    }
+}
+
+/// Whether `self_ty` is a `#[derive(ToJs)]` / `#[derive(FromJs)]` ADT whose entire transitive
+/// field graph is supported by link-time `MarshalPool` codec lowering.
+fn is_marshal_codec_eligible<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    self_ty: Ty<'tcx>,
+    dir: CodecDir,
+    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+) -> bool {
+    let self_ty = tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(self_ty));
+    let ty::Adt(def, _) = self_ty.kind() else {
+        return false;
+    };
+    if def.is_union()
+        || crate::jir::classify::classify_boundary_cached(tcx, def.did(), boundary_cache)
+            != BoundaryKind::None
+        || !has_derived_codec(tcx, def.did(), dir)
+    {
+        return false;
+    }
+    let mut visited = FxHashSet::default();
+    is_codec_ty_eligible(tcx, self_ty, dir, boundary_cache, &mut visited)
+}
+
+fn is_codec_ty_eligible<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: Ty<'tcx>,
+    dir: CodecDir,
+    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+    visited: &mut FxHashSet<Ty<'tcx>>,
+) -> bool {
+    let ty = crate::value::peel_pattern(
+        tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(ty)),
+    );
+    if !visited.insert(ty) {
+        return true;
+    }
+    match ty.kind() {
+        ty::Bool | ty::Char | ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64) => true,
+        ty::Int(int_ty) => !matches!(int_ty, ty::IntTy::I128),
+        ty::Uint(uint_ty) => !matches!(uint_ty, ty::UintTy::U128),
+        ty::Tuple(elems) => elems
+            .iter()
+            .all(|elem| is_codec_ty_eligible(tcx, elem, dir, boundary_cache, visited)),
+        ty::Array(elem, _) => is_codec_ty_eligible(tcx, *elem, dir, boundary_cache, visited),
+        ty::Adt(def, args) => is_codec_adt_eligible(tcx, *def, args, dir, boundary_cache, visited),
+        _ => false,
+    }
+}
+
+fn is_codec_adt_eligible<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    def: ty::AdtDef<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    dir: CodecDir,
+    boundary_cache: &mut FxHashMap<DefId, BoundaryKind>,
+    visited: &mut FxHashSet<Ty<'tcx>>,
+) -> bool {
+    let boundary = crate::jir::classify::classify_boundary_cached(tcx, def.did(), boundary_cache);
+    match boundary {
+        BoundaryKind::String
+        | BoundaryKind::HostAny
+        | BoundaryKind::JsString
+        | BoundaryKind::JsUint8Array
+        | BoundaryKind::JsObject
+        | BoundaryKind::JsArray
+        | BoundaryKind::Opaque => true,
+        BoundaryKind::Vec => {
+            crate::jir::classify::allocator_matches_global(tcx, args, 1) == Some(true)
+                && args.types().next().is_some_and(|elem| {
+                    is_codec_ty_eligible(tcx, elem, dir, boundary_cache, visited)
+                })
+        }
+        BoundaryKind::Option => args
+            .types()
+            .next()
+            .is_some_and(|inner| is_codec_ty_eligible(tcx, inner, dir, boundary_cache, visited)),
+        BoundaryKind::Box => {
+            crate::jir::classify::allocator_matches_global(tcx, args, 1) == Some(true)
+                && args.types().next().is_some_and(|inner| {
+                    inner.is_sized(tcx, typing_env())
+                        && is_codec_ty_eligible(tcx, inner, dir, boundary_cache, visited)
+                })
+        }
+        BoundaryKind::Result => {
+            let mut type_args = args.types();
+            let (Some(ok_ty), Some(err_ty)) = (type_args.next(), type_args.next()) else {
+                return false;
+            };
+            is_codec_ty_eligible(tcx, ok_ty, dir, boundary_cache, visited)
+                && is_codec_ty_eligible(tcx, err_ty, dir, boundary_cache, visited)
+        }
+        BoundaryKind::HostHashMap => {
+            let mut type_args = args.types();
+            let (Some(key_ty), Some(val_ty)) = (type_args.next(), type_args.next()) else {
+                return false;
+            };
+            let key_is_string = matches!(
+                key_ty.kind(),
+                ty::Adt(k_def, _)
+                    if crate::jir::classify::classify_boundary_cached(
+                        tcx,
+                        k_def.did(),
+                        boundary_cache
+                    ) == BoundaryKind::String
+            );
+            key_is_string && is_codec_ty_eligible(tcx, val_ty, dir, boundary_cache, visited)
+        }
+        BoundaryKind::BTreeMap
+        | BoundaryKind::StdHashMap
+        | BoundaryKind::BTreeSet
+        | BoundaryKind::StdHashSet
+        | BoundaryKind::HostHashSet
+        | BoundaryKind::JsMapEntries
+        | BoundaryKind::JsBTreeMapEntries
+        | BoundaryKind::JsSetEntries
+        | BoundaryKind::JsBTreeSetEntries
+        | BoundaryKind::JsFn
+        | BoundaryKind::Promise
+        | BoundaryKind::TypedPromise
+        | BoundaryKind::HostBox
+        | BoundaryKind::DisposableCallback => false,
+        BoundaryKind::None => {
+            if def.is_union()
+                || (def.is_enum() && def.variants().is_empty())
+                || !has_derived_codec(tcx, def.did(), dir)
+            {
+                return false;
+            }
+            let schema = crate::naming::export_schema(tcx, def.did());
+            let is_enum = def.is_enum();
+            for variant in def.variants() {
+                let variant_opt = is_enum.then(|| variant.name.as_str());
+                for field in &variant.fields {
+                    let flags = schema.as_ref().map_or(ExportFieldFlags::default(), |s| {
+                        s.field_flags(variant_opt, field.name.as_str())
+                    });
+                    let field_ty = tcx.normalize_erasing_regions(typing_env(), field.ty(tcx, args));
+                    if dir == CodecDir::FromJs
+                        && (flags.skip || flags.default)
+                        && crate::jir::types::resolve_default_instance(tcx, field_ty).is_none()
+                    {
+                        return false;
+                    }
+                    if flags.skip {
+                        continue;
+                    }
+                    if flags.skip_if_none
+                        && !matches!(
+                            field_ty.kind(),
+                            ty::Adt(f_def, _)
+                                if crate::jir::classify::classify_boundary_cached(
+                                    tcx,
+                                    f_def.did(),
+                                    boundary_cache
+                                ) == BoundaryKind::Option
+                        )
+                    {
+                        return false;
+                    }
+                    if !is_codec_ty_eligible(tcx, field_ty, dir, boundary_cache, visited) {
+                        return false;
+                    }
+                }
+            }
+            true
         }
     }
 }

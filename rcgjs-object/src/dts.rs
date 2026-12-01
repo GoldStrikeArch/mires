@@ -250,6 +250,15 @@ struct CollectedTypes {
     per_item_renames: Vec<BTreeMap<String, String>>,
 }
 
+fn is_class_drop_export(item: &crate::item::LinkItem) -> bool {
+    let name = item
+        .linkage
+        .fixed_name
+        .as_deref()
+        .unwrap_or_else(|| item.name.as_str());
+    matches!(parse_class_export(name), Some((_, ClassExportOp::Drop)))
+}
+
 /// Collects and deduplicates named types across all exported items in one module, disambiguating
 /// any short-name collisions whose definitions differ (`Item`, `Item_2`, ...).
 fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
@@ -258,7 +267,7 @@ fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
     let mut reserved: BTreeSet<String> = BTreeSet::new();
 
     for item in items {
-        if !item.linkage.exported {
+        if !item.linkage.exported || is_class_drop_export(item) {
             continue;
         }
         let Some(dts) = &item.dts else { continue };
@@ -269,7 +278,7 @@ fn collect_module_types(items: &[&crate::item::LinkItem]) -> CollectedTypes {
 
     let mut per_item_renames = Vec::with_capacity(items.len());
     for item in items {
-        if !item.linkage.exported {
+        if !item.linkage.exported || is_class_drop_export(item) {
             per_item_renames.push(BTreeMap::new());
             continue;
         }
@@ -1424,6 +1433,151 @@ export declare class Counter extends __MiresDisposableBase {
         assert!(
             text.contains(expected),
             "expected getter/setter class .d.ts:\n{expected}\ngot:\n{text}"
+        );
+    }
+
+    #[test]
+    fn module_dts_strips_host_box_first_param_and_skips_drop_types() {
+        use crate::item::{ItemKind, JsName, LinkItem, Linkage};
+
+        let make_item = |name: String, dts: Option<Dts>| LinkItem {
+            name: JsName::new(name.clone()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: Default::default(),
+            zombies: Vec::new(),
+            linkage: Linkage::exported(name.clone()),
+            debug_path: name,
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: Default::default(),
+            dts,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+
+        let drop_fn = make_item(
+            encode_class_export("Counter", ClassExportOp::Drop),
+            Some(Dts {
+                params: vec![param("__mires_ptr", "HostBox<Counter>")],
+                ret: "void".to_owned(),
+                types: BTreeMap::from([type_entry(
+                    "InternalBox",
+                    false,
+                    "{ readonly __miresHostBox: Counter }",
+                )]),
+                rust: "fn(HostBox<Counter>)".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let ctor_fn = make_item(
+            encode_class_export("Counter", ClassExportOp::Ctor),
+            Some(Dts {
+                params: vec![param("initial", "number")],
+                ret: "HostBox<Counter>".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(i32) -> HostBox<Counter>".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let get_val = make_item(
+            encode_class_export("Counter", ClassExportOp::Getter("value")),
+            Some(Dts {
+                params: vec![param("__mires_ptr", "HostBox<Counter>")],
+                ret: "number".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(HostBox<Counter>) -> i32".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let set_val = make_item(
+            encode_class_export("Counter", ClassExportOp::Setter("value")),
+            Some(Dts {
+                params: vec![
+                    param(
+                        "__mires_ptr",
+                        "{ readonly __miresHostBox: Counter, readonly kind: \"box\" }",
+                    ),
+                    param("next", "number"),
+                ],
+                ret: "void".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(HostBox<Counter>, i32)".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let add_fn = make_item(
+            encode_class_export("Counter", ClassExportOp::Method("add")),
+            Some(Dts {
+                params: vec![
+                    param("__mires_ptr", "HostBox<Counter>"),
+                    param("delta", "number"),
+                    opt_param("cap", "number"),
+                ],
+                ret: "number".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(HostBox<Counter>, i32, Option<i32>) -> i32".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let take_fn = make_item(
+            encode_class_export("Counter", ClassExportOp::ConsumingMethod("intoValue")),
+            Some(Dts {
+                params: vec![param("__mires_ptr", "HostBox<Counter>")],
+                ret: "number".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn(HostBox<Counter>) -> i32".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+        let static_ctor = make_item(
+            encode_class_export("Counter", ClassExportOp::StaticCtor("fromZero")),
+            Some(Dts {
+                params: Vec::new(),
+                ret: "HostBox<Counter>".to_owned(),
+                types: BTreeMap::new(),
+                rust: "fn() -> HostBox<Counter>".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            }),
+        );
+
+        let text = module_dts(
+            "demo",
+            &[
+                &drop_fn,
+                &ctor_fn,
+                &get_val,
+                &set_val,
+                &add_fn,
+                &take_fn,
+                &static_ctor,
+            ],
+        );
+        assert!(!text.contains("__mires_ptr"), "{text}");
+        assert!(!text.contains("HostBox"), "{text}");
+        assert!(!text.contains("InternalBox"), "{text}");
+        let expected = "\
+export declare class Counter extends __MiresDisposableBase {
+  constructor(initial: number);
+  get value(): number;
+  set value(next: number);
+  add(delta: number, cap?: number): number;
+  intoValue(): number;
+  static fromZero(): Counter;
+  free(): void;
+}
+";
+        assert!(
+            text.contains(expected),
+            "expected HostBox class .d.ts:\n{expected}\ngot:\n{text}"
         );
     }
 }

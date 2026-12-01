@@ -157,7 +157,9 @@ fn box_pointee<'a>(cx: &LowerCx<'a>) -> Result<&'a TypeDescriptor, SemanticDecli
         | BodySemantic::JsExport
         | BodySemantic::JsExportOut
         | BodySemantic::JsMarshalToJs
-        | BodySemantic::JsMarshalFromJs => {
+        | BodySemantic::JsMarshalFromJs
+        | BodySemantic::JsCodecToJs
+        | BodySemantic::JsCodecFromJs => {
             return Err(SemanticDecline::NotAStandardOperation);
         }
     };

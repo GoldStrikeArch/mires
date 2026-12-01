@@ -3,14 +3,14 @@
 use rcgjs_object::jir::types::{
     AllocatorIdentity, EnumRepr, FieldDescriptor, TypeId, VariantDescriptor,
 };
-use rcgjs_object::jsast::{self, BinOp, Expr, UnOp};
+use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp};
 
 use super::classify::{
-    field_key_str, find_map_entry_option, is_str_ref_ty, is_string_key_ty, raw_vec_layout,
-    string_vec_field, BoxInfo, Dir, MapEntriesInfo, MarshalPlan, MiresJsHashMapInfo,
-    MiresJsHashSetInfo, OptionInfo, SetEntriesInfo,
+    field_key_str, find_map_entry_option, has_export_schema, is_str_ref_ty, is_string_key_ty,
+    raw_vec_layout, string_vec_field, variant_wire_name, BoxInfo, Dir, MapEntriesInfo, MarshalPlan,
+    MiresJsHashMapInfo, MiresJsHashSetInfo, OptionInfo, SetEntriesInfo,
 };
-use super::helpers::MarshalEmitter;
+use super::helpers::{throw_type_error, MarshalEmitter};
 use crate::lower::js::ast_util::TA_CTORS;
 use crate::lower::js::value;
 
@@ -27,7 +27,31 @@ impl MarshalEmitter<'_, '_> {
     pub(super) fn js_to_rust_plan(&mut self, expr: Expr, plan: &MarshalPlan<'_>) -> Expr {
         match plan {
             MarshalPlan::Identity | MarshalPlan::StdHashMap(_) | MarshalPlan::StdHashSet(_) => expr,
-            MarshalPlan::StrRef => self.cx.str_ref_in(expr),
+            MarshalPlan::CodecUnit => self.codec_unit_js_to_rust(expr),
+            MarshalPlan::DisposableCallback {
+                func_key,
+                active_key,
+            } => {
+                let func_name = self.cx.interns.str(*func_key).unwrap_or("func");
+                let active_name = self.cx.interns.str(*active_key).unwrap_or("active");
+                jsast::object(vec![
+                    (func_name.to_owned(), expr),
+                    (active_name.to_owned(), jsast::boolean(true)),
+                ])
+            }
+            MarshalPlan::CodecBool => self.codec_bool_js_to_rust(expr),
+            MarshalPlan::CodecInt {
+                signed,
+                bits,
+                type_label,
+            } => self.codec_int_js_to_rust(expr, *signed, *bits, type_label),
+            MarshalPlan::CodecBigInt { signed, bits } => {
+                self.codec_bigint_js_to_rust(expr, *signed, *bits)
+            }
+            MarshalPlan::CodecFloat { bits } => self.codec_float_js_to_rust(expr, *bits),
+            MarshalPlan::CodecChar => self.codec_char_js_to_rust(expr),
+            MarshalPlan::CodecHostCheck(kind) => self.codec_host_check_js_to_rust(expr, *kind),
+            MarshalPlan::StrRef => self.str_ref_js_to_rust(expr),
             MarshalPlan::String { ty } => self.string_js_to_rust(expr, *ty),
             MarshalPlan::Vec {
                 ty,
@@ -39,25 +63,90 @@ impl MarshalEmitter<'_, '_> {
             MarshalPlan::Slice { elem_ty } => self.slice_js_to_rust(expr, *elem_ty),
             MarshalPlan::MapEntries(info) => self.map_entries_js_to_rust(expr, info),
             MarshalPlan::SetEntries(info) => self.set_entries_js_to_rust(expr, info),
-            MarshalPlan::HostHashMap(info) => self.mires_js_hashmap_js_to_rust(expr, info),
+            MarshalPlan::HostHashMap(info) => {
+                if self.is_json_codec() {
+                    self.mires_js_hashmap_codec_js_to_rust(expr, info)
+                } else {
+                    self.mires_js_hashmap_export_js_to_rust(expr, info)
+                }
+            }
             MarshalPlan::HostHashSet(info) => self.mires_js_hashset_js_to_rust(expr, info),
-            MarshalPlan::Tuple(elems) => self.tuple_convert(expr, elems, Dir::JsToRust),
-            MarshalPlan::Array { elem_ty } => self.array_convert(expr, *elem_ty, Dir::JsToRust),
-            MarshalPlan::Struct { fields } => self.struct_js_to_rust(expr, fields),
+            MarshalPlan::Tuple(elems) => {
+                if self.is_json_codec() {
+                    self.tuple_codec_js_to_rust(expr, elems)
+                } else {
+                    self.tuple_convert(expr, elems, Dir::JsToRust)
+                }
+            }
+            MarshalPlan::Array { elem_ty, length } => {
+                if self.is_json_codec() {
+                    self.array_codec_js_to_rust(expr, *elem_ty, *length)
+                } else {
+                    self.array_convert(expr, *elem_ty, Dir::JsToRust)
+                }
+            }
+            MarshalPlan::Struct { ty, fields } => self.struct_js_to_rust(expr, *ty, fields),
             MarshalPlan::EnumNiche { repr, payload_ty } => {
                 self.enum_niche_convert(expr, *repr, *payload_ty, Dir::JsToRust)
             }
+            MarshalPlan::EnumFieldless {
+                ty,
+                variants,
+                js_tag,
+                ..
+            } => self.enum_fieldless_js_to_rust(expr, *ty, variants, *js_tag),
             MarshalPlan::EnumTagged {
                 ty,
                 repr,
                 variants,
                 js_tag,
             } => self.enum_tagged_js_to_rust(expr, *ty, *repr, variants, js_tag),
+            MarshalPlan::EnumCodec {
+                ty,
+                variants,
+                tag_key,
+                ..
+            } => self.enum_codec_js_to_rust(expr, *ty, variants, *tag_key),
         }
+    }
+
+    fn str_ref_js_to_rust(&mut self, expr: Expr) -> Expr {
+        if !self.is_json_codec() {
+            return self.cx.str_ref_in(expr);
+        }
+        let s_name = self.fresh("str");
+        let s_id = jsast::id(s_name.clone());
+        let bad = jsast::binary(
+            BinOp::StrictNe,
+            jsast::unary(UnOp::TypeOf, s_id.clone()),
+            jsast::string("string"),
+        );
+        let ret = if self.convert_str_refs {
+            self.cx.str_ref_in(s_id)
+        } else {
+            s_id
+        };
+        jsast::call(
+            jsast::arrow_block(
+                vec![s_name],
+                vec![
+                    jsast::if_(
+                        bad,
+                        vec![throw_type_error(jsast::string("expected string"))],
+                    ),
+                    jsast::ret(ret),
+                ],
+            ),
+            vec![expr],
+        )
     }
 
     fn box_js_to_rust(&mut self, expr: Expr, info: &BoxInfo) -> Expr {
         if info.is_zst {
+            if self.is_json_codec() {
+                let check = self.js_to_rust(expr, info.inner_ty);
+                return jsast::seq(vec![check, jsast::num(info.elem_align as f64)]);
+            }
             return jsast::num(info.elem_align as f64);
         }
         let val = self.js_to_rust(expr, info.inner_ty);
@@ -163,8 +252,9 @@ impl MarshalEmitter<'_, '_> {
         ) else {
             return expr;
         };
+        let json_codec = self.is_json_codec();
         self.bind_once(expr, "o", |this, v| {
-            let inner = if this.cx.table.is_zst(opt.inner_ty) {
+            let inner = if !json_codec && this.cx.table.is_zst(opt.inner_ty) {
                 jsast::undefined()
             } else {
                 this.js_to_rust(v.clone(), opt.inner_ty)
@@ -186,6 +276,33 @@ impl MarshalEmitter<'_, '_> {
     }
 
     fn string_js_to_rust(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
+        if self.is_json_codec() {
+            let s_name = self.fresh("str");
+            let s_id = jsast::id(s_name.clone());
+            let bad = jsast::binary(
+                BinOp::StrictNe,
+                jsast::unary(UnOp::TypeOf, s_id.clone()),
+                jsast::string("string"),
+            );
+            let conv = self.string_js_to_rust_unchecked(s_id, str_ty);
+            return jsast::call(
+                jsast::arrow_block(
+                    vec![s_name],
+                    vec![
+                        jsast::if_(
+                            bad,
+                            vec![throw_type_error(jsast::string("expected string"))],
+                        ),
+                        jsast::ret(conv),
+                    ],
+                ),
+                vec![expr],
+            );
+        }
+        self.string_js_to_rust_unchecked(expr, str_ty)
+    }
+
+    fn string_js_to_rust_unchecked(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
         if self.cx.heap.native_string_enabled {
             let s_name = self.fresh("s");
             let s_id = jsast::id(s_name.clone());
@@ -309,6 +426,10 @@ impl MarshalEmitter<'_, '_> {
             ta_kind,
             tracked,
         };
+        if self.is_json_codec() {
+            return self
+                .vec_codec_js_to_rust(expr, vec_ty, is_global, elem_info, elem_size, elem_align);
+        }
         if self.cx.heap.native_vec_enabled && is_global {
             return self.native_vec_js_to_rust(expr, elem_info);
         }
@@ -360,6 +481,165 @@ impl MarshalEmitter<'_, '_> {
         };
         init_stmts.push(jsast::const_(b_name, buf_init));
         if tracked {
+            init_stmts.push(jsast::expr_stmt(jsast::rt_call(
+                "nv_box_track_arr",
+                vec![b_id.clone()],
+            )));
+        }
+        if self.cx.heap.typed_heap_enabled {
+            init_stmts.push(jsast::assign_stmt(
+                p_id.clone(),
+                rcgjs_object::ptr::slot(b_id, jsast::num(0)),
+            ));
+        } else {
+            let total_bytes = if elem_size == 1 {
+                n_id.clone()
+            } else {
+                jsast::binary(BinOp::Mul, n_id.clone(), jsast::num(elem_size as f64))
+            };
+            init_stmts.push(jsast::assign_stmt(
+                p_id.clone(),
+                jsast::rt_call(
+                    "_register",
+                    vec![b_id.clone(), total_bytes, jsast::boolean(false)],
+                ),
+            ));
+            let m_name = self.fresh("m");
+            let m_id = jsast::id(m_name.clone());
+            init_stmts.push(jsast::const_(
+                m_name,
+                jsast::method_call(
+                    jsast::member(jsast::id("__rt"), "_blocks"),
+                    "get",
+                    vec![b_id],
+                ),
+            ));
+            if elem_size != 1 {
+                init_stmts.push(jsast::assign_stmt(
+                    jsast::member(m_id.clone(), "es"),
+                    jsast::num(elem_size as f64),
+                ));
+            }
+            init_stmts.push(jsast::assign_stmt(
+                jsast::member(m_id, "fresh"),
+                jsast::boolean(false),
+            ));
+        }
+        stmts.push(jsast::if_(
+            jsast::binary(BinOp::Gt, n_id.clone(), jsast::num(0)),
+            init_stmts,
+        ));
+        stmts.push(jsast::ret(layout.build_object(p_id, n_id.clone(), n_id)));
+        jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr])
+    }
+
+    fn vec_codec_js_to_rust(
+        &mut self,
+        expr: Expr,
+        vec_ty: TypeId,
+        is_global: bool,
+        info: NativeVecElem,
+        elem_size: u64,
+        elem_align: u64,
+    ) -> Expr {
+        let a_name = self.fresh("a");
+        let a_id = jsast::id(a_name.clone());
+        let n_name = self.fresh("n");
+        let n_id = jsast::id(n_name.clone());
+        let mut stmts = vec![
+            jsast::if_(
+                jsast::not(jsast::method_call(
+                    jsast::id("Array"),
+                    "isArray",
+                    vec![a_id.clone()],
+                )),
+                vec![throw_type_error(jsast::string("expected array"))],
+            ),
+            jsast::const_(n_name, jsast::member(a_id.clone(), "length")),
+        ];
+
+        if self.cx.heap.native_vec_enabled && is_global {
+            if info.is_zst {
+                let (loop_stmts, _) =
+                    self.decode_array_loop_codec(a_id, n_id.clone(), info.elem_ty, false);
+                stmts.extend(loop_stmts);
+                stmts.push(jsast::ret(jsast::object_of(vec![
+                    ("buf", jsast::undefined()),
+                    ("len", n_id),
+                ])));
+                return jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr]);
+            }
+            let (loop_stmts, out_id) =
+                self.decode_array_loop_codec(a_id, n_id.clone(), info.elem_ty, true);
+            stmts.extend(loop_stmts);
+            let mapped = out_id.expect("collect_out is true");
+            let mut buf = match info.ta_kind {
+                Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![mapped]),
+                None => mapped,
+            };
+            if info.tracked {
+                buf = jsast::rt_call("nv_box_track_arr", vec![buf]);
+            }
+            stmts.push(jsast::ret(jsast::object_of(vec![
+                ("buf", buf),
+                ("len", n_id),
+            ])));
+            return jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr]);
+        }
+
+        self.raw_vec_codec_js_to_rust(
+            expr, a_name, a_id, n_id, stmts, vec_ty, info, elem_size, elem_align,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "continues RawVec codec lowering with pre-bound array/length locals"
+    )]
+    fn raw_vec_codec_js_to_rust(
+        &mut self,
+        expr: Expr,
+        a_name: String,
+        a_id: Expr,
+        n_id: Expr,
+        mut stmts: Vec<Stmt>,
+        vec_ty: TypeId,
+        info: NativeVecElem,
+        elem_size: u64,
+        elem_align: u64,
+    ) -> Expr {
+        let layout = raw_vec_layout(self.cx.table, self.cx.interns, vec_ty);
+        if info.is_zst {
+            let (loop_stmts, _) =
+                self.decode_array_loop_codec(a_id, n_id.clone(), info.elem_ty, false);
+            stmts.extend(loop_stmts);
+            stmts.push(jsast::ret(layout.build_object(
+                jsast::num(elem_align as f64),
+                jsast::num(0),
+                n_id,
+            )));
+            return jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr]);
+        }
+
+        let p_name = self.fresh("p");
+        let p_id = jsast::id(p_name.clone());
+        stmts.push(jsast::let_(p_name, jsast::num(elem_align as f64)));
+
+        let (mut init_stmts, out_id) =
+            self.decode_array_loop_codec(a_id, n_id.clone(), info.elem_ty, true);
+        let mapped = out_id.expect("collect_out is true");
+        let buf_init = if self.cx.heap.typed_heap_enabled {
+            match info.ta_kind {
+                Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![mapped]),
+                None => mapped,
+            }
+        } else {
+            mapped
+        };
+        let b_name = self.fresh("b");
+        let b_id = jsast::id(b_name.clone());
+        init_stmts.push(jsast::const_(b_name, buf_init));
+        if info.tracked {
             init_stmts.push(jsast::expr_stmt(jsast::rt_call(
                 "nv_box_track_arr",
                 vec![b_id.clone()],
@@ -487,7 +767,11 @@ impl MarshalEmitter<'_, '_> {
         self.vec_js_to_rust(items_expr, info.vec_ty, info.elem_ty, info.is_global)
     }
 
-    fn mires_js_hashmap_js_to_rust(&mut self, expr: Expr, info: &MiresJsHashMapInfo) -> Expr {
+    pub(super) fn mires_js_hashmap_export_js_to_rust(
+        &mut self,
+        expr: Expr,
+        info: &MiresJsHashMapInfo,
+    ) -> Expr {
         let string_key = is_string_key_ty(self.cx.table, info.key_ty);
         let val_is_zst = self.cx.table.is_zst(info.val_ty);
         let opt_info = find_map_entry_option(self.cx.table, self.cx.interns, info.val_ty);
@@ -627,11 +911,29 @@ impl MarshalEmitter<'_, '_> {
         })
     }
 
-    fn struct_js_to_rust(&mut self, expr: Expr, fields: &[FieldDescriptor]) -> Expr {
+    fn struct_js_to_rust(&mut self, expr: Expr, ty: TypeId, fields: &[FieldDescriptor]) -> Expr {
+        if self.is_json_codec() {
+            return self.struct_codec_js_to_rust(expr, ty, fields);
+        }
         let in_name = self.fresh("in");
         let in_id = jsast::id(in_name.clone());
         let v_name = self.fresh("st");
         let v_id = jsast::id(v_name.clone());
+        // Default `null`/`undefined` options objects to `{}` so omitted optional properties become
+        // `None` rather than throwing a `TypeError` on property read.
+        let safe_obj = jsast::cond(
+            jsast::binary(BinOp::Eq, in_id.clone(), jsast::null()),
+            jsast::object(Vec::new()),
+            in_id,
+        );
+        if has_export_schema(self.cx, ty) {
+            let mut stmts = vec![jsast::const_(v_name, safe_obj)];
+            let (field_stmts, decoded) =
+                self.emit_named_fields_js_to_rust_stmts(ty, 0, fields, &v_id);
+            stmts.extend(field_stmts);
+            stmts.push(jsast::ret(self.build_rust_struct_expr(ty, decoded)));
+            return jsast::call(jsast::arrow_block(vec![in_name], stmts), vec![expr]);
+        }
         let mut entries = Vec::with_capacity(fields.len());
         for field in fields {
             let Some(key) = field_key_str(self.cx.interns, field.key) else {
@@ -645,13 +947,6 @@ impl MarshalEmitter<'_, '_> {
             };
             entries.push((key, val));
         }
-        // Default `null`/`undefined` options objects to `{}` so omitted optional properties become
-        // `None` rather than throwing a `TypeError` on property read.
-        let safe_obj = jsast::cond(
-            jsast::binary(BinOp::Eq, in_id.clone(), jsast::null()),
-            jsast::object(Vec::new()),
-            in_id,
-        );
         jsast::call(
             jsast::arrow_block(
                 vec![in_name],
@@ -672,7 +967,8 @@ impl MarshalEmitter<'_, '_> {
         variants: &[VariantDescriptor],
         js_tag: &str,
     ) -> Expr {
-        if js_tag == value::TAG {
+        let has_schema = has_export_schema(self.cx, ty);
+        if js_tag == value::TAG && !has_schema {
             return self.enum_tagged_convert(expr, ty, repr, variants, Dir::JsToRust);
         }
         let peeled = self.cx.table.peeled(ty);
@@ -680,30 +976,23 @@ impl MarshalEmitter<'_, '_> {
         let v_id = jsast::id(v_name.clone());
         let mut cases = Vec::with_capacity(variants.len() + 1);
         for (idx, variant) in variants.iter().enumerate() {
-            let Some(rust_tag) =
-                value::variant_tag(self.cx.table, self.cx.interns, peeled, idx as u32)
+            let v_idx = idx as u32;
+            let wire_vname = variant_wire_name(self.cx, peeled, v_idx, variant);
+            let (mut body, decoded) =
+                self.emit_named_fields_js_to_rust_stmts(peeled, v_idx, &variant.fields, &v_id);
+            let fields: Vec<(String, Expr)> = decoded.into_iter().map(|(_, k, v)| (k, v)).collect();
+            let Some(constructed) =
+                value::enum_value(self.cx.table, self.cx.interns, peeled, v_idx, fields)
             else {
                 continue;
             };
-            let js_case_tag = value::tag_literal(self.cx.interns, variant);
-            let mut entries = Vec::with_capacity(variant.fields.len() + 1);
-            entries.push((value::TAG.to_owned(), rust_tag));
-            for field in &variant.fields {
-                let Some(key) = field_key_str(self.cx.interns, field.key) else {
-                    continue;
-                };
-                let val = if self.cx.table.is_zst(field.ty) {
-                    jsast::undefined()
-                } else {
-                    let raw = jsast::member(v_id.clone(), key.clone());
-                    self.js_to_rust(raw, field.ty)
-                };
-                entries.push((key, val));
-            }
-            cases.push(jsast::case(
-                vec![js_case_tag],
-                vec![jsast::ret(jsast::object(entries))],
-            ));
+            body.push(jsast::ret(constructed));
+            let case_body = if body.len() > 1 {
+                vec![Stmt::Block(body)]
+            } else {
+                body
+            };
+            cases.push(jsast::case(vec![jsast::string(wire_vname)], case_body));
         }
         if cases.is_empty() {
             return expr;
@@ -1046,10 +1335,7 @@ mod tests {
         assert!(!needs_js_to_rust(&cx, explicit_tag_ev));
         assert!(!needs_rust_to_js(&cx, explicit_tag_ev));
 
-        let in_mode = ConvertMode {
-            dir: Dir::JsToRust,
-            convert_str_refs: false,
-        };
+        let in_mode = ConvertMode::export(Dir::JsToRust, false);
         assert!(matches!(
             classify(&cx, custom_ev, in_mode).1,
             MarshalPlan::EnumTagged { js_tag: "kind", .. }

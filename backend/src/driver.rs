@@ -132,8 +132,31 @@ fn codegen_cgu_inner(tcx: TyCtxt<'_>, cgu_name: Symbol) -> JsModule {
         }
     }
 
-    // Items discovered while lowering — interned vtables and the like — come last.
-    module.items.extend(cx.take_extra());
+    // Drain on-demand `Default::default` instances discovered while populating export schemas
+    // together with interned extras (vtables, `#[js_extern]` imports) to a fixed point so every
+    // reachable default helper is emitted in this unit when MIR is locally available.
+    loop {
+        let pending_defaults = cx.take_pending_defaults();
+        let extra = cx.take_extra();
+        if pending_defaults.is_empty() && extra.is_empty() {
+            break;
+        }
+        module.items.extend(extra);
+        for inst in pending_defaults {
+            if !tcx.is_mir_available(inst.def_id()) {
+                continue;
+            }
+            let name = cx.namer.fn_name(inst);
+            if !cx.claim(&name) {
+                continue;
+            }
+            let item = codegen_jir_fn(&cx, inst);
+            if tcx.sess.panic_strategy() == rustc_target::spec::PanicStrategy::Unwind {
+                crate::unwind_check::reject_unwind_crossing_calls(tcx, inst);
+            }
+            module.items.push(item);
+        }
+    }
     module.interns = cx.take_interns();
     module
 }

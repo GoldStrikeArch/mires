@@ -1,6 +1,9 @@
 //! `#[derive(ToJs)]` and `#[derive(FromJs)]` zero-`serde` JS-native codec derives.
 
-use mires_marker_abi::export::RenameRule;
+use mires_marker_abi::export::{
+    encode_export_schema, ExportFieldFlags, ExportFieldWire, ExportSchemaWire, ExportVariantWire,
+    RenameRule, FROM_JS_SCHEMA_CONST_NAME, TO_JS_SCHEMA_CONST_NAME,
+};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{
@@ -281,6 +284,135 @@ fn generics_with_trait_bound(generics: &Generics, trait_path: &TokenStream) -> G
     generics
 }
 
+fn strip_raw_ident(ident: &Ident) -> String {
+    let raw = ident.to_string();
+    raw.strip_prefix("r#").unwrap_or(&raw).to_owned()
+}
+
+fn push_named_field_schema(
+    fields: &FieldsNamed,
+    variant: Option<&str>,
+    rename_all: Option<RenameRule>,
+    out: &mut Vec<ExportFieldWire>,
+) -> syn::Result<()> {
+    for field in &fields.named {
+        let fopts = parse_field_opts(&field.attrs)?;
+        let fid = field.ident.as_ref().expect("named field has ident");
+        let rust_field = strip_raw_ident(fid);
+        let js_name = field_js_name(fid, &fopts, rename_all);
+        let flags = ExportFieldFlags {
+            skip: fopts.skip,
+            default: fopts.default,
+            skip_if_none: fopts.skip_serializing_if_none,
+        };
+        let renamed = (js_name != rust_field).then_some(js_name);
+        if renamed.is_some() || !flags.is_empty() {
+            out.push(ExportFieldWire {
+                variant: variant.map(str::to_owned),
+                rust_field,
+                js_name: renamed,
+                flags,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn push_unnamed_field_schema(
+    fields: &FieldsUnnamed,
+    variant: Option<&str>,
+    out: &mut Vec<ExportFieldWire>,
+) -> syn::Result<()> {
+    for (idx, field) in fields.unnamed.iter().enumerate() {
+        let fopts = parse_field_opts(&field.attrs)?;
+        let flags = ExportFieldFlags {
+            skip: fopts.skip,
+            default: fopts.default,
+            skip_if_none: fopts.skip_serializing_if_none,
+        };
+        if !flags.is_empty() {
+            out.push(ExportFieldWire {
+                variant: variant.map(str::to_owned),
+                rust_field: idx.to_string(),
+                js_name: None,
+                flags,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn build_codec_schema(derive: &DeriveInput, opts: &ContainerOpts) -> syn::Result<ExportSchemaWire> {
+    let mut schema = ExportSchemaWire {
+        tag: opts.tag.as_ref().map(|(_, t)| t.clone()),
+        variants: Vec::new(),
+        fields: Vec::new(),
+    };
+    match &derive.data {
+        Data::Struct(data) => match &data.fields {
+            Fields::Named(fields) => {
+                push_named_field_schema(fields, None, opts.rename_all, &mut schema.fields)?;
+            }
+            Fields::Unnamed(fields) => {
+                push_unnamed_field_schema(fields, None, &mut schema.fields)?;
+            }
+            Fields::Unit => {}
+        },
+        Data::Enum(data) => {
+            for variant in &data.variants {
+                let vopts = parse_variant_opts(&variant.attrs)?;
+                let rust_variant = strip_raw_ident(&variant.ident);
+                let v_js_name = variant_js_name(&variant.ident, &vopts, opts.rename_all);
+                if v_js_name != rust_variant {
+                    schema.variants.push(ExportVariantWire {
+                        rust_variant: rust_variant.clone(),
+                        js_name: v_js_name,
+                    });
+                }
+                match &variant.fields {
+                    Fields::Named(fields) => {
+                        push_named_field_schema(
+                            fields,
+                            Some(&rust_variant),
+                            vopts.rename_all,
+                            &mut schema.fields,
+                        )?;
+                    }
+                    Fields::Unnamed(fields) => {
+                        push_unnamed_field_schema(fields, Some(&rust_variant), &mut schema.fields)?;
+                    }
+                    Fields::Unit => {}
+                }
+            }
+        }
+        Data::Union(u) => {
+            return Err(syn::Error::new(
+                u.union_token.span(),
+                "codec derives are not supported on unions",
+            ));
+        }
+    }
+    Ok(schema)
+}
+
+fn emit_codec_schema_const(
+    ident: &Ident,
+    generics: &Generics,
+    const_name: &str,
+    reason: &str,
+    encoded_schema: &str,
+) -> TokenStream {
+    let const_ident = Ident::new(const_name, Span::call_site());
+    let (orig_impl_generics, orig_ty_generics, orig_where_clause) = generics.split_for_impl();
+    quote! {
+        #[doc(hidden)]
+        #[allow(dead_code, reason = #reason)]
+        impl #orig_impl_generics #ident #orig_ty_generics #orig_where_clause {
+            pub const #const_ident: &'static str = #encoded_schema;
+        }
+    }
+}
+
 /// Entry point for `#[derive(ToJs)]`.
 pub(crate) fn expand_derive_to_js(input: TokenStream) -> syn::Result<TokenStream> {
     let derive: DeriveInput = syn::parse2(input)?;
@@ -307,12 +439,25 @@ pub(crate) fn expand_derive_to_js(input: TokenStream) -> syn::Result<TokenStream
         }
     };
 
+    let encoded_schema = encode_export_schema(&build_codec_schema(&derive, &opts)?);
+    let schema_const = emit_codec_schema_const(
+        ident,
+        &derive.generics,
+        TO_JS_SCHEMA_CONST_NAME,
+        "queried by rustc_codegen_mires for #[derive(ToJs)] MarshalPool lowering",
+        &encoded_schema,
+    );
+
     let bound = quote! { #rt::ToJs };
     let generics = generics_with_trait_bound(&derive.generics, &bound);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     Ok(quote! {
+        #schema_const
+
         impl #impl_generics #rt::ToJs for #ident #ty_generics #where_clause {
+            #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
+            #[cfg_attr(mires, inline(never))]
             fn to_js(&self) -> #rt::JsValue {
                 #body
             }
@@ -346,12 +491,25 @@ pub(crate) fn expand_derive_from_js(input: TokenStream) -> syn::Result<TokenStre
         }
     };
 
+    let encoded_schema = encode_export_schema(&build_codec_schema(&derive, &opts)?);
+    let schema_const = emit_codec_schema_const(
+        ident,
+        &derive.generics,
+        FROM_JS_SCHEMA_CONST_NAME,
+        "queried by rustc_codegen_mires for #[derive(FromJs)] MarshalPool lowering",
+        &encoded_schema,
+    );
+
     let bound = quote! { #rt::FromJs };
     let generics = generics_with_trait_bound(&derive.generics, &bound);
     let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
 
     Ok(quote! {
+        #schema_const
+
         impl #impl_generics #rt::FromJs for #ident #ty_generics #where_clause {
+            #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
+            #[cfg_attr(mires, inline(never))]
             fn from_js(value: #rt::JsValue) -> ::core::result::Result<Self, #rt::JsDecodeError> {
                 #body
             }
@@ -874,10 +1032,15 @@ mod tests {
         )
         .unwrap();
 
-        assert!(to_js.contains("\"itemName\""), "{to_js}");
-        assert!(to_js.contains("\"qty\""), "{to_js}");
-        assert!(to_js.contains("__mires_is_none"), "{to_js}");
-        assert!(!to_js.contains("local_cache"), "{to_js}");
+        assert!(to_js.contains("__MIRES_TO_JS_SCHEMA"), "{to_js}");
+        assert!(from_js.contains("__MIRES_FROM_JS_SCHEMA"), "{from_js}");
+        let (_, to_js_body) = to_js
+            .split_once("fn to_js")
+            .expect("ToJs impl emits fn to_js");
+        assert!(to_js_body.contains("\"itemName\""), "{to_js_body}");
+        assert!(to_js_body.contains("\"qty\""), "{to_js_body}");
+        assert!(to_js_body.contains("__mires_is_none"), "{to_js_body}");
+        assert!(!to_js_body.contains("local_cache"), "{to_js_body}");
 
         assert!(from_js.contains("\"itemName\""), "{from_js}");
         assert!(from_js.contains("\"qty\""), "{from_js}");
@@ -885,6 +1048,130 @@ mod tests {
         assert!(
             from_js.contains("local_cache : :: core :: default :: Default :: default ()"),
             "{from_js}"
+        );
+    }
+
+    #[test]
+    fn emits_parseable_codec_schemas_without_trait_bounds_and_marks_inline_never() {
+        use mires_marker_abi::export::parse_export_schema;
+
+        let src = r#"
+            #[js(rename_all = "camelCase")]
+            pub struct GenericOrder<T> {
+                pub item_name: String,
+                #[js(rename = "qty")]
+                pub quantity: u32,
+                #[js(default, skip_serializing_if_none)]
+                pub coupon_code: Option<String>,
+                #[js(skip)]
+                pub local_only: usize,
+                pub r#type: T,
+            }
+        "#;
+        let ts: TokenStream = src.parse().unwrap();
+        let derive: DeriveInput = syn::parse2(ts).unwrap();
+        let opts = parse_container_opts(&derive.attrs).unwrap();
+        let schema = build_codec_schema(&derive, &opts).unwrap();
+        let encoded = encode_export_schema(&schema);
+        let decoded = parse_export_schema(&encoded).expect("schema round-trips");
+        assert_eq!(decoded, schema);
+        assert_eq!(decoded.tag, None);
+        assert_eq!(decoded.field_js_name(None, "item_name"), Some("itemName"));
+        assert_eq!(decoded.field_js_name(None, "quantity"), Some("qty"));
+        assert_eq!(
+            decoded.field_js_name(None, "coupon_code"),
+            Some("couponCode")
+        );
+        assert!(decoded.field_flags(None, "coupon_code").default);
+        assert!(decoded.field_flags(None, "coupon_code").skip_if_none);
+        assert!(decoded.field_flags(None, "local_only").skip);
+        assert_eq!(decoded.field(None, "type"), None);
+
+        let (to_js, from_js) = derive_both(src).unwrap();
+        // Schema const impl uses original generics (`impl < T > GenericOrder < T >`), without
+        // `where T: ToJs` / `where T: FromJs`, so `tcx.const_eval_poly` always succeeds.
+        assert!(
+            to_js.contains("impl < T > GenericOrder < T > { pub const __MIRES_TO_JS_SCHEMA"),
+            "{to_js}"
+        );
+        assert!(
+            from_js.contains("impl < T > GenericOrder < T > { pub const __MIRES_FROM_JS_SCHEMA"),
+            "{from_js}"
+        );
+        assert!(
+            to_js.contains("cfg_attr (mires , inline (never))"),
+            "{to_js}"
+        );
+        assert!(
+            from_js.contains("cfg_attr (mires , inline (never))"),
+            "{from_js}"
+        );
+        assert!(!to_js.contains("unsafe"), "{to_js}");
+        assert!(!from_js.contains("unsafe"), "{from_js}");
+
+        // Plain unit struct still emits empty `__MIRES_TO_JS_SCHEMA` / `__MIRES_FROM_JS_SCHEMA`.
+        let (unit_to, unit_from) = derive_both("pub struct UnitTag;").unwrap();
+        assert!(
+            unit_to.contains("pub const __MIRES_TO_JS_SCHEMA : & 'static str = \"\""),
+            "{unit_to}"
+        );
+        assert!(
+            unit_from.contains("pub const __MIRES_FROM_JS_SCHEMA : & 'static str = \"\""),
+            "{unit_from}"
+        );
+
+        // Tuple struct with skip/default flags and tagged enum with variant + field renames.
+        let tuple_src = "pub struct Pair(#[js(skip)] pub usize, #[js(default)] pub i32);";
+        let tuple_derive: DeriveInput = syn::parse2(tuple_src.parse().unwrap()).unwrap();
+        let tuple_opts = parse_container_opts(&tuple_derive.attrs).unwrap();
+        let tuple_schema = parse_export_schema(&encode_export_schema(
+            &build_codec_schema(&tuple_derive, &tuple_opts).unwrap(),
+        ))
+        .unwrap();
+        assert!(tuple_schema.field_flags(None, "0").skip);
+        assert!(tuple_schema.field_flags(None, "1").default);
+
+        let enum_src = r#"
+            #[js(tag = "type", rename_all = "kebab-case")]
+            pub enum UiEvent {
+                PingPong,
+                #[js(rename_all = "camelCase")]
+                ResizeView {
+                    view_width: u32,
+                    #[js(default, skip_serializing_if_none)]
+                    label_text: Option<String>,
+                },
+            }
+        "#;
+        let enum_derive: DeriveInput = syn::parse2(enum_src.parse().unwrap()).unwrap();
+        let enum_opts = parse_container_opts(&enum_derive.attrs).unwrap();
+        let enum_schema = parse_export_schema(&encode_export_schema(
+            &build_codec_schema(&enum_derive, &enum_opts).unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(enum_schema.tag.as_deref(), Some("type"));
+        assert_eq!(enum_schema.variant_js_name("PingPong"), Some("ping-pong"));
+        assert_eq!(
+            enum_schema.variant_js_name("ResizeView"),
+            Some("resize-view")
+        );
+        assert_eq!(
+            enum_schema.field_js_name(Some("ResizeView"), "view_width"),
+            Some("viewWidth")
+        );
+        assert_eq!(
+            enum_schema.field_js_name(Some("ResizeView"), "label_text"),
+            Some("labelText")
+        );
+        assert!(
+            enum_schema
+                .field_flags(Some("ResizeView"), "label_text")
+                .default
+        );
+        assert!(
+            enum_schema
+                .field_flags(Some("ResizeView"), "label_text")
+                .skip_if_none
         );
     }
 

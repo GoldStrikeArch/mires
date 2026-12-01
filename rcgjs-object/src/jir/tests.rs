@@ -895,7 +895,7 @@ fn schema_v27_caller_location_inline_hint_and_dyn_upcast_verify_and_normalize() 
 
 #[test]
 fn schema_v26_boundary_kind_verifies_and_roundtrips() {
-    assert_eq!(super::JIR_SCHEMA, 28);
+    assert_eq!(super::JIR_SCHEMA, 29);
 
     let mut table = TypeTable::new();
     let i32_desc = scalar(
@@ -979,6 +979,115 @@ fn schema_v26_boundary_kind_verifies_and_roundtrips() {
     let mut bad_prim_table = TypeTable::new();
     bad_prim_table.insert(bad_prim);
     assert!(bad_prim_table.verify().is_err());
+}
+
+#[test]
+fn schema_v29_export_schemas_and_new_boundary_kinds_verify_and_roundtrip() {
+    let mut interns = Interns::new();
+    let i32_desc = scalar(
+        1,
+        TypeKind::Integer {
+            signed: true,
+            bits: 32,
+        },
+        4,
+    );
+    interns.intern_type(i32_desc);
+    let host_box_name = interns.intern_str("HostBox");
+    let variant_js = interns.intern_str("resize-view");
+    let field_js = interns.intern_str("view-width");
+    let def_link = interns.intern_str("default_i32$h01");
+    let host_box_desc = TypeDescriptor {
+        id: TypeId(2),
+        name: None,
+        kind: TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 2,
+                local_hash: 2,
+            },
+            args: vec![TypeId(1)],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: host_box_name,
+                fields: Vec::new(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta {
+            boundary_kind: BoundaryKind::HostBox,
+            ..TypeMeta::default()
+        },
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: TypeId(2),
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    };
+    interns.intern_type(host_box_desc);
+    interns.intern_export_schema(
+        TypeId(2),
+        super::ExportSchema {
+            variant_names: vec![(0, variant_js)],
+            fields: vec![(
+                0,
+                0,
+                super::ExportFieldSchema {
+                    js_name: Some(field_js),
+                    skip: false,
+                    default: true,
+                    skip_if_none: false,
+                    default_fn: Some(DirectItemRef {
+                        item: ItemId {
+                            definition: DefinitionId {
+                                crate_id: 1,
+                                local_hash: 99,
+                            },
+                            instantiation: 1,
+                        },
+                        link_name: def_link,
+                    }),
+                },
+            )],
+        },
+    );
+    interns
+        .types
+        .verify()
+        .expect("HostBox boundary_kind verifies");
+    interns
+        .verify_export_schemas()
+        .expect("export_schemas verifies");
+    let deps = interns.reachable_export_default_fns([TypeId(2)]);
+    assert!(deps.contains(&def_link));
+
+    let encoded = postcard::to_allocvec(&interns).expect("encode interns");
+    let decoded: Interns = postcard::from_bytes(&encoded).expect("decode interns");
+    assert_eq!(decoded, interns);
+    assert_eq!(
+        decoded
+            .export_schema(TypeId(2))
+            .and_then(|s| s.variant_name(0)),
+        Some(variant_js)
+    );
 }
 
 impl Interns {

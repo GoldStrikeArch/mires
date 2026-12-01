@@ -1880,7 +1880,9 @@ fn canonical_clone_allowed(
                     | BodySemantic::JsExport
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
-                    | BodySemantic::JsMarshalFromJs,
+                    | BodySemantic::JsMarshalFromJs
+                    | BodySemantic::JsCodecToJs
+                    | BodySemantic::JsCodecFromJs,
             )
         )
         && !matches!(
@@ -1921,7 +1923,9 @@ pub(super) fn refuses(
                 | BodySemantic::JsExport
                 | BodySemantic::JsExportOut
                 | BodySemantic::JsMarshalToJs
-                | BodySemantic::JsMarshalFromJs,
+                | BodySemantic::JsMarshalFromJs
+                | BodySemantic::JsCodecToJs
+                | BodySemantic::JsCodecFromJs,
         )
     ) {
         return Some(BoundaryDecline::NonCallReference);

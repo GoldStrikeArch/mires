@@ -530,7 +530,9 @@ fn audit_live_items<V>(
                 Some(
                     BodySemantic::JsExportOut
                         | BodySemantic::JsMarshalToJs
-                        | BodySemantic::JsMarshalFromJs,
+                        | BodySemantic::JsMarshalFromJs
+                        | BodySemantic::JsCodecToJs
+                        | BodySemantic::JsCodecFromJs,
                 )
             )
         {

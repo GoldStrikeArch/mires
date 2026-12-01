@@ -21,8 +21,11 @@
 //! [`TAG`]: crate::value::TAG
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
-use rustc_abi::FieldIdx;
+use mires_marker_abi::export::{
+    parse_class_export, ClassExportOp, ExportFieldFlags, ExportSchemaWire,
+};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
@@ -129,6 +132,26 @@ pub(crate) fn signature<'tcx>(
         return None;
     }
 
+    let class_op = is_js_export
+        .then(|| parse_class_export(tcx.symbol_name(instance).name).map(|(_, op)| op))
+        .flatten();
+    if matches!(class_op, Some(ClassExportOp::Drop)) {
+        return None;
+    }
+    let skip_self_ptr_param = matches!(
+        class_op,
+        Some(
+            ClassExportOp::Method(_)
+                | ClassExportOp::ConsumingMethod(_)
+                | ClassExportOp::Getter(_)
+                | ClassExportOp::Setter(_)
+        )
+    );
+    let skip_ctor_ret = matches!(
+        class_op,
+        Some(ClassExportOp::Ctor | ClassExportOp::StaticCtor(_))
+    );
+
     let mut state = DtsState::new(tcx);
     let optional_tail_start = if is_js_export {
         sig.inputs()
@@ -143,6 +166,17 @@ pub(crate) fn signature<'tcx>(
         .zip(sig.inputs())
         .enumerate()
         .map(|(idx, (name, ty))| {
+            if idx == 0 && skip_self_ptr_param {
+                // Instance class helpers receive `__mires_ptr: HostBox<Self>` as param 0, which
+                // `rcgjs_object::dts::module_dts` strips when synthesizing `declare class`. Avoid
+                // walking `HostBox<Self>` here so internal `Self` / `HostBox<T>` type aliases do
+                // not collide with `export declare class Self`.
+                return DtsParam {
+                    name: name.clone(),
+                    ty: "unknown".to_owned(),
+                    optional: false,
+                };
+            }
             if is_js_export && idx >= optional_tail_start {
                 if let Some(inner) = option_inner_ty(tcx, *ty) {
                     return DtsParam {
@@ -161,7 +195,16 @@ pub(crate) fn signature<'tcx>(
         .collect();
     let rust = format!("{sig}");
     let mut throws = None;
-    let ret = if is_js_export {
+    let ret = if skip_ctor_ret {
+        // Class constructors and static constructors return `HostBox<Self>` (or
+        // `Result<HostBox<Self>, E>`); `module_dts` synthesizes the class return type directly,
+        // so only extract `@throws` error metadata without emitting a duplicate `export type Self`.
+        let inner_out = typed_promise_inner(tcx, sig.output()).unwrap_or(sig.output());
+        if let Some((_, err_ty)) = result_type_args(tcx, inner_out) {
+            throws = Some(ts_type(&mut state, err_ty, 0, true));
+        }
+        "void".to_owned()
+    } else if is_js_export {
         if let Some(inner_ty) = typed_promise_inner(tcx, sig.output()) {
             if let Some((ok_ty, err_ty)) = result_type_args(tcx, inner_ty) {
                 let ok_ts = if ok_ty.is_unit() {
@@ -234,9 +277,10 @@ fn extract_doc<'tcx>(tcx: TyCtxt<'tcx>, instance: Instance<'tcx>) -> Vec<String>
     lines
 }
 
-/// Formats `inner` as a TypeScript array type, parenthesizing unions and function types.
+/// Formats `inner` as a TypeScript array type, parenthesizing unions, intersections, and function
+/// types.
 fn ts_array_type(inner: String) -> String {
-    if inner.contains(" | ") || inner.contains(" => ") {
+    if inner.contains(" | ") || inner.contains(" & ") || inner.contains(" => ") {
         format!("({inner})[]")
     } else {
         format!("{inner}[]")
@@ -343,6 +387,65 @@ fn ts_set_type<'tcx>(
     format!("Set<{elem_ts}>")
 }
 
+/// Registers the reusable generic `HostBox<T>` brand alias once per `.d.ts` signature.
+fn register_host_box_type(types: &mut BTreeMap<String, DtsTypeDecl>) {
+    types
+        .entry("HostBox<T>".to_owned())
+        .or_insert_with(|| DtsTypeDecl {
+            exported: true,
+            body: "{ readonly __miresHostBox: T }".to_owned(),
+        });
+}
+
+/// Formats `mires_js::HostBox<T>` as `HostBox<T>` while ensuring the generic brand alias is
+/// declared in `state.types`.
+fn ts_host_box_type<'tcx>(
+    state: &mut DtsState<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    depth: u32,
+) -> String {
+    register_host_box_type(&mut state.types);
+    let inner = args
+        .types()
+        .next()
+        .map(|inner| ts_type(state, inner, depth + 1, true))
+        .unwrap_or_else(|| "unknown".to_owned());
+    format!("HostBox<{inner}>")
+}
+
+/// Formats a callable `(Args, Ret)` generic type (`JsFn` / `DisposableCallback`) as
+/// `(arg0: A, ...) => Ret`.
+fn ts_fn_type<'tcx>(
+    state: &mut DtsState<'tcx>,
+    args: ty::GenericArgsRef<'tcx>,
+    depth: u32,
+) -> String {
+    let mut type_args = args.types();
+    let params_ts = match type_args.next() {
+        Some(args_ty) => match args_ty.kind() {
+            ty::Tuple(elems) => elems
+                .iter()
+                .enumerate()
+                .map(|(i, elem)| format!("arg{i}: {}", ts_type(state, elem, depth + 1, true)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            _ => format!("arg0: {}", ts_type(state, args_ty, depth + 1, true)),
+        },
+        None => String::new(),
+    };
+    let ret_ts = match type_args.next() {
+        Some(ret_ty) if ret_ty.is_unit() => "void".to_owned(),
+        Some(ret_ty) => ts_type(state, ret_ty, depth + 1, true),
+        None => "void".to_owned(),
+    };
+    format!("({params_ts}) => {ret_ts}")
+}
+
+/// Formats a `DisposableCallback<Args, Ret>` from its rendered callable signature.
+fn format_disposable_callback_ts(fn_sig: &str) -> String {
+    format!("({fn_sig}) & {{ dispose(): void }}")
+}
+
 /// Formats a canonical [`BoundaryKind`] ADT for `#[js_export]` `.d.ts` output.
 ///
 /// Returns `None` for ordinary user ADTs (`BoundaryKind::None`) and opaque handles
@@ -357,6 +460,11 @@ fn boundary_adt_ts<'tcx>(
     match kind {
         BoundaryKind::None | BoundaryKind::Opaque => None,
         BoundaryKind::HostAny => Some("unknown".to_owned()),
+        BoundaryKind::JsObject => Some("Record<string, unknown>".to_owned()),
+        BoundaryKind::HostBox => Some(ts_host_box_type(state, args, depth)),
+        BoundaryKind::DisposableCallback => Some(format_disposable_callback_ts(&ts_fn_type(
+            state, args, depth,
+        ))),
         BoundaryKind::JsUint8Array => Some("Uint8Array".to_owned()),
         BoundaryKind::JsString | BoundaryKind::String => Some("string".to_owned()),
         BoundaryKind::JsArray => {
@@ -411,29 +519,7 @@ fn boundary_adt_ts<'tcx>(
                 ts_type(state, inner_ty, depth + 1, true)
             ))
         }
-        BoundaryKind::JsFn => {
-            let mut type_args = args.types();
-            let params_ts = match type_args.next() {
-                Some(args_ty) => match args_ty.kind() {
-                    ty::Tuple(elems) => elems
-                        .iter()
-                        .enumerate()
-                        .map(|(i, elem)| {
-                            format!("arg{i}: {}", ts_type(state, elem, depth + 1, true))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    _ => format!("arg0: {}", ts_type(state, args_ty, depth + 1, true)),
-                },
-                None => String::new(),
-            };
-            let ret_ts = match type_args.next() {
-                Some(ret_ty) if ret_ty.is_unit() => "void".to_owned(),
-                Some(ret_ty) => ts_type(state, ret_ty, depth + 1, true),
-                None => "void".to_owned(),
-            };
-            Some(format!("({params_ts}) => {ret_ts}"))
-        }
+        BoundaryKind::JsFn => Some(ts_fn_type(state, args, depth)),
         BoundaryKind::StdHashMap
         | BoundaryKind::HostHashMap
         | BoundaryKind::BTreeMap
@@ -450,7 +536,7 @@ fn boundary_adt_ts<'tcx>(
                 .next()
                 .map(|inner| ts_type(state, inner, depth + 1, true))
                 .unwrap_or_else(|| "unknown".to_owned());
-            Some(if inner.contains(" => ") {
+            Some(if inner.contains(" => ") || inner.contains(" & ") {
                 format!("({inner}) | undefined")
             } else {
                 format!("{inner} | undefined")
@@ -555,8 +641,75 @@ fn ts_type<'tcx>(
     }
 }
 
-/// Renders a `#[js_opaque]` ADT's TypeScript representation, substituting concrete generic type
-/// arguments into explicit `ts = "..."` templates and disambiguating generic branded handles.
+/// Whether an explicit `#[js_opaque]` / `#[js_interface]` `__MIRES_TS_TYPE` template represents a
+/// structural object or intersection-object shape (for example `"{ items: T[] }"` or
+/// `"BaseProps & { items: T[] }"`) that should be hoisted into a named exported type alias.
+fn is_structural_interface_template(template: &str) -> bool {
+    let trimmed = template.trim();
+    if trimmed.starts_with('{') {
+        if let Some((_, end)) = parse_positional_placeholder(trimmed, 0) {
+            if end == trimmed.len() {
+                return false;
+            }
+        }
+        return true;
+    }
+    trimmed.contains(" & ")
+}
+
+/// Visits any `extends` base interfaces or nested field types recorded on a `#[js_interface]`
+/// struct via its hidden `__mires_ts_deps` helper so their TypeScript aliases are emitted in
+/// `.d.mts` even when not directly named in a `#[js_export]` signature.
+fn register_interface_ts_deps<'tcx>(
+    state: &mut DtsState<'tcx>,
+    def_id: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+    depth: u32,
+) {
+    let tcx = state.tcx;
+    for &impl_id in tcx.inherent_impls(def_id) {
+        for item in tcx.associated_items(impl_id).in_definition_order() {
+            if matches!(item.kind, ty::AssocKind::Fn { .. })
+                && item
+                    .opt_name()
+                    .is_some_and(|name| name.as_str() == "__mires_ts_deps")
+            {
+                let sig = tcx.fn_sig(item.def_id).instantiate(tcx, args).skip_binder();
+                if let Some(&param_ty) = sig.inputs().first() {
+                    let norm = tcx.normalize_erasing_regions(
+                        crate::value::typing_env(),
+                        ty::Unnormalized::new_wip(param_ty),
+                    );
+                    if let ty::Tuple(elems) = norm.kind() {
+                        for elem in elems.iter() {
+                            let _ = ts_type(state, elem, depth + 1, true);
+                        }
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// Builds `(decl_key, body, call_ref)` for a generic structural `#[js_interface]` alias such as
+/// `ListProps<T>` instantiated at `rendered_args` (e.g. `["Item"]`).
+fn generic_interface_decl(
+    base: &str,
+    template: &str,
+    param_names: &[String],
+    rendered_args: &[String],
+) -> (String, String, String) {
+    let body = substitute_opaque_ts_with(template, param_names, |idx| param_names[idx].clone());
+    let decl_key = format!("{base}<{}>", param_names.join(", "));
+    let call_ref = format!("{base}<{}>", rendered_args.join(", "));
+    (decl_key, body, call_ref)
+}
+
+/// Renders a `#[js_opaque]` ADT's TypeScript representation, hoisting structural `#[js_interface]`
+/// shapes (including generic interfaces) into named exported aliases, substituting concrete
+/// generic type arguments into inline `ts = "..."` templates, and disambiguating generic branded
+/// handles.
 fn render_opaque_ts<'tcx>(
     state: &mut DtsState<'tcx>,
     ty: Ty<'tcx>,
@@ -570,11 +723,12 @@ fn render_opaque_ts<'tcx>(
     match opaque {
         OpaqueTs::Explicit(template) => {
             if type_args.is_empty() {
-                // Structural object types (such as those synthesized by `#[js_interface]`) are
-                // emitted as named exported TypeScript aliases on `#[js_export]` boundaries so TS
-                // consumers can `import type { CounterProps }` cleanly instead of repeating inline
-                // object shapes at every call site.
-                if is_js_export && template.starts_with('{') && template.ends_with('}') {
+                // Structural object types (such as those synthesized by `#[js_interface]` or
+                // `#[js_interface(extends = ...)]`) are emitted as named exported TypeScript
+                // aliases on `#[js_export]` boundaries so TS consumers can
+                // `import type { CounterProps }` cleanly instead of repeating inline object shapes
+                // at every call site.
+                if is_js_export && is_structural_interface_template(&template) {
                     let (name, already_registered) = state.resolve_nominal_name(ty, true);
                     if !already_registered {
                         state.types.insert(
@@ -584,12 +738,51 @@ fn render_opaque_ts<'tcx>(
                                 body: template,
                             },
                         );
+                        register_interface_ts_deps(state, def_id, args, depth);
                     }
                     return Some(name);
+                }
+                if is_js_export {
+                    register_interface_ts_deps(state, def_id, args, depth);
                 }
                 return Some(template);
             }
             let param_names = opaque_type_param_names(state.tcx, def_id, args);
+            if is_js_export
+                && is_structural_interface_template(&template)
+                && param_names.len() == type_args.len()
+                && param_names.iter().all(|name| !name.is_empty())
+            {
+                if let Some(existing) = state.resolved_names.get(&ty).cloned() {
+                    return Some(existing);
+                }
+                let raw_base = pascal_ident(state.tcx.item_name(def_id).as_str());
+                let base = if raw_base.is_empty()
+                    || raw_base.chars().next().is_some_and(|c| c.is_ascii_digit())
+                {
+                    format!("T{raw_base}")
+                } else {
+                    raw_base
+                };
+                // Visit every concrete type argument so referenced types (such as `Item` in
+                // `ListProps<Item>`) are registered in `state.types`.
+                let rendered_args: Vec<String> = type_args
+                    .iter()
+                    .map(|arg_ty| ts_type(state, *arg_ty, depth + 1, true))
+                    .collect();
+                let (decl_key, body, call_ref) =
+                    generic_interface_decl(&base, &template, &param_names, &rendered_args);
+                state.types.entry(decl_key).or_insert_with(|| DtsTypeDecl {
+                    exported: true,
+                    body,
+                });
+                state.resolved_names.insert(ty, call_ref.clone());
+                register_interface_ts_deps(state, def_id, args, depth);
+                return Some(call_ref);
+            }
+            if is_js_export {
+                register_interface_ts_deps(state, def_id, args, depth);
+            }
             let mut rendered: Vec<Option<String>> = vec![None; type_args.len()];
             let result = substitute_opaque_ts_with(&template, &param_names, |idx| {
                 if let Some(existing) = &rendered[idx] {
@@ -832,6 +1025,101 @@ fn opaque_handle(tcx: TyCtxt<'_>, def_id: DefId) -> Option<OpaqueTs> {
     }
 }
 
+/// Context shared when rendering the fields of a struct or enum variant into TypeScript object
+/// members.
+struct VariantFieldsCtx<'a, 'tcx> {
+    def_id: DefId,
+    is_enum: bool,
+    args: ty::GenericArgsRef<'tcx>,
+    schema: Option<&'a ExportSchemaWire>,
+    depth: u32,
+    is_js_export: bool,
+}
+
+/// Renders all visible fields of `variant` for `.d.ts`, honoring unified `ExportSchemaWire`
+/// directives (`skip`, `default`, `skip_if_none`, wire renames, and JSON-quoted keys) on
+/// `#[js_export]` boundaries.
+fn render_variant_fields<'tcx>(
+    state: &mut DtsState<'tcx>,
+    ctx: &VariantFieldsCtx<'_, 'tcx>,
+    variant: &ty::VariantDef,
+) -> Vec<String> {
+    let tcx = state.tcx;
+    let variant_opt = ctx.is_enum.then(|| variant.name.as_str());
+    let mut members = Vec::with_capacity(variant.fields.len());
+    for (field_idx, field) in variant.fields.iter_enumerated() {
+        let rust_field = field.name.as_str();
+        if ctx.is_js_export {
+            let flags = ctx.schema.map_or(ExportFieldFlags::default(), |schema| {
+                schema.field_flags(variant_opt, rust_field)
+            });
+            if flags.skip {
+                continue;
+            }
+            let rust_field_ty =
+                tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
+            let default_key = crate::naming::Namer::field_name(variant, field_idx);
+            let (is_option, ty_ts) = if let Some(inner) = option_inner_ty(tcx, rust_field_ty) {
+                (true, ts_type(state, inner, ctx.depth + 1, true))
+            } else {
+                (false, ts_type(state, rust_field_ty, ctx.depth + 1, true))
+            };
+            if let Some(member) = schema_field_member(
+                ctx.schema,
+                variant_opt,
+                rust_field,
+                &default_key,
+                is_option,
+                &ty_ts,
+            ) {
+                members.push(member);
+            }
+        } else {
+            let rust_field_ty =
+                tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, ctx.args));
+            let field_name = crate::naming::raw_internal_field_rename(
+                tcx,
+                ctx.def_id,
+                ctx.is_enum,
+                variant,
+                field_idx,
+            )
+            .map(|renamed| format_ts_prop_key(&renamed))
+            .unwrap_or_else(|| rust_field.to_owned());
+            let field_ty = ts_type(state, rust_field_ty, ctx.depth + 1, false);
+            members.push(format!("{field_name}: {field_ty}"));
+        }
+    }
+    members
+}
+
+/// Formats one exported struct/variant field member according to `schema` (`skip`, `default`,
+/// `skip_if_none`, wire renames, and quoted non-identifier property keys).
+fn schema_field_member(
+    schema: Option<&ExportSchemaWire>,
+    variant: Option<&str>,
+    rust_field: &str,
+    default_key: &str,
+    is_option: bool,
+    ty_ts: &str,
+) -> Option<String> {
+    let flags = schema.map_or(ExportFieldFlags::default(), |s| {
+        s.field_flags(variant, rust_field)
+    });
+    if flags.skip {
+        return None;
+    }
+    let key = schema
+        .and_then(|s| s.field_js_name(variant, rust_field))
+        .unwrap_or(default_key);
+    let formatted_key = format_ts_prop_key(key);
+    if is_option || flags.default {
+        Some(format!("{formatted_key}?: {ty_ts}"))
+    } else {
+        Some(format!("{formatted_key}: {ty_ts}"))
+    }
+}
+
 /// A struct, as an object type keyed by field name.
 fn ts_struct<'tcx>(
     state: &mut DtsState<'tcx>,
@@ -861,23 +1149,18 @@ fn ts_struct<'tcx>(
             body: "unknown".to_owned(),
         },
     );
-    let members: Vec<String> = variant
-        .fields
-        .iter_enumerated()
-        .map(|(field_idx, field)| {
-            let rust_field_ty =
-                tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, args));
-            let field_name = ts_field_name(tcx, def.did(), false, variant, field_idx, is_js_export);
-            if is_js_export {
-                if let Some(inner) = option_inner_ty(tcx, rust_field_ty) {
-                    let inner_ts = ts_type(state, inner, depth + 1, true);
-                    return format!("{field_name}?: {inner_ts}");
-                }
-            }
-            let field_ty = ts_type(state, rust_field_ty, depth + 1, is_js_export);
-            format!("{field_name}: {field_ty}")
-        })
-        .collect();
+    let schema = is_js_export
+        .then(|| crate::naming::export_schema(tcx, def.did()))
+        .flatten();
+    let ctx = VariantFieldsCtx {
+        def_id: def.did(),
+        is_enum: false,
+        args,
+        schema: schema.as_ref(),
+        depth,
+        is_js_export,
+    };
+    let members = render_variant_fields(state, &ctx, variant);
     state.types.insert(
         name.clone(),
         DtsTypeDecl {
@@ -888,30 +1171,27 @@ fn ts_struct<'tcx>(
     name
 }
 
-/// Formats a struct or variant field name for TypeScript.
-///
-/// Explicit `#[js_export(rename_all / rename)]` entries win first. On `#[js_export]` boundaries
-/// unrenamed fields delegate to [`crate::naming::Namer::field_name`] so positional `_0` fields,
-/// `TAG_` escaping, and JS reserved-word sanitization match the marshaled runtime object shape.
-/// Raw signatures keep Rust's bare field names for compatibility with raw `.d.ts` goldens.
-fn ts_field_name(
-    tcx: TyCtxt<'_>,
-    def_id: DefId,
-    is_enum: bool,
-    variant: &ty::VariantDef,
-    field_idx: FieldIdx,
-    is_js_export: bool,
-) -> String {
-    if let Some(renamed) =
-        crate::naming::export_field_rename(tcx, def_id, is_enum, variant, field_idx)
-    {
-        return format_ts_prop_key(&renamed);
+/// Quotes an arbitrary string as a valid JSON / TypeScript string literal.
+fn quote_ts_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            other => out.push(other),
+        }
     }
-    if is_js_export {
-        format_ts_prop_key(&crate::naming::Namer::field_name(variant, field_idx))
-    } else {
-        variant.fields[field_idx].name.as_str().to_owned()
-    }
+    out.push('"');
+    out
 }
 
 /// Formats a TypeScript object property name, quoting keys that are not plain JS identifiers
@@ -925,7 +1205,7 @@ fn format_ts_prop_key(name: &str) -> String {
     if is_plain_ident {
         name.to_owned()
     } else {
-        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+        quote_ts_string(name)
     }
 }
 
@@ -935,6 +1215,21 @@ fn object(members: &[String]) -> String {
         true => "{}".to_owned(),
         false => format!("{{ {} }}", members.join("; ")),
     }
+}
+
+/// Resolves the TypeScript discriminant literal name for an enum variant, honoring
+/// `ExportSchemaWire::variant_js_name` on `#[js_export]` boundaries.
+fn resolve_enum_variant_name<'a>(
+    schema: Option<&'a ExportSchemaWire>,
+    rust_variant: &'a str,
+    is_js_export: bool,
+) -> &'a str {
+    if is_js_export {
+        if let Some(renamed) = schema.and_then(|s| s.variant_js_name(rust_variant)) {
+            return renamed;
+        }
+    }
+    rust_variant
 }
 
 /// An enum, as whatever its runtime representation is.
@@ -975,38 +1270,35 @@ fn ts_enum<'tcx>(
     );
 
     let fieldless = matches!(repr, EnumRepr::Tag { fieldless: true });
-    let custom_tag = is_js_export
-        .then(|| crate::naming::export_enum_tag(tcx, def.did()))
+    let schema = is_js_export
+        .then(|| crate::naming::export_schema(tcx, def.did()))
         .flatten();
+    let custom_tag = schema
+        .as_ref()
+        .and_then(|s| s.tag.as_deref())
+        .filter(|tag| !tag.is_empty() && *tag != TAG);
+    let ctx = VariantFieldsCtx {
+        def_id: def.did(),
+        is_enum: true,
+        args,
+        schema: schema.as_ref(),
+        depth,
+        is_js_export,
+    };
     let arms: Vec<String> = def
         .variants()
         .iter()
         .map(|variant| {
+            let variant_js =
+                resolve_enum_variant_name(schema.as_ref(), variant.name.as_str(), is_js_export);
             // A wholly fieldless enum is the bare string; a mixed one keeps the object form even
             // for its empty variants, because such a value has to have an identity to write
             // through.
             if fieldless {
-                return format!("\"{}\"", variant.name);
+                return quote_ts_string(variant_js);
             }
-            let mut members = vec![format_enum_tag_member(
-                custom_tag.as_deref(),
-                variant.name.as_str(),
-                is_js_export,
-            )];
-            members.extend(variant.fields.iter_enumerated().map(|(field_idx, field)| {
-                let rust_field_ty =
-                    tcx.normalize_erasing_regions(crate::value::typing_env(), field.ty(tcx, args));
-                let field_name =
-                    ts_field_name(tcx, def.did(), true, variant, field_idx, is_js_export);
-                if is_js_export {
-                    if let Some(inner) = option_inner_ty(tcx, rust_field_ty) {
-                        let inner_ts = ts_type(state, inner, depth + 1, true);
-                        return format!("{field_name}?: {inner_ts}");
-                    }
-                }
-                let field_ty = ts_type(state, rust_field_ty, depth + 1, is_js_export);
-                format!("{field_name}: {field_ty}")
-            }));
+            let mut members = vec![format_enum_tag_member(custom_tag, variant_js, is_js_export)];
+            members.extend(render_variant_fields(state, &ctx, variant));
             object(&members)
         })
         .collect();
@@ -1022,8 +1314,9 @@ fn ts_enum<'tcx>(
 
 /// Formats the discriminant property member of a tagged enum variant for `.d.mts`.
 ///
-/// On `#[js_export]` boundaries (`is_js_export == true`), a custom `#[js_export(tag = "..")]`
-/// key overrides `"TAG"`; raw exports (`is_js_export == false`) always keep `"TAG"`.
+/// On `#[js_export]` boundaries (`is_js_export == true`), a custom `#[js_export(tag = "..")]` /
+/// `#[js(tag = "..")]` key overrides `"TAG"`; raw exports (`is_js_export == false`) always keep
+/// `"TAG"`.
 fn format_enum_tag_member(
     custom_tag: Option<&str>,
     variant_name: &str,
@@ -1036,7 +1329,11 @@ fn format_enum_tag_member(
     } else {
         TAG
     };
-    format!("{tag_prop}: \"{variant_name}\"")
+    format!(
+        "{}: {}",
+        format_ts_prop_key(tag_prop),
+        quote_ts_string(variant_name)
+    )
 }
 
 /// Converts an arbitrary Rust identifier or path string into a PascalCase TypeScript fragment.
@@ -1276,5 +1573,267 @@ mod tests {
         assert_eq!(format_ts_prop_key("$val_0"), "$val_0");
         assert_eq!(format_ts_prop_key("first-name"), "\"first-name\"");
         assert_eq!(format_ts_prop_key("x-api-key"), "\"x-api-key\"");
+        assert_eq!(format_ts_prop_key("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
+    }
+
+    #[test]
+    fn wave4_host_box_disposable_callback_and_array_parenthesization() {
+        let mut types = BTreeMap::new();
+        register_host_box_type(&mut types);
+        register_host_box_type(&mut types);
+        assert_eq!(types.len(), 1);
+        assert_eq!(
+            types.get("HostBox<T>"),
+            Some(&DtsTypeDecl {
+                exported: true,
+                body: "{ readonly __miresHostBox: T }".to_owned(),
+            })
+        );
+
+        let cb = format_disposable_callback_ts("(arg0: number, arg1: string) => boolean");
+        assert_eq!(
+            cb,
+            "((arg0: number, arg1: string) => boolean) & { dispose(): void }"
+        );
+        assert_eq!(
+            ts_array_type(cb),
+            "(((arg0: number, arg1: string) => boolean) & { dispose(): void })[]"
+        );
+        assert_eq!(
+            ts_array_type("Base & { x: number }".to_owned()),
+            "(Base & { x: number })[]"
+        );
+    }
+
+    #[test]
+    fn export_schema_controls_skip_default_variant_renames_and_quoted_keys() {
+        use mires_marker_abi::export::{ExportFieldWire, ExportVariantWire};
+
+        let schema = ExportSchemaWire {
+            tag: Some("event-type".to_owned()),
+            variants: vec![ExportVariantWire {
+                rust_variant: "ResizeView".to_owned(),
+                js_name: "resize-view".to_owned(),
+            }],
+            fields: vec![
+                ExportFieldWire {
+                    variant: None,
+                    rust_field: "internal".to_owned(),
+                    js_name: None,
+                    flags: ExportFieldFlags {
+                        skip: true,
+                        default: false,
+                        skip_if_none: false,
+                    },
+                },
+                ExportFieldWire {
+                    variant: None,
+                    rust_field: "view_width".to_owned(),
+                    js_name: Some("view-width".to_owned()),
+                    flags: ExportFieldFlags::default(),
+                },
+                ExportFieldWire {
+                    variant: None,
+                    rust_field: "kebab_key".to_owned(),
+                    js_name: Some("kebab-key".to_owned()),
+                    flags: ExportFieldFlags {
+                        skip: false,
+                        default: true,
+                        skip_if_none: false,
+                    },
+                },
+                ExportFieldWire {
+                    variant: None,
+                    rust_field: "label".to_owned(),
+                    js_name: None,
+                    flags: ExportFieldFlags {
+                        skip: false,
+                        default: false,
+                        skip_if_none: true,
+                    },
+                },
+            ],
+        };
+
+        // Skipped field is omitted.
+        assert_eq!(
+            schema_field_member(Some(&schema), None, "internal", "internal", false, "number"),
+            None
+        );
+        // Non-ident key is JSON-quoted.
+        assert_eq!(
+            schema_field_member(
+                Some(&schema),
+                None,
+                "view_width",
+                "view_width",
+                false,
+                "number"
+            ),
+            Some("\"view-width\": number".to_owned())
+        );
+        // `default` marks non-Option field optional with quoted key.
+        assert_eq!(
+            schema_field_member(
+                Some(&schema),
+                None,
+                "kebab_key",
+                "kebab_key",
+                false,
+                "string"
+            ),
+            Some("\"kebab-key\"?: string".to_owned())
+        );
+        // `Option<T>` (including with `skip_if_none`) renders optional.
+        assert_eq!(
+            schema_field_member(Some(&schema), None, "label", "label", true, "string"),
+            Some("label?: string".to_owned())
+        );
+        // Enum variant rename and custom non-identifier tag key.
+        let variant_js = resolve_enum_variant_name(Some(&schema), "ResizeView", true);
+        assert_eq!(variant_js, "resize-view");
+        assert_eq!(
+            resolve_enum_variant_name(Some(&schema), "ResizeView", false),
+            "ResizeView"
+        );
+        assert_eq!(
+            format_enum_tag_member(schema.tag.as_deref(), variant_js, true),
+            "\"event-type\": \"resize-view\""
+        );
+    }
+
+    #[test]
+    fn generic_js_interface_hoists_structural_and_extended_aliases() {
+        assert!(is_structural_interface_template(
+            "{ items: T[]; onSelect: (arg0: T) => void }"
+        ));
+        assert!(is_structural_interface_template(
+            "BaseProps & { items: T[] }"
+        ));
+        assert!(!is_structural_interface_template("Signal<T>"));
+        assert!(!is_structural_interface_template("{0}"));
+        assert!(!is_structural_interface_template("HTMLElement"));
+
+        let (key, body, call_ref) = generic_interface_decl(
+            "ListProps",
+            "{ items: T[]; onSelect: (arg0: T) => void }",
+            &["T".to_owned()],
+            &["Item".to_owned()],
+        );
+        assert_eq!(key, "ListProps<T>");
+        assert_eq!(body, "{ items: T[]; onSelect: (arg0: T) => void }");
+        assert_eq!(call_ref, "ListProps<Item>");
+
+        let (key, body, call_ref) = generic_interface_decl(
+            "ChildProps",
+            "BaseProps & { items: {0}[]; key: K }",
+            &["T".to_owned(), "K".to_owned()],
+            &["number".to_owned(), "string".to_owned()],
+        );
+        assert_eq!(key, "ChildProps<T, K>");
+        assert_eq!(body, "BaseProps & { items: T[]; key: K }");
+        assert_eq!(call_ref, "ChildProps<number, string>");
+
+        // Verify `rcgjs_object::dts::module_dts` emits and deduplicates generic `HostBox<T>` and
+        // `ListProps<T>` aliases cleanly across multiple exported functions.
+        let mut types_a = BTreeMap::new();
+        register_host_box_type(&mut types_a);
+        types_a.insert(
+            "ListProps<T>".to_owned(),
+            DtsTypeDecl {
+                exported: true,
+                body: "{ items: T[] }".to_owned(),
+            },
+        );
+        types_a.insert(
+            "Item".to_owned(),
+            DtsTypeDecl {
+                exported: true,
+                body: "{ id: number }".to_owned(),
+            },
+        );
+        let mut types_b = BTreeMap::new();
+        register_host_box_type(&mut types_b);
+        types_b.insert(
+            "ListProps<T>".to_owned(),
+            DtsTypeDecl {
+                exported: true,
+                body: "{ items: T[] }".to_owned(),
+            },
+        );
+
+        let make_link_item = |name: &str, dts: Dts| rcgjs_object::item::LinkItem {
+            name: rcgjs_object::item::JsName::new(name.to_owned()),
+            kind: rcgjs_object::item::ItemKind::Fn,
+            js: String::new(),
+            refs: Default::default(),
+            zombies: Vec::new(),
+            linkage: rcgjs_object::item::Linkage::exported(name.to_owned()),
+            debug_path: name.to_owned(),
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: Default::default(),
+            dts: Some(dts),
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+        let fn_a = make_link_item(
+            "make_list",
+            Dts {
+                params: vec![DtsParam {
+                    name: "props".to_owned(),
+                    ty: "ListProps<Item>".to_owned(),
+                    optional: false,
+                }],
+                ret: "HostBox<Item>".to_owned(),
+                types: types_a,
+                rust: "fn(ListProps<Item>) -> HostBox<Item>".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            },
+        );
+        let fn_b = make_link_item(
+            "make_num_list",
+            Dts {
+                params: vec![DtsParam {
+                    name: "props".to_owned(),
+                    ty: "ListProps<number>".to_owned(),
+                    optional: false,
+                }],
+                ret: "HostBox<number>".to_owned(),
+                types: types_b,
+                rust: "fn(ListProps<i32>) -> HostBox<i32>".to_owned(),
+                throws: None,
+                docs: Vec::new(),
+            },
+        );
+        let rendered = rcgjs_object::dts::module_dts("demo", &[&fn_a, &fn_b]);
+        assert_eq!(
+            rendered
+                .matches("export type HostBox<T> = { readonly __miresHostBox: T };\n")
+                .count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered
+                .matches("export type ListProps<T> = { items: T[] };\n")
+                .count(),
+            1,
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "export declare function make_list(props: ListProps<Item>): HostBox<Item>;\n"
+            ),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(
+                "export declare function make_num_list(props: ListProps<number>): HostBox<number>;\n"
+            ),
+            "{rendered}"
+        );
     }
 }

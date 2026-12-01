@@ -153,6 +153,30 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
         mut self,
         result: Result<Body, EncodeDecline>,
     ) -> (Result<EncodedJir, EncodeDecline>, Vec<PendingVtable<'tcx>>) {
+        if let Ok(body) = &result {
+            if matches!(
+                body.semantic,
+                BodySemantic::JsExport
+                    | BodySemantic::JsExportOut
+                    | BodySemantic::JsMarshalToJs
+                    | BodySemantic::JsMarshalFromJs
+                    | BodySemantic::JsCodecToJs
+                    | BodySemantic::JsCodecFromJs
+            ) {
+                let default_fns = self.types.interns.reachable_export_default_fns(
+                    body.signature
+                        .arguments
+                        .iter()
+                        .copied()
+                        .chain([body.signature.result]),
+                );
+                for name_id in default_fns {
+                    if let Some(name) = self.types.interns.str(name_id) {
+                        self.extra_refs.insert(JsName::new(name.to_owned()));
+                    }
+                }
+            }
+        }
         let extra_refs = std::mem::take(&mut self.extra_refs);
         let pending_vtables = std::mem::take(&mut self.pending_vtables);
         match self.finish(result) {
@@ -189,6 +213,8 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 return Err(EncodeDecline::Codec { message });
             }
         }
+        self.cgu
+            .queue_pending_defaults(self.types.take_pending_defaults());
         Ok(JirItem { body, origins })
     }
 

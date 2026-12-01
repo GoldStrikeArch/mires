@@ -7,10 +7,10 @@
 
 use std::collections::BTreeSet;
 
-use rcgjs_object::jir::interns::Interns;
+use rcgjs_object::jir::interns::{Interns, StrId};
 use rcgjs_object::jir::types::{
-    AllocatorIdentity, BoundaryKind, EnumRepr, FieldDescriptor, FieldKey, NominalForm,
-    PinnedBoundary, PointerForm, TypeId, TypeKind, TypeTable, VariantDescriptor,
+    AllocatorIdentity, BoundaryKind, EnumRepr, ExportFieldSchema, FieldDescriptor, FieldKey,
+    NominalForm, PinnedBoundary, PointerForm, TypeId, TypeKind, TypeTable, VariantDescriptor,
 };
 use rcgjs_object::jsast::{self, Expr};
 
@@ -24,13 +24,54 @@ pub(super) enum Dir {
     RustToJs,
 }
 
-/// Direction and `&str` representation mode for a boundary conversion query.
+/// Wire encoding style across the JS↔Rust boundary.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum WireStyle {
+    /// Default `#[js_export]` / `mires::marshal_{to,from}_js` style: zero-wrapper identity for
+    /// primitives and unannotated aggregates, `Option::None` ↔ `undefined`, `BigInt` for 64-bit
+    /// integers, internal `{ TAG: ... }` (or custom `tag_key`) enums.
+    #[default]
+    Export,
+    /// `#[derive(ToJs, FromJs)]` serde-JSON-compatible wire style (`BodySemantic::JsCodec*`).
+    JsonCodec,
+}
+
+/// Direction, `&str` representation mode, and wire style for a boundary conversion query.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ConvertMode {
     pub(super) dir: Dir,
     /// Convert `&str` (`PointerForm::Str`) directly via `__rt.bstr_in` / `__rt.bstr_out` (or
     /// fat-slice `str_bytes` / `fstr_out`) when byte-string / fat-slice mode is active.
     pub(super) convert_str_refs: bool,
+    pub(super) style: WireStyle,
+}
+
+impl ConvertMode {
+    #[inline]
+    pub(super) const fn export(dir: Dir, convert_str_refs: bool) -> Self {
+        Self {
+            dir,
+            convert_str_refs,
+            style: WireStyle::Export,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn json_codec(dir: Dir, convert_str_refs: bool) -> Self {
+        Self {
+            dir,
+            convert_str_refs,
+            style: WireStyle::JsonCodec,
+        }
+    }
+}
+
+/// Host handle type check emitted on `JsonCodec` input for `JsString`, `JsObject`, and `JsArray`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum CodecHostKind {
+    String,
+    Object,
+    Array,
 }
 
 /// Canonical classification of a top-level `#[js_export]` or `#[js_export] async` return type.
@@ -79,24 +120,68 @@ pub(super) enum MarshalPlan<'a> {
     HostHashMap(MiresJsHashMapInfo),
     /// `mires_js::collections::HashSet<T>` (JS `Set` / iterable ↔ host `Map<T, true>`).
     HostHashSet(MiresJsHashSetInfo),
-    /// Tuple `(T0, T1, ...)` with at least one converting element.
+    /// Tuple `(T0, T1, ...)` with at least one converting element (or any non-empty tuple in
+    /// `JsonCodec`).
     Tuple(&'a [TypeId]),
-    /// Fixed-length array `[T; N]` whose element type requires conversion.
-    Array { elem_ty: TypeId },
-    /// Nominal struct with at least one converting field.
-    Struct { fields: &'a [FieldDescriptor] },
+    /// Fixed-length array `[T; N]` whose element type requires conversion (or any array in
+    /// `JsonCodec`).
+    Array { elem_ty: TypeId, length: u64 },
+    /// Nominal struct with at least one converting field or an `ExportSchema` (or any non-unit
+    /// struct in `JsonCodec`).
+    Struct {
+        ty: TypeId,
+        fields: &'a [FieldDescriptor],
+    },
     /// Niche-encoded nominal enum (`NullNiche` / `SentinelNiche`) whose payload requires
     /// conversion.
     EnumNiche { repr: EnumRepr, payload_ty: TypeId },
+    /// Fieldless nominal enum carrying an `ExportSchema` variant rename or custom `tag_key` in
+    /// `WireStyle::Export`.
+    EnumFieldless {
+        ty: TypeId,
+        repr: EnumRepr,
+        variants: &'a [VariantDescriptor],
+        js_tag: Option<&'a str>,
+    },
     /// Tagged nominal enum (`Tag` / `IntTag`, non-fieldless) where at least one variant has a
-    /// converting field (includes non-top-level `Result<T, E>`), or where a custom JS discriminant
-    /// tag key (`#[js_export(tag = "..")]`) differs from internal `"TAG"`.
+    /// converting field (includes non-top-level `Result<T, E>`), where a custom JS discriminant
+    /// tag key (`#[js_export(tag = "..")]`) differs from internal `"TAG"`, or where an
+    /// `ExportSchema` is attached.
     EnumTagged {
         ty: TypeId,
         repr: EnumRepr,
         variants: &'a [VariantDescriptor],
         js_tag: &'a str,
     },
+    /// Nominal enum (including `Result<T, E>`) in `WireStyle::JsonCodec` (internally tagged when
+    /// `tag_key` is `Some`, externally tagged when `None`).
+    EnumCodec {
+        ty: TypeId,
+        repr: Option<EnumRepr>,
+        variants: &'a [VariantDescriptor],
+        tag_key: Option<&'a str>,
+    },
+    /// `()`, unit struct, or ZST leaf in `WireStyle::JsonCodec` (`null` out, `null`/`undefined` in).
+    CodecUnit,
+    /// `bool` strict check in `WireStyle::JsonCodec` (`JsToRust`).
+    CodecBool,
+    /// 8/16/32-bit integer strict range/integer check in `WireStyle::JsonCodec` (`JsToRust`).
+    CodecInt {
+        signed: bool,
+        bits: u32,
+        type_label: &'static str,
+    },
+    /// 64/128-bit integer in `WireStyle::JsonCodec` (`Number(v)` out; `bigint | number` in).
+    CodecBigInt { signed: bool, bits: u32 },
+    /// `f32`/`f64` strict number check in `WireStyle::JsonCodec` (`JsToRust`).
+    CodecFloat { bits: u32 },
+    /// `char` in `WireStyle::JsonCodec` (`String.fromCodePoint` out; single-scalar string in).
+    CodecChar,
+    /// `JsString`/`JsObject`/`JsArray` runtime validation in `WireStyle::JsonCodec` (`JsToRust`).
+    CodecHostCheck(CodecHostKind),
+    /// `mires_js::DisposableCallback<Args, Ret>` (`{ func: JsFn, active: bool }` ↔ callable JS
+    /// function with `.dispose()`).
+    DisposableCallback { func_key: StrId, active_key: StrId },
 }
 
 impl MarshalPlan<'_> {
@@ -110,7 +195,17 @@ impl MarshalPlan<'_> {
     /// code size rather than wrapping an already tiny inline expression.
     pub(super) fn is_worth_hoisting(&self, cx: &BoundaryCx<'_>, dir: Dir) -> bool {
         match self {
-            Self::Identity | Self::StrRef | Self::Option(_) => false,
+            Self::Identity
+            | Self::StrRef
+            | Self::Option(_)
+            | Self::CodecUnit
+            | Self::CodecBool
+            | Self::DisposableCallback { .. } => false,
+            Self::CodecBigInt { .. }
+            | Self::CodecChar
+            | Self::CodecInt { .. }
+            | Self::CodecFloat { .. }
+            | Self::CodecHostCheck(_) => dir == Dir::JsToRust,
             Self::String { .. } => match dir {
                 Dir::JsToRust => true,
                 Dir::RustToJs => !cx.heap.native_string_enabled,
@@ -131,7 +226,9 @@ impl MarshalPlan<'_> {
             | Self::Array { .. }
             | Self::Struct { .. }
             | Self::EnumNiche { .. }
-            | Self::EnumTagged { .. } => true,
+            | Self::EnumFieldless { .. }
+            | Self::EnumTagged { .. }
+            | Self::EnumCodec { .. } => true,
         }
     }
 
@@ -139,9 +236,19 @@ impl MarshalPlan<'_> {
     /// (used by [`super::MarshalPool`] Pass 1 cycle detection and reuse counting).
     pub(super) fn child_types(&self, cx: &BoundaryCx<'_>, mode: ConvertMode) -> Vec<TypeId> {
         match self {
-            Self::Identity | Self::StrRef | Self::String { .. } | Self::HostHashSet(_) => {
-                Vec::new()
-            }
+            Self::Identity
+            | Self::StrRef
+            | Self::String { .. }
+            | Self::HostHashSet(_)
+            | Self::EnumFieldless { .. }
+            | Self::CodecUnit
+            | Self::CodecBool
+            | Self::CodecInt { .. }
+            | Self::CodecBigInt { .. }
+            | Self::CodecFloat { .. }
+            | Self::CodecChar
+            | Self::CodecHostCheck(_)
+            | Self::DisposableCallback { .. } => Vec::new(),
             Self::MapEntries(info) => match mode.dir {
                 Dir::JsToRust => vec![info.pair_ty],
                 Dir::RustToJs => vec![info.key_ty, info.val_ty],
@@ -157,7 +264,7 @@ impl MarshalPlan<'_> {
                 .then_some(info.inner_ty)
                 .into_iter()
                 .collect(),
-            Self::Vec { elem_ty, .. } | Self::Slice { elem_ty } | Self::Array { elem_ty } => {
+            Self::Vec { elem_ty, .. } | Self::Slice { elem_ty } | Self::Array { elem_ty, .. } => {
                 (!cx.table.is_zst(*elem_ty))
                     .then_some(*elem_ty)
                     .into_iter()
@@ -172,27 +279,52 @@ impl MarshalPlan<'_> {
                 .copied()
                 .filter(|&e| !cx.table.is_zst(e))
                 .collect(),
-            Self::Struct { fields } => fields
+            Self::Struct { ty, fields } => fields
                 .iter()
-                .map(|f| f.ty)
-                .filter(|&t| !cx.table.is_zst(t))
+                .enumerate()
+                .filter(|(idx, f)| {
+                    !field_schema(cx, *ty, 0, *idx as u32).skip && !cx.table.is_zst(f.ty)
+                })
+                .map(|(_, f)| f.ty)
                 .collect(),
             Self::EnumNiche { payload_ty, .. } => (!cx.table.is_zst(*payload_ty))
                 .then_some(*payload_ty)
                 .into_iter()
                 .collect(),
-            Self::EnumTagged { variants, .. } => {
+            Self::EnumTagged {
+                ty,
+                variants,
+                js_tag,
+                ..
+            } => {
+                let emit_all = *js_tag != value::TAG || has_export_schema(cx, *ty);
                 let mut out = Vec::new();
-                for variant in *variants {
-                    if variant
-                        .fields
-                        .iter()
-                        .any(|f| needs_conversion(cx, f.ty, mode))
-                    {
-                        for field in &variant.fields {
-                            if !cx.table.is_zst(field.ty) {
+                for (v_idx, variant) in variants.iter().enumerate() {
+                    let include = emit_all
+                        || variant.fields.iter().enumerate().any(|(f_idx, f)| {
+                            !field_schema(cx, *ty, v_idx as u32, f_idx as u32).skip
+                                && needs_conversion(cx, f.ty, mode)
+                        });
+                    if include {
+                        for (f_idx, field) in variant.fields.iter().enumerate() {
+                            if !field_schema(cx, *ty, v_idx as u32, f_idx as u32).skip
+                                && !cx.table.is_zst(field.ty)
+                            {
                                 out.push(field.ty);
                             }
+                        }
+                    }
+                }
+                out
+            }
+            Self::EnumCodec { ty, variants, .. } => {
+                let mut out = Vec::new();
+                for (v_idx, variant) in variants.iter().enumerate() {
+                    for (f_idx, field) in variant.fields.iter().enumerate() {
+                        if !field_schema(cx, *ty, v_idx as u32, f_idx as u32).skip
+                            && !cx.table.is_zst(field.ty)
+                        {
+                            out.push(field.ty);
                         }
                     }
                 }
@@ -303,6 +435,76 @@ pub(super) fn classify_return(cx: &BoundaryCx<'_>, ret_ty: TypeId) -> ReturnPlan
     }
 }
 
+/// Whether `ty` carries a non-empty `ExportSchema` in `cx.interns.export_schemas`.
+pub(super) fn has_export_schema(cx: &BoundaryCx<'_>, ty: TypeId) -> bool {
+    cx.interns.export_schema(ty).is_some_and(|s| !s.is_empty())
+}
+
+/// JavaScript wire variant tag string for variant `v_idx` of enum `ty`.
+pub(super) fn variant_wire_name<'a>(
+    cx: &'a BoundaryCx<'a>,
+    ty: TypeId,
+    v_idx: u32,
+    variant: &VariantDescriptor,
+) -> &'a str {
+    cx.interns
+        .export_schema(ty)
+        .and_then(|s| s.variant_name(v_idx))
+        .and_then(|id| cx.interns.str(id))
+        .unwrap_or_else(|| value::variant_name(cx.interns, variant))
+}
+
+/// Per-field `ExportFieldSchema` entry for `(v_idx, f_idx)` on `ty`, or default flags if none.
+pub(super) fn field_schema(
+    cx: &BoundaryCx<'_>,
+    ty: TypeId,
+    v_idx: u32,
+    f_idx: u32,
+) -> ExportFieldSchema {
+    cx.interns
+        .export_schema(ty)
+        .and_then(|s| s.field(v_idx, f_idx))
+        .copied()
+        .unwrap_or_default()
+}
+
+/// JavaScript wire property name for field `(v_idx, f_idx)` on `ty`.
+pub(super) fn field_wire_key(
+    cx: &BoundaryCx<'_>,
+    ty: TypeId,
+    v_idx: u32,
+    f_idx: u32,
+    field: &FieldDescriptor,
+) -> Option<String> {
+    if let Some(js_name) = field_schema(cx, ty, v_idx, f_idx)
+        .js_name
+        .and_then(|id| cx.interns.str(id))
+    {
+        return Some(js_name.to_owned());
+    }
+    field_key_str(cx.interns, field.key)
+}
+
+/// Whether `fields` on `(ty, v_idx)` describe a tuple struct / tuple variant (`_0`, `_1`, ... or
+/// an unrenamed single transparent field) rather than named fields.
+pub(super) fn is_tuple_fields(
+    cx: &BoundaryCx<'_>,
+    ty: TypeId,
+    v_idx: u32,
+    fields: &[FieldDescriptor],
+) -> bool {
+    if fields.is_empty() {
+        return false;
+    }
+    if fields.len() == 1 && fields[0].key == FieldKey::Transparent {
+        return field_schema(cx, ty, v_idx, 0).js_name.is_none();
+    }
+    fields.iter().enumerate().all(|(i, f)| {
+        field_schema(cx, ty, v_idx, i as u32).js_name.is_none()
+            && field_key_str(cx.interns, f.key).as_deref() == Some(format!("_{i}").as_str())
+    })
+}
+
 /// Classifies `ty` in `mode`, returning `(canonical_key_ty, plan)` where `plan.is_identity()`
 /// holds if and only if `!needs_conversion(cx, ty, mode)`.
 pub(super) fn classify<'a>(
@@ -310,31 +512,31 @@ pub(super) fn classify<'a>(
     ty: TypeId,
     mode: ConvertMode,
 ) -> (TypeId, MarshalPlan<'a>) {
-    let key_ty = canonical_key(cx.table, ty);
-    if cx.table.is_zst(ty) || cx.table.is_zst(key_ty) {
+    let key_ty = canonical_key_for(cx, ty, mode.style);
+    if mode.style == WireStyle::Export && (cx.table.is_zst(ty) || cx.table.is_zst(key_ty)) {
         return (key_ty, MarshalPlan::Identity);
     }
     let plan = classify_node(cx, key_ty, mode);
     let active = match &plan {
         MarshalPlan::Identity => false,
-        MarshalPlan::StrRef
-        | MarshalPlan::String { .. }
-        | MarshalPlan::Vec { .. }
-        | MarshalPlan::Box(_)
-        | MarshalPlan::Option(_)
-        | MarshalPlan::Slice { .. }
-        | MarshalPlan::MapEntries(_)
-        | MarshalPlan::SetEntries(_)
-        | MarshalPlan::StdHashMap(_)
-        | MarshalPlan::StdHashSet(_)
-        | MarshalPlan::HostHashMap(_)
-        | MarshalPlan::HostHashSet(_) => true,
-        MarshalPlan::EnumTagged { js_tag, .. } if *js_tag != value::TAG => true,
         MarshalPlan::Tuple(_)
         | MarshalPlan::Array { .. }
         | MarshalPlan::Struct { .. }
         | MarshalPlan::EnumNiche { .. }
-        | MarshalPlan::EnumTagged { .. } => needs_conversion(cx, key_ty, mode),
+        | MarshalPlan::EnumTagged { .. }
+            if mode.style == WireStyle::Export =>
+        {
+            match &plan {
+                MarshalPlan::Struct { ty, .. } if has_export_schema(cx, *ty) => true,
+                MarshalPlan::EnumTagged { ty, js_tag, .. }
+                    if *js_tag != value::TAG || has_export_schema(cx, *ty) =>
+                {
+                    true
+                }
+                _ => needs_conversion(cx, key_ty, mode),
+            }
+        }
+        _ => true,
     };
     if active {
         (key_ty, plan)
@@ -357,14 +559,18 @@ fn needs_conversion_inner(
     mode: ConvertMode,
     visited: &mut BTreeSet<TypeId>,
 ) -> bool {
-    if cx.table.is_zst(ty) {
+    if mode.style == WireStyle::Export && cx.table.is_zst(ty) {
         return false;
     }
-    let key_ty = canonical_key(cx.table, ty);
+    let key_ty = canonical_key_for(cx, ty, mode.style);
     if !visited.insert(key_ty) {
         return false;
     }
-    match classify_node(cx, key_ty, mode) {
+    let plan = classify_node(cx, key_ty, mode);
+    if mode.style == WireStyle::JsonCodec {
+        return !plan.is_identity();
+    }
+    match plan {
         MarshalPlan::Identity => false,
         MarshalPlan::StrRef
         | MarshalPlan::String { .. }
@@ -377,27 +583,70 @@ fn needs_conversion_inner(
         | MarshalPlan::StdHashMap(_)
         | MarshalPlan::StdHashSet(_)
         | MarshalPlan::HostHashMap(_)
-        | MarshalPlan::HostHashSet(_) => true,
+        | MarshalPlan::HostHashSet(_)
+        | MarshalPlan::EnumFieldless { .. }
+        | MarshalPlan::EnumCodec { .. }
+        | MarshalPlan::CodecUnit
+        | MarshalPlan::CodecBool
+        | MarshalPlan::CodecInt { .. }
+        | MarshalPlan::CodecBigInt { .. }
+        | MarshalPlan::DisposableCallback { .. }
+        | MarshalPlan::CodecFloat { .. }
+        | MarshalPlan::CodecChar
+        | MarshalPlan::CodecHostCheck(_) => true,
         MarshalPlan::Tuple(elems) => elems
             .iter()
             .any(|&elem| needs_conversion_inner(cx, elem, mode, visited)),
-        MarshalPlan::Array { elem_ty } => needs_conversion_inner(cx, elem_ty, mode, visited),
-        MarshalPlan::Struct { fields } => fields
-            .iter()
-            .any(|f| needs_conversion_inner(cx, f.ty, mode, visited)),
+        MarshalPlan::Array { elem_ty, .. } => needs_conversion_inner(cx, elem_ty, mode, visited),
+        MarshalPlan::Struct { ty, fields } => {
+            has_export_schema(cx, ty)
+                || fields.iter().enumerate().any(|(idx, f)| {
+                    !field_schema(cx, ty, 0, idx as u32).skip
+                        && needs_conversion_inner(cx, f.ty, mode, visited)
+                })
+        }
         MarshalPlan::EnumNiche { payload_ty, .. } => {
             needs_conversion_inner(cx, payload_ty, mode, visited)
         }
         MarshalPlan::EnumTagged {
-            variants, js_tag, ..
+            ty,
+            variants,
+            js_tag,
+            ..
         } => {
             js_tag != value::TAG
-                || variants.iter().any(|v| {
-                    v.fields
-                        .iter()
-                        .any(|f| needs_conversion_inner(cx, f.ty, mode, visited))
+                || has_export_schema(cx, ty)
+                || variants.iter().enumerate().any(|(v_idx, v)| {
+                    v.fields.iter().enumerate().any(|(f_idx, f)| {
+                        !field_schema(cx, ty, v_idx as u32, f_idx as u32).skip
+                            && needs_conversion_inner(cx, f.ty, mode, visited)
+                    })
                 })
         }
+    }
+}
+
+fn int_type_label(
+    interns: &Interns,
+    name: Option<rcgjs_object::jir::interns::StrId>,
+    signed: bool,
+    bits: u32,
+) -> &'static str {
+    if let Some(raw) = name.and_then(|id| interns.str(id)) {
+        if raw == "isize" {
+            return "isize";
+        }
+        if raw == "usize" {
+            return "usize";
+        }
+    }
+    match (signed, bits) {
+        (true, 8) => "i8",
+        (true, 16) => "i16",
+        (true, 32) => "i32",
+        (false, 8) => "u8",
+        (false, 16) => "u16",
+        _ => "u32",
     }
 }
 
@@ -407,7 +656,7 @@ fn needs_conversion_inner(
 /// compound containers (`Tuple`, `Array`, `Struct`, `EnumNiche`, `EnumTagged`) callers combine
 /// this with cycle-safe reachability ([`needs_conversion`]) via [`classify`].
 fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) -> MarshalPlan<'a> {
-    if cx.table.is_zst(key_ty) {
+    if mode.style == WireStyle::Export && cx.table.is_zst(key_ty) {
         return MarshalPlan::Identity;
     }
     let Some(desc) = cx.table.get(key_ty) else {
@@ -464,22 +713,95 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
             return option_info(cx.table, cx.interns, key_ty)
                 .map_or(MarshalPlan::Identity, MarshalPlan::Option);
         }
+        BoundaryKind::JsString => {
+            return if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust {
+                MarshalPlan::CodecHostCheck(CodecHostKind::String)
+            } else {
+                MarshalPlan::Identity
+            };
+        }
+        BoundaryKind::JsObject => {
+            return if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust {
+                MarshalPlan::CodecHostCheck(CodecHostKind::Object)
+            } else {
+                MarshalPlan::Identity
+            };
+        }
+        BoundaryKind::JsArray => {
+            return if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust {
+                MarshalPlan::CodecHostCheck(CodecHostKind::Array)
+            } else {
+                MarshalPlan::Identity
+            };
+        }
         BoundaryKind::BTreeMap
         | BoundaryKind::BTreeSet
         | BoundaryKind::HostAny
-        | BoundaryKind::JsString
-        | BoundaryKind::JsArray
         | BoundaryKind::JsUint8Array
         | BoundaryKind::JsFn
         | BoundaryKind::Promise
         | BoundaryKind::TypedPromise
-        | BoundaryKind::Opaque => return MarshalPlan::Identity,
+        | BoundaryKind::Opaque
+        | BoundaryKind::HostBox => return MarshalPlan::Identity,
+        BoundaryKind::DisposableCallback => {
+            if let TypeKind::Adt { variants, .. } = &desc.kind {
+                if let Some(variant) = variants.first() {
+                    let mut func_key = None;
+                    let mut active_key = None;
+                    for field in &variant.fields {
+                        if let FieldKey::Name(key) = field.key {
+                            if cx
+                                .table
+                                .get(field.ty)
+                                .is_some_and(|d| d.kind == TypeKind::Bool)
+                            {
+                                active_key = Some(key);
+                            } else if func_key.is_none() {
+                                func_key = Some(key);
+                            }
+                        }
+                    }
+                    if let (Some(func_key), Some(active_key)) = (func_key, active_key) {
+                        return MarshalPlan::DisposableCallback {
+                            func_key,
+                            active_key,
+                        };
+                    }
+                }
+            }
+            return MarshalPlan::Identity;
+        }
         BoundaryKind::None | BoundaryKind::Result => {}
     }
     if desc.meta.boundary == PinnedBoundary::Host || desc.js.crosses_transparent_union {
         return MarshalPlan::Identity;
     }
     match &desc.kind {
+        TypeKind::Bool if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust => {
+            MarshalPlan::CodecBool
+        }
+        TypeKind::Char if mode.style == WireStyle::JsonCodec => MarshalPlan::CodecChar,
+        TypeKind::Integer { signed, bits } if mode.style == WireStyle::JsonCodec => {
+            if *bits > 32 {
+                MarshalPlan::CodecBigInt {
+                    signed: *signed,
+                    bits: *bits,
+                }
+            } else if mode.dir == Dir::JsToRust {
+                MarshalPlan::CodecInt {
+                    signed: *signed,
+                    bits: *bits,
+                    type_label: int_type_label(cx.interns, desc.name, *signed, *bits),
+                }
+            } else {
+                MarshalPlan::Identity
+            }
+        }
+        TypeKind::Float { bits }
+            if mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust =>
+        {
+            MarshalPlan::CodecFloat { bits: *bits }
+        }
         TypeKind::Reference {
             pointee,
             mutable: false,
@@ -490,26 +812,45 @@ fn classify_node<'a>(cx: &'a BoundaryCx<'a>, key_ty: TypeId, mode: ConvertMode) 
                     _ => MarshalPlan::Identity,
                 }
             }
-            Some(PointerForm::Str) if mode.convert_str_refs => MarshalPlan::StrRef,
+            Some(PointerForm::Str)
+                if mode.convert_str_refs
+                    || (mode.style == WireStyle::JsonCodec && mode.dir == Dir::JsToRust) =>
+            {
+                MarshalPlan::StrRef
+            }
             _ => MarshalPlan::Identity,
         },
-        TypeKind::Tuple(elems) => MarshalPlan::Tuple(elems),
-        TypeKind::Array { element, .. } => MarshalPlan::Array { elem_ty: *element },
+        TypeKind::Tuple(elems) => {
+            if elems.is_empty() && mode.style == WireStyle::JsonCodec {
+                MarshalPlan::CodecUnit
+            } else {
+                MarshalPlan::Tuple(elems)
+            }
+        }
+        TypeKind::Array { element, length } => MarshalPlan::Array {
+            elem_ty: *element,
+            length: *length,
+        },
         TypeKind::Adt {
             form: NominalForm::Struct,
             variants,
             ..
         } => match variants.first() {
-            Some(variant) => MarshalPlan::Struct {
+            Some(variant) if !variant.fields.is_empty() => MarshalPlan::Struct {
+                ty: key_ty,
                 fields: &variant.fields,
             },
-            None => MarshalPlan::Identity,
+            _ if mode.style == WireStyle::JsonCodec => MarshalPlan::CodecUnit,
+            _ => MarshalPlan::Identity,
         },
         TypeKind::Adt {
             form: NominalForm::Enum,
             variants,
             ..
-        } => classify_enum_node(cx, key_ty, variants),
+        } => classify_enum_node(cx, key_ty, variants, mode.style),
+        _ if mode.style == WireStyle::JsonCodec && cx.table.is_zst(key_ty) => {
+            MarshalPlan::CodecUnit
+        }
         _ => MarshalPlan::Identity,
     }
 }
@@ -518,16 +859,55 @@ fn classify_enum_node<'a>(
     cx: &'a BoundaryCx<'a>,
     key_ty: TypeId,
     variants: &'a [VariantDescriptor],
+    style: WireStyle,
 ) -> MarshalPlan<'a> {
-    let Some(repr) = cx.table.enum_repr(key_ty) else {
+    let custom_tag = cx
+        .table
+        .get(key_ty)
+        .and_then(|d| d.meta.tag_key)
+        .and_then(|id| cx.interns.str(id))
+        .filter(|tag| !tag.is_empty());
+    let repr = cx.table.enum_repr(key_ty);
+    if matches!(repr, Some(EnumRepr::State)) {
+        return MarshalPlan::Identity;
+    }
+    if style == WireStyle::JsonCodec {
+        return MarshalPlan::EnumCodec {
+            ty: key_ty,
+            repr,
+            variants,
+            tag_key: custom_tag,
+        };
+    }
+    let Some(repr) = repr else {
         return MarshalPlan::Identity;
     };
+    let has_schema = has_export_schema(cx, key_ty);
     match repr {
+        EnumRepr::State => MarshalPlan::Identity,
         EnumRepr::Number { .. }
-        | EnumRepr::State
         | EnumRepr::Tag { fieldless: true }
-        | EnumRepr::IntTag { fieldless: true } => MarshalPlan::Identity,
+        | EnumRepr::IntTag { fieldless: true } => {
+            if has_schema || custom_tag.is_some() {
+                MarshalPlan::EnumFieldless {
+                    ty: key_ty,
+                    repr,
+                    variants,
+                    js_tag: custom_tag,
+                }
+            } else {
+                MarshalPlan::Identity
+            }
+        }
         EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. } => {
+            if has_schema || custom_tag.is_some() {
+                return MarshalPlan::EnumTagged {
+                    ty: key_ty,
+                    repr,
+                    variants,
+                    js_tag: custom_tag.unwrap_or(value::TAG),
+                };
+            }
             let Some((_, some_variant, some_field)) = repr.niche_variants() else {
                 return MarshalPlan::Identity;
             };
@@ -541,29 +921,23 @@ fn classify_enum_node<'a>(
             MarshalPlan::EnumNiche { repr, payload_ty }
         }
         EnumRepr::Tag { fieldless: false } | EnumRepr::IntTag { fieldless: false } => {
-            let js_tag = cx
-                .table
-                .get(key_ty)
-                .and_then(|d| d.meta.tag_key)
-                .and_then(|id| cx.interns.str(id))
-                .filter(|tag| !tag.is_empty())
-                .unwrap_or(value::TAG);
             MarshalPlan::EnumTagged {
                 ty: key_ty,
                 repr,
                 variants,
-                js_tag,
+                js_tag: custom_tag.unwrap_or(value::TAG),
             }
         }
     }
 }
 
-/// Peels `TypeKind::Pattern`, non-special transparent wrappers, and immutable `Thin` references
-/// to obtain the canonical `TypeId` key for [`super::MarshalPool`] helper lookup.
-pub(super) fn canonical_key(table: &TypeTable, mut ty: TypeId) -> TypeId {
+/// Peels `TypeKind::Pattern`, non-special transparent wrappers (unless carrying an `ExportSchema`
+/// or a nominal struct in `JsonCodec`), and immutable `Thin` references to obtain the canonical
+/// `TypeId` key for [`super::MarshalPool`] helper lookup.
+pub(super) fn canonical_key_for(cx: &BoundaryCx<'_>, mut ty: TypeId, style: WireStyle) -> TypeId {
     let mut seen = BTreeSet::new();
     while seen.insert(ty) {
-        let Some(desc) = table.get(ty) else {
+        let Some(desc) = cx.table.get(ty) else {
             break;
         };
         if desc.meta.boundary_kind != BoundaryKind::None
@@ -577,15 +951,26 @@ pub(super) fn canonical_key(table: &TypeTable, mut ty: TypeId) -> TypeId {
             continue;
         }
         if let Some(transparent) = desc.js.transparent {
-            ty = transparent.ty;
-            continue;
+            let preserve_struct = has_export_schema(cx, ty)
+                || (style == WireStyle::JsonCodec
+                    && matches!(
+                        desc.kind,
+                        TypeKind::Adt {
+                            form: NominalForm::Struct,
+                            ..
+                        }
+                    ));
+            if !preserve_struct {
+                ty = transparent.ty;
+                continue;
+            }
         }
         if let TypeKind::Reference {
             pointee,
             mutable: false,
         } = desc.kind
         {
-            if table.pointer_form(ty) == Some(PointerForm::Thin) {
+            if cx.table.pointer_form(ty) == Some(PointerForm::Thin) {
                 ty = pointee;
                 continue;
             }
@@ -932,7 +1317,7 @@ fn vec_elem_and_global(table: &TypeTable, ty: TypeId) -> Option<(TypeId, bool)> 
     Some((elem, desc.meta.allocator == AllocatorIdentity::Global))
 }
 
-fn option_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<OptionInfo> {
+pub(super) fn option_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<OptionInfo> {
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
     if desc.meta.boundary_kind != BoundaryKind::Option {
@@ -971,7 +1356,7 @@ fn option_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<Optio
     })
 }
 
-fn result_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<ResultInfo> {
+pub(super) fn result_info(table: &TypeTable, interns: &Interns, ty: TypeId) -> Option<ResultInfo> {
     let peeled = table.peeled(ty);
     let desc = table.get(peeled)?;
     if desc.meta.boundary_kind != BoundaryKind::Result {

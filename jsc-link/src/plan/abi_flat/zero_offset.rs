@@ -105,6 +105,8 @@ fn compute_reachable_items(
                     | BodySemantic::JsExportOut
                     | BodySemantic::JsMarshalToJs
                     | BodySemantic::JsMarshalFromJs
+                    | BodySemantic::JsCodecToJs
+                    | BodySemantic::JsCodecFromJs
             )
         ) || matches!(
             semantic,

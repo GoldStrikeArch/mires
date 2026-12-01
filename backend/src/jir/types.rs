@@ -13,15 +13,15 @@
 use rustc_abi::{FieldIdx, FieldsShape, Size, TagEncoding, VariantIdx, Variants};
 use rustc_hir::def_id::DefId;
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::{self, Instance, Ty, TyCtxt, TypeVisitableExt};
 
 use rcgjs_object::jir::decline::EncodeDecline;
 use rcgjs_object::jir::interns::{Interns, SigId, StrId};
 use rcgjs_object::jir::semantic::{DefinitionId, DirectItemRef};
 use rcgjs_object::jir::types::{
-    FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts, Niche, NominalDiscriminant,
-    NominalForm, PointerForm, SigAbi, SigDescriptor, TransparentField, TypeDescriptor, TypeId,
-    TypeKind, TypeMeta, VariantDescriptor,
+    ExportFieldSchema, ExportSchema, FieldDescriptor, FieldKey, IntFacts, JsFacts, LayoutFacts,
+    Niche, NominalDiscriminant, NominalForm, PointerForm, SigAbi, SigDescriptor, TransparentField,
+    TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
 };
 
 use crate::value::{self, typing_env};
@@ -35,6 +35,9 @@ pub(crate) struct TypeCx<'a, 'tcx> {
     pub(crate) interns: &'a mut Interns,
     /// Every type id this session inserted, for rollback on failure.
     pub(crate) inserted: Vec<TypeId>,
+    /// Monomorphic `Default::default` instances referenced by export schemas created in this
+    /// session, flushed into [`crate::cgu::CguCx`] once the enclosing item verifies cleanly.
+    pending_defaults: Vec<Instance<'tcx>>,
 }
 
 impl<'a, 'tcx> TypeCx<'a, 'tcx> {
@@ -44,6 +47,7 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             cgu,
             interns,
             inserted: Vec::new(),
+            pending_defaults: Vec::new(),
         }
     }
 
@@ -110,11 +114,19 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         })
     }
 
-    /// Removes every descriptor this session inserted. Called when the item fails to encode.
+    /// Removes every descriptor and export schema this session inserted. Called when the item fails
+    /// to encode.
     pub(crate) fn rollback(&mut self) {
         for id in std::mem::take(&mut self.inserted) {
             self.interns.types.remove(id);
+            self.interns.export_schemas.remove(&id);
         }
+        self.pending_defaults.clear();
+    }
+
+    /// Drains monomorphic `Default::default` instances discovered while recording export schemas.
+    pub(crate) fn take_pending_defaults(&mut self) -> Vec<Instance<'tcx>> {
+        std::mem::take(&mut self.pending_defaults)
     }
 
     pub(crate) fn str(&mut self, value: &str) -> StrId {
@@ -143,6 +155,11 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             }
         }
         let js = self.js_facts(ty, &kind)?;
+        if let ty::Adt(definition, arguments) = ty.kind() {
+            if let TypeKind::Adt { variants, .. } = &kind {
+                self.record_export_schema(id, *definition, arguments, variants);
+            }
+        }
         self.interns.types.replace(TypeDescriptor {
             id,
             // Filled on demand by `record_type_name`: a printed path is a large string and only
@@ -155,6 +172,120 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
             js,
         });
         Ok(id)
+    }
+
+    /// Populates `Interns::export_schemas` for an ADT when it carries `#[js_export]` or
+    /// `#[derive(ToJs, FromJs)]` schema metadata (variant renames, wire field renames that differ
+    /// from internal JS property keys, or `skip`/`default`/`skip_if_none` flags).
+    fn record_export_schema(
+        &mut self,
+        id: TypeId,
+        definition: ty::AdtDef<'tcx>,
+        arguments: ty::GenericArgsRef<'tcx>,
+        variants: &[VariantDescriptor],
+    ) {
+        let Some(loaded) = self.cgu.namer.export_schema_loaded(definition.did()) else {
+            return;
+        };
+        let wire = &loaded.schema;
+        if wire.is_empty() && loaded.from_js_export {
+            return;
+        }
+        let is_enum = definition.is_enum();
+        let mut variant_names = Vec::new();
+        let mut fields = Vec::new();
+        for (v_idx, (variant_def, variant_desc)) in definition
+            .variants()
+            .iter()
+            .zip(variants.iter())
+            .enumerate()
+        {
+            let rust_variant = variant_def.name.as_str();
+            if is_enum {
+                if let Some(js_var) = wire.variant_js_name(rust_variant) {
+                    if js_var != rust_variant {
+                        variant_names.push((v_idx as u32, self.str(js_var)));
+                    }
+                }
+            }
+            let variant_opt = is_enum.then_some(rust_variant);
+            for (f_idx, (field_def, field_desc)) in variant_def
+                .fields
+                .iter()
+                .zip(variant_desc.fields.iter())
+                .enumerate()
+            {
+                let rust_field = field_def.name.as_str();
+                let wire_js_name = wire.field_js_name(variant_opt, rust_field);
+                let flags = wire.field_flags(variant_opt, rust_field);
+                let js_name = self.export_field_js_name(
+                    loaded.from_js_export,
+                    rust_field,
+                    wire_js_name,
+                    field_desc.key,
+                );
+                let default_fn = if flags.skip || flags.default {
+                    let field_ty = self
+                        .tcx
+                        .normalize_erasing_regions(typing_env(), field_def.ty(self.tcx, arguments));
+                    resolve_default_instance(self.tcx, field_ty).map(|inst| {
+                        let link_name = self.cgu.namer.fn_name(inst).into_string();
+                        let item = super::encode::item_id(self.cgu, inst);
+                        self.pending_defaults.push(inst);
+                        DirectItemRef {
+                            item,
+                            link_name: self.str(&link_name),
+                        }
+                    })
+                } else {
+                    None
+                };
+                let field_schema = ExportFieldSchema {
+                    js_name,
+                    skip: flags.skip,
+                    default: flags.default,
+                    skip_if_none: flags.skip_if_none,
+                    default_fn,
+                };
+                if !field_schema.is_empty() {
+                    fields.push((v_idx as u32, f_idx as u32, field_schema));
+                }
+            }
+        }
+        self.interns.intern_export_schema(
+            id,
+            ExportSchema {
+                variant_names,
+                fields,
+            },
+        );
+    }
+
+    fn export_field_js_name(
+        &mut self,
+        from_js_export: bool,
+        rust_field: &str,
+        wire_js_name: Option<&str>,
+        internal_key: FieldKey,
+    ) -> Option<StrId> {
+        let internal_str = match internal_key {
+            FieldKey::Name(internal_id) => self.interns.str(internal_id),
+            FieldKey::Index(_) | FieldKey::Transparent => None,
+        };
+        if let Some(wn) = wire_js_name {
+            return (internal_str != Some(wn)).then(|| self.str(wn));
+        }
+        // For derived `ToJs`/`FromJs` structs/variants, unrenamed named fields whose Rust name was
+        // escaped internally (JS reserved words such as `r#class` -> `_class`, or literal `TAG` ->
+        // `TAG_`) still use their exact Rust spelling on the JSON/JS wire.
+        if !from_js_export
+            && !rust_field.starts_with(|c: char| c.is_ascii_digit())
+            && matches!(internal_key, FieldKey::Name(_))
+            && internal_str != Some(rust_field)
+        {
+            return Some(self.str(rust_field));
+        }
+        None
     }
 
     fn kind(&mut self, ty: Ty<'tcx>) -> Result<TypeKind, EncodeDecline> {
@@ -746,6 +877,44 @@ fn niche_facts<'tcx>(tcx: TyCtxt<'tcx>, layout: TyAndLayout<'tcx>) -> Option<Nic
         niche_start: *niche_start,
         valid_range: (range.start, range.end),
     })
+}
+
+/// Resolves `<field_ty as core::default::Default>::default` when `field_ty` is monomorphic and
+/// implements `Default`.
+pub(crate) fn resolve_default_instance<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    field_ty: Ty<'tcx>,
+) -> Option<Instance<'tcx>> {
+    if field_ty.has_non_region_param()
+        || field_ty.has_infer()
+        || field_ty.has_placeholders()
+        || field_ty.references_error()
+    {
+        return None;
+    }
+    let field_ty = tcx.normalize_erasing_regions(typing_env(), ty::Unnormalized::new_wip(field_ty));
+    if field_ty.has_non_region_param()
+        || field_ty.has_infer()
+        || field_ty.has_placeholders()
+        || field_ty.references_error()
+    {
+        return None;
+    }
+    let default_trait = tcx.get_diagnostic_item(rustc_span::sym::Default)?;
+    let default_fn_def = tcx
+        .associated_items(default_trait)
+        .in_definition_order()
+        .find(|item| {
+            matches!(item.kind, ty::AssocKind::Fn { .. })
+                && item
+                    .opt_name()
+                    .is_some_and(|name| name.as_str() == "default")
+        })?
+        .def_id;
+    let args = tcx.mk_args(&[field_ty.into()]);
+    Instance::try_resolve(tcx, typing_env(), default_fn_def, args)
+        .ok()
+        .flatten()
 }
 
 pub(crate) fn definition_id(tcx: TyCtxt<'_>, definition: DefId) -> DefinitionId {

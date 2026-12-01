@@ -907,6 +907,9 @@ pub(crate) fn classify_boundary(tcx: TyCtxt<'_>, did: DefId) -> BoundaryKind {
             "JsUint8Array" => return BoundaryKind::JsUint8Array,
             "JsString" => return BoundaryKind::JsString,
             "JsArray" => return BoundaryKind::JsArray,
+            "JsObject" => return BoundaryKind::JsObject,
+            "HostBox" => return BoundaryKind::HostBox,
+            "DisposableCallback" => return BoundaryKind::DisposableCallback,
             "Promise" => return BoundaryKind::Promise,
             "TypedPromise" => return BoundaryKind::TypedPromise,
             "JsFn" => return BoundaryKind::JsFn,
@@ -1023,6 +1026,18 @@ fn classify_mires_js_path(path: &str) -> Option<BoundaryKind> {
         ("mires_js::web::JsUint8Array", BoundaryKind::JsUint8Array),
         ("mires_js::host_value::JsString", BoundaryKind::JsString),
         ("mires_js::host_value::JsArray", BoundaryKind::JsArray),
+        ("mires_js::codec::JsObject", BoundaryKind::JsObject),
+        ("mires_js::JsObject", BoundaryKind::JsObject),
+        ("mires_js::host_box::HostBox", BoundaryKind::HostBox),
+        ("mires_js::HostBox", BoundaryKind::HostBox),
+        (
+            "mires_js::host::DisposableCallback",
+            BoundaryKind::DisposableCallback,
+        ),
+        (
+            "mires_js::DisposableCallback",
+            BoundaryKind::DisposableCallback,
+        ),
         ("mires_js::promise::Promise", BoundaryKind::Promise),
         (
             "mires_js::promise::TypedPromise",
@@ -1168,7 +1183,7 @@ fn is_host_boundary_ty<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> bool {
     false
 }
 
-fn allocator_matches_global<'tcx>(
+pub(crate) fn allocator_matches_global<'tcx>(
     tcx: TyCtxt<'tcx>,
     arguments: ty::GenericArgsRef<'tcx>,
     arg_index: usize,
@@ -1222,4 +1237,57 @@ fn iterator_identity(tcx: TyCtxt<'_>, ty: Ty<'_>) -> IteratorIdentity {
         }
     }
     IteratorIdentity::None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_wave4_mires_js_boundary_paths() {
+        assert_eq!(
+            classify_mires_js_path("mires_js::codec::JsObject"),
+            Some(BoundaryKind::JsObject)
+        );
+        assert_eq!(
+            classify_mires_js_path("mires_js::JsObject"),
+            Some(BoundaryKind::JsObject)
+        );
+        assert_eq!(
+            classify_mires_js_path("wrapper::mires_js::codec::JsObject"),
+            Some(BoundaryKind::JsObject)
+        );
+        assert_eq!(
+            classify_mires_js_path("mires_js::host_box::HostBox"),
+            Some(BoundaryKind::HostBox)
+        );
+        assert_eq!(
+            classify_mires_js_path("mires_js::HostBox"),
+            Some(BoundaryKind::HostBox)
+        );
+        assert_eq!(
+            classify_mires_js_path("mires_js::host::DisposableCallback"),
+            Some(BoundaryKind::DisposableCallback)
+        );
+        assert_eq!(
+            classify_mires_js_path("mires_js::DisposableCallback"),
+            Some(BoundaryKind::DisposableCallback)
+        );
+        assert_eq!(
+            classify_mires_js_path("wrapper::mires_js::host::DisposableCallback"),
+            Some(BoundaryKind::DisposableCallback)
+        );
+
+        // Unrelated user types with matching item names must not misclassify.
+        assert_eq!(classify_mires_js_path("user_crate::JsObject"), None);
+        assert_eq!(classify_mires_js_path("user_crate::HostBox"), None);
+        assert_eq!(
+            classify_mires_js_path("user_crate::DisposableCallback"),
+            None
+        );
+        assert_eq!(
+            classify_mires_js_path("not_mires_js::codec::JsObject"),
+            None
+        );
+    }
 }

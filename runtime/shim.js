@@ -10720,6 +10720,7 @@ globalThis.__rt.box_new = (val, drop) => {
   return cell;
 };
 globalThis.__rt.box_ref = (cell, fn) => {
+  if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
   if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");
   if (cell.$b < 0) throw new Error("mires HostBox is already mutably borrowed");
   cell.$b += 1;
@@ -10730,6 +10731,7 @@ globalThis.__rt.box_ref = (cell, fn) => {
   }
 };
 globalThis.__rt.box_mut = (cell, fn) => {
+  if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
   if (cell.$b === -2) throw new Error("mires HostBox value was already taken or dropped");
   if (cell.$b !== 0) throw new Error("mires HostBox is already borrowed");
   cell.$b = -1;
@@ -10740,6 +10742,7 @@ globalThis.__rt.box_mut = (cell, fn) => {
   }
 };
 globalThis.__rt.box_take = (cell) => {
+  if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
   if (cell.$b === -2) return { ok: false, value: undefined };
   if (cell.$b !== 0) throw new Error("mires HostBox cannot be taken while borrowed");
   cell.$b = -2;
@@ -10751,6 +10754,7 @@ globalThis.__rt.box_take = (cell) => {
   return { ok: true, value: v };
 };
 globalThis.__rt.box_drop = (cell) => {
+  if (!cell || typeof cell.$b !== "number") throw new TypeError("invalid mires HostBox handle");
   if (cell.$b === -2) return;
   if (cell.$b !== 0) throw new Error("mires HostBox cannot be dropped while borrowed");
   cell.$b = -2;
@@ -10762,7 +10766,7 @@ globalThis.__rt.box_drop = (cell) => {
   cell.$d = undefined;
   if (d !== undefined) d(v);
 };
-globalThis.__rt.box_alive = (cell) => cell !== null && cell !== undefined && cell.$b !== -2;
+globalThis.__rt.box_alive = (cell) => !!cell && typeof cell.$b === "number" && cell.$b !== -2;
 globalThis.__rt.cls_reg = (obj, drop, ptr) => {
   const reg = globalThis.__rt._drop_fr();
   if (reg !== null) reg.register(obj, { f: drop, p: ptr }, obj);

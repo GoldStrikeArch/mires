@@ -11,8 +11,8 @@ use crate::jir::semantic::{
 };
 use crate::jir::summary::ItemSummary;
 use crate::jir::types::{
-    FieldDescriptor, FieldKey, SigAbi, SigDescriptor, TypeDescriptor, TypeId, TypeKind,
-    VariantDescriptor,
+    ExportFieldSchema, ExportSchema, FieldDescriptor, FieldKey, SigAbi, SigDescriptor,
+    TypeDescriptor, TypeId, TypeKind, VariantDescriptor,
 };
 use rcgjs_object::object::Header;
 
@@ -176,19 +176,24 @@ impl InternsPool {
                 pending: Vec::new(),
                 seen: BTreeSet::new(),
                 new_types: Vec::new(),
+                new_export_schemas: Vec::new(),
             };
             let mut body = body.clone();
             remap.func(&mut body).and_then(|()| {
                 remap.types()?;
                 let origins = pre_remap_origins(provider.origins.as_deref(), &mut remap)?;
                 let new_types = std::mem::take(&mut remap.new_types);
-                Ok((body, origins, new_types))
+                let new_export_schemas = std::mem::take(&mut remap.new_export_schemas);
+                Ok((body, origins, new_types, new_export_schemas))
             })
         };
         match result {
-            Ok((func, origins, new_types)) => {
+            Ok((func, origins, new_types, new_export_schemas)) => {
                 for ty in new_types {
                     target.interns.intern_type(ty);
+                }
+                for (id, schema) in new_export_schemas {
+                    target.interns.intern_export_schema(id, schema);
                 }
                 self.universes.insert(caller_uk, target);
                 Ok(Some(PreImportedCallee { func, origins }))
@@ -313,6 +318,7 @@ impl InternsPool {
                 pending: Vec::new(),
                 seen: BTreeSet::new(),
                 new_types: Vec::new(),
+                new_export_schemas: Vec::new(),
             };
             let mut body = body.clone();
             remap.func(&mut body).and_then(|()| {
@@ -325,13 +331,17 @@ impl InternsPool {
                     &mut remap,
                 )?;
                 let new_types = std::mem::take(&mut remap.new_types);
-                Ok((body, origins, new_types))
+                let new_export_schemas = std::mem::take(&mut remap.new_export_schemas);
+                Ok((body, origins, new_types, new_export_schemas))
             })
         };
         match result {
-            Ok((body, origins, new_types)) => {
+            Ok((body, origins, new_types, new_export_schemas)) => {
                 for ty in new_types {
                     target.interns.intern_type(ty);
+                }
+                for (id, schema) in new_export_schemas {
+                    target.interns.intern_export_schema(id, schema);
                 }
                 self.universes.insert(caller_uk, target);
                 let imported = Metadata {
@@ -727,6 +737,7 @@ struct Remap<'a> {
     pending: Vec<TypeId>,
     seen: BTreeSet<TypeId>,
     new_types: Vec<TypeDescriptor>,
+    new_export_schemas: Vec<(TypeId, ExportSchema)>,
 }
 
 impl Remap<'_> {
@@ -989,6 +1000,43 @@ impl Remap<'_> {
         Ok(())
     }
 
+    fn export_schema(&mut self, schema: &ExportSchema) -> Res<ExportSchema> {
+        let variant_names = schema
+            .variant_names
+            .iter()
+            .map(|&(v_idx, name)| Ok((v_idx, self.string(name)?)))
+            .collect::<Res<Vec<_>>>()?;
+        let fields = schema
+            .fields
+            .iter()
+            .map(|&(v_idx, f_idx, field)| {
+                let js_name = field.js_name.map(|s| self.string(s)).transpose()?;
+                let default_fn = field
+                    .default_fn
+                    .map(|mut d| {
+                        self.direct(&mut d)?;
+                        Ok(d)
+                    })
+                    .transpose()?;
+                Ok((
+                    v_idx,
+                    f_idx,
+                    ExportFieldSchema {
+                        js_name,
+                        skip: field.skip,
+                        default: field.default,
+                        skip_if_none: field.skip_if_none,
+                        default_fn,
+                    },
+                ))
+            })
+            .collect::<Res<Vec<_>>>()?;
+        Ok(ExportSchema {
+            variant_names,
+            fields,
+        })
+    }
+
     fn types(&mut self) -> Res<()> {
         while let Some(id) = self.pending.pop() {
             if self.seen.len() > 4096 {
@@ -1083,7 +1131,277 @@ impl Remap<'_> {
             } else {
                 self.new_types.push(ty);
             }
+            if let Some(schema) = self.source.export_schema(id) {
+                let remapped = self.export_schema(schema)?;
+                if self.target.interns.export_schema(id).is_none() {
+                    self.new_export_schemas.push((id, remapped));
+                }
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jir::semantic::{AbiSignature, DefinitionId, ItemId, Signature};
+    use crate::jir::types::{JsFacts, LayoutFacts, NominalForm, TypeMeta};
+    use rcgjs_object::index_vec::IndexVec;
+    use rcgjs_object::object::Header;
+
+    fn compatible_header() -> Header {
+        Header {
+            jir_schema: rcgjs_object::jir::JIR_SCHEMA,
+            rustc_version_hash: 1,
+            data_layout: String::new(),
+            emit_args: String::new(),
+            crate_name: "test".to_owned(),
+            codec: crate::jir::codec::Codec::Deflate,
+            hash: crate::jir::hash::HashAlgorithm::SipHash13x128,
+        }
+    }
+
+    fn mk_u32(interns: &mut Interns, id: u128) -> TypeId {
+        let ty = TypeId(id);
+        interns.intern_type(TypeDescriptor {
+            id: ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        ty
+    }
+
+    fn mk_enum_with_schema(
+        interns: &mut Interns,
+        id: u128,
+        field_ty: TypeId,
+    ) -> (TypeId, DirectItemRef) {
+        let ty = TypeId(id);
+        let v_name = interns.intern_str("ResizeView");
+        let f_name = interns.intern_str("view_width");
+        let js_v = interns.intern_str("resize-view");
+        let js_f = interns.intern_str("viewWidth");
+        let def_link = interns.intern_str("core__default__u32__default$h1234");
+        let default_fn = DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 42,
+                },
+                instantiation: 7,
+            },
+            link_name: def_link,
+        };
+        let fields = vec![FieldDescriptor {
+            key: FieldKey::Name(f_name),
+            ty: field_ty,
+            offset: 0,
+        }];
+        interns.intern_type(TypeDescriptor {
+            id: ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: id as u64,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants: vec![VariantDescriptor {
+                    name: v_name,
+                    fields,
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.intern_export_schema(
+            ty,
+            ExportSchema {
+                variant_names: vec![(0, js_v)],
+                fields: vec![(
+                    0,
+                    0,
+                    ExportFieldSchema {
+                        js_name: Some(js_f),
+                        skip: false,
+                        default: true,
+                        skip_if_none: false,
+                        default_fn: Some(default_fn),
+                    },
+                )],
+            },
+        );
+        (ty, default_fn)
+    }
+
+    fn empty_body(arg_tys: Vec<TypeId>, result_ty: TypeId) -> Func {
+        Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            sig: Signature {
+                arguments: arg_tys,
+                result: result_ty,
+                abi: AbiSignature::default(),
+            },
+            params: Vec::new(),
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            blocks: IndexVec::new(),
+        }
+    }
+
+    #[test]
+    fn cross_universe_import_remaps_export_schemas_and_rolls_back_on_error() {
+        let mut caller_interns = Interns::new();
+        // Pre-seed caller strings so every remapped StrId gets a strictly different index.
+        let _pad0 = caller_interns.intern_str("caller_pad_0");
+        let _pad1 = caller_interns.intern_str("caller_pad_1");
+        let _pad2 = caller_interns.intern_str("caller_pad_2");
+        let _caller_u32 = mk_u32(&mut caller_interns, 1);
+
+        let mut provider_interns = Interns::new();
+        let prov_u32 = mk_u32(&mut provider_interns, 1);
+        let (ev_ty, orig_default_fn) = mk_enum_with_schema(&mut provider_interns, 2, prov_u32);
+        let opaque_ty = TypeId(3);
+        provider_interns.intern_type(TypeDescriptor {
+            id: opaque_ty,
+            name: None,
+            kind: TypeKind::Opaque,
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: opaque_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        let header = compatible_header();
+        let caller_meta = Metadata {
+            universe: &caller_interns,
+            interns: Cow::Borrowed(&caller_interns),
+            origins: None,
+            header: Some(&header),
+            summary: None,
+        };
+        let provider_meta = Metadata {
+            universe: &provider_interns,
+            interns: Cow::Borrowed(&provider_interns),
+            origins: None,
+            header: Some(&header),
+            summary: None,
+        };
+
+        let mut pool = InternsPool::new();
+        let caller_uk = InternsPool::universe_key(&caller_meta);
+
+        // First attempt fails with TypeOpaque after remapping `ev_ty`: must roll back strings
+        // AND leave `export_schemas` empty!
+        let failing_body = empty_body(vec![ev_ty, opaque_ty], prov_u32);
+        let err = pool
+            .import_into(&caller_meta, &provider_meta, &failing_body, OriginId(0))
+            .err()
+            .expect("opaque type must decline");
+        assert_eq!(err, InlineDecline::TypeOpaque);
+        {
+            let active = pool.interns_of(&caller_meta);
+            assert!(active.export_schema(ev_ty).is_none());
+            assert_eq!(active.strings.len(), caller_interns.strings.len());
+        }
+
+        // Second attempt succeeds via `pre_import_callee` and commits the remapped schema.
+        let ok_body = empty_body(vec![ev_ty], prov_u32);
+        let pre = pool
+            .pre_import_callee(&caller_meta, &provider_meta, &ok_body)
+            .expect("valid body pre-imports");
+        assert!(pre.is_some());
+
+        let finalized = pool
+            .finalize_universe(caller_uk)
+            .expect("caller universe promoted");
+        finalized
+            .verify_export_schemas()
+            .expect("remapped export_schemas verifies");
+        let remapped = finalized
+            .export_schema(ev_ty)
+            .expect("ev_ty schema present after import");
+        let v_id = remapped.variant_name(0).expect("variant 0 renamed");
+        assert_eq!(finalized.str(v_id), Some("resize-view"));
+        let field = remapped.field(0, 0).expect("field (0, 0) schema");
+        assert_eq!(finalized.str(field.js_name.unwrap()), Some("viewWidth"));
+        assert!(field.default);
+        assert!(!field.skip);
+        assert!(!field.skip_if_none);
+        let d = field.default_fn.expect("default_fn remapped");
+        assert_eq!(d.item, orig_default_fn.item);
+        assert_ne!(d.link_name, orig_default_fn.link_name);
+        assert_eq!(
+            finalized.str(d.link_name),
+            Some("core__default__u32__default$h1234")
+        );
     }
 }

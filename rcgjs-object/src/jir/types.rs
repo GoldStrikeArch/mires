@@ -358,6 +358,77 @@ pub enum BoundaryKind {
     TypedPromise,
     /// User/framework `#[js_opaque]` or `#[js_opaque(ts = "...")]` handle (runtime identity).
     Opaque,
+    /// `mires_js::JsObject` (TS `Record<string, unknown>`, runtime identity).
+    JsObject,
+    /// `mires_js::HostBox<T>` (GC-owned Rust value handle, runtime identity).
+    HostBox,
+    /// `mires_js::DisposableCallback<Args, Ret>` (disposable JS function handle, runtime identity).
+    DisposableCallback,
+}
+
+/// Per-field export/codec metadata stored in [`super::interns::Interns::export_schemas`] for ADTs
+/// carrying `#[js(...)]` / `#[js_export(...)]` field directives.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExportFieldSchema {
+    /// Explicit JavaScript wire property name override when it differs from the internal JS object
+    /// property key (for example `kebab-case` `"user-name"` or `"TAG"`).
+    pub js_name: Option<StrId>,
+    /// `#[js(skip)]`: omit from JS output and construct via `default_fn` on JS input.
+    pub skip: bool,
+    /// `#[js(default)]`: construct via `default_fn` when absent/`undefined`/`null` on JS input.
+    pub default: bool,
+    /// `#[js(skip_serializing_if_none)]`: omit property on JS output when value is `Option::None`.
+    pub skip_if_none: bool,
+    /// Resolved monomorphic `<FieldTy as core::default::Default>::default` item for `skip` or
+    /// `default` fields, when `Default` is implemented for the monomorphic field type.
+    pub default_fn: Option<super::semantic::DirectItemRef>,
+}
+
+impl ExportFieldSchema {
+    /// Whether this entry carries no overrides at all.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.js_name.is_none()
+            && !self.skip
+            && !self.default
+            && !self.skip_if_none
+            && self.default_fn.is_none()
+    }
+}
+
+/// Per-ADT export/codec metadata stored out-of-line in
+/// [`super::interns::Interns::export_schemas`] beside [`TypeTable`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ExportSchema {
+    /// Per-variant JavaScript tag name overrides keyed by variant index (`0..variants.len()`).
+    /// Variants absent from this list use `VariantDescriptor::name`.
+    pub variant_names: Vec<(u32, StrId)>,
+    /// Per-field schema overrides keyed by `(variant_index, field_index)` (structs use `0`).
+    pub fields: Vec<(u32, u32, ExportFieldSchema)>,
+}
+
+impl ExportSchema {
+    /// Whether this schema has no variant renames or field overrides.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.variant_names.is_empty() && self.fields.is_empty()
+    }
+
+    /// Returns the JavaScript tag name override for `variant`, if any.
+    #[must_use]
+    pub fn variant_name(&self, variant: u32) -> Option<StrId> {
+        self.variant_names
+            .iter()
+            .find_map(|&(idx, name)| (idx == variant).then_some(name))
+    }
+
+    /// Returns the field schema override for `(variant, field)`, if any.
+    #[must_use]
+    pub fn field(&self, variant: u32, field: u32) -> Option<&ExportFieldSchema> {
+        self.fields
+            .iter()
+            .find_map(|(v, f, schema)| (*v == variant && *f == field).then_some(schema))
+    }
 }
 
 /// Exact standard-library iterator identity supplied by rustc diagnostic items.
@@ -1361,7 +1432,10 @@ impl TypeTable {
             | BoundaryKind::JsFn
             | BoundaryKind::Promise
             | BoundaryKind::TypedPromise
-            | BoundaryKind::Opaque => {
+            | BoundaryKind::Opaque
+            | BoundaryKind::JsObject
+            | BoundaryKind::HostBox
+            | BoundaryKind::DisposableCallback => {
                 if !matches!(descriptor.kind, TypeKind::Adt { .. }) {
                     return Err(VerifyError::new(
                         "late-IR host/opaque boundary kind attached to a non-ADT type",

@@ -245,7 +245,9 @@ fn map_kv<'a>(
         | BodySemantic::JsExport
         | BodySemantic::JsExportOut
         | BodySemantic::JsMarshalToJs
-        | BodySemantic::JsMarshalFromJs => {
+        | BodySemantic::JsMarshalFromJs
+        | BodySemantic::JsCodecToJs
+        | BodySemantic::JsCodecFromJs => {
             return Err(SemanticDecline::NotAStandardOperation);
         }
     };

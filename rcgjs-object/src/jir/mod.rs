@@ -40,7 +40,8 @@ mod tests;
 /// | 26 | Root 3: canonical `BoundaryKind` in `TypeMeta` unifying `.d.mts` synthesis and JS↔Rust boundary marshaling (`Box<T>`, `HashSet`, `BTreeSet`, `JsSetEntries`, `JsBTreeSetEntries`, and all host/std boundary types). |
 /// | 27 | Stage 3 type-level invariants: `InlineHint` enum on `AbiSignature`, `CallerLocation` enum replacing `SourceFactId` magic sentinels, `BodyKind::Function { locals, blocks }` eliminating illegal empty-CFG states on `Static`/`Vtable`, and generic `AssertMessage<V>`. |
 /// | 28 | Wave 2 boundary unifications: `BodySemantic::{JsMarshalToJs, JsMarshalFromJs}` for compiler-driven `MarshalPool` intrinsics (`mires::marshal_to_js` / `marshal_from_js`) and `TypeMeta::tag_key` for custom enum discriminant tag keys (`#[js_export(tag = "...")]`). |
-pub const JIR_SCHEMA: u16 = 28;
+/// | 29 | Wave 4 boundary & codec convergence: `BoundaryKind::{JsObject, HostBox, DisposableCallback}`, `BodySemantic::{JsCodecToJs, JsCodecFromJs}` for `#[derive(ToJs, FromJs)]` lowering through `MarshalPool`, and `Interns::export_schemas` carrying per-ADT variant renames, field renames, and `skip`/`default`/`skip_if_none` metadata with resolved `Default::default` references. |
+pub const JIR_SCHEMA: u16 = 29;
 
 use serde::{Deserialize, Serialize};
 
@@ -66,5 +67,8 @@ pub use semantic::{
 pub use summary::{
     Availability, ItemClass, ItemSummary, PhysicalSummary, PhysicalSummaryValidation, SemanticKey,
 };
-pub use types::{BoundaryKind, SigDescriptor, SigTable, TypeDescriptor, TypeTable};
+pub use types::{
+    BoundaryKind, ExportFieldSchema, ExportSchema, SigDescriptor, SigTable, TypeDescriptor,
+    TypeTable,
+};
 pub use verify::{VerifyError, VerifyErrorKind};

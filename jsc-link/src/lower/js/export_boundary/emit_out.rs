@@ -7,9 +7,10 @@ use rcgjs_object::jir::types::{
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp};
 
 use super::classify::{
-    field_key_str, find_map_entry_option, is_str_ref_ty, is_string_key_ty, raw_vec_layout,
-    string_vec_field, BoxInfo, Dir, MapEntriesInfo, MarshalPlan, MiresJsHashMapInfo,
-    MiresJsHashSetInfo, OptionInfo, ResultInfo, SetEntriesInfo, StdHashMapInfo, StdHashSetInfo,
+    field_key_str, find_map_entry_option, has_export_schema, is_str_ref_ty, is_string_key_ty,
+    raw_vec_layout, string_vec_field, variant_wire_name, BoxInfo, Dir, MapEntriesInfo, MarshalPlan,
+    MiresJsHashMapInfo, MiresJsHashSetInfo, OptionInfo, ResultInfo, SetEntriesInfo, StdHashMapInfo,
+    StdHashSetInfo,
 };
 use super::helpers::MarshalEmitter;
 use crate::lower::js::value;
@@ -17,7 +18,18 @@ use crate::lower::js::value;
 impl MarshalEmitter<'_, '_> {
     pub(super) fn rust_to_js_plan(&mut self, expr: Expr, plan: &MarshalPlan<'_>) -> Expr {
         match plan {
-            MarshalPlan::Identity => expr,
+            MarshalPlan::Identity
+            | MarshalPlan::CodecBool
+            | MarshalPlan::CodecInt { .. }
+            | MarshalPlan::CodecFloat { .. }
+            | MarshalPlan::CodecHostCheck(_) => expr,
+            MarshalPlan::CodecUnit => jsast::null(),
+            MarshalPlan::DisposableCallback { func_key, .. } => {
+                let key = self.cx.interns.str(*func_key).unwrap_or("func");
+                jsast::member(expr, key)
+            }
+            MarshalPlan::CodecBigInt { .. } => jsast::to_number(expr),
+            MarshalPlan::CodecChar => self.codec_char_rust_to_js(expr),
             MarshalPlan::StrRef => self.cx.str_ref_out(expr),
             MarshalPlan::String { ty } => self.string_rust_to_js(expr, *ty),
             MarshalPlan::Vec {
@@ -35,23 +47,45 @@ impl MarshalEmitter<'_, '_> {
             MarshalPlan::HostHashMap(info) => self.mires_js_hashmap_rust_to_js(expr, info),
             MarshalPlan::HostHashSet(info) => self.mires_js_hashset_rust_to_js(expr, info),
             MarshalPlan::Tuple(elems) => self.tuple_convert(expr, elems, Dir::RustToJs),
-            MarshalPlan::Array { elem_ty } => self.array_convert(expr, *elem_ty, Dir::RustToJs),
-            MarshalPlan::Struct { fields } => self.struct_rust_to_js(expr, fields),
+            MarshalPlan::Array { elem_ty, .. } => {
+                if self.is_json_codec() && !self.needs_rust_to_js_value(*elem_ty) {
+                    jsast::method_call(expr, "slice", Vec::new())
+                } else {
+                    self.array_convert(expr, *elem_ty, Dir::RustToJs)
+                }
+            }
+            MarshalPlan::Struct { ty, fields } => self.struct_rust_to_js(expr, *ty, fields),
             MarshalPlan::EnumNiche { repr, payload_ty } => {
                 self.enum_niche_convert(expr, *repr, *payload_ty, Dir::RustToJs)
             }
+            MarshalPlan::EnumFieldless {
+                ty,
+                repr,
+                variants,
+                js_tag,
+            } => self.enum_fieldless_rust_to_js(expr, *ty, *repr, variants, *js_tag),
             MarshalPlan::EnumTagged {
                 ty,
                 repr,
                 variants,
                 js_tag,
             } => self.enum_tagged_rust_to_js(expr, *ty, *repr, variants, js_tag),
+            MarshalPlan::EnumCodec {
+                ty,
+                repr,
+                variants,
+                tag_key,
+            } => self.enum_codec_rust_to_js(expr, *ty, *repr, variants, *tag_key),
         }
     }
 
     fn box_rust_to_js(&mut self, expr: Expr, info: &BoxInfo) -> Expr {
         if info.is_zst {
-            return jsast::undefined();
+            return if self.is_json_codec() {
+                jsast::null()
+            } else {
+                jsast::undefined()
+            };
         }
         if let Some(len) = info.array_len {
             let raw = jsast::rt_call("read_array", vec![expr, jsast::num(len as f64)]);
@@ -67,6 +101,7 @@ impl MarshalEmitter<'_, '_> {
     }
 
     fn option_rust_to_js(&mut self, expr: Expr, opt: &OptionInfo) -> Expr {
+        let json_codec = self.is_json_codec();
         self.bind_once(expr, "o", |this, v| {
             let Some(is_none) = this.enum_variant_test(opt.ty, opt.repr, opt.none_idx, v.clone())
             else {
@@ -79,12 +114,17 @@ impl MarshalEmitter<'_, '_> {
                 opt.inner_ty,
                 v,
             );
-            let converted = if this.cx.table.is_zst(opt.inner_ty) {
+            let converted = if !json_codec && this.cx.table.is_zst(opt.inner_ty) {
                 jsast::undefined()
             } else {
                 this.rust_to_js(payload, opt.inner_ty)
             };
-            jsast::cond(is_none, jsast::undefined(), converted)
+            let none_val = if json_codec {
+                jsast::null()
+            } else {
+                jsast::undefined()
+            };
+            jsast::cond(is_none, none_val, converted)
         })
     }
 
@@ -223,10 +263,13 @@ impl MarshalEmitter<'_, '_> {
         let (len_expr, ptr_expr) = self.vec_len_and_ptr(&v_id, vec_ty, native);
 
         if is_zst {
-            return jsast::call(
-                jsast::arrow(vec![v_name], jsast::new(jsast::id("Array"), vec![len_expr])),
-                vec![expr],
-            );
+            let arr = jsast::new(jsast::id("Array"), vec![len_expr]);
+            let body = if self.is_json_codec() {
+                jsast::method_call(arr, "fill", vec![jsast::null()])
+            } else {
+                arr
+            };
+            return jsast::call(jsast::arrow(vec![v_name], body), vec![expr]);
         }
 
         let mut stmts = vec![
@@ -759,7 +802,11 @@ impl MarshalEmitter<'_, '_> {
 
         let store_stmts = |this: &mut Self, raw_val: Expr| -> Vec<Stmt> {
             let js_val = if val_is_zst {
-                jsast::undefined()
+                if this.is_json_codec() {
+                    jsast::null()
+                } else {
+                    jsast::undefined()
+                }
             } else {
                 this.rust_to_js(raw_val, info.val_ty)
             };
@@ -1044,7 +1091,13 @@ impl MarshalEmitter<'_, '_> {
         jsast::call(jsast::arrow_block(vec![s_name], stmts), vec![expr])
     }
 
-    fn struct_rust_to_js(&mut self, expr: Expr, fields: &[FieldDescriptor]) -> Expr {
+    fn struct_rust_to_js(&mut self, expr: Expr, ty: TypeId, fields: &[FieldDescriptor]) -> Expr {
+        if self.is_json_codec() {
+            return self.struct_codec_rust_to_js(expr, ty, fields);
+        }
+        if has_export_schema(self.cx, ty) {
+            return self.struct_named_rust_to_js(expr, ty, fields);
+        }
         self.bind_once(expr, "st", |this, v| {
             let mut entries = Vec::with_capacity(fields.len());
             for field in fields {
@@ -1071,12 +1124,39 @@ impl MarshalEmitter<'_, '_> {
         variants: &[VariantDescriptor],
         js_tag: &str,
     ) -> Expr {
-        if js_tag == value::TAG {
+        let has_schema = has_export_schema(self.cx, ty);
+        if js_tag == value::TAG && !has_schema {
             return self.enum_tagged_convert(expr, ty, repr, variants, Dir::RustToJs);
         }
         let peeled = self.cx.table.peeled(ty);
         let v_name = self.fresh("en");
         let v_id = jsast::id(v_name.clone());
+        let build_variant = |this: &mut Self, idx: u32, variant: &VariantDescriptor| -> Vec<Stmt> {
+            let wire_vname = variant_wire_name(this.cx, peeled, idx, variant);
+            let (mut stmts, out_expr) = this.emit_named_fields_rust_to_js_stmts(
+                peeled,
+                idx,
+                &variant.fields,
+                vec![(js_tag.to_owned(), jsast::string(wire_vname))],
+                |inner, _, field| {
+                    inner.extract_variant_field(repr, idx, field.key, field.ty, v_id.clone())
+                },
+            );
+            stmts.push(jsast::ret(out_expr));
+            stmts
+        };
+        if let Some((none_v, some_v, _)) = repr.niche_variants() {
+            if let Some(none_expr) = value::niche_none_expr(self.cx.table, repr) {
+                let none_body = build_variant(self, none_v, &variants[none_v as usize]);
+                let some_body = build_variant(self, some_v, &variants[some_v as usize]);
+                let stmt = jsast::if_else(
+                    jsast::binary(BinOp::StrictEq, v_id, none_expr),
+                    none_body,
+                    some_body,
+                );
+                return jsast::call(jsast::arrow_block(vec![v_name], vec![stmt]), vec![expr]);
+            }
+        }
         let mut cases = Vec::with_capacity(variants.len() + 1);
         for (idx, variant) in variants.iter().enumerate() {
             let Some(rust_tag) =
@@ -1084,25 +1164,13 @@ impl MarshalEmitter<'_, '_> {
             else {
                 continue;
             };
-            let js_val_tag = value::tag_literal(self.cx.interns, variant);
-            let mut entries = Vec::with_capacity(variant.fields.len() + 1);
-            entries.push((js_tag.to_owned(), js_val_tag));
-            for field in &variant.fields {
-                let Some(key) = field_key_str(self.cx.interns, field.key) else {
-                    continue;
-                };
-                let val = if self.cx.table.is_zst(field.ty) {
-                    jsast::undefined()
-                } else {
-                    let raw = jsast::member(v_id.clone(), key.clone());
-                    self.rust_to_js(raw, field.ty)
-                };
-                entries.push((key, val));
-            }
-            cases.push(jsast::case(
-                vec![rust_tag],
-                vec![jsast::ret(jsast::object(entries))],
-            ));
+            let body = build_variant(self, idx as u32, variant);
+            let case_body = if body.len() > 1 {
+                vec![Stmt::Block(body)]
+            } else {
+                body
+            };
+            cases.push(jsast::case(vec![rust_tag], case_body));
         }
         if cases.is_empty() {
             return expr;

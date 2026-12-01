@@ -18,9 +18,10 @@ use crate::analysis::heap::HeapPlan;
 use super::classify::{classify, classify_return, ConvertMode, Dir, MarshalPlan, ReturnPlan};
 use super::helpers::MarshalEmitter;
 use super::{
-    build_js_export_wrapper, build_js_export_wrapper_with_pool, lower_export_out_body,
-    lower_marshal_from_js_body, lower_marshal_to_js_body, needs_js_export_wrapper,
-    needs_js_to_rust, needs_rust_to_js, BoundaryCx, MarshalPool,
+    build_js_export_wrapper, build_js_export_wrapper_with_pool, lower_codec_from_js_body,
+    lower_codec_to_js_body, lower_export_out_body, lower_marshal_from_js_body,
+    lower_marshal_to_js_body, needs_js_export_wrapper, needs_js_to_rust, needs_rust_to_js,
+    BoundaryCx, MarshalPool,
 };
 
 /// Applies JS↔Rust boundary marshaling to a lowered `BodySemantic::JsExport` function body in
@@ -33,18 +34,12 @@ fn wrap_js_export(
 ) -> HashSet<String> {
     let mut pool = MarshalPool::new();
     if func.sig.abi.spread.is_none() {
-        let in_mode = ConvertMode {
-            dir: Dir::JsToRust,
-            convert_str_refs: false,
-        };
+        let in_mode = ConvertMode::export(Dir::JsToRust, false);
         for &arg_ty in &func.sig.arguments {
             pool.record_type(cx, arg_ty, in_mode);
         }
     }
-    let out_mode = ConvertMode {
-        dir: Dir::RustToJs,
-        convert_str_refs: false,
-    };
+    let out_mode = ConvertMode::export(Dir::RustToJs, false);
     match classify_return(cx, func.sig.result) {
         ReturnPlan::Result(res) => {
             if !cx.table.is_zst(res.ok_ty) {
@@ -3321,18 +3316,9 @@ fn marshal_plan_unifies_classification_across_directions_and_modes() {
         fat_str: false,
     };
 
-    let in_utf16 = ConvertMode {
-        dir: Dir::JsToRust,
-        convert_str_refs: false,
-    };
-    let in_bstr = ConvertMode {
-        dir: Dir::JsToRust,
-        convert_str_refs: true,
-    };
-    let out_bstr = ConvertMode {
-        dir: Dir::RustToJs,
-        convert_str_refs: true,
-    };
+    let in_utf16 = ConvertMode::export(Dir::JsToRust, false);
+    let in_bstr = ConvertMode::export(Dir::JsToRust, true);
+    let out_bstr = ConvertMode::export(Dir::RustToJs, true);
 
     assert!(classify(&cx, unit, in_utf16).1.is_identity());
     assert!(classify(&cx, id_struct, in_utf16).1.is_identity());
@@ -4431,4 +4417,1403 @@ fn body_semantic_js_marshal_to_js_and_from_js_bypass_dummy_mir_in_lower_item() {
         fromjs_struct_js.contains("__rt.bstr_in("),
         "{fromjs_struct_js}"
     );
+}
+
+impl TestTypes {
+    fn float_ty(&mut self, bits: u32) -> TypeId {
+        let id = self.id();
+        let bytes = u64::from(bits / 8);
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Float { bits },
+            layout: LayoutFacts {
+                size: Some(bytes),
+                align: Some(bytes),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn char_ty(&mut self) -> TypeId {
+        let id = self.id();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Char,
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn array_ty(&mut self, element: TypeId, length: u64) -> TypeId {
+        let id = self.id();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Array { element, length },
+            layout: LayoutFacts {
+                size: Some(length * 4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: element,
+                    offset: 0,
+                }],
+            },
+        })
+    }
+
+    fn unit_struct(&mut self, name: &str) -> TypeId {
+        let id = self.id();
+        let def = self.def();
+        let s_name = self.interns.intern_str(name);
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_name,
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                sized: true,
+                zst: true,
+                one_zst: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn tagged_enum(
+        &mut self,
+        repr: EnumRepr,
+        tag_key: Option<&str>,
+        variants: &[(&str, &[(&str, TypeId)])],
+    ) -> TypeId {
+        let id = self.id();
+        let def = self.def();
+        let tag_key = tag_key.map(|t| self.interns.intern_str(t));
+        let fieldless = matches!(
+            repr,
+            EnumRepr::Number { .. }
+                | EnumRepr::Tag { fieldless: true }
+                | EnumRepr::IntTag { fieldless: true }
+        );
+        let vds = variants
+            .iter()
+            .enumerate()
+            .map(|(v_idx, (vname, fields))| VariantDescriptor {
+                name: self.interns.intern_str(vname),
+                fields: fields
+                    .iter()
+                    .enumerate()
+                    .map(|(f_idx, (fname, fty))| FieldDescriptor {
+                        key: FieldKey::Name(self.interns.intern_str(fname)),
+                        ty: *fty,
+                        offset: (f_idx * 4) as u64,
+                    })
+                    .collect(),
+                logical_discr: v_idx as i128,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            })
+            .collect();
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants: vds,
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(16),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                tag_key,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: !fieldless,
+                needs_clone: !fieldless,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: Some(repr),
+                is_primitive_enum: fieldless,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        })
+    }
+
+    fn host_kind(&mut self, kind: BoundaryKind, u32_ty: TypeId) -> TypeId {
+        let id = self.id();
+        let def = self.def();
+        let name = self.interns.intern_str("HostHandle");
+        let handle = self.interns.intern_str("handle");
+        let field = FieldDescriptor {
+            key: FieldKey::Name(handle),
+            ty: u32_ty,
+            offset: 0,
+        };
+        self.insert(TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Adt {
+                def,
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name,
+                    fields: vec![field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                abi: NominalAbi::Transparent,
+                boundary: PinnedBoundary::Host,
+                boundary_kind: kind,
+                ..TypeMeta::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: u32_ty,
+                }),
+                peeled: u32_ty,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![field],
+            },
+        })
+    }
+
+    fn default_ref(&mut self, link: &str, hash: u64) -> rcgjs_object::jir::semantic::DirectItemRef {
+        rcgjs_object::jir::semantic::DirectItemRef {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: hash,
+                },
+                instantiation: 1,
+            },
+            link_name: self.interns.intern_str(link),
+        }
+    }
+}
+
+#[test]
+fn export_schema_renames_skip_default_and_skip_if_none_in_export_style_node() {
+    use rcgjs_object::jir::types::{ExportFieldSchema, ExportSchema};
+
+    let mut tt = TestTypes::new();
+    let u32_ty = tt.int(false, 32);
+    let opt_u32 = tt.option(u32_ty, EnumRepr::Tag { fieldless: false });
+
+    let cfg_ty = tt.plain_struct(
+        "ExportConfig",
+        &[
+            ("view_width", u32_ty),
+            ("retries", u32_ty),
+            ("coupon_code", opt_u32),
+            ("local_cache", u32_ty),
+        ],
+    );
+    let def_retries = tt.default_ref("default_retries_fn", 1);
+    let def_cache = tt.default_ref("default_cache_fn", 2);
+    let k_width = tt.interns.intern_str("view-width");
+    let k_coupon = tt.interns.intern_str("couponCode");
+    tt.interns.intern_export_schema(
+        cfg_ty,
+        ExportSchema {
+            variant_names: Vec::new(),
+            fields: vec![
+                (
+                    0,
+                    0,
+                    ExportFieldSchema {
+                        js_name: Some(k_width),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    1,
+                    ExportFieldSchema {
+                        default: true,
+                        default_fn: Some(def_retries),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    2,
+                    ExportFieldSchema {
+                        js_name: Some(k_coupon),
+                        skip_if_none: true,
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    3,
+                    ExportFieldSchema {
+                        skip: true,
+                        default_fn: Some(def_cache),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+            ],
+        },
+    );
+
+    let theme_ty = tt.tagged_enum(
+        EnumRepr::IntTag { fieldless: true },
+        None,
+        &[("DarkMode", &[]), ("LightMode", &[])],
+    );
+    let v_dark = tt.interns.intern_str("dark-mode");
+    let v_light = tt.interns.intern_str("light-mode");
+    tt.interns.intern_export_schema(
+        theme_ty,
+        ExportSchema {
+            variant_names: vec![(0, v_dark), (1, v_light)],
+            fields: Vec::new(),
+        },
+    );
+
+    let ev_ty = tt.tagged_enum(
+        EnumRepr::Tag { fieldless: false },
+        Some("type"),
+        &[
+            ("PingPong", &[]),
+            (
+                "ResizeView",
+                &[
+                    ("view_width", u32_ty),
+                    ("note", opt_u32),
+                    ("hidden", u32_ty),
+                ],
+            ),
+        ],
+    );
+    let v_ping = tt.interns.intern_str("ping-pong");
+    let v_resize = tt.interns.intern_str("resize-view");
+    let k_ev_width = tt.interns.intern_str("view-width");
+    tt.interns.intern_export_schema(
+        ev_ty,
+        ExportSchema {
+            variant_names: vec![(0, v_ping), (1, v_resize)],
+            fields: vec![
+                (
+                    1,
+                    0,
+                    ExportFieldSchema {
+                        js_name: Some(k_ev_width),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    1,
+                    1,
+                    ExportFieldSchema {
+                        skip_if_none: true,
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    1,
+                    2,
+                    ExportFieldSchema {
+                        skip: true,
+                        default_fn: Some(def_cache),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+            ],
+        },
+    );
+
+    let heap = HeapPlan::default();
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: false,
+        fat_str: false,
+    };
+
+    assert!(needs_js_to_rust(&cx, cfg_ty));
+    assert!(needs_rust_to_js(&cx, cfg_ty));
+    assert!(needs_js_to_rust(&cx, theme_ty));
+    assert!(needs_rust_to_js(&cx, theme_ty));
+    assert!(needs_js_to_rust(&cx, ev_ty));
+    assert!(needs_rust_to_js(&cx, ev_ty));
+
+    let cfg_sig = Signature {
+        arguments: vec![cfg_ty],
+        result: cfg_ty,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let theme_sig = Signature {
+        arguments: vec![theme_ty],
+        result: theme_ty,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+    let ev_sig = Signature {
+        arguments: vec![ev_ty],
+        result: ev_ty,
+        abi: AbiSignature {
+            parameters: 1,
+            ..AbiSignature::default()
+        },
+    };
+
+    let cfg_w = jsast::stmt_to_string(
+        &build_js_export_wrapper(&cx, "roundtrip_cfg", "inner_cfg", &cfg_sig, None).unwrap(),
+    );
+    let theme_w = jsast::stmt_to_string(
+        &build_js_export_wrapper(&cx, "roundtrip_theme", "inner_theme", &theme_sig, None).unwrap(),
+    );
+    let ev_w = jsast::stmt_to_string(
+        &build_js_export_wrapper(&cx, "roundtrip_ev", "inner_ev", &ev_sig, None).unwrap(),
+    );
+
+    let script = format!(
+        r#"
+        const observed = [];
+        function default_retries_fn() {{ return 7; }}
+        function default_cache_fn() {{ return 99; }}
+        function inner_cfg(c) {{ observed.push(c); return c; }}
+        function inner_theme(t) {{ observed.push(t); return t; }}
+        function inner_ev(e) {{ observed.push(e); return e; }}
+        {cfg_w}
+        {theme_w}
+        {ev_w}
+
+        // Absent `retries` defaults to 7, `local_cache` skipped on wire & populated via default_cache_fn,
+        // `couponCode` omitted on output when None (`hasOwnProperty` === false).
+        const out1 = roundtrip_cfg({{ "view-width": 800, local_cache: 12345 }});
+        assert.deepStrictEqual(out1, {{ "view-width": 800, retries: 7 }});
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(out1, "couponCode"), false);
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(out1, "local_cache"), false);
+        assert.deepStrictEqual(observed[0], {{
+          view_width: 800,
+          retries: 7,
+          coupon_code: {{ TAG: "None" }},
+          local_cache: 99,
+        }});
+
+        const out2 = roundtrip_cfg({{ "view-width": 640, retries: 3, couponCode: 42 }});
+        assert.deepStrictEqual(out2, {{ "view-width": 640, retries: 3, couponCode: 42 }});
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(out2, "couponCode"), true);
+
+        assert.strictEqual(roundtrip_theme("dark-mode"), "dark-mode");
+        assert.strictEqual(roundtrip_theme("light-mode"), "light-mode");
+        assert.strictEqual(observed[2], 0);
+        assert.strictEqual(observed[3], 1);
+
+        assert.deepStrictEqual(roundtrip_ev({{ type: "ping-pong" }}), {{ type: "ping-pong" }});
+        const evOut = roundtrip_ev({{ type: "resize-view", "view-width": 1920 }});
+        assert.deepStrictEqual(evOut, {{ type: "resize-view", "view-width": 1920 }});
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(evOut, "note"), false);
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(evOut, "hidden"), false);
+        assert.deepStrictEqual(observed[5], {{
+          TAG: "ResizeView",
+          view_width: 1920,
+          note: {{ TAG: "None" }},
+          hidden: 99,
+        }});
+        "#
+    );
+    run_node_script(&script);
+}
+
+fn build_order_request_codec_fixture(
+    tt: &mut TestTypes,
+) -> (TypeId, TypeId, TypeId, TypeId, TypeId) {
+    use rcgjs_object::jir::types::{ExportFieldSchema, ExportSchema};
+
+    let unit = tt.unit();
+    let unit_tag = tt.unit_struct("UnitTag");
+    let bool_t = tt.bool_ty();
+    let u8_ty = tt.int(false, 8);
+    let i8_ty = tt.int(true, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let i64_ty = tt.int(true, 64);
+    let u64_ty = tt.int(false, 64);
+    let f32_ty = tt.float_ty(32);
+    let f64_ty = tt.float_ty(64);
+    let char_t = tt.char_ty();
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let decode_err = tt.plain_struct("JsDecodeError", &[("message", str_ty)]);
+    let opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let vec_u32 = tt.vec(u32_ty, usize_ty, unit);
+    let arr_i32 = tt.array_ty(i32_ty, 2);
+    let tup_is = tt.tuple(vec![i32_ty, str_ty]);
+    let box_u64 = tt.box_ty(u64_ty);
+    let opt_i32_entry = tt.option(i32_ty, EnumRepr::Tag { fieldless: false });
+    let _map_entry = tt.mires_js_map_entry(i32_ty, opt_i32_entry);
+    let host_map = tt.mires_js_hash_map(str_ty, i32_ty, u32_ty);
+
+    let user_id = tt.plain_struct("UserId", &[("_0", u64_ty)]);
+    let coords = tt.plain_struct("Coords", &[("_0", i32_ty), ("_1", i32_ty)]);
+    let order = tt.plain_struct(
+        "OrderRequest",
+        &[
+            ("item_name", str_ty),
+            ("quantity", u32_ty),
+            ("coupon_code", opt_str),
+            ("priority", i32_ty),
+            ("local_only", usize_ty),
+            ("order_id", u64_ty),
+            ("signed_delta", i64_ty),
+            ("flag", bool_t),
+            ("glyph", char_t),
+            ("small", i8_ty),
+            ("ratio32", f32_ty),
+            ("ratio64", f64_ty),
+            ("nums", vec_u32),
+            ("arr", arr_i32),
+            ("pair", tup_is),
+            ("boxed", box_u64),
+            ("scores", host_map),
+            ("meta", user_id),
+            ("pos", coords),
+            ("tag", unit_tag),
+        ],
+    );
+    let def_i32 = tt.default_ref("def_i32", 10);
+    let def_usize = tt.default_ref("def_usize", 11);
+    let def_opt = tt.default_ref("def_opt", 12);
+    let k_item = tt.interns.intern_str("itemName");
+    let k_qty = tt.interns.intern_str("qty");
+    let k_coupon = tt.interns.intern_str("couponCode");
+    let k_local = tt.interns.intern_str("localOnly");
+    let k_oid = tt.interns.intern_str("orderId");
+    let k_delta = tt.interns.intern_str("signedDelta");
+    tt.interns.intern_export_schema(
+        order,
+        ExportSchema {
+            variant_names: Vec::new(),
+            fields: vec![
+                (
+                    0,
+                    0,
+                    ExportFieldSchema {
+                        js_name: Some(k_item),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    1,
+                    ExportFieldSchema {
+                        js_name: Some(k_qty),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    2,
+                    ExportFieldSchema {
+                        js_name: Some(k_coupon),
+                        default: true,
+                        skip_if_none: true,
+                        default_fn: Some(def_opt),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    3,
+                    ExportFieldSchema {
+                        default: true,
+                        default_fn: Some(def_i32),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    4,
+                    ExportFieldSchema {
+                        js_name: Some(k_local),
+                        skip: true,
+                        default_fn: Some(def_usize),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    5,
+                    ExportFieldSchema {
+                        js_name: Some(k_oid),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    6,
+                    ExportFieldSchema {
+                        js_name: Some(k_delta),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+            ],
+        },
+    );
+    (order, vec_u32, unit_tag, decode_err, u32_ty)
+}
+
+#[test]
+fn json_codec_primitives_containers_structs_and_error_paths_in_node() {
+    let mut tt = TestTypes::new();
+    let (order, vec_u32, unit_tag, decode_err, u32_ty) = build_order_request_codec_fixture(&mut tt);
+    let js_str = tt.host_kind(BoundaryKind::JsString, u32_ty);
+    let js_obj = tt.host_kind(BoundaryKind::JsObject, u32_ty);
+    let js_arr = tt.host_kind(BoundaryKind::JsArray, u32_ty);
+    let host_bundle = tt.plain_struct("HostBundle", &[("s", js_str), ("o", js_obj), ("a", js_arr)]);
+
+    let ref_order = tt.shared_ref(order, PointerForm::Thin);
+    let ref_unit_tag = tt.shared_ref(unit_tag, PointerForm::Slot);
+    let res_order = tt.result(order, decode_err);
+    let res_vec = tt.result(vec_u32, decode_err);
+    let res_unit_tag = tt.result(unit_tag, decode_err);
+    let res_host = tt.result(host_bundle, decode_err);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    let fns = [
+        jsast::function(
+            "order_to_js",
+            vec!["$p0".to_owned()],
+            lower_codec_to_js_body(&cx, "$p0", ref_order),
+        ),
+        jsast::function(
+            "order_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", res_order).unwrap(),
+        ),
+        jsast::function(
+            "vec_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", res_vec).unwrap(),
+        ),
+        jsast::function(
+            "unit_to_js",
+            vec!["$p0".to_owned()],
+            lower_codec_to_js_body(&cx, "$p0", ref_unit_tag),
+        ),
+        jsast::function(
+            "unit_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", res_unit_tag).unwrap(),
+        ),
+        jsast::function(
+            "host_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", res_host).unwrap(),
+        ),
+    ];
+    let code: String = fns.iter().map(jsast::stmt_to_string).collect();
+
+    let script = format!(
+        r#"
+        function def_i32() {{ return 0; }}
+        function def_usize() {{ return 0; }}
+        function def_opt() {{ return {{ TAG: "None" }}; }}
+        function errMsg(res) {{
+          assert.strictEqual(res.TAG, "Err");
+          return __rt.bstr_out(res._0.message.s);
+        }}
+        {code}
+
+        // UnitTag roundtrip -> null
+        assert.strictEqual(unit_to_js({{ $b: [undefined], $o: 0 }}), null);
+        assert.deepStrictEqual(unit_from_js(null), {{ TAG: "Ok", _0: undefined }});
+        assert.deepStrictEqual(unit_from_js(undefined), {{ TAG: "Ok", _0: undefined }});
+        assert.strictEqual(errMsg(unit_from_js(123)), "expected null or undefined");
+
+        // Full OrderRequest decode -> encode -> JSON.stringify roundtrip
+        const input = {{
+          itemName: "Keyboard",
+          qty: 2,
+          orderId: 9007199254740991,
+          signedDelta: -42,
+          flag: true,
+          glyph: "🦀",
+          small: -128,
+          ratio32: 1.5,
+          ratio64: 3.25,
+          nums: [10, 20],
+          arr: [-3, 9],
+          pair: [7, "ok"],
+          boxed: 88n,
+          scores: {{ a: 10, b: 25 }},
+          meta: 42,
+          pos: [-3, 9],
+          tag: null,
+        }};
+        const decoded = order_from_js(input);
+        assert.strictEqual(decoded.TAG, "Ok");
+        const rust = decoded._0;
+        assert.strictEqual(rust.priority, 0);
+        assert.strictEqual(rust.local_only, 0);
+        assert.strictEqual(rust.order_id, 9007199254740991n);
+        assert.strictEqual(rust.signed_delta, -42n);
+        assert.strictEqual(rust.glyph, 0x1F980);
+        assert.strictEqual(rust.boxed.$b[rust.boxed.$o], 88n);
+        assert.strictEqual(rust.meta._0, 42n);
+        assert.deepStrictEqual(rust.pos, {{ _0: -3, _1: 9 }});
+
+        const encoded = order_to_js(rust);
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(encoded, "couponCode"), false);
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(encoded, "localOnly"), false);
+        assert.strictEqual(typeof encoded.orderId, "number");
+        assert.strictEqual(typeof encoded.signedDelta, "number");
+        assert.strictEqual(typeof encoded.boxed, "number");
+        assert.strictEqual(typeof encoded.meta, "number");
+        // JSON.stringify must succeed (no BigInt anywhere in encoded output!)
+        const json = JSON.stringify(encoded);
+        const reparsed = JSON.parse(json);
+        assert.deepStrictEqual(reparsed, {{
+          itemName: "Keyboard",
+          qty: 2,
+          priority: 0,
+          orderId: 9007199254740991,
+          signedDelta: -42,
+          flag: true,
+          glyph: "🦀",
+          small: -128,
+          ratio32: 1.5,
+          ratio64: 3.25,
+          nums: [10, 20],
+          arr: [-3, 9],
+          pair: [7, "ok"],
+          boxed: 88,
+          scores: {{ a: 10, b: 25 }},
+          meta: 42,
+          pos: [-3, 9],
+          tag: null,
+        }});
+
+        // Exact error paths
+        assert.strictEqual(errMsg(vec_from_js([1, "bad"])), "[1]: expected number for u32");
+        assert.strictEqual(errMsg(vec_from_js("nope")), "expected array");
+        assert.strictEqual(errMsg(order_from_js([])), "expected object");
+        assert.strictEqual(errMsg(order_from_js({{ ...input, qty: -1 }})), "qty: expected number for u32");
+        assert.strictEqual(errMsg(order_from_js({{ ...input, small: 200 }})), "small: expected number for i8");
+        assert.strictEqual(errMsg(order_from_js({{ ...input, orderId: -1 }})), "orderId: expected non-negative integer for u64");
+        assert.strictEqual(errMsg(order_from_js({{ ...input, glyph: "ab" }})), "glyph: expected single-character string");
+        assert.strictEqual(errMsg(order_from_js({{ ...input, glyph: "\uD800" }})), "glyph: expected single-character string");
+        assert.strictEqual(errMsg(order_from_js({{ ...input, scores: {{ ok: 1, bad: "x" }} }})), "scores: bad: expected number for i32");
+        assert.strictEqual(errMsg(order_from_js({{ ...input, pos: [1] }})), "pos: expected 2-element array");
+        assert.strictEqual(errMsg(order_from_js({{ ...input, pair: [1, 2] }})), "pair: [1]: expected string");
+        const missingQty = {{ ...input }};
+        delete missingQty.qty;
+        assert.strictEqual(errMsg(order_from_js(missingQty)), "missing field `qty`");
+
+        // Host handles check
+        assert.strictEqual(host_from_js({{ s: "hi", o: {{}}, a: [] }}).TAG, "Ok");
+        assert.strictEqual(errMsg(host_from_js({{ s: 1, o: {{}}, a: [] }})), "s: expected string");
+        assert.strictEqual(errMsg(host_from_js({{ s: "hi", o: [], a: [] }})), "o: expected object");
+        assert.strictEqual(errMsg(host_from_js({{ s: "hi", o: {{}}, a: {{}} }})), "a: expected array");
+        "#
+    );
+    run_node_script(&script);
+}
+
+fn build_recursive_node_codec_ty(tt: &mut TestTypes, str_ty: TypeId) -> TypeId {
+    let node_id = tt.id();
+    let box_node = tt.box_ty(node_id);
+    let opt_box_node = tt.option(
+        box_node,
+        EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        },
+    );
+    let node_def = tt.def();
+    let node_name = tt.interns.intern_str("Node");
+    let k_label = tt.interns.intern_str("label");
+    let k_next = tt.interns.intern_str("next");
+    let node_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Name(k_label),
+            ty: str_ty,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Name(k_next),
+            ty: opt_box_node,
+            offset: 8,
+        },
+    ];
+    tt.insert(TypeDescriptor {
+        id: node_id,
+        name: None,
+        kind: TypeKind::Adt {
+            def: node_def,
+            args: Vec::new(),
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: node_name,
+                fields: node_fields.clone(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(16),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: true,
+            needs_clone: true,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: node_id,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: node_fields,
+        },
+    })
+}
+
+#[test]
+fn json_codec_enums_result_and_recursive_types_in_node() {
+    use rcgjs_object::jir::types::{ExportFieldSchema, ExportSchema};
+
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let opt_str = tt.option(str_ty, EnumRepr::Tag { fieldless: false });
+    let decode_err = tt.plain_struct("JsDecodeError", &[("message", str_ty)]);
+
+    // Externally tagged enum `Action`
+    let action = tt.tagged_enum(
+        EnumRepr::Tag { fieldless: false },
+        None,
+        &[
+            ("Reset", &[]),
+            ("SetCount", &[("_0", i32_ty)]),
+            ("Move", &[("_0", i32_ty), ("_1", i32_ty)]),
+            ("Submit", &[("user_name", str_ty)]),
+        ],
+    );
+    let v_reset = tt.interns.intern_str("reset");
+    let v_set = tt.interns.intern_str("setCount");
+    let v_move = tt.interns.intern_str("move");
+    let v_submit = tt.interns.intern_str("submit");
+    let k_uname = tt.interns.intern_str("userName");
+    tt.interns.intern_export_schema(
+        action,
+        ExportSchema {
+            variant_names: vec![(0, v_reset), (1, v_set), (2, v_move), (3, v_submit)],
+            fields: vec![(
+                3,
+                0,
+                ExportFieldSchema {
+                    js_name: Some(k_uname),
+                    ..ExportFieldSchema::default()
+                },
+            )],
+        },
+    );
+
+    // Internally tagged enum `UiEvent`
+    let ui_ev = tt.tagged_enum(
+        EnumRepr::IntTag { fieldless: false },
+        Some("type"),
+        &[
+            ("PingPong", &[]),
+            ("ResizeView", &[("view_width", u32_ty), ("label", opt_str)]),
+        ],
+    );
+    let v_ping = tt.interns.intern_str("ping-pong");
+    let v_resize = tt.interns.intern_str("resize-view");
+    let k_vw = tt.interns.intern_str("viewWidth");
+    tt.interns.intern_export_schema(
+        ui_ev,
+        ExportSchema {
+            variant_names: vec![(0, v_ping), (1, v_resize)],
+            fields: vec![
+                (
+                    1,
+                    0,
+                    ExportFieldSchema {
+                        js_name: Some(k_vw),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    1,
+                    1,
+                    ExportFieldSchema {
+                        skip_if_none: true,
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+            ],
+        },
+    );
+
+    // Fieldless enum `Status`
+    let status = tt.tagged_enum(
+        EnumRepr::IntTag { fieldless: true },
+        None,
+        &[("Active", &[]), ("Archived", &[])],
+    );
+    let v_active = tt.interns.intern_str("active");
+    let v_archived = tt.interns.intern_str("archived");
+    tt.interns.intern_export_schema(
+        status,
+        ExportSchema {
+            variant_names: vec![(0, v_active), (1, v_archived)],
+            fields: Vec::new(),
+        },
+    );
+
+    // `Result<u32, String>`
+    let res_val = tt.result(u32_ty, str_ty);
+
+    // Recursive `Node { label: String, next: Option<Box<Node>> }`
+    let node_id = build_recursive_node_codec_ty(&mut tt, str_ty);
+
+    let ref_action = tt.shared_ref(action, PointerForm::Thin);
+    let ref_ui = tt.shared_ref(ui_ev, PointerForm::Thin);
+    let ref_status = tt.shared_ref(status, PointerForm::Slot);
+    let ref_res_val = tt.shared_ref(res_val, PointerForm::Thin);
+    let ref_node = tt.shared_ref(node_id, PointerForm::Thin);
+
+    let r_action = tt.result(action, decode_err);
+    let r_ui = tt.result(ui_ev, decode_err);
+    let r_status = tt.result(status, decode_err);
+    let r_res_val = tt.result(res_val, decode_err);
+    let r_node = tt.result(node_id, decode_err);
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+
+    let fns = [
+        jsast::function(
+            "action_to_js",
+            vec!["$p0".to_owned()],
+            lower_codec_to_js_body(&cx, "$p0", ref_action),
+        ),
+        jsast::function(
+            "action_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", r_action).unwrap(),
+        ),
+        jsast::function(
+            "ui_to_js",
+            vec!["$p0".to_owned()],
+            lower_codec_to_js_body(&cx, "$p0", ref_ui),
+        ),
+        jsast::function(
+            "ui_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", r_ui).unwrap(),
+        ),
+        jsast::function(
+            "status_to_js",
+            vec!["$p0".to_owned()],
+            lower_codec_to_js_body(&cx, "$p0", ref_status),
+        ),
+        jsast::function(
+            "status_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", r_status).unwrap(),
+        ),
+        jsast::function(
+            "res_to_js",
+            vec!["$p0".to_owned()],
+            lower_codec_to_js_body(&cx, "$p0", ref_res_val),
+        ),
+        jsast::function(
+            "res_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", r_res_val).unwrap(),
+        ),
+        jsast::function(
+            "node_to_js",
+            vec!["$p0".to_owned()],
+            lower_codec_to_js_body(&cx, "$p0", ref_node),
+        ),
+        jsast::function(
+            "node_from_js",
+            vec!["$p0".to_owned()],
+            lower_codec_from_js_body(&cx, "$p0", r_node).unwrap(),
+        ),
+    ];
+    let code: String = fns.iter().map(jsast::stmt_to_string).collect();
+
+    let script = format!(
+        r#"
+        function errMsg(res) {{
+          assert.strictEqual(res.TAG, "Err");
+          return __rt.bstr_out(res._0.message.s);
+        }}
+        {code}
+
+        // Externally tagged Action
+        for (const wire of [
+          "reset",
+          {{ setCount: 12 }},
+          {{ move: [4, -8] }},
+          {{ submit: {{ userName: "ada" }} }},
+        ]) {{
+          const dec = action_from_js(wire);
+          assert.strictEqual(dec.TAG, "Ok");
+          assert.deepStrictEqual(action_to_js(dec._0), wire);
+        }}
+        assert.strictEqual(errMsg(action_from_js("bogus")), "unknown variant `bogus`");
+        assert.strictEqual(errMsg(action_from_js({{}})), "expected single-key object for enum");
+        assert.strictEqual(errMsg(action_from_js({{ move: [4, "x"] }})), "move: [1]: expected number for i32");
+        assert.strictEqual(errMsg(action_from_js({{ submit: {{ userName: 99 }} }})), "submit: userName: expected string");
+
+        // Internally tagged UiEvent
+        const pDec = ui_from_js({{ type: "ping-pong" }});
+        assert.deepStrictEqual(pDec, {{ TAG: "Ok", _0: {{ TAG: 0 }} }});
+        assert.deepStrictEqual(ui_to_js(pDec._0), {{ type: "ping-pong" }});
+
+        const rDec = ui_from_js({{ type: "resize-view", viewWidth: 1280 }});
+        assert.strictEqual(rDec.TAG, "Ok");
+        const rOut = ui_to_js(rDec._0);
+        assert.deepStrictEqual(rOut, {{ type: "resize-view", viewWidth: 1280 }});
+        assert.strictEqual(Object.prototype.hasOwnProperty.call(rOut, "label"), false);
+
+        const rLbl = ui_from_js({{ type: "resize-view", viewWidth: 1280, label: "main" }});
+        assert.strictEqual(rLbl.TAG, "Ok");
+        assert.deepStrictEqual(ui_to_js(rLbl._0), {{ type: "resize-view", viewWidth: 1280, label: "main" }});
+        assert.strictEqual(errMsg(ui_from_js({{ type: "nope" }})), "unknown variant `nope`");
+        assert.strictEqual(errMsg(ui_from_js({{ type: 42 }})), "type: expected string tag `type`");
+
+        // Fieldless Status
+        assert.deepStrictEqual(status_from_js("active"), {{ TAG: "Ok", _0: 0 }});
+        assert.deepStrictEqual(status_from_js("archived"), {{ TAG: "Ok", _0: 1 }});
+        assert.strictEqual(status_to_js({{ $b: [0], $o: 0 }}), "active");
+        assert.strictEqual(status_to_js({{ $b: [1], $o: 0 }}), "archived");
+        assert.strictEqual(errMsg(status_from_js("bad")), "unknown variant `bad`");
+        assert.strictEqual(errMsg(status_from_js(123)), "expected string");
+
+        // Result<u32, String>
+        const rOk = res_from_js({{ Ok: 77 }});
+        assert.strictEqual(rOk.TAG, "Ok");
+        assert.deepStrictEqual(res_to_js(rOk._0), {{ Ok: 77 }});
+        const rErr = res_from_js({{ Err: "nope" }});
+        assert.strictEqual(rErr.TAG, "Ok");
+        assert.deepStrictEqual(res_to_js(rErr._0), {{ Err: "nope" }});
+
+        // Recursive Node depth 15 + nested error path
+        let tree = {{ label: "leaf", next: null }};
+        for (let i = 14; i >= 0; i--) tree = {{ label: "n" + i, next: tree }};
+        const rustTree = node_from_js(tree);
+        assert.strictEqual(rustTree.TAG, "Ok");
+        assert.deepStrictEqual(node_to_js(rustTree._0), tree);
+        assert.strictEqual(
+          errMsg(node_from_js({{ label: "a", next: {{ label: "b", next: {{ label: 123 }} }} }})),
+          "next: next: label: expected string"
+        );
+        "#
+    );
+    run_node_script(&script);
+}
+
+#[test]
+fn body_semantic_js_codec_to_js_and_from_js_lower_via_lower_item_and_collect_default_fn_refs() {
+    use rcgjs_object::item::JsName;
+    use rcgjs_object::jir::semantic::{
+        BasicBlock, BlockId, Body, BodyKind, BodySemantic, Call, CallSemantic, Callee, Constant,
+        Local, LocalId, LocalRole, Operand, OperandKind, Place, Terminator, Unwind,
+    };
+    use rcgjs_object::jir::types::{ExportFieldSchema, ExportSchema};
+
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let u32_ty = tt.int(false, 32);
+    let usize_ty = tt.int(false, 32);
+    let str_ty = tt.string(u8_ty, usize_ty, unit);
+    let decode_err = tt.plain_struct("JsDecodeError", &[("message", str_ty)]);
+    let item_ty = tt.plain_struct(
+        "Item",
+        &[("name", str_ty), ("count", u32_ty), ("cached", usize_ty)],
+    );
+    let def_count = tt.default_ref("core__default__u32__default$h1", 50);
+    let def_cached = tt.default_ref("core__default__usize__default$h2", 51);
+    tt.interns.intern_export_schema(
+        item_ty,
+        ExportSchema {
+            variant_names: Vec::new(),
+            fields: vec![
+                (
+                    0,
+                    1,
+                    ExportFieldSchema {
+                        default: true,
+                        default_fn: Some(def_count),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+                (
+                    0,
+                    2,
+                    ExportFieldSchema {
+                        skip: true,
+                        default_fn: Some(def_cached),
+                        ..ExportFieldSchema::default()
+                    },
+                ),
+            ],
+        },
+    );
+    let ref_item = tt.shared_ref(item_ty, PointerForm::Thin);
+    let js_val = tt.host_value(u32_ty);
+    let res_item = tt.result(item_ty, decode_err);
+    let dummy_callee = tt.interns.intern_str("never_emit_codec_fallback");
+
+    let make_body = |semantic: BodySemantic, arg_ty: TypeId, ret_ty: TypeId, hash: u64| -> Body {
+        Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 1,
+            },
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                    Local {
+                        id: LocalId(0),
+                        role: LocalRole::Return,
+                        ty: ret_ty,
+                    },
+                    Local {
+                        id: LocalId(1),
+                        role: LocalRole::Argument,
+                        ty: arg_ty,
+                    },
+                ]),
+                blocks: rcgjs_object::index_vec::IndexVec::from(vec![
+                    BasicBlock {
+                        id: BlockId(0),
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Call(Call {
+                            function: Operand {
+                                ty: unit,
+                                kind: OperandKind::Constant(Constant::ZeroSized),
+                            },
+                            callee: Callee::Direct {
+                                item: ItemId {
+                                    definition: DefinitionId {
+                                        crate_id: 1,
+                                        local_hash: 201,
+                                    },
+                                    instantiation: 1,
+                                },
+                                link_name: dummy_callee,
+                            },
+                            semantic: CallSemantic::Ordinary,
+                            arguments: Vec::new(),
+                            destination: Place {
+                                local: LocalId(0),
+                                projection: Vec::new(),
+                                ty: ret_ty,
+                            },
+                            target: Some(BlockId(1)),
+                            unwind: Unwind::Continue,
+                            track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                            host: None,
+                        }),
+                    },
+                    BasicBlock {
+                        id: BlockId(1),
+                        cleanup: false,
+                        statements: Vec::new(),
+                        terminator: Terminator::Return,
+                    },
+                ]),
+            },
+            semantic,
+            signature: Signature {
+                arguments: vec![arg_ty],
+                result: ret_ty,
+                abi: AbiSignature {
+                    parameters: 1,
+                    inline: rcgjs_object::jir::semantic::InlineHint::Never,
+                    ..AbiSignature::default()
+                },
+            },
+        }
+    };
+
+    let heap = HeapPlan {
+        typed_heap_enabled: true,
+        native_string_enabled: true,
+        native_vec_enabled: true,
+        ..HeapPlan::default()
+    };
+
+    for optimizer in [
+        rcgjs_object::opts::OptimizerMode::Off,
+        rcgjs_object::opts::OptimizerMode::On,
+    ] {
+        let opts = crate::opts::Opts {
+            optimizer,
+            ..crate::opts::Opts::default()
+        };
+        let lower_one = |fn_name: &str, body: &Body| {
+            let name = JsName::new(fn_name.to_owned());
+            let summary = rcgjs_object::jir::summary::ItemSummary {
+                key: rcgjs_object::jir::summary::SemanticKey {
+                    link_name: name.as_str().to_owned(),
+                    item: Some(body.item),
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: rcgjs_object::jir::summary::Availability::Available,
+                deps: Vec::new(),
+                abi: Some(body.signature.abi),
+                physical: None,
+                kind: rcgjs_object::object::ItemKind::Fn,
+                linkage: rcgjs_object::object::Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: rcgjs_object::object::BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: rcgjs_object::jir::summary::ItemClass::empty(),
+            };
+            let input = crate::lower::LowerInput {
+                name: &name,
+                body,
+                origins: None,
+                table: &tt.interns.types,
+                interns: &tt.interns,
+                opts: &opts,
+                summary: &summary,
+                items: crate::lower::js::host::EMPTY_ITEMS,
+                drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+                vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+                spills: &[],
+                abi: None,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                bigints: None,
+                byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+                heap: Some(&heap),
+                nested_clone: crate::lower::NestedClone::default(),
+                fat_str: false,
+                final_lowering: true,
+            };
+            crate::lower::lower_item(&input).expect("codec item lowers cleanly")
+        };
+
+        let tojs = lower_one(
+            "item_to_js",
+            &make_body(BodySemantic::JsCodecToJs, ref_item, js_val, 301),
+        );
+        let fromjs = lower_one(
+            "item_from_js",
+            &make_body(BodySemantic::JsCodecFromJs, js_val, res_item, 302),
+        );
+
+        let tojs_src = jsast::stmt_to_string(&tojs.decl);
+        let fromjs_src = jsast::stmt_to_string(&fromjs.decl);
+        assert!(
+            !tojs_src.contains("never_emit_codec_fallback"),
+            "{tojs_src}"
+        );
+        assert!(
+            !fromjs_src.contains("never_emit_codec_fallback"),
+            "{fromjs_src}"
+        );
+        assert!(tojs.refs.contains("__rt"), "{:?}", tojs.refs);
+        assert!(fromjs.refs.contains("__rt"), "{:?}", fromjs.refs);
+        assert!(
+            fromjs.refs.contains("core__default__u32__default$h1"),
+            "{:?}",
+            fromjs.refs
+        );
+        assert!(
+            fromjs.refs.contains("core__default__usize__default$h2"),
+            "{:?}",
+            fromjs.refs
+        );
+
+        let script = format!(
+            r#"
+            function core__default__u32__default$h1() {{ return 5; }}
+            function core__default__usize__default$h2() {{ return 99; }}
+            {tojs_src}
+            {fromjs_src}
+            const ok = item_from_js({{ name: "widget" }});
+            assert.strictEqual(ok.TAG, "Ok");
+            assert.strictEqual(ok._0.count, 5);
+            assert.strictEqual(ok._0.cached, 99);
+            assert.deepStrictEqual(item_to_js(ok._0), {{ name: "widget", count: 5 }});
+            const err = item_from_js({{ name: 123 }});
+            assert.strictEqual(err.TAG, "Err");
+            assert.strictEqual(__rt.bstr_out(err._0.message.s), "name: expected string");
+            "#
+        );
+        run_node_script(&script);
+    }
 }

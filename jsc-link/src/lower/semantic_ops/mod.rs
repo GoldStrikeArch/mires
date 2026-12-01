@@ -594,7 +594,9 @@ pub fn support_of(
         | BodySemantic::JsExport
         | BodySemantic::JsExportOut
         | BodySemantic::JsMarshalToJs
-        | BodySemantic::JsMarshalFromJs => Err(SemanticDecline::NotAStandardOperation),
+        | BodySemantic::JsMarshalFromJs
+        | BodySemantic::JsCodecToJs
+        | BodySemantic::JsCodecFromJs => Err(SemanticDecline::NotAStandardOperation),
     }
 }
 

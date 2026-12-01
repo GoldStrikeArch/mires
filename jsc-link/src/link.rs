@@ -689,6 +689,30 @@ fn decode_reachable_bodies(
                         interns.str(name).map(|name| JsName::new(name.to_owned()))
                     }),
                 );
+                if matches!(
+                    body.semantic,
+                    crate::jir::semantic::BodySemantic::JsExport
+                        | crate::jir::semantic::BodySemantic::JsExportOut
+                        | crate::jir::semantic::BodySemantic::JsMarshalToJs
+                        | crate::jir::semantic::BodySemantic::JsMarshalFromJs
+                        | crate::jir::semantic::BodySemantic::JsCodecToJs
+                        | crate::jir::semantic::BodySemantic::JsCodecFromJs
+                ) {
+                    dependencies.extend(
+                        interns
+                            .reachable_export_default_fns(
+                                body.signature
+                                    .arguments
+                                    .iter()
+                                    .copied()
+                                    .chain([body.signature.result]),
+                            )
+                            .into_iter()
+                            .filter_map(|name| {
+                                interns.str(name).map(|name| JsName::new(name.to_owned()))
+                            }),
+                    );
+                }
             }
             for dependency in dependencies {
                 if table.contains_key(&dependency) && prepared.insert(dependency.clone()) {
@@ -866,22 +890,6 @@ fn reach_from(
             if in_set.insert(referenced.clone()) {
                 parents.insert(referenced.clone(), name.clone());
                 queue.push_back(referenced.clone());
-            }
-        }
-        // Synthesized ES6 class wrappers register/unregister destructors through `__rt.cls_reg`
-        // and `__rt.cls_unreg` when a drop helper is exported. Keep the external runtime namespace
-        // import alive whenever a class destructor is reachable, even if no Rust method body
-        // references `__rt` directly.
-        if item.linkage.exported
-            && matches!(
-                rcgjs_object::dts::parse_class_export(emit::export_name_of(item)),
-                Some((_, rcgjs_object::dts::ClassExportOp::Drop))
-            )
-        {
-            let shim = JsName::new(SHIM_NAMESPACE.to_owned());
-            if table.contains_key(&shim) && in_set.insert(shim.clone()) {
-                parents.insert(shim.clone(), name.clone());
-                queue.push_back(shim);
             }
         }
     }
@@ -1236,6 +1244,304 @@ mod tests {
                     "a retained cleanup keeps its support graph without retaining an unused runtime"
                 );
             }
+        }
+    }
+
+    fn unit_type_desc(id: crate::jir::types::TypeId) -> crate::jir::types::TypeDescriptor {
+        use crate::jir::types::*;
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Tuple(vec![]),
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                sized: true,
+                zst: true,
+                one_zst: true,
+                ..LayoutFacts::default()
+            },
+            meta: Default::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![],
+            },
+        }
+    }
+
+    fn export_item_with_default_fn(
+        name: &str,
+        semantic: crate::jir::semantic::BodySemantic,
+        default_fn_name: &str,
+    ) -> LinkItem {
+        use crate::item::{JirItem, JsItem, JsItemJir, ObjectIdentity};
+        use crate::jir::interns::Interns;
+        use crate::jir::origin::OriginTable;
+        use crate::jir::semantic::*;
+        use crate::jir::types::*;
+        use crate::jir::{ExportFieldSchema, ExportSchema};
+        use rcgjs_object::index_vec::IndexVec;
+
+        let mut interns = Interns::new();
+        let item_path = interns.intern_str(name);
+        let cfg_name = interns.intern_str("Config");
+        let def_link = interns.intern_str(default_fn_name);
+        let unit_ty = TypeId(1);
+        let cfg_ty = TypeId(2);
+        interns.intern_type(unit_type_desc(unit_ty));
+        let mut cfg_desc = unit_type_desc(cfg_ty);
+        cfg_desc.name = Some(cfg_name);
+        cfg_desc.kind = TypeKind::Adt {
+            def: DefinitionId {
+                crate_id: 1,
+                local_hash: 7,
+            },
+            args: vec![],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: cfg_name,
+                fields: vec![],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: vec![],
+            }],
+            niche: None,
+        };
+        interns.intern_type(cfg_desc);
+        interns.intern_export_schema(
+            cfg_ty,
+            ExportSchema {
+                variant_names: vec![],
+                fields: vec![(
+                    0,
+                    0,
+                    ExportFieldSchema {
+                        js_name: None,
+                        skip: false,
+                        default: true,
+                        skip_if_none: false,
+                        default_fn: Some(DirectItemRef {
+                            item: ItemId {
+                                definition: DefinitionId {
+                                    crate_id: 1,
+                                    local_hash: 99,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name: def_link,
+                        }),
+                    },
+                )],
+            },
+        );
+        let body = Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            kind: BodyKind::Function {
+                locals: IndexVec::from(vec![
+                    Local {
+                        id: LocalId(0),
+                        ty: unit_ty,
+                        role: LocalRole::Return,
+                    },
+                    Local {
+                        id: LocalId(1),
+                        ty: cfg_ty,
+                        role: LocalRole::Argument,
+                    },
+                ]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: vec![],
+                    terminator: Terminator::Return,
+                }]),
+            },
+            semantic,
+            signature: Signature {
+                arguments: vec![cfg_ty],
+                result: unit_ty,
+                abi: Default::default(),
+            },
+        };
+        use crate::jir::origin::{Origin, OriginId, OriginKind};
+        let origins = OriginTable {
+            origins: vec![Origin {
+                kind: OriginKind::Generated(item_path),
+                source: None,
+                inline_stack: vec![],
+                local_name: None,
+            }],
+            statements: vec![],
+            terminators: vec![OriginId(0)],
+            locals: vec![OriginId(0), OriginId(0)],
+            item_path,
+            root: None,
+        };
+        let item = JsItem::new(
+            JsName::new(name.to_owned()),
+            ItemKind::Fn,
+            crate::jsast::function(name, vec!["_1".to_owned()], vec![]),
+            vec![],
+            Linkage::exported(name.to_owned()),
+            name.to_owned(),
+        )
+        .with_jir(JsItemJir::from(JirItem { body, origins }));
+        let bytes = crate::item::write_object(
+            "",
+            &[item],
+            false,
+            name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        crate::item::read_object(&bytes)
+            .unwrap()
+            .unwrap()
+            .items
+            .pop()
+            .unwrap()
+    }
+
+    fn plain_lazy_fn(name: &str, baseline_ref: Option<&str>) -> LinkItem {
+        use crate::item::{JirItem, JsItem, JsItemJir, ObjectIdentity};
+        use crate::jir::interns::Interns;
+        use crate::jir::origin::OriginTable;
+        use crate::jir::semantic::*;
+        use crate::jir::types::TypeId;
+        use rcgjs_object::index_vec::IndexVec;
+
+        let mut interns = Interns::new();
+        let item_path = interns.intern_str(name);
+        let unit_ty = TypeId(1);
+        interns.intern_type(unit_type_desc(unit_ty));
+        let body = Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 0,
+            },
+            kind: BodyKind::Function {
+                locals: IndexVec::from(vec![Local {
+                    id: LocalId(0),
+                    ty: unit_ty,
+                    role: LocalRole::Return,
+                }]),
+                blocks: IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: vec![],
+                    terminator: Terminator::Return,
+                }]),
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: vec![],
+                result: unit_ty,
+                abi: Default::default(),
+            },
+        };
+        use crate::jir::origin::{Origin, OriginId, OriginKind};
+        let origins = OriginTable {
+            origins: vec![Origin {
+                kind: OriginKind::Generated(item_path),
+                source: None,
+                inline_stack: vec![],
+                local_name: None,
+            }],
+            statements: vec![],
+            terminators: vec![OriginId(0)],
+            locals: vec![OriginId(0)],
+            item_path,
+            root: None,
+        };
+        let stmts = baseline_ref
+            .map(|r| {
+                vec![crate::jsast::expr_stmt(crate::jsast::call(
+                    crate::jsast::id(r),
+                    vec![],
+                ))]
+            })
+            .unwrap_or_default();
+        let item = JsItem::new(
+            JsName::new(name.to_owned()),
+            ItemKind::Fn,
+            crate::jsast::function(name, vec![], stmts),
+            vec![],
+            Linkage::internal(),
+            name.to_owned(),
+        )
+        .with_jir(JsItemJir::from(JirItem { body, origins }));
+        let bytes = crate::item::write_object(
+            "",
+            &[item],
+            false,
+            name,
+            &ObjectIdentity::default(),
+            interns,
+            &BTreeMap::new(),
+        );
+        crate::item::read_object(&bytes)
+            .unwrap()
+            .unwrap()
+            .items
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn decode_reachable_bodies_prepares_export_schema_default_fns() {
+        use crate::jir::semantic::BodySemantic;
+
+        for semantic in [BodySemantic::JsExport, BodySemantic::JsCodecFromJs] {
+            let items = [
+                export_item_with_default_fn("entry", semantic, "default_field_fn"),
+                plain_lazy_fn("default_field_fn", Some("default_helper")),
+                plain_lazy_fn("default_helper", None),
+                plain_lazy_fn("unrelated", None),
+            ];
+            let mut table: BTreeMap<_, _> = items
+                .into_iter()
+                .map(|item| (item.name.clone(), item))
+                .collect();
+            let roots = vec![JsName::new("entry".to_owned())];
+            let dcx = Sink::new();
+            let (mut prepared, _) = reach_from(&table, &roots);
+            decode_reachable_bodies(&dcx, &mut table, &mut prepared, true, &Opts::default());
+            assert_eq!(dcx.errors(), 0);
+            let names: Vec<&str> = prepared.iter().map(JsName::as_str).collect();
+            assert_eq!(names, vec!["entry", "default_field_fn", "default_helper"]);
+            assert!(table[&JsName::new("default_field_fn".to_owned())]
+                .jir
+                .body
+                .is_some());
+            assert!(table[&JsName::new("default_helper".to_owned())]
+                .jir
+                .body
+                .is_some());
+            assert!(table[&JsName::new("unrelated".to_owned())]
+                .jir
+                .body
+                .is_none());
         }
     }
 

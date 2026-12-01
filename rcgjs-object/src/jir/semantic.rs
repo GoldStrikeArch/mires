@@ -201,6 +201,12 @@ pub enum BodySemantic {
     /// Compiler-driven `JsValue -> Rust` marshaling intrinsic
     /// (`link_section = "rcgjs.export.fromjs.v1"`), lowered through `MarshalPool`.
     JsMarshalFromJs,
+    /// Compiler-driven `#[derive(ToJs)]` codec intrinsic (`link_section = "rcgjs.codec.tojs.v1"`),
+    /// lowered through `MarshalPool` using JSON/serde-compatible wire conventions.
+    JsCodecToJs,
+    /// Compiler-driven `#[derive(FromJs)]` codec intrinsic (`link_section = "rcgjs.codec.fromjs.v1"`),
+    /// lowered through `MarshalPool` using JSON/serde-compatible wire conventions.
+    JsCodecFromJs,
 }
 
 /// Standard-library operation families eligible for native representation analysis.

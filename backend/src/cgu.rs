@@ -14,7 +14,7 @@ use rcgjs_object::jir::Interns;
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
-use rustc_middle::ty::TyCtxt;
+use rustc_middle::ty::{Instance, TyCtxt};
 
 use crate::item::{JsItem, JsName};
 use crate::naming::Namer;
@@ -25,6 +25,9 @@ pub(crate) struct CguCx<'tcx> {
     pub(crate) namer: Namer<'tcx>,
     /// Items discovered while encoding, appended to the unit after the mono item walk.
     extra: RefCell<Vec<JsItem>>,
+    /// Monomorphic `Default::default` instances referenced by `Interns::export_schemas` and
+    /// codegenned on demand if not already emitted in this unit.
+    pending_defaults: RefCell<Vec<Instance<'tcx>>>,
     /// The names already emitted into this unit, so an interned item is built exactly once.
     emitted: RefCell<BTreeSet<JsName>>,
     /// The crate-scope JIR-S tables (strings, bytes, signatures, source facts, the type table)
@@ -41,6 +44,7 @@ impl<'tcx> CguCx<'tcx> {
             tcx,
             namer: Namer::new(tcx, opts.names),
             extra: RefCell::new(Vec::new()),
+            pending_defaults: RefCell::new(Vec::new()),
             emitted: RefCell::new(BTreeSet::new()),
             interns: RefCell::new(Interns::new()),
             boundary_kinds: RefCell::new(FxHashMap::default()),
@@ -96,5 +100,18 @@ impl<'tcx> CguCx<'tcx> {
     /// Takes the discovered items.
     pub(crate) fn take_extra(&self) -> Vec<JsItem> {
         std::mem::take(&mut self.extra.borrow_mut())
+    }
+
+    /// Queues monomorphic `Default::default` instances discovered while encoding export schemas.
+    pub(crate) fn queue_pending_defaults(
+        &self,
+        defaults: impl IntoIterator<Item = Instance<'tcx>>,
+    ) {
+        self.pending_defaults.borrow_mut().extend(defaults);
+    }
+
+    /// Takes queued `Default::default` instances for on-demand codegen.
+    pub(crate) fn take_pending_defaults(&self) -> Vec<Instance<'tcx>> {
+        std::mem::take(&mut self.pending_defaults.borrow_mut())
     }
 }

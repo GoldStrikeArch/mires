@@ -3,16 +3,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rcgjs_object::jir::semantic::Signature;
+use rcgjs_object::jir::semantic::{DirectItemRef, Signature};
 use rcgjs_object::jir::types::{EnumRepr, FieldKey, TypeId, VariantDescriptor};
-use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt};
+use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp};
 
 use super::classify::{
-    classify, classify_return, field_key_str, is_nominal_adt, needs_conversion, ConvertMode, Dir,
-    MarshalPlan, ReturnPlan,
+    classify, classify_return, field_key_str, is_nominal_adt, needs_conversion, option_info,
+    ConvertMode, Dir, MarshalPlan, ReturnPlan, WireStyle,
 };
 use super::BoundaryCx;
 use crate::lower::js::value;
+
+type PoolKey = (TypeId, Dir, WireStyle);
 
 /// Cross-export pool of deduplicated, named JS↔Rust boundary marshaling helpers
 /// (`$m_in_N` / `$m_out_N`).
@@ -26,10 +28,10 @@ use crate::lower::js::value;
 ///   and shared across callers (including across multi-chunk ESM outputs via `link.rs`).
 #[derive(Default)]
 pub struct MarshalPool {
-    uses: BTreeMap<(TypeId, Dir), u32>,
-    expanded: BTreeSet<(TypeId, Dir)>,
-    cyclic: BTreeSet<(TypeId, Dir)>,
-    names: BTreeMap<(TypeId, Dir), String>,
+    uses: BTreeMap<PoolKey, u32>,
+    expanded: BTreeSet<PoolKey>,
+    cyclic: BTreeSet<PoolKey>,
+    names: BTreeMap<PoolKey, String>,
     defs: Vec<(String, Stmt)>,
     reserved: BTreeSet<String>,
     next_in: usize,
@@ -56,10 +58,7 @@ impl MarshalPool {
         if sig.abi.spread.is_some() {
             return;
         }
-        let in_mode = ConvertMode {
-            dir: Dir::JsToRust,
-            convert_str_refs: cx.converts_str_refs(),
-        };
+        let in_mode = ConvertMode::export(Dir::JsToRust, cx.converts_str_refs());
         for &arg_ty in &sig.arguments {
             self.record_type(cx, arg_ty, in_mode);
         }
@@ -68,10 +67,7 @@ impl MarshalPool {
 
     /// Records a return type (unwrapping top-level `Result<T, E>` into `T` and `E`) for Pass 1.
     pub fn record_return(&mut self, cx: &BoundaryCx<'_>, ret_ty: TypeId) {
-        let out_mode = ConvertMode {
-            dir: Dir::RustToJs,
-            convert_str_refs: cx.converts_str_refs(),
-        };
+        let out_mode = ConvertMode::export(Dir::RustToJs, cx.converts_str_refs());
         match classify_return(cx, ret_ty) {
             ReturnPlan::Result(res) => {
                 if !cx.table.is_zst(res.ok_ty) {
@@ -96,19 +92,19 @@ impl MarshalPool {
         cx: &BoundaryCx<'_>,
         ty: TypeId,
         mode: ConvertMode,
-        stack: &mut Vec<(TypeId, Dir)>,
+        stack: &mut Vec<PoolKey>,
     ) {
         let (key_ty, plan) = classify(cx, ty, mode);
         if plan.is_identity() {
             return;
         }
-        let key = (key_ty, mode.dir);
+        let key = (key_ty, mode.dir, mode.style);
         *self.uses.entry(key).or_insert(0) += 1;
         if let Some(pos) = stack.iter().position(|k| *k == key) {
             let mut marked_nominal = false;
-            for &(cyc_ty, cyc_dir) in &stack[pos..] {
+            for &(cyc_ty, cyc_dir, cyc_style) in &stack[pos..] {
                 if is_nominal_adt(cx.table, cyc_ty) {
-                    self.cyclic.insert((cyc_ty, cyc_dir));
+                    self.cyclic.insert((cyc_ty, cyc_dir, cyc_style));
                     marked_nominal = true;
                 }
             }
@@ -133,8 +129,9 @@ impl MarshalPool {
         key_ty: TypeId,
         plan: &MarshalPlan<'_>,
         dir: Dir,
+        style: WireStyle,
     ) -> bool {
-        let key = (key_ty, dir);
+        let key = (key_ty, dir, style);
         if self.cyclic.contains(&key) {
             return true;
         }
@@ -203,6 +200,7 @@ pub(super) struct MarshalEmitter<'a, 'p> {
     pool: &'p mut MarshalPool,
     next_id: usize,
     pub(super) convert_str_refs: bool,
+    pub(super) style: WireStyle,
 }
 
 impl<'a, 'p> MarshalEmitter<'a, 'p> {
@@ -213,6 +211,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             pool,
             next_id: 0,
             convert_str_refs: false,
+            style: WireStyle::Export,
         }
     }
 
@@ -222,6 +221,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             pool,
             next_id: 0,
             convert_str_refs: cx.converts_str_refs(),
+            style: WireStyle::Export,
         }
     }
 
@@ -231,7 +231,23 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             pool,
             next_id: 0,
             convert_str_refs: cx.converts_str_refs(),
+            style: WireStyle::Export,
         }
+    }
+
+    pub(super) fn new_json_codec(cx: &'a BoundaryCx<'a>, pool: &'p mut MarshalPool) -> Self {
+        Self {
+            cx,
+            pool,
+            next_id: 0,
+            convert_str_refs: cx.converts_str_refs(),
+            style: WireStyle::JsonCodec,
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_json_codec(&self) -> bool {
+        self.style == WireStyle::JsonCodec
     }
 
     pub(super) fn needs_js_to_rust_value(&self, ty: TypeId) -> bool {
@@ -241,6 +257,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             ConvertMode {
                 dir: Dir::JsToRust,
                 convert_str_refs: self.convert_str_refs,
+                style: self.style,
             },
         )
     }
@@ -252,6 +269,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
             ConvertMode {
                 dir: Dir::RustToJs,
                 convert_str_refs: self.convert_str_refs,
+                style: self.style,
             },
         )
     }
@@ -290,16 +308,20 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         let mode = ConvertMode {
             dir,
             convert_str_refs: self.convert_str_refs,
+            style: self.style,
         };
         let (key_ty, plan) = classify(self.cx, ty, mode);
         if plan.is_identity() {
             return expr;
         }
-        let key = (key_ty, dir);
+        let key = (key_ty, dir, self.style);
         if !self.pool.expanded.contains(&key) {
             self.pool.record_type(self.cx, key_ty, mode);
         }
-        if self.pool.should_hoist(self.cx, key_ty, &plan, dir) {
+        if self
+            .pool
+            .should_hoist(self.cx, key_ty, &plan, dir, self.style)
+        {
             if let Some(existing) = self.pool.names.get(&key).cloned() {
                 return jsast::call(jsast::id(existing), vec![expr]);
             }
@@ -313,6 +335,7 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
                     pool: self.pool,
                     next_id: 0,
                     convert_str_refs: self.convert_str_refs,
+                    style: self.style,
                 };
                 helper_emitter.convert_plan(jsast::id("v"), &plan, dir)
             };
@@ -380,12 +403,13 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
     }
 
     pub(super) fn tuple_convert(&mut self, expr: Expr, elems: &[TypeId], dir: Dir) -> Expr {
+        let json_codec = self.is_json_codec();
         self.bind_once(expr, "tup", |this, v| {
             let items = elems
                 .iter()
                 .enumerate()
                 .map(|(i, &elem_ty)| {
-                    if this.cx.table.is_zst(elem_ty) {
+                    if !json_codec && this.cx.table.is_zst(elem_ty) {
                         jsast::undefined()
                     } else {
                         let raw = jsast::index(v.clone(), jsast::num(i as f64));
@@ -472,4 +496,89 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         let sw = jsast::switch(value::tag_expr(repr, v_id), cases);
         jsast::call(jsast::arrow_block(vec![v_name], vec![sw]), vec![expr])
     }
+}
+
+/// `Object.prototype.hasOwnProperty.call(obj, key)` (ES2018-safe own-property check).
+pub(super) fn has_own_expr(obj: Expr, key: &str) -> Expr {
+    jsast::method_call(
+        jsast::member(
+            jsast::member(jsast::id("Object"), "prototype"),
+            "hasOwnProperty",
+        ),
+        "call",
+        vec![obj, jsast::string(key)],
+    )
+}
+
+/// `typeof v === "object" && v !== null && !Array.isArray(v)`.
+pub(super) fn is_plain_object_expr(v: Expr) -> Expr {
+    jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, v.clone()),
+                jsast::string("object"),
+            ),
+            jsast::binary(BinOp::StrictNe, v.clone(), jsast::null()),
+        ),
+        jsast::not(jsast::method_call(jsast::id("Array"), "isArray", vec![v])),
+    )
+}
+
+/// `throw new TypeError(<msg>);`.
+pub(super) fn throw_type_error(msg: Expr) -> Stmt {
+    jsast::throw(jsast::new(jsast::id("TypeError"), vec![msg]))
+}
+
+/// `($e && typeof $e.message === "string") ? $e.message : String($e)`.
+pub(super) fn err_message_expr(e: Expr) -> Expr {
+    let has_msg = jsast::binary(
+        BinOp::And,
+        e.clone(),
+        jsast::binary(
+            BinOp::StrictEq,
+            jsast::unary(UnOp::TypeOf, jsast::member(e.clone(), "message")),
+            jsast::string("string"),
+        ),
+    );
+    jsast::cond(
+        has_msg,
+        jsast::member(e.clone(), "message"),
+        jsast::call(jsast::id("String"), vec![e]),
+    )
+}
+
+/// Assigns property `key` on object `obj` safely, using `Object.defineProperty` when `key == "__proto__"`.
+pub(super) fn assign_obj_prop_stmt(obj: Expr, key: &str, val: Expr) -> Stmt {
+    if key == "__proto__" {
+        jsast::expr_stmt(value::define_proto_prop(obj, val))
+    } else {
+        jsast::assign_stmt(jsast::member(obj, key), val)
+    }
+}
+
+/// Expression constructing a `#[js(skip)]` or `#[js(default)]` Rust field value via its resolved
+/// `default_fn`, falling back cleanly to `Option::None` or `undefined` when absent.
+pub(super) fn default_field_expr(
+    cx: &BoundaryCx<'_>,
+    field_ty: TypeId,
+    default_fn: Option<DirectItemRef>,
+) -> Expr {
+    if let Some(item) = default_fn {
+        if let Some(name) = cx.interns.str(item.link_name) {
+            if !name.is_empty() {
+                return jsast::call(jsast::id(name.to_owned()), Vec::new());
+            }
+        }
+    }
+    if let Some(opt) = option_info(cx.table, cx.interns, field_ty) {
+        if let Some(none_val) =
+            value::enum_value(cx.table, cx.interns, opt.ty, opt.none_idx, Vec::new())
+        {
+            return none_val;
+        }
+    }
+    jsast::undefined()
 }

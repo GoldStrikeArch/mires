@@ -21,6 +21,14 @@ pub const EXPORT_TO_JS_SECTION: &str = "rcgjs.export.tojs.v1";
 /// helpers lowered directly through `MarshalPool`.
 pub const EXPORT_FROM_JS_SECTION: &str = "rcgjs.export.fromjs.v1";
 
+/// Internal `link_section` emitted for `#[derive(ToJs)]` compiler-driven codec lowering
+/// (`WireStyle::JsonCodec`).
+pub const CODEC_TO_JS_SECTION: &str = "rcgjs.codec.tojs.v1";
+
+/// Internal `link_section` emitted for `#[derive(FromJs)]` compiler-driven codec lowering
+/// (`WireStyle::JsonCodec`).
+pub const CODEC_FROM_JS_SECTION: &str = "rcgjs.codec.fromjs.v1";
+
 /// Hidden associated constant name emitted by `#[js_opaque]` to convey a TypeScript type spelling
 /// across crate boundaries to `backend/src/dts.rs`.
 pub const OPAQUE_TS_CONST_NAME: &str = "__MIRES_TS_TYPE";
@@ -34,6 +42,22 @@ pub const EXPORT_FIELDS_CONST_NAME: &str = "__MIRES_EXPORT_FIELDS";
 /// custom JavaScript discriminant property name across crate boundaries to
 /// `backend/src/{naming,dts,jir/classify}.rs` and `jsc-link` boundary marshaling.
 pub const EXPORT_TAG_CONST_NAME: &str = "__MIRES_EXPORT_TAG";
+
+/// Hidden associated constant name emitted by `#[js_export]` on structs and enums carrying the
+/// unified JS marshaling schema (tag key, variant renames, field renames, and field flags).
+pub const EXPORT_SCHEMA_CONST_NAME: &str = "__MIRES_EXPORT_SCHEMA";
+
+/// Hidden associated constant name emitted by `#[derive(ToJs)]` carrying the unified JS schema.
+///
+/// Always emitted by `#[derive(ToJs)]` (even when empty) so `rustc_codegen_mires` can distinguish
+/// derived `ToJs` types from custom hand-written `impl ToJs` types.
+pub const TO_JS_SCHEMA_CONST_NAME: &str = "__MIRES_TO_JS_SCHEMA";
+
+/// Hidden associated constant name emitted by `#[derive(FromJs)]` carrying the unified JS schema.
+///
+/// Always emitted by `#[derive(FromJs)]` (even when empty) so `rustc_codegen_mires` can distinguish
+/// derived `FromJs` types from custom hand-written `impl FromJs` types.
+pub const FROM_JS_SCHEMA_CONST_NAME: &str = "__MIRES_FROM_JS_SCHEMA";
 
 /// Prefix on exported symbol names synthesized by `#[js_export] impl ClassName`.
 pub const CLASS_EXPORT_PREFIX: &str = "__mires_cls$";
@@ -634,6 +658,249 @@ pub fn lookup_export_field<'a>(
     None
 }
 
+/// Per-field behavioral flags carried in a unified export/codec schema (`#[js(skip)]`,
+/// `#[js(default)]`, `#[js(skip_serializing_if_none)]`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct ExportFieldFlags {
+    /// `#[js(skip)]`: omit from JS output and construct via `Default::default()` on JS input.
+    pub skip: bool,
+    /// `#[js(default)]`: construct via `Default::default()` when absent/`undefined`/`null` on JS input.
+    pub default: bool,
+    /// `#[js(skip_serializing_if_none)]`: omit property on JS output when value is `Option::None`.
+    pub skip_if_none: bool,
+}
+
+impl ExportFieldFlags {
+    /// Whether no behavioral flags are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.skip && !self.default && !self.skip_if_none
+    }
+}
+
+/// One variant tag rename entry inside an [`ExportSchemaWire`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportVariantWire {
+    /// Rust variant identifier (with any leading `r#` stripped).
+    pub rust_variant: String,
+    /// JavaScript variant tag spelling.
+    pub js_name: String,
+}
+
+/// One field override entry inside an [`ExportSchemaWire`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportFieldWire {
+    /// `None` for struct fields; `Some(rust_variant)` for enum variant fields.
+    pub variant: Option<String>,
+    /// Rust field identifier (with any leading `r#` stripped, or `"0"`, `"1"`, ... for tuple fields).
+    pub rust_field: String,
+    /// Explicit JavaScript property name override, if different from `rust_field`.
+    pub js_name: Option<String>,
+    /// Behavioral flags (`skip`, `default`, `skip_if_none`).
+    pub flags: ExportFieldFlags,
+}
+
+/// Unified struct/enum JS marshaling schema carried across crate boundaries via
+/// [`EXPORT_SCHEMA_CONST_NAME`], [`TO_JS_SCHEMA_CONST_NAME`], or [`FROM_JS_SCHEMA_CONST_NAME`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ExportSchemaWire {
+    /// Optional custom enum discriminant property name (`#[js(tag = "..")]` / `#[js_export(tag = "..")]`).
+    pub tag: Option<String>,
+    /// Per-variant JavaScript tag name overrides.
+    pub variants: Vec<ExportVariantWire>,
+    /// Per-field JavaScript property renames and behavioral flags.
+    pub fields: Vec<ExportFieldWire>,
+}
+
+impl ExportSchemaWire {
+    /// Whether this schema has no tag, variant renames, or field overrides.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tag.is_none() && self.variants.is_empty() && self.fields.is_empty()
+    }
+
+    /// Looks up a JavaScript variant tag rename for `rust_variant`.
+    #[must_use]
+    pub fn variant_js_name(&self, rust_variant: &str) -> Option<&str> {
+        self.variants
+            .iter()
+            .find(|v| v.rust_variant == rust_variant)
+            .map(|v| v.js_name.as_str())
+    }
+
+    /// Looks up the field override entry for `(variant, rust_field)`.
+    #[must_use]
+    pub fn field(&self, variant: Option<&str>, rust_field: &str) -> Option<&ExportFieldWire> {
+        self.fields
+            .iter()
+            .find(|f| f.variant.as_deref() == variant && f.rust_field == rust_field)
+    }
+
+    /// Looks up an explicit JavaScript property rename for `(variant, rust_field)`.
+    #[must_use]
+    pub fn field_js_name(&self, variant: Option<&str>, rust_field: &str) -> Option<&str> {
+        self.field(variant, rust_field)
+            .and_then(|f| f.js_name.as_deref())
+    }
+
+    /// Looks up behavioral flags for `(variant, rust_field)`.
+    #[must_use]
+    pub fn field_flags(&self, variant: Option<&str>, rust_field: &str) -> ExportFieldFlags {
+        self.field(variant, rust_field)
+            .map_or(ExportFieldFlags::default(), |f| f.flags)
+    }
+}
+
+fn escape_schema_token(raw: &str, out: &mut String) {
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            other => out.push(other),
+        }
+    }
+}
+
+fn unescape_schema_token(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push(((hi << 4) | lo) as char);
+            i += 3;
+        } else {
+            let rest = &raw[i..];
+            let ch = rest.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Encodes an [`ExportSchemaWire`] into a lossless, deterministic, line-oriented string constant.
+#[must_use]
+pub fn encode_export_schema(schema: &ExportSchemaWire) -> String {
+    let mut out = String::new();
+    let push_nl = |out: &mut String| {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+    };
+    if let Some(tag) = &schema.tag {
+        push_nl(&mut out);
+        out.push_str("t\t");
+        escape_schema_token(tag, &mut out);
+    }
+    for v in &schema.variants {
+        push_nl(&mut out);
+        out.push_str("v\t");
+        escape_schema_token(&v.rust_variant, &mut out);
+        out.push('\t');
+        escape_schema_token(&v.js_name, &mut out);
+    }
+    for f in &schema.fields {
+        if f.js_name.is_none() && f.flags.is_empty() {
+            continue;
+        }
+        push_nl(&mut out);
+        out.push_str("f\t");
+        if let Some(var) = &f.variant {
+            escape_schema_token(var, &mut out);
+        }
+        out.push('\t');
+        escape_schema_token(&f.rust_field, &mut out);
+        out.push('\t');
+        if let Some(js_name) = &f.js_name {
+            escape_schema_token(js_name, &mut out);
+        }
+        out.push('\t');
+        if f.flags.skip {
+            out.push('s');
+        }
+        if f.flags.default {
+            out.push('d');
+        }
+        if f.flags.skip_if_none {
+            out.push('n');
+        }
+    }
+    out
+}
+
+/// Parses an [`ExportSchemaWire`] encoded by [`encode_export_schema`].
+#[must_use]
+pub fn parse_export_schema(encoded: &str) -> Option<ExportSchemaWire> {
+    let mut schema = ExportSchemaWire::default();
+    if encoded.is_empty() {
+        return Some(schema);
+    }
+    for line in encoded.split('\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        match parts.as_slice() {
+            ["t", raw_tag] => {
+                schema.tag = Some(unescape_schema_token(raw_tag)?);
+            }
+            ["v", raw_rust, raw_js] => {
+                schema.variants.push(ExportVariantWire {
+                    rust_variant: unescape_schema_token(raw_rust)?,
+                    js_name: unescape_schema_token(raw_js)?,
+                });
+            }
+            ["f", raw_var, raw_field, raw_js, raw_flags] => {
+                let variant = if raw_var.is_empty() {
+                    None
+                } else {
+                    Some(unescape_schema_token(raw_var)?)
+                };
+                let rust_field = unescape_schema_token(raw_field)?;
+                let js_name = if raw_js.is_empty() {
+                    None
+                } else {
+                    Some(unescape_schema_token(raw_js)?)
+                };
+                let mut flags = ExportFieldFlags::default();
+                for ch in raw_flags.chars() {
+                    match ch {
+                        's' => flags.skip = true,
+                        'd' => flags.default = true,
+                        'n' => flags.skip_if_none = true,
+                        _ => return None,
+                    }
+                }
+                schema.fields.push(ExportFieldWire {
+                    variant,
+                    rust_field,
+                    js_name,
+                    flags,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(schema)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1021,5 +1288,76 @@ mod tests {
             "ORDER_CREATED"
         );
         assert_eq!(RenameRule::CamelCase.apply("r#type_id"), "typeId");
+    }
+
+    #[test]
+    fn round_trips_unified_export_schema_including_escaped_keys_and_flags() {
+        let empty = ExportSchemaWire::default();
+        assert_eq!(encode_export_schema(&empty), "");
+        assert_eq!(parse_export_schema(""), Some(empty));
+
+        let schema = ExportSchemaWire {
+            tag: Some("event-type".to_owned()),
+            variants: vec![
+                ExportVariantWire {
+                    rust_variant: "ResizeView".to_owned(),
+                    js_name: "resize-view".to_owned(),
+                },
+                ExportVariantWire {
+                    rust_variant: "Ping".to_owned(),
+                    js_name: "ping%pong\t1\n2".to_owned(),
+                },
+            ],
+            fields: vec![
+                ExportFieldWire {
+                    variant: None,
+                    rust_field: "user_name".to_owned(),
+                    js_name: Some("userName".to_owned()),
+                    flags: ExportFieldFlags {
+                        skip: false,
+                        default: true,
+                        skip_if_none: false,
+                    },
+                },
+                ExportFieldWire {
+                    variant: Some("ResizeView".to_owned()),
+                    rust_field: "internal_cache".to_owned(),
+                    js_name: None,
+                    flags: ExportFieldFlags {
+                        skip: true,
+                        default: false,
+                        skip_if_none: false,
+                    },
+                },
+                ExportFieldWire {
+                    variant: Some("ResizeView".to_owned()),
+                    rust_field: "label".to_owned(),
+                    js_name: Some("view-label=1".to_owned()),
+                    flags: ExportFieldFlags {
+                        skip: false,
+                        default: true,
+                        skip_if_none: true,
+                    },
+                },
+            ],
+        };
+        let encoded = encode_export_schema(&schema);
+        let decoded = parse_export_schema(&encoded).expect("schema round-trips");
+        assert_eq!(decoded, schema);
+        assert_eq!(decoded.variant_js_name("ResizeView"), Some("resize-view"));
+        assert_eq!(decoded.field_js_name(None, "user_name"), Some("userName"));
+        assert!(
+            decoded
+                .field_flags(Some("ResizeView"), "internal_cache")
+                .skip
+        );
+        assert!(
+            decoded
+                .field_flags(Some("ResizeView"), "label")
+                .skip_if_none
+        );
+        assert!(decoded.field_flags(Some("ResizeView"), "label").default);
+        assert_eq!(parse_export_schema("bogus\tline"), None);
+        assert_eq!(parse_export_schema("f\t\tx\t\tz"), None);
     }
 }

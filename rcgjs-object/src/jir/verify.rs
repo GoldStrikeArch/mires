@@ -219,6 +219,9 @@ impl Body {
         interns: &Interns,
         semantic_header: bool,
     ) -> Result<(), VerifyError> {
+        if !interns.export_schemas.is_empty() {
+            interns.verify_export_schemas()?;
+        }
         types.require(self.signature.result, "function result")?;
         for argument in &self.signature.arguments {
             types.require(*argument, "function argument")?;

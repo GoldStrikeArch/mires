@@ -10,13 +10,16 @@
 //! ids are dense in insertion order. Ids from two different [`Interns`] are unrelated; a consumer
 //! merging objects re-interns.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 
 use serde::{Deserialize, Serialize};
 
 use super::origin::SourceFact;
-use super::types::{SigDescriptor, SigTable, TypeDescriptor, TypeId, TypeTable};
+use super::types::{
+    ExportSchema, SigDescriptor, SigTable, TypeDescriptor, TypeId, TypeKind, TypeTable,
+};
+use super::verify::VerifyError;
 
 /// Deterministic 64-bit FNV-1a hasher with a SplitMix64 finalizer for lookup-index buckets.
 struct DeterministicHasher(u64);
@@ -140,6 +143,8 @@ pub struct Interns {
     pub source_facts: Vec<SourceFact>,
     /// Keyed by [`TypeId`], sorted.
     pub types: TypeTable,
+    /// Per-ADT export/codec metadata (`#[js(...)]` / `#[js_export(...)]`), keyed by [`TypeId`].
+    pub export_schemas: BTreeMap<TypeId, ExportSchema>,
     #[serde(skip)]
     string_index: HashIndex,
     #[serde(skip)]
@@ -158,6 +163,7 @@ impl PartialEq for Interns {
             sigs,
             source_facts,
             types,
+            export_schemas,
             string_index: _,
             bytes_index: _,
             sig_index: _,
@@ -168,6 +174,7 @@ impl PartialEq for Interns {
             && *sigs == other.sigs
             && *source_facts == other.source_facts
             && *types == other.types
+            && *export_schemas == other.export_schemas
     }
 }
 
@@ -339,6 +346,116 @@ impl Interns {
 
     pub fn ty(&self, id: TypeId) -> Option<&TypeDescriptor> {
         self.types.get(id)
+    }
+
+    /// Records a per-ADT export/codec schema under `id` if non-empty and not already present.
+    pub fn intern_export_schema(&mut self, id: TypeId, schema: ExportSchema) {
+        if !schema.is_empty() {
+            self.export_schemas.entry(id).or_insert(schema);
+        }
+    }
+
+    /// Returns the per-ADT export/codec schema for `id`, if any.
+    pub fn export_schema(&self, id: TypeId) -> Option<&ExportSchema> {
+        self.export_schemas.get(&id)
+    }
+
+    /// Verifies that every entry in [`Self::export_schemas`] references existing types and valid
+    /// interned strings/item link names.
+    pub fn verify_export_schemas(&self) -> Result<(), VerifyError> {
+        for (&ty_id, schema) in &self.export_schemas {
+            self.types.require(ty_id, "export schema")?;
+            for &(_, name_id) in &schema.variant_names {
+                if self.str(name_id).is_none() {
+                    return Err(VerifyError::new(format!(
+                        "late-IR export schema references missing variant name string {}",
+                        name_id.0
+                    )));
+                }
+            }
+            for (_, _, field) in &schema.fields {
+                if let Some(name_id) = field.js_name {
+                    if self.str(name_id).is_none() {
+                        return Err(VerifyError::new(format!(
+                            "late-IR export schema references missing field name string {}",
+                            name_id.0
+                        )));
+                    }
+                }
+                if let Some(default_fn) = field.default_fn {
+                    match self.str(default_fn.link_name) {
+                        Some(name) if !name.is_empty() => {}
+                        Some(_) => {
+                            return Err(VerifyError::new(
+                                "late-IR export schema default_fn has an empty link name",
+                            ));
+                        }
+                        None => {
+                            return Err(VerifyError::new(format!(
+                                "late-IR export schema default_fn references missing string {}",
+                                default_fn.link_name.0
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Collects all `Default::default` link-name `StrId`s referenced by [`Self::export_schemas`]
+    /// on types transitively reachable from `roots`.
+    pub fn reachable_export_default_fns(
+        &self,
+        roots: impl IntoIterator<Item = TypeId>,
+    ) -> BTreeSet<StrId> {
+        let mut out = BTreeSet::new();
+        if self.export_schemas.is_empty() {
+            return out;
+        }
+        let mut seen = BTreeSet::new();
+        let mut work: Vec<TypeId> = roots.into_iter().collect();
+        while let Some(ty_id) = work.pop() {
+            if !seen.insert(ty_id) {
+                continue;
+            }
+            if let Some(schema) = self.export_schemas.get(&ty_id) {
+                for (_, _, field) in &schema.fields {
+                    if let Some(default_fn) = field.default_fn {
+                        out.insert(default_fn.link_name);
+                    }
+                }
+            }
+            let Some(desc) = self.types.get(ty_id) else {
+                continue;
+            };
+            work.push(desc.js.peeled);
+            if let Some(transparent) = desc.js.transparent {
+                work.push(transparent.ty);
+            }
+            match &desc.kind {
+                TypeKind::Tuple(elems) => work.extend(elems.iter().copied()),
+                TypeKind::Array { element, .. }
+                | TypeKind::Slice(element)
+                | TypeKind::Reference {
+                    pointee: element, ..
+                }
+                | TypeKind::RawPointer {
+                    pointee: element, ..
+                }
+                | TypeKind::Pattern(element) => work.push(*element),
+                TypeKind::Adt { args, variants, .. } => {
+                    work.extend(args.iter().copied());
+                    for variant in variants {
+                        for field in &variant.fields {
+                            work.push(field.ty);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
     }
 }
 

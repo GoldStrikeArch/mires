@@ -92,6 +92,8 @@ pub fn lower_with_plans(
         BodySemantic::JsExportOut => return lower_js_export_out(input, func),
         BodySemantic::JsMarshalToJs => return lower_js_marshal_to_js(input, func),
         BodySemantic::JsMarshalFromJs => return lower_js_marshal_from_js(input, func),
+        BodySemantic::JsCodecToJs => return lower_js_codec_to_js(input, func),
+        BodySemantic::JsCodecFromJs => return lower_js_codec_from_js(input, func),
         _ => {}
     }
     if input.body.semantic
@@ -224,6 +226,61 @@ fn lower_js_marshal_from_js(input: &LowerInput<'_>, func: &Func) -> Result<Lower
     lower_boundary_helper(input, |boundary, param| {
         super::export_boundary::lower_marshal_from_js_body(boundary, param, ret_ty)
     })
+}
+
+/// Directly lowers a compiler-driven `#[derive(ToJs)]` method (`BodySemantic::JsCodecToJs`,
+/// `fn to_js(&self) -> JsValue`), replacing its fallback Rust MIR body with `MarshalPool`
+/// lowering under `WireStyle::JsonCodec`.
+fn lower_js_codec_to_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+    let Some(&value_ty) = func.sig.arguments.first() else {
+        return Err(decline(
+            OpClass::Other,
+            "BodySemantic::JsCodecToJs function must take one argument",
+        ));
+    };
+    lower_boundary_helper(input, |boundary, param| {
+        super::export_boundary::lower_codec_to_js_body(boundary, param, value_ty)
+    })
+}
+
+/// Directly lowers a compiler-driven `#[derive(FromJs)]` method (`BodySemantic::JsCodecFromJs`,
+/// `fn from_js(value: JsValue) -> Result<T, JsDecodeError>`), replacing its fallback Rust MIR
+/// body with `MarshalPool` lowering under `WireStyle::JsonCodec`.
+fn lower_js_codec_from_js(input: &LowerInput<'_>, func: &Func) -> Result<LoweredItem, Decline> {
+    if func.sig.arguments.is_empty() {
+        return Err(decline(
+            OpClass::Other,
+            "BodySemantic::JsCodecFromJs function must take one argument",
+        ));
+    }
+    let default_heap = crate::analysis::heap::HeapPlan::default();
+    let boundary = super::export_boundary::BoundaryCx {
+        table: input.table,
+        interns: input.interns,
+        heap: input.heap.unwrap_or(&default_heap),
+        bstr: !input.fat_str && crate::lower::bstr::enabled_for(input.opts),
+        fat_str: input.fat_str,
+    };
+    let param = "$p0".to_owned();
+    let Some(body) =
+        super::export_boundary::lower_codec_from_js_body(&boundary, &param, func.sig.result)
+    else {
+        return Err(decline(
+            OpClass::Other,
+            "BodySemantic::JsCodecFromJs return type must be Result<T, JsDecodeError>",
+        ));
+    };
+    let decl = jsast::function(input.name.as_str(), vec![param], body);
+    finish(
+        input,
+        decl,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        input.bigints,
+        &HashSet::new(),
+        std::collections::BTreeMap::new(),
+    )
 }
 
 fn build_js_cx<'a>(

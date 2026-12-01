@@ -60,27 +60,19 @@ impl ClassEmitter {
             let _ = write!(self.out, "\nclass {class_name} {{\n");
         }
 
-        let from_ptr_body = match cls.drop_fn {
-            Some(drop_fn) => format!(
-                "const o{s}={s}Object.create({class_name}.prototype);{s}o._ptr{s}={s}p;{s}\
-                 if{s}(typeof __rt{s}!=={s}\"undefined\"){s}__rt.cls_reg(o,{s}{drop_fn},{s}p);{s}return o;"
-            ),
-            None => format!(
+        self.member(
+            "static _fromPtr(p)",
+            &format!(
                 "const o{s}={s}Object.create({class_name}.prototype);{s}o._ptr{s}={s}p;{s}return o;"
             ),
-        };
-        self.member("static _fromPtr(p)", &from_ptr_body);
+        );
 
         match cls.ctor_fn {
             Some(ctor) => {
-                let ctor_body = match cls.drop_fn {
-                    Some(drop_fn) => format!(
-                        "this._ptr{s}={s}{ctor}(...a);{s}\
-                         if{s}(typeof __rt{s}!=={s}\"undefined\"){s}__rt.cls_reg(this,{s}{drop_fn},{s}this._ptr);"
-                    ),
-                    None => format!("this._ptr{s}={s}{ctor}(...a);"),
-                };
-                self.member("constructor(...a)", &ctor_body);
+                self.member(
+                    "constructor(...a)",
+                    &format!("this._ptr{s}={s}{ctor}(...a);"),
+                );
             }
             None => {
                 self.member(
@@ -90,37 +82,35 @@ impl ClassEmitter {
             }
         }
 
+        let brand_guard = format!(
+            "if{s}(!(this instanceof {class_name})){s}throw new TypeError(\"Illegal invocation\");"
+        );
         let freed_guard = format!(
             "if{s}(this._ptr{s}==={s}null){s}throw new Error(\"{class_name} was already freed\");"
         );
-        let unreg = if cls.drop_fn.is_some() {
-            format!("if{s}(typeof __rt{s}!=={s}\"undefined\"){s}__rt.cls_unreg(this);{s}")
-        } else {
-            String::new()
-        };
         for (prop, target) in cls.getters {
             self.member(
                 &format!("get {prop}()"),
-                &format!("{freed_guard}{s}return {target}(this._ptr);"),
+                &format!("{brand_guard}{s}{freed_guard}{s}return {target}(this._ptr);"),
             );
         }
         for (prop, target) in cls.setters {
             self.member(
                 &format!("set {prop}(v)"),
-                &format!("{freed_guard}{s}{target}(this._ptr,{s}v);"),
+                &format!("{brand_guard}{s}{freed_guard}{s}{target}(this._ptr,{s}v);"),
             );
         }
         for (method, target) in cls.methods {
             self.member(
                 &format!("{method}(...a)"),
-                &format!("{freed_guard}{s}return {target}(this._ptr,{s}...a);"),
+                &format!("{brand_guard}{s}{freed_guard}{s}return {target}(this._ptr,{s}...a);"),
             );
         }
         for (method, target) in cls.consuming_methods {
             self.member(
                 &format!("{method}(...a)"),
                 &format!(
-                    "{freed_guard}{s}const p{s}={s}this._ptr;{s}this._ptr{s}={s}null;{s}{unreg}return {target}(p,{s}...a);"
+                    "{brand_guard}{s}{freed_guard}{s}const p{s}={s}this._ptr;{s}this._ptr{s}={s}null;{s}return {target}(p,{s}...a);"
                 ),
             );
         }
@@ -140,7 +130,7 @@ impl ClassEmitter {
             self.member(
                 "free()",
                 &format!(
-                    "if{s}(this._ptr{s}!=={s}null){s}{{{s}const p{s}={s}this._ptr;{s}this._ptr{s}={s}null;{s}{unreg}{drop_fn}(p);{s}}}"
+                    "{brand_guard}{s}if{s}(this._ptr{s}!=={s}null){s}{{{s}const p{s}={s}this._ptr;{s}this._ptr{s}={s}null;{s}{drop_fn}(p);{s}}}"
                 ),
             );
         }
@@ -215,7 +205,7 @@ mod tests {
     use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use rcgjs_object::dts::{encode_class_export, ClassExportOp};
+    use rcgjs_object::dts::{encode_class_export, encode_default_export, ClassExportOp};
 
     use crate::diag::Sink;
     use crate::item::{ItemKind, ItemMap, JsName, LinkItem, Linkage};
@@ -255,16 +245,20 @@ mod tests {
         dir
     }
 
-    #[test]
-    fn synthesizes_getters_setters_and_finalization_registry_inline_and_external() {
-        let dir = temp_dir("gc-accessors");
+    fn guard_test_items() -> Vec<LinkItem> {
         let drop_sym = encode_class_export("Counter", ClassExportOp::Drop);
         let ctor_sym = encode_class_export("Counter", ClassExportOp::Ctor);
         let get_sym = encode_class_export("Counter", ClassExportOp::Getter("count"));
         let set_sym = encode_class_export("Counter", ClassExportOp::Setter("count"));
+        let add_sym = encode_class_export("Counter", ClassExportOp::Method("add"));
         let take_sym = encode_class_export("Counter", ClassExportOp::ConsumingMethod("intoValue"));
         let from_sym = encode_class_export("Counter", ClassExportOp::StaticCtor("fromZero"));
         let static_only_sym = encode_class_export("MathBox", ClassExportOp::StaticMethod("pi"));
+
+        let wire_app = encode_default_export("App");
+        let app_drop_sym = encode_class_export(&wire_app, ClassExportOp::Drop);
+        let app_ctor_sym = encode_class_export(&wire_app, ClassExportOp::Ctor);
+        let app_id_sym = encode_class_export(&wire_app, ClassExportOp::Method("id"));
 
         let state = LinkItem {
             name: JsName::new("__state".to_owned()),
@@ -282,58 +276,77 @@ mod tests {
             allocator_provider: Default::default(),
             jir: Default::default(),
         };
-        let cls_drop = make_exported_fn(
-            drop_sym.clone(),
-            format!("function {drop_sym}(p) {{ __state.drops.push(p); __state.map.delete(p); }}\n"),
-        );
-        let cls_ctor = make_exported_fn(
-            ctor_sym.clone(),
-            format!(
-                "function {ctor_sym}(v) {{ const id = __state.next++; __state.map.set(id, v); return id; }}\n"
+        vec![
+            state,
+            make_exported_fn(
+                drop_sym.clone(),
+                format!(
+                    "function {drop_sym}(p) {{ __state.drops.push(p); __state.map.delete(p); }}\n"
+                ),
             ),
-        );
-        let cls_get = make_exported_fn(
-            get_sym.clone(),
-            format!("function {get_sym}(p) {{ return __state.map.get(p); }}\n"),
-        );
-        let cls_set = make_exported_fn(
-            set_sym.clone(),
-            format!("function {set_sym}(p, v) {{ __state.map.set(p, v); }}\n"),
-        );
-        let cls_take = make_exported_fn(
-            take_sym.clone(),
-            format!(
-                "function {take_sym}(p) {{ const v = __state.map.get(p); __state.map.delete(p); return v; }}\n"
+            make_exported_fn(
+                ctor_sym.clone(),
+                format!(
+                    "function {ctor_sym}(v) {{ const id = __state.next++; __state.map.set(id, v); return id; }}\n"
+                ),
             ),
-        );
-        let cls_from = make_exported_fn(
-            from_sym.clone(),
-            format!(
-                "function {from_sym}() {{ const id = __state.next++; __state.map.set(id, 0); return id; }}\n"
+            make_exported_fn(
+                get_sym.clone(),
+                format!("function {get_sym}(p) {{ return __state.map.get(p); }}\n"),
             ),
-        );
-        let drops_fn = make_exported_fn(
-            "get_drops".to_owned(),
-            "function get_drops() { return __state.drops.slice(); }\n".to_owned(),
-        );
-        let static_only = make_exported_fn(
-            static_only_sym.clone(),
-            format!("function {static_only_sym}() {{ return 3; }}\n"),
-        );
+            make_exported_fn(
+                set_sym.clone(),
+                format!("function {set_sym}(p, v) {{ __state.map.set(p, v); }}\n"),
+            ),
+            make_exported_fn(
+                add_sym.clone(),
+                format!(
+                    "function {add_sym}(p, d) {{ const n = __state.map.get(p) + d; __state.map.set(p, n); return n; }}\n"
+                ),
+            ),
+            make_exported_fn(
+                take_sym.clone(),
+                format!(
+                    "function {take_sym}(p) {{ const v = __state.map.get(p); __state.map.delete(p); return v; }}\n"
+                ),
+            ),
+            make_exported_fn(
+                from_sym.clone(),
+                format!(
+                    "function {from_sym}() {{ const id = __state.next++; __state.map.set(id, 0); return id; }}\n"
+                ),
+            ),
+            make_exported_fn(
+                "get_drops".to_owned(),
+                "function get_drops() { return __state.drops.slice(); }\n".to_owned(),
+            ),
+            make_exported_fn(
+                static_only_sym.clone(),
+                format!("function {static_only_sym}() {{ return 3; }}\n"),
+            ),
+            make_exported_fn(
+                app_drop_sym.clone(),
+                format!("function {app_drop_sym}(p) {{ __state.drops.push(p); }}\n"),
+            ),
+            make_exported_fn(
+                app_ctor_sym.clone(),
+                format!("function {app_ctor_sym}(id) {{ return id; }}\n"),
+            ),
+            make_exported_fn(
+                app_id_sym.clone(),
+                format!("function {app_id_sym}(p) {{ return p; }}\n"),
+            ),
+        ]
+    }
 
-        let items = vec![
-            &state,
-            &cls_drop,
-            &cls_ctor,
-            &cls_get,
-            &cls_set,
-            &cls_take,
-            &cls_from,
-            &drops_fn,
-            &static_only,
-        ];
+    #[test]
+    fn synthesizes_getters_setters_and_instanceof_guards_without_cls_reg() {
+        let dir = temp_dir("hostbox-guards");
+        let owned = guard_test_items();
+        let items: Vec<&LinkItem> = owned.iter().collect();
 
-        // 1. Inline runtime mode (readable): auto-discovers cls_reg/cls_unreg + _drop_fr.
+        // 1. Inline runtime mode (readable): zero cls_reg/cls_unreg, instanceof guard on every
+        //    instance member (`get`, `set`, method, consuming method, `free`).
         let inline_path = dir.join("inline.mjs");
         let inline_opts = Opts {
             modules: Modules::Esm,
@@ -356,25 +369,27 @@ mod tests {
         );
         assert_eq!(dcx.errors(), 0);
         let inline_text = &printed[0].text;
-        assert!(inline_text.contains("cls_reg"), "{inline_text}");
-        assert!(inline_text.contains("cls_unreg"), "{inline_text}");
-        assert!(inline_text.contains("_drop_fr"), "{inline_text}");
+        assert!(!inline_text.contains("cls_reg"), "{inline_text}");
+        assert!(!inline_text.contains("cls_unreg"), "{inline_text}");
+        assert!(!inline_text.contains("_drop_fr"), "{inline_text}");
+        let readable_guard =
+            r#"if (!(this instanceof Counter)) throw new TypeError("Illegal invocation");"#;
+        assert_eq!(
+            inline_text.matches(readable_guard).count(),
+            5,
+            "expected instanceof guard on getter, setter, method, consuming method, and free():\n{inline_text}"
+        );
+        assert!(
+            inline_text.contains(
+                r#"if (!(this instanceof App)) throw new TypeError("Illegal invocation");"#
+            ),
+            "default-exported class must guard against local class ident App:\n{inline_text}"
+        );
         assert!(inline_text.contains("get count()"), "{inline_text}");
         assert!(inline_text.contains("set count(v)"), "{inline_text}");
-        // Drop-less class (`MathBox`) does not emit `cls_reg` or `cls_unreg` inside its body.
-        let math_start = inline_text
-            .find("class MathBox {")
-            .expect("MathBox synthesized");
-        let math_end = inline_text[math_start..]
-            .find("\n}\n")
-            .map(|off| math_start + off)
-            .expect("MathBox closing brace");
-        let math_body = &inline_text[math_start..math_end];
-        assert!(!math_body.contains("cls_reg"), "{math_body}");
-        assert!(!math_body.contains("cls_unreg"), "{math_body}");
         fs::write(&inline_path, inline_text).expect("write inline.mjs");
 
-        // 2. Inline runtime mode (minified): compact syntax keeps `get count()` / `set count(v)`.
+        // 2. Inline runtime mode (minified): compact instanceof guards and zero cls_reg/cls_unreg.
         let min_path = dir.join("inline.min.mjs");
         let min_opts = Opts {
             modules: Modules::Esm,
@@ -398,13 +413,27 @@ mod tests {
         );
         assert_eq!(dcx_m.errors(), 0);
         let min_text = &printed_m[0].text;
+        assert!(!min_text.contains("cls_reg"), "{min_text}");
+        assert!(!min_text.contains("cls_unreg"), "{min_text}");
+        assert!(!min_text.contains("_drop_fr"), "{min_text}");
+        let compact_guard =
+            r#"if(!(this instanceof Counter))throw new TypeError("Illegal invocation");"#;
+        assert_eq!(
+            min_text.matches(compact_guard).count(),
+            5,
+            "expected compact instanceof guard on all 5 Counter instance members:\n{min_text}"
+        );
+        assert!(
+            min_text.contains(
+                r#"if(!(this instanceof App))throw new TypeError("Illegal invocation");"#
+            ),
+            "{min_text}"
+        );
         assert!(min_text.contains("get count(){"), "{min_text}");
         assert!(min_text.contains("set count(v){"), "{min_text}");
-        assert!(min_text.contains("__rt.cls_reg("), "{min_text}");
-        assert!(min_text.contains("__rt.cls_unreg(this)"), "{min_text}");
         fs::write(&min_path, min_text).expect("write inline.min.mjs");
 
-        // 3. External runtime mode: artifact runtime requirement records cls_reg, cls_unreg, _drop_fr.
+        // 3. External runtime mode: synthesized classes do not force cls_reg/cls_unreg runtime deps.
         let ext_path = dir.join("ext.mjs");
         let ext_opts = Opts {
             modules: Modules::Esm,
@@ -426,43 +455,22 @@ mod tests {
             false,
         );
         assert_eq!(dcx_e.errors(), 0);
-        let rt_req = printed_e[0].artifacts["ext.mjs"]
-            .runtime
-            .as_ref()
-            .expect("external runtime requirement recorded");
-        assert!(rt_req.direct.contains("cls_reg"), "{:?}", rt_req.direct);
-        assert!(rt_req.direct.contains("cls_unreg"), "{:?}", rt_req.direct);
-        assert!(rt_req.closure.contains("_drop_fr"), "{:?}", rt_req.closure);
+        assert!(
+            printed_e[0].artifacts["ext.mjs"].runtime.is_none(),
+            "synthesized classes must not require cls_reg/cls_unreg runtime helpers: {:?}",
+            printed_e[0].artifacts["ext.mjs"].runtime
+        );
 
-        // Execute both inline (readable + minified) bundles in Node with a deterministic
-        // FinalizationRegistry spy verifying registration, unregistration, GC cleanup, and
-        // getter/setter + freed-guard behavior.
+        // Execute both inline (readable + minified) bundles in Node verifying lifecycle,
+        // getters/setters, freed guards, and instanceof brand checks on forged/detached `this`.
         let runner = dir.join("run.mjs");
         fs::write(
             &runner,
             "\
 import assert from 'node:assert';
 
-const events = [];
-const live = new Map();
-let savedCleanup = null;
-globalThis.FinalizationRegistry = class SpyFR {
-  constructor(cleanup) { savedCleanup = cleanup; }
-  register(target, held, token) {
-    events.push(['reg', held.p]);
-    live.set(token, held);
-  }
-  unregister(token) {
-    const held = live.get(token);
-    events.push(['unreg', held ? held.p : null]);
-    live.delete(token);
-  }
-};
-
 for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
-  events.length = 0;
-  live.clear();
-  const { Counter, MathBox, get_drops } = await import(modPath);
+  const { default: App, Counter, MathBox, get_drops } = await import(modPath);
 
   assert.strictEqual(MathBox.pi(), 3);
 
@@ -470,29 +478,36 @@ for (const modPath of ['./inline.mjs', './inline.min.mjs']) {
   assert.strictEqual(c.count, 10);
   c.count = 42;
   assert.strictEqual(c.count, 42);
-  assert.strictEqual(live.size, 1);
+  assert.strictEqual(c.add(8), 50);
   c.free();
-  assert.strictEqual(live.size, 0);
+  c.free();
   assert.throws(() => c.count, /Counter was already freed/);
   assert.throws(() => { c.count = 1; }, /Counter was already freed/);
+  assert.throws(() => c.add(1), /Counter was already freed/);
+  assert.ok(get_drops().length >= 1);
 
-  // Consuming method unregisters before transferring ownership (no double drop).
+  // Consuming method marks freed before transferring ownership.
   const c2 = Counter.fromZero();
   assert.strictEqual(c2.count, 0);
   c2.count = 7;
-  assert.strictEqual(live.size, 1);
   assert.strictEqual(c2.intoValue(), 7);
-  assert.strictEqual(live.size, 0);
   assert.throws(() => c2.count, /Counter was already freed/);
 
-  // Simulated GC finalization invokes drop_fn(ptr) for an unfreed instance.
-  const c3 = new Counter(99);
-  assert.strictEqual(live.size, 1);
-  const [token, held] = [...live.entries()][0];
-  live.delete(token);
-  savedCleanup(held);
-  assert.ok(get_drops().includes(held.p), 'GC callback must invoke drop_fn with handle');
-  assert.deepStrictEqual(events.map((e) => e[0]), ['reg', 'unreg', 'reg', 'unreg', 'reg']);
+  // Detached, plain-object, null, and cross-class invocations must throw TypeError('Illegal invocation').
+  const app = new App(99);
+  assert.strictEqual(app.id(), 99);
+  const countDesc = Object.getOwnPropertyDescriptor(Counter.prototype, 'count');
+  for (const badThis of [undefined, null, {}, { _ptr: 1 }, app]) {
+    assert.throws(() => countDesc.get.call(badThis), { name: 'TypeError', message: 'Illegal invocation' });
+    assert.throws(() => countDesc.set.call(badThis, 5), { name: 'TypeError', message: 'Illegal invocation' });
+    assert.throws(() => Counter.prototype.add.call(badThis, 1), { name: 'TypeError', message: 'Illegal invocation' });
+    assert.throws(() => Counter.prototype.intoValue.call(badThis), { name: 'TypeError', message: 'Illegal invocation' });
+    assert.throws(() => Counter.prototype.free.call(badThis), { name: 'TypeError', message: 'Illegal invocation' });
+  }
+  const detachedAppId = app.id;
+  assert.throws(() => detachedAppId(), { name: 'TypeError', message: 'Illegal invocation' });
+  assert.throws(() => App.prototype.free.call(c), { name: 'TypeError', message: 'Illegal invocation' });
+  app.free();
 }
 ",
         )
