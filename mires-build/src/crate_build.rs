@@ -17,9 +17,22 @@ use crate::{
     Profile, Result, RuntimeMode, AUTO_INSTALL_ENV, TOOLCHAIN_ROOT_ENV,
 };
 
-/// Default nested Cargo target directory inside `out_dir`, isolated from any outer
-/// workspace `target/` lock during `build.rs` execution.
+/// Default nested Cargo target directory name placed at the enclosing Cargo
+/// target root (`<target_root>/mires-target`, or `<out_dir>/mires-target` when
+/// `out_dir` is outside a Cargo `build/<pkg>/out` layout). Keeping the nested
+/// Cargo build in its own subdirectory isolates its `.cargo-lock` from the outer
+/// Cargo's lock while staying stable across changing `OUT_DIR` hashes.
 const DEFAULT_TARGET_SUBDIR: &str = "mires-target";
+
+/// Environment variable that skips invoking `cargo-mires` in [`Crate::build`]
+/// and emits minimal stub artifacts (including a compilable Rust assets module
+/// when [`Crate::emit_rust_module`] is configured) so host `cargo check`,
+/// `cargo clippy`, and `rust-analyzer` stay fast.
+///
+/// Recognized truthy values (case-insensitive): `1`, `true`, `yes`, `on`.
+/// Explicit falsy values (`0`, `false`, `no`, `off`) force a full build even
+/// when [`Crate::skip_on_clippy`] or [`Crate::skip_on_rust_analyzer`] is enabled.
+pub const SKIP_BUILD_ENV: &str = "MIRES_SKIP_BUILD";
 
 /// Expected JSON schema version produced by `cargo-mires build --message-format=json`.
 const CARGO_MIRES_JSON_SCHEMA: u32 = 1;
@@ -102,6 +115,9 @@ pub struct CrateArtifacts {
     pub out_dir: PathBuf,
     /// Split chunk artifacts emitted alongside `program` (empty for unsplit builds).
     pub chunks: Vec<CrateChunk>,
+    /// External JavaScript module specifiers imported by the compiled bundle
+    /// (e.g., bare npm package specifiers or external runtime modules).
+    pub external_imports: Vec<String>,
     /// Path to the copied linker `.artifacts.json` deployment manifest, if present.
     pub manifest_path: Option<PathBuf>,
     /// Raw JSON contents of the linker `.artifacts.json` deployment manifest, if present.
@@ -121,8 +137,12 @@ pub struct CrateArtifacts {
 /// * `source_map`: `true`
 /// * `profile`: [`profile_from_cargo()`] (`ReleaseSpeed` in release builds, `Dev` otherwise)
 /// * `out_dir`: `$OUT_DIR`
-/// * `target_dir`: `<out_dir>/mires-target` (isolated from the outer Cargo workspace lock)
+/// * `target_dir`: `<target_root>/mires-target` derived from Cargo's `OUT_DIR` (isolated from
+///   the outer Cargo `.cargo-lock` and stable across `OUT_DIR` hashes), falling back to
+///   `<out_dir>/mires-target` for non-Cargo output paths
 /// * `auto_install`: `false`
+/// * `skip_on_clippy`: `false`
+/// * `skip_on_rust_analyzer`: `false`
 ///
 /// ```rust,no_run
 /// let artifacts = mires_build::Crate::new("../client")
@@ -149,6 +169,8 @@ pub struct Crate {
     target_dir: Option<PathBuf>,
     toolchain_root: Option<PathBuf>,
     auto_install: bool,
+    skip_on_clippy: bool,
+    skip_on_rust_analyzer: bool,
     features: Vec<String>,
     all_features: bool,
     no_default_features: bool,
@@ -186,6 +208,8 @@ impl Crate {
             target_dir: None,
             toolchain_root: None,
             auto_install: false,
+            skip_on_clippy: false,
+            skip_on_rust_analyzer: false,
             features: Vec::new(),
             all_features: false,
             no_default_features: false,
@@ -325,8 +349,10 @@ impl Crate {
 
     /// Override Cargo's `--target-dir` for the nested `cargo-mires` build.
     ///
-    /// Defaults to `<out_dir>/mires-target` so invoking `cargo-mires` inside a host
-    /// `build.rs` never contends on the outer workspace's `target/` directory lock.
+    /// Defaults to `<target_root>/mires-target` derived from Cargo's `OUT_DIR`
+    /// (so invoking `cargo-mires` inside a host `build.rs` keeps its own isolated
+    /// `.cargo-lock` without thrashing across changing `OUT_DIR` hashes), falling
+    /// back to `<out_dir>/mires-target` for non-Cargo output directories.
     #[must_use]
     pub fn target_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.target_dir = Some(dir.into());
@@ -345,6 +371,30 @@ impl Crate {
     #[must_use]
     pub fn auto_install(mut self, on: bool) -> Self {
         self.auto_install = on;
+        self
+    }
+
+    /// Skip invoking `cargo-mires` and emit minimal stub artifacts when running under
+    /// `cargo clippy` (`CARGO_CFG_CLIPPY` or a `clippy-driver` rustc wrapper is detected).
+    /// Defaults to `false`.
+    ///
+    /// Setting [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
+    /// `1`/`true` always skips, while `0`/`false` forces a full build.
+    #[must_use]
+    pub fn skip_on_clippy(mut self, on: bool) -> Self {
+        self.skip_on_clippy = on;
+        self
+    }
+
+    /// Skip invoking `cargo-mires` and emit minimal stub artifacts when running under
+    /// `rust-analyzer` (`RUSTC_WRAPPER` or `RUSTC_WORKSPACE_WRAPPER` ends with
+    /// `rust-analyzer`). Defaults to `false`.
+    ///
+    /// Setting [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) explicitly overrides this setting:
+    /// `1`/`true` always skips, while `0`/`false` forces a full build.
+    #[must_use]
+    pub fn skip_on_rust_analyzer(mut self, on: bool) -> Self {
+        self.skip_on_rust_analyzer = on;
         self
     }
 
@@ -415,8 +465,9 @@ impl Crate {
     }
 
     /// Emit a zero-dependency Rust assets module `<out_dir>/<file_name>` exposing `ENTRY_NAME`,
-    /// `ENTRY_JS`, `ENTRY_SHA256`, `SOURCE_MAP`, `ChunkAsset`, `CHUNKS`, `FILES`, and
-    /// `MANIFEST_JSON` for inclusion via `include!(concat!(env!("OUT_DIR"), "/..."))`.
+    /// `ENTRY_JS`, `ENTRY_SHA256`, `SOURCE_MAP`, `ChunkAsset`, `CHUNKS`, `FILES`,
+    /// `EXTERNAL_IMPORTS`, and `MANIFEST_JSON` for inclusion via
+    /// `include!(concat!(env!("OUT_DIR"), "/..."))`.
     #[must_use]
     pub fn emit_rust_module(mut self, file_name: impl Into<String>) -> Self {
         self.rust_module = Some(file_name.into());
@@ -427,6 +478,11 @@ impl Crate {
     /// check-cfg and rerun directives (including transitive local path dependencies), and
     /// return the emitted artifacts.
     ///
+    /// When [`SKIP_BUILD_ENV`] (`MIRES_SKIP_BUILD`) is truthy — or when [`skip_on_clippy`](Self::skip_on_clippy)
+    /// / [`skip_on_rust_analyzer`](Self::skip_on_rust_analyzer) matches the active environment —
+    /// skips invoking `cargo-mires` and writes a minimal stub program (plus stub Rust assets
+    /// module if [`emit_rust_module`](Self::emit_rust_module) was configured).
+    ///
     /// # Errors
     ///
     /// Returns `Err` if `OUT_DIR` is unset (and [`out_dir`](Self::out_dir) was not called),
@@ -434,17 +490,29 @@ impl Crate {
     /// `cargo-mires build` fails, if its JSON output cannot be parsed, or if generating the
     /// optional Rust assets module fails.
     pub fn build(self) -> Result<CrateArtifacts> {
+        let skip_env = SkipEnv::from_process();
+        self.build_with_env(&skip_env)
+    }
+
+    fn build_with_env(self, skip_env: &SkipEnv) -> Result<CrateArtifacts> {
         let out_dir = self
             .out_dir
             .clone()
             .or_else(|| env::var_os("OUT_DIR").map(PathBuf::from))
             .ok_or(BuildError::NoOutDir)?;
 
-        let toolchain_root = resolve_toolchain_root(self.toolchain_root.as_deref());
-
         for directive in self.check_cfg_directives() {
             println!("{directive}");
         }
+
+        if self.should_skip_build(skip_env) {
+            for directive in self.skip_env_rerun_directives() {
+                println!("{directive}");
+            }
+            return self.write_stub_artifacts(&out_dir);
+        }
+
+        let toolchain_root = resolve_toolchain_root(self.toolchain_root.as_deref());
 
         // Emit baseline rerun directives before any fallible check so Cargo knows when to retry.
         let mut emitted_paths = BTreeSet::new();
@@ -513,6 +581,110 @@ impl Crate {
         Ok(artifacts)
     }
 
+    fn should_skip_build(&self, skip_env: &SkipEnv) -> bool {
+        if let Some(explicit) = parse_env_bool(skip_env.skip_build.as_deref()) {
+            return explicit;
+        }
+        if self.skip_on_clippy
+            && (skip_env.cargo_cfg_clippy.is_some()
+                || wrapper_matches(skip_env.rustc_workspace_wrapper.as_deref(), "clippy-driver")
+                || wrapper_matches(skip_env.rustc_wrapper.as_deref(), "clippy-driver"))
+        {
+            return true;
+        }
+        if self.skip_on_rust_analyzer
+            && (wrapper_matches(skip_env.rustc_wrapper.as_deref(), "rust-analyzer")
+                || wrapper_matches(skip_env.rustc_workspace_wrapper.as_deref(), "rust-analyzer"))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn skip_env_rerun_directives(&self) -> Vec<String> {
+        let mut directives = vec![format!("cargo:rerun-if-env-changed={SKIP_BUILD_ENV}")];
+        if self.skip_on_clippy {
+            directives.push("cargo:rerun-if-env-changed=CARGO_CFG_CLIPPY".to_owned());
+        }
+        if self.skip_on_clippy || self.skip_on_rust_analyzer {
+            directives.push("cargo:rerun-if-env-changed=RUSTC_WRAPPER".to_owned());
+            directives.push("cargo:rerun-if-env-changed=RUSTC_WORKSPACE_WRAPPER".to_owned());
+        }
+        directives
+    }
+
+    fn stub_program_name(&self) -> String {
+        let raw_stem = self
+            .package
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| manifest_crate_name(&self.manifest_path))
+            .or_else(|| {
+                self.crate_dir
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "mires_stub".to_owned());
+        let stem: String = raw_stem
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let stem = if stem.is_empty() {
+            "mires_stub"
+        } else {
+            stem.as_str()
+        };
+        format!("{stem}.{}", self.format.extension())
+    }
+
+    fn write_stub_artifacts(&self, out_dir: &Path) -> Result<CrateArtifacts> {
+        fs::create_dir_all(out_dir).map_err(|source| BuildError::Io {
+            path: out_dir.to_path_buf(),
+            source,
+        })?;
+
+        let program_path = out_dir.join(self.stub_program_name());
+        let stub_js = "// @generated stub by mires-build (MIRES_SKIP_BUILD)\n";
+        fs::write(&program_path, stub_js.as_bytes()).map_err(|source| BuildError::Io {
+            path: program_path.clone(),
+            source,
+        })?;
+
+        let mut artifacts = CrateArtifacts {
+            program: program_path,
+            source_map: None,
+            dts: None,
+            runtime: None,
+            package_json: None,
+            out_dir: out_dir.to_path_buf(),
+            chunks: Vec::new(),
+            external_imports: Vec::new(),
+            manifest_path: None,
+            manifest_json: None,
+            rust_module: None,
+        };
+
+        if let Some(file_name) = &self.rust_module {
+            let module_path = write_rust_module(&artifacts, file_name)?;
+            artifacts.rust_module = Some(module_path);
+        }
+
+        let stamp_path = self.published_stamp_path(out_dir);
+        let published = collect_published_relative_paths(out_dir, &artifacts);
+        reconcile_published_outputs(out_dir, &stamp_path, &published)?;
+
+        Ok(artifacts)
+    }
+
     /// Deterministic stamp file inside `out_dir` recording every relative output path emitted by
     /// this build invocation so stale chunks/maps/declarations are pruned on subsequent rebuilds
     /// without ever touching unrelated files in `OUT_DIR`.
@@ -556,12 +728,26 @@ impl Crate {
         directives
     }
 
-    /// Resolve the Cargo target directory used by `cargo-mires`, defaulting to an
-    /// isolated directory inside `out_dir`.
+    /// Resolve the Cargo target directory used by `cargo-mires`.
+    ///
+    /// When [`target_dir`](Self::target_dir) is unset, inspects `out_dir` for a
+    /// standard Cargo build-script layout (`<target_root>/<profile>/build/<pkg>/out`
+    /// or `<target_root>/<triple>/<profile>/build/<pkg>/out`) and returns
+    /// `<target_root>/mires-target`. Because the nested `cargo-mires` invocation
+    /// places its own `.cargo-lock` inside `<target_root>/mires-target`, it never
+    /// contends on the outer Cargo's `<target_root>/.cargo-lock` while remaining
+    /// stable across changing `OUT_DIR` hashes (`check`, `test`, `clippy`,
+    /// `rust-analyzer`, and `build.rs` edits).
+    ///
+    /// Falls back to `<out_dir>/mires-target` when `out_dir` does not match a
+    /// Cargo `build/<pkg>/out` layout (e.g., custom test output directories).
     fn resolved_target_dir(&self, out_dir: &Path) -> PathBuf {
-        self.target_dir
-            .clone()
-            .unwrap_or_else(|| out_dir.join(DEFAULT_TARGET_SUBDIR))
+        if let Some(target_dir) = &self.target_dir {
+            return target_dir.clone();
+        }
+        derive_cargo_target_root(out_dir)
+            .unwrap_or(out_dir)
+            .join(DEFAULT_TARGET_SUBDIR)
     }
 
     /// Prepare the spawned `cargo-mires` command with scrubbed Cargo env and optional
@@ -695,11 +881,13 @@ impl Crate {
 
     /// Collect baseline `cargo:rerun-if-*` directives for this crate build.
     fn rerun_directives(&self, toolchain_root: Option<&Path>) -> Vec<String> {
-        let mut directives = vec![
-            format!("cargo:rerun-if-env-changed={TOOLCHAIN_ROOT_ENV}"),
-            "cargo:rerun-if-env-changed=PROFILE".to_owned(),
-            format!("cargo:rerun-if-changed={}", self.manifest_path.display()),
-        ];
+        let mut directives = self.skip_env_rerun_directives();
+        directives.push(format!("cargo:rerun-if-env-changed={TOOLCHAIN_ROOT_ENV}"));
+        directives.push("cargo:rerun-if-env-changed=PROFILE".to_owned());
+        directives.push(format!(
+            "cargo:rerun-if-changed={}",
+            self.manifest_path.display()
+        ));
 
         let src_dir = self.crate_dir.join("src");
         if src_dir.is_dir() {
@@ -724,6 +912,205 @@ impl Crate {
     }
 }
 
+#[derive(Debug, Default)]
+struct SkipEnv {
+    skip_build: Option<OsString>,
+    cargo_cfg_clippy: Option<OsString>,
+    rustc_wrapper: Option<OsString>,
+    rustc_workspace_wrapper: Option<OsString>,
+}
+
+impl SkipEnv {
+    fn from_process() -> Self {
+        Self {
+            skip_build: env::var_os(SKIP_BUILD_ENV),
+            cargo_cfg_clippy: env::var_os("CARGO_CFG_CLIPPY"),
+            rustc_wrapper: env::var_os("RUSTC_WRAPPER"),
+            rustc_workspace_wrapper: env::var_os("RUSTC_WORKSPACE_WRAPPER"),
+        }
+    }
+}
+
+fn parse_env_bool(value: Option<&OsStr>) -> Option<bool> {
+    let raw = value?.to_str()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn wrapper_matches(wrapper: Option<&OsStr>, needle: &str) -> bool {
+    let Some(wrapper) = wrapper.filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let stem_matches = Path::new(wrapper)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|stem| stem.eq_ignore_ascii_case(needle));
+    let raw_matches = wrapper.to_str().is_some_and(|raw| {
+        let trimmed = raw.trim();
+        let trimmed = trimmed
+            .strip_suffix(".exe")
+            .or_else(|| trimmed.strip_suffix(".EXE"))
+            .unwrap_or(trimmed);
+        trimmed.ends_with(needle)
+    });
+    stem_matches || raw_matches
+}
+
+fn manifest_crate_name(manifest_path: &Path) -> Option<String> {
+    let contents = fs::read_to_string(manifest_path).ok()?;
+    let mut section = "";
+    let mut package_name = None;
+    let mut lib_name = None;
+
+    for raw_line in contents.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[') {
+            section = header.split(']').next().map_or("", str::trim);
+            continue;
+        }
+        if section != "package" && section != "lib" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "name" {
+            continue;
+        }
+        let value = value.trim();
+        let parsed = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.split('"').next())
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|rest| rest.split('\'').next())
+            })
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        if let Some(name) = parsed {
+            if section == "lib" {
+                lib_name = Some(name);
+            } else if package_name.is_none() {
+                package_name = Some(name);
+            }
+        }
+    }
+
+    lib_name.or(package_name)
+}
+
+/// Locate the enclosing Cargo target root from a build script `OUT_DIR`.
+///
+/// Recognizes both standard Cargo layouts:
+/// * `<target_root>/<profile>/build/<pkg-hash>/out`
+/// * `<target_root>/<triple>/<profile>/build/<pkg-hash>/out`
+fn derive_cargo_target_root(out_dir: &Path) -> Option<&Path> {
+    if out_dir.file_name() != Some(OsStr::new("out")) {
+        return None;
+    }
+    let pkg_dir = out_dir.parent()?;
+    pkg_dir.file_name()?;
+    let build_dir = pkg_dir.parent()?;
+    if build_dir.file_name() != Some(OsStr::new("build")) {
+        return None;
+    }
+    let profile_dir = build_dir.parent()?;
+    profile_dir.file_name()?;
+    let candidate_root = profile_dir.parent()?;
+    candidate_root.file_name()?;
+
+    if has_cargo_target_marker(candidate_root) {
+        return Some(candidate_root);
+    }
+
+    if let Some(parent) = candidate_root.parent().filter(|p| p.file_name().is_some()) {
+        if has_cargo_target_marker(parent)
+            || candidate_root
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(looks_like_target_triple)
+        {
+            return Some(parent);
+        }
+    }
+
+    Some(candidate_root)
+}
+
+fn has_cargo_target_marker(dir: &Path) -> bool {
+    dir.join(".cargo-lock").is_file()
+        || dir.join("CACHEDIR.TAG").is_file()
+        || dir.join(".rustc_info.json").is_file()
+}
+
+fn looks_like_target_triple(name: &str) -> bool {
+    let Some((arch, rest)) = name.split_once('-') else {
+        return false;
+    };
+    if rest.is_empty() {
+        return false;
+    }
+    let known_arch = matches!(
+        arch,
+        "aarch64"
+            | "aarch64_be"
+            | "aarch64v8r"
+            | "amdgcn"
+            | "arm"
+            | "arm64_32"
+            | "arm64e"
+            | "arm64ec"
+            | "armeb"
+            | "armebv7r"
+            | "avr"
+            | "bpfeb"
+            | "bpfel"
+            | "csky"
+            | "hexagon"
+            | "i386"
+            | "i586"
+            | "i686"
+            | "loongarch32"
+            | "loongarch64"
+            | "m68k"
+            | "mires32"
+            | "msp430"
+            | "nvptx64"
+            | "powerpc"
+            | "powerpc64"
+            | "powerpc64le"
+            | "s390x"
+            | "sparc"
+            | "sparc64"
+            | "sparcv9"
+            | "wasm32"
+            | "wasm32v1"
+            | "wasm64"
+            | "x86_64"
+            | "x86_64h"
+            | "xtensa"
+    ) || arch.starts_with("armv")
+        || arch.starts_with("mips")
+        || arch.starts_with("riscv")
+        || arch.starts_with("thumbv");
+    if !known_arch {
+        return false;
+    }
+    rest.contains('-')
+        || rest.starts_with("wasi")
+        || matches!(rest, "none" | "unwind" | "emscripten")
+}
+
 #[derive(Debug, Deserialize)]
 struct CargoMiresBuildJson {
     schema: u32,
@@ -743,6 +1130,8 @@ struct CargoMiresBuildJson {
     manifest: Option<serde_json::Value>,
     #[serde(default)]
     chunks: Vec<CargoMiresChunkJson>,
+    #[serde(default)]
+    external_imports: Vec<String>,
     #[serde(default)]
     dep_files: Vec<PathBuf>,
 }
@@ -839,6 +1228,7 @@ fn build_artifacts_from_json(parsed: CargoMiresBuildJson) -> Result<CrateArtifac
         package_json: parsed.package_json,
         out_dir: parsed.out_dir,
         chunks,
+        external_imports: parsed.external_imports,
         manifest_path: parsed.manifest_path,
         manifest_json,
         rust_module: None,
@@ -1145,6 +1535,16 @@ fn render_rust_module(artifacts: &CrateArtifacts, module_path: &Path) -> Result<
             rust_str_lit(rel),
             rust_str_lit(inc)
         );
+    }
+    out.push_str("];\n\n");
+
+    let _ = writeln!(
+        out,
+        "#[allow(dead_code, reason = \"generated asset constants may be used selectively\")]"
+    );
+    out.push_str("pub const EXTERNAL_IMPORTS: &[&str] = &[\n");
+    for specifier in &artifacts.external_imports {
+        let _ = writeln!(out, "    {},", rust_str_lit(specifier));
     }
     out.push_str("];\n\n");
 
@@ -2019,13 +2419,15 @@ mod tests {
         let builder = Crate::new("../client");
         let out_dir = Path::new("/tmp/host/target/debug/build/host-123/out");
         let target_dir = builder.resolved_target_dir(out_dir);
-        assert_eq!(target_dir, out_dir.join("mires-target"));
+        assert_eq!(target_dir, PathBuf::from("/tmp/host/target/mires-target"));
 
         let expected_manifest = Path::new("../client")
             .join("Cargo.toml")
             .display()
             .to_string();
-        let expected_target = out_dir.join("mires-target").display().to_string();
+        let expected_target = Path::new("/tmp/host/target/mires-target")
+            .display()
+            .to_string();
         let args = strings(&builder.build_args(
             out_dir,
             &target_dir,
@@ -2059,6 +2461,95 @@ mod tests {
 
         let args_no_root = strings(&builder.build_args(out_dir, &target_dir, Profile::Dev, None));
         assert!(!args_no_root.iter().any(|arg| arg == "--mires-root"));
+    }
+
+    #[test]
+    fn resolved_target_dir_is_stable_across_cargo_out_dir_layouts_and_falls_back() {
+        let builder = Crate::new("../client");
+
+        // Relative standard and cross-target Cargo layouts.
+        assert_eq!(
+            builder.resolved_target_dir(Path::new("target/debug/build/foo-1234/out")),
+            PathBuf::from("target/mires-target")
+        );
+        assert_eq!(
+            builder.resolved_target_dir(Path::new(
+                "target/x86_64-apple-darwin/release/build/foo-1234/out"
+            )),
+            PathBuf::from("target/mires-target")
+        );
+
+        // Changing OUT_DIR hashes across check/test/clippy/release all share one mires-target.
+        let expected_ws_target = PathBuf::from("/ws/target/mires-target");
+        for out_dir in [
+            "/ws/target/debug/build/foo-aaaa1111/out",
+            "/ws/target/debug/build/foo-bbbb2222/out",
+            "/ws/target/release/build/foo-cccc3333/out",
+            "/ws/target/x86_64-apple-darwin/release/build/foo-1234/out",
+            "/ws/target/aarch64-unknown-linux-gnu/debug/build/foo-1234/out",
+            "/ws/target/x86_64-pc-windows-msvc/release/build/foo-1234/out",
+            "/ws/target/wasm32-unknown-unknown/debug/build/foo-1234/out",
+        ] {
+            assert_eq!(
+                builder.resolved_target_dir(Path::new(out_dir)),
+                expected_ws_target,
+                "out_dir={out_dir}"
+            );
+        }
+
+        // Custom CARGO_TARGET_DIR works for both host and cross-target layouts.
+        assert_eq!(
+            builder.resolved_target_dir(Path::new("/var/cache/my-cargo/debug/build/foo-1234/out")),
+            PathBuf::from("/var/cache/my-cargo/mires-target")
+        );
+        assert_eq!(
+            builder.resolved_target_dir(Path::new(
+                "/var/cache/my-cargo/x86_64-unknown-linux-gnu/release/build/foo-1234/out"
+            )),
+            PathBuf::from("/var/cache/my-cargo/mires-target")
+        );
+
+        // On-disk Cargo target markers identify custom target specs and nested target dirs.
+        let dir = TempDir::new("target-dir-markers");
+        let outer_target = dir.path().join("target");
+        fs::create_dir_all(&outer_target).unwrap();
+        fs::write(outer_target.join(".cargo-lock"), "").unwrap();
+        let custom_spec_out = outer_target.join("custom-board/release/build/foo-1234/out");
+        assert_eq!(
+            builder.resolved_target_dir(&custom_spec_out),
+            outer_target.join("mires-target")
+        );
+
+        let nested_ra_target = outer_target.join("rust-analyzer");
+        fs::create_dir_all(&nested_ra_target).unwrap();
+        fs::write(nested_ra_target.join("CACHEDIR.TAG"), "").unwrap();
+        let ra_out = nested_ra_target.join("debug/build/foo-1234/out");
+        assert_eq!(
+            builder.resolved_target_dir(&ra_out),
+            nested_ra_target.join("mires-target")
+        );
+
+        // Non-Cargo output paths fall back cleanly to <out_dir>/mires-target.
+        for custom_out in [
+            "/tmp/out",
+            "/tmp/custom-build/out",
+            "debug/build/foo-1234/out",
+            "/debug/build/foo-1234/out",
+        ] {
+            let path = Path::new(custom_out);
+            assert_eq!(
+                builder.resolved_target_dir(path),
+                path.join(DEFAULT_TARGET_SUBDIR),
+                "custom_out={custom_out}"
+            );
+        }
+
+        // Explicit .target_dir(...) always overrides derived paths.
+        let explicit = Crate::new("../client").target_dir("/explicit/mires-target");
+        assert_eq!(
+            explicit.resolved_target_dir(Path::new("/ws/target/debug/build/foo-1234/out")),
+            PathBuf::from("/explicit/mires-target")
+        );
     }
 
     #[test]
@@ -2348,6 +2839,7 @@ mod tests {
         fs::write(dir.path().join("src/notes.txt"), "").unwrap();
 
         let directives = Crate::new(dir.path()).rerun_directives(None);
+        assert!(directives.contains(&format!("cargo:rerun-if-env-changed={SKIP_BUILD_ENV}")));
         assert!(directives.contains(&"cargo:rerun-if-env-changed=MIRES_ROOT".to_owned()));
         assert!(directives.contains(&"cargo:rerun-if-env-changed=PROFILE".to_owned()));
         assert!(directives.contains(&format!(
@@ -2397,6 +2889,7 @@ mod tests {
         let noisy = format!("Installed Mires toolchain v0.1.0\n{payload}\n");
         let parsed = parse_cargo_mires_json(&noisy).unwrap();
         assert_eq!(parsed.program, PathBuf::from("/tmp/out/demo.mjs"));
+        assert!(parsed.external_imports.is_empty());
         assert_eq!(
             parsed.dep_files,
             vec![PathBuf::from("/ws/shared/src/lib.rs")]
@@ -2471,6 +2964,7 @@ mod tests {
                     "bytes": chunk_js.len()
                 }
             ],
+            "external_imports": ["react", "solid-js/web"],
             "dep_files": [
                 client_dir.join("Cargo.toml"),
                 dir.path().join("shared/src/lib.rs")
@@ -2538,6 +3032,10 @@ mod tests {
         assert_eq!(artifacts.chunks[0].name, "counter");
         assert_eq!(artifacts.chunks[0].role, "island");
         assert_eq!(artifacts.chunks[0].sha256, chunk_sha);
+        assert_eq!(
+            artifacts.external_imports,
+            vec!["react".to_owned(), "solid-js/web".to_owned()]
+        );
 
         let module_path = artifacts.rust_module.as_ref().expect("rust_module emitted");
         assert_eq!(module_path, &out_dir.join("client_assets.rs"));
@@ -2546,6 +3044,9 @@ mod tests {
         assert!(generated.contains(&format!("pub const ENTRY_SHA256: &str = \"{entry_sha}\";")));
         assert!(generated.contains("pub const CHUNKS: &[ChunkAsset]"));
         assert!(generated.contains("pub const FILES: &[(&str, &[u8])]"));
+        assert!(generated.contains("pub const EXTERNAL_IMPORTS: &[&str]"));
+        assert!(generated.contains("\"react\""));
+        assert!(generated.contains("\"solid-js/web\""));
         assert!(generated.contains("pub const MANIFEST_JSON: Option<&str>"));
 
         // Verify the generated Rust module compiles cleanly with `rustc --deny warnings`.
@@ -2557,13 +3058,14 @@ mod tests {
                  pub mod assets {{\n\
                      include!({});\n\
                  }}\n\
-                 pub fn check() -> (&'static str, &'static str, &'static str, usize, usize, bool) {{\n\
+                 pub fn check() -> (&'static str, &'static str, &'static str, usize, usize, &'static [&'static str], bool) {{\n\
                      (\n\
                          assets::ENTRY_NAME,\n\
                          assets::ENTRY_JS,\n\
                          assets::ENTRY_SHA256,\n\
                          assets::CHUNKS.len(),\n\
                          assets::FILES.len(),\n\
+                         assets::EXTERNAL_IMPORTS,\n\
                          assets::SOURCE_MAP.is_some() && assets::MANIFEST_JSON.is_some(),\n\
                      )\n\
                  }}\n",
@@ -2616,6 +3118,267 @@ mod tests {
         assert!(recorded
             .windows(2)
             .any(|w| w == ["--discover-chunks", "on"]));
+    }
+
+    #[test]
+    fn skip_build_detection_respects_env_clippy_and_rust_analyzer() {
+        let default_builder = Crate::new("../client");
+        for truthy in ["1", "true", "TRUE", "yes", "on", " 1 "] {
+            let env = SkipEnv {
+                skip_build: Some(OsString::from(truthy)),
+                ..SkipEnv::default()
+            };
+            assert!(
+                default_builder.should_skip_build(&env),
+                "expected skip for {SKIP_BUILD_ENV}={truthy}"
+            );
+        }
+        for falsy in ["0", "false", "no", "off", ""] {
+            let env = SkipEnv {
+                skip_build: Some(OsString::from(falsy)),
+                ..SkipEnv::default()
+            };
+            assert!(
+                !default_builder.should_skip_build(&env),
+                "expected build for {SKIP_BUILD_ENV}={falsy}"
+            );
+        }
+        assert!(!default_builder.should_skip_build(&SkipEnv::default()));
+
+        // Default builder does not skip on clippy or rust-analyzer unless opted in.
+        let clippy_env = SkipEnv {
+            cargo_cfg_clippy: Some(OsString::from("")),
+            ..SkipEnv::default()
+        };
+        assert!(!default_builder.should_skip_build(&clippy_env));
+
+        let ra_env = SkipEnv {
+            rustc_wrapper: Some(OsString::from("/usr/local/bin/rust-analyzer")),
+            ..SkipEnv::default()
+        };
+        assert!(!default_builder.should_skip_build(&ra_env));
+
+        // `.skip_on_clippy(true)` detects CARGO_CFG_CLIPPY and clippy-driver wrappers.
+        let clippy_builder = Crate::new("../client").skip_on_clippy(true);
+        assert!(clippy_builder.should_skip_build(&clippy_env));
+        assert!(clippy_builder.should_skip_build(&SkipEnv {
+            rustc_workspace_wrapper: Some(OsString::from("/toolchain/bin/clippy-driver")),
+            ..SkipEnv::default()
+        }));
+        assert!(!clippy_builder.should_skip_build(&ra_env));
+        assert!(clippy_builder
+            .skip_env_rerun_directives()
+            .contains(&"cargo:rerun-if-env-changed=CARGO_CFG_CLIPPY".to_owned()));
+
+        // Explicit MIRES_SKIP_BUILD=0 overrides skip_on_clippy.
+        assert!(!clippy_builder.should_skip_build(&SkipEnv {
+            skip_build: Some(OsString::from("0")),
+            cargo_cfg_clippy: Some(OsString::from("1")),
+            ..SkipEnv::default()
+        }));
+
+        // `.skip_on_rust_analyzer(true)` detects RUSTC_WRAPPER ending with rust-analyzer.
+        let ra_builder = Crate::new("../client").skip_on_rust_analyzer(true);
+        assert!(ra_builder.should_skip_build(&ra_env));
+        assert!(ra_builder.should_skip_build(&SkipEnv {
+            rustc_wrapper: Some(OsString::from(r"C:\tools\rust-analyzer.exe")),
+            ..SkipEnv::default()
+        }));
+        assert!(!ra_builder.should_skip_build(&SkipEnv {
+            rustc_wrapper: Some(OsString::from("/usr/local/bin/sccache")),
+            ..SkipEnv::default()
+        }));
+        assert!(!ra_builder.should_skip_build(&SkipEnv {
+            skip_build: Some(OsString::from("false")),
+            rustc_wrapper: Some(OsString::from("/usr/local/bin/rust-analyzer")),
+            ..SkipEnv::default()
+        }));
+    }
+
+    #[test]
+    fn skip_build_writes_stub_program_and_compilable_rust_module_without_cargo_mires() {
+        let dir = TempDir::new("crate-skip-build-stub");
+        let client_dir = dir.path().join("client");
+        fs::create_dir_all(client_dir.join("src")).unwrap();
+        fs::write(
+            client_dir.join("Cargo.toml"),
+            "[package]\nname = \"demo-client\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let out_dir = dir.path().join("out");
+        let empty_toolchain = dir.path().join("empty-toolchain");
+        fs::create_dir_all(&empty_toolchain).unwrap();
+
+        let skip_env = SkipEnv {
+            skip_build: Some(OsString::from("1")),
+            ..SkipEnv::default()
+        };
+        let artifacts = Crate::new(&client_dir)
+            .out_dir(&out_dir)
+            .toolchain_root(&empty_toolchain)
+            .emit_rust_module("client_assets.rs")
+            .build_with_env(&skip_env)
+            .unwrap();
+
+        assert_eq!(artifacts.program, out_dir.join("demo_client.mjs"));
+        assert!(artifacts.program.is_file());
+        assert_eq!(artifacts.out_dir, out_dir);
+        assert_eq!(artifacts.source_map, None);
+        assert_eq!(artifacts.dts, None);
+        assert_eq!(artifacts.runtime, None);
+        assert_eq!(artifacts.package_json, None);
+        assert!(artifacts.chunks.is_empty());
+        assert!(artifacts.external_imports.is_empty());
+        assert_eq!(artifacts.manifest_path, None);
+        assert_eq!(artifacts.manifest_json, None);
+
+        let module_path = artifacts.rust_module.as_ref().expect("stub rust_module");
+        assert_eq!(module_path, &out_dir.join("client_assets.rs"));
+        let generated = fs::read_to_string(module_path).unwrap();
+        for expected in [
+            "pub const ENTRY_NAME: &str = \"demo_client.mjs\";",
+            "pub const ENTRY_JS: &str = include_str!(",
+            "pub const ENTRY_SHA256: &str = ",
+            "pub const SOURCE_MAP: Option<&str> = None;",
+            "pub struct ChunkAsset {",
+            "pub const CHUNKS: &[ChunkAsset] = &[",
+            "pub const FILES: &[(&str, &[u8])] = &[",
+            "pub const EXTERNAL_IMPORTS: &[&str] = &[",
+            "pub const MANIFEST_JSON: Option<&str> = None;",
+        ] {
+            assert!(
+                generated.contains(expected),
+                "missing `{expected}` in stub rust_module:\n{generated}"
+            );
+        }
+
+        // Verify the stub Rust module compiles cleanly under `#![deny(warnings)]`.
+        let wrapper_rs = dir.path().join("check_stub_assets.rs");
+        fs::write(
+            &wrapper_rs,
+            format!(
+                "#![deny(warnings)]\n\
+                 pub mod assets {{\n\
+                     include!({});\n\
+                 }}\n\
+                 pub fn check() -> (\n\
+                     &'static str,\n\
+                     &'static str,\n\
+                     &'static str,\n\
+                     Option<&'static str>,\n\
+                     &'static [assets::ChunkAsset],\n\
+                     &'static [(&'static str, &'static [u8])],\n\
+                     &'static [&'static str],\n\
+                     Option<&'static str>,\n\
+                 ) {{\n\
+                     (\n\
+                         assets::ENTRY_NAME,\n\
+                         assets::ENTRY_JS,\n\
+                         assets::ENTRY_SHA256,\n\
+                         assets::SOURCE_MAP,\n\
+                         assets::CHUNKS,\n\
+                         assets::FILES,\n\
+                         assets::EXTERNAL_IMPORTS,\n\
+                         assets::MANIFEST_JSON,\n\
+                     )\n\
+                 }}\n",
+                rust_str_lit(&module_path.display().to_string()),
+            ),
+        )
+        .unwrap();
+        let rmeta = dir.path().join("libcheck_stub_assets.rmeta");
+        let rustc = env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+        let compile = Command::new(&rustc)
+            .args([
+                "--crate-type",
+                "lib",
+                "--edition",
+                "2021",
+                "--emit=metadata",
+                "-o",
+            ])
+            .arg(&rmeta)
+            .arg(&wrapper_rs)
+            .output()
+            .expect("invoke rustc to check stub module");
+        assert!(
+            compile.status.success(),
+            "stub Rust module failed to compile:\n{}\n---\n{generated}",
+            String::from_utf8_lossy(&compile.stderr),
+        );
+
+        // Verify skip_on_clippy and skip_on_rust_analyzer also produce stubs without cargo-mires.
+        let clippy_out = dir.path().join("out-clippy");
+        let clippy_artifacts = Crate::new(&client_dir)
+            .skip_on_clippy(true)
+            .out_dir(&clippy_out)
+            .toolchain_root(&empty_toolchain)
+            .build_with_env(&SkipEnv {
+                cargo_cfg_clippy: Some(OsString::from("")),
+                ..SkipEnv::default()
+            })
+            .unwrap();
+        assert!(clippy_artifacts.program.is_file());
+
+        let ra_out = dir.path().join("out-ra");
+        let ra_artifacts = Crate::new(&client_dir)
+            .skip_on_rust_analyzer(true)
+            .format(ModuleFormat::Script)
+            .out_dir(&ra_out)
+            .toolchain_root(&empty_toolchain)
+            .build_with_env(&SkipEnv {
+                rustc_wrapper: Some(OsString::from("/opt/bin/rust-analyzer")),
+                ..SkipEnv::default()
+            })
+            .unwrap();
+        assert_eq!(ra_artifacts.program, ra_out.join("demo_client.js"));
+        assert!(ra_artifacts.program.is_file());
+    }
+
+    #[test]
+    fn external_imports_parses_json_and_renders_into_rust_module() {
+        let dir = TempDir::new("external-imports");
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let program = out_dir.join("app.mjs");
+        fs::write(&program, "import 'react';\nexport function run() {}\n").unwrap();
+
+        // Older cargo-mires JSON without `external_imports` stays backward-compatible.
+        let legacy_json = serde_json::json!({
+            "schema": 1,
+            "out_dir": out_dir,
+            "program": program,
+        });
+        let legacy_parsed = parse_cargo_mires_json(&legacy_json.to_string()).unwrap();
+        let legacy_artifacts = build_artifacts_from_json(legacy_parsed).unwrap();
+        assert!(legacy_artifacts.external_imports.is_empty());
+
+        // JSON with `external_imports` surfaces them on CrateArtifacts and in EXTERNAL_IMPORTS.
+        let modern_json = serde_json::json!({
+            "schema": 1,
+            "out_dir": out_dir,
+            "program": program,
+            "external_imports": ["react", "solid-js/web", "@scope/ui"],
+        });
+        let parsed = parse_cargo_mires_json(&modern_json.to_string()).unwrap();
+        assert_eq!(
+            parsed.external_imports,
+            vec!["react", "solid-js/web", "@scope/ui"]
+        );
+        let artifacts = build_artifacts_from_json(parsed).unwrap();
+        assert_eq!(
+            artifacts.external_imports,
+            vec!["react", "solid-js/web", "@scope/ui"]
+        );
+
+        let module_path = write_rust_module(&artifacts, "assets.rs").unwrap();
+        let generated = fs::read_to_string(&module_path).unwrap();
+        assert!(
+            generated.contains(
+                "pub const EXTERNAL_IMPORTS: &[&str] = &[\n    \"react\",\n    \"solid-js/web\",\n    \"@scope/ui\",\n];"
+            ),
+            "unexpected EXTERNAL_IMPORTS rendering:\n{generated}"
+        );
     }
 
     #[test]

@@ -70,6 +70,7 @@ struct PublishedArtifacts {
     manifest_path: Option<PathBuf>,
     manifest: Option<serde_json::Value>,
     chunks: Vec<JsonChunkInfo>,
+    external_imports: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -88,6 +89,7 @@ struct BuildJsonOutput {
     manifest_path: Option<PathBuf>,
     manifest: Option<serde_json::Value>,
     chunks: Vec<JsonChunkInfo>,
+    external_imports: Vec<String>,
     dep_files: Vec<PathBuf>,
     elapsed_secs: f64,
 }
@@ -121,7 +123,13 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
     let elapsed_secs = started.elapsed().as_secs_f64();
 
     match ctx.config.message_format {
-        MessageFormat::Human => print_build_summary(&ctx, &published.emitted, elapsed_secs),
+        MessageFormat::Human => print_build_summary(
+            &ctx,
+            &published.emitted,
+            &published.external_imports,
+            opts.verbose,
+            elapsed_secs,
+        ),
         MessageFormat::Json => {
             let dep_files = metadata::collect_dep_files(&ctx, opts);
             let output = BuildJsonOutput {
@@ -139,6 +147,7 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
                 manifest_path: published.manifest_path,
                 manifest: published.manifest,
                 chunks: published.chunks,
+                external_imports: published.external_imports,
                 dep_files,
                 elapsed_secs,
             };
@@ -690,59 +699,18 @@ fn publish_artifacts(
         PublishedManifest::default()
     };
 
-    let mut package_json: Option<PathBuf> = None;
-    if ctx.config.npm {
-        let rel_files: Vec<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
-        let owned_chunks: Vec<(String, String, Option<String>)> = published_manifest
-            .chunks
-            .iter()
-            .filter(|chunk| chunk.role != "shared")
-            .filter_map(|chunk| {
-                let entry_file = chunk
-                    .path
-                    .strip_prefix(out_dir)
-                    .ok()
-                    .and_then(|p| p.to_str())?
-                    .replace('\\', "/");
-                let dts_file = chunk
-                    .dts
-                    .as_ref()
-                    .and_then(|p| p.strip_prefix(out_dir).ok())
-                    .and_then(|p| p.to_str())
-                    .map(|s| s.replace('\\', "/"));
-                Some((chunk.name.clone(), entry_file, dts_file))
-            })
-            .collect();
-        let npm_chunks: Vec<NpmChunkExport<'_>> = owned_chunks
-            .iter()
-            .map(|(name, entry_file, dts_file)| NpmChunkExport {
-                name: name.as_str(),
-                entry_file: entry_file.as_str(),
-                dts_file: dts_file.as_deref(),
-            })
-            .collect();
-        let pkg_path = npm::write_package_json(
+    let package_json = if ctx.config.npm {
+        Some(publish_npm_package_json(
+            ctx,
             out_dir,
-            &NpmPackageInput {
-                name: &ctx.package.name,
-                version: &ctx.package.version,
-                description: ctx.package.description.as_deref(),
-                license: ctx.package.license.as_deref(),
-                format: ctx.config.format,
-                entry_file: &out_js_name,
-                dts_file: emitted_dts_name.as_deref(),
-                chunks: &npm_chunks,
-                files: &rel_files,
-            },
-        )?;
-        let pkg_bytes = fs::metadata(&pkg_path).map(|m| m.len()).unwrap_or(0);
-        emitted.push(EmittedFile {
-            path: pkg_path.clone(),
-            relative_name: "package.json".to_owned(),
-            bytes: pkg_bytes,
-        });
-        package_json = Some(pkg_path);
-    }
+            &out_js_name,
+            emitted_dts_name.as_deref(),
+            &published_manifest.chunks,
+            &mut emitted,
+        )?)
+    } else {
+        None
+    };
 
     Ok(PublishedArtifacts {
         emitted,
@@ -754,7 +722,68 @@ fn publish_artifacts(
         manifest_path: published_manifest.manifest_path,
         manifest: published_manifest.manifest,
         chunks: published_manifest.chunks,
+        external_imports: published_manifest.external_imports,
     })
+}
+
+fn publish_npm_package_json(
+    ctx: &PackageContext,
+    out_dir: &Path,
+    out_js_name: &str,
+    emitted_dts_name: Option<&str>,
+    chunks: &[JsonChunkInfo],
+    emitted: &mut Vec<EmittedFile>,
+) -> Result<PathBuf> {
+    let rel_files: Vec<String> = emitted.iter().map(|f| f.relative_name.clone()).collect();
+    let owned_chunks: Vec<(String, String, Option<String>)> = chunks
+        .iter()
+        .filter(|chunk| chunk.role != "shared")
+        .filter_map(|chunk| {
+            let entry_file = chunk
+                .path
+                .strip_prefix(out_dir)
+                .ok()
+                .and_then(|p| p.to_str())?
+                .replace('\\', "/");
+            let dts_file = chunk
+                .dts
+                .as_ref()
+                .and_then(|p| p.strip_prefix(out_dir).ok())
+                .and_then(|p| p.to_str())
+                .map(|s| s.replace('\\', "/"));
+            Some((chunk.name.clone(), entry_file, dts_file))
+        })
+        .collect();
+    let npm_chunks: Vec<NpmChunkExport<'_>> = owned_chunks
+        .iter()
+        .map(|(name, entry_file, dts_file)| NpmChunkExport {
+            name: name.as_str(),
+            entry_file: entry_file.as_str(),
+            dts_file: dts_file.as_deref(),
+        })
+        .collect();
+    let pkg_path = npm::write_package_json(
+        out_dir,
+        &NpmPackageInput {
+            name: &ctx.package.name,
+            version: &ctx.package.version,
+            description: ctx.package.description.as_deref(),
+            license: ctx.package.license.as_deref(),
+            format: ctx.config.format,
+            entry_file: out_js_name,
+            dts_file: emitted_dts_name,
+            chunks: &npm_chunks,
+            files: &rel_files,
+            npm_config: Some(&ctx.config.npm_config),
+        },
+    )?;
+    let pkg_bytes = fs::metadata(&pkg_path).map(|m| m.len()).unwrap_or(0);
+    emitted.push(EmittedFile {
+        path: pkg_path.clone(),
+        relative_name: "package.json".to_owned(),
+        bytes: pkg_bytes,
+    });
+    Ok(pkg_path)
 }
 
 fn publish_external_runtime_shim(
@@ -990,6 +1019,30 @@ struct PublishedManifest {
     manifest_path: Option<PathBuf>,
     manifest: Option<serde_json::Value>,
     chunks: Vec<JsonChunkInfo>,
+    external_imports: Vec<String>,
+}
+
+/// Extract unique external bare/non-local import specifiers from a linker `.artifacts.json`
+/// manifest, sorted and deduplicated.
+///
+/// Inspects every artifact's `imports` map and collects specifiers whose mapped target is
+/// `null`, excluding local `./` chunk and runtime imports.
+pub fn extract_external_imports(manifest: &serde_json::Value) -> Vec<String> {
+    let Some(artifacts) = manifest.get("artifacts").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut external = BTreeSet::new();
+    for artifact in artifacts.values() {
+        let Some(imports) = artifact.get("imports").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (specifier, target) in imports {
+            if target.is_null() && !specifier.is_empty() && !specifier.starts_with("./") {
+                external.insert(specifier.clone());
+            }
+        }
+    }
+    external.into_iter().collect()
 }
 
 fn publish_manifest_and_chunks(
@@ -1008,6 +1061,7 @@ fn publish_manifest_and_chunks(
             manifest_src.display()
         ))
     })?;
+    let external_imports = extract_external_imports(&parsed);
 
     let out_manifest_name = format!("{stem}.artifacts.json");
     let out_manifest_path = out_dir.join(&out_manifest_name);
@@ -1030,6 +1084,7 @@ fn publish_manifest_and_chunks(
             manifest_path: Some(out_manifest_path),
             manifest: Some(parsed),
             chunks: Vec::new(),
+            external_imports,
         });
     };
 
@@ -1068,6 +1123,7 @@ fn publish_manifest_and_chunks(
         manifest_path: Some(out_manifest_path),
         manifest: Some(parsed),
         chunks,
+        external_imports,
     })
 }
 
@@ -1262,7 +1318,13 @@ fn temp_record_path(package_name: &str) -> PathBuf {
     ))
 }
 
-fn print_build_summary(ctx: &PackageContext, emitted: &[EmittedFile], elapsed_secs: f64) {
+fn print_build_summary(
+    ctx: &PackageContext,
+    emitted: &[EmittedFile],
+    external_imports: &[String],
+    verbose: bool,
+    elapsed_secs: f64,
+) {
     println!(
         "Built `{}` ({}, {} runtime, profile={}) in {elapsed_secs:.2}s:",
         ctx.package.name, ctx.config.format, ctx.config.runtime, ctx.config.profile
@@ -1275,6 +1337,9 @@ fn print_build_summary(ctx: &PackageContext, emitted: &[EmittedFile], elapsed_se
     for file in emitted {
         let display = file.path.display().to_string();
         println!("  {display:<max_width$}  {:>9}", format_size(file.bytes));
+    }
+    if verbose && !external_imports.is_empty() {
+        println!("External imports: {}", external_imports.join(", "));
     }
 }
 
@@ -1422,6 +1487,7 @@ export function add(a, b) { return a + b; }
                 dts: true,
                 source_map: true,
                 npm: false,
+                npm_config: metadata::ResolvedNpmConfig::default(),
                 panic: PanicMode::Unwind,
                 out_dir,
                 shim_module: "./shim.mjs".to_owned(),
@@ -1780,5 +1846,185 @@ export function add(a, b) { return a + b; }
             base,
             compute_build_fp(&tc, PanicMode::Unwind, &emit, &["custom_cfg".to_owned()])
         );
+    }
+
+    #[test]
+    fn extracts_sorted_deduplicated_external_imports_from_artifact_manifest() {
+        let manifest = serde_json::json!({
+            "schema": 2,
+            "artifacts": {
+                "demo.mjs": {
+                    "kind": "program",
+                    "imports": {
+                        "./shim.mjs": null,
+                        "./shared.mjs": "shared.mjs",
+                        "react": null,
+                        "node:crypto": null,
+                        "@scope/ui/button": null
+                    }
+                },
+                "counter.mjs": {
+                    "kind": "program",
+                    "imports": {
+                        "./shim.mjs": "shim.mjs",
+                        "./shared.mjs": "shared.mjs",
+                        "react": null,
+                        "chart.js": null,
+                        "topcoat-dom": null
+                    }
+                },
+                "demo.mjs.map": {
+                    "kind": "source-map",
+                    "imports": {}
+                },
+                "demo.d.mts": {
+                    "kind": "declarations"
+                }
+            }
+        });
+
+        assert_eq!(
+            extract_external_imports(&manifest),
+            vec![
+                "@scope/ui/button".to_owned(),
+                "chart.js".to_owned(),
+                "node:crypto".to_owned(),
+                "react".to_owned(),
+                "topcoat-dom".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_external_imports_returns_empty_without_external_entries() {
+        assert!(extract_external_imports(&serde_json::json!({})).is_empty());
+        let local_only = serde_json::json!({
+            "artifacts": {
+                "app.mjs": {
+                    "imports": {
+                        "./shim.mjs": null,
+                        "./chunk.mjs": "chunk.mjs"
+                    }
+                }
+            }
+        });
+        assert!(extract_external_imports(&local_only).is_empty());
+    }
+
+    #[test]
+    fn publishes_rich_npm_package_json_and_external_imports() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "cargo-mires-publish-npm-{}-{nanos}",
+            std::process::id()
+        ));
+        let deps = root.join("deps");
+        let out_dir = root.join("dist");
+        fs::create_dir_all(&deps).unwrap();
+
+        let primary_js = b"import 'chart.js'; export function main() {}\n";
+        let raw_artifact = deps.join("demo-5678");
+        let uplifted = root.join("demo.wasm");
+        fs::write(&raw_artifact, primary_js).unwrap();
+        fs::write(&uplifted, primary_js).unwrap();
+
+        let manifest_json = serde_json::json!({
+            "schema": 2,
+            "entries": {
+                "demo": { "role": "main", "program": "demo-5678", "roots": {} }
+            },
+            "artifacts": {
+                "demo-5678": {
+                    "kind": "program",
+                    "bytes": primary_js.len(),
+                    "sha256": "0".repeat(64),
+                    "imports": {
+                        "./shim.mjs": null,
+                        "chart.js": null,
+                        "@org/runtime": null
+                    }
+                }
+            }
+        });
+        fs::write(
+            deps.join("demo-5678.artifacts.json"),
+            serde_json::to_vec_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut ctx = sample_context(out_dir);
+        ctx.config.source_map = false;
+        ctx.config.dts = false;
+        ctx.config.npm = true;
+        ctx.config.npm_config = metadata::ResolvedNpmConfig {
+            name: Some("@org/demo".to_owned()),
+            dependencies: std::collections::BTreeMap::from([(
+                "chart.js".to_owned(),
+                "^4.4.0".to_owned(),
+            )]),
+            peer_dependencies: std::collections::BTreeMap::from([(
+                "@org/runtime".to_owned(),
+                "^1.0.0".to_owned(),
+            )]),
+            side_effects: Some(false),
+            keywords: vec!["mires".to_owned()],
+            repository: Some("https://github.com/org/demo".to_owned()),
+        };
+
+        let toolchain = sample_toolchain("dylib-1", "jsc-link-1");
+        let published =
+            publish_artifacts(&ctx, &toolchain, &uplifted, Some(&raw_artifact)).unwrap();
+
+        assert_eq!(
+            published.external_imports,
+            vec!["@org/runtime".to_owned(), "chart.js".to_owned()]
+        );
+
+        let pkg_path = published.package_json.as_ref().unwrap();
+        let pkg: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(pkg_path).unwrap()).unwrap();
+        assert_eq!(pkg["name"], "@org/demo");
+        assert_eq!(pkg["sideEffects"], false);
+        assert_eq!(pkg["keywords"], serde_json::json!(["mires"]));
+        assert_eq!(pkg["repository"], "https://github.com/org/demo");
+        assert_eq!(
+            pkg["dependencies"],
+            serde_json::json!({ "chart.js": "^4.4.0" })
+        );
+        assert_eq!(
+            pkg["peerDependencies"],
+            serde_json::json!({ "@org/runtime": "^1.0.0" })
+        );
+
+        let json_output = BuildJsonOutput {
+            schema: 1,
+            package: ctx.package.name,
+            profile: ctx.config.profile.as_str().to_owned(),
+            format: ctx.config.format.as_str().to_owned(),
+            runtime: ctx.config.runtime.as_str().to_owned(),
+            out_dir: ctx.config.out_dir,
+            program: published.program,
+            source_map: published.source_map,
+            dts: published.dts,
+            runtime_file: published.runtime_file,
+            package_json: published.package_json,
+            manifest_path: published.manifest_path,
+            manifest: published.manifest,
+            chunks: published.chunks,
+            external_imports: published.external_imports,
+            dep_files: Vec::new(),
+            elapsed_secs: 0.1,
+        };
+        let serialized: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&json_output).unwrap()).unwrap();
+        assert_eq!(
+            serialized["external_imports"],
+            serde_json::json!(["@org/runtime", "chart.js"])
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

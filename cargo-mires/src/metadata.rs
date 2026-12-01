@@ -49,6 +49,17 @@ pub struct ChunkRequest {
     pub role: Option<String>,
 }
 
+/// Resolved npm packaging metadata merged from `[package.metadata.mires.npm]`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ResolvedNpmConfig {
+    pub name: Option<String>,
+    pub dependencies: BTreeMap<String, String>,
+    pub peer_dependencies: BTreeMap<String, String>,
+    pub side_effects: Option<bool>,
+    pub keywords: Vec<String>,
+    pub repository: Option<String>,
+}
+
 /// Fully merged build configuration after applying `CLI > [package.metadata.mires] > defaults`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedConfig {
@@ -60,6 +71,7 @@ pub struct ResolvedConfig {
     pub dts: bool,
     pub source_map: bool,
     pub npm: bool,
+    pub npm_config: ResolvedNpmConfig,
     pub panic: PanicMode,
     pub out_dir: PathBuf,
     pub shim_module: String,
@@ -90,13 +102,40 @@ pub struct MiresMetadata {
     pub source_map: Option<bool>,
     pub profile: Option<String>,
     pub out_dir: Option<String>,
-    pub npm: Option<bool>,
+    pub npm: Option<NpmMetadata>,
     pub shim_module: Option<String>,
     pub panic: Option<String>,
     pub chunks: Option<ChunksMetadata>,
     pub islands: Option<Vec<String>>,
     pub shared_chunk: Option<String>,
     pub discover_chunks: Option<String>,
+}
+
+/// Flexible npm packaging specification in `[package.metadata.mires]`.
+///
+/// Accepts either a boolean (`npm = true` / `npm = false`) or a rich table
+/// (`[package.metadata.mires.npm]`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(untagged)]
+pub enum NpmMetadata {
+    Enabled(bool),
+    Table(NpmTableMetadata),
+}
+
+/// Rich npm packaging options from `[package.metadata.mires.npm]`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct NpmTableMetadata {
+    pub enabled: Option<bool>,
+    pub name: Option<String>,
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub peer_dependencies: BTreeMap<String, String>,
+    pub side_effects: Option<bool>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    pub repository: Option<String>,
 }
 
 /// Flexible chunk specification in `[package.metadata.mires]`.
@@ -440,7 +479,7 @@ pub fn merge_config(
     });
     let dts = cli.dts.or(meta.dts).unwrap_or(format == OutputFormat::Esm);
     let source_map = cli.source_map.or(meta.source_map).unwrap_or(true);
-    let npm = cli.npm.or(meta.npm).unwrap_or(false);
+    let (npm, npm_config) = resolve_npm_config(cli.npm, meta.npm.as_ref())?;
     let panic = cli.panic.or(meta_panic).unwrap_or(PanicMode::Abort);
     let discover_chunks = cli
         .discover_chunks
@@ -496,6 +535,7 @@ pub fn merge_config(
         dts,
         source_map,
         npm,
+        npm_config,
         panic,
         out_dir,
         shim_module,
@@ -505,6 +545,39 @@ pub fn merge_config(
         cfgs: cli.cfgs.clone(),
         message_format: cli.message_format.unwrap_or(MessageFormat::Human),
     })
+}
+
+fn resolve_npm_config(
+    cli_npm: Option<bool>,
+    meta_npm: Option<&NpmMetadata>,
+) -> Result<(bool, ResolvedNpmConfig)> {
+    let (meta_enabled, config) = match meta_npm {
+        None => (None, ResolvedNpmConfig::default()),
+        Some(NpmMetadata::Enabled(enabled)) => (Some(*enabled), ResolvedNpmConfig::default()),
+        Some(NpmMetadata::Table(table)) => {
+            if let Some(name) = &table.name {
+                if name.trim().is_empty() {
+                    return Err(MiresError::Config(
+                        "invalid `[package.metadata.mires.npm].name`: value must not be empty"
+                            .to_owned(),
+                    ));
+                }
+            }
+            (
+                Some(table.enabled.unwrap_or(true)),
+                ResolvedNpmConfig {
+                    name: table.name.clone(),
+                    dependencies: table.dependencies.clone(),
+                    peer_dependencies: table.peer_dependencies.clone(),
+                    side_effects: table.side_effects,
+                    keywords: table.keywords.clone(),
+                    repository: table.repository.clone(),
+                },
+            )
+        }
+    };
+    let enabled = cli_npm.or(meta_enabled).unwrap_or(false);
+    Ok((enabled, config))
 }
 
 fn collect_chunks(cli: &BuildCliOptions, meta: &MiresMetadata) -> Result<Vec<ChunkRequest>> {
@@ -848,6 +921,7 @@ mod tests {
         assert!(cfg.dts);
         assert!(cfg.source_map);
         assert!(!cfg.npm);
+        assert_eq!(cfg.npm_config, ResolvedNpmConfig::default());
         assert_eq!(cfg.panic, PanicMode::Abort);
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/target/mires"));
         assert_eq!(cfg.shim_module, "./shim.mjs");
@@ -862,7 +936,7 @@ mod tests {
             source_map: Some(false),
             profile: Some("release-size".to_owned()),
             out_dir: Some("dist".to_owned()),
-            npm: Some(true),
+            npm: Some(NpmMetadata::Enabled(true)),
             shim_module: Some("./runtime/rt.mjs".to_owned()),
             panic: Some("unwind".to_owned()),
             chunks: None,
@@ -1104,6 +1178,197 @@ mod tests {
         assert_eq!(ctx.config.out_dir, PathBuf::from("/ws/demo-lib/dist"));
         assert_eq!(ctx.config.shim_module, "./rt.mjs");
         assert!(ctx.config.npm);
+        assert_eq!(ctx.config.npm_config, ResolvedNpmConfig::default());
+    }
+
+    #[test]
+    fn parses_npm_boolean_backward_compat() {
+        let meta_true = parse_mires_metadata(&serde_json::json!({
+            "mires": { "npm": true }
+        }))
+        .unwrap();
+        assert_eq!(meta_true.npm, Some(NpmMetadata::Enabled(true)));
+
+        let cfg_true = merge_config(
+            &BuildCliOptions::default(),
+            &meta_true,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(cfg_true.npm);
+        assert_eq!(cfg_true.npm_config, ResolvedNpmConfig::default());
+
+        let meta_false = parse_mires_metadata(&serde_json::json!({
+            "mires": { "npm": false }
+        }))
+        .unwrap();
+        assert_eq!(meta_false.npm, Some(NpmMetadata::Enabled(false)));
+
+        let cfg_false = merge_config(
+            &BuildCliOptions::default(),
+            &meta_false,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(!cfg_false.npm);
+        assert_eq!(cfg_false.npm_config, ResolvedNpmConfig::default());
+
+        let cfg_cli_enable = merge_config(
+            &BuildCliOptions {
+                npm: Some(true),
+                ..Default::default()
+            },
+            &meta_false,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(cfg_cli_enable.npm);
+    }
+
+    #[test]
+    fn parses_npm_table_metadata_with_scoped_name_and_all_fields() {
+        let meta = parse_mires_metadata(&serde_json::json!({
+            "mires": {
+                "npm": {
+                    "name": "@myorg/pkg",
+                    "dependencies": {
+                        "lodash-es": "^4.17.21"
+                    },
+                    "peer-dependencies": {
+                        "react": ">=18",
+                        "react-dom": ">=18"
+                    },
+                    "side-effects": false,
+                    "keywords": ["rust", "mires", "esm"],
+                    "repository": "https://github.com/myorg/pkg"
+                }
+            }
+        }))
+        .unwrap();
+
+        let cfg = merge_config(
+            &BuildCliOptions::default(),
+            &meta,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+
+        // Presence of `[package.metadata.mires.npm]` defaults `enabled` to `true`.
+        assert!(cfg.npm);
+        assert_eq!(cfg.npm_config.name.as_deref(), Some("@myorg/pkg"));
+        assert_eq!(
+            cfg.npm_config.dependencies,
+            BTreeMap::from([("lodash-es".to_owned(), "^4.17.21".to_owned())])
+        );
+        assert_eq!(
+            cfg.npm_config.peer_dependencies,
+            BTreeMap::from([
+                ("react".to_owned(), ">=18".to_owned()),
+                ("react-dom".to_owned(), ">=18".to_owned()),
+            ])
+        );
+        assert_eq!(cfg.npm_config.side_effects, Some(false));
+        assert_eq!(cfg.npm_config.keywords, vec!["rust", "mires", "esm"]);
+        assert_eq!(
+            cfg.npm_config.repository.as_deref(),
+            Some("https://github.com/myorg/pkg")
+        );
+
+        // CLI `--no-npm` disables emission while preserving parsed config.
+        let cfg_disabled = merge_config(
+            &BuildCliOptions {
+                npm: Some(false),
+                ..Default::default()
+            },
+            &meta,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(!cfg_disabled.npm);
+        assert_eq!(cfg_disabled.npm_config.name.as_deref(), Some("@myorg/pkg"));
+    }
+
+    #[test]
+    fn npm_table_empty_defaults_enabled_and_explicit_false_respects_cli_override() {
+        let empty_table = parse_mires_metadata(&serde_json::json!({
+            "mires": { "npm": {} }
+        }))
+        .unwrap();
+        let cfg_empty = merge_config(
+            &BuildCliOptions::default(),
+            &empty_table,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(cfg_empty.npm);
+        assert_eq!(cfg_empty.npm_config, ResolvedNpmConfig::default());
+
+        let disabled_table = parse_mires_metadata(&serde_json::json!({
+            "mires": {
+                "npm": {
+                    "enabled": false,
+                    "name": "@org/disabled"
+                }
+            }
+        }))
+        .unwrap();
+        let cfg_disabled = merge_config(
+            &BuildCliOptions::default(),
+            &disabled_table,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(!cfg_disabled.npm);
+        assert_eq!(
+            cfg_disabled.npm_config.name.as_deref(),
+            Some("@org/disabled")
+        );
+
+        let cfg_reenabled = merge_config(
+            &BuildCliOptions {
+                npm: Some(true),
+                ..Default::default()
+            },
+            &disabled_table,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert!(cfg_reenabled.npm);
+        assert_eq!(
+            cfg_reenabled.npm_config.name.as_deref(),
+            Some("@org/disabled")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_npm_metadata() {
+        assert!(parse_mires_metadata(&serde_json::json!({
+            "mires": { "npm": "yes" }
+        }))
+        .is_err());
+
+        let empty_name = MiresMetadata {
+            npm: Some(NpmMetadata::Table(NpmTableMetadata {
+                name: Some("   ".to_owned()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        assert!(merge_config(
+            &BuildCliOptions::default(),
+            &empty_name,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .is_err());
     }
 
     #[test]
