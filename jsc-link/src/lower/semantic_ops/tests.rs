@@ -1397,6 +1397,11 @@ fn universal_native_string_fmt_kernel_lowers_all_kinds_and_int_tag_result() {
         js_fmt.contains("fromCharCode") && js_fmt.contains("bstr_char"),
         "`fmt_all` should emit fast ASCII `fromCharCode` + non-ASCII `bstr_char`:\n{js_fmt}"
     );
+    assert_eq!(
+        js_fmt.matches("fmt_float_fixed").count(),
+        1,
+        "`fmt_all` must evaluate `fmt_float_fixed` exactly once (no dead Arguments array literal):\n{js_fmt}"
+    );
     // In `write_int_tag`, the unproven branch keeps `arg_debug`/`write_fmt`, while the proven
     // branch lowers inline to `out.s += ...` and returns `0` (IntTag Ok).
     assert!(
@@ -1463,6 +1468,1207 @@ assert.strictEqual(ret2, 0, 'IntTag Ok(()) must return 0 on second write');
 const expOut = 'init|λ=1.25000:A\nλ=2.71828:é\n';
 assert.strictEqual(out.s, toBstr(expOut));
 assert.strictEqual(fromBstr(out.s), expOut);
+"#,
+    );
+}
+
+#[test]
+fn mir_inlined_arguments_placeholder_aggregates_commit_and_unpoison_string() {
+    use crate::analysis::heap::HeapPlan;
+    use crate::item::{LinkItem, Linkage as ItemLinkage};
+    use crate::jir::origin::{CallerLocation, OriginId};
+    use crate::jir::repr::{Carrier, Func, FuncBuilder, OpKind, Proj, RTerm, Root};
+    use crate::jir::semantic::{
+        AbiSignature, Body, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, ConstTree,
+        DirectItemRef, ItemId, Signature, StandardOperation,
+    };
+    use crate::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
+    use crate::jir::types::{
+        FieldDescriptor, FieldKey, NominalForm, RepresentationCandidate, TypeKind,
+        VariantDescriptor,
+    };
+    use crate::lower::js::host::{ItemEntry, ItemIndex};
+    use crate::lower::{lower_func, LowerInput};
+    use crate::opts::Opts;
+    use rcgjs_object::jir::SigId;
+    use rcgjs_object::jsast;
+    use rcgjs_object::object::{BlobRef, ItemKind, Linkage};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const ORIGIN: OriginId = OriginId(0);
+
+    const UNIT: TypeId = TypeId(0);
+    const U8: TypeId = TypeId(1);
+    const U16: TypeId = TypeId(2);
+    const U32: TypeId = TypeId(3);
+    const F64: TypeId = TypeId(4);
+    const STRING: TypeId = TypeId(5);
+    const NODE: TypeId = TypeId(6);
+    const REF_NODE: TypeId = TypeId(7);
+    const REF_STRING: TypeId = TypeId(8);
+    const RAW_STRING: TypeId = TypeId(9);
+    const REF_U32: TypeId = TypeId(10);
+    const RAW_U32: TypeId = TypeId(11);
+    const REF_F64: TypeId = TypeId(12);
+    const RAW_F64: TypeId = TypeId(13);
+    const NONNULL_UNIT: TypeId = TypeId(14);
+    const NONNULL_U8: TypeId = TypeId(15);
+    const NONNULL_ARG: TypeId = TypeId(16);
+    const FN_PTR_FMT: TypeId = TypeId(17);
+    const FN_DEF_STR_DISP: TypeId = TypeId(18);
+    const FN_DEF_U32_HEX: TypeId = TypeId(19);
+    const FN_DEF_F64_DISP: TypeId = TypeId(20);
+    const FN_DEF_STR_DEBUG: TypeId = TypeId(21);
+    const PHANTOM: TypeId = TypeId(22);
+    const ARG_TYPE: TypeId = TypeId(23);
+    const ARGUMENT: TypeId = TypeId(24);
+    const ARG_ARR_1: TypeId = TypeId(25);
+    const REF_ARG_ARR_1: TypeId = TypeId(26);
+    const ARG_ARR_2: TypeId = TypeId(27);
+    const REF_ARG_ARR_2: TypeId = TypeId(28);
+    const ARGUMENTS: TypeId = TypeId(29);
+    const TPL_LABEL: TypeId = TypeId(30);
+    const TPL_MULTI: TypeId = TypeId(31);
+    const TPL_FROM_STR: TypeId = TypeId(32);
+    const USIZE: TypeId = TypeId(33);
+
+    let mut interns = Interns::new();
+    let label_str = interns.intern_str("label");
+    let ty_str = interns.intern_str("ty");
+    let value_str = interns.intern_str("value");
+    let formatter_str = interns.intern_str("formatter");
+    let lifetime_str = interns.intern_str("_lifetime");
+    let placeholder_str = interns.intern_str("Placeholder");
+    let count_str = interns.intern_str("Count");
+    let template_str = interns.intern_str("template");
+    let args_str = interns.intern_str("args");
+    let arg_struct_str = interns.intern_str("Argument");
+    let args_struct_str = interns.intern_str("Arguments");
+    let nn_str = interns.intern_str("NonNull");
+    let ptr_str = interns.intern_str("pointer");
+    let node_str = interns.intern_str("Node");
+
+    let fn_str_disp_link = interns.intern_str("fmt_str_disp");
+    let fn_u32_hex_link = interns.intern_str("fmt_u32_hex");
+    let fn_f64_disp_link = interns.intern_str("fmt_f64_disp");
+    let fn_str_debug_link = interns.intern_str("fmt_str_debug");
+
+    // Templates:
+    // 1) "v:{}" -> b"\x02v:\xc0\0"
+    let tpl_label = b"\x02v:\xc0\0";
+    // 2) "{:#06x}:{:.2}" -> header 0xC3 (flags+width), flags=DEFAULT|ALIGN_UNKNOWN|ALTERNATE|ZERO_PAD|WIDTH, w=6, ":", header 0xC5 (flags+prec), flags=DEFAULT|ALIGN_UNKNOWN|PREC, p=2, 0
+    let mut tpl_multi: Vec<u8> = Vec::new();
+    tpl_multi.push(0xc3);
+    tpl_multi.extend_from_slice(
+        &(0x20u32 | (3 << 29) | (1 << 23) | (1 << 24) | (1 << 27)).to_le_bytes(),
+    );
+    tpl_multi.extend_from_slice(&6u16.to_le_bytes());
+    tpl_multi.push(1);
+    tpl_multi.push(b':');
+    tpl_multi.push(0xc5);
+    tpl_multi.extend_from_slice(&(0x20u32 | (3 << 29) | (1 << 28)).to_le_bytes());
+    tpl_multi.extend_from_slice(&2u16.to_le_bytes());
+    tpl_multi.push(0);
+
+    let mut types = TypeTable::new();
+    types.insert(descriptor(UNIT, TypeKind::Tuple(vec![]), 0));
+    types.insert(int(U8, false, 8));
+    types.insert(int(U16, false, 16));
+    types.insert(int(U32, false, 32));
+    types.insert(int(USIZE, false, 32));
+    types.insert(descriptor(F64, TypeKind::Float { bits: 64 }, 8));
+    let mut str_desc = descriptor(
+        STRING,
+        TypeKind::Adt {
+            def: def_id(10),
+            args: vec![],
+            form: NominalForm::Struct,
+            variants: vec![],
+            niche: None,
+        },
+        12,
+    );
+    str_desc.meta.candidate = RepresentationCandidate::String;
+    str_desc.js.is_indirect = true;
+    types.insert(str_desc);
+
+    let mut node_desc = descriptor(
+        NODE,
+        TypeKind::Adt {
+            def: def_id(11),
+            args: vec![],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: node_str,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(label_str),
+                    ty: STRING,
+                    offset: 0,
+                }],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: vec![],
+            }],
+            niche: None,
+        },
+        12,
+    );
+    node_desc.js.is_indirect = true;
+    types.insert(node_desc);
+
+    let ins_ref = |types: &mut TypeTable, id: TypeId, pointee: TypeId| {
+        types.insert(reference(id, pointee, false));
+    };
+    let ins_raw = |types: &mut TypeTable, id: TypeId, pointee: TypeId| {
+        types.insert(descriptor(
+            id,
+            TypeKind::RawPointer {
+                pointee,
+                mutable: false,
+            },
+            4,
+        ));
+    };
+    ins_ref(&mut types, REF_NODE, NODE);
+    ins_ref(&mut types, REF_STRING, STRING);
+    ins_raw(&mut types, RAW_STRING, STRING);
+    ins_ref(&mut types, REF_U32, U32);
+    ins_raw(&mut types, RAW_U32, U32);
+    ins_ref(&mut types, REF_F64, F64);
+    ins_raw(&mut types, RAW_F64, F64);
+
+    let mut ins_nn = |id: TypeId, def_n: u64, ptr_ty: TypeId| {
+        let d = descriptor(
+            id,
+            TypeKind::Adt {
+                def: def_id(def_n),
+                args: vec![ptr_ty],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: nn_str,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(ptr_str),
+                        ty: ptr_ty,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            4,
+        );
+        types.insert(d);
+    };
+    ins_nn(NONNULL_UNIT, 12, RAW_STRING);
+    ins_nn(NONNULL_U8, 13, RAW_U32);
+    ins_nn(NONNULL_ARG, 14, RAW_U32);
+
+    types.insert(descriptor(FN_PTR_FMT, TypeKind::FnPtr { sig: SigId(0) }, 4));
+    let mut ins_fndef = |id: TypeId, def_n: u64, link_name| {
+        types.insert(descriptor(
+            id,
+            TypeKind::FnDef {
+                def: def_id(def_n),
+                sig: SigId(0),
+                instance: Some(DirectItemRef {
+                    item: ItemId {
+                        definition: def_id(def_n),
+                        instantiation: 0,
+                    },
+                    link_name,
+                }),
+            },
+            0,
+        ));
+    };
+    ins_fndef(FN_DEF_STR_DISP, 201, fn_str_disp_link);
+    ins_fndef(FN_DEF_U32_HEX, 202, fn_u32_hex_link);
+    ins_fndef(FN_DEF_F64_DISP, 203, fn_f64_disp_link);
+    ins_fndef(FN_DEF_STR_DEBUG, 204, fn_str_debug_link);
+
+    types.insert(descriptor(
+        PHANTOM,
+        TypeKind::Adt {
+            def: def_id(15),
+            args: vec![],
+            form: NominalForm::Struct,
+            variants: vec![],
+            niche: None,
+        },
+        0,
+    ));
+    let mut arg_type_desc = descriptor(
+        ARG_TYPE,
+        TypeKind::Adt {
+            def: def_id(16),
+            args: vec![],
+            form: NominalForm::Enum,
+            variants: vec![
+                VariantDescriptor {
+                    name: placeholder_str,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(value_str),
+                            ty: NONNULL_UNIT,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(formatter_str),
+                            ty: FN_PTR_FMT,
+                            offset: 4,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(lifetime_str),
+                            ty: PHANTOM,
+                            offset: 8,
+                        },
+                    ],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                },
+                VariantDescriptor {
+                    name: count_str,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U16,
+                        offset: 0,
+                    }],
+                    logical_discr: 1,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                },
+            ],
+            niche: None,
+        },
+        8,
+    );
+    arg_type_desc.js.is_indirect = true;
+    types.insert(arg_type_desc);
+
+    let mut arg_desc = descriptor(
+        ARGUMENT,
+        TypeKind::Adt {
+            def: def_id(17),
+            args: vec![],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: arg_struct_str,
+                fields: vec![FieldDescriptor {
+                    key: FieldKey::Name(ty_str),
+                    ty: ARG_TYPE,
+                    offset: 0,
+                }],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: vec![],
+            }],
+            niche: None,
+        },
+        8,
+    );
+    arg_desc.js.is_indirect = true;
+    types.insert(arg_desc);
+
+    let mut arr1_desc = descriptor(
+        ARG_ARR_1,
+        TypeKind::Array {
+            element: ARGUMENT,
+            length: 1,
+        },
+        8,
+    );
+    arr1_desc.js.is_indirect = true;
+    types.insert(arr1_desc);
+    ins_ref(&mut types, REF_ARG_ARR_1, ARG_ARR_1);
+
+    let mut arr2_desc = descriptor(
+        ARG_ARR_2,
+        TypeKind::Array {
+            element: ARGUMENT,
+            length: 2,
+        },
+        16,
+    );
+    arr2_desc.js.is_indirect = true;
+    types.insert(arr2_desc);
+    ins_ref(&mut types, REF_ARG_ARR_2, ARG_ARR_2);
+
+    let mut args_desc = descriptor(
+        ARGUMENTS,
+        TypeKind::Adt {
+            def: def_id(18),
+            args: vec![],
+            form: NominalForm::Struct,
+            variants: vec![VariantDescriptor {
+                name: args_struct_str,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(template_str),
+                        ty: NONNULL_U8,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(args_str),
+                        ty: NONNULL_ARG,
+                        offset: 4,
+                    },
+                ],
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: vec![],
+            }],
+            niche: None,
+        },
+        8,
+    );
+    args_desc.js.is_indirect = true;
+    types.insert(args_desc);
+
+    let ins_tpl = |types: &mut TypeTable, id: TypeId, len: usize| {
+        let mut d = descriptor(
+            id,
+            TypeKind::Array {
+                element: U8,
+                length: len as u64,
+            },
+            len as u64,
+        );
+        d.js.is_indirect = true;
+        types.insert(d);
+    };
+    ins_tpl(&mut types, TPL_LABEL, tpl_label.len());
+    ins_tpl(&mut types, TPL_MULTI, tpl_multi.len());
+    ins_tpl(&mut types, TPL_FROM_STR, 4);
+
+    let fmt_to_s_id = ItemId {
+        definition: def_id(505),
+        instantiation: 0,
+    };
+    let fmt_to_s_sym = interns.intern_str("fmt_to_string");
+    let mut items = ItemIndex::new();
+    items.insert(
+        fmt_to_s_id,
+        ItemEntry {
+            name: "fmt_to_string".to_owned(),
+            params: 1,
+            abi_known: true,
+            result: None,
+            arguments: Vec::new(),
+            caller_location: false,
+            caller_location_def: None,
+            is_core: false,
+            is_zst_closure_receiver: false,
+            standard: Some(StandardOperation::FormatArgsToString),
+        },
+    );
+    let fmt_to_s = Callee::Direct {
+        item: fmt_to_s_id,
+        link_name: fmt_to_s_sym,
+    };
+
+    let bytes_const = |bytes: &[u8]| {
+        OpKind::Const(ConstTree::Aggregate(
+            bytes
+                .iter()
+                .map(|&b| ConstTree::Scalar {
+                    bits: u128::from(b),
+                    bytes: 1,
+                })
+                .collect(),
+        ))
+    };
+
+    let build_placeholder_arg = |b: &mut FuncBuilder, ref_val, raw_ty, fn_def_ty| {
+        let e = FuncBuilder::ENTRY;
+        let raw = b.op(
+            e,
+            OpKind::RawView {
+                root: Root::Value(ref_val),
+                path: vec![Proj::Deref],
+                mutable: false,
+            },
+            raw_ty,
+            ORIGIN,
+        );
+        let nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: raw,
+                from: raw_ty,
+                to: NONNULL_UNIT,
+            },
+            NONNULL_UNIT,
+            ORIGIN,
+        );
+        let fn_unit = b.op(e, OpKind::Const(ConstTree::Unit), fn_def_ty, ORIGIN);
+        let fn_ptr = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::PointerCoercion,
+                v: fn_unit,
+                from: fn_def_ty,
+                to: FN_PTR_FMT,
+            },
+            FN_PTR_FMT,
+            ORIGIN,
+        );
+        let fn_erased = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: fn_ptr,
+                from: FN_PTR_FMT,
+                to: FN_PTR_FMT,
+            },
+            FN_PTR_FMT,
+            ORIGIN,
+        );
+        let phantom = b.op(e, OpKind::Const(ConstTree::Unit), PHANTOM, ORIGIN);
+        let ph = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARG_TYPE,
+                variant: 0,
+                active_field: None,
+                fields: vec![nn, fn_erased, phantom],
+            },
+            ARG_TYPE,
+            ORIGIN,
+        );
+        b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARGUMENT,
+                variant: 0,
+                active_field: None,
+                fields: vec![ph],
+            },
+            ARGUMENT,
+            ORIGIN,
+        )
+    };
+
+    // 1) Proven MIR-inlined `format!("v:{}", node.label)`
+    let func_label = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: def_id(600),
+                instantiation: 0,
+            },
+            sig(vec![REF_NODE], STRING),
+        );
+        let e = FuncBuilder::ENTRY;
+        let node_ref = b.param(REF_NODE, ORIGIN);
+        let label_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(node_ref),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: STRING,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_STRING,
+            ORIGIN,
+        );
+        let arg0 = build_placeholder_arg(&mut b, label_ref, RAW_STRING, FN_DEF_STR_DISP);
+        let arr = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARG_ARR_1,
+                variant: 0,
+                active_field: None,
+                fields: vec![arg0],
+            },
+            ARG_ARR_1,
+            ORIGIN,
+        );
+        let arr_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![],
+                mutable: false,
+            },
+            REF_ARG_ARR_1,
+            ORIGIN,
+        );
+        let args_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: arr_ref,
+                from: REF_ARG_ARR_1,
+                to: NONNULL_ARG,
+            },
+            NONNULL_ARG,
+            ORIGIN,
+        );
+        let tpl = b.op(e, bytes_const(tpl_label), TPL_LABEL, ORIGIN);
+        let tpl_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: tpl,
+                from: TPL_LABEL,
+                to: NONNULL_U8,
+            },
+            NONNULL_U8,
+            ORIGIN,
+        );
+        let arguments = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARGUMENTS,
+                variant: 0,
+                active_field: None,
+                fields: vec![tpl_nn, args_nn],
+            },
+            ARGUMENTS,
+            ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: fmt_to_s.clone(),
+                function: None,
+                args: vec![arguments],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            STRING,
+            ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    // 2) Proven MIR-inlined multi-arg `format!("{:#06x}:{:.2}", x, f)`
+    let func_multi = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: def_id(601),
+                instantiation: 0,
+            },
+            sig(vec![U32, F64], STRING),
+        );
+        let e = FuncBuilder::ENTRY;
+        let x = b.param(U32, ORIGIN);
+        let f = b.param(F64, ORIGIN);
+        let cx = b.cell(U32, true, ORIGIN);
+        let cf = b.cell(F64, true, ORIGIN);
+        b.effect(e, OpKind::CellAlloc(cx), ORIGIN);
+        b.effect(e, OpKind::CellStore { cell: cx, v: x }, ORIGIN);
+        b.effect(e, OpKind::CellAlloc(cf), ORIGIN);
+        b.effect(e, OpKind::CellStore { cell: cf, v: f }, ORIGIN);
+        let rx = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cx),
+                path: vec![],
+                mutable: false,
+            },
+            REF_U32,
+            ORIGIN,
+        );
+        let rf = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Cell(cf),
+                path: vec![],
+                mutable: false,
+            },
+            REF_F64,
+            ORIGIN,
+        );
+        let arg0 = build_placeholder_arg(&mut b, rx, RAW_U32, FN_DEF_U32_HEX);
+        let arg1 = build_placeholder_arg(&mut b, rf, RAW_F64, FN_DEF_F64_DISP);
+        let arr = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARG_ARR_2,
+                variant: 0,
+                active_field: None,
+                fields: vec![arg0, arg1],
+            },
+            ARG_ARR_2,
+            ORIGIN,
+        );
+        let arr_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![],
+                mutable: false,
+            },
+            REF_ARG_ARR_2,
+            ORIGIN,
+        );
+        let args_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: arr_ref,
+                from: REF_ARG_ARR_2,
+                to: NONNULL_ARG,
+            },
+            NONNULL_ARG,
+            ORIGIN,
+        );
+        let tpl = b.op(e, bytes_const(&tpl_multi), TPL_MULTI, ORIGIN);
+        let tpl_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: tpl,
+                from: TPL_MULTI,
+                to: NONNULL_U8,
+            },
+            NONNULL_U8,
+            ORIGIN,
+        );
+        let arguments = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARGUMENTS,
+                variant: 0,
+                active_field: None,
+                fields: vec![tpl_nn, args_nn],
+            },
+            ARGUMENTS,
+            ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: fmt_to_s.clone(),
+                function: None,
+                args: vec![arguments],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            STRING,
+            ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    // 3) Negative cases: Debug formatter, ArgumentType::Count, and Arguments::from_str scalar args
+    let func_debug = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: def_id(602),
+                instantiation: 0,
+            },
+            sig(vec![REF_STRING], STRING),
+        );
+        let e = FuncBuilder::ENTRY;
+        let sref = b.param(REF_STRING, ORIGIN);
+        let arg0 = build_placeholder_arg(&mut b, sref, RAW_STRING, FN_DEF_STR_DEBUG);
+        let arr = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARG_ARR_1,
+                variant: 0,
+                active_field: None,
+                fields: vec![arg0],
+            },
+            ARG_ARR_1,
+            ORIGIN,
+        );
+        let arr_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![],
+                mutable: false,
+            },
+            REF_ARG_ARR_1,
+            ORIGIN,
+        );
+        let args_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: arr_ref,
+                from: REF_ARG_ARR_1,
+                to: NONNULL_ARG,
+            },
+            NONNULL_ARG,
+            ORIGIN,
+        );
+        let tpl = b.op(e, bytes_const(tpl_label), TPL_LABEL, ORIGIN);
+        let tpl_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: tpl,
+                from: TPL_LABEL,
+                to: NONNULL_U8,
+            },
+            NONNULL_U8,
+            ORIGIN,
+        );
+        let arguments = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARGUMENTS,
+                variant: 0,
+                active_field: None,
+                fields: vec![tpl_nn, args_nn],
+            },
+            ARGUMENTS,
+            ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: fmt_to_s.clone(),
+                function: None,
+                args: vec![arguments],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            STRING,
+            ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let func_count = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: def_id(603),
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![],
+                result: STRING,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        let c16 = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 2 }),
+            U16,
+            ORIGIN,
+        );
+        let cnt = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARG_TYPE,
+                variant: 1,
+                active_field: None,
+                fields: vec![c16],
+            },
+            ARG_TYPE,
+            ORIGIN,
+        );
+        let arg0 = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARGUMENT,
+                variant: 0,
+                active_field: None,
+                fields: vec![cnt],
+            },
+            ARGUMENT,
+            ORIGIN,
+        );
+        let arr = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARG_ARR_1,
+                variant: 0,
+                active_field: None,
+                fields: vec![arg0],
+            },
+            ARG_ARR_1,
+            ORIGIN,
+        );
+        let arr_ref = b.op(
+            e,
+            OpKind::BorrowView {
+                root: Root::Value(arr),
+                path: vec![],
+                mutable: false,
+            },
+            REF_ARG_ARR_1,
+            ORIGIN,
+        );
+        let args_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: arr_ref,
+                from: REF_ARG_ARR_1,
+                to: NONNULL_ARG,
+            },
+            NONNULL_ARG,
+            ORIGIN,
+        );
+        let tpl = b.op(e, bytes_const(tpl_label), TPL_LABEL, ORIGIN);
+        let tpl_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: tpl,
+                from: TPL_LABEL,
+                to: NONNULL_U8,
+            },
+            NONNULL_U8,
+            ORIGIN,
+        );
+        let arguments = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARGUMENTS,
+                variant: 0,
+                active_field: None,
+                fields: vec![tpl_nn, args_nn],
+            },
+            ARGUMENTS,
+            ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: fmt_to_s.clone(),
+                function: None,
+                args: vec![arguments],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            STRING,
+            ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    let func_from_str = {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: def_id(604),
+                instantiation: 0,
+            },
+            Signature {
+                arguments: vec![],
+                result: STRING,
+                abi: AbiSignature::default(),
+            },
+        );
+        let e = FuncBuilder::ENTRY;
+        // `Arguments::from_str("hi")` packs `(len << 1) | 1` as a scalar in `args`.
+        let scalar_len = b.op(
+            e,
+            OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+            USIZE,
+            ORIGIN,
+        );
+        let args_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: scalar_len,
+                from: USIZE,
+                to: NONNULL_ARG,
+            },
+            NONNULL_ARG,
+            ORIGIN,
+        );
+        let tpl = b.op(e, bytes_const(b"\x02hi\0"), TPL_FROM_STR, ORIGIN);
+        let tpl_nn = b.op(
+            e,
+            OpKind::Cast {
+                kind: CastKind::Transmute,
+                v: tpl,
+                from: TPL_FROM_STR,
+                to: NONNULL_U8,
+            },
+            NONNULL_U8,
+            ORIGIN,
+        );
+        let arguments = b.op(
+            e,
+            OpKind::Aggregate {
+                ty: ARGUMENTS,
+                variant: 0,
+                active_field: None,
+                fields: vec![tpl_nn, args_nn],
+            },
+            ARGUMENTS,
+            ORIGIN,
+        );
+        let out = b.op(
+            e,
+            OpKind::Call {
+                callee: fmt_to_s,
+                function: None,
+                args: vec![arguments],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            STRING,
+            ORIGIN,
+        );
+        b.terminate(e, RTerm::Return(Some(out)));
+        b.finish()
+    };
+
+    interns.types = types;
+    let make_link_item = |name: &str, debug_path: &str, func: Option<&Func>| {
+        let mut item = LinkItem {
+            name: JsName::new(name.to_owned()),
+            kind: ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: ItemLinkage::internal(),
+            debug_path: debug_path.to_owned(),
+            crate_name: "app".to_owned(),
+            order: None,
+            map: Default::default(),
+            dts: None,
+            optimization: Default::default(),
+            allocator_provider: Default::default(),
+            jir: Default::default(),
+        };
+        item.jir.use_interns(interns.clone());
+        if let Some(func) = func {
+            item.jir.body = Some(Body {
+                item: func.item,
+                kind: BodyKind::Function {
+                    locals: rcgjs_object::index_vec::IndexVec::new(),
+                    blocks: rcgjs_object::index_vec::IndexVec::new(),
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            });
+            item.jir.summary = Some(ItemSummary {
+                key: SemanticKey {
+                    link_name: name.to_owned(),
+                    item: Some(func.item),
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: Availability::Available,
+                deps: Vec::new(),
+                abi: None,
+                physical: None,
+                kind: ItemKind::Fn,
+                linkage: Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: ItemClass::default(),
+            });
+        }
+        item
+    };
+
+    let n_label = JsName::new("fmt_label".to_owned());
+    let n_multi = JsName::new("fmt_multi".to_owned());
+    let n_debug = JsName::new("fmt_debug".to_owned());
+    let n_count = JsName::new("fmt_count".to_owned());
+    let n_from_str = JsName::new("fmt_from_str".to_owned());
+
+    let mut link_table = BTreeMap::new();
+    link_table.insert(
+        JsName::new("fmt_str_disp".to_owned()),
+        make_link_item(
+            "fmt_str_disp",
+            "<alloc::string::String as core::fmt::Display>::fmt",
+            None,
+        ),
+    );
+    link_table.insert(
+        JsName::new("fmt_u32_hex".to_owned()),
+        make_link_item("fmt_u32_hex", "<u32 as core::fmt::LowerHex>::fmt", None),
+    );
+    link_table.insert(
+        JsName::new("fmt_f64_disp".to_owned()),
+        make_link_item("fmt_f64_disp", "<f64 as core::fmt::Display>::fmt", None),
+    );
+    link_table.insert(
+        JsName::new("fmt_str_debug".to_owned()),
+        make_link_item(
+            "fmt_str_debug",
+            "<alloc::string::String as core::fmt::Debug>::fmt",
+            None,
+        ),
+    );
+    link_table.insert(
+        n_label.clone(),
+        make_link_item("fmt_label", "app::fmt_label", Some(&func_label)),
+    );
+    link_table.insert(
+        n_multi.clone(),
+        make_link_item("fmt_multi", "app::fmt_multi", Some(&func_multi)),
+    );
+    link_table.insert(
+        n_debug.clone(),
+        make_link_item("fmt_debug", "app::fmt_debug", Some(&func_debug)),
+    );
+    link_table.insert(
+        n_count.clone(),
+        make_link_item("fmt_count", "app::fmt_count", Some(&func_count)),
+    );
+    link_table.insert(
+        n_from_str.clone(),
+        make_link_item("fmt_from_str", "app::fmt_from_str", Some(&func_from_str)),
+    );
+
+    let mut funcs = BTreeMap::from([
+        (n_label.clone(), Ok(func_label)),
+        (n_multi.clone(), Ok(func_multi)),
+        (n_debug.clone(), Ok(func_debug)),
+        (n_count.clone(), Ok(func_count)),
+        (n_from_str.clone(), Ok(func_from_str)),
+    ]);
+    let live: BTreeSet<JsName> = [
+        n_label.clone(),
+        n_multi.clone(),
+        n_debug.clone(),
+        n_count.clone(),
+        n_from_str.clone(),
+    ]
+    .into_iter()
+    .collect();
+    let skip = BTreeSet::new();
+
+    for (name, res) in &funcs {
+        let f = res.as_ref().unwrap();
+        f.verify(&link_table[name].jir.interns().unwrap().types)
+            .unwrap_or_else(|e| panic!("pre-func `{name}` invalid: {e}"));
+    }
+    let touched = crate::lower::semantic_ops::fmt_kernel::commit_universal_native_string_sites(
+        &link_table,
+        &mut funcs,
+        &live,
+        &skip,
+        &items,
+    );
+    assert_eq!(
+        touched,
+        [n_label.clone(), n_multi.clone()].into_iter().collect(),
+        "only Display/LowerHex Placeholder sites should commit; Debug/Count/from_str must decline"
+    );
+
+    // Dead `RawView`, `Transmute`, `Placeholder`, and `[Argument; N]` array aggregates must be
+    // eliminated from committed functions so `String` is NOT poisoned into `heap.boxed_defs`.
+    for committed in [&n_label, &n_multi] {
+        let f = funcs[committed].as_ref().unwrap();
+        for block in &f.blocks {
+            for op in block.all_ops() {
+                assert!(
+                    !matches!(
+                        op.kind,
+                        OpKind::RawView { .. } | OpKind::Aggregate { .. } | OpKind::Cast { .. }
+                    ),
+                    "`{committed}` should have zero dead RawView/Aggregate/Cast spine ops left: {op:?}"
+                );
+            }
+        }
+    }
+    for declined in [&n_debug, &n_count, &n_from_str] {
+        let f = funcs[declined].as_ref().unwrap();
+        assert!(
+            f.values.iter().all(|v| v.carrier == Carrier::Baseline),
+            "declined `{declined}` must stay Baseline"
+        );
+    }
+
+    let heap = HeapPlan {
+        native_string_enabled: true,
+        ..HeapPlan::default()
+    };
+    let opts = Opts::default();
+    let lower_one = |name: &JsName| {
+        let li = &link_table[name];
+        let func = funcs[name].as_ref().unwrap();
+        let li_interns = li.jir.interns().unwrap();
+        let input = LowerInput {
+            name,
+            summary: li.jir.summary.as_ref().unwrap(),
+            body: li.jir.body.as_ref().unwrap(),
+            origins: None,
+            interns: li_interns,
+            table: &li_interns.types,
+            opts: &opts,
+            items: &items,
+            drop_glue: crate::lower::js::host::EMPTY_DROP_GLUE,
+            vtables: &crate::lower::js::unsize::EMPTY_VTABLES,
+            spills: &[],
+            abi: None,
+            final_lowering: false,
+            call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+            bigints: None,
+            byte_views: crate::analysis::byte_views::ByteViewPlan::default(),
+            heap: Some(&heap),
+            nested_clone: crate::lower::NestedClone::default(),
+            fat_str: false,
+        };
+        let lowered = lower_func(&input, func)
+            .unwrap_or_else(|d| panic!("MIR-inlined fmt_kernel declined `{name}`: {d}"));
+        jsast::stmt_to_string(&lowered.decl)
+    };
+
+    let js_label = lower_one(&n_label);
+    let js_multi = lower_one(&n_multi);
+    assert!(
+        !js_label.contains("fmt_to_string") && !js_label.contains("fmt_str_disp"),
+        "`fmt_label` must inline completely:\n{js_label}"
+    );
+    assert_eq!(
+        js_multi.matches("fmt_float_fixed").count(),
+        1,
+        "`fmt_multi` must evaluate `fmt_float_fixed` exactly once (zero dead array):\n{js_multi}"
+    );
+    assert!(
+        !js_multi.contains("fmt_to_string") && !js_multi.contains("fmt_u32_hex"),
+        "`fmt_multi` must inline completely:\n{js_multi}"
+    );
+
+    run_in_node(
+        &[js_label, js_multi],
+        r#"
+const assert = require('node:assert/strict');
+const r1 = fmt_label({ label: { s: 'root', cap: 4 } });
+assert.strictEqual(r1.s, 'v:root');
+assert.strictEqual(r1.cap, 6);
+const r2 = fmt_multi(0x2a, 3.14159);
+assert.strictEqual(r2.s, '0x002a:3.14');
+assert.strictEqual(r2.cap, 11);
 "#,
     );
 }

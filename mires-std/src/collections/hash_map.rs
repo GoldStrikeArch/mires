@@ -159,6 +159,25 @@ impl DefaultHasher {
             self.compress(m_lo, m_hi);
         }
     }
+
+    #[inline]
+    fn finish_pair(&self) -> (u32, u32) {
+        let b_lo = self.tail_lo;
+        let b_hi = self.tail_hi | (((self.length as u32) & 0xff) << 24);
+        let mut v0 = (self.v0_lo, self.v0_hi);
+        let mut v1 = (self.v1_lo, self.v1_hi);
+        let mut v2 = (self.v2_lo, self.v2_hi);
+        let mut v3 = (self.v3_lo ^ b_lo, self.v3_hi ^ b_hi);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        v0 = (v0.0 ^ b_lo, v0.1 ^ b_hi);
+        v2 = (v2.0 ^ 0xff, v2.1);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
+        let lo = v0.0 ^ v1.0 ^ v2.0 ^ v3.0;
+        let hi = v0.1 ^ v1.1 ^ v2.1 ^ v3.1;
+        (lo, hi)
+    }
 }
 
 impl Default for DefaultHasher {
@@ -332,22 +351,9 @@ impl Hasher for DefaultHasher {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn finish(&self) -> u64 {
-        let b_lo = self.tail_lo;
-        let b_hi = self.tail_hi | (((self.length as u32) & 0xff) << 24);
-        let mut v0 = (self.v0_lo, self.v0_hi);
-        let mut v1 = (self.v1_lo, self.v1_hi);
-        let mut v2 = (self.v2_lo, self.v2_hi);
-        let mut v3 = (self.v3_lo ^ b_lo, self.v3_hi ^ b_hi);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        v0 = (v0.0 ^ b_lo, v0.1 ^ b_hi);
-        v2 = (v2.0 ^ 0xff, v2.1);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        (v0, v1, v2, v3) = sip_round(v0, v1, v2, v3);
-        let lo = v0.0 ^ v1.0 ^ v2.0 ^ v3.0;
-        let hi = v0.1 ^ v1.1 ^ v2.1 ^ v3.1;
+        let (lo, hi) = self.finish_pair();
         u64::from(lo) | (u64::from(hi) << 32)
     }
 }
@@ -414,7 +420,12 @@ impl BuildHasher for RandomState {
 enum Slot<K, V> {
     Empty,
     Tombstone,
-    Occupied { hash: u64, key: K, value: V },
+    Occupied {
+        hash_lo: u32,
+        hash_hi: u32,
+        key: K,
+        value: V,
+    },
 }
 
 /// A hash map implemented with safe open addressing and linear probing.
@@ -426,10 +437,11 @@ pub struct HashMap<K, V, S = RandomState> {
 }
 
 #[inline]
-fn make_hash<Q: Hash + ?Sized, S: BuildHasher>(hash_builder: &S, val: &Q) -> u64 {
+fn make_hash_pair<Q: Hash + ?Sized, S: BuildHasher>(hash_builder: &S, val: &Q) -> (u32, u32) {
     let mut state = hash_builder.build_hasher();
     val.hash(&mut state);
-    state.finish()
+    let h = state.finish();
+    (h as u32, (h >> 32) as u32)
 }
 
 #[inline]
@@ -616,6 +628,11 @@ where
     K: Eq + Hash,
     S: BuildHasher,
 {
+    #[inline]
+    fn hash_pair<Q: Hash + ?Sized>(&self, key: &Q) -> (u32, u32) {
+        make_hash_pair(&self.hash_builder, key)
+    }
+
     fn rehash(&mut self, new_cap: usize) {
         let old_slots = mem::take(&mut self.slots);
         if new_cap == 0 {
@@ -629,12 +646,23 @@ where
         }
         let mask = new_cap - 1;
         for slot in old_slots {
-            if let Slot::Occupied { hash, key, value } = slot {
-                let mut idx = (hash as usize) & mask;
+            if let Slot::Occupied {
+                hash_lo,
+                hash_hi,
+                key,
+                value,
+            } = slot
+            {
+                let mut idx = (hash_lo as usize) & mask;
                 while matches!(new_slots[idx], Slot::Occupied { .. }) {
                     idx = (idx + 1) & mask;
                 }
-                new_slots[idx] = Slot::Occupied { hash, key, value };
+                new_slots[idx] = Slot::Occupied {
+                    hash_lo,
+                    hash_hi,
+                    key,
+                    value,
+                };
             }
         }
         self.slots = new_slots;
@@ -692,19 +720,20 @@ where
         if cap == 0 {
             return None;
         }
-        let hash = make_hash(&self.hash_builder, key);
+        let (hash_lo, hash_hi) = self.hash_pair(key);
         let mask = cap - 1;
-        let mut idx = (hash as usize) & mask;
+        let mut idx = (hash_lo as usize) & mask;
         for _ in 0..cap {
             match &self.slots[idx] {
                 Slot::Empty => return None,
                 Slot::Tombstone => {}
                 Slot::Occupied {
-                    hash: slot_hash,
+                    hash_lo: slot_lo,
+                    hash_hi: slot_hi,
                     key: slot_key,
                     ..
                 } => {
-                    if *slot_hash == hash && slot_key.borrow() == key {
+                    if *slot_lo == hash_lo && *slot_hi == hash_hi && slot_key.borrow() == key {
                         return Some(idx);
                     }
                 }
@@ -714,10 +743,10 @@ where
         None
     }
 
-    fn find_or_insert_slot(&self, hash: u64, key: &K) -> Result<usize, usize> {
+    fn find_or_insert_slot(&self, hash_lo: u32, hash_hi: u32, key: &K) -> Result<usize, usize> {
         let cap = self.slots.len();
         let mask = cap - 1;
-        let mut idx = (hash as usize) & mask;
+        let mut idx = (hash_lo as usize) & mask;
         let mut first_tombstone: Option<usize> = None;
         for _ in 0..cap {
             match &self.slots[idx] {
@@ -728,11 +757,12 @@ where
                     }
                 }
                 Slot::Occupied {
-                    hash: slot_hash,
+                    hash_lo: slot_lo,
+                    hash_hi: slot_hi,
                     key: slot_key,
                     ..
                 } => {
-                    if *slot_hash == hash && slot_key == key {
+                    if *slot_lo == hash_lo && *slot_hi == hash_hi && slot_key == key {
                         return Ok(idx);
                     }
                 }
@@ -797,8 +827,8 @@ where
     /// Inserts a key-value pair into the map, returning the previous value if present.
     pub fn insert(&mut self, k: K, v: V) -> Option<V> {
         self.ensure_capacity_for_one();
-        let hash = make_hash(&self.hash_builder, &k);
-        match self.find_or_insert_slot(hash, &k) {
+        let (hash_lo, hash_hi) = self.hash_pair(&k);
+        match self.find_or_insert_slot(hash_lo, hash_hi, &k) {
             Ok(idx) => match &mut self.slots[idx] {
                 Slot::Occupied { value, .. } => Some(mem::replace(value, v)),
                 _ => unreachable!(),
@@ -808,7 +838,8 @@ where
                     self.tombstones -= 1;
                 }
                 self.slots[idx] = Slot::Occupied {
-                    hash,
+                    hash_lo,
+                    hash_hi,
                     key: k,
                     value: v,
                 };
@@ -847,8 +878,8 @@ where
     /// Gets the given key's corresponding entry in the map for in-place manipulation.
     pub fn entry(&mut self, key: K) -> Entry<'_, K, V> {
         self.ensure_capacity_for_one();
-        let hash = make_hash(&self.hash_builder, &key);
-        match self.find_or_insert_slot(hash, &key) {
+        let (hash_lo, hash_hi) = self.hash_pair(&key);
+        match self.find_or_insert_slot(hash_lo, hash_hi, &key) {
             Ok(index) => Entry::Occupied(OccupiedEntry {
                 slots: &mut self.slots,
                 len: &mut self.len,
@@ -860,7 +891,8 @@ where
                 len: &mut self.len,
                 tombstones: &mut self.tombstones,
                 index,
-                hash,
+                hash_lo,
+                hash_hi,
                 key,
             }),
         }
@@ -889,7 +921,8 @@ pub struct VacantEntry<'a, K: 'a, V: 'a> {
     len: &'a mut usize,
     tombstones: &'a mut usize,
     index: usize,
-    hash: u64,
+    hash_lo: u32,
+    hash_hi: u32,
     key: K,
 }
 
@@ -1075,7 +1108,8 @@ impl<'a, K, V> VacantEntry<'a, K, V> {
             *self.tombstones -= 1;
         }
         self.slots[self.index] = Slot::Occupied {
-            hash: self.hash,
+            hash_lo: self.hash_lo,
+            hash_hi: self.hash_hi,
             key: self.key,
             value,
         };

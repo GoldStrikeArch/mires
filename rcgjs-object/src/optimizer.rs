@@ -195,7 +195,14 @@ fn contains_scope_binding(stmt: &Stmt) -> bool {
 
 fn simplify_stmt(stmt: Stmt, locals: bool, ctx: &mut SimplifyCtx<'_>) -> Option<Stmt> {
     let one = match stmt {
-        Stmt::ExprStmt(expr) => Stmt::ExprStmt(simplify_expr(expr, ctx)),
+        Stmt::ExprStmt(expr) => {
+            let expr = simplify_expr(expr, ctx);
+            if matches!(expr, Expr::Array(_) | Expr::Object(_)) && strictly_droppable(&expr) {
+                ctx.changed = true;
+                return None;
+            }
+            Stmt::ExprStmt(expr)
+        }
         Stmt::Let(name, init) => Stmt::Let(name, init.map(|expr| simplify_expr(expr, ctx))),
         Stmt::Lets(decls) => Stmt::Lets(
             decls
@@ -659,18 +666,20 @@ fn has_opaque_scope_use(stmt: &Stmt) -> bool {
     Check.visit_stmt(stmt).is_break()
 }
 
-/// Expressions whose evaluation cannot call user code, trigger a getter, allocate, or mutate.
+/// Expressions whose evaluation cannot call user code, trigger a getter, throw, or mutate.
 fn strictly_droppable(expr: &Expr) -> bool {
-    matches!(
-        expr,
+    match expr {
         Expr::Num(_)
-            | Expr::RawNum(_)
-            | Expr::BigInt(_)
-            | Expr::Str(_)
-            | Expr::Bool(_)
-            | Expr::Undefined
-            | Expr::Null
-    )
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null => true,
+        Expr::Array(items) => items.iter().all(strictly_droppable),
+        Expr::Object(fields) => fields.iter().all(|(_, value)| strictly_droppable(value)),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1060,5 +1069,44 @@ mod tests {
         assert!(!text.contains("dead"), "{text}");
         assert!(!text.contains("unreachable"), "{text}");
         assert!(text.contains("return live;"), "{text}");
+    }
+
+    #[test]
+    fn dead_pure_array_and_object_literals_are_dropped_while_impure_ones_stay() {
+        let decl = function(vec![
+            jsast::expr_stmt(Expr::Array(vec![
+                jsast::num(1),
+                jsast::string("a"),
+                jsast::boolean(true),
+                Expr::Object(vec![("k".to_owned(), Expr::Null)]),
+            ])),
+            jsast::expr_stmt(Expr::Object(vec![
+                ("x".to_owned(), jsast::num(2)),
+                ("y".to_owned(), Expr::Array(vec![Expr::Undefined])),
+            ])),
+            jsast::let_(
+                "unused_arr",
+                Expr::Array(vec![jsast::num(10), jsast::num(20)]),
+            ),
+            jsast::let_(
+                "unused_obj",
+                Expr::Object(vec![("a".to_owned(), jsast::string("ok"))]),
+            ),
+            jsast::expr_stmt(Expr::Array(vec![jsast::call(jsast::id("effect"), vec![])])),
+            jsast::expr_stmt(Expr::Object(vec![(
+                "v".to_owned(),
+                jsast::id("possibly_unbound"),
+            )])),
+            jsast::ret(jsast::num(0)),
+        ]);
+
+        let text = jsast::stmt_to_string(&analyze(decl, OptimizerMode::On).decl);
+
+        assert!(!text.contains("unused_arr"), "{text}");
+        assert!(!text.contains("unused_obj"), "{text}");
+        assert!(!text.contains("\"a\""), "{text}");
+        assert!(!text.contains("k:"), "{text}");
+        assert!(text.contains("effect()"), "{text}");
+        assert!(text.contains("possibly_unbound"), "{text}");
     }
 }

@@ -16,10 +16,10 @@ use crate::item::AllocatorProvider;
 use crate::item::{ItemKind, JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
+use crate::jir::repr::{Carrier, CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
     BinaryOp, BodyKind, BodySemantic, CallSemantic, Callee, CastKind, DropGlue, HostPayload,
-    ItemId, UnaryOp, VtableEntry,
+    ItemId, StandardOperation, UnaryOp, VtableEntry,
 };
 use crate::jir::types::{TypeId, TypeKind, TypeTable};
 
@@ -573,6 +573,11 @@ pub(crate) fn classify_op_throw<'a>(
             if matches!(semantic, CallSemantic::Host | CallSemantic::RawJavaScript) {
                 return OpThrow::DirectThrow(DirectThrowReason::CallSemantic(*semantic));
             }
+            if let CallSemantic::Standard(std_op) = semantic {
+                if is_committed_fmt_kernel_call(func, op, *std_op, args) {
+                    return OpThrow::CannotThrow;
+                }
+            }
             match callee {
                 Callee::Nop => OpThrow::CannotThrow,
                 Callee::Direct { link_name, .. } => {
@@ -669,11 +674,54 @@ pub(crate) fn op_fn_ptr_boundary_args<'a>(
     }
 }
 
-/// Whether `func` consists solely of an empty entry block returning `None`.
+/// Whether `op` is a committed universal `NativeString` format-kernel call (`fmt_kernel`)
+/// whose emitter intercepts the call into infallible JS string concatenation / formatting
+/// helpers without invoking the Rust `core::fmt` callee.
+fn is_committed_fmt_kernel_call(
+    func: &Func,
+    op: &Op,
+    std_op: StandardOperation,
+    args: &[ValueId],
+) -> bool {
+    let is_host_str = |v: ValueId| {
+        func.values
+            .get(v)
+            .is_some_and(|def| def.carrier == Carrier::HostString)
+    };
+    match std_op {
+        StandardOperation::FormatArgsToString => {
+            args.len() == 1 && args.first().copied().is_some_and(is_host_str)
+        }
+        StandardOperation::StringFmtWriteFmt => {
+            args.len() == 2 && args.get(1).copied().is_some_and(is_host_str)
+        }
+        StandardOperation::FormatArgsNew
+        | StandardOperation::FormatArgumentNewDisplay
+        | StandardOperation::FormatArgumentNewLowerHex
+        | StandardOperation::FormatArgumentNewUpperHex => op.result.is_some_and(is_host_str),
+        _ => false,
+    }
+}
+
+/// Whether `func` consists solely of a single no-op entry block returning `None`.
 pub(crate) fn is_empty_return_func(func: &Func) -> bool {
     func.blocks.len() == 1
-        && func.blocks[RBlockId(0)].plain_ops.is_empty()
         && matches!(func.blocks[RBlockId(0)].term, RTerm::Return(None))
+        && func.blocks[RBlockId(0)].plain_ops.iter().all(|op| {
+            matches!(
+                op.kind,
+                OpKind::Drop {
+                    glue: DropGlue::None,
+                    ..
+                } | OpKind::Call {
+                    callee: Callee::Nop,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                    function: None,
+                    ..
+                }
+            )
+        })
 }
 
 /// Prunes `RTerm::Invoke` terminators whose protected operation cannot throw a catchable host
@@ -1246,10 +1294,11 @@ where
     let mut escaped_cells: Option<BTreeSet<CellId>> = None;
 
     // 3-color iterative DFS over the cleanup subgraph starting at `start`:
-    // absent = unvisited, 1 = visiting (on active path), 2 = finished (acyclic, all paths
+    // absent = unvisited, 1 = visiting (on active path), 2 = finished (acyclic, all live paths
     // terminate in `RTerm::Throw(None)`). Any back-edge (color == 1) rejects cycles.
     let mut color: BTreeMap<RBlockId, u8> = BTreeMap::new();
     let mut stack: Vec<(RBlockId, bool)> = vec![(start, false)];
+    let mut saw_throw = false;
     while let Some((cur, exiting)) = stack.pop() {
         if exiting {
             color.insert(cur, 2);
@@ -1272,10 +1321,13 @@ where
                 OpKind::Copy(_)
                 | OpKind::Move(_)
                 | OpKind::Const(_)
+                | OpKind::Aggregate { .. }
                 | OpKind::Field { .. }
+                | OpKind::CellAlloc(_)
                 | OpKind::CellLoad(_)
                 | OpKind::BorrowView { .. }
                 | OpKind::RawView { .. }
+                | OpKind::SliceView { .. }
                 | OpKind::Discriminant(_) => {}
                 OpKind::CellStore { cell, .. } => {
                     let escaped = escaped_cells.get_or_insert_with(|| collect_escaped_cells(func));
@@ -1286,6 +1338,10 @@ where
                         ));
                     }
                 }
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    ..
+                } => {}
                 OpKind::Unary {
                     op: UnaryOp::Not | UnaryOp::Neg,
                     ty,
@@ -1302,9 +1358,18 @@ where
                     op:
                         BinaryOp::Eq
                         | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                        | BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
                         | BinaryOp::BitAnd
                         | BinaryOp::BitOr
-                        | BinaryOp::BitXor,
+                        | BinaryOp::BitXor
+                        | BinaryOp::Shl
+                        | BinaryOp::Shr,
                     ty,
                     ..
                 } => {
@@ -1316,9 +1381,21 @@ where
                     }
                 }
                 OpKind::Cast {
-                    kind: CastKind::IntToInt | CastKind::Subtype,
+                    kind:
+                        CastKind::IntToInt
+                        | CastKind::Subtype
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion,
                     ..
                 } => {}
+                OpKind::Intrinsic {
+                    name,
+                    fallback: None,
+                    ..
+                } if matches!(
+                    interns.str(*name),
+                    Some("assume" | "forget" | "cold_path" | "likely" | "unlikely")
+                ) => {}
                 OpKind::Drop { glue, .. } => match glue {
                     DropGlue::None => {}
                     DropGlue::Direct { link_name, .. } => check_empty_callee(*link_name)?,
@@ -1361,8 +1438,17 @@ where
         color.insert(cur, 1);
         stack.push((cur, true));
         match &block.term {
-            RTerm::Throw(None) => {}
-            RTerm::Goto(next, _) => {
+            RTerm::Throw(None) => {
+                saw_throw = true;
+            }
+            RTerm::Unreachable => {}
+            RTerm::Goto(next, _)
+            | RTerm::Invoke {
+                normal: (next, _), ..
+            } => {
+                // For `RTerm::Invoke`, `block.all_ops()` above already proved the embedded op
+                // is a pure non-throwing no-op (e.g. `DropGlue::None` or an empty callee), so
+                // its unwind edge is unreachable and control always continues to `normal.0`.
                 if color.get(next).copied() == Some(1) {
                     return Err(format!("noop unwind DAG cycles at bb{}", next.0));
                 }
@@ -1396,6 +1482,8 @@ where
     }
     if color.is_empty() {
         Err("noop unwind DAG is empty".to_owned())
+    } else if !saw_throw {
+        Err("noop unwind DAG never reaches Throw(None)".to_owned())
     } else {
         Ok(())
     }

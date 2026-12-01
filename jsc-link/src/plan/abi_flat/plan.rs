@@ -1258,13 +1258,8 @@ fn compute_program_effects(
         .filter_map(|(name, item)| item.jir.interns().map(|interns| (name.clone(), interns)))
         .collect();
     let graph = crate::analysis::callgraph::build(funcs, &interns);
-    let has_custom_allocator = table.values().any(|item| {
-        matches!(
-            item.allocator_provider,
-            crate::item::AllocatorProvider::Custom | crate::item::AllocatorProvider::Conflict
-        )
-    });
-    crate::analysis::effects::compute_with_allocator(funcs, &interns, &graph, has_custom_allocator)
+    let options = crate::analysis::effects::options_for_program(table, funcs);
+    crate::analysis::effects::compute_with_options(funcs, &interns, &graph, options)
 }
 
 struct EvaluatedResult {

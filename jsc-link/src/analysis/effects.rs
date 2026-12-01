@@ -52,6 +52,11 @@ pub enum Purity {
 pub struct Summary {
     pub purity: Purity,
     pub may_unwind: bool,
+    /// Whether the function may terminate execution via an uncatchable abort (`OpKind::Assert`
+    /// under `panic=abort`, or an opaque/unknown operation). Distinct from `may_unwind` so
+    /// copy-back optimization can proceed across aborting bounds checks while summary-driven
+    /// pure-call DCE never deletes a call that may abort.
+    pub may_abort: bool,
 }
 
 impl Summary {
@@ -60,6 +65,7 @@ impl Summary {
         Summary {
             purity: Purity::Const,
             may_unwind: false,
+            may_abort: false,
         }
     }
 
@@ -68,6 +74,7 @@ impl Summary {
         Summary {
             purity: Purity::Effect,
             may_unwind: true,
+            may_abort: true,
         }
     }
 
@@ -75,16 +82,24 @@ impl Summary {
         *self == Summary::top()
     }
 
+    /// Whether a call to a function with this summary can be deleted when its result is unused.
+    pub fn is_deletable_when_unused(&self) -> bool {
+        self.purity != Purity::Effect && !self.may_unwind && !self.may_abort
+    }
+
     /// Pointwise least upper bound, in place.
     pub fn join(&mut self, other: &Summary) {
         self.purity = self.purity.max(other.purity);
         self.may_unwind |= other.may_unwind;
+        self.may_abort |= other.may_abort;
     }
 
     /// Pointwise order: whether every claim of `self` is at least as strong as `other`'s.
     #[cfg(test)]
     pub fn le(&self, other: &Summary) -> bool {
-        self.purity <= other.purity && (!self.may_unwind || other.may_unwind)
+        self.purity <= other.purity
+            && (!self.may_unwind || other.may_unwind)
+            && (!self.may_abort || other.may_abort)
     }
 }
 
@@ -149,24 +164,85 @@ impl Summaries {
 /// How many rounds a recursive component's fixpoint may take before every member goes to top.
 pub const SCC_ROUNDS: usize = 8;
 
+/// Program-level options controlling effect precision.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EffectsOptions {
+    /// Whether a custom or conflicting `#[global_allocator]` is present (so `Registry` alloc/free
+    /// ops may call into unwinding `__rust_alloc` / `__rust_dealloc`).
+    pub has_custom_allocator: bool,
+    /// Whether `OpKind::Assert` can trigger a catchable unwind (rather than aborting).
+    pub has_unwinding_panic: bool,
+}
+
+impl Default for EffectsOptions {
+    fn default() -> Self {
+        Self {
+            has_custom_allocator: false,
+            has_unwinding_panic: true,
+        }
+    }
+}
+
+/// Derives [`EffectsOptions`] for a linked program from its item table and lowered functions.
+pub fn options_for_program(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+) -> EffectsOptions {
+    let has_custom_allocator = table.values().any(|item| {
+        matches!(
+            item.allocator_provider,
+            crate::item::AllocatorProvider::Custom | crate::item::AllocatorProvider::Conflict
+        )
+    });
+    let has_unwinding_panic = crate::opt::prune_invoke::program_has_unwinding_panic(table, funcs);
+    EffectsOptions {
+        has_custom_allocator,
+        has_unwinding_panic,
+    }
+}
+
 /// Computes the summary of every `Ok` func, bottom-up over `graph`'s components.
+///
+/// Defaults to `has_custom_allocator = false` and `has_unwinding_panic = true` so callers without
+/// full program context stay conservatively sound.
+#[cfg(test)]
 pub fn compute(
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     interns: &BTreeMap<JsName, &Interns>,
     graph: &Callgraph,
 ) -> Summaries {
-    compute_with_allocator(funcs, interns, graph, false)
+    compute_with_options(funcs, interns, graph, EffectsOptions::default())
 }
 
 /// Computes the summary of every `Ok` func, bottom-up over `graph`'s components, accounting
 /// for whether a custom/conflicting global allocator can unwind out of `CallKind::Registry` ops.
+#[cfg(test)]
 pub fn compute_with_allocator(
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     interns: &BTreeMap<JsName, &Interns>,
     graph: &Callgraph,
     has_custom_allocator: bool,
 ) -> Summaries {
-    let cx = Cx::new(funcs, interns, graph, has_custom_allocator);
+    compute_with_options(
+        funcs,
+        interns,
+        graph,
+        EffectsOptions {
+            has_custom_allocator,
+            has_unwinding_panic: true,
+        },
+    )
+}
+
+/// Computes the summary of every `Ok` func, bottom-up over `graph`'s components, using explicit
+/// program-level allocator and panic-strategy options.
+pub fn compute_with_options(
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    interns: &BTreeMap<JsName, &Interns>,
+    graph: &Callgraph,
+    options: EffectsOptions,
+) -> Summaries {
+    let cx = Cx::new(funcs, interns, graph, options);
     let mut summaries: IndexVec<FuncIdx, Summary> =
         IndexVec::from_elem(Summary::bottom(), cx.program.len());
     let mut ready: IndexVec<FuncIdx, bool> = IndexVec::from_elem(false, cx.program.len());
@@ -238,7 +314,12 @@ pub fn print_report(
         .filter_map(|(name, item)| Some((name.clone(), item.jir.interns()?)))
         .collect();
     let graph = callgraph::build(funcs, &interns_map);
-    let summaries = compute(funcs, &interns_map, &graph);
+    let summaries = compute_with_options(
+        funcs,
+        &interns_map,
+        &graph,
+        options_for_program(table, funcs),
+    );
     let (mut items, mut non_top, mut bytes, mut non_top_bytes) = (0u64, 0u64, 0u64, 0u64);
     for (name, func) in funcs {
         items += 1;
@@ -278,6 +359,8 @@ struct Cx<'a> {
     /// Whether a custom or conflicting `#[global_allocator]` is present (so `Registry` alloc/free
     /// ops may call into unwinding `__rust_alloc` / `__rust_dealloc`).
     has_custom_allocator: bool,
+    /// Whether `OpKind::Assert` can trigger a catchable unwind (rather than aborting).
+    has_unwinding_panic: bool,
 }
 
 impl<'a> Cx<'a> {
@@ -285,7 +368,7 @@ impl<'a> Cx<'a> {
         funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
         interns: &'a BTreeMap<JsName, &'a Interns>,
         graph: &'a Callgraph,
-        has_custom_allocator: bool,
+        options: EffectsOptions,
     ) -> Self {
         let program = ProgramIndex::from_results(funcs);
         let interns_by_idx =
@@ -298,7 +381,8 @@ impl<'a> Cx<'a> {
             interns: interns_by_idx,
             graph,
             indirect_unclosed,
-            has_custom_allocator,
+            has_custom_allocator: options.has_custom_allocator,
+            has_unwinding_panic: options.has_unwinding_panic,
         }
     }
 
@@ -546,9 +630,18 @@ impl<'a> EffectScanCx<'a> {
                 CallKind::Indirect(self.cx.graph.fn_pointer_targets.get(signature))
             }
             Callee::Virtual { .. } => CallKind::Virtual,
-            Callee::Foreign { .. } | Callee::Runtime { .. } | Callee::Intrinsic { .. } => {
-                CallKind::Opaque
+            Callee::Intrinsic { name, .. } => {
+                if self
+                    .interns
+                    .and_then(|interns| interns.str(*name))
+                    .is_some_and(is_pure_scalar_intrinsic)
+                {
+                    CallKind::Nop
+                } else {
+                    CallKind::Opaque
+                }
             }
+            Callee::Foreign { .. } | Callee::Runtime { .. } => CallKind::Opaque,
         }
     }
 }
@@ -659,6 +752,7 @@ impl Facts {
     fn opaque(&mut self) {
         self.purity(Purity::Effect);
         self.summary.may_unwind = true;
+        self.summary.may_abort = true;
     }
 
     fn op(&mut self, scan: &EffectScanCx<'_>, op: &crate::jir::repr::Op) {
@@ -673,11 +767,26 @@ impl Facts {
                     self.purity(Purity::Effect);
                 }
             }
-            OpKind::Assert { .. } => self.summary.may_unwind = true,
+            OpKind::Assert { .. } => {
+                if scan.cx.has_unwinding_panic {
+                    self.summary.may_unwind = true;
+                } else {
+                    self.summary.may_abort = true;
+                }
+            }
             OpKind::Zombie(_) => self.opaque(),
             OpKind::SpillRead(_) => self.purity(Purity::Read),
             OpKind::SpillWrite { .. } => self.purity(Purity::Effect),
-            OpKind::Intrinsic { .. } | OpKind::Host { .. } => self.opaque(),
+            OpKind::Intrinsic { name, .. } => {
+                if !scan
+                    .interns
+                    .and_then(|interns| interns.str(*name))
+                    .is_some_and(is_pure_scalar_intrinsic)
+                {
+                    self.opaque();
+                }
+            }
+            OpKind::Host { .. } => self.opaque(),
             OpKind::Drop { glue, .. } => self.drop_glue(scan, glue),
             OpKind::Call {
                 callee,
@@ -761,6 +870,7 @@ impl Facts {
             Some(summary) => {
                 self.purity(summary.purity);
                 self.summary.may_unwind |= summary.may_unwind;
+                self.summary.may_abort |= summary.may_abort;
             }
             None => self.opaque(),
         }
@@ -772,6 +882,100 @@ impl Facts {
             RTerm::Return(_) | RTerm::Goto(..) | RTerm::Switch { .. } | RTerm::Unreachable => {}
         }
     }
+}
+
+/// Pure, non-unwinding scalar intrinsics verified against native lowerings in
+/// `crate::lower::js::intrinsics`: none read/write memory, throw, or fall through to fallback/zombie.
+fn is_pure_scalar_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "ctlz"
+            | "ctlz_nonzero"
+            | "cttz"
+            | "cttz_nonzero"
+            | "ctpop"
+            | "bswap"
+            | "bitreverse"
+            | "rotate_left"
+            | "rotate_right"
+            | "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "saturating_add"
+            | "saturating_sub"
+            | "unchecked_add"
+            | "unchecked_sub"
+            | "unchecked_mul"
+            | "unchecked_shl"
+            | "unchecked_shr"
+            | "disjoint_bitor"
+            | "add_with_overflow"
+            | "sub_with_overflow"
+            | "mul_with_overflow"
+            | "minimumf32"
+            | "maximumf32"
+            | "minimumf64"
+            | "maximumf64"
+            | "minimum_number_nsz_f32"
+            | "maximum_number_nsz_f32"
+            | "minimum_number_nsz_f64"
+            | "maximum_number_nsz_f64"
+            | "fabsf32"
+            | "fabsf64"
+            | "copysignf32"
+            | "copysignf64"
+            | "sqrtf32"
+            | "sqrtf64"
+            | "floorf32"
+            | "floorf64"
+            | "ceilf32"
+            | "ceilf64"
+            | "truncf32"
+            | "truncf64"
+            | "roundf32"
+            | "roundf64"
+            | "round_ties_even_f32"
+            | "round_ties_even_f64"
+            | "sinf32"
+            | "sinf64"
+            | "cosf32"
+            | "cosf64"
+            | "expf32"
+            | "expf64"
+            | "exp2f32"
+            | "exp2f64"
+            | "logf32"
+            | "logf64"
+            | "log2f32"
+            | "log2f64"
+            | "log10f32"
+            | "log10f64"
+            | "powf32"
+            | "powf64"
+            | "powif32"
+            | "powif64"
+            | "fmaf32"
+            | "fmaf64"
+            | "fmuladdf32"
+            | "fmuladdf64"
+            | "fadd_fast"
+            | "fsub_fast"
+            | "fmul_fast"
+            | "fdiv_fast"
+            | "frem_fast"
+            | "fadd_algebraic"
+            | "fsub_algebraic"
+            | "fmul_algebraic"
+            | "fdiv_algebraic"
+            | "frem_algebraic"
+            | "float_to_int_unchecked"
+            | "select_unpredictable"
+            | "likely"
+            | "unlikely"
+            | "assume"
+            | "cold_path"
+            | "black_box"
+    )
 }
 
 fn registry_drop_may_unwind(
@@ -979,6 +1183,7 @@ mod tests {
         let mut chain = Summary::bottom();
         for step in [
             |s: &mut Summary| s.purity = Purity::Read,
+            |s: &mut Summary| s.may_abort = true,
             |s: &mut Summary| s.may_unwind = true,
             |s: &mut Summary| s.purity = Purity::Effect,
         ] {
@@ -1933,6 +2138,183 @@ mod tests {
                 .expect("summarized")
                 .may_unwind
         );
+    }
+
+    #[test]
+    fn assert_may_unwind_respects_has_unwinding_panic_option() {
+        let mut prog = Prog::new();
+        let mut b = FuncBuilder::new(id(1), sig(1));
+        let cond = b.param(TY, O);
+        b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Assert {
+                cond,
+                expected: true,
+                msg: rcgjs_object::jir::semantic::AssertMessage::OverflowNeg(cond),
+                track_caller: CallerLocation::None,
+            },
+            O,
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        prog.add("checked", b.finish());
+
+        let interns: BTreeMap<JsName, &Interns> = prog
+            .funcs
+            .keys()
+            .map(|name| (name.clone(), &prog.interns))
+            .collect();
+        let graph = crate::analysis::callgraph::build(&prog.funcs, &interns);
+
+        let unwind_summaries = compute_with_options(
+            &prog.funcs,
+            &interns,
+            &graph,
+            EffectsOptions {
+                has_custom_allocator: false,
+                has_unwinding_panic: true,
+            },
+        );
+        let unwind_s = Prog::summary(&unwind_summaries, "checked").expect("summarized");
+        assert_eq!(unwind_s.purity, Purity::Const);
+        assert!(unwind_s.may_unwind);
+        assert!(!unwind_s.is_deletable_when_unused());
+
+        let abort_summaries = compute_with_options(
+            &prog.funcs,
+            &interns,
+            &graph,
+            EffectsOptions {
+                has_custom_allocator: false,
+                has_unwinding_panic: false,
+            },
+        );
+        let abort_s = Prog::summary(&abort_summaries, "checked").expect("summarized");
+        assert_eq!(abort_s.purity, Purity::Const);
+        assert!(!abort_s.may_unwind);
+        assert!(abort_s.may_abort);
+        assert!(
+            !abort_s.is_deletable_when_unused(),
+            "aborting Assert must not be deleted by summary-driven pure-call DCE"
+        );
+    }
+
+    #[test]
+    fn pure_scalar_intrinsics_are_const_and_non_unwinding_while_impure_stay_opaque() {
+        let pure_names = [
+            "ctlz",
+            "ctlz_nonzero",
+            "cttz",
+            "cttz_nonzero",
+            "ctpop",
+            "bswap",
+            "bitreverse",
+            "rotate_left",
+            "rotate_right",
+            "wrapping_add",
+            "wrapping_sub",
+            "wrapping_mul",
+            "saturating_add",
+            "saturating_sub",
+            "unchecked_add",
+            "unchecked_sub",
+            "unchecked_mul",
+            "unchecked_shl",
+            "unchecked_shr",
+            "add_with_overflow",
+            "sub_with_overflow",
+            "mul_with_overflow",
+            "minimumf32",
+            "maximumf64",
+            "fabsf64",
+            "copysignf32",
+            "sqrtf64",
+            "floorf64",
+            "ceilf32",
+            "truncf64",
+            "roundf64",
+            "round_ties_even_f64",
+            "sinf64",
+            "cosf64",
+            "expf64",
+            "exp2f64",
+            "logf64",
+            "log2f64",
+            "log10f64",
+            "powf64",
+            "powif64",
+            "fmaf64",
+            "float_to_int_unchecked",
+            "select_unpredictable",
+            "likely",
+            "unlikely",
+            "assume",
+            "black_box",
+        ];
+        for (idx, name) in pure_names.iter().enumerate() {
+            let mut prog = Prog::new();
+            let sym = prog.intern(name);
+            let mut b = FuncBuilder::new(id(idx as u64 + 1), sig(1));
+            let arg = b.param(TY, O);
+            let out = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: sym,
+                    types: Vec::new(),
+                    fallback: None,
+                    args: vec![arg],
+                    track_caller: CallerLocation::None,
+                },
+                TY,
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(out)));
+            prog.add("f", b.finish());
+            let summaries = prog.compute();
+            let s = Prog::summary(&summaries, "f")
+                .unwrap_or_else(|| panic!("pure intrinsic `{name}` must not be top"));
+            assert_eq!(s.purity, Purity::Const, "intrinsic `{name}`");
+            assert!(!s.may_unwind, "intrinsic `{name}`");
+            assert!(!s.may_abort, "intrinsic `{name}`");
+        }
+
+        let opaque_names = [
+            "copy_nonoverlapping",
+            "write_via_move",
+            "read_via_copy",
+            "catch_unwind",
+            "unchecked_div",
+            "unchecked_rem",
+            "exact_div",
+            "unreachable",
+            "minnumf64",
+            "carrying_mul_add",
+        ];
+        for (idx, name) in opaque_names.iter().enumerate() {
+            let mut prog = Prog::new();
+            let sym = prog.intern(name);
+            let mut b = FuncBuilder::new(id(idx as u64 + 100), sig(1));
+            let arg = b.param(TY, O);
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::Intrinsic {
+                    name: sym,
+                    types: Vec::new(),
+                    fallback: None,
+                    args: vec![arg],
+                    track_caller: CallerLocation::None,
+                },
+                O,
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            prog.add("f", b.finish());
+            let summaries = prog.compute();
+            assert!(
+                summaries
+                    .get(&JsName::new("f".to_owned()))
+                    .is_some_and(Summary::is_top),
+                "non-pure/unsupported intrinsic `{name}` must remain opaque top"
+            );
+        }
     }
 
     // -- components and the fixpoint ----------------------------------------------------------

@@ -454,8 +454,9 @@ fn run_post_inline_passes(
     let interns_map = collect_interns_map(table);
     if pruned_post_inline {
         *graph = callgraph::build(funcs, &interns_map);
+        let options = effects::options_for_program(table, funcs);
         let summaries = crate::profile::time("o.effects_post_prune", || {
-            effects::compute(funcs, &interns_map, graph)
+            effects::compute_with_options(funcs, &interns_map, graph, options)
         });
         group.summaries_items = summaries.len() as u32;
     }
@@ -521,9 +522,7 @@ fn run_summary_pure_call_dce(
                     !diagnosed
                         && summaries
                             .callee(interns, *link_name)
-                            .is_some_and(|summary| {
-                                summary.purity != effects::Purity::Effect && !summary.may_unwind
-                            })
+                            .is_some_and(effects::Summary::is_deletable_when_unused)
                 }
                 _ => false,
             };
@@ -643,8 +642,9 @@ pub(super) fn o_group_with_cache(
         }
         let graph =
             crate::profile::time("o.callgraph_pre", || callgraph::build(funcs, &interns_map));
+        let options = effects::options_for_program(table, funcs);
         let summaries = crate::profile::time("o.effects_pre", || {
-            effects::compute(funcs, &interns_map, &graph)
+            effects::compute_with_options(funcs, &interns_map, &graph, options)
         });
         group.summaries_items = summaries.len() as u32;
         graph
@@ -699,8 +699,9 @@ pub(super) fn o_group_with_cache(
     let interns_map = collect_interns_map(table);
     // Recompute summaries directly after inline/devirt rewrites.
     let graph = crate::profile::time("o.callgraph_post", || callgraph::build(funcs, &interns_map));
+    let options = effects::options_for_program(table, funcs);
     let summaries = crate::profile::time("o.effects_post", || {
-        effects::compute(funcs, &interns_map, &graph)
+        effects::compute_with_options(funcs, &interns_map, &graph, options)
     });
     group.summaries_validated = summaries.len() as u32;
     group.summaries_top = summaries.iter().filter(|(_, s)| s.is_top()).count() as u32;
@@ -710,6 +711,22 @@ pub(super) fn o_group_with_cache(
             run_summary_pure_call_dce(table, funcs, &interns_map, &summaries, &mut group)
         });
         active_cache.mark_dirty(dce_dirty);
+        if funcs
+            .values()
+            .any(|res| res.as_ref().is_ok_and(Func::has_invoke))
+        {
+            let invokes_before = invoke_counts(funcs);
+            let pruned = crate::profile::time("o.prune_invoke_post", || {
+                crate::opt::prune_invoke::run_checked(table, funcs, live, &ctx.opts.roots)
+            });
+            group.witnesses_recorded += pruned.witnesses_recorded;
+            group.witnesses_failed += pruned.witnesses_failed;
+            if pruned.modified > 0 {
+                let mut post_dirty = BTreeSet::new();
+                diff_pruned_invokes(&invokes_before, funcs, &mut post_dirty);
+                active_cache.mark_dirty(post_dirty);
+            }
+        }
     }
     *cache = Some(active_cache);
     // The `RCGJS_REPR_DEBUG_FUNC` precedent, for the group's rewrites.

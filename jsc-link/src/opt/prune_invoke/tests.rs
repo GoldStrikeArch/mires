@@ -3692,3 +3692,391 @@ fn preserves_invoke_calling_panic_impl_that_reaches_js_panic_error() {
         "forged prune over catchable PanicImpl must fail witness check"
     );
 }
+
+#[test]
+fn noop_unwind_chain_with_inner_noop_invoke_and_unreachable_arm_prunes_with_witness() {
+    let mut interns = Interns::new();
+    let unit_ty = unit_types(&mut interns);
+    let u32_ty = TypeId(10);
+    interns.types.insert(TypeDescriptor {
+        id: u32_ty,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        layout: LayoutFacts::default(),
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: u32_ty,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    let throwing_host = HostPayload::Marker {
+        section: interns.intern_str("rcgjs.host.invoke"),
+        def: DefinitionId {
+            crate_id: 0,
+            local_hash: 53,
+        },
+        helpers: Vec::new(),
+    };
+    let mut cb = FuncBuilder::new(
+        item_id(300),
+        Signature {
+            arguments: vec![u32_ty],
+            result: unit_ty,
+            abi: AbiSignature {
+                parameters: 1,
+                ..AbiSignature::default()
+            },
+        },
+    );
+    let discr = cb.param(u32_ty, O);
+    let drop_cell = cb.cell(unit_ty, false, O);
+    cb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(drop_cell), O);
+    let b_done = cb.block();
+    let u_invoke_drop = cb.block();
+    let u_switch = cb.block();
+    let u_arm0 = cb.block();
+    let u_unreach = cb.block();
+    let u_resume = cb.block();
+    let u_dead_abort = cb.block();
+
+    cb.invoke_effect(
+        FuncBuilder::ENTRY,
+        OpKind::Host {
+            payload: throwing_host,
+            args: Vec::new(),
+        },
+        O,
+        (b_done, Vec::new()),
+        (u_invoke_drop, Vec::new()),
+    );
+    cb.terminate(b_done, RTerm::Return(None));
+
+    // Cleanup block 1: inner `Invoke` whose protected op is `Drop { glue: None }`.
+    let _casted = cb.op(
+        u_invoke_drop,
+        OpKind::Cast {
+            kind: CastKind::PtrToPtr,
+            v: discr,
+            from: u32_ty,
+            to: u32_ty,
+        },
+        u32_ty,
+        O,
+    );
+    cb.invoke_effect(
+        u_invoke_drop,
+        OpKind::Drop {
+            root: Root::Cell(drop_cell),
+            path: Vec::new(),
+            glue: DropGlue::None,
+        },
+        O,
+        (u_switch, Vec::new()),
+        (u_dead_abort, Vec::new()),
+    );
+    cb.terminate(u_dead_abort, RTerm::Throw(None));
+
+    // Cleanup block 2: exhaustive enum discriminant switch with unreachable default arm.
+    cb.terminate(
+        u_switch,
+        RTerm::Switch {
+            scrut: discr,
+            scrut_ty: u32_ty,
+            cases: vec![(0, u_arm0, Vec::new()), (1, u_resume, Vec::new())],
+            default: (u_unreach, Vec::new()),
+        },
+    );
+    let _agg = cb.op(
+        u_arm0,
+        OpKind::Aggregate {
+            ty: unit_ty,
+            variant: 0,
+            active_field: None,
+            fields: Vec::new(),
+        },
+        unit_ty,
+        O,
+    );
+    cb.terminate(u_arm0, RTerm::Goto(u_resume, Vec::new()));
+    cb.terminate(u_unreach, RTerm::Unreachable);
+    cb.terminate(u_resume, RTerm::Throw(None));
+
+    let caller = cb.finish();
+    let caller_item = test_item("caller", interns);
+    let caller_interns_ref = caller_item.jir.interns().unwrap().clone();
+    let mut table = BTreeMap::new();
+    table.insert(JsName::new("caller".to_owned()), caller_item);
+    let mut funcs = BTreeMap::new();
+    funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
+    let live: BTreeSet<JsName> = table.keys().cloned().collect();
+
+    caller
+        .verify_carriers(
+            &caller_interns_ref.types,
+            crate::opt::observed_carriers(&caller),
+        )
+        .expect("pre-func caller must verify");
+    let stats = run_checked(&table, &mut funcs, &live, &[]);
+    assert_eq!(stats.modified, 1, "stats={stats:?}");
+    assert_eq!(stats.witnesses_failed, 0);
+    assert!(!funcs[&JsName::new("caller".to_owned())]
+        .as_ref()
+        .unwrap()
+        .has_invoke());
+
+    let sites = [InvokePrunedSite {
+        block: FuncBuilder::ENTRY,
+        reason: InvokePruneReason::NoopUnwindChain,
+    }];
+    witness::check_invoke_pruning(
+        &caller,
+        &caller_interns_ref,
+        &sites,
+        &table,
+        &BTreeMap::from([(JsName::new("caller".to_owned()), Ok(caller.clone()))]),
+        &live,
+        &[],
+    )
+    .expect("witness must accept NoopUnwindChain with inner noop Invoke + Unreachable arm");
+}
+
+#[test]
+fn unwind_chain_ending_only_in_unreachable_never_prunes() {
+    let mut interns = Interns::new();
+    let unit_ty = unit_types(&mut interns);
+    let throwing_host = HostPayload::Marker {
+        section: interns.intern_str("rcgjs.host.invoke"),
+        def: DefinitionId {
+            crate_id: 0,
+            local_hash: 54,
+        },
+        helpers: Vec::new(),
+    };
+    let mut cb = FuncBuilder::new(
+        item_id(301),
+        Signature {
+            arguments: Vec::new(),
+            result: unit_ty,
+            abi: AbiSignature::default(),
+        },
+    );
+    let b_done = cb.block();
+    let u_unreach = cb.block();
+    cb.invoke_effect(
+        FuncBuilder::ENTRY,
+        OpKind::Host {
+            payload: throwing_host,
+            args: Vec::new(),
+        },
+        O,
+        (b_done, Vec::new()),
+        (u_unreach, Vec::new()),
+    );
+    cb.terminate(b_done, RTerm::Return(None));
+    cb.terminate(u_unreach, RTerm::Unreachable);
+    let caller = cb.finish();
+    let caller_item = test_item("caller", interns);
+    let caller_interns_ref = caller_item.jir.interns().unwrap().clone();
+    let mut table = BTreeMap::new();
+    table.insert(JsName::new("caller".to_owned()), caller_item);
+    let mut funcs = BTreeMap::new();
+    funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
+    let live: BTreeSet<JsName> = table.keys().cloned().collect();
+
+    let stats = run_checked(&table, &mut funcs, &live, &[]);
+    assert_eq!(stats.modified, 0);
+    assert!(funcs[&JsName::new("caller".to_owned())]
+        .as_ref()
+        .unwrap()
+        .has_invoke());
+    let forged = [InvokePrunedSite {
+        block: FuncBuilder::ENTRY,
+        reason: InvokePruneReason::NoopUnwindChain,
+    }];
+    assert!(witness::check_invoke_pruning(
+        &caller,
+        &caller_interns_ref,
+        &forged,
+        &table,
+        &funcs,
+        &live,
+        &[],
+    )
+    .is_err());
+}
+
+#[test]
+fn committed_fmt_kernel_invoke_prunes_while_uncommitted_standard_op_is_preserved() {
+    use crate::jir::semantic::ConstTree;
+
+    for committed in [true, false] {
+        let mut drop_interns = Interns::new();
+        let unit_d = unit_types(&mut drop_interns);
+        let real_drop = build_non_empty_drop(&mut drop_interns, unit_d);
+
+        let mut fmt_interns = Interns::new();
+        let unit_f = unit_types(&mut fmt_interns);
+        let host_throw = fmt_interns.intern_str("user_throw");
+        let mut fb = FuncBuilder::new(
+            item_id(302),
+            Signature {
+                arguments: vec![unit_f, unit_f],
+                result: unit_f,
+                abi: AbiSignature {
+                    parameters: 2,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let _r = fb.param(unit_f, O);
+        let _a = fb.param(unit_f, O);
+        fb.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Runtime {
+                    member: host_throw,
+                    sysroot: false,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            O,
+        );
+        fb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let fmt_write_fn = fb.finish();
+
+        let mut interns = Interns::new();
+        let unit_c = unit_types(&mut interns);
+        let fmt_sym = interns.intern_str("string_write_fmt");
+        let drop_sym = interns.intern_str("real_drop");
+        let mut cb = FuncBuilder::new(
+            item_id(303),
+            Signature {
+                arguments: vec![unit_c],
+                result: unit_c,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let recv = cb.param(unit_c, O);
+        let drop_cell = cb.cell(unit_c, false, O);
+        cb.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(drop_cell), O);
+        let args_val = cb.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Unit),
+            unit_c,
+            O,
+        );
+        let b_done = cb.block();
+        let b_unw = cb.block();
+        cb.invoke_effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(302),
+                    link_name: fmt_sym,
+                },
+                function: None,
+                args: vec![recv, args_val],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::StringFmtWriteFmt),
+                host: None,
+            },
+            O,
+            (b_done, Vec::new()),
+            (b_unw, Vec::new()),
+        );
+        cb.terminate(b_done, RTerm::Return(None));
+        cb.effect(
+            b_unw,
+            OpKind::Drop {
+                root: Root::Cell(drop_cell),
+                path: Vec::new(),
+                glue: DropGlue::Direct {
+                    item: item_id(99),
+                    link_name: drop_sym,
+                },
+            },
+            O,
+        );
+        cb.terminate(b_unw, RTerm::Throw(None));
+        let mut caller = cb.finish();
+        if committed {
+            caller.values[args_val].carrier = Carrier::HostString;
+        }
+
+        let caller_item = test_item("caller", interns);
+        let caller_interns_ref = caller_item.jir.interns().unwrap().clone();
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::new("real_drop".to_owned()),
+            test_item("real_drop", drop_interns),
+        );
+        table.insert(
+            JsName::new("string_write_fmt".to_owned()),
+            test_item("string_write_fmt", fmt_interns),
+        );
+        table.insert(JsName::new("caller".to_owned()), caller_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(JsName::new("real_drop".to_owned()), Ok(real_drop));
+        funcs.insert(JsName::new("string_write_fmt".to_owned()), Ok(fmt_write_fn));
+        funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
+        let live: BTreeSet<JsName> = table.keys().cloned().collect();
+
+        let pre_funcs = funcs.clone();
+        caller
+            .verify_carriers(
+                &caller_interns_ref.types,
+                crate::opt::observed_carriers(&caller),
+            )
+            .expect("pre-func caller must verify");
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
+        if committed {
+            assert_eq!(stats.modified, 1, "stats={stats:?}");
+            assert_eq!(stats.witnesses_failed, 0);
+            assert!(!funcs[&JsName::new("caller".to_owned())]
+                .as_ref()
+                .unwrap()
+                .has_invoke());
+        } else {
+            assert_eq!(stats.modified, 0);
+            assert!(funcs[&JsName::new("caller".to_owned())]
+                .as_ref()
+                .unwrap()
+                .has_invoke());
+            let forged = [InvokePrunedSite {
+                block: FuncBuilder::ENTRY,
+                reason: InvokePruneReason::ProtectedOpCannotThrow,
+            }];
+            assert!(witness::check_invoke_pruning(
+                &caller,
+                &caller_interns_ref,
+                &forged,
+                &table,
+                &pre_funcs,
+                &live,
+                &[],
+            )
+            .is_err());
+        }
+    }
+}

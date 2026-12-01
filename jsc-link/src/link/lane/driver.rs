@@ -402,26 +402,50 @@ impl<'a> LaneDriver<'a> {
                     &mut o_cache,
                 )
             });
-            let _ = crate::opt::prune_drops::run(&work_table, &mut funcs, &self.indexes.heap);
-            funcs.extend(excluded);
             merge_o_stats(&mut o_stats, post_o);
+            let post_pruned_drops =
+                crate::opt::prune_drops::run(&work_table, &mut funcs, &self.indexes.heap);
+            if !post_pruned_drops.is_empty() && crate::opt::pipeline::OPass::Dce.enabled() {
+                let pruned = crate::profile::time("lane.B1.post_prune_invoke", || {
+                    crate::opt::prune_invoke::run_checked(
+                        &work_table,
+                        &mut funcs,
+                        &self.live,
+                        &self.opts.roots,
+                    )
+                });
+                o_stats.witnesses_recorded += pruned.witnesses_recorded;
+                o_stats.witnesses_failed += pruned.witnesses_failed;
+            }
+            funcs.extend(excluded);
         }
-        let (byte_views, mut heap) = refresh_heap_analyses(
+        let pre_refresh_heap = self.indexes.heap.clone();
+        self.refresh_heap_post_repr(
             &work_table,
             &funcs,
             &repr.bodies,
-            self.opts,
             &stage_a.enum_plan,
-            self.indexes.fat_str,
+            pre_repr_native_string,
+            pre_repr_native_vec,
         );
-        if !repr.bodies.is_empty() {
-            // `repr.bodies` were emitted against `pre_repr_native_string` / `pre_repr_native_vec`;
-            // keep the post-repr heap plan in lockstep so native bodies and lowered items agree.
-            heap.native_string_enabled &= pre_repr_native_string;
-            heap.native_vec_enabled &= pre_repr_native_vec;
+        if self.opts.analyzes(OptimizerPass::AstDce) && self.indexes.heap != pre_refresh_heap {
+            let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
+            let refreshed_drops =
+                crate::opt::prune_drops::run(&work_table, &mut funcs, &self.indexes.heap);
+            if !refreshed_drops.is_empty() && crate::opt::pipeline::OPass::Dce.enabled() {
+                let pruned = crate::profile::time("lane.B1.refreshed_prune_invoke", || {
+                    crate::opt::prune_invoke::run_checked(
+                        &work_table,
+                        &mut funcs,
+                        &self.live,
+                        &self.opts.roots,
+                    )
+                });
+                o_stats.witnesses_recorded += pruned.witnesses_recorded;
+                o_stats.witnesses_failed += pruned.witnesses_failed;
+            }
+            funcs.extend(excluded);
         }
-        self.indexes.byte_views = byte_views;
-        self.indexes.heap = heap;
 
         // Universal `NativeString` call-site format kernel (`format!`/`write!`/`writeln!`): runs
         // once `heap.native_string_enabled` is finalized after post-repr inlining and before
@@ -437,7 +461,36 @@ impl<'a> LaneDriver<'a> {
                     &skip_bodies,
                     &self.indexes.items,
                 );
-            repr.touched.extend(fmt_touched);
+            if !fmt_touched.is_empty() {
+                if self.opts.analyzes(OptimizerPass::AstDce)
+                    && crate::opt::pipeline::OPass::Dce.enabled()
+                {
+                    let excluded = remove_repr_bodies(&mut funcs, &repr.bodies);
+                    let pruned = crate::profile::time("lane.B1.fmt_prune_invoke", || {
+                        crate::opt::prune_invoke::run_checked(
+                            &work_table,
+                            &mut funcs,
+                            &self.live,
+                            &self.opts.roots,
+                        )
+                    });
+                    o_stats.witnesses_recorded += pruned.witnesses_recorded;
+                    o_stats.witnesses_failed += pruned.witnesses_failed;
+                    funcs.extend(excluded);
+                }
+                // Eliminating MIR-inlined `Arguments` (`&raw const *s as NonNull<()>`) can
+                // remove the last raw-pointer erasure of `String` / formatted types from
+                // `heap.boxed_defs`; refresh before Phase B2/C.
+                self.refresh_heap_post_repr(
+                    &work_table,
+                    &funcs,
+                    &repr.bodies,
+                    &stage_a.enum_plan,
+                    pre_repr_native_string,
+                    pre_repr_native_vec,
+                );
+                repr.touched.extend(fmt_touched);
+            }
         }
 
         StageB1 {
@@ -449,6 +502,33 @@ impl<'a> LaneDriver<'a> {
             pre_repr_native_string,
             pre_repr_native_vec,
         }
+    }
+
+    fn refresh_heap_post_repr(
+        &mut self,
+        work_table: &BTreeMap<JsName, LinkItem>,
+        funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+        repr_bodies: &BTreeMap<JsName, NativeBody>,
+        enum_plan: &EnumReprPlan,
+        pre_repr_native_string: bool,
+        pre_repr_native_vec: bool,
+    ) {
+        let (byte_views, mut heap) = refresh_heap_analyses(
+            work_table,
+            funcs,
+            repr_bodies,
+            self.opts,
+            enum_plan,
+            self.indexes.fat_str,
+        );
+        if !repr_bodies.is_empty() {
+            // `repr.bodies` were emitted against `pre_repr_native_string` / `pre_repr_native_vec`;
+            // keep the post-repr heap plan in lockstep so native bodies and lowered items agree.
+            heap.native_string_enabled &= pre_repr_native_string;
+            heap.native_vec_enabled &= pre_repr_native_vec;
+        }
+        self.indexes.byte_views = byte_views;
+        self.indexes.heap = heap;
     }
 
     /// Stage 3: plan and locally cost-screen the Phase B2 flat direct-call ABI and install ABI
@@ -1187,6 +1267,19 @@ fn find_enum_conflicts(stage_a: &StageA, lowered: &[Lowered], enum_retries: u32)
 
 /// Recomputes the reachable byte-view policy, heap plan, and post-SSA SMI `u32` fields together
 /// so the `raw_byte_derefs` guard cannot drift between initial lowering and retries.
+fn remove_repr_bodies(
+    funcs: &mut BTreeMap<JsName, Result<Func, Decline>>,
+    repr_bodies: &BTreeMap<JsName, NativeBody>,
+) -> BTreeMap<JsName, Result<Func, Decline>> {
+    let mut excluded = BTreeMap::new();
+    for name in repr_bodies.keys() {
+        if let Some(entry) = funcs.remove(name) {
+            excluded.insert(name.clone(), entry);
+        }
+    }
+    excluded
+}
+
 fn refresh_heap_analyses(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,

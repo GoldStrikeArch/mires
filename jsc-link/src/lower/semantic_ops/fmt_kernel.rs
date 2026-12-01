@@ -37,11 +37,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::item::{JsName, LinkItem};
 use crate::jir::decline::Decline;
 use crate::jir::interns::Interns;
+use crate::jir::origin::CallerLocation;
 use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, Root, ValueId};
 use crate::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, ConstTree, ItemId, StandardOperation,
+    BodySemantic, CallSemantic, Callee, CastKind, ConstTree, ItemId, StandardOperation,
 };
-use crate::jir::types::{RepresentationCandidate, TypeId, TypeKind, TypeTable};
+use crate::jir::types::{
+    FieldKey, NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+};
 use crate::jsast::{self, BinOp, Expr, Stmt};
 
 use super::{type_get, SemanticDecline};
@@ -184,6 +187,16 @@ pub(crate) enum ArgFormat {
     UpperHex,
 }
 
+impl ArgFormat {
+    fn standard_op(self) -> StandardOperation {
+        match self {
+            ArgFormat::Display => StandardOperation::FormatArgumentNewDisplay,
+            ArgFormat::LowerHex => StandardOperation::FormatArgumentNewLowerHex,
+            ArgFormat::UpperHex => StandardOperation::FormatArgumentNewUpperHex,
+        }
+    }
+}
+
 /// Decoded static formatting options of one template placeholder (`core/src/fmt/mod.rs`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PlaceholderSpec {
@@ -222,8 +235,10 @@ pub(crate) struct DisplayArg {
     pub kind: DisplayKind,
     pub format: ArgFormat,
     pub spec: PlaceholderSpec,
-    /// The `Argument::new_*` call's result: the site's text binding.
+    /// The `Argument::new_*` call's (or MIR-inlined `rt::Argument` aggregate's) result.
     pub value: ValueId,
+    /// The `&T` reference operand consumed by the rewritten `FormatArgumentNew*` op.
+    pub reference: ValueId,
     /// The place the formatted value is loaded from, all further derefs appended.
     pub root: Root,
     pub path: Vec<Proj>,
@@ -312,11 +327,13 @@ pub(crate) struct Site {
     pub kind: SiteKind,
     /// `(block id, op index)` of the consumer call.
     pub consumer: (RBlockId, usize),
-    /// `(block id, op index)` of the `Arguments::new` call.
+    /// `(block id, op index)` of the `Arguments::new` call or MIR-inlined `Arguments` aggregate.
     pub new_call: (RBlockId, usize),
-    /// The `Arguments::new` call's result.
+    /// The `Arguments::new` call's (or `Arguments` aggregate's) result.
     pub args_value: ValueId,
-    /// `(block id, op index)` of each `Argument::new_display` call.
+    /// Root constant (or byte-array aggregate) value holding the encoded template bytes.
+    pub template_value: ValueId,
+    /// `(block id, op index)` of each `Argument::new_*` call or MIR-inlined `rt::Argument` aggregate.
     pub display_calls: Vec<(RBlockId, usize)>,
     /// The single-use `Copy`/`Move` renames between a constructor call's result and the operand
     /// that consumes it, each beside the result it renames: the `Arguments` operand of the
@@ -423,32 +440,75 @@ impl<'a> View<'a> {
         }
     }
 
-    /// The constant bytes a template operand bottoms out in (v1 `follow_constant_bytes`).
-    fn const_bytes(&self, v: ValueId) -> Option<Vec<u8>> {
+    /// Whether `ty` peels to a single-field transparent/wrapper struct (such as `NonNull<T>`).
+    fn is_single_field_struct(&self, ty: TypeId) -> bool {
+        matches!(
+            self.kind_of(self.table.peeled(ty)),
+            Some(TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            }) if variants.len() == 1 && variants[0].fields.len() == 1
+        )
+    }
+
+    /// The constant bytes a template operand bottoms out in, together with the root `Const`
+    /// (or byte-array `Aggregate`) value holding them (v1 `follow_constant_bytes`).
+    fn const_bytes_root(&self, v: ValueId) -> Option<(ValueId, Vec<u8>)> {
         match self.def(v).map(|op| &op.kind)? {
-            OpKind::Const(tree) => tree_bytes(tree, self.interns),
-            OpKind::Copy(inner) | OpKind::Move(inner) => self.const_bytes(*inner),
+            OpKind::Const(tree) => Some((v, tree_bytes(tree, self.interns)?)),
+            OpKind::Copy(inner) | OpKind::Move(inner) => self.const_bytes_root(*inner),
             OpKind::BorrowView {
                 root: Root::Value(inner),
                 path,
                 ..
-            } if is_borrow_or_reborrow(path) => self.const_bytes(*inner),
-            OpKind::Aggregate { fields, .. } => fields
-                .iter()
-                .map(|field| match self.def(*field).map(|op| &op.kind) {
-                    Some(OpKind::Const(ConstTree::Scalar { bits, bytes: 1 })) => {
-                        u8::try_from(*bits).ok()
-                    }
-                    _ => None,
-                })
-                .collect(),
+            }
+            | OpKind::RawView {
+                root: Root::Value(inner),
+                path,
+                ..
+            } if is_borrow_or_reborrow(path) => self.const_bytes_root(*inner),
+            OpKind::Cast {
+                kind:
+                    CastKind::Transmute
+                    | CastKind::PtrToPtr
+                    | CastKind::PointerCoercion
+                    | CastKind::Subtype,
+                v: inner,
+                ..
+            } => self.const_bytes_root(*inner),
+            OpKind::Aggregate {
+                ty,
+                variant: 0,
+                active_field: None,
+                fields,
+            } => {
+                if fields.len() == 1 && self.is_single_field_struct(*ty) {
+                    return self.const_bytes_root(fields[0]);
+                }
+                let bytes: Option<Vec<u8>> = fields
+                    .iter()
+                    .map(|field| match self.def(*field).map(|op| &op.kind) {
+                        Some(OpKind::Const(ConstTree::Scalar { bits, bytes: 1 })) => {
+                            u8::try_from(*bits).ok()
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                Some((v, bytes?))
+            }
             _ => None,
         }
     }
 
-    /// The element values of the argument-list operand: `&[new_display; N]` chased to its array
-    /// aggregate (v1 `follow_array_elements`). Returns the chain values crossed, for the
-    /// use-once check.
+    /// The constant bytes a template operand bottoms out in (v1 `follow_constant_bytes`).
+    fn const_bytes(&self, v: ValueId) -> Option<Vec<u8>> {
+        self.const_bytes_root(v).map(|(_, bytes)| bytes)
+    }
+
+    /// The element values of the argument-list operand: `&[new_display; N]` (or MIR-inlined
+    /// `NonNull<Argument>` transmuted from `&[Argument; N]`) chased to its array aggregate
+    /// (v1 `follow_array_elements`). Returns the chain values crossed, for the use-once check.
     fn list_elements(&self, v: ValueId) -> Option<(Vec<ValueId>, Vec<ValueId>)> {
         let mut spine = Vec::new();
         let mut at = v;
@@ -460,10 +520,37 @@ impl<'a> View<'a> {
                     root: Root::Value(inner),
                     path,
                     ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(inner),
+                    path,
+                    ..
                 } if is_borrow_or_reborrow(path) => at = *inner,
-                OpKind::Aggregate { fields, .. } => return Some((fields.clone(), spine)),
+                OpKind::Cast {
+                    kind:
+                        CastKind::Transmute
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => at = *inner,
+                OpKind::Aggregate {
+                    ty,
+                    variant: 0,
+                    active_field: None,
+                    fields,
+                } => {
+                    if fields.len() == 1 && self.is_single_field_struct(*ty) {
+                        at = fields[0];
+                        continue;
+                    }
+                    return Some((fields.clone(), spine));
+                }
                 OpKind::Const(tree) => {
-                    // The empty argument list of `format!("literal")` is a constant.
+                    // The empty argument list of `format!("literal")` is a constant. Note that
+                    // `ConstTree::Scalar` (used by `Arguments::from_str` for `(len << 1) | 1`)
+                    // is intentionally rejected here.
                     let empty = match tree {
                         ConstTree::Aggregate(elements) | ConstTree::Slice(elements) => {
                             elements.is_empty()
@@ -486,6 +573,217 @@ impl<'a> View<'a> {
                 _ => return None,
             }
         }
+    }
+
+    /// Recognizes a MIR-inlined `core::fmt::Arguments { template, args }` struct aggregate,
+    /// returning `(template_val, args_val)`. Fails closed if the struct shape or field names
+    /// do not match rustc 1.99's `core::fmt::Arguments` layout.
+    fn inlined_arguments_parts(&self, op: &Op) -> Option<(ValueId, ValueId)> {
+        let OpKind::Aggregate {
+            ty,
+            variant: 0,
+            active_field: None,
+            fields,
+        } = &op.kind
+        else {
+            return None;
+        };
+        let [template, list] = fields.as_slice() else {
+            return None;
+        };
+        let TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } = self.kind_of(self.table.peeled(*ty))?
+        else {
+            return None;
+        };
+        let [variant] = variants.as_slice() else {
+            return None;
+        };
+        let [f0, f1] = variant.fields.as_slice() else {
+            return None;
+        };
+        if field_name(self.interns, f0.key) != Some("template")
+            || field_name(self.interns, f1.key) != Some("args")
+        {
+            return None;
+        }
+        Some((*template, *list))
+    }
+
+    /// Recognizes a MIR-inlined `core::fmt::rt::Argument { ty: ArgumentType::Placeholder {
+    /// value, formatter, _lifetime } }` aggregate chain, returning `(format, reference_val,
+    /// formatter_self)`. Fails closed on `ArgumentType::Count`, unknown/Debug formatters, or
+    /// any unexpected field layout.
+    fn inlined_argument_parts(
+        &self,
+        op: &Op,
+        link_table: &BTreeMap<JsName, LinkItem>,
+        items: &crate::lower::js::host::ItemIndex,
+    ) -> Option<(ArgFormat, ValueId, InlinedFormatterSelf)> {
+        let OpKind::Aggregate {
+            ty: arg_ty,
+            variant: 0,
+            active_field: None,
+            fields: arg_fields,
+        } = &op.kind
+        else {
+            return None;
+        };
+        let [ty_val] = arg_fields.as_slice() else {
+            return None;
+        };
+        let TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants: arg_variants,
+            ..
+        } = self.kind_of(self.table.peeled(*arg_ty))?
+        else {
+            return None;
+        };
+        let [arg_variant] = arg_variants.as_slice() else {
+            return None;
+        };
+        let [arg_field] = arg_variant.fields.as_slice() else {
+            return None;
+        };
+        if !matches!(arg_field.key, FieldKey::Transparent)
+            && field_name(self.interns, arg_field.key) != Some("ty")
+        {
+            return None;
+        }
+
+        let ph_op = self.def(self.chase_copies(*ty_val))?;
+        let OpKind::Aggregate {
+            ty: ph_ty,
+            variant,
+            active_field: None,
+            fields: ph_fields,
+        } = &ph_op.kind
+        else {
+            return None;
+        };
+        let TypeKind::Adt {
+            form: NominalForm::Enum,
+            variants: ph_variants,
+            ..
+        } = self.kind_of(self.table.peeled(*ph_ty))?
+        else {
+            return None;
+        };
+        let ph_variant = ph_variants.get(*variant as usize)?;
+        if self.interns.str(ph_variant.name) != Some("Placeholder")
+            || ph_fields.len() != ph_variant.fields.len()
+        {
+            return None;
+        }
+
+        let mut value_idx = None;
+        let mut formatter_idx = None;
+        for (idx, field) in ph_variant.fields.iter().enumerate() {
+            match field_name(self.interns, field.key) {
+                Some("value") => value_idx = Some(idx),
+                Some("formatter") => formatter_idx = Some(idx),
+                _ => {
+                    // Only ZST markers like `_lifetime: PhantomData<&'a ()>` may accompany
+                    // `value` and `formatter`.
+                    if !self.table.get(field.ty).is_some_and(|d| d.layout.zst) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let value_val = ph_fields[value_idx?];
+        let formatter_val = ph_fields[formatter_idx?];
+        let reference = self.peel_placeholder_reference(value_val)?;
+        let (format, self_ty) =
+            self.classify_inlined_formatter(formatter_val, link_table, items)?;
+        Some((format, reference, self_ty))
+    }
+
+    /// Peels a `Placeholder.value` (`NonNull<()>`) operand back to the shared `&T` reference
+    /// that `NonNull::from_ref` erased via `&raw const (*ref)` + `Transmute`.
+    fn peel_placeholder_reference(&self, v: ValueId) -> Option<ValueId> {
+        let mut at = v;
+        for _ in 0..16 {
+            if matches!(
+                self.ty(at).and_then(|ty| self.kind_of(ty)),
+                Some(TypeKind::Reference { mutable: false, .. })
+            ) {
+                return Some(at);
+            }
+            match self.def(at).map(|op| &op.kind)? {
+                OpKind::Copy(inner) | OpKind::Move(inner) => at = *inner,
+                OpKind::Cast {
+                    kind:
+                        CastKind::Transmute
+                        | CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => at = *inner,
+                OpKind::Aggregate {
+                    ty,
+                    variant: 0,
+                    active_field: None,
+                    fields,
+                } if fields.len() == 1 && self.is_single_field_struct(*ty) => {
+                    at = fields[0];
+                }
+                OpKind::RawView {
+                    root: Root::Value(inner),
+                    path,
+                    mutable: false,
+                } if matches!(path.as_slice(), [Proj::Deref]) => {
+                    at = *inner;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Verifies a `Placeholder.formatter` function-pointer operand resolves to a known stdlib
+    /// `<T as core::fmt::{Display, LowerHex, UpperHex}>::fmt` item, failing closed on `Debug`,
+    /// custom user formatters, or indirect/unresolvable function pointers.
+    fn classify_inlined_formatter(
+        &self,
+        v: ValueId,
+        link_table: &BTreeMap<JsName, LinkItem>,
+        items: &crate::lower::js::host::ItemIndex,
+    ) -> Option<(ArgFormat, InlinedFormatterSelf)> {
+        let mut at = v;
+        for _ in 0..16 {
+            let peeled = self.table.peeled(self.ty(at)?);
+            if let Some(TypeKind::FnDef {
+                instance: Some(instance),
+                ..
+            }) = self.kind_of(peeled)
+            {
+                let link_name = self.interns.str(instance.link_name)?;
+                let link_item = link_table.get(link_name)?;
+                let is_core = items.get(&instance.item).is_none_or(|entry| entry.is_core);
+                return parse_stdlib_formatter_debug_path(&link_item.debug_path, is_core);
+            }
+            match self.def(at).map(|op| &op.kind)? {
+                OpKind::Copy(inner) | OpKind::Move(inner) => at = *inner,
+                OpKind::Cast {
+                    kind:
+                        CastKind::Transmute
+                        | CastKind::PointerCoercion
+                        | CastKind::FnPtrToPtr
+                        | CastKind::PtrToPtr
+                        | CastKind::Subtype,
+                    v: inner,
+                    ..
+                } => at = *inner,
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// The display source of a `new_display` reference operand: the borrowed place, extended by
@@ -595,6 +893,156 @@ impl<'a> View<'a> {
         }
         false
     }
+}
+
+fn field_name(interns: &Interns, key: FieldKey) -> Option<&str> {
+    match key {
+        FieldKey::Name(id) => interns.str(id),
+        FieldKey::Index(_) | FieldKey::Transparent => None,
+    }
+}
+
+/// The `Self` type proven on a MIR-inlined `Placeholder.formatter` `<Self as Trait>::fmt` item.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum InlinedFormatterSelf {
+    Integer {
+        signed: bool,
+        bits: Option<u32>,
+    },
+    Bool,
+    Char,
+    Str,
+    F32,
+    F64,
+    String,
+    /// Core's blanket `impl<T: Display/Hex + ?Sized> Trait for &T` / `&mut T`, which delegates
+    /// directly to `T`'s impl (validated separately by `View::display_source`).
+    BlanketRef,
+}
+
+impl InlinedFormatterSelf {
+    fn matches(self, kind: DisplayKind) -> bool {
+        match (self, kind) {
+            (
+                InlinedFormatterSelf::Integer {
+                    signed: s0,
+                    bits: Some(b0),
+                },
+                DisplayKind::Integer {
+                    signed: s1,
+                    bits: b1,
+                },
+            ) => s0 == s1 && b0 == b1,
+            (
+                InlinedFormatterSelf::Integer {
+                    signed: s0,
+                    bits: None,
+                },
+                DisplayKind::Integer {
+                    signed: s1,
+                    bits: b1 @ (32 | 64),
+                },
+            ) => s0 == s1 && (b1 == 32 || b1 == 64),
+            (InlinedFormatterSelf::Bool, DisplayKind::Bool)
+            | (InlinedFormatterSelf::Char, DisplayKind::Char)
+            | (InlinedFormatterSelf::Str, DisplayKind::Str)
+            | (InlinedFormatterSelf::F32, DisplayKind::F32)
+            | (InlinedFormatterSelf::F64, DisplayKind::F64)
+            | (InlinedFormatterSelf::String, DisplayKind::String)
+            | (InlinedFormatterSelf::BlanketRef, _) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Strictly parses a rustc `def_path_str` of a MIR-inlined `core::fmt` formatter function
+/// (`<Self as core::fmt::{Display, LowerHex, UpperHex}>::fmt`). Fails closed on `Debug`,
+/// `Octal`, `Binary`, `Pointer`, `LowerExp`, `UpperExp`, user traits, or user types.
+fn parse_stdlib_formatter_debug_path(
+    debug_path: &str,
+    is_core: bool,
+) -> Option<(ArgFormat, InlinedFormatterSelf)> {
+    let inner = debug_path.strip_prefix('<')?;
+    let (raw_self, trait_suffix) = inner.split_once(" as ")?;
+    let format = match trait_suffix {
+        "core::fmt::Display>::fmt" | "std::fmt::Display>::fmt" => ArgFormat::Display,
+        "core::fmt::LowerHex>::fmt" | "std::fmt::LowerHex>::fmt" => ArgFormat::LowerHex,
+        "core::fmt::UpperHex>::fmt" | "std::fmt::UpperHex>::fmt" => ArgFormat::UpperHex,
+        _ => return None,
+    };
+    let mut self_ty = raw_self.trim();
+    let mut had_ref = false;
+    while let Some(rest) = self_ty.strip_prefix('&') {
+        had_ref = true;
+        let rest = rest.trim_start();
+        let rest = if rest.starts_with('\'') {
+            rest.split_once(' ')
+                .map_or(rest, |(_, tail)| tail)
+                .trim_start()
+        } else {
+            rest
+        };
+        self_ty = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
+    }
+    let kind = match self_ty {
+        "str" => InlinedFormatterSelf::Str,
+        "bool" => InlinedFormatterSelf::Bool,
+        "char" => InlinedFormatterSelf::Char,
+        "f32" => InlinedFormatterSelf::F32,
+        "f64" => InlinedFormatterSelf::F64,
+        "i8" => InlinedFormatterSelf::Integer {
+            signed: true,
+            bits: Some(8),
+        },
+        "i16" => InlinedFormatterSelf::Integer {
+            signed: true,
+            bits: Some(16),
+        },
+        "i32" => InlinedFormatterSelf::Integer {
+            signed: true,
+            bits: Some(32),
+        },
+        "i64" => InlinedFormatterSelf::Integer {
+            signed: true,
+            bits: Some(64),
+        },
+        "i128" => InlinedFormatterSelf::Integer {
+            signed: true,
+            bits: Some(128),
+        },
+        "isize" => InlinedFormatterSelf::Integer {
+            signed: true,
+            bits: None,
+        },
+        "u8" => InlinedFormatterSelf::Integer {
+            signed: false,
+            bits: Some(8),
+        },
+        "u16" => InlinedFormatterSelf::Integer {
+            signed: false,
+            bits: Some(16),
+        },
+        "u32" => InlinedFormatterSelf::Integer {
+            signed: false,
+            bits: Some(32),
+        },
+        "u64" => InlinedFormatterSelf::Integer {
+            signed: false,
+            bits: Some(64),
+        },
+        "u128" => InlinedFormatterSelf::Integer {
+            signed: false,
+            bits: Some(128),
+        },
+        "usize" => InlinedFormatterSelf::Integer {
+            signed: false,
+            bits: None,
+        },
+        "alloc::string::String" | "std::string::String" => InlinedFormatterSelf::String,
+        "T" if had_ref && is_core => InlinedFormatterSelf::BlanketRef,
+        _ => return None,
+    };
+    Some((format, kind))
 }
 
 /// A borrow path the template and argument-list chases see through: `&v` itself (`[]`), or the
@@ -734,15 +1182,24 @@ pub(crate) fn decode_template(bytes: &[u8]) -> Option<(Vec<String>, Vec<Placehol
 
 // -- plan-time recognition ---------------------------------------------------------------------
 
+struct ProveCx<'a> {
+    view: &'a View<'a>,
+    machinery: &'a BTreeMap<(RBlockId, usize), (StandardOperation, ItemId)>,
+    used_once: &'a dyn Fn(ValueId) -> bool,
+    link_table: &'a BTreeMap<JsName, LinkItem>,
+    items: &'a crate::lower::js::host::ItemIndex,
+}
+
 fn analyze_universal(
     func: &Func,
-    table: &TypeTable,
     interns: &Interns,
-    resolve: &dyn Fn(&ItemId) -> Option<StandardOperation>,
+    link_table: &BTreeMap<JsName, LinkItem>,
+    items: &crate::lower::js::host::ItemIndex,
 ) -> Vec<Site> {
-    let view = View::new(func, table, interns);
+    let view = View::new(func, &interns.types, interns);
     let uses = use_counts(func);
     let used_once = |v: ValueId| uses.get(&v).copied().unwrap_or(0) == 1;
+    let resolve = |item: &ItemId| items.get(item).and_then(|entry| entry.standard);
 
     // Every identity-proven machinery call, by identity.
     let mut machinery: BTreeMap<(RBlockId, usize), (StandardOperation, ItemId)> = BTreeMap::new();
@@ -762,6 +1219,9 @@ fn analyze_universal(
                     CallSemantic::Standard(StandardOperation::StringFmtWriteFmt) => {
                         Some(StandardOperation::StringFmtWriteFmt)
                     }
+                    CallSemantic::Standard(StandardOperation::FormatArgsToString) => {
+                        Some(StandardOperation::FormatArgsToString)
+                    }
                     _ => None,
                 });
             if let Some(operation) = op_id {
@@ -770,6 +1230,13 @@ fn analyze_universal(
         }
     }
 
+    let cx = ProveCx {
+        view: &view,
+        machinery: &machinery,
+        used_once: &used_once,
+        link_table,
+        items,
+    };
     let mut sites = Vec::new();
     for (&position, &(operation, item)) in &machinery {
         let consumer_kind = match operation {
@@ -800,8 +1267,7 @@ fn analyze_universal(
                 *arguments,
             )
         };
-        let Some(mut site) = prove_site(&view, &machinery, &used_once, kind, arguments_operand)
-        else {
+        let Some(mut site) = prove_site(&cx, kind, arguments_operand) else {
             continue;
         };
         site.consumer = position;
@@ -811,14 +1277,93 @@ fn analyze_universal(
     sites
 }
 
-/// Marks all proven `format!`/`write!` sites directly for universal `NativeString`
+fn is_pure_spine_op(kind: &OpKind) -> bool {
+    matches!(
+        kind,
+        OpKind::Const(_)
+            | OpKind::Copy(_)
+            | OpKind::Move(_)
+            | OpKind::Aggregate { .. }
+            | OpKind::BorrowView { .. }
+            | OpKind::RawView { .. }
+            | OpKind::Cast { .. }
+            | OpKind::Field { .. }
+    )
+}
+
+/// Collects every pure-op value transitively feeding `roots` so disconnected `Arguments` array,
+/// `Placeholder`, `RawView`, and `Transmute` ops can be swept cleanly after site rewriting.
+fn collect_pure_spine_candidates(func: &Func, roots: &[ValueId]) -> BTreeSet<ValueId> {
+    let mut defs: BTreeMap<ValueId, (RBlockId, usize)> = BTreeMap::new();
+    for (b, block) in func.blocks.iter_enumerated() {
+        for (i, op) in block.all_ops().enumerate() {
+            if let Some(res) = op.result {
+                defs.insert(res, (b, i));
+            }
+        }
+    }
+    let mut candidates = BTreeSet::new();
+    let mut work: Vec<ValueId> = roots.to_vec();
+    while let Some(v) = work.pop() {
+        let Some(&(b, i)) = defs.get(&v) else {
+            continue;
+        };
+        let Some(op) = func.blocks[b].op(i) else {
+            continue;
+        };
+        if !is_pure_spine_op(&op.kind) || !candidates.insert(v) {
+            continue;
+        }
+        op.kind.for_each_use(|u| work.push(u));
+    }
+    candidates
+}
+
+/// Deletes unused pure `plain_ops` whose results are in `candidates` until fixpoint, then compacts
+/// the deleted values out of `func.values` so `verify_carriers` sees no orphaned `ValueDef`s.
+fn sweep_dead_spine_ops(func: &mut Func, candidates: &BTreeSet<ValueId>) {
+    if candidates.is_empty() {
+        return;
+    }
+    let mut dead = BTreeSet::new();
+    loop {
+        let uses = use_counts(func);
+        let mut removed_any = false;
+        for block in &mut func.blocks {
+            block.plain_ops.retain(|op| {
+                if let Some(res) = op.result {
+                    if candidates.contains(&res)
+                        && uses.get(&res).copied().unwrap_or(0) == 0
+                        && is_pure_spine_op(&op.kind)
+                    {
+                        dead.insert(res);
+                        removed_any = true;
+                        return false;
+                    }
+                }
+                true
+            });
+        }
+        if !removed_any {
+            break;
+        }
+    }
+    if !dead.is_empty() {
+        crate::lower::ssa::compact_values(func, &dead);
+    }
+}
+
+/// Marks and rewrites all proven `format!`/`write!` sites directly for universal `NativeString`
 /// (`heap.native_string_enabled`).
 ///
 /// Under universal `NativeString` (`js-str=bytes` + `{ s, cap }`), every `String` stays
 /// `Carrier::Baseline` universally and every `&str` is already a UTF-8 byte string. Proven sites
-/// mark only their use-once `Arguments::new`, `Argument::new_*`, and spine renames with
-/// `Carrier::HostString`, leaving any unrelated unproven format calls in the same function
-/// untouched. Each rewritten function is carrier-verified before installation.
+/// (both `Arguments::new` call chains and rustc 1.99 MIR-inlined `Arguments`/`Placeholder`
+/// aggregates) rewrite their constructor ops into flattened `Callee::Nop` `FormatArgumentNew*`
+/// and `FormatArgsNew` calls carrying `Carrier::HostString`, then sweep the now-dead argument
+/// array / `Placeholder` / `RawView` / `Transmute` spine ops so neither dead array literals nor
+/// stale `&String -> NonNull<()>` raw erasures remain. Each rewritten function is carrier-verified
+/// before installation.
 ///
 /// Returns the names of every modified function.
 pub(crate) fn commit_universal_native_string_sites(
@@ -828,7 +1373,6 @@ pub(crate) fn commit_universal_native_string_sites(
     skip: &BTreeSet<JsName>,
     items: &crate::lower::js::host::ItemIndex,
 ) -> BTreeSet<JsName> {
-    let resolve = |item: &ItemId| items.get(item).and_then(|entry| entry.standard);
     let mut touched = BTreeSet::new();
     for (name, entry) in funcs.iter_mut() {
         if !live.contains(name) || skip.contains(name) {
@@ -849,12 +1393,13 @@ pub(crate) fn commit_universal_native_string_sites(
         let Some(interns) = link_item.jir.interns() else {
             continue;
         };
-        let sites = analyze_universal(func, &interns.types, interns, &resolve);
+        let sites = analyze_universal(func, interns, table, items);
         if sites.is_empty() {
             continue;
         }
         let mut candidate = func.clone();
         let mut applied_any = false;
+        let mut prune_roots = Vec::new();
         for site in &sites {
             if candidate.values[site.args_value].carrier != Carrier::Baseline {
                 continue;
@@ -870,10 +1415,65 @@ pub(crate) fn commit_universal_native_string_sites(
                     continue;
                 }
             }
-            candidate.values[site.args_value].carrier = Carrier::HostString;
-            for arg in &site.args {
+            // Capture pre-rewrite operands of the `Arguments` / `Argument` constructors so any
+            // disconnected array / `Placeholder` / `RawView` / `Transmute` ops are swept cleanly.
+            if let Some(op) = candidate.blocks[site.new_call.0].op(site.new_call.1) {
+                op.kind.for_each_use(|v| prune_roots.push(v));
+            }
+            for &pos in &site.display_calls {
+                if let Some(op) = candidate.blocks[pos.0].op(pos.1) {
+                    op.kind.for_each_use(|v| prune_roots.push(v));
+                }
+            }
+            for &(rename, _) in &site.renames {
+                prune_roots.push(rename);
+            }
+
+            // Rewrite each argument constructor (`Argument::new_*` call or MIR-inlined `Argument`
+            // aggregate) into a direct `Callee::Nop` `FormatArgumentNew*` taking `&T` directly.
+            for (pos, arg) in site.display_calls.iter().zip(&site.args) {
+                if let Some(op) = candidate.blocks[pos.0].op_mut(pos.1) {
+                    op.kind = OpKind::Call {
+                        callee: Callee::Nop,
+                        function: None,
+                        args: vec![arg.reference],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(arg.format.standard_op()),
+                        host: None,
+                    };
+                }
                 candidate.values[arg.value].carrier = Carrier::HostString;
             }
+
+            // Rewrite the `Arguments` constructor (`Arguments::new` call or MIR-inlined `Arguments`
+            // aggregate) into a flattened `Callee::Nop` `FormatArgsNew` taking
+            // `[template_const, arg0, arg1, ...]` directly, bypassing the dead `[Argument; N]` array.
+            let mut flat_args = Vec::with_capacity(1 + site.args.len());
+            flat_args.push(site.template_value);
+            flat_args.extend(site.args.iter().map(|arg| arg.value));
+            if let Some(op) = candidate.blocks[site.new_call.0].op_mut(site.new_call.1) {
+                op.kind = OpKind::Call {
+                    callee: Callee::Nop,
+                    function: None,
+                    args: flat_args,
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::FormatArgsNew),
+                    host: None,
+                };
+            }
+            candidate.values[site.args_value].carrier = Carrier::HostString;
+
+            // Tag the consumer with its standard op so `prune_invoke` and `intercept` recognize
+            // it directly without requiring `ItemIndex`.
+            if let Some(op) = candidate.blocks[site.consumer.0].op_mut(site.consumer.1) {
+                if let OpKind::Call { semantic, .. } = &mut op.kind {
+                    *semantic = CallSemantic::Standard(match site.kind {
+                        SiteKind::ToString { .. } => StandardOperation::FormatArgsToString,
+                        SiteKind::WriteFmt { .. } => StandardOperation::StringFmtWriteFmt,
+                    });
+                }
+            }
+
             for &(rename, renamed) in &site.renames {
                 candidate.values[rename].carrier = candidate.values[renamed].carrier;
             }
@@ -882,6 +1482,8 @@ pub(crate) fn commit_universal_native_string_sites(
         if !applied_any {
             continue;
         }
+        let prune_candidates = collect_pure_spine_candidates(func, &prune_roots);
+        sweep_dead_spine_ops(&mut candidate, &prune_candidates);
         if candidate
             .verify_carriers(&interns.types, crate::opt::observed_carriers(&candidate))
             .is_ok()
@@ -904,16 +1506,12 @@ fn use_counts(func: &Func) -> BTreeMap<ValueId, u32> {
     uses
 }
 
-/// Proves one consumer's `Arguments` construction (v1 `native_format_text` +
-/// `collect_format_site`). `consumer` and `callees` are filled by the caller.
-fn prove_site(
-    view: &View<'_>,
-    machinery: &BTreeMap<(RBlockId, usize), (StandardOperation, ItemId)>,
-    used_once: &dyn Fn(ValueId) -> bool,
-    kind: SiteKind,
-    arguments: ValueId,
-) -> Option<Site> {
-    // The Arguments operand, through single-use renames to the `Arguments::new` call.
+/// Proves one consumer's `Arguments` construction (both `Arguments::new` calls and rustc 1.99
+/// MIR-inlined `core::fmt::Arguments` / `Placeholder` aggregates). `consumer` and consumer
+/// `callees` are filled by the caller.
+fn prove_site(cx: &ProveCx<'_>, kind: SiteKind, arguments: ValueId) -> Option<Site> {
+    let view = cx.view;
+    // The Arguments operand, through single-use renames to `Arguments::new` or `Arguments { .. }`.
     let mut spine = vec![arguments];
     let mut chain = Vec::new();
     let mut at = arguments;
@@ -924,7 +1522,7 @@ fn prove_site(
                 at = *inner;
                 spine.push(at);
             }
-            Some(OpKind::Call { .. }) => break at,
+            Some(OpKind::Call { .. } | OpKind::Aggregate { .. }) => break at,
             _ => return None,
         }
     };
@@ -933,19 +1531,26 @@ fn prove_site(
         .map(|rename| (rename, args_value))
         .collect();
     let new_call = view.def_at(args_value)?;
-    let (StandardOperation::FormatArgsNew, new_item) = *machinery.get(&new_call)? else {
-        return None;
-    };
-    let OpKind::Call { args: new_args, .. } = &view.func.blocks[new_call.0].op(new_call.1)?.kind
-    else {
-        return None;
-    };
-    let [template, list] = new_args.as_slice() else {
-        return None;
+    let new_op = view.func.blocks[new_call.0].op(new_call.1)?;
+    let mut callees: BTreeSet<ItemId> = BTreeSet::new();
+    let (template, list) = match &new_op.kind {
+        OpKind::Call { args: new_args, .. } => {
+            let (StandardOperation::FormatArgsNew, new_item) = *cx.machinery.get(&new_call)? else {
+                return None;
+            };
+            let [template, list] = new_args.as_slice() else {
+                return None;
+            };
+            callees.insert(new_item);
+            (*template, *list)
+        }
+        OpKind::Aggregate { .. } => view.inlined_arguments_parts(new_op)?,
+        _ => return None,
     };
 
-    let (pieces, specs) = decode_template(&view.const_bytes(*template)?)?;
-    let (elements, list_spine) = view.list_elements(*list)?;
+    let (template_value, template_bytes) = view.const_bytes_root(template)?;
+    let (pieces, specs) = decode_template(&template_bytes)?;
+    let (elements, list_spine) = view.list_elements(list)?;
     spine.extend(list_spine);
     if specs.len() != elements.len() || pieces.len() != elements.len() + 1 {
         return None;
@@ -953,8 +1558,6 @@ fn prove_site(
 
     let mut args = Vec::with_capacity(elements.len());
     let mut display_calls = Vec::with_capacity(elements.len());
-    let mut callees: BTreeSet<ItemId> = BTreeSet::new();
-    callees.insert(new_item);
     for (element, &spec) in elements.iter().zip(&specs) {
         let mut at = *element;
         spine.push(at);
@@ -966,29 +1569,43 @@ fn prove_site(
                     at = *inner;
                     spine.push(at);
                 }
-                Some(OpKind::Call { .. }) => break at,
+                Some(OpKind::Call { .. } | OpKind::Aggregate { .. }) => break at,
                 _ => return None,
             }
         };
         renames.extend(chain.into_iter().map(|rename| (rename, value)));
         let display_call = view.def_at(value)?;
-        let (arg_op, display_item) = *machinery.get(&display_call)?;
-        let format = match arg_op {
-            StandardOperation::FormatArgumentNewDisplay => ArgFormat::Display,
-            StandardOperation::FormatArgumentNewLowerHex => ArgFormat::LowerHex,
-            StandardOperation::FormatArgumentNewUpperHex => ArgFormat::UpperHex,
+        let display_op = view.func.blocks[display_call.0].op(display_call.1)?;
+        let (format, reference, inlined_self) = match &display_op.kind {
+            OpKind::Call {
+                args: display_args, ..
+            } => {
+                let (arg_op, display_item) = *cx.machinery.get(&display_call)?;
+                let format = match arg_op {
+                    StandardOperation::FormatArgumentNewDisplay => ArgFormat::Display,
+                    StandardOperation::FormatArgumentNewLowerHex => ArgFormat::LowerHex,
+                    StandardOperation::FormatArgumentNewUpperHex => ArgFormat::UpperHex,
+                    _ => return None,
+                };
+                let [reference] = display_args.as_slice() else {
+                    return None;
+                };
+                callees.insert(display_item);
+                (format, *reference, None)
+            }
+            OpKind::Aggregate { .. } => {
+                let (format, reference, self_ty) =
+                    view.inlined_argument_parts(display_op, cx.link_table, cx.items)?;
+                (format, reference, Some(self_ty))
+            }
             _ => return None,
         };
-        let OpKind::Call {
-            args: display_args, ..
-        } = &view.func.blocks[display_call.0].op(display_call.1)?.kind
-        else {
-            return None;
-        };
-        let [reference] = display_args.as_slice() else {
-            return None;
-        };
-        let (root, path, kind) = view.display_source(*reference)?;
+        let (root, path, kind) = view.display_source(reference)?;
+        if let Some(self_ty) = inlined_self {
+            if !self_ty.matches(kind) {
+                return None;
+            }
+        }
         if !supported_arg_spec(format, kind, spec) {
             return None;
         }
@@ -997,15 +1614,15 @@ fn prove_site(
             format,
             spec,
             value,
+            reference,
             root,
             path,
         });
         display_calls.push(display_call);
-        callees.insert(display_item);
     }
-    // Every spine value carries a native text after the commit, so anything else reading one
-    // would read the wrong shape: each must be used exactly once, along the spine.
-    if !spine.iter().all(|v| used_once(*v)) {
+    // Every spine value carries a native text after the commit (or is bypassed when flattened),
+    // so anything else reading one would read the wrong shape: each must be used exactly once.
+    if !spine.iter().all(|v| (cx.used_once)(*v)) {
         return None;
     }
     // The write_fmt receiver must be the exact `&mut String` the builder contract expects.
@@ -1028,6 +1645,7 @@ fn prove_site(
         consumer: (RBlockId(0), 0),
         new_call,
         args_value,
+        template_value,
         display_calls,
         renames,
         pieces,
@@ -1059,14 +1677,29 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
         return Ok(None);
     };
     let operation = match callee {
+        Callee::Nop => match semantic {
+            CallSemantic::Standard(operation)
+                if matches!(
+                    operation,
+                    StandardOperation::FormatArgsNew
+                        | StandardOperation::FormatArgumentNewDisplay
+                        | StandardOperation::FormatArgumentNewLowerHex
+                        | StandardOperation::FormatArgumentNewUpperHex
+                ) =>
+            {
+                *operation
+            }
+            _ => return Ok(None),
+        },
         Callee::Direct { item, .. } => match cx.items.get(item).and_then(|entry| entry.standard) {
             Some(operation) if is_format_machinery(operation) => operation,
-            // The index may not know the item (a driverless lowering); the write_fmt identity is
+            // The index may not know the item (a driverless lowering); the consumer identity is
             // also on the call itself.
             _ => match semantic {
-                CallSemantic::Standard(StandardOperation::StringFmtWriteFmt) => {
-                    StandardOperation::StringFmtWriteFmt
-                }
+                CallSemantic::Standard(
+                    operation @ (StandardOperation::FormatArgsToString
+                    | StandardOperation::StringFmtWriteFmt),
+                ) => *operation,
                 _ => return Ok(None),
             },
         },
@@ -1124,19 +1757,27 @@ pub(crate) fn intercept(cx: &mut JsCx<'_>, op: &Op) -> Res<Option<Lowered>> {
                 return Ok(None);
             };
             let _ = result;
-            let [template, list] = args.as_slice() else {
-                return Err(kernel_decline("marked Arguments::new arity"));
+            let (template, elements) = if matches!(callee, Callee::Nop) {
+                let Some((template, rest)) = args.split_first() else {
+                    return Err(kernel_decline("marked Arguments::new arity"));
+                };
+                (*template, rest.to_vec())
+            } else {
+                let [template, list] = args.as_slice() else {
+                    return Err(kernel_decline("marked Arguments::new arity"));
+                };
+                let Some((elements, _)) = view.list_elements(*list) else {
+                    return Err(kernel_decline(
+                        "marked Arguments::new has no argument array",
+                    ));
+                };
+                (*template, elements)
             };
             let (pieces, _) = view
-                .const_bytes(*template)
+                .const_bytes(template)
                 .as_deref()
                 .and_then(decode_template)
                 .ok_or_else(|| kernel_decline("marked Arguments::new has no constant template"))?;
-            let Some((elements, _)) = view.list_elements(*list) else {
-                return Err(kernel_decline(
-                    "marked Arguments::new has no argument array",
-                ));
-            };
             let mut texts = Vec::with_capacity(elements.len());
             for element in &elements {
                 let value = view.chase_copies(*element);
@@ -1233,30 +1874,48 @@ fn find_placeholder_spec(
     for block in &view.func.blocks {
         for op in block.all_ops() {
             let OpKind::Call {
-                callee: Callee::Direct { item, .. },
+                callee,
                 args,
+                semantic,
                 ..
             } = &op.kind
             else {
                 continue;
             };
-            if items.get(item).and_then(|e| e.standard) != Some(StandardOperation::FormatArgsNew) {
-                continue;
-            }
             let Some(res) = op.result else {
                 continue;
             };
             if view.func.values[res].carrier == Carrier::Baseline {
                 continue;
             }
-            let [template, list] = args.as_slice() else {
-                continue;
-            };
-            let Some((elements, _)) = view.list_elements(*list) else {
-                continue;
+            let (template, elements) = match callee {
+                Callee::Nop
+                    if matches!(
+                        semantic,
+                        CallSemantic::Standard(StandardOperation::FormatArgsNew)
+                    ) =>
+                {
+                    let Some((template, rest)) = args.split_first() else {
+                        continue;
+                    };
+                    (*template, rest.to_vec())
+                }
+                Callee::Direct { item, .. }
+                    if items.get(item).and_then(|e| e.standard)
+                        == Some(StandardOperation::FormatArgsNew) =>
+                {
+                    let [template, list] = args.as_slice() else {
+                        continue;
+                    };
+                    let Some((elements, _)) = view.list_elements(*list) else {
+                        continue;
+                    };
+                    (*template, elements)
+                }
+                _ => continue,
             };
             let Some((_, specs)) = view
-                .const_bytes(*template)
+                .const_bytes(template)
                 .as_deref()
                 .and_then(decode_template)
             else {
