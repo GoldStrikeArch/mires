@@ -1015,6 +1015,7 @@ mod tests {
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
+            identity_free_array_params: std::collections::BTreeMap::new(),
         };
 
         let mut values: IndexVec<ValueId, ValueDef> = IndexVec::new();

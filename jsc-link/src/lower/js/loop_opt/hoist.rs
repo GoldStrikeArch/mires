@@ -532,6 +532,10 @@ fn hoist_loop_field_props(
         .drain()
         .filter_map(|((obj, prop), count)| {
             if count < 2
+                || matches!(
+                    obj.as_str(),
+                    "__rt" | "Math" | "BigInt" | "Object" | "Array" | "String" | "Number" | "Reflect"
+                )
                 || analysis.assigned_in_loop.contains(&obj)
                 || analysis.any_prop_name_written.contains(&prop)
                 || !analysis.loop_non_null.contains(&obj)

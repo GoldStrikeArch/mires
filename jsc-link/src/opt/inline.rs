@@ -485,7 +485,9 @@ impl CostModel {
         } else {
             input.callee_bytes
         };
-        let size_limit = if speed_tiny_exempt {
+        let size_limit = if speed_tiny_exempt
+            || (self.speed && input.is_sole && input.callee_bytes <= 512)
+        {
             input
                 .limit
                 .max(SPEED_HOT_LOOP_CALLER_CAP)

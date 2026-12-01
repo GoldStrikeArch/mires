@@ -133,6 +133,12 @@ pub struct HeapPlan {
     /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
     /// slices (forcing `native_string_enabled = false` and keeping `fast_str_op` bodies live).
     pub fat_str: bool,
+    /// Per-function bitmask (bits `0..64`) of parameters proven never to observe pointer identity
+    /// (`===`, `ptr_eq`, `addr`, `offset_from`, `unwindow`, `dealloc`, `transmute`, or escape via
+    /// return/global/opaque call). Used by `ptr.rs::all_array_refs_identity_free` so `&[E; N]`
+    /// chunk views passed into pure leaf helpers (e.g. `#[inline(never)]` SIMD/ASCII kernels)
+    /// can use zero-Proxy `TypedArray.prototype.subarray` instead of `__rt.array_ref`.
+    pub identity_free_array_params: BTreeMap<JsName, u64>,
 }
 
 /// Conservative default heap plan (Tier A off, all indirect writes keep `_put` / `_boxes`).
@@ -152,6 +158,7 @@ pub static DEFAULT_HEAP_PLAN: HeapPlan = HeapPlan {
     smi_u32_fields: BTreeSet::new(),
     packed_arr_vec_types: BTreeSet::new(),
     fat_str: false,
+    identity_free_array_params: BTreeMap::new(),
 };
 
 impl Default for HeapPlan {
@@ -464,7 +471,14 @@ pub fn analyze_reachable_with_fat_str(
                     isolation.debug_reason,
                 );
             }
-            return reach.finalize_plan(eff_non_rc_raw_alloc, next_string, next_vec);
+            let identity_free_array_params = if opts.is_optimized() && !byte_views.raw_byte_derefs {
+                compute_identity_free_array_params(table, funcs, &reach.reachable_jir)
+            } else {
+                BTreeMap::new()
+            };
+            let mut plan = reach.finalize_plan(eff_non_rc_raw_alloc, next_string, next_vec);
+            plan.identity_free_array_params = identity_free_array_params;
+            return plan;
         }
         if debug_enabled()
             && (next_typed != typed_heap_enabled
@@ -634,8 +648,325 @@ impl ReachOutcome {
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types,
             fat_str: self.fat_str,
+            identity_free_array_params: BTreeMap::new(),
         }
     }
+}
+
+fn is_pure_value_ty(table: &TypeTable, ty: TypeId) -> bool {
+    let peeled = table.peeled(ty);
+    if table.is_zst(peeled) {
+        return true;
+    }
+    match value::kind(table, peeled) {
+        Some(
+            TypeKind::Integer { .. }
+            | TypeKind::Float { .. }
+            | TypeKind::Bool
+            | TypeKind::Char,
+        ) => true,
+        Some(TypeKind::Array { element, .. }) => is_pure_value_ty(table, *element),
+        _ => false,
+    }
+}
+
+fn ptr_elem_family(table: &TypeTable, ty: TypeId) -> Option<TypeId> {
+    let peeled = table.peeled(ty);
+    let pointee = value::pointee_of(table, peeled)?;
+    let p = table.peeled(pointee);
+    match value::kind(table, p) {
+        Some(TypeKind::Array { element, .. } | TypeKind::Slice(element)) => {
+            let e = table.peeled(*element);
+            is_pure_value_ty(table, e).then_some(e)
+        }
+        _ => is_pure_value_ty(table, p).then_some(p),
+    }
+}
+
+fn same_scalar_ptr_family(table: &TypeTable, from: TypeId, to: TypeId) -> bool {
+    matches!(
+        (ptr_elem_family(table, from), ptr_elem_family(table, to)),
+        (Some(a), Some(b)) if a == b
+    )
+}
+
+#[derive(Clone, Copy)]
+enum IdFreeUse<'a> {
+    Op(&'a rcgjs_object::jir::repr::Op),
+    EdgeArg(ValueId),
+    Escape,
+}
+
+struct IdFreeFnUses<'a> {
+    func: &'a Func,
+    interns: &'a Interns,
+    val_uses: Vec<Vec<IdFreeUse<'a>>>,
+    cell_uses: Vec<Vec<&'a rcgjs_object::jir::repr::Op>>,
+}
+
+fn check_identity_free_param(
+    f: &IdFreeFnUses<'_>,
+    seed: ValueId,
+    ok_map: &BTreeMap<JsName, u64>,
+) -> bool {
+    let ty_table = &f.interns.types;
+    let mut seen_vals = BTreeSet::new();
+    let mut seen_cells = BTreeSet::new();
+    let mut queue = vec![seed];
+    while let Some(v) = queue.pop() {
+        if !seen_vals.insert(v) {
+            continue;
+        }
+        for &use_site in &f.val_uses[v.0 as usize] {
+            match use_site {
+                IdFreeUse::EdgeArg(param) => queue.push(param),
+                IdFreeUse::Escape => return false,
+                IdFreeUse::Op(op) => match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) | OpKind::Materialize(_) => {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::Deref(p) if *p == v => {
+                        if let Some(r) = op.result {
+                            if !is_pure_value_ty(ty_table, f.func.values[r].ty) {
+                                queue.push(r);
+                            }
+                        }
+                    }
+                    OpKind::StoreThrough { ptr, v: val } if *ptr == v && *val != v => {}
+                    OpKind::CellStore { cell, v: val } if *val == v => {
+                        if seen_cells.insert(*cell) {
+                            for &cop in &f.cell_uses[cell.0 as usize] {
+                                let Some(r) = cop.result else { return false };
+                                queue.push(r);
+                            }
+                        }
+                    }
+                    OpKind::Field { base, .. } if *base == v => {
+                        if let Some(r) = op.result {
+                            if !is_pure_value_ty(ty_table, f.func.values[r].ty) {
+                                queue.push(r);
+                            }
+                        }
+                    }
+                    OpKind::Aggregate { .. } => {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::SliceView { ptr, .. } if *ptr == v => {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(root_v),
+                        path,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Value(root_v),
+                        path,
+                        ..
+                    } if *root_v == v
+                        && path.iter().all(|pr| {
+                            matches!(
+                                pr,
+                                Proj::Deref
+                                    | Proj::Index(_)
+                                    | Proj::ConstantIndex { .. }
+                                    | Proj::Subslice { .. }
+                                    | Proj::Field { .. }
+                            )
+                        }) =>
+                    {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::Binary {
+                        op: BinaryOp::Offset,
+                        l,
+                        r,
+                        ..
+                    } if *l == v && *r != v => {
+                        let Some(res) = op.result else { return false };
+                        queue.push(res);
+                    }
+                    OpKind::Unary {
+                        op: rcgjs_object::jir::semantic::UnaryOp::PtrMetadata,
+                        v: u,
+                        ..
+                    } if *u == v => {}
+                    OpKind::Intrinsic { name, .. }
+                        if f.interns.str(*name) == Some("ptr_metadata") => {}
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion | CastKind::PtrToPtr,
+                        from,
+                        to,
+                        ..
+                    } if same_scalar_ptr_family(ty_table, *from, *to) => {
+                        let Some(r) = op.result else { return false };
+                        queue.push(r);
+                    }
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Call {
+                        callee: Callee::Direct { link_name, .. },
+                        host: None,
+                        args,
+                        ..
+                    } => {
+                        let Some(callee_str) = f.interns.str(*link_name) else {
+                            return false;
+                        };
+                        let Some(&callee_mask) = ok_map.get(callee_str) else {
+                            return false;
+                        };
+                        for (arg_idx, arg) in args.iter().enumerate() {
+                            if *arg == v
+                                && (arg_idx >= 64 || (callee_mask & (1u64 << arg_idx)) == 0)
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    _ => return false,
+                },
+            }
+        }
+    }
+    true
+}
+
+fn compute_identity_free_array_params(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    reachable_jir: &BTreeSet<JsName>,
+) -> BTreeMap<JsName, u64> {
+    let mut fns: BTreeMap<JsName, IdFreeFnUses<'_>> = BTreeMap::new();
+    let mut ok: BTreeMap<JsName, u64> = BTreeMap::new();
+
+    for name in reachable_jir {
+        let Some(item) = table.get(name) else {
+            continue;
+        };
+        if item.kind != ItemKind::Fn {
+            continue;
+        }
+        let Some(Ok(func)) = funcs.get(name) else {
+            continue;
+        };
+        let Some(interns) = item.jir.interns() else {
+            continue;
+        };
+        let n_params = func.params.len().min(64);
+        if n_params == 0 {
+            continue;
+        }
+        let mut val_uses: Vec<Vec<IdFreeUse<'_>>> = vec![Vec::new(); func.values.len()];
+        let mut cell_uses: Vec<Vec<&rcgjs_object::jir::repr::Op>> =
+            vec![Vec::new(); func.cells.len()];
+        let push_edge =
+            |val_uses: &mut [Vec<IdFreeUse<'_>>], target_id: RBlockId, args: &[ValueId]| {
+                let target = &func.blocks[target_id];
+                for (arg, param) in args.iter().zip(target.params.iter()) {
+                    val_uses[arg.0 as usize].push(IdFreeUse::EdgeArg(*param));
+                }
+            };
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                for v in op.kind.uses() {
+                    val_uses[v.0 as usize].push(IdFreeUse::Op(op));
+                }
+                match &op.kind {
+                    OpKind::CellLoad(c)
+                    | OpKind::BorrowView {
+                        root: Root::Cell(c),
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(c),
+                        ..
+                    } => {
+                        cell_uses[c.0 as usize].push(op);
+                    }
+                    _ => {}
+                }
+            }
+            match &block.term {
+                RTerm::Goto(target, args) => push_edge(&mut val_uses, *target, args),
+                RTerm::Switch {
+                    scrut,
+                    cases,
+                    default,
+                    ..
+                } => {
+                    val_uses[scrut.0 as usize].push(IdFreeUse::Escape);
+                    for (_, target, args) in cases {
+                        push_edge(&mut val_uses, *target, args);
+                    }
+                    push_edge(&mut val_uses, default.0, &default.1);
+                }
+                RTerm::Invoke {
+                    normal, unwind, ..
+                } => {
+                    // `op` is already visited via `block.all_ops()` above.
+                    push_edge(&mut val_uses, normal.0, &normal.1);
+                    push_edge(&mut val_uses, unwind.0, &unwind.1);
+                }
+                RTerm::Return(Some(v)) | RTerm::Throw(Some(v)) => {
+                    val_uses[v.0 as usize].push(IdFreeUse::Escape);
+                }
+                RTerm::Return(None) | RTerm::Throw(None) | RTerm::Unreachable => {}
+            }
+        }
+        let init_mask = if n_params == 64 {
+            u64::MAX
+        } else {
+            (1u64 << n_params) - 1
+        };
+        ok.insert(name.clone(), init_mask);
+        fns.insert(
+            name.clone(),
+            IdFreeFnUses {
+                func,
+                interns,
+                val_uses,
+                cell_uses,
+            },
+        );
+    }
+
+    loop {
+        let mut changed = false;
+        let names: Vec<JsName> = ok.keys().cloned().collect();
+        for name in names {
+            let cur_mask = ok[&name];
+            if cur_mask == 0 {
+                continue;
+            }
+            let f = &fns[&name];
+            let mut next_mask = cur_mask;
+            let n_params = f.func.params.len().min(64);
+            for i in 0..n_params {
+                if (cur_mask & (1u64 << i)) != 0
+                    && !check_identity_free_param(f, f.func.params[i], &ok)
+                {
+                    next_mask &= !(1u64 << i);
+                    changed = true;
+                }
+            }
+            if next_mask != cur_mask {
+                ok.insert(name, next_mask);
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    ok.retain(|_, mask| *mask != 0);
+    ok
 }
 
 #[derive(Clone, Copy)]
@@ -5272,6 +5603,7 @@ mod tests {
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
+            identity_free_array_params: BTreeMap::new(),
         };
         assert!(plan.needs_box_tracking(&interns.types, boxed_adt));
         assert!(!plan.needs_box_tracking(&interns.types, plain_adt));
@@ -5465,6 +5797,7 @@ mod tests {
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
+            identity_free_array_params: BTreeMap::new(),
         };
         assert!(
             !plan.needs_box_tracking(&interns.types, adt_ty),

@@ -3743,6 +3743,29 @@ impl<'a> JsCx<'a> {
                             glue: DropGlue::None,
                             ..
                         } => {}
+                        OpKind::Call {
+                            callee: rcgjs_object::jir::semantic::Callee::Direct { link_name, .. },
+                            host: None,
+                            args,
+                            ..
+                        } => {
+                            let Some(callee_str) = self.interns.str(*link_name) else {
+                                return false;
+                            };
+                            let Some(&mask) = self
+                                .heap
+                                .and_then(|h| h.identity_free_array_params.get(callee_str))
+                            else {
+                                return false;
+                            };
+                            for (arg_idx, arg) in args.iter().enumerate() {
+                                if *arg == v
+                                    && (arg_idx >= 64 || (mask & (1u64 << arg_idx)) == 0)
+                                {
+                                    return false;
+                                }
+                            }
+                        }
                         _ => return false,
                     },
                 }
