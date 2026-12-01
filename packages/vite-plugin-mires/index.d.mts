@@ -9,6 +9,31 @@ export type MiresBuildProfile = "dev" | "release" | "release-speed" | "release-s
 export type MiresRuntimeMode = "inline" | "external" | "none";
 
 /**
+ * React Fast Refresh HMR activation mode for {@link MiresPluginOptions.reactRefresh}.
+ */
+export type MiresReactRefreshMode = "auto" | boolean;
+
+/**
+ * Top-level PascalCase React component export detected by {@link extractReactComponentExports}.
+ */
+export interface MiresReactComponentExport {
+  readonly localName: string;
+  readonly exportName: string;
+}
+
+/**
+ * Options accepted by {@link wrapWithReactRefresh}.
+ */
+export interface MiresReactRefreshWrapOptions {
+  /** Module specifier for the React Fast Refresh runtime (defaults to `"/@react-refresh"`). */
+  refreshRuntimeId?: string;
+  /** Optional pre-extracted component bindings (defaults to calling {@link extractReactComponentExports}). */
+  components?: readonly MiresReactComponentExport[];
+  /** Optional pre-extracted zero-arg `#[component]` factory names (defaults to calling {@link extractMiresComponentFactories}). */
+  componentFactories?: readonly string[];
+}
+
+/**
  * Chunk discovery mode accepted by `cargo mires build --discover-chunks`.
  */
 export type MiresDiscoverChunksMode = "auto" | "on" | "off";
@@ -114,6 +139,17 @@ export interface MiresPluginOptions {
   miresRoot?: string;
   /** Debounce delay in milliseconds for dev-server Rust file rebuilds (defaults to `100`). */
   debounceMs?: number;
+  /**
+   * React Fast Refresh HMR mode in Vite `serve` mode (never active in `build` mode).
+   * - `"auto"` (default): active when `external_imports` includes `"react/jsx-runtime"` or `"react/jsx-dev-runtime"`.
+   * - `true`: always active in `serve` mode.
+   * - `false`: always disabled.
+   */
+  reactRefresh?: MiresReactRefreshMode;
+  /**
+   * Module specifier imported for the React Fast Refresh runtime (defaults to `"/@react-refresh"`).
+   */
+  refreshRuntimeId?: string;
 }
 
 /**
@@ -151,6 +187,7 @@ export interface MiresViteResolvedConfig {
 export interface MiresViteModuleNode {
   readonly id?: string | null;
   readonly file?: string | null;
+  readonly url?: string | null;
 }
 
 /**
@@ -193,12 +230,34 @@ export interface MiresPluginContext {
 export interface MiresVitePlugin {
   readonly name: "vite-plugin-mires";
   configResolved(config: MiresViteResolvedConfig): void;
+  transformIndexHtml(html: string): string;
   buildStart(this: MiresPluginContext): Promise<void>;
   resolveId(source: string, importer?: string): Promise<string | null>;
   load(id: string): Promise<MiresLoadResult | null>;
   configureServer(server: MiresViteDevServer): void;
   closeBundle(): void;
 }
+
+/**
+ * Extracts top-level exported PascalCase React component bindings from emitted ESM code.
+ */
+export function extractReactComponentExports(code: string): MiresReactComponentExport[];
+
+/**
+ * Extracts top-level zero-parameter `#[component]` factory functions (`...___mires_component$h...()`)
+ * emitted by `mires-react-macro` so Fast Refresh can eagerly register internal Rust components.
+ */
+export function extractMiresComponentFactories(code: string): string[];
+
+/**
+ * Appends a React Fast Refresh registration and `import.meta.hot.accept` footer to an emitted ESM
+ * module without shifting original source-map line numbers.
+ */
+export function wrapWithReactRefresh(
+  code: string,
+  moduleId: string,
+  options?: MiresReactRefreshWrapOptions
+): string;
 
 /**
  * Executes `cargo mires build --message-format=json` and parses its build report.

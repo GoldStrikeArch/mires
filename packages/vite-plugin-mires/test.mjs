@@ -4,8 +4,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 
-import defaultMiresPlugin, { miresPlugin, runCargoMiresBuild } from "./index.mjs";
+import defaultMiresPlugin, {
+  extractMiresComponentFactories,
+  extractReactComponentExports,
+  miresPlugin,
+  runCargoMiresBuild,
+  wrapWithReactRefresh,
+} from "./index.mjs";
 
 function createFixtureDir(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-test-"));
@@ -487,4 +494,685 @@ test("supports custom virtualId and extracts JSON report after non-JSON stdout l
   assert.equal(await plugin.resolveId("virtual:rust-ui/counter"), fx.counterPath);
   assert.equal(await plugin.resolveId("virtual:mires"), null);
 });
+
+test("extractReactComponentExports detects PascalCase exports and ignores lowercase utilities, re-exports, and comments/strings", () => {
+  const sample = `
+import { jsx } from "react/jsx-runtime";
+
+// export function CommentedOut() { return null; }
+/* export const BlockCommented = () => null; */
+const str = "export function InsideString() {}";
+const tpl = \`export function InsideTemplate() { \${(() => "}")()} }\`;
+const re = /export function InsideRegex()/;
+const obj = { export: 1 };
+void obj.export;
+
+export function App() {
+  return jsx("div", {});
+}
+
+export async function AsyncPanel() {
+  return jsx("section", {});
+}
+
+export const Counter = () => jsx("button", {}),
+  helperValue = 42,
+  Toolbar = () => jsx("header", {});
+
+export let Sidebar = () => jsx("aside", {});
+export function renderSsr() { return "<div/>"; }
+export function add(a, b) { return a + b; }
+export const version = "1.0.0";
+
+function internalWidget() { return jsx("span", {}); }
+function MainView() { return jsx("main", {}); }
+function __mires_default$RootApp() { return jsx("div", {}); }
+function __mires_default$boot() { return 0; }
+const Card = () => jsx("article", {});
+
+export { internalWidget as MyWidget, Card, renderSsr as ssr, __mires_default$RootApp as default };
+export{MainView as default,__mires_default$boot as default};
+export { RemoteButton, RemoteCard as AliasedCard } from "./remote.mjs";
+export * from "./all.mjs";
+
+export default function DefaultApp() {
+  return jsx("div", {});
+}
+`;
+
+  assert.deepEqual(extractReactComponentExports(sample), [
+    { localName: "App", exportName: "App" },
+    { localName: "AsyncPanel", exportName: "AsyncPanel" },
+    { localName: "Counter", exportName: "Counter" },
+    { localName: "Toolbar", exportName: "Toolbar" },
+    { localName: "Sidebar", exportName: "Sidebar" },
+    { localName: "internalWidget", exportName: "MyWidget" },
+    { localName: "Card", exportName: "Card" },
+    { localName: "__mires_default$RootApp", exportName: "default" },
+    { localName: "MainView", exportName: "default" },
+    { localName: "DefaultApp", exportName: "DefaultApp" },
+  ]);
+
+  // Anonymous `export default function()` has no local binding and must not emit invalid identifier.
+  assert.deepEqual(
+    extractReactComponentExports("export default function() { return null; }\nexport function add(a, b) { return a + b; }\n"),
+    []
+  );
+
+  // Bare `export default Home;` identifier export registers local `Home` under `default`.
+  assert.deepEqual(
+    extractReactComponentExports("function Home() { return null; }\nexport default Home;\n"),
+    [{ localName: "Home", exportName: "default" }]
+  );
+
+  // `export default Home()` is a call expression, not exporting `Home` directly.
+  assert.deepEqual(
+    extractReactComponentExports("export default Home();\n"),
+    []
+  );
+
+  // ASI without semicolons does not bleed into the next statement.
+  assert.deepEqual(
+    extractReactComponentExports("export const First = () => null\nfoo(), NotAnExport()\nexport function Second() {}\n"),
+    [
+      { localName: "First", exportName: "First" },
+      { localName: "Second", exportName: "Second" },
+    ]
+  );
+});
+
+test("wrapWithReactRefresh preserves source-map line numbers, emits valid ESM, and wires Fast Refresh hooks", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-refresh-esm-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const original = [
+    "export function App() { return 'app'; }",
+    "const inner = () => 'widget';",
+    "export { inner as MyWidget };",
+    "export function add(a, b) { return a + b; } // trailing comment without newline",
+  ].join("\n");
+
+  const wrappedDefault = wrapWithReactRefresh(original, "/dist/app.mjs");
+
+  // Original lines 0..3 are preserved verbatim with ZERO prepended lines before original code.
+  const originalLines = original.split("\n");
+  const wrappedLines = wrappedDefault.split("\n");
+  assert.deepEqual(wrappedLines.slice(0, originalLines.length), originalLines);
+
+  // Footer contains hoisted import, __miresRefreshRegister, component registrations, and hot.accept.
+  assert.ok(wrappedDefault.includes('import __miresRefreshRuntime from "/@react-refresh";'));
+  assert.ok(wrappedDefault.includes("globalThis.__miresRefreshRegister = (type, id) => {"));
+  assert.ok(wrappedDefault.includes('if (typeof App === "function") __miresRefreshRuntime.register(App, "/dist/app.mjs App");'));
+  assert.ok(wrappedDefault.includes('if (typeof inner === "function") __miresRefreshRuntime.register(inner, "/dist/app.mjs MyWidget");'));
+  assert.ok(!wrappedDefault.includes('"/dist/app.mjs add"'), "lowercase utility must not be registered");
+  assert.ok(wrappedDefault.includes("import.meta.hot.accept((__nextExports) => {"));
+  assert.ok(wrappedDefault.includes("__miresRefreshRuntime.performReactRefresh();"));
+
+  // Verify the generated ESM actually parses and evaluates cleanly in Node (including trailing import hoisting).
+  const mockRuntimePath = path.join(dir, "mock-refresh-runtime.mjs");
+  const wrappedModulePath = path.join(dir, "wrapped-app.mjs");
+  fs.writeFileSync(
+    mockRuntimePath,
+    [
+      "export default {",
+      "  registrations: [],",
+      "  refreshCount: 0,",
+      "  register(type, id) { this.registrations.push({ type, id }); },",
+      "  performReactRefresh() { this.refreshCount += 1; },",
+      "};",
+      "",
+    ].join("\n")
+  );
+
+  const wrappedForNode = wrapWithReactRefresh(original, "/dist/app.mjs", {
+    refreshRuntimeId: "./mock-refresh-runtime.mjs",
+  });
+  fs.writeFileSync(wrappedModulePath, wrappedForNode);
+
+  const loaded = await import(pathToFileURL(wrappedModulePath).href);
+  assert.equal(loaded.App(), "app");
+  assert.equal(loaded.MyWidget(), "widget");
+  assert.equal(loaded.add(2, 3), 5);
+
+  // Also execute the footer with a simulated `import.meta.hot` to verify registration & performReactRefresh behavior.
+  const simulatedHotPath = path.join(dir, "simulated-hot.mjs");
+  const mockHotCode = [
+    "let __acceptCb = null;",
+    "const __mockHot = { accept(cb) { __acceptCb = cb; } };",
+    "export function __triggerAccept(next) { if (__acceptCb) __acceptCb(next); }",
+    wrappedForNode.replaceAll("import.meta.hot", "__mockHot"),
+  ].join("\n");
+  fs.writeFileSync(simulatedHotPath, mockHotCode);
+
+  const prevReg = globalThis.__miresRefreshRegister;
+  t.after(() => {
+    if (prevReg === undefined) {
+      delete globalThis.__miresRefreshRegister;
+    } else {
+      globalThis.__miresRefreshRegister = prevReg;
+    }
+  });
+
+  const runtime = (await import(pathToFileURL(mockRuntimePath).href)).default;
+  const simMod = await import(pathToFileURL(simulatedHotPath).href);
+  assert.equal(typeof globalThis.__miresRefreshRegister, "function");
+  assert.deepEqual(
+    runtime.registrations.map((r) => [r.type, r.id]),
+    [
+      [simMod.App, "/dist/app.mjs App"],
+      [simMod.MyWidget, "/dist/app.mjs MyWidget"],
+    ]
+  );
+
+  // Lazy internal component registration via globalThis.__miresRefreshRegister forwards to runtime.register.
+  function LazyInternal() {}
+  globalThis.__miresRefreshRegister(LazyInternal, "internal LazyInternal");
+  assert.equal(runtime.registrations.length, 3);
+  assert.equal(runtime.registrations[2].type, LazyInternal);
+  assert.equal(runtime.registrations[2].id, "internal LazyInternal");
+
+  // HMR accept callback triggers performReactRefresh only when __nextExports is truthy.
+  simMod.__triggerAccept(undefined);
+  assert.equal(runtime.refreshCount, 0);
+  simMod.__triggerAccept({ App: simMod.App });
+  assert.equal(runtime.refreshCount, 1);
+});
+
+test("reactRefresh auto-detection, explicit true/false, and serve vs build mode gating", async (t) => {
+  const fx = createFixtureDir(t);
+  fs.writeFileSync(
+    fx.entryPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      "export function App() { return jsx('div', {}); }",
+      "export function renderSsr() { return '<div/>'; }",
+      "//# sourceMappingURL=demo.mjs.map",
+      "",
+    ].join("\n")
+  );
+  fs.writeFileSync(
+    fx.counterPath,
+    [
+      'import { jsx } from "react/jsx-runtime";',
+      "export const Counter = () => jsx('button', {});",
+      "//# sourceMappingURL=counter.mjs.map",
+    ].join("\n")
+  );
+
+  const reactReport = {
+    ...fx.report,
+    external_imports: ["react", "react/jsx-runtime"],
+  };
+  const reactDevRuntimeReport = {
+    ...fx.report,
+    external_imports: ["react", "react/jsx-dev-runtime"],
+  };
+
+  // 1. Default `reactRefresh: "auto"` + `"react/jsx-runtime"` in `serve` mode -> ACTIVE for entry/chunks, OFF for runtime shim.
+  const autoServe = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => reactReport,
+  });
+  autoServe.configResolved({ command: "serve" });
+  await autoServe.buildStart.call({});
+
+  const loadedEntry = await autoServe.load(fx.entryPath);
+  assert.ok(loadedEntry.code.includes('import __miresRefreshRuntime from "/@react-refresh";'));
+  assert.ok(loadedEntry.code.includes(`__miresRefreshRuntime.register(App, ${JSON.stringify(`${fx.entryPath} App`)})`));
+  assert.ok(!loadedEntry.code.includes(`${fx.entryPath} renderSsr`));
+  // Source map preserved with zero line shift on original lines.
+  assert.deepEqual(loadedEntry.map, fx.entryMap);
+  assert.equal(loadedEntry.code.split("\n")[0], 'import { jsx } from "react/jsx-runtime";');
+  assert.equal(loadedEntry.code.split("\n")[1], "export function App() { return jsx('div', {}); }");
+
+  const loadedChunk = await autoServe.load(fx.counterPath);
+  assert.ok(loadedChunk.code.includes(`__miresRefreshRuntime.register(Counter, ${JSON.stringify(`${fx.counterPath} Counter`)})`));
+  assert.deepEqual(loadedChunk.map, fx.counterMap);
+
+  const loadedRuntime = await autoServe.load(fx.runtimePath);
+  assert.equal(loadedRuntime.code, "export const __rt = {};\n");
+  assert.ok(!loadedRuntime.code.includes("__miresRefreshRuntime"), "runtime shim must never be wrapped");
+
+  // 2. Auto-detection also activates on `"react/jsx-dev-runtime"`.
+  const autoDevRuntime = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => reactDevRuntimeReport,
+  });
+  autoDevRuntime.configResolved({ command: "serve" });
+  await autoDevRuntime.buildStart.call({});
+  const loadedDevEntry = await autoDevRuntime.load(fx.entryPath);
+  assert.ok(loadedDevEntry.code.includes("__miresRefreshRuntime"));
+
+  // 3. `build` mode -> NEVER active even with `"react/jsx-runtime"` OR `reactRefresh: true`.
+  const autoBuild = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => reactReport,
+  });
+  autoBuild.configResolved({ command: "build" });
+  await autoBuild.buildStart.call({});
+  const builtEntry = await autoBuild.load(fx.entryPath);
+  assert.ok(!builtEntry.code.includes("__miresRefreshRuntime"));
+  assert.equal(autoBuild.transformIndexHtml("<html><head></head></html>"), "<html><head></head></html>");
+
+  const forcedInBuild = miresPlugin({
+    crateDir: fx.root,
+    reactRefresh: true,
+    execBuild: async () => reactReport,
+  });
+  forcedInBuild.configResolved({ command: "build" });
+  await forcedInBuild.buildStart.call({});
+  const forcedBuildEntry = await forcedInBuild.load(fx.entryPath);
+  assert.ok(!forcedBuildEntry.code.includes("__miresRefreshRuntime"));
+  assert.equal(forcedInBuild.transformIndexHtml("<html><head></head></html>"), "<html><head></head></html>");
+
+  // 4. `reactRefresh: false` -> NEVER active even in `serve` mode with `"react/jsx-runtime"`.
+  const disabledServe = miresPlugin({
+    crateDir: fx.root,
+    reactRefresh: false,
+    execBuild: async () => reactReport,
+  });
+  disabledServe.configResolved({ command: "serve" });
+  await disabledServe.buildStart.call({});
+  const disabledEntry = await disabledServe.load(fx.entryPath);
+  assert.ok(!disabledEntry.code.includes("__miresRefreshRuntime"));
+  assert.equal(disabledServe.transformIndexHtml("<html><head></head></html>"), "<html><head></head></html>");
+
+  // 5. `reactRefresh: true` -> ALWAYS active in `serve` mode even without `react/jsx-runtime`.
+  const forcedServe = miresPlugin({
+    crateDir: fx.root,
+    reactRefresh: true,
+    execBuild: async () => fx.report, // external_imports: ["solid-js", "react"]
+  });
+  forcedServe.configResolved({ command: "serve" });
+  await forcedServe.buildStart.call({});
+  const forcedEntry = await forcedServe.load(fx.entryPath);
+  assert.ok(forcedEntry.code.includes("__miresRefreshRuntime"));
+
+  // 6. Invalid option values throw clear diagnostics.
+  assert.throws(() => miresPlugin({ reactRefresh: "invalid" }), /reactRefresh/);
+  assert.throws(() => miresPlugin({ refreshRuntimeId: "   " }), /refreshRuntimeId/);
+});
+
+test("transformIndexHtml injects React Fast Refresh preamble once and coexists with @vitejs/plugin-react", async (t) => {
+  const fx = createFixtureDir(t);
+  const reactReport = {
+    ...fx.report,
+    external_imports: ["react", "react/jsx-runtime"],
+  };
+
+  const baseHtml = '<!doctype html><html><head lang="en"><title>App</title></head><body><div id="root"></div></body></html>';
+
+  // Auto mode with react/jsx-runtime in serve mode.
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => reactReport,
+  });
+  plugin.configResolved({ command: "serve" });
+  await plugin.buildStart.call({});
+
+  const injected = plugin.transformIndexHtml(baseHtml);
+  assert.ok(injected.includes('<head lang="en">\n<script type="module">'));
+  assert.ok(injected.includes('import RefreshRuntime from "/@react-refresh";'));
+  assert.ok(injected.includes("RefreshRuntime.injectIntoGlobalHook(window);"));
+  assert.ok(injected.includes("window.$RefreshReg$ = () => {};"));
+  assert.ok(injected.includes("window.$RefreshSig$ = () => (type) => type;"));
+  assert.ok(injected.includes("window.__vite_plugin_react_preamble_installed__ = true;"));
+  assert.ok(injected.includes("window.__miresRefreshRegister = (type, id) => {"));
+  assert.ok(injected.includes("RefreshRuntime.register(type, id);"));
+
+  // Idempotent when invoked again on already-transformed HTML.
+  assert.equal(plugin.transformIndexHtml(injected), injected);
+
+  // Coexists cleanly when `@vitejs/plugin-react` already injected `$RefreshReg$`.
+  const withPluginReact =
+    '<html><head><script type="module">window.$RefreshReg$ = () => {}</script></head><body></body></html>';
+  assert.equal(plugin.transformIndexHtml(withPluginReact), withPluginReact);
+
+  // `reactRefresh: true` in serve mode works even before `buildStart` and respects custom `refreshRuntimeId`.
+  const customRuntimePlugin = miresPlugin({
+    crateDir: fx.root,
+    reactRefresh: true,
+    refreshRuntimeId: "/@custom-refresh",
+    execBuild: async () => fx.report,
+  });
+  customRuntimePlugin.configResolved({ command: "serve" });
+  const customHtml = customRuntimePlugin.transformIndexHtml("<div>fragment</div>");
+  assert.ok(customHtml.startsWith('<script type="module">\nimport RefreshRuntime from "/@custom-refresh";'));
+  assert.ok(customHtml.endsWith("<div>fragment</div>"));
+
+  // Inactive when `auto` sees non-React external_imports.
+  const nonReactPlugin = miresPlugin({
+    crateDir: fx.root,
+    execBuild: async () => fx.report,
+  });
+  nonReactPlugin.configResolved({ command: "serve" });
+  await nonReactPlugin.buildStart.call({});
+  assert.equal(nonReactPlugin.transformIndexHtml(baseHtml), baseHtml);
+});
+
+test("triggerDevRebuild dispatches targeted js-update HMR payloads when React Fast Refresh is active, and falls back to full-reload otherwise", async (t) => {
+  const fx = createFixtureDir(t);
+  const reactReport = {
+    ...fx.report,
+    external_imports: ["react", "react/jsx-runtime"],
+  };
+
+  function createMockServer(moduleEntries) {
+    const watcher = new EventEmitter();
+    watcher.add = () => {};
+    const modules = new Map(moduleEntries);
+    const invalidatedIds = [];
+    const wsPayloads = [];
+    const httpServer = new EventEmitter();
+    return {
+      watcher,
+      httpServer,
+      invalidatedIds,
+      wsPayloads,
+      server: {
+        watcher,
+        httpServer,
+        moduleGraph: {
+          getModuleById(id) {
+            return modules.get(id);
+          },
+          getModulesByFile(file) {
+            const mod = modules.get(file);
+            return mod ? new Set([mod]) : undefined;
+          },
+          invalidateModule(mod) {
+            invalidatedIds.push(mod.id);
+          },
+        },
+        ws: {
+          send(payload) {
+            wsPayloads.push(payload);
+          },
+        },
+        config: { logger: { error() {} } },
+      },
+    };
+  }
+
+  // 1. Active Fast Refresh with loaded entry, chunk, runtime shim, and virtual ID in moduleGraph.
+  const mock1 = createMockServer([
+    [fx.entryPath, { id: fx.entryPath, file: fx.entryPath, url: "/@fs/dist/demo.mjs" }],
+    // Minimal mock without `.url` verifies fallback to `mod.id`.
+    [fx.counterPath, { id: fx.counterPath, file: fx.counterPath }],
+    [fx.runtimePath, { id: fx.runtimePath, file: fx.runtimePath, url: "/@fs/dist/shim.mjs" }],
+    ["virtual:mires", { id: "virtual:mires" }],
+  ]);
+
+  const reactPlugin = miresPlugin({
+    crateDir: fx.root,
+    debounceMs: 10,
+    execBuild: async () => reactReport,
+  });
+  reactPlugin.configResolved({ command: "serve" });
+  reactPlugin.configureServer(mock1.server);
+  await reactPlugin.buildStart.call({});
+
+  mock1.watcher.emit("change", fx.libRs);
+  await new Promise((r) => setTimeout(r, 45));
+
+  assert.equal(mock1.wsPayloads.length, 1);
+  assert.equal(mock1.wsPayloads[0].type, "update");
+  assert.equal(mock1.wsPayloads[0].updates.length, 2);
+
+  const byPath = new Map(mock1.wsPayloads[0].updates.map((u) => [u.path, u]));
+  assert.ok(byPath.has("/@fs/dist/demo.mjs"), "entry update should prefer mod.url");
+  assert.ok(byPath.has(fx.counterPath), "chunk update should fall back to mod.id when mod.url is absent");
+  assert.ok(!byPath.has("/@fs/dist/shim.mjs"), "runtime shim must not be sent as self-accepting js-update");
+  assert.ok(!byPath.has("virtual:mires"), "virtual alias must not duplicate entry js-update");
+  for (const update of mock1.wsPayloads[0].updates) {
+    assert.equal(update.type, "js-update");
+    assert.equal(update.acceptedPath, update.path);
+    assert.equal(typeof update.timestamp, "number");
+  }
+  assert.ok(mock1.invalidatedIds.includes(fx.runtimePath), "runtime shim is still invalidated in moduleGraph");
+  mock1.httpServer.emit("close");
+
+  // 2. Active Fast Refresh with empty moduleGraph falls back to full-reload.
+  const mockEmpty = createMockServer([]);
+  const emptyGraphPlugin = miresPlugin({
+    crateDir: fx.root,
+    debounceMs: 10,
+    execBuild: async () => reactReport,
+  });
+  emptyGraphPlugin.configResolved({ command: "serve" });
+  emptyGraphPlugin.configureServer(mockEmpty.server);
+  await emptyGraphPlugin.buildStart.call({});
+
+  mockEmpty.watcher.emit("change", fx.libRs);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepEqual(mockEmpty.wsPayloads, [{ type: "full-reload", path: "*" }]);
+  mockEmpty.httpServer.emit("close");
+
+  // 3. Disabled Fast Refresh (`reactRefresh: false`) sends full-reload even with entry in moduleGraph.
+  const mockDisabled = createMockServer([
+    [fx.entryPath, { id: fx.entryPath, file: fx.entryPath, url: "/@fs/dist/demo.mjs" }],
+  ]);
+  const disabledPlugin = miresPlugin({
+    crateDir: fx.root,
+    debounceMs: 10,
+    reactRefresh: false,
+    execBuild: async () => reactReport,
+  });
+  disabledPlugin.configResolved({ command: "serve" });
+  disabledPlugin.configureServer(mockDisabled.server);
+  await disabledPlugin.buildStart.call({});
+
+  mockDisabled.watcher.emit("change", fx.libRs);
+  await new Promise((r) => setTimeout(r, 45));
+  assert.deepEqual(mockDisabled.wsPayloads, [{ type: "full-reload", path: "*" }]);
+  mockDisabled.httpServer.emit("close");
+});
+
+test("resolves crate-local copied JS assets in out_dir without Fast Refresh wrapping and rebuilds on tracked source edits", async (t) => {
+  const fx = createFixtureDir(t);
+
+  // Source crate-local JS assets tracked in `dep_files` (as produced by Wave 5A `cargo-mires`).
+  const srcHelperPath = path.join(fx.srcDir, "helper.js");
+  const outHelperPath = path.join(fx.outDir, "helper.js");
+  const outSubDir = path.join(fx.outDir, "js");
+  const outUtilsPath = path.join(outSubDir, "utils.mjs");
+  const outNestedPath = path.join(outSubDir, "sub.js");
+  const outsideSecretPath = path.join(fx.srcDir, "secret.js");
+
+  fs.mkdirSync(outSubDir, { recursive: true });
+  fs.writeFileSync(srcHelperPath, "export function Helper() { return 'v1'; }\n");
+  fs.writeFileSync(outHelperPath, "export function Helper() { return 'v1'; }\n");
+  fs.writeFileSync(outUtilsPath, 'import { sub } from "./sub.js";\nexport const util = () => sub();\n');
+  fs.writeFileSync(outNestedPath, "export function sub() { return 7; }\n");
+  fs.writeFileSync(outsideSecretPath, "export const secret = true;\n");
+
+  let buildCount = 0;
+  const reactReportWithLocalAsset = {
+    ...fx.report,
+    external_imports: ["react", "react/jsx-runtime"],
+    dep_files: [...fx.report.dep_files, srcHelperPath],
+  };
+
+  const watcher = new EventEmitter();
+  const addedWatchPaths = [];
+  watcher.add = (paths) => {
+    addedWatchPaths.push(...(Array.isArray(paths) ? paths : [paths]));
+  };
+  const invalidatedIds = [];
+  const wsPayloads = [];
+  const httpServer = new EventEmitter();
+  const modules = new Map([
+    [fx.entryPath, { id: fx.entryPath, file: fx.entryPath, url: "/@fs/dist/demo.mjs" }],
+    [outHelperPath, { id: outHelperPath, file: outHelperPath, url: "/@fs/dist/helper.js" }],
+  ]);
+
+  const plugin = miresPlugin({
+    crateDir: fx.root,
+    debounceMs: 15,
+    execBuild: async () => {
+      buildCount += 1;
+      // Simulate cargo-mires copying updated crate-local JS asset into out_dir on rebuild.
+      fs.copyFileSync(srcHelperPath, outHelperPath);
+      return reactReportWithLocalAsset;
+    },
+  });
+
+  plugin.configResolved({ command: "serve" });
+  plugin.configureServer({
+    watcher,
+    httpServer,
+    moduleGraph: {
+      getModuleById(id) {
+        return modules.get(id);
+      },
+      getModulesByFile(file) {
+        const mod = modules.get(file);
+        return mod ? new Set([mod]) : undefined;
+      },
+      invalidateModule(mod) {
+        invalidatedIds.push(mod.id);
+      },
+    },
+    ws: {
+      send(payload) {
+        wsPayloads.push(payload);
+      },
+    },
+    config: { logger: { error() {} } },
+  });
+
+  await plugin.buildStart.call({});
+  assert.equal(buildCount, 1);
+  assert.ok(addedWatchPaths.includes(srcHelperPath), "tracked crate-local JS source should be watched");
+
+  // Resolves copied local JS asset from emitted Mires entry module.
+  assert.equal(await plugin.resolveId("./helper.js", fx.entryPath), outHelperPath);
+  assert.equal(await plugin.resolveId("./js/utils.mjs", fx.entryPath), outUtilsPath);
+  // Resolves nested relative imports between copied local JS assets inside out_dir.
+  assert.equal(await plugin.resolveId("./sub.js", outUtilsPath), outNestedPath);
+  assert.equal(await plugin.resolveId("../helper.js", outUtilsPath), outHelperPath);
+
+  // Rejects path traversal outside out_dir, missing files, and directories.
+  assert.equal(await plugin.resolveId("../src/secret.js", fx.entryPath), null);
+  assert.equal(await plugin.resolveId("./does-not-exist.js", fx.entryPath), null);
+  assert.equal(await plugin.resolveId("./js", fx.entryPath), null);
+
+  // Loads copied local JS asset cleanly WITHOUT React Fast Refresh wrapping even though Fast Refresh is active.
+  const loadedHelperV1 = await plugin.load(outHelperPath);
+  assert.ok(loadedHelperV1);
+  assert.equal(loadedHelperV1.code, "export function Helper() { return 'v1'; }\n");
+  assert.equal(loadedHelperV1.map, null);
+  assert.ok(!loadedHelperV1.code.includes("__miresRefreshRuntime"));
+
+  // Editing the copied file inside out_dir must NOT trigger a rebuild loop.
+  watcher.emit("change", outHelperPath);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(buildCount, 1);
+
+  // Editing the tracked source file in dep_files DOES trigger a rebuild, invalidates helper.js, and updates HMR.
+  fs.writeFileSync(srcHelperPath, "export function Helper() { return 'v2'; }\n");
+  watcher.emit("change", srcHelperPath);
+  await new Promise((r) => setTimeout(r, 60));
+
+  assert.equal(buildCount, 2, "edit to tracked crate-local JS asset should trigger rebuild");
+  assert.ok(invalidatedIds.includes(outHelperPath), "copied local JS asset module should be invalidated");
+  assert.equal(wsPayloads.length, 1);
+  assert.equal(wsPayloads[0].type, "update");
+  assert.deepEqual(
+    wsPayloads[0].updates.map((u) => u.path),
+    ["/@fs/dist/demo.mjs"],
+    "only HMR-eligible entry/chunk module should be emitted as js-update, not plain helper.js"
+  );
+
+  // Direct load() after rebuild (without calling resolveId again) still serves updated helper.js unwrapped.
+  const loadedHelperV2 = await plugin.load(outHelperPath);
+  assert.ok(loadedHelperV2);
+  assert.equal(loadedHelperV2.code, "export function Helper() { return 'v2'; }\n");
+  assert.ok(!loadedHelperV2.code.includes("__miresRefreshRuntime"));
+
+  httpServer.emit("close");
+});
+
+test("extractMiresComponentFactories warms internal #[component] factories before performReactRefresh", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "vite-plugin-mires-factories-"));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const sample = [
+    "// function fake___mires_component$h1111111111111111() {}",
+    "function vite_react_app$impl_16___mires_component$closure_0$h220a5a5455dbcd9e(_1) { return null; }",
+    "function vite_react_app$impl_16___mires_component$h850f4d7e9af4d097() {",
+    "  const fn = () => 'card';",
+    "  globalThis.__miresRefreshRegister?.(fn, 'vite_react_app::Card');",
+    "  return fn;",
+    "}",
+    "function vite_react_app$impl_19___mires_component$h4a0d2c2d56a4a090() {",
+    "  const fn = () => 'counter';",
+    "  globalThis.__miresRefreshRegister?.(fn, 'vite_react_app::CounterPanel');",
+    "  return fn;",
+    "}",
+    "function hasArgs___mires_component$h1234567890abcdef(x) { return x; }",
+    "function outer() { function nested___mires_component$h1234567890abcdef() {} return nested___mires_component$h1234567890abcdef; }",
+    "export function App() { return 'app'; }",
+    "",
+  ].join("\n");
+
+  assert.deepEqual(extractMiresComponentFactories(sample), [
+    "vite_react_app$impl_16___mires_component$h850f4d7e9af4d097",
+    "vite_react_app$impl_19___mires_component$h4a0d2c2d56a4a090",
+  ]);
+
+  const mockRuntimePath = path.join(dir, "mock-refresh.mjs");
+  fs.writeFileSync(
+    mockRuntimePath,
+    [
+      "export default {",
+      "  registrations: [],",
+      "  register(type, id) { this.registrations.push({ type, id }); },",
+      "  performReactRefresh() {},",
+      "};",
+      "",
+    ].join("\n")
+  );
+
+  const wrapped = wrapWithReactRefresh(sample, "/dist/app.mjs", {
+    refreshRuntimeId: "./mock-refresh.mjs",
+  });
+  // Zero line shift on original lines.
+  assert.deepEqual(
+    wrapped.split("\n").slice(0, sample.trimEnd().split("\n").length),
+    sample.trimEnd().split("\n")
+  );
+
+  const simPath = path.join(dir, "sim.mjs");
+  fs.writeFileSync(
+    simPath,
+    [
+      "const __mockHot = { accept() {} };",
+      wrapped.replaceAll("import.meta.hot", "__mockHot"),
+    ].join("\n")
+  );
+
+  const prevReg = globalThis.__miresRefreshRegister;
+  t.after(() => {
+    if (prevReg === undefined) delete globalThis.__miresRefreshRegister;
+    else globalThis.__miresRefreshRegister = prevReg;
+  });
+
+  const runtime = (await import(pathToFileURL(mockRuntimePath).href)).default;
+  await import(pathToFileURL(simPath).href);
+
+  assert.deepEqual(
+    runtime.registrations.map((r) => r.id),
+    [
+      "vite_react_app::Card",
+      "vite_react_app::CounterPanel",
+      "/dist/app.mjs App",
+    ]
+  );
+});
+
 

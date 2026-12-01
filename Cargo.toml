@@ -13,6 +13,8 @@ members = [
     "mires-js",
     "mires",
     "mires-web",
+    "mires-react-macro",
+    "mires-react",
     "cargo-mires",
     "js-extern-macro",
     "js-macro",

@@ -7,6 +7,8 @@ Thin, zero-dependency Vite plugin for compiling Rust crates to native JavaScript
 - **Zero runtime dependencies** — uses only `node:child_process`, `node:fs`, and `node:path`.
 - **Virtual module resolution** — imports `virtual:mires` (entry module) and `virtual:mires/<chunk>` (auto-discovered islands / code-split chunks).
 - **External npm imports** — bare module imports emitted by Rust `#[js(module = "solid-js", ...)]` / `#[js(module = "react", ...)]` are listed in `external_imports` and passed straight through to Vite's normal `node_modules` resolver.
+- **Crate-local JS assets** — resolves relative `./...` / `../...` helper modules copied by `cargo-mires` into `out_dir` (while blocking traversal outside `out_dir`) and watches their source paths in `dep_files` for live rebuilds.
+- **React Fast Refresh HMR** — automatically enables React Fast Refresh in Vite `serve` mode when `react/jsx-runtime` or `react/jsx-dev-runtime` is detected (`reactRefresh: "auto"`), injects the Fast Refresh preamble idempotently via `transformIndexHtml`, registers exported PascalCase components and `window.__miresRefreshRegister` without shifting source-map line numbers, and sends targeted `js-update` HMR payloads instead of full page reloads.
 - **Rust source map composition** — loads adjacent `.mjs.map` files and strips trailing `//# sourceMappingURL=...` comments so Vite composes Rust line/column mappings cleanly.
 - **Dev watch & live reload** — tracks every Rust source file and `Cargo.toml` reported in `dep_files`, debounces edits, rebuilds via `cargo mires build`, invalidates Vite's module graph, and triggers reload.
 - **Mode-aware profiles** — defaults to `dev` in `vite` dev server and `release-size` in `vite build` (overrideable via `profile`).
@@ -61,6 +63,8 @@ import { mountCounter } from "virtual:mires/counter";
 | `emitDts` | `boolean` | `true` | Emit `.d.mts` TypeScript declarations (`--dts` / `--no-dts`) |
 | `sourceMap` | `boolean` | `true` | Emit and compose Rust source maps (`--source-map` / `--no-source-map`) |
 | `debounceMs` | `number` | `100` | Debounce window (ms) for dev-server Rust rebuilds |
+| `reactRefresh` | `"auto" \| boolean` | `"auto"` | Enable React Fast Refresh HMR in Vite `serve` mode (`"auto"` checks for `react/jsx-runtime` / `react/jsx-dev-runtime`) |
+| `refreshRuntimeId` | `string` | `"/@react-refresh"` | Runtime module specifier imported by the Fast Refresh preamble and module wrapper |
 
 ## Testing
 

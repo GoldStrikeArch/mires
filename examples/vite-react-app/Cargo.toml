@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "vite-react-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mires = { path = "../../mires" }
+mires-react = { path = "../../mires-react" }
+mires-web = { path = "../../mires-web" }

@@ -241,6 +241,23 @@ name = "mires-marker-abi"
 version = "0.1.0"
 
 [[package]]
+name = "mires-react"
+version = "0.1.0"
+dependencies = [
+ "mires",
+ "mires-react-macro",
+]
+
+[[package]]
+name = "mires-react-macro"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "mires-web"
 version = "0.1.0"
 dependencies = [
