@@ -9,11 +9,11 @@ use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, TryVisit, UnOp, Visit, VisitM
 use super::super::ast_util::{
     alloc_fresh_local, any_local_expr_in_stmts, collect_closure_captured,
     collect_written_idents_stmts, count_ident_reads_expr, count_ident_reads_stmts, exact_f64_lit,
-    exact_i32, exact_u32, expr_has_side_effect, is_panic_callee, is_pos_zero, is_pure_atom,
-    is_pure_math_callee, is_zero_num, math_call, rt_member, scan_local_rw_usage,
-    stmt_may_exit_non_throw, stmts_definitely_diverge, tally_ident_mentions_in,
-    tally_ident_reads_stmt, to_i32_bits, visit_local_blocks_mut, visit_local_writes_stmts,
-    ClosureShadowMode, LocalWrite,
+    exact_i32, exact_u32, expr_has_side_effect, expr_mentions_ident, is_one_num, is_panic_callee,
+    is_pos_zero, is_pure_atom, is_pure_math_callee, is_zero_num, math_call, rt_member,
+    scan_local_rw_usage, stmt_may_exit_non_throw, stmts_definitely_diverge, stmts_definitely_exit,
+    tally_ident_mentions_in, tally_ident_reads_stmt, to_i32_bits, visit_local_blocks_mut,
+    visit_local_writes_stmts, ClosureShadowMode, LocalWrite,
 };
 use super::super::i64_pair;
 
@@ -972,6 +972,96 @@ fn mask_covering_u32(c: u32) -> Option<u32> {
     }
 }
 
+/// Recognizes a cheap, side-effect-free dynamic alignment mask expression: either an `Ident`
+/// (`m`) or `align - 1` (optionally wrapped in `>>> 0` or `| 0`) where `align` is an `Ident`.
+fn is_pure_dynamic_mask(expr: &Expr) -> bool {
+    if exact_u32(expr).is_some() {
+        return false;
+    }
+    match strip_u32_or_i32(expr) {
+        Expr::Ident(_) => true,
+        Expr::Binary(BinOp::Sub, lhs, rhs) => {
+            matches!(strip_u32_or_i32(lhs), Expr::Ident(_)) && is_one_num(rhs)
+        }
+        _ => false,
+    }
+}
+
+/// Builds `(mask & 15) === mask ? __rt.ptr_align_mask(ptr, size, mask) : fallback`.
+fn build_dynamic_mask_cond(ptr: &Expr, size: &Expr, mask: &Expr, fallback: Expr) -> Expr {
+    let cond = jsast::binary(
+        BinOp::StrictEq,
+        jsast::binary(BinOp::BitAnd, mask.clone(), jsast::num(15.0)),
+        mask.clone(),
+    );
+    let fast = jsast::rt_call(
+        "ptr_align_mask",
+        vec![ptr.clone(), size.clone(), mask.clone()],
+    );
+    jsast::cond(cond, fast, fallback)
+}
+
+/// Builds `((mask & 15) === mask && ((mask + 1) & mask) === 0) ? __rt.ptr_align_mask(ptr, size, mask) : fallback`
+/// for dynamic `align_offset` round-up sequences where `mask + 1` must be a power of two in `{1, 2, 4, 8, 16}`.
+fn build_dynamic_pow2_mask_cond(ptr: &Expr, size: &Expr, mask: &Expr, fallback: Expr) -> Expr {
+    let in_low_bits = jsast::binary(
+        BinOp::StrictEq,
+        jsast::binary(BinOp::BitAnd, mask.clone(), jsast::num(15.0)),
+        mask.clone(),
+    );
+    let pow2_minus_1 = jsast::binary(
+        BinOp::StrictEq,
+        jsast::binary(
+            BinOp::BitAnd,
+            jsast::binary(BinOp::Add, mask.clone(), jsast::num(1.0)),
+            mask.clone(),
+        ),
+        jsast::num(0.0),
+    );
+    let cond = jsast::binary(BinOp::And, in_low_bits, pow2_minus_1);
+    let fast = jsast::rt_call(
+        "ptr_align_mask",
+        vec![ptr.clone(), size.clone(), mask.clone()],
+    );
+    jsast::cond(cond, fast, fallback)
+}
+
+/// Builds `((align & 31) === align && align > 0 && align <= 16 && (align & (align - 1)) === 0)
+/// ? __rt.ptr_align_mask(ptr, size, align - 1) : fallback`.
+fn build_dynamic_rem_cond(ptr: &Expr, size: &Expr, align: &Expr, fallback: Expr) -> Expr {
+    let align_m1 = jsast::binary(BinOp::Sub, align.clone(), jsast::num(1.0));
+    let is_small_int = jsast::binary(
+        BinOp::StrictEq,
+        jsast::binary(BinOp::BitAnd, align.clone(), jsast::num(31.0)),
+        align.clone(),
+    );
+    let gt_zero = jsast::binary(BinOp::Gt, align.clone(), jsast::num(0.0));
+    let le_16 = jsast::binary(BinOp::Le, align.clone(), jsast::num(16.0));
+    let is_pow2 = jsast::binary(
+        BinOp::StrictEq,
+        jsast::binary(BinOp::BitAnd, align.clone(), align_m1.clone()),
+        jsast::num(0.0),
+    );
+    let cond = jsast::binary(
+        BinOp::And,
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::And, is_small_int, gt_zero),
+            le_16,
+        ),
+        is_pow2,
+    );
+    let fast = jsast::rt_call("ptr_align_mask", vec![ptr.clone(), size.clone(), align_m1]);
+    jsast::cond(cond, fast, fallback)
+}
+
+fn is_already_guarded_dynamic_align(expr: &Expr) -> bool {
+    let Expr::Cond(_, then_e, _) = expr else {
+        return false;
+    };
+    matches!(then_e.as_ref(), Expr::Call(callee, args) if args.len() == 3 && rt_member(callee) == Some("ptr_align_mask"))
+}
+
 struct InlineAddrMaskRewriter;
 
 impl VisitMut for InlineAddrMaskRewriter {
@@ -982,6 +1072,10 @@ impl VisitMut for InlineAddrMaskRewriter {
     }
 
     fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        // Keep dynamic-align rewrites idempotent if the pass is ever re-run.
+        if is_already_guarded_dynamic_align(expr) {
+            return;
+        }
         jsast::walk_expr_mut(self, expr);
         match expr {
             Expr::Binary(BinOp::BitAnd, l, r) => {
@@ -994,6 +1088,33 @@ impl VisitMut for InlineAddrMaskRewriter {
                 if let Some(m) = exact_u32(l) {
                     if let Some(call) = super::super::ptr::simplify_addr_align_mask(r, m) {
                         *expr = call;
+                        return;
+                    }
+                }
+                // Inline dynamic mask: `(__rt.addr(p, sz) [>>> 0 | | 0]) & mask` (or commuted).
+                if is_pure_dynamic_mask(r) {
+                    if let Some((ptr, size, _)) = match_addr_call_rhs(l) {
+                        if !expr_has_side_effect(&ptr) && !expr_has_side_effect(&size) {
+                            let fallback = jsast::binary(
+                                BinOp::BitAnd,
+                                jsast::rt_call("addr", vec![ptr.clone(), size.clone()]),
+                                (**r).clone(),
+                            );
+                            *expr = build_dynamic_mask_cond(&ptr, &size, r, fallback);
+                            return;
+                        }
+                    }
+                }
+                if is_pure_dynamic_mask(l) {
+                    if let Some((ptr, size, _)) = match_addr_call_rhs(r) {
+                        if !expr_has_side_effect(&ptr) && !expr_has_side_effect(&size) {
+                            let fallback = jsast::binary(
+                                BinOp::BitAnd,
+                                jsast::rt_call("addr", vec![ptr.clone(), size.clone()]),
+                                (**l).clone(),
+                            );
+                            *expr = build_dynamic_mask_cond(&ptr, &size, l, fallback);
+                        }
                     }
                 }
             }
@@ -1005,6 +1126,17 @@ impl VisitMut for InlineAddrMaskRewriter {
                                 super::super::ptr::simplify_addr_align_mask(l, c - 1)
                             {
                                 *expr = call;
+                                return;
+                            }
+                        }
+                    }
+                    // Inline dynamic unsigned remainder: `(__rt.addr(p, sz) >>> 0) % align`.
+                    if matches!(r.as_ref(), Expr::Ident(_)) {
+                        if let Some((ptr, size, true)) = match_addr_call_rhs(l) {
+                            if !expr_has_side_effect(&ptr) && !expr_has_side_effect(&size) {
+                                let fallback =
+                                    jsast::binary(BinOp::Rem, (**l).clone(), (**r).clone());
+                                *expr = build_dynamic_rem_cond(&ptr, &size, r, fallback);
                             }
                         }
                     }
@@ -1237,8 +1369,9 @@ impl VisitMut for AddrLocalRewriter<'_> {
 }
 
 /// Rewrites single-assignment `__rt.addr(ptr, size)` locals whose reads only observe the low
-/// `<= 4` alignment bits (such as `core::ptr::align_offset(2|4|8|16)`, `is_aligned`, and `& mask`)
-/// to zero-mint `__rt.ptr_align_mask(ptr, size, mask)`, then eliminates any dead bare or
+/// `<= 4` alignment bits (such as `core::ptr::align_offset(2|4|8|16)`, `is_aligned`, and `& mask`),
+/// dynamic `align_offset` masks/remainders, guarded lazy `addr` locals (e.g. `core::fmt::write`),
+/// and `size === 1` address differences (`addr_diff`), then eliminates any dead bare or
 /// unread-local `__rt.ptr_align_mask` statements with side-effect-free arguments.
 pub(super) fn lower_addr_align_mask_locals(
     body: &mut Vec<Stmt>,
@@ -1246,6 +1379,9 @@ pub(super) fn lower_addr_align_mask_locals(
     local_names: &HashSet<String>,
 ) {
     rewrite_addr_align_mask_locals(body, params, local_names);
+    lower_dynamic_addr_align_locals(body, params, local_names);
+    lower_guarded_lazy_addr_locals(body, params, local_names);
+    lower_addr_diff_stmts(body);
     eliminate_dead_ptr_align_mask(body, params);
 }
 
@@ -1363,6 +1499,2336 @@ fn rewrite_addr_align_mask_locals(
     for stmt in body.iter_mut() {
         rewriter.visit_stmt_mut(stmt);
     }
+}
+
+// =============================================================================================
+// Shared helpers for guarded lazy `addr`, dynamic `align_offset`, and `addr_diff`
+// =============================================================================================
+
+#[derive(Clone, Debug)]
+struct PtrDeps {
+    idents: HashSet<String>,
+    reads_heap: bool,
+    has_non_local_or_captured: bool,
+}
+
+fn analyze_ptr_deps(
+    exprs: &[&Expr],
+    local_names: &HashSet<String>,
+    param_set: &HashSet<&str>,
+    closure_captured: &HashSet<String>,
+) -> PtrDeps {
+    struct Collector {
+        idents: HashSet<String>,
+        reads_heap: bool,
+    }
+    impl Visit for Collector {
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Ident(n) => {
+                    self.idents.insert(n.clone());
+                }
+                Expr::Member(obj, _) => {
+                    self.reads_heap = true;
+                    self.visit_expr(obj);
+                }
+                Expr::Index(obj, idx) => {
+                    self.reads_heap = true;
+                    self.visit_expr(obj);
+                    self.visit_expr(idx);
+                }
+                Expr::Arrow(..) => {}
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut c = Collector {
+        idents: HashSet::new(),
+        reads_heap: false,
+    };
+    for e in exprs {
+        c.visit_expr(e);
+    }
+    let has_non_local_or_captured = c.idents.iter().any(|n| {
+        closure_captured.contains(n)
+            || (!local_names.contains(n) && !param_set.contains(n.as_str()))
+    });
+    PtrDeps {
+        idents: c.idents,
+        reads_heap: c.reads_heap,
+        has_non_local_or_captured,
+    }
+}
+
+fn is_non_mutating_addr_helper_call(callee: &Expr) -> bool {
+    is_pure_math_callee(callee)
+        || matches!(
+            rt_member(callee),
+            Some("addr" | "ptr_align_mask" | "ptr_is_null" | "addr_diff")
+        )
+}
+
+fn expr_clobbers_ptr(expr: &Expr, deps: &PtrDeps) -> bool {
+    struct Clobber<'a>(&'a PtrDeps);
+    impl TryVisit for Clobber<'_> {
+        type Break = ();
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Raw(_) => ControlFlow::Break(()),
+                Expr::New(..) => {
+                    if self.0.reads_heap || self.0.has_non_local_or_captured {
+                        ControlFlow::Break(())
+                    } else {
+                        jsast::try_walk_expr(self, expr)
+                    }
+                }
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
+                    if let Expr::Ident(n) = lhs.as_ref() {
+                        if self.0.idents.contains(n) {
+                            return ControlFlow::Break(());
+                        }
+                        self.visit_expr(rhs)
+                    } else if self.0.reads_heap {
+                        ControlFlow::Break(())
+                    } else {
+                        self.visit_expr(lhs)?;
+                        self.visit_expr(rhs)
+                    }
+                }
+                Expr::Call(callee, args) => {
+                    if (self.0.reads_heap || self.0.has_non_local_or_captured)
+                        && !is_non_mutating_addr_helper_call(callee)
+                    {
+                        return ControlFlow::Break(());
+                    }
+                    for arg in args {
+                        self.visit_expr(arg)?;
+                    }
+                    ControlFlow::Continue(())
+                }
+                Expr::Arrow(..) => ControlFlow::Continue(()),
+                _ => jsast::try_walk_expr(self, expr),
+            }
+        }
+    }
+    Clobber(deps).visit_expr(expr).is_break()
+}
+
+fn stmt_clobbers_ptr(stmt: &Stmt, deps: &PtrDeps) -> bool {
+    match stmt {
+        Stmt::ExprStmt(e) | Stmt::Return(Some(e)) | Stmt::Throw(e) => expr_clobbers_ptr(e, deps),
+        Stmt::Let(n, init) => {
+            deps.idents.contains(n) || init.as_ref().is_some_and(|e| expr_clobbers_ptr(e, deps))
+        }
+        Stmt::Const(n, e) => deps.idents.contains(n) || expr_clobbers_ptr(e, deps),
+        Stmt::Lets(decls) => decls.iter().any(|(n, init)| {
+            deps.idents.contains(n) || init.as_ref().is_some_and(|e| expr_clobbers_ptr(e, deps))
+        }),
+        Stmt::If(c, a, b) => {
+            expr_clobbers_ptr(c, deps)
+                || a.iter().any(|s| stmt_clobbers_ptr(s, deps))
+                || b.as_ref()
+                    .is_some_and(|b| b.iter().any(|s| stmt_clobbers_ptr(s, deps)))
+        }
+        Stmt::Block(b) => b.iter().any(|s| stmt_clobbers_ptr(s, deps)),
+        Stmt::Labeled(_, inner) => stmt_clobbers_ptr(inner, deps),
+        Stmt::FunctionDecl { name, .. } => deps.idents.contains(name),
+        Stmt::LoopForever(..)
+        | Stmt::While(..)
+        | Stmt::Switch(..)
+        | Stmt::TryCatch { .. }
+        | Stmt::Raw(_) => true,
+        Stmt::Return(None)
+        | Stmt::Break(_)
+        | Stmt::Continue(_)
+        | Stmt::Comment(_)
+        | Stmt::Loc(_)
+        | Stmt::Import { .. } => false,
+    }
+}
+
+/// Whether `expr` cannot throw or produce side effects (no calls, no property/index dereferences,
+/// no assignments, no constructors, no raw JS).
+fn expr_is_pure_non_throwing(expr: &Expr) -> bool {
+    struct Check;
+    impl TryVisit for Check {
+        type Break = ();
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            match expr {
+                Expr::Num(_)
+                | Expr::RawNum(_)
+                | Expr::BigInt(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Undefined
+                | Expr::Null
+                | Expr::Ident(_)
+                | Expr::Arrow(..) => ControlFlow::Continue(()),
+                Expr::Unary(_, e) => self.visit_expr(e),
+                Expr::Binary(_, l, r) => {
+                    self.visit_expr(l)?;
+                    self.visit_expr(r)
+                }
+                Expr::Cond(c, t, f) => {
+                    self.visit_expr(c)?;
+                    self.visit_expr(t)?;
+                    self.visit_expr(f)
+                }
+                Expr::Array(items) | Expr::Seq(items) => {
+                    for it in items {
+                        self.visit_expr(it)?;
+                    }
+                    ControlFlow::Continue(())
+                }
+                Expr::Object(entries) => {
+                    for (_, v) in entries {
+                        self.visit_expr(v)?;
+                    }
+                    ControlFlow::Continue(())
+                }
+                Expr::Call(callee, args) if is_pure_math_callee(callee) => {
+                    for arg in args {
+                        self.visit_expr(arg)?;
+                    }
+                    ControlFlow::Continue(())
+                }
+                _ => ControlFlow::Break(()),
+            }
+        }
+    }
+    Check.visit_expr(expr).is_continue()
+}
+
+/// Whether `stmt` is a straight-line local assignment/declaration that cannot throw or exit.
+fn stmt_is_pure_non_exiting_for_sink(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let(_, init) => init.as_ref().is_none_or(expr_is_pure_non_throwing),
+        Stmt::Const(_, init) => expr_is_pure_non_throwing(init),
+        Stmt::Lets(decls) => decls
+            .iter()
+            .all(|(_, init)| init.as_ref().is_none_or(expr_is_pure_non_throwing)),
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+            matches!(lhs.as_ref(), Expr::Ident(_)) && expr_is_pure_non_throwing(rhs)
+        }
+        Stmt::Comment(_) | Stmt::Loc(_) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DefKind {
+    Assign,
+    Let,
+    Const,
+    Lets(usize),
+}
+
+fn match_local_def_stmt<'a>(stmt: &'a Stmt, target: &str) -> Option<(DefKind, &'a Expr)> {
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) if matches!(lhs.as_ref(), Expr::Ident(n) if n == target) => {
+            Some((DefKind::Assign, rhs.as_ref()))
+        }
+        Stmt::Let(n, Some(rhs)) if n == target => Some((DefKind::Let, rhs)),
+        Stmt::Const(n, rhs) if n == target => Some((DefKind::Const, rhs)),
+        Stmt::Lets(decls) => decls.iter().enumerate().find_map(|(i, (n, init))| {
+            (n == target)
+                .then_some(init.as_ref())
+                .flatten()
+                .map(|rhs| (DefKind::Lets(i), rhs))
+        }),
+        _ => None,
+    }
+}
+
+fn match_any_local_def_stmt(stmt: &Stmt) -> Option<(&str, DefKind, &Expr)> {
+    match stmt {
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+            let Expr::Ident(n) = lhs.as_ref() else {
+                return None;
+            };
+            Some((n.as_str(), DefKind::Assign, rhs.as_ref()))
+        }
+        Stmt::Let(n, Some(rhs)) => Some((n.as_str(), DefKind::Let, rhs)),
+        Stmt::Const(n, rhs) => Some((n.as_str(), DefKind::Const, rhs)),
+        Stmt::Lets(decls) if decls.len() == 1 => {
+            let (n, Some(rhs)) = &decls[0] else {
+                return None;
+            };
+            Some((n.as_str(), DefKind::Lets(0), rhs))
+        }
+        _ => None,
+    }
+}
+
+fn remove_def_at(stmts: &mut Vec<Stmt>, idx: usize, kind: DefKind, keep_let_decl: bool) {
+    match kind {
+        DefKind::Assign => {
+            stmts.remove(idx);
+        }
+        DefKind::Let | DefKind::Const => {
+            if keep_let_decl {
+                let name = match &stmts[idx] {
+                    Stmt::Let(n, _) | Stmt::Const(n, _) => n.clone(),
+                    _ => unreachable!(),
+                };
+                stmts[idx] = Stmt::Let(name, None);
+            } else {
+                stmts.remove(idx);
+            }
+        }
+        DefKind::Lets(slot) => {
+            if let Stmt::Lets(decls) = &mut stmts[idx] {
+                if keep_let_decl {
+                    decls[slot].1 = None;
+                } else {
+                    decls.remove(slot);
+                    if decls.is_empty() {
+                        stmts.remove(idx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn replace_def_rhs_at(
+    stmts: &mut [Stmt],
+    idx: usize,
+    kind: DefKind,
+    new_rhs: Expr,
+    make_let: bool,
+) {
+    match (&mut stmts[idx], kind) {
+        (Stmt::ExprStmt(Expr::Assign(_, rhs)), DefKind::Assign) => **rhs = new_rhs,
+        (Stmt::Let(_, init), DefKind::Let) => *init = Some(new_rhs),
+        (stmt @ Stmt::Const(_, _), DefKind::Const) => {
+            if make_let {
+                let name = match stmt {
+                    Stmt::Const(n, _) => n.clone(),
+                    _ => unreachable!(),
+                };
+                *stmt = Stmt::Let(name, Some(new_rhs));
+            } else if let Stmt::Const(_, init) = stmt {
+                *init = new_rhs;
+            }
+        }
+        (Stmt::Lets(decls), DefKind::Lets(slot)) => {
+            decls[slot].1 = Some(new_rhs);
+        }
+        _ => {}
+    }
+}
+
+fn cleanup_unused_let_decls(body: &mut Vec<Stmt>, removed: &HashSet<String>) {
+    if removed.is_empty() {
+        return;
+    }
+    let remaining = tally_ident_mentions_in(body, removed);
+    let dead: HashSet<String> = removed
+        .iter()
+        .filter(|name| remaining.get(name.as_str()).copied().unwrap_or(0) == 0)
+        .cloned()
+        .collect();
+    if dead.is_empty() {
+        return;
+    }
+    visit_local_blocks_mut(body, false, |block| {
+        let mut kept = Vec::with_capacity(block.len());
+        for stmt in std::mem::take(block) {
+            match stmt {
+                Stmt::Let(name, None) if dead.contains(&name) => {}
+                Stmt::Lets(mut decls) => {
+                    decls.retain(|(name, init)| !(init.is_none() && dead.contains(name)));
+                    if !decls.is_empty() {
+                        kept.push(Stmt::Lets(decls));
+                    }
+                }
+                other => kept.push(other),
+            }
+        }
+        *block = kept;
+    });
+}
+
+type AddrLocalDefMap = HashMap<String, (Expr, Expr, bool, Expr)>;
+type AddrLocalDefAnalysis = (AddrLocalDefMap, HashMap<String, usize>, HashSet<String>);
+
+/// Collects single-assignment, non-parameter, non-captured `__rt.addr(ptr, size)` local
+/// definitions `(ptr, size, unsigned, orig_rhs)` in `body`.
+fn collect_single_addr_local_defs(
+    body: &[Stmt],
+    params: &[String],
+    local_names: &HashSet<String>,
+) -> Option<AddrLocalDefAnalysis> {
+    let mut writes: HashMap<String, usize> = HashMap::new();
+    let mut escaped: HashSet<String> = HashSet::new();
+    let mut addr_defs: HashMap<String, (Expr, Expr, bool, Expr)> = HashMap::new();
+    let scan_res = visit_local_writes_stmts(body, |name, kind, ctx| {
+        if ctx.in_closure {
+            escaped.insert(name.to_owned());
+            return;
+        }
+        let rhs = match kind {
+            LocalWrite::Assign(e) | LocalWrite::LetInit(e) | LocalWrite::ConstInit(e) => Some(e),
+            LocalWrite::CompoundAssign | LocalWrite::CatchBinding | LocalWrite::FunctionDecl => {
+                None
+            }
+            LocalWrite::LetUninit => return,
+        };
+        let count = writes.entry(name.to_owned()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            addr_defs.remove(name);
+            return;
+        }
+        if let Some(rhs_expr) = rhs {
+            if let Some((ptr, size, unsigned)) = match_addr_call_rhs(rhs_expr) {
+                if !expr_has_side_effect(&ptr)
+                    && !expr_has_side_effect(&size)
+                    && !expr_mentions_ident(&ptr, name)
+                    && !expr_mentions_ident(&size, name)
+                {
+                    addr_defs.insert(name.to_owned(), (ptr, size, unsigned, rhs_expr.clone()));
+                }
+            }
+        }
+    });
+    if scan_res.has_raw {
+        return None;
+    }
+    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+    addr_defs.retain(|name, _| {
+        local_names.contains(name)
+            && !param_set.contains(name.as_str())
+            && !escaped.contains(name)
+            && writes.get(name).copied() == Some(1)
+    });
+    if addr_defs.is_empty() {
+        return None;
+    }
+    let all_tracked: HashSet<String> = local_names
+        .iter()
+        .cloned()
+        .chain(params.iter().cloned())
+        .collect();
+    let captured = collect_closure_captured(body, &all_tracked, ClosureShadowMode::Conservative);
+    addr_defs.retain(|name, _| !captured.contains(name));
+    if addr_defs.is_empty() {
+        return None;
+    }
+    Some((addr_defs, writes, captured))
+}
+
+// =============================================================================================
+// Dynamic `align_offset` zero-mint & single-use local `addr === C` folding
+// =============================================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+enum DynAddrUseKind {
+    /// Every read is `o & m` (where `m` is an `Ident`).
+    Mask(String),
+    /// Every read is unsigned `o % align` (where `align` is an `Ident`).
+    Rem(String),
+    /// Every read is dynamic round-up `t = (o + m) & ~m; (t - o) >>> 0`.
+    RoundUpMask(String),
+}
+
+fn match_bit_not_ident(expr: &Expr, target: &str) -> bool {
+    match strip_u32_or_i32(expr) {
+        Expr::Unary(UnOp::BitNot, inner) => {
+            matches!(strip_u32_or_i32(inner), Expr::Ident(n) if n == target)
+        }
+        Expr::Binary(BinOp::BitXor, l, r) => {
+            (matches!(strip_u32_or_i32(l), Expr::Ident(n) if n == target)
+                && to_i32_bits(r) == Some(-1))
+                || (matches!(strip_u32_or_i32(r), Expr::Ident(n) if n == target)
+                    && to_i32_bits(l) == Some(-1))
+        }
+        _ => false,
+    }
+}
+
+/// Matches `((a + m) & ~m)` (optionally `>>> 0` / `| 0`) where `a` and `m` are idents (`a != m`).
+fn match_dynamic_align_round_up(expr: &Expr) -> Option<(&str, &str)> {
+    fn try_order<'a>(sum_e: &'a Expr, not_e: &Expr) -> Option<(&'a str, &'a str)> {
+        let Expr::Binary(BinOp::Add, al, ar) = strip_u32_or_i32(sum_e) else {
+            return None;
+        };
+        let (Expr::Ident(x), Expr::Ident(y)) = (strip_u32_or_i32(al), strip_u32_or_i32(ar)) else {
+            return None;
+        };
+        if x == y {
+            return None;
+        }
+        if match_bit_not_ident(not_e, y) {
+            return Some((x.as_str(), y.as_str()));
+        }
+        if match_bit_not_ident(not_e, x) {
+            return Some((y.as_str(), x.as_str()));
+        }
+        None
+    }
+    let Expr::Binary(BinOp::BitAnd, lhs, rhs) = strip_u32_or_i32(expr) else {
+        return None;
+    };
+    try_order(lhs, rhs).or_else(|| try_order(rhs, lhs))
+}
+
+fn is_unsigned_addr_use(lhs: &Expr, addr_name: &str, def_unsigned: bool) -> bool {
+    match lhs {
+        Expr::Ident(n) => n == addr_name && def_unsigned,
+        Expr::Binary(BinOp::UShr, inner, z) if is_zero_num(z) => {
+            matches!(strip_u32_or_i32(inner), Expr::Ident(n) if n == addr_name)
+        }
+        _ => false,
+    }
+}
+
+struct DynAddrReadChecker<'a> {
+    addr_defs: &'a HashMap<String, (Expr, Expr, bool, Expr)>,
+    dyn_align_temps: &'a HashMap<String, (String, String)>,
+    use_kind: HashMap<String, DynAddrUseKind>,
+    invalid: HashSet<String>,
+    active_temps: HashSet<String>,
+}
+
+impl DynAddrReadChecker<'_> {
+    fn note_use(&mut self, name: &str, kind: DynAddrUseKind) {
+        if self.invalid.contains(name) {
+            return;
+        }
+        match self.use_kind.get(name) {
+            None => {
+                self.use_kind.insert(name.to_owned(), kind);
+            }
+            Some(existing) if existing == &kind => {}
+            Some(DynAddrUseKind::Mask(m1)) if matches!(&kind, DynAddrUseKind::RoundUpMask(m2) if m1 == m2) =>
+            {
+                self.use_kind.insert(name.to_owned(), kind);
+            }
+            Some(DynAddrUseKind::RoundUpMask(m1)) if matches!(&kind, DynAddrUseKind::Mask(m2) if m1 == m2) =>
+                {}
+            Some(_) => {
+                self.invalid.insert(name.to_owned());
+            }
+        }
+    }
+
+    fn invalidate(&mut self, name: &str) {
+        self.invalid.insert(name.to_owned());
+    }
+
+    fn with_empty_temps(&mut self, f: impl FnOnce(&mut Self)) {
+        let prev = std::mem::take(&mut self.active_temps);
+        f(self);
+        self.active_temps = prev;
+    }
+
+    fn check_named_def(&mut self, name: &str, rhs: &Expr) {
+        if let Some((a, m)) = self.dyn_align_temps.get(name) {
+            self.note_use(a, DynAddrUseKind::RoundUpMask(m.clone()));
+            self.active_temps.insert(name.to_owned());
+            return;
+        }
+        if self.addr_defs.contains_key(name) {
+            self.active_temps.retain(|t| {
+                self.dyn_align_temps
+                    .get(t.as_str())
+                    .is_none_or(|(ta, _)| ta != name)
+            });
+        }
+        self.visit_expr(rhs);
+    }
+}
+
+impl Visit for DynAddrReadChecker<'_> {
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        self.with_empty_temps(|s| {
+            for stmt in stmts {
+                s.visit_stmt(stmt);
+            }
+        });
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        match stmt {
+            Stmt::Let(name, Some(e)) | Stmt::Const(name, e) => self.check_named_def(name, e),
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if let Some(e) = init {
+                        self.check_named_def(name, e);
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                if let Expr::Ident(name) = lhs.as_ref() {
+                    self.check_named_def(name, rhs);
+                } else {
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                }
+            }
+            Stmt::Labeled(_, inner) => self.with_empty_temps(|s| s.visit_stmt(inner)),
+            Stmt::While(cond, body) => self.with_empty_temps(|s| {
+                s.visit_expr(cond);
+                s.visit_stmts(body);
+            }),
+            Stmt::FunctionDecl { .. } => {}
+            _ => jsast::walk_stmt(self, stmt),
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        // 1. Dynamic align_offset difference: `(aligned - a) >>> 0` or `| 0`.
+        if let Some(Expr::Binary(BinOp::Sub, lhs, rhs)) = is_wrapped_u32_or_i32(expr) {
+            if let Expr::Ident(a) = strip_u32_or_i32(rhs) {
+                if self.addr_defs.contains_key(a.as_str()) {
+                    if let Expr::Ident(t) = strip_u32_or_i32(lhs) {
+                        if self.active_temps.contains(t.as_str()) {
+                            if let Some((ta, m)) = self.dyn_align_temps.get(t.as_str()) {
+                                if ta == a {
+                                    self.note_use(a, DynAddrUseKind::RoundUpMask(m.clone()));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((ta, m)) = match_dynamic_align_round_up(lhs) {
+                        if ta == a {
+                            self.note_use(a, DynAddrUseKind::RoundUpMask(m.to_owned()));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Dynamic mask read: `a & m` or `m & a` where `m` is an `Ident`.
+        if let Expr::Binary(BinOp::BitAnd, lhs, rhs) = expr {
+            if let (Expr::Ident(a), Expr::Ident(m)) = (strip_u32_or_i32(lhs), strip_u32_or_i32(rhs))
+            {
+                if a != m {
+                    if self.addr_defs.contains_key(a.as_str())
+                        && !self.addr_defs.contains_key(m.as_str())
+                    {
+                        self.note_use(a, DynAddrUseKind::Mask(m.clone()));
+                        return;
+                    }
+                    if self.addr_defs.contains_key(m.as_str())
+                        && !self.addr_defs.contains_key(a.as_str())
+                    {
+                        self.note_use(m, DynAddrUseKind::Mask(a.clone()));
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 3. Dynamic unsigned remainder: `a % align` where `align` is an `Ident`.
+        if let Expr::Binary(BinOp::Rem, lhs, rhs) = expr {
+            if let (Expr::Ident(a), Expr::Ident(align)) = (strip_u32_or_i32(lhs), rhs.as_ref()) {
+                if a != align {
+                    if let Some((_, _, unsigned, _)) = self.addr_defs.get(a.as_str()) {
+                        if is_unsigned_addr_use(lhs, a, *unsigned) {
+                            self.note_use(a, DynAddrUseKind::Rem(align.clone()));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        match expr {
+            Expr::Ident(name) => {
+                if self.addr_defs.contains_key(name.as_str()) {
+                    self.invalidate(name);
+                }
+                if let Some((a, _)) = self.dyn_align_temps.get(name.as_str()) {
+                    self.invalidate(a);
+                }
+            }
+            Expr::Assign(lhs, rhs) => {
+                if !matches!(lhs.as_ref(), Expr::Ident(_)) {
+                    self.visit_expr(lhs);
+                }
+                self.visit_expr(rhs);
+            }
+            Expr::Arrow(_, jsast::ArrowBody::Expr(e)) => self.with_empty_temps(|s| s.visit_expr(e)),
+            _ => jsast::walk_expr(self, expr),
+        }
+    }
+}
+
+/// Checks whether `var` is definitely initialized and invariant at `addr_name`'s definition site
+/// (either an unmodified function parameter, or a single-assignment local defined strictly before
+/// `addr_name` in the same statement slice).
+fn is_invariant_before_def(
+    body: &[Stmt],
+    addr_name: &str,
+    var: &str,
+    param_set: &HashSet<&str>,
+    writes: &HashMap<String, usize>,
+    captured: &HashSet<String>,
+) -> bool {
+    if captured.contains(var) {
+        return false;
+    }
+    let w = writes.get(var).copied().unwrap_or(0);
+    if param_set.contains(var) && w == 0 {
+        return true;
+    }
+    if w != 1 {
+        return false;
+    }
+    fn find_in_slice(stmts: &[Stmt], addr_name: &str, var: &str) -> Option<bool> {
+        let mut saw_var = false;
+        for stmt in stmts {
+            if match_local_def_stmt(stmt, addr_name).is_some() {
+                return Some(saw_var);
+            }
+            if match_local_def_stmt(stmt, var).is_some() {
+                saw_var = true;
+            }
+            let nested = match stmt {
+                Stmt::If(_, a, b) => find_in_slice(a, addr_name, var).or_else(|| {
+                    b.as_deref()
+                        .and_then(|eb| find_in_slice(eb, addr_name, var))
+                }),
+                Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                    find_in_slice(b, addr_name, var)
+                }
+                Stmt::Labeled(_, inner) => {
+                    find_in_slice(std::slice::from_ref(inner), addr_name, var)
+                }
+                Stmt::Switch(_, cases) => cases
+                    .iter()
+                    .find_map(|c| find_in_slice(&c.body, addr_name, var)),
+                Stmt::TryCatch { body, handler, .. } => find_in_slice(body, addr_name, var)
+                    .or_else(|| find_in_slice(handler, addr_name, var)),
+                _ => None,
+            };
+            if let Some(res) = nested {
+                return Some(res);
+            }
+        }
+        None
+    }
+    find_in_slice(body, addr_name, var).unwrap_or(false)
+}
+
+/// Attempts to rewrite the single read of `target` inside `expr` (which is guaranteed to contain
+/// `target` in an unconditional, side-effect-free position) for dynamic `& mask`, `% align`, or
+/// constant `=== C` / `!== C` zero-mint lowering.
+fn try_rewrite_single_addr_read_expr(
+    expr: &mut Expr,
+    target: &str,
+    ptr: &Expr,
+    size: &Expr,
+    unsigned: bool,
+    orig_rhs: &Expr,
+) -> bool {
+    // Do not sink into short-circuited RHS or nested closures.
+    match expr {
+        Expr::Arrow(..) => return false,
+        Expr::Binary(BinOp::And | BinOp::Or, l, _) => {
+            if expr_mentions_ident(l, target) {
+                return try_rewrite_single_addr_read_expr(l, target, ptr, size, unsigned, orig_rhs);
+            }
+            return false;
+        }
+        Expr::Cond(c, _, _) => {
+            if expr_mentions_ident(c, target) {
+                return try_rewrite_single_addr_read_expr(c, target, ptr, size, unsigned, orig_rhs);
+            }
+            return false;
+        }
+        Expr::Binary(BinOp::BitAnd, l, r) => {
+            if matches!(strip_u32_or_i32(l), Expr::Ident(n) if n == target)
+                && is_pure_dynamic_mask(r)
+                && !expr_mentions_ident(r, target)
+            {
+                let fallback = jsast::binary(
+                    BinOp::BitAnd,
+                    jsast::rt_call("addr", vec![ptr.clone(), size.clone()]),
+                    (**r).clone(),
+                );
+                *expr = build_dynamic_mask_cond(ptr, size, r, fallback);
+                return true;
+            }
+            if matches!(strip_u32_or_i32(r), Expr::Ident(n) if n == target)
+                && is_pure_dynamic_mask(l)
+                && !expr_mentions_ident(l, target)
+            {
+                let fallback = jsast::binary(
+                    BinOp::BitAnd,
+                    jsast::rt_call("addr", vec![ptr.clone(), size.clone()]),
+                    (**l).clone(),
+                );
+                *expr = build_dynamic_mask_cond(ptr, size, l, fallback);
+                return true;
+            }
+        }
+        Expr::Binary(BinOp::Rem, l, r) => {
+            if is_unsigned_addr_use(l, target, unsigned)
+                && matches!(r.as_ref(), Expr::Ident(a) if a != target)
+            {
+                let fallback = jsast::binary(
+                    BinOp::Rem,
+                    jsast::u32_wrap(jsast::rt_call("addr", vec![ptr.clone(), size.clone()])),
+                    (**r).clone(),
+                );
+                *expr = build_dynamic_rem_cond(ptr, size, r, fallback);
+                return true;
+            }
+        }
+        Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) => {
+            let build_addr_expr = |side: &Expr| -> Option<Expr> {
+                match side {
+                    Expr::Ident(n) if n == target => Some(orig_rhs.clone()),
+                    Expr::Binary(BinOp::UShr, inner, z)
+                        if is_zero_num(z)
+                            && matches!(strip_u32_or_i32(inner), Expr::Ident(n) if n == target) =>
+                    {
+                        Some(jsast::u32_wrap(jsast::rt_call(
+                            "addr",
+                            vec![ptr.clone(), size.clone()],
+                        )))
+                    }
+                    Expr::Binary(BinOp::BitOr, inner, z)
+                        if is_zero_num(z)
+                            && matches!(strip_u32_or_i32(inner), Expr::Ident(n) if n == target) =>
+                    {
+                        Some(jsast::binary(
+                            BinOp::BitOr,
+                            jsast::rt_call("addr", vec![ptr.clone(), size.clone()]),
+                            jsast::num(0.0),
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+            let simplified = if let Some(addr_e) = build_addr_expr(l) {
+                super::super::ptr::simplify_addr_zero_eq(&addr_e, r)
+            } else if let Some(addr_e) = build_addr_expr(r) {
+                super::super::ptr::simplify_addr_zero_eq(l, &addr_e)
+            } else {
+                None
+            };
+            if let Some(check) = simplified {
+                *expr = if *op == BinOp::StrictNe {
+                    jsast::not(check)
+                } else {
+                    check
+                };
+                return true;
+            }
+        }
+        Expr::Assign(lhs, rhs) => {
+            if matches!(lhs.as_ref(), Expr::Ident(_)) && !expr_mentions_ident(lhs, target) {
+                return try_rewrite_single_addr_read_expr(
+                    rhs, target, ptr, size, unsigned, orig_rhs,
+                );
+            }
+            return false;
+        }
+        _ => {}
+    }
+
+    // Recurse only into side-effect-free children that actually contain `target`.
+    match expr {
+        Expr::Unary(_, e) => {
+            try_rewrite_single_addr_read_expr(e, target, ptr, size, unsigned, orig_rhs)
+        }
+        Expr::Binary(_, l, r) => {
+            if expr_mentions_ident(l, target) {
+                try_rewrite_single_addr_read_expr(l, target, ptr, size, unsigned, orig_rhs)
+            } else if !expr_has_side_effect(l) && expr_mentions_ident(r, target) {
+                try_rewrite_single_addr_read_expr(r, target, ptr, size, unsigned, orig_rhs)
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn try_rewrite_single_addr_read_stmt(
+    stmt: &mut Stmt,
+    target: &str,
+    ptr: &Expr,
+    size: &Expr,
+    unsigned: bool,
+    orig_rhs: &Expr,
+) -> bool {
+    match stmt {
+        Stmt::ExprStmt(e) | Stmt::Return(Some(e)) | Stmt::Throw(e) => {
+            try_rewrite_single_addr_read_expr(e, target, ptr, size, unsigned, orig_rhs)
+        }
+        Stmt::Let(_, Some(e)) | Stmt::Const(_, e) => {
+            try_rewrite_single_addr_read_expr(e, target, ptr, size, unsigned, orig_rhs)
+        }
+        Stmt::Lets(decls) => {
+            for (_, init) in decls {
+                if let Some(e) = init {
+                    if expr_mentions_ident(e, target) {
+                        return try_rewrite_single_addr_read_expr(
+                            e, target, ptr, size, unsigned, orig_rhs,
+                        );
+                    }
+                    if expr_has_side_effect(e) {
+                        return false;
+                    }
+                }
+            }
+            false
+        }
+        Stmt::If(cond, _, _) | Stmt::Switch(cond, _) => {
+            try_rewrite_single_addr_read_expr(cond, target, ptr, size, unsigned, orig_rhs)
+        }
+        _ => false,
+    }
+}
+
+fn lower_dynamic_addr_align_locals(
+    body: &mut Vec<Stmt>,
+    params: &[String],
+    local_names: &HashSet<String>,
+) {
+    let Some((addr_defs, writes, captured)) =
+        collect_single_addr_local_defs(body, params, local_names)
+    else {
+        return;
+    };
+    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+
+    // 1. In-place lowering when every read of `o` uses the same dynamic mask/align ident
+    //    that is already defined and invariant before `o`'s definition.
+    let mut dyn_align_temps: HashMap<String, (String, String)> = HashMap::new();
+    visit_local_writes_stmts(body, |name, kind, ctx| {
+        if ctx.in_closure
+            || !local_names.contains(name)
+            || param_set.contains(name)
+            || captured.contains(name)
+            || writes.get(name).copied() != Some(1)
+        {
+            return;
+        }
+        let rhs = match kind {
+            LocalWrite::Assign(e) | LocalWrite::LetInit(e) | LocalWrite::ConstInit(e) => e,
+            _ => return,
+        };
+        if let Some((a, m)) = match_dynamic_align_round_up(rhs) {
+            if a != name && m != name && addr_defs.contains_key(a) {
+                dyn_align_temps.insert(name.to_owned(), (a.to_owned(), m.to_owned()));
+            }
+        }
+    });
+
+    let mut checker = DynAddrReadChecker {
+        addr_defs: &addr_defs,
+        dyn_align_temps: &dyn_align_temps,
+        use_kind: HashMap::new(),
+        invalid: HashSet::new(),
+        active_temps: HashSet::new(),
+    };
+    jsast::Visit::visit_stmts(&mut checker, body);
+
+    let mut replacements: HashMap<String, Expr> = HashMap::new();
+    for (name, (ptr, size, _, orig_rhs)) in &addr_defs {
+        if checker.invalid.contains(name) {
+            continue;
+        }
+        let Some(kind) = checker.use_kind.get(name) else {
+            continue;
+        };
+        let dep_var = match kind {
+            DynAddrUseKind::Mask(v) | DynAddrUseKind::Rem(v) | DynAddrUseKind::RoundUpMask(v) => {
+                v.as_str()
+            }
+        };
+        if !is_invariant_before_def(body, name, dep_var, &param_set, &writes, &captured) {
+            continue;
+        }
+        let repl = match kind {
+            DynAddrUseKind::Mask(m) => {
+                build_dynamic_mask_cond(ptr, size, &jsast::id(m), orig_rhs.clone())
+            }
+            DynAddrUseKind::Rem(a) => {
+                build_dynamic_rem_cond(ptr, size, &jsast::id(a), orig_rhs.clone())
+            }
+            DynAddrUseKind::RoundUpMask(m) => {
+                build_dynamic_pow2_mask_cond(ptr, size, &jsast::id(m), orig_rhs.clone())
+            }
+        };
+        replacements.insert(name.clone(), repl);
+    }
+    if !replacements.is_empty() {
+        let mut rewriter = AddrLocalRewriter {
+            replacements: &replacements,
+        };
+        for stmt in body.iter_mut() {
+            rewriter.visit_stmt_mut(stmt);
+        }
+    }
+
+    // 2. Single-read sinking within the same block for `o = __rt.addr(p, sz); m = align - 1; r = o & m;`
+    //    (where `m` is computed after `o`), `o % align`, and single-use `o === C` / `o !== C`.
+    let rw = scan_local_rw_usage(body, None);
+    if rw.has_raw {
+        return;
+    }
+    let single_use: HashMap<String, (Expr, Expr, bool, Expr)> = addr_defs
+        .into_iter()
+        .filter(|(name, _)| {
+            !replacements.contains_key(name)
+                && rw
+                    .usage
+                    .get(name)
+                    .is_some_and(|u| u.writes == 1 && u.reads == 1 && !u.in_closure && !u.shadowed)
+        })
+        .collect();
+    if single_use.is_empty() {
+        return;
+    }
+
+    let mut removed_locals: HashSet<String> = HashSet::new();
+    visit_local_blocks_mut(body, false, |stmts| {
+        let mut i = 0;
+        while i < stmts.len() {
+            let candidate = single_use.iter().find_map(|(name, info)| {
+                match_local_def_stmt(&stmts[i], name).map(|(k, _)| (name.clone(), k, info))
+            });
+            let Some((name, def_kind, (ptr, size, unsigned, orig_rhs))) = candidate else {
+                i += 1;
+                continue;
+            };
+            let deps = analyze_ptr_deps(&[ptr, size], local_names, &param_set, &captured);
+            let mut matched_use = None;
+            for j in (i + 1)..stmts.len() {
+                if count_ident_reads_stmts(&stmts[j..=j], &name) > 0 {
+                    matched_use = Some(j);
+                    break;
+                }
+                if !stmt_is_pure_non_exiting_for_sink(&stmts[j])
+                    || stmt_clobbers_ptr(&stmts[j], &deps)
+                {
+                    break;
+                }
+            }
+            if let Some(use_idx) = matched_use {
+                if try_rewrite_single_addr_read_stmt(
+                    &mut stmts[use_idx],
+                    &name,
+                    ptr,
+                    size,
+                    *unsigned,
+                    orig_rhs,
+                ) {
+                    remove_def_at(stmts, i, def_kind, false);
+                    removed_locals.insert(name);
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    });
+    cleanup_unused_let_decls(body, &removed_locals);
+}
+
+// =============================================================================================
+// Guarded lazy `addr` via `ptr_align_mask` (`core::fmt::write`, tagged pointers)
+// =============================================================================================
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum GuardPolarity {
+    /// When `cond` is truthy, `(o & mask) !== 0` is guaranteed (cold/tagged branch is `then`).
+    ThenIsNonZero,
+    /// When `cond` is falsy, `(o & mask) !== 0` is guaranteed (cold/tagged branch is `else` or fallthrough).
+    ElseIsNonZero,
+}
+
+impl GuardPolarity {
+    fn flip(self) -> Self {
+        match self {
+            GuardPolarity::ThenIsNonZero => GuardPolarity::ElseIsNonZero,
+            GuardPolarity::ElseIsNonZero => GuardPolarity::ThenIsNonZero,
+        }
+    }
+}
+
+/// Extracts `mask` in `{1, 3, 7, 15}` from `(o & mask)` or `(mask & o)` (stripping `| 0` / `>>> 0`).
+fn match_masked_addr_expr(expr: &Expr, target: &str) -> Option<u32> {
+    let Expr::Binary(BinOp::BitAnd, l, r) = strip_u32_or_i32(expr) else {
+        return None;
+    };
+    if let (Expr::Ident(a), Some(c)) = (strip_u32_or_i32(l), exact_u32(r)) {
+        if a == target && matches!(c, 1 | 3 | 7 | 15) {
+            return Some(c);
+        }
+    }
+    if let (Some(c), Expr::Ident(a)) = (exact_u32(l), strip_u32_or_i32(r)) {
+        if a == target && matches!(c, 1 | 3 | 7 | 15) {
+            return Some(c);
+        }
+    }
+    None
+}
+
+fn match_masked_expr_or_local(
+    expr: &Expr,
+    target: &str,
+    masked_locals: &HashMap<String, u32>,
+) -> Option<u32> {
+    if let Some(m) = match_masked_addr_expr(expr, target) {
+        return Some(m);
+    }
+    if let Expr::Ident(n) = strip_u32_or_i32(expr) {
+        return masked_locals.get(n).copied();
+    }
+    None
+}
+
+/// Classifies `cond` to determine whether one branch guarantees `(target & mask) !== 0`
+/// for a low-bit power-of-two-minus-one `mask` in `{1, 3, 7, 15}`.
+fn classify_addr_guard(
+    cond: &Expr,
+    target: &str,
+    masked_locals: &HashMap<String, u32>,
+    bool_guards: &HashMap<String, (u32, GuardPolarity)>,
+) -> Option<(u32, GuardPolarity)> {
+    match cond {
+        Expr::Unary(UnOp::Not, inner) => {
+            let (m, pol) = classify_addr_guard(inner, target, masked_locals, bool_guards)?;
+            Some((m, pol.flip()))
+        }
+        Expr::Ident(n) => {
+            if let Some(&(m, pol)) = bool_guards.get(n) {
+                return Some((m, pol));
+            }
+            if let Some(&m) = masked_locals.get(n) {
+                return Some((m, GuardPolarity::ThenIsNonZero));
+            }
+            None
+        }
+        Expr::Binary(BinOp::StrictEq, l, r) => {
+            let try_side = |m_expr: &Expr, c_expr: &Expr| -> Option<(u32, GuardPolarity)> {
+                let m = match_masked_expr_or_local(m_expr, target, masked_locals)?;
+                let c = exact_u32(c_expr)?;
+                if c == 0 {
+                    Some((m, GuardPolarity::ElseIsNonZero))
+                } else if c <= m {
+                    Some((m, GuardPolarity::ThenIsNonZero))
+                } else {
+                    None
+                }
+            };
+            try_side(l, r).or_else(|| try_side(r, l))
+        }
+        Expr::Binary(BinOp::StrictNe, l, r) => {
+            let try_side = |m_expr: &Expr, c_expr: &Expr| -> Option<(u32, GuardPolarity)> {
+                let m = match_masked_expr_or_local(m_expr, target, masked_locals)?;
+                let c = exact_u32(c_expr)?;
+                if c == 0 {
+                    Some((m, GuardPolarity::ThenIsNonZero))
+                } else if m == 1 && c == 1 {
+                    Some((1, GuardPolarity::ElseIsNonZero))
+                } else {
+                    None
+                }
+            };
+            try_side(l, r).or_else(|| try_side(r, l))
+        }
+        Expr::Binary(BinOp::And, l, r) => {
+            if let Some((m, GuardPolarity::ThenIsNonZero)) =
+                classify_addr_guard(l, target, masked_locals, bool_guards)
+            {
+                return Some((m, GuardPolarity::ThenIsNonZero));
+            }
+            if let Some((m, GuardPolarity::ThenIsNonZero)) =
+                classify_addr_guard(r, target, masked_locals, bool_guards)
+            {
+                return Some((m, GuardPolarity::ThenIsNonZero));
+            }
+            None
+        }
+        Expr::Binary(BinOp::Or, l, r) => {
+            if let Some((m, GuardPolarity::ElseIsNonZero)) =
+                classify_addr_guard(l, target, masked_locals, bool_guards)
+            {
+                return Some((m, GuardPolarity::ElseIsNonZero));
+            }
+            if let Some((m, GuardPolarity::ElseIsNonZero)) =
+                classify_addr_guard(r, target, masked_locals, bool_guards)
+            {
+                return Some((m, GuardPolarity::ElseIsNonZero));
+            }
+            None
+        }
+        other => match_masked_addr_expr(other, target).map(|m| (m, GuardPolarity::ThenIsNonZero)),
+    }
+}
+
+/// Checks whether every read of `target` outside the dominated `skip_slices` / `skip_from_stmt`
+/// region is a low-bit masked read (`<= 15`), and counts reads inside the guarded region.
+struct GuardedAddrRegionChecker<'a> {
+    target: &'a str,
+    unsigned: bool,
+    /// Exact `(slice.as_ptr(), slice.len())` slices that are dominated by the non-zero guard.
+    skip_slices: Vec<(*const Stmt, usize)>,
+    /// Optional statement pointer inside a parent slice from which all remaining statements in that
+    /// slice are dominated by the non-zero guard (e.g. fallthrough after an exiting `if`).
+    skip_tail_from: Option<*const Stmt>,
+    in_guarded: bool,
+    outside_req_mask: u32,
+    outside_masked_reads: usize,
+    outside_invalid: bool,
+    inside_reads: usize,
+}
+
+impl GuardedAddrRegionChecker<'_> {
+    fn is_skip_slice(&self, stmts: &[Stmt]) -> bool {
+        !stmts.is_empty()
+            && self
+                .skip_slices
+                .iter()
+                .any(|&(ptr, len)| ptr == stmts.as_ptr() && len == stmts.len())
+    }
+}
+
+impl Visit for GuardedAddrRegionChecker<'_> {
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        if self.is_skip_slice(stmts) {
+            let prev = self.in_guarded;
+            self.in_guarded = true;
+            for s in stmts {
+                self.visit_stmt(s);
+            }
+            self.in_guarded = prev;
+            return;
+        }
+        let mut entered_tail = false;
+        let prev = self.in_guarded;
+        for s in stmts {
+            if !entered_tail && self.skip_tail_from == Some(s as *const Stmt) {
+                entered_tail = true;
+                self.in_guarded = true;
+            }
+            self.visit_stmt(s);
+        }
+        if entered_tail {
+            self.in_guarded = prev;
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &Stmt) {
+        if matches!(stmt, Stmt::FunctionDecl { .. }) {
+            return;
+        }
+        jsast::walk_stmt(self, stmt);
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        if self.in_guarded {
+            match expr {
+                Expr::Ident(n) if n == self.target => self.inside_reads += 1,
+                Expr::Assign(lhs, rhs) => {
+                    if !matches!(lhs.as_ref(), Expr::Ident(n) if n == self.target) {
+                        self.visit_expr(lhs);
+                    }
+                    self.visit_expr(rhs);
+                }
+                Expr::Arrow(..) => {}
+                _ => jsast::walk_expr(self, expr),
+            }
+            return;
+        }
+
+        // Outside the guarded region: only masked low-bit reads (`<= 15`) are permitted.
+        if let Expr::Binary(BinOp::BitAnd, l, r) = expr {
+            if let (Expr::Ident(a), Some(c)) = (strip_u32_or_i32(l), exact_u32(r)) {
+                if a == self.target {
+                    if let Some(m) = mask_covering_u32(c) {
+                        self.outside_req_mask = self.outside_req_mask.max(m);
+                        self.outside_masked_reads += 1;
+                        return;
+                    }
+                }
+            }
+            if let (Some(c), Expr::Ident(a)) = (exact_u32(l), strip_u32_or_i32(r)) {
+                if a == self.target {
+                    if let Some(m) = mask_covering_u32(c) {
+                        self.outside_req_mask = self.outside_req_mask.max(m);
+                        self.outside_masked_reads += 1;
+                        return;
+                    }
+                }
+            }
+        }
+        if let Expr::Binary(BinOp::Rem, l, r) = expr {
+            if let (Expr::Ident(a), Some(c)) = (strip_u32_or_i32(l), exact_u32(r)) {
+                if a == self.target
+                    && matches!(c, 2 | 4 | 8 | 16)
+                    && is_unsigned_addr_use(l, self.target, self.unsigned)
+                {
+                    self.outside_req_mask = self.outside_req_mask.max(c - 1);
+                    self.outside_masked_reads += 1;
+                    return;
+                }
+            }
+        }
+
+        match expr {
+            Expr::Ident(n) if n == self.target => {
+                self.outside_invalid = true;
+            }
+            Expr::Assign(lhs, rhs) => {
+                if !matches!(lhs.as_ref(), Expr::Ident(n) if n == self.target) {
+                    self.visit_expr(lhs);
+                }
+                self.visit_expr(rhs);
+            }
+            Expr::Arrow(..) => {}
+            _ => jsast::walk_expr(self, expr),
+        }
+    }
+}
+
+/// Checks whether `cond` contains a single unconditionally-evaluated `(target & guard_mask)` read
+/// and replaces it with `__rt.ptr_align_mask(ptr, size, guard_mask)`.
+fn try_inline_ptr_align_mask_in_cond(
+    cond: &mut Expr,
+    target: &str,
+    guard_mask: u32,
+    ptr: &Expr,
+    size: &Expr,
+) -> bool {
+    fn can_replace_uncond(expr: &Expr, target: &str, guard_mask: u32) -> bool {
+        if count_ident_reads_expr(expr, target) != 1 {
+            return false;
+        }
+        if match_masked_addr_expr(expr, target) == Some(guard_mask) {
+            return true;
+        }
+        match expr {
+            Expr::Unary(_, e) => can_replace_uncond(e, target, guard_mask),
+            Expr::Binary(BinOp::And | BinOp::Or, l, _) => can_replace_uncond(l, target, guard_mask),
+            Expr::Binary(_, l, r) => {
+                if expr_mentions_ident(l, target) {
+                    can_replace_uncond(l, target, guard_mask)
+                } else {
+                    !expr_has_side_effect(l) && can_replace_uncond(r, target, guard_mask)
+                }
+            }
+            Expr::Cond(c, _, _) => can_replace_uncond(c, target, guard_mask),
+            _ => false,
+        }
+    }
+    fn replace_in(expr: &mut Expr, target: &str, guard_mask: u32, repl: &Expr) -> bool {
+        if match_masked_addr_expr(expr, target) == Some(guard_mask) {
+            *expr = repl.clone();
+            return true;
+        }
+        match expr {
+            Expr::Unary(_, e) => replace_in(e, target, guard_mask, repl),
+            Expr::Binary(BinOp::And | BinOp::Or, l, _) => replace_in(l, target, guard_mask, repl),
+            Expr::Binary(_, l, r) => {
+                replace_in(l, target, guard_mask, repl) || replace_in(r, target, guard_mask, repl)
+            }
+            Expr::Cond(c, _, _) => replace_in(c, target, guard_mask, repl),
+            _ => false,
+        }
+    }
+    if !can_replace_uncond(cond, target, guard_mask) {
+        return false;
+    }
+    let repl = jsast::rt_call(
+        "ptr_align_mask",
+        vec![ptr.clone(), size.clone(), jsast::num(f64::from(guard_mask))],
+    );
+    replace_in(cond, target, guard_mask, &repl)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum GuardRewriteTarget {
+    ThenBranch { also_tail: bool },
+    ElseBranch { also_tail: bool },
+    FallthroughAfterIf,
+    LabeledBlockThen,
+    LabeledBlockElse,
+    LabeledBlockFallthrough,
+    SwitchArms,
+}
+
+struct GuardRewritePlan {
+    block_ptr: *const Stmt,
+    block_len: usize,
+    def_idx: usize,
+    def_kind: DefKind,
+    guard_idx: usize,
+    target: GuardRewriteTarget,
+    switch_arm_indices: Vec<usize>,
+    req_mask: u32,
+    can_clean_fold_cond: bool,
+    guard_mask: u32,
+    local_name: String,
+    ptr: Expr,
+    size: Expr,
+    orig_rhs: Expr,
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "cohesive guarded-lazy-addr pattern matcher across if/else/switch/labeled-block shapes"
+)]
+fn find_guarded_lazy_addr_plan_in_slice(
+    full_body: &[Stmt],
+    stmts: &[Stmt],
+    addr_defs: &HashMap<String, (Expr, Expr, bool, Expr)>,
+    processed: &HashSet<String>,
+    local_names: &HashSet<String>,
+    param_set: &HashSet<&str>,
+    captured: &HashSet<String>,
+) -> Option<GuardRewritePlan> {
+    for (i, stmt) in stmts.iter().enumerate() {
+        // Check if `stmts[i]` defines a candidate `addr` local.
+        let found_def = addr_defs.iter().find_map(|(name, info)| {
+            if processed.contains(name) {
+                return None;
+            }
+            match_local_def_stmt(stmt, name).map(|(k, _)| (name, k, info))
+        });
+
+        if let Some((name, def_kind, (ptr, size, unsigned, orig_rhs))) = found_def {
+            let deps = analyze_ptr_deps(&[ptr, size], local_names, param_set, captured);
+            let mut masked_locals: HashMap<String, u32> = HashMap::new();
+            let mut bool_guards: HashMap<String, (u32, GuardPolarity)> = HashMap::new();
+            let mut all_intervening_pure = true;
+
+            for (k, cur) in stmts.iter().enumerate().skip(i + 1) {
+                if let Stmt::If(cond, then_body, else_body) = cur {
+                    if !expr_clobbers_ptr(cond, &deps) {
+                        if let Some((guard_mask, polarity)) =
+                            classify_addr_guard(cond, name, &masked_locals, &bool_guards)
+                        {
+                            let try_target =
+                                |target: GuardRewriteTarget,
+                                 skip_slices: Vec<(*const Stmt, usize)>,
+                                 skip_tail_from: Option<*const Stmt>|
+                                 -> Option<GuardRewritePlan> {
+                                    let mut checker = GuardedAddrRegionChecker {
+                                        target: name,
+                                        unsigned: *unsigned,
+                                        skip_slices,
+                                        skip_tail_from,
+                                        in_guarded: false,
+                                        outside_req_mask: 0,
+                                        outside_masked_reads: 0,
+                                        outside_invalid: false,
+                                        inside_reads: 0,
+                                    };
+                                    checker.visit_stmts(full_body);
+                                    if checker.outside_invalid || checker.inside_reads == 0 {
+                                        return None;
+                                    }
+                                    let req_mask = checker.outside_req_mask.max(guard_mask);
+                                    if !matches!(req_mask, 1 | 3 | 7 | 15) {
+                                        return None;
+                                    }
+                                    let cond_reads = count_ident_reads_expr(cond, name);
+                                    let can_clean_fold_cond = all_intervening_pure
+                                        && cond_reads == 1
+                                        && checker.outside_masked_reads == 1;
+                                    Some(GuardRewritePlan {
+                                        block_ptr: stmts.as_ptr(),
+                                        block_len: stmts.len(),
+                                        def_idx: i,
+                                        def_kind,
+                                        guard_idx: k,
+                                        target,
+                                        switch_arm_indices: Vec::new(),
+                                        req_mask,
+                                        can_clean_fold_cond,
+                                        guard_mask,
+                                        local_name: name.clone(),
+                                        ptr: ptr.clone(),
+                                        size: size.clone(),
+                                        orig_rhs: orig_rhs.clone(),
+                                    })
+                                };
+
+                            match polarity {
+                                GuardPolarity::ThenIsNonZero => {
+                                    let also_tail =
+                                        else_body.as_deref().is_some_and(stmts_definitely_exit)
+                                            && k + 1 < stmts.len();
+                                    let skip_slices = if then_body.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        vec![(then_body.as_ptr(), then_body.len())]
+                                    };
+                                    let skip_tail = also_tail.then(|| &stmts[k + 1] as *const Stmt);
+                                    if let Some(plan) = try_target(
+                                        GuardRewriteTarget::ThenBranch { also_tail },
+                                        skip_slices,
+                                        skip_tail,
+                                    ) {
+                                        return Some(plan);
+                                    }
+                                }
+                                GuardPolarity::ElseIsNonZero => {
+                                    if let Some(eb) = else_body.as_deref() {
+                                        let also_tail =
+                                            stmts_definitely_exit(then_body) && k + 1 < stmts.len();
+                                        let skip_slices = if eb.is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            vec![(eb.as_ptr(), eb.len())]
+                                        };
+                                        let skip_tail =
+                                            also_tail.then(|| &stmts[k + 1] as *const Stmt);
+                                        if let Some(plan) = try_target(
+                                            GuardRewriteTarget::ElseBranch { also_tail },
+                                            skip_slices,
+                                            skip_tail,
+                                        ) {
+                                            return Some(plan);
+                                        }
+                                    } else if stmts_definitely_exit(then_body)
+                                        && k + 1 < stmts.len()
+                                    {
+                                        if let Some(plan) = try_target(
+                                            GuardRewriteTarget::FallthroughAfterIf,
+                                            Vec::new(),
+                                            Some(&stmts[k + 1] as *const Stmt),
+                                        ) {
+                                            return Some(plan);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Stmt::Switch(disc, cases) = cur {
+                    if !expr_clobbers_ptr(disc, &deps) {
+                        if let Some(guard_mask) =
+                            match_masked_expr_or_local(disc, name, &masked_locals)
+                        {
+                            // Require an explicit `case 0:` arm that does not fall through.
+                            let zero_arm = cases
+                                .iter()
+                                .enumerate()
+                                .find(|(_, c)| c.tests.iter().any(|t| exact_u32(t) == Some(0)));
+                            if let Some((z_idx, z_case)) = zero_arm {
+                                let zero_no_fallthrough = z_case.tests.len() == 1
+                                    && (z_idx + 1 == cases.len()
+                                        || stmts_definitely_exit(&z_case.body));
+                                if zero_no_fallthrough {
+                                    let mut skip_slices = Vec::new();
+                                    let mut arm_indices = Vec::new();
+                                    let mut fallthrough_ok = true;
+                                    let mut prev_non_exiting = false;
+                                    for (ci, c) in cases.iter().enumerate() {
+                                        let is_zero = ci == z_idx;
+                                        if !is_zero && !c.body.is_empty() {
+                                            if prev_non_exiting {
+                                                fallthrough_ok = false;
+                                                break;
+                                            }
+                                            if count_ident_reads_stmts(&c.body, name) > 0 {
+                                                skip_slices.push((c.body.as_ptr(), c.body.len()));
+                                                arm_indices.push(ci);
+                                            }
+                                        }
+                                        prev_non_exiting =
+                                            !c.body.is_empty() && !stmts_definitely_exit(&c.body);
+                                    }
+                                    if fallthrough_ok && !arm_indices.is_empty() {
+                                        let mut checker = GuardedAddrRegionChecker {
+                                            target: name,
+                                            unsigned: *unsigned,
+                                            skip_slices,
+                                            skip_tail_from: None,
+                                            in_guarded: false,
+                                            outside_req_mask: 0,
+                                            outside_masked_reads: 0,
+                                            outside_invalid: false,
+                                            inside_reads: 0,
+                                        };
+                                        checker.visit_stmts(full_body);
+                                        let req_mask = checker.outside_req_mask.max(guard_mask);
+                                        if !checker.outside_invalid
+                                            && checker.inside_reads > 0
+                                            && matches!(req_mask, 1 | 3 | 7 | 15)
+                                        {
+                                            return Some(GuardRewritePlan {
+                                                block_ptr: stmts.as_ptr(),
+                                                block_len: stmts.len(),
+                                                def_idx: i,
+                                                def_kind,
+                                                guard_idx: k,
+                                                target: GuardRewriteTarget::SwitchArms,
+                                                switch_arm_indices: arm_indices,
+                                                req_mask,
+                                                can_clean_fold_cond: false,
+                                                guard_mask,
+                                                local_name: name.clone(),
+                                                ptr: ptr.clone(),
+                                                size: size.clone(),
+                                                orig_rhs: orig_rhs.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(inner) = match cur {
+                    Stmt::Block(b) => Some(b.as_slice()),
+                    Stmt::Labeled(_, bx) => match bx.as_ref() {
+                        Stmt::Block(b) => Some(b.as_slice()),
+                        _ => None,
+                    },
+                    _ => None,
+                } {
+                    if let Some(Stmt::If(cond, then_body, else_body)) = inner.first() {
+                        if !expr_clobbers_ptr(cond, &deps) {
+                            if let Some((guard_mask, polarity)) =
+                                classify_addr_guard(cond, name, &masked_locals, &bool_guards)
+                            {
+                                let try_wrapped =
+                                    |target: GuardRewriteTarget,
+                                     skip_slices: Vec<(*const Stmt, usize)>,
+                                     skip_tail_from: Option<*const Stmt>|
+                                     -> Option<GuardRewritePlan> {
+                                        let mut checker = GuardedAddrRegionChecker {
+                                            target: name,
+                                            unsigned: *unsigned,
+                                            skip_slices,
+                                            skip_tail_from,
+                                            in_guarded: false,
+                                            outside_req_mask: 0,
+                                            outside_masked_reads: 0,
+                                            outside_invalid: false,
+                                            inside_reads: 0,
+                                        };
+                                        checker.visit_stmts(full_body);
+                                        if checker.outside_invalid || checker.inside_reads == 0 {
+                                            return None;
+                                        }
+                                        let req_mask = checker.outside_req_mask.max(guard_mask);
+                                        if !matches!(req_mask, 1 | 3 | 7 | 15) {
+                                            return None;
+                                        }
+                                        let cond_reads = count_ident_reads_expr(cond, name);
+                                        let can_clean_fold_cond = all_intervening_pure
+                                            && cond_reads == 1
+                                            && checker.outside_masked_reads == 1;
+                                        Some(GuardRewritePlan {
+                                            block_ptr: stmts.as_ptr(),
+                                            block_len: stmts.len(),
+                                            def_idx: i,
+                                            def_kind,
+                                            guard_idx: k,
+                                            target,
+                                            switch_arm_indices: Vec::new(),
+                                            req_mask,
+                                            can_clean_fold_cond,
+                                            guard_mask,
+                                            local_name: name.clone(),
+                                            ptr: ptr.clone(),
+                                            size: size.clone(),
+                                            orig_rhs: orig_rhs.clone(),
+                                        })
+                                    };
+                                match polarity {
+                                    GuardPolarity::ThenIsNonZero => {
+                                        let skip_slices = if then_body.is_empty() {
+                                            Vec::new()
+                                        } else {
+                                            vec![(then_body.as_ptr(), then_body.len())]
+                                        };
+                                        if let Some(plan) = try_wrapped(
+                                            GuardRewriteTarget::LabeledBlockThen,
+                                            skip_slices,
+                                            None,
+                                        ) {
+                                            return Some(plan);
+                                        }
+                                    }
+                                    GuardPolarity::ElseIsNonZero => {
+                                        if let Some(eb) = else_body.as_deref() {
+                                            let skip_slices = if eb.is_empty() {
+                                                Vec::new()
+                                            } else {
+                                                vec![(eb.as_ptr(), eb.len())]
+                                            };
+                                            if let Some(plan) = try_wrapped(
+                                                GuardRewriteTarget::LabeledBlockElse,
+                                                skip_slices,
+                                                None,
+                                            ) {
+                                                return Some(plan);
+                                            }
+                                        } else if stmts_definitely_exit(then_body)
+                                            && inner.len() > 1
+                                        {
+                                            if let Some(plan) = try_wrapped(
+                                                GuardRewriteTarget::LabeledBlockFallthrough,
+                                                Vec::new(),
+                                                Some(&inner[1] as *const Stmt),
+                                            ) {
+                                                return Some(plan);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Track pure masked/guard helper locals before checking clobber.
+                if stmt_clobbers_ptr(cur, &deps) {
+                    break;
+                }
+                if !stmt_is_pure_non_exiting_for_sink(cur) {
+                    all_intervening_pure = false;
+                }
+                // Record or invalidate helper locals written by `cur`.
+                let mut written_in_cur = HashSet::new();
+                collect_written_idents_stmts(std::slice::from_ref(cur), &mut written_in_cur);
+                for w in &written_in_cur {
+                    masked_locals.remove(w);
+                    bool_guards.remove(w);
+                }
+                if let Some((hname, _, hrhs)) = match_any_local_def_stmt(cur) {
+                    if hname != name {
+                        if let Some(m) = match_masked_addr_expr(hrhs, name) {
+                            masked_locals.insert(hname.to_owned(), m);
+                        } else if let Some(guard) =
+                            classify_addr_guard(hrhs, name, &masked_locals, &bool_guards)
+                        {
+                            bool_guards.insert(hname.to_owned(), guard);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Recurse into nested statement blocks.
+        let nested = match stmt {
+            Stmt::If(_, a, b) => find_guarded_lazy_addr_plan_in_slice(
+                full_body,
+                a,
+                addr_defs,
+                processed,
+                local_names,
+                param_set,
+                captured,
+            )
+            .or_else(|| {
+                b.as_deref().and_then(|eb| {
+                    find_guarded_lazy_addr_plan_in_slice(
+                        full_body,
+                        eb,
+                        addr_defs,
+                        processed,
+                        local_names,
+                        param_set,
+                        captured,
+                    )
+                })
+            }),
+            Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                find_guarded_lazy_addr_plan_in_slice(
+                    full_body,
+                    b,
+                    addr_defs,
+                    processed,
+                    local_names,
+                    param_set,
+                    captured,
+                )
+            }
+            Stmt::Labeled(_, inner) => find_guarded_lazy_addr_plan_in_slice(
+                full_body,
+                std::slice::from_ref(inner),
+                addr_defs,
+                processed,
+                local_names,
+                param_set,
+                captured,
+            ),
+            Stmt::Switch(_, cases) => cases.iter().find_map(|c| {
+                find_guarded_lazy_addr_plan_in_slice(
+                    full_body,
+                    &c.body,
+                    addr_defs,
+                    processed,
+                    local_names,
+                    param_set,
+                    captured,
+                )
+            }),
+            Stmt::TryCatch { body, handler, .. } => find_guarded_lazy_addr_plan_in_slice(
+                full_body,
+                body,
+                addr_defs,
+                processed,
+                local_names,
+                param_set,
+                captured,
+            )
+            .or_else(|| {
+                find_guarded_lazy_addr_plan_in_slice(
+                    full_body,
+                    handler,
+                    addr_defs,
+                    processed,
+                    local_names,
+                    param_set,
+                    captured,
+                )
+            }),
+            _ => None,
+        };
+        if nested.is_some() {
+            return nested;
+        }
+    }
+    None
+}
+
+fn apply_guarded_lazy_addr_plan(body: &mut Vec<Stmt>, plan: GuardRewritePlan) -> bool {
+    let mut applied = false;
+    visit_local_blocks_mut(body, false, |stmts| {
+        if applied || stmts.as_ptr() != plan.block_ptr || stmts.len() != plan.block_len {
+            return;
+        }
+        applied = true;
+
+        let make_sunk_stmt = |move_decl: bool| -> Stmt {
+            if move_decl {
+                match plan.def_kind {
+                    DefKind::Const => Stmt::Const(plan.local_name.clone(), plan.orig_rhs.clone()),
+                    DefKind::Let | DefKind::Lets(_) => {
+                        Stmt::Let(plan.local_name.clone(), Some(plan.orig_rhs.clone()))
+                    }
+                    DefKind::Assign => {
+                        jsast::assign_stmt(jsast::id(&plan.local_name), plan.orig_rhs.clone())
+                    }
+                }
+            } else {
+                jsast::assign_stmt(jsast::id(&plan.local_name), plan.orig_rhs.clone())
+            }
+        };
+
+        let mut clean_folded = false;
+        if plan.can_clean_fold_cond {
+            match &mut stmts[plan.guard_idx] {
+                Stmt::If(cond, _, _) => {
+                    clean_folded = try_inline_ptr_align_mask_in_cond(
+                        cond,
+                        &plan.local_name,
+                        plan.guard_mask,
+                        &plan.ptr,
+                        &plan.size,
+                    );
+                }
+                Stmt::Block(inner) => {
+                    if let Some(Stmt::If(cond, _, _)) = inner.first_mut() {
+                        clean_folded = try_inline_ptr_align_mask_in_cond(
+                            cond,
+                            &plan.local_name,
+                            plan.guard_mask,
+                            &plan.ptr,
+                            &plan.size,
+                        );
+                    }
+                }
+                Stmt::Labeled(_, bx) => {
+                    if let Stmt::Block(inner) = bx.as_mut() {
+                        if let Some(Stmt::If(cond, _, _)) = inner.first_mut() {
+                            clean_folded = try_inline_ptr_align_mask_in_cond(
+                                cond,
+                                &plan.local_name,
+                                plan.guard_mask,
+                                &plan.ptr,
+                                &plan.size,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let move_decl = clean_folded
+            && matches!(
+                plan.target,
+                GuardRewriteTarget::ThenBranch { also_tail: false }
+                    | GuardRewriteTarget::ElseBranch { also_tail: false }
+                    | GuardRewriteTarget::FallthroughAfterIf
+                    | GuardRewriteTarget::LabeledBlockThen
+                    | GuardRewriteTarget::LabeledBlockElse
+                    | GuardRewriteTarget::LabeledBlockFallthrough
+            );
+
+        // Insert the sunk `__rt.addr(...)` assignment first (at `guard_idx` or `guard_idx + 1`,
+        // strictly after `def_idx`), so `def_idx` remains valid for the update/removal below.
+        fn inner_block_mut(stmt: &mut Stmt) -> Option<&mut Vec<Stmt>> {
+            match stmt {
+                Stmt::Block(b) => Some(b),
+                Stmt::Labeled(_, bx) => match bx.as_mut() {
+                    Stmt::Block(b) => Some(b),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        match plan.target {
+            GuardRewriteTarget::ThenBranch { .. } => {
+                if let Stmt::If(_, then_body, _) = &mut stmts[plan.guard_idx] {
+                    then_body.insert(0, make_sunk_stmt(move_decl));
+                }
+            }
+            GuardRewriteTarget::ElseBranch { .. } => {
+                if let Stmt::If(_, _, Some(else_body)) = &mut stmts[plan.guard_idx] {
+                    else_body.insert(0, make_sunk_stmt(move_decl));
+                }
+            }
+            GuardRewriteTarget::FallthroughAfterIf => {
+                stmts.insert(plan.guard_idx + 1, make_sunk_stmt(move_decl));
+            }
+            GuardRewriteTarget::LabeledBlockThen => {
+                if let Some(inner) = inner_block_mut(&mut stmts[plan.guard_idx]) {
+                    if let Some(Stmt::If(_, then_body, _)) = inner.first_mut() {
+                        then_body.insert(0, make_sunk_stmt(move_decl));
+                    }
+                }
+            }
+            GuardRewriteTarget::LabeledBlockElse => {
+                if let Some(inner) = inner_block_mut(&mut stmts[plan.guard_idx]) {
+                    if let Some(Stmt::If(_, _, Some(else_body))) = inner.first_mut() {
+                        else_body.insert(0, make_sunk_stmt(move_decl));
+                    }
+                }
+            }
+            GuardRewriteTarget::LabeledBlockFallthrough => {
+                if let Some(inner) = inner_block_mut(&mut stmts[plan.guard_idx]) {
+                    inner.insert(1, make_sunk_stmt(move_decl));
+                }
+            }
+            GuardRewriteTarget::SwitchArms => {
+                if let Stmt::Switch(_, cases) = &mut stmts[plan.guard_idx] {
+                    for &ci in &plan.switch_arm_indices {
+                        cases[ci].body.insert(0, make_sunk_stmt(false));
+                    }
+                }
+            }
+        }
+
+        if clean_folded {
+            let keep_let_decl = !move_decl && !matches!(plan.def_kind, DefKind::Assign);
+            remove_def_at(stmts, plan.def_idx, plan.def_kind, keep_let_decl);
+        } else {
+            let mask_call = jsast::rt_call(
+                "ptr_align_mask",
+                vec![
+                    plan.ptr.clone(),
+                    plan.size.clone(),
+                    jsast::num(f64::from(plan.req_mask)),
+                ],
+            );
+            replace_def_rhs_at(stmts, plan.def_idx, plan.def_kind, mask_call, true);
+        }
+    });
+    applied
+}
+
+fn lower_guarded_lazy_addr_locals(
+    body: &mut Vec<Stmt>,
+    params: &[String],
+    local_names: &HashSet<String>,
+) {
+    let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
+    let mut processed: HashSet<String> = HashSet::new();
+    for _ in 0..32 {
+        let Some((addr_defs, _writes, captured)) =
+            collect_single_addr_local_defs(body, params, local_names)
+        else {
+            break;
+        };
+        let Some(plan) = find_guarded_lazy_addr_plan_in_slice(
+            body,
+            body,
+            &addr_defs,
+            &processed,
+            local_names,
+            &param_set,
+            &captured,
+        ) else {
+            break;
+        };
+        processed.insert(plan.local_name.clone());
+        if !apply_guarded_lazy_addr_plan(body, plan) {
+            break;
+        }
+    }
+}
+
+// =============================================================================================
+// Byte-pointer `addr_diff` peephole (`(__rt.addr(a, 1) - __rt.addr(b, 1)) >>> 0`)
+// =============================================================================================
+
+/// Matches `__rt.addr(ptr, 1)` (optionally wrapped in `>>> 0` or `| 0`) with side-effect-free `ptr`.
+fn match_byte_addr_call(expr: &Expr) -> Option<Expr> {
+    let inner = strip_u32_or_i32(expr);
+    let Expr::Call(callee, args) = inner else {
+        return None;
+    };
+    if args.len() == 2
+        && rt_member(callee) == Some("addr")
+        && is_one_num(&args[1])
+        && !expr_has_side_effect(&args[0])
+    {
+        Some(args[0].clone())
+    } else {
+        None
+    }
+}
+
+fn wrap_addr_diff(a: Expr, b: Expr, signed_i32: bool) -> Expr {
+    let call = jsast::rt_call("addr_diff", vec![a, b]);
+    if signed_i32 {
+        jsast::binary(BinOp::BitOr, call, jsast::num(0.0))
+    } else {
+        call
+    }
+}
+
+struct InlineAddrDiffRewriter;
+
+impl VisitMut for InlineAddrDiffRewriter {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+            jsast::walk_stmt_mut(self, stmt);
+        }
+    }
+
+    fn visit_expr_mut(&mut self, expr: &mut Expr) {
+        jsast::walk_expr_mut(self, expr);
+        let replacement = match &*expr {
+            Expr::Binary(op @ (BinOp::UShr | BinOp::BitOr), l, r) if is_zero_num(r) => {
+                if let Expr::Binary(BinOp::Sub, sl, sr) = l.as_ref() {
+                    match (match_byte_addr_call(sl), match_byte_addr_call(sr)) {
+                        (Some(a), Some(b)) => Some(wrap_addr_diff(a, b, *op == BinOp::BitOr)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(repl) = replacement {
+            *expr = repl;
+        }
+    }
+}
+
+struct ActiveAddr1 {
+    def_idx: usize,
+    def_kind: DefKind,
+    ptr: Expr,
+    deps: PtrDeps,
+}
+
+/// Rewrites `(X - Y) >>> 0` or `(X - Y) | 0` inside a straight-line expression where at least one
+/// operand is a single-use local in `active` and the other is either a distinct local in `active`
+/// or an inline `__rt.addr(p, 1)`. Returns any consumed local names.
+fn try_rewrite_addr_diff_expr(
+    expr: &mut Expr,
+    active: &HashMap<String, ActiveAddr1>,
+    consumed: &mut Vec<String>,
+) -> bool {
+    match expr {
+        Expr::Arrow(..) => return false,
+        Expr::Binary(BinOp::And | BinOp::Or, l, _) => {
+            return try_rewrite_addr_diff_expr(l, active, consumed);
+        }
+        Expr::Cond(c, _, _) => {
+            return try_rewrite_addr_diff_expr(c, active, consumed);
+        }
+        Expr::Assign(lhs, rhs) => {
+            if matches!(lhs.as_ref(), Expr::Ident(_)) {
+                return try_rewrite_addr_diff_expr(rhs, active, consumed);
+            }
+            return false;
+        }
+        Expr::Binary(op @ (BinOp::UShr | BinOp::BitOr), l, r) if is_zero_num(r) => {
+            let signed_i32 = *op == BinOp::BitOr;
+            let matched = if let Expr::Binary(BinOp::Sub, sl, sr) = l.as_ref() {
+                let lhs_local = match strip_u32_or_i32(sl) {
+                    Expr::Ident(n) if active.contains_key(n) => Some(n.as_str()),
+                    _ => None,
+                };
+                let rhs_local = match strip_u32_or_i32(sr) {
+                    Expr::Ident(n) if active.contains_key(n) => Some(n.as_str()),
+                    _ => None,
+                };
+                if (lhs_local.is_some() || rhs_local.is_some())
+                    && !(lhs_local.is_some() && lhs_local == rhs_local)
+                {
+                    let a_ptr = match lhs_local {
+                        Some(n) => Some(active[n].ptr.clone()),
+                        None => match_byte_addr_call(sl),
+                    };
+                    let b_ptr = match rhs_local {
+                        Some(n) => Some(active[n].ptr.clone()),
+                        None => match_byte_addr_call(sr),
+                    };
+                    if let (Some(a), Some(b)) = (a_ptr, b_ptr) {
+                        let cross_dep = lhs_local.is_some_and(|n| expr_mentions_ident(&b, n))
+                            || rhs_local.is_some_and(|n| expr_mentions_ident(&a, n));
+                        if !cross_dep {
+                            Some((
+                                wrap_addr_diff(a, b, signed_i32),
+                                lhs_local.map(str::to_owned),
+                                rhs_local.map(str::to_owned),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((repl, lhs_name, rhs_name)) = matched {
+                *expr = repl;
+                if let Some(n) = lhs_name {
+                    consumed.push(n);
+                }
+                if let Some(n) = rhs_name {
+                    consumed.push(n);
+                }
+                return true;
+            }
+        }
+        _ => {}
+    }
+
+    match expr {
+        Expr::Unary(_, e) => try_rewrite_addr_diff_expr(e, active, consumed),
+        Expr::Binary(_, l, r) => {
+            if try_rewrite_addr_diff_expr(l, active, consumed) {
+                return true;
+            }
+            !expr_has_side_effect(l) && try_rewrite_addr_diff_expr(r, active, consumed)
+        }
+        Expr::Call(callee, args) => {
+            if expr_has_side_effect(callee) {
+                return false;
+            }
+            for arg in args {
+                if try_rewrite_addr_diff_expr(arg, active, consumed) {
+                    return true;
+                }
+                if expr_has_side_effect(arg) {
+                    return false;
+                }
+            }
+            false
+        }
+        Expr::Array(items) => {
+            for item in items {
+                if try_rewrite_addr_diff_expr(item, active, consumed) {
+                    return true;
+                }
+                if expr_has_side_effect(item) {
+                    return false;
+                }
+            }
+            false
+        }
+        Expr::Object(entries) => {
+            for (_, val) in entries {
+                if try_rewrite_addr_diff_expr(val, active, consumed) {
+                    return true;
+                }
+                if expr_has_side_effect(val) {
+                    return false;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn try_rewrite_addr_diff_stmt(
+    stmt: &mut Stmt,
+    active: &HashMap<String, ActiveAddr1>,
+    consumed: &mut Vec<String>,
+) -> bool {
+    match stmt {
+        Stmt::ExprStmt(e) | Stmt::Return(Some(e)) | Stmt::Throw(e) => {
+            try_rewrite_addr_diff_expr(e, active, consumed)
+        }
+        Stmt::Let(_, Some(e)) | Stmt::Const(_, e) => {
+            try_rewrite_addr_diff_expr(e, active, consumed)
+        }
+        Stmt::Lets(decls) => {
+            for (_, init) in decls {
+                if let Some(e) = init {
+                    if try_rewrite_addr_diff_expr(e, active, consumed) {
+                        return true;
+                    }
+                    if expr_has_side_effect(e) {
+                        return false;
+                    }
+                }
+            }
+            false
+        }
+        Stmt::If(cond, _, _) | Stmt::Switch(cond, _) => {
+            try_rewrite_addr_diff_expr(cond, active, consumed)
+        }
+        _ => false,
+    }
+}
+
+fn stmt_allows_addr_diff_carry(stmt: &Stmt) -> bool {
+    let ok_rhs = |e: &Expr| !expr_has_side_effect(e) || match_byte_addr_call(e).is_some();
+    match stmt {
+        Stmt::Let(_, init) => init.as_ref().is_none_or(ok_rhs),
+        Stmt::Const(_, init) => ok_rhs(init),
+        Stmt::Lets(decls) => decls
+            .iter()
+            .all(|(_, init)| init.as_ref().is_none_or(ok_rhs)),
+        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+            matches!(lhs.as_ref(), Expr::Ident(_)) && ok_rhs(rhs)
+        }
+        Stmt::Comment(_) | Stmt::Loc(_) => true,
+        _ => false,
+    }
+}
+
+/// Rewrites byte-pointer address differences `((__rt.addr(a, 1) >>> 0) - (__rt.addr(b, 1) >>> 0)) >>> 0`
+/// (as well as `| 0` variants and intermediate single-use locals `t1 = __rt.addr(a, 1); t2 = __rt.addr(b, 1);
+/// (t1 - t2) >>> 0` when no side effects intervene) into zero-mint `__rt.addr_diff(a, b)`.
+pub(crate) fn lower_addr_diff_stmts(stmts: &mut Vec<Stmt>) {
+    let mut inline = InlineAddrDiffRewriter;
+    for stmt in stmts.iter_mut() {
+        inline.visit_stmt_mut(stmt);
+    }
+
+    let rw = scan_local_rw_usage(stmts, None);
+    if rw.has_raw {
+        return;
+    }
+    let declared_locals = collect_unique_declared_locals(stmts, &[]);
+    let single_use_names: HashSet<String> = rw
+        .usage
+        .iter()
+        .filter(|(name, u)| {
+            declared_locals.contains(name.as_str())
+                && u.writes == 1
+                && u.reads == 1
+                && !u.in_closure
+                && !u.shadowed
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    if single_use_names.is_empty() {
+        return;
+    }
+    let empty_params: HashSet<&str> = HashSet::new();
+    let captured =
+        collect_closure_captured(stmts, &declared_locals, ClosureShadowMode::Conservative);
+    let mut removed_locals: HashSet<String> = HashSet::new();
+
+    visit_local_blocks_mut(stmts, false, |block| {
+        let mut active: HashMap<String, ActiveAddr1> = HashMap::new();
+        let mut removals: Vec<(usize, DefKind)> = Vec::new();
+
+        for (i, stmt) in block.iter_mut().enumerate() {
+            let mut consumed = Vec::new();
+            if !active.is_empty() && try_rewrite_addr_diff_stmt(stmt, &active, &mut consumed) {
+                for name in consumed {
+                    if let Some(entry) = active.remove(&name) {
+                        removals.push((entry.def_idx, entry.def_kind));
+                        removed_locals.insert(name);
+                    }
+                }
+            }
+
+            if !stmt_allows_addr_diff_carry(stmt) {
+                active.clear();
+            } else {
+                active.retain(|_, entry| !stmt_clobbers_ptr(stmt, &entry.deps));
+            }
+
+            let mut record_addr1_def = |name: &str, def_kind: DefKind, rhs: &Expr| {
+                if single_use_names.contains(name) && !removed_locals.contains(name) {
+                    if let Some(ptr) = match_byte_addr_call(rhs) {
+                        if !expr_mentions_ident(&ptr, name) {
+                            let deps = analyze_ptr_deps(
+                                &[&ptr],
+                                &declared_locals,
+                                &empty_params,
+                                &captured,
+                            );
+                            active.insert(
+                                name.to_owned(),
+                                ActiveAddr1 {
+                                    def_idx: i,
+                                    def_kind,
+                                    ptr,
+                                    deps,
+                                },
+                            );
+                        }
+                    }
+                }
+            };
+            match &*stmt {
+                Stmt::Lets(decls) => {
+                    for (slot, (name, init)) in decls.iter().enumerate() {
+                        if let Some(rhs) = init {
+                            record_addr1_def(name, DefKind::Lets(slot), rhs);
+                        }
+                    }
+                }
+                stmt => {
+                    if let Some((name, def_kind, rhs)) = match_any_local_def_stmt(stmt) {
+                        record_addr1_def(name, def_kind, rhs);
+                    }
+                }
+            }
+        }
+
+        if !removals.is_empty() {
+            // Sort by statement index descending (and `Lets` slot descending) so removals do not
+            // invalidate earlier indices or slots.
+            let rank = |k: DefKind| match k {
+                DefKind::Lets(slot) => slot,
+                _ => 0,
+            };
+            removals.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| rank(b.1).cmp(&rank(a.1))));
+            for (idx, kind) in removals {
+                remove_def_at(block, idx, kind, false);
+            }
+        }
+    });
+
+    cleanup_unused_let_decls(stmts, &removed_locals);
 }
 
 fn is_pure_ptr_align_mask_call(expr: &Expr) -> bool {
@@ -1702,5 +4168,580 @@ fn eliminate_dead_ptr_align_mask(body: &mut Vec<Stmt>, params: &[String]) {
                 *block = kept;
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt_addr(ptr: Expr, size: f64) -> Expr {
+        jsast::rt_call("addr", vec![ptr, jsast::num(size)])
+    }
+
+    fn run_addr_pass(body: &mut Vec<Stmt>, params: &[&str], locals: &[&str]) -> String {
+        let p: Vec<String> = params.iter().map(|s| (*s).to_owned()).collect();
+        let l: HashSet<String> = locals.iter().map(|s| (*s).to_owned()).collect();
+        lower_addr_align_mask_locals(body, &p, &l);
+        jsast::program_to_string(body)
+    }
+
+    #[test]
+    fn guarded_lazy_addr_sinks_fmt_write_and_executes_zero_mint_in_node() {
+        // Exact `core::fmt::write` / `alloc::fmt::format` pattern:
+        //   let o;
+        //   o = __rt.addr(a.args, 8) | 0;
+        //   if ((o & 1) === 1) { return o >>> 1; }
+        //   return 0;
+        let a_args = jsast::member(jsast::id("a"), "args");
+        let mut body = vec![
+            Stmt::Let("o".to_owned(), None),
+            jsast::assign_stmt(
+                jsast::id("o"),
+                jsast::binary(BinOp::BitOr, rt_addr(a_args, 8.0), jsast::num(0.0)),
+            ),
+            jsast::if_(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::num(1.0)),
+                    jsast::num(1.0),
+                ),
+                vec![jsast::ret(jsast::binary(
+                    BinOp::UShr,
+                    jsast::id("o"),
+                    jsast::num(1.0),
+                ))],
+            ),
+            jsast::ret(jsast::num(0.0)),
+        ];
+        let printed = run_addr_pass(&mut body, &["a"], &["o"]);
+        assert!(
+            printed.contains("__rt.ptr_align_mask(a.args, 8, 1) === 1"),
+            "expected ptr_align_mask guard first:\n{printed}"
+        );
+        let mask_pos = printed.find("__rt.ptr_align_mask").unwrap();
+        let addr_pos = printed.find("__rt.addr(").unwrap();
+        assert!(
+            mask_pos < addr_pos,
+            "expected __rt.addr to be sunk inside the guarded branch:\n{printed}"
+        );
+
+        // Execute in Node against the real runtime shim and prove zero minting on aligned pointers.
+        let fn_decl = Stmt::FunctionDecl {
+            name: "fmt_probe".to_owned(),
+            params: vec!["a".to_owned()],
+            body,
+        };
+        let fn_js = jsast::stmt_to_string(&fn_decl);
+        let script = format!(
+            "{shim}\n{fn_js}\n\
+             const buf = [1, 2, 3, 4];\n\
+             const aligned = {{ args: {{ $b: buf, $o: 0 }} }};\n\
+             if (fmt_probe(aligned) !== 0) throw new Error('aligned mismatch');\n\
+             if (globalThis.__rt._addrs.has(buf)) throw new Error('aligned pointer must NOT mint');\n\
+             const tagged = {{ args: (42 << 1) | 1 }};\n\
+             if (fmt_probe(tagged) !== 42) throw new Error('tagged mismatch');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn guarded_lazy_addr_handles_negated_else_early_exit_helper_and_labeled_block() {
+        // 1. Negated early-exit: `if ((o & 1) === 0) { return 0; } return o >>> 1;`
+        let mut b1 = vec![
+            Stmt::Let(
+                "o".to_owned(),
+                Some(jsast::binary(
+                    BinOp::BitOr,
+                    rt_addr(jsast::member(jsast::id("a"), "args"), 8.0),
+                    jsast::num(0.0),
+                )),
+            ),
+            jsast::if_(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::num(1.0)),
+                    jsast::num(0.0),
+                ),
+                vec![jsast::ret(jsast::num(0.0))],
+            ),
+            jsast::ret(jsast::binary(BinOp::UShr, jsast::id("o"), jsast::num(1.0))),
+        ];
+        let p1 = run_addr_pass(&mut b1, &["a"], &["o"]);
+        assert!(
+            p1.contains("__rt.ptr_align_mask(a.args, 8, 1) === 0"),
+            "{p1}"
+        );
+        assert!(
+            p1.find("ptr_align_mask").unwrap() < p1.find("__rt.addr(").unwrap(),
+            "{p1}"
+        );
+
+        // 2. Else branch: `if ((o & 1) === 0) { r = 0; } else { r = o >>> 1; }`
+        let mut b2 = vec![
+            Stmt::Lets(vec![("o".to_owned(), None), ("r".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("o"),
+                jsast::binary(BinOp::BitOr, rt_addr(jsast::id("p"), 8.0), jsast::num(0.0)),
+            ),
+            jsast::if_else(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::num(1.0)),
+                    jsast::num(0.0),
+                ),
+                vec![jsast::assign_stmt(jsast::id("r"), jsast::num(0.0))],
+                vec![jsast::assign_stmt(
+                    jsast::id("r"),
+                    jsast::binary(BinOp::UShr, jsast::id("o"), jsast::num(1.0)),
+                )],
+            ),
+            jsast::ret(jsast::id("r")),
+        ];
+        let p2 = run_addr_pass(&mut b2, &["p"], &["o", "r"]);
+        assert!(p2.contains("__rt.ptr_align_mask(p, 8, 1) === 0"), "{p2}");
+        assert!(
+            p2.find("else").unwrap() < p2.find("__rt.addr(").unwrap(),
+            "{p2}"
+        );
+
+        // 3. Intermediate masked helper local: `t = o & 1; if (t === 1) { return o >>> 1; }`
+        let mut b3 = vec![
+            Stmt::Lets(vec![("o".to_owned(), None), ("t".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("o"),
+                jsast::binary(BinOp::BitOr, rt_addr(jsast::id("p"), 8.0), jsast::num(0.0)),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::num(1.0)),
+            ),
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, jsast::id("t"), jsast::num(1.0)),
+                vec![jsast::ret(jsast::binary(
+                    BinOp::UShr,
+                    jsast::id("o"),
+                    jsast::num(1.0),
+                ))],
+            ),
+            jsast::ret(jsast::id("t")),
+        ];
+        let p3 = run_addr_pass(&mut b3, &["p"], &["o", "t"]);
+        assert!(p3.contains("o = __rt.ptr_align_mask(p, 8, 1);"), "{p3}");
+        assert!(
+            p3.find("if (t === 1)").unwrap() < p3.find("__rt.addr(").unwrap(),
+            "{p3}"
+        );
+
+        // 4. Labeled block guard: `o = __rt.addr(a.args, 8) | 0; $b0: { if ((o & 1) === 1) { r = o >>> 1; break $b0; } r = 0; }`
+        let mut b4 = vec![
+            Stmt::Lets(vec![("o".to_owned(), None), ("r".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("o"),
+                jsast::binary(
+                    BinOp::BitOr,
+                    rt_addr(jsast::member(jsast::id("a"), "args"), 8.0),
+                    jsast::num(0.0),
+                ),
+            ),
+            Stmt::Labeled(
+                "$b0".to_owned(),
+                Box::new(Stmt::Block(vec![
+                    jsast::if_(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::num(1.0)),
+                            jsast::num(1.0),
+                        ),
+                        vec![
+                            jsast::assign_stmt(
+                                jsast::id("r"),
+                                jsast::binary(BinOp::UShr, jsast::id("o"), jsast::num(1.0)),
+                            ),
+                            Stmt::Break(Some("$b0".to_owned())),
+                        ],
+                    ),
+                    jsast::assign_stmt(jsast::id("r"), jsast::num(0.0)),
+                ])),
+            ),
+            jsast::ret(jsast::id("r")),
+        ];
+        let p4 = run_addr_pass(&mut b4, &["a"], &["o", "r"]);
+        assert!(
+            p4.contains("__rt.ptr_align_mask(a.args, 8, 1) === 1"),
+            "{p4}"
+        );
+        assert!(
+            p4.find("ptr_align_mask").unwrap() < p4.find("__rt.addr(").unwrap(),
+            "{p4}"
+        );
+    }
+
+    #[test]
+    fn guarded_lazy_addr_rejects_clobbered_ptr_unguarded_use_and_zero_branch() {
+        // 1. Intervening mutation of `a.args` via impure call must NOT sink `addr`.
+        let mut b_clobber = vec![
+            Stmt::Let(
+                "o".to_owned(),
+                Some(jsast::binary(
+                    BinOp::BitOr,
+                    rt_addr(jsast::member(jsast::id("a"), "args"), 8.0),
+                    jsast::num(0.0),
+                )),
+            ),
+            jsast::expr_stmt(jsast::call(jsast::id("mutate"), vec![jsast::id("a")])),
+            jsast::if_(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::num(1.0)),
+                    jsast::num(1.0),
+                ),
+                vec![jsast::ret(jsast::binary(
+                    BinOp::UShr,
+                    jsast::id("o"),
+                    jsast::num(1.0),
+                ))],
+            ),
+            jsast::ret(jsast::num(0.0)),
+        ];
+        let p_clobber = run_addr_pass(&mut b_clobber, &["a"], &["o"]);
+        assert!(!p_clobber.contains("ptr_align_mask"), "{p_clobber}");
+
+        // 2. Unmasked use outside the guarded branch must NOT sink.
+        let mut b_escape = vec![
+            Stmt::Let(
+                "o".to_owned(),
+                Some(jsast::binary(
+                    BinOp::BitOr,
+                    rt_addr(jsast::id("p"), 8.0),
+                    jsast::num(0.0),
+                )),
+            ),
+            jsast::if_(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::num(1.0)),
+                    jsast::num(1.0),
+                ),
+                vec![jsast::ret(jsast::binary(
+                    BinOp::UShr,
+                    jsast::id("o"),
+                    jsast::num(1.0),
+                ))],
+            ),
+            jsast::ret(jsast::id("o")),
+        ];
+        let p_escape = run_addr_pass(&mut b_escape, &["p"], &["o"]);
+        assert!(!p_escape.contains("ptr_align_mask"), "{p_escape}");
+
+        // 3. Unmasked use inside the `=== 0` (aligned/hot) branch must NOT sink.
+        let mut b_zero = vec![
+            Stmt::Let(
+                "o".to_owned(),
+                Some(jsast::binary(
+                    BinOp::BitOr,
+                    rt_addr(jsast::id("p"), 8.0),
+                    jsast::num(0.0),
+                )),
+            ),
+            jsast::if_(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::num(1.0)),
+                    jsast::num(0.0),
+                ),
+                vec![jsast::ret(jsast::binary(
+                    BinOp::UShr,
+                    jsast::id("o"),
+                    jsast::num(1.0),
+                ))],
+            ),
+            jsast::ret(jsast::num(0.0)),
+        ];
+        let p_zero = run_addr_pass(&mut b_zero, &["p"], &["o"]);
+        assert!(!p_zero.contains("ptr_align_mask"), "{p_zero}");
+    }
+
+    #[test]
+    fn dynamic_align_offset_lowers_mask_rem_roundup_and_executes_in_node() {
+        // 1. Single-use local with `m = align - 1 >>> 0` computed AFTER `o = __rt.addr(p, 1) >>> 0`:
+        let mut b_mask = vec![
+            Stmt::Lets(vec![("o".to_owned(), None), ("m".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("o"),
+                jsast::u32_wrap(rt_addr(jsast::id("p"), 1.0)),
+            ),
+            jsast::assign_stmt(
+                jsast::id("m"),
+                jsast::u32_wrap(jsast::binary(
+                    BinOp::Sub,
+                    jsast::id("align"),
+                    jsast::num(1.0),
+                )),
+            ),
+            jsast::ret(jsast::binary(BinOp::BitAnd, jsast::id("o"), jsast::id("m"))),
+        ];
+        let p_mask = run_addr_pass(&mut b_mask, &["p", "align"], &["o", "m"]);
+        assert!(p_mask.contains("__rt.ptr_align_mask(p, 1, m)"), "{p_mask}");
+        assert!(p_mask.contains("(m & 15) === m"), "{p_mask}");
+
+        // 2. Dynamic unsigned remainder `o % align`:
+        let mut b_rem = vec![
+            Stmt::Let(
+                "o".to_owned(),
+                Some(jsast::u32_wrap(rt_addr(jsast::id("p"), 1.0))),
+            ),
+            jsast::ret(jsast::binary(
+                BinOp::Rem,
+                jsast::id("o"),
+                jsast::id("align"),
+            )),
+        ];
+        let p_rem = run_addr_pass(&mut b_rem, &["p", "align"], &["o"]);
+        assert!(
+            p_rem.contains("__rt.ptr_align_mask(p, 1, align - 1)"),
+            "{p_rem}"
+        );
+
+        // 3. Dynamic round-up `t = (o + m) & ~m; return (t - o) >>> 0;` where `m` is param:
+        let mut b_round = vec![
+            Stmt::Let(
+                "o".to_owned(),
+                Some(jsast::u32_wrap(rt_addr(jsast::id("p"), 1.0))),
+            ),
+            Stmt::Let(
+                "t".to_owned(),
+                Some(jsast::u32_wrap(jsast::binary(
+                    BinOp::BitAnd,
+                    jsast::binary(BinOp::Add, jsast::id("o"), jsast::id("m")),
+                    jsast::unary(UnOp::BitNot, jsast::id("m")),
+                ))),
+            ),
+            jsast::ret(jsast::u32_wrap(jsast::binary(
+                BinOp::Sub,
+                jsast::id("t"),
+                jsast::id("o"),
+            ))),
+        ];
+        let p_round = run_addr_pass(&mut b_round, &["p", "m"], &["o", "t"]);
+        assert!(
+            p_round.contains("__rt.ptr_align_mask(p, 1, m)"),
+            "{p_round}"
+        );
+
+        // 4. Single-use local `o = __rt.addr(p, 1) >>> 0; return o === 4294967295;`:
+        let mut b_max = vec![
+            Stmt::Let(
+                "o".to_owned(),
+                Some(jsast::u32_wrap(rt_addr(jsast::id("p"), 1.0))),
+            ),
+            jsast::ret(jsast::binary(
+                BinOp::StrictEq,
+                jsast::id("o"),
+                jsast::num(4_294_967_295.0),
+            )),
+        ];
+        let p_max = run_addr_pass(&mut b_max, &["p"], &["o"]);
+        assert!(
+            p_max.contains("__rt.ptr_align_mask(p, 1, 15) === 15"),
+            "{p_max}"
+        );
+
+        // Verify exact Node runtime semantics + zero mint for align <= 16 across edge cases.
+        let f_mask = jsast::stmt_to_string(&Stmt::FunctionDecl {
+            name: "dyn_mask".to_owned(),
+            params: vec!["p".to_owned(), "align".to_owned()],
+            body: b_mask,
+        });
+        let f_rem = jsast::stmt_to_string(&Stmt::FunctionDecl {
+            name: "dyn_rem".to_owned(),
+            params: vec!["p".to_owned(), "align".to_owned()],
+            body: b_rem,
+        });
+        let f_round = jsast::stmt_to_string(&Stmt::FunctionDecl {
+            name: "dyn_round".to_owned(),
+            params: vec!["p".to_owned(), "m".to_owned()],
+            body: b_round,
+        });
+        let script = format!(
+            "{shim}\n{f_mask}\n{f_rem}\n{f_round}\n\
+             const b1 = new Uint8Array(64);\n\
+             const p1 = {{ $b: b1, $o: 5 }};\n\
+             for (const a of [1, 2, 4, 8, 16]) {{\n\
+               if (dyn_mask(p1, a) !== (5 & (a - 1))) throw new Error('mask ' + a);\n\
+               if (dyn_rem(p1, a) !== (5 % a)) throw new Error('rem ' + a);\n\
+               if (dyn_round(p1, a - 1) !== (((5 + a - 1) & ~(a - 1)) - 5)) throw new Error('round ' + a);\n\
+             }}\n\
+             if (globalThis.__rt._addrs.has(b1)) throw new Error('align <= 16 must NOT mint');\n\
+             // Negative/non-pow2/large align must match exact __rt.addr fallback.\n\
+             const b2 = new Uint8Array(64);\n\
+             const p2 = {{ $b: b2, $o: 5 }};\n\
+             const exact = __rt.addr(p2, 1) >>> 0;\n\
+             for (const a of [0, 3, 6, 32, 64]) {{\n\
+               const m = (a - 1) >>> 0;\n\
+               if (dyn_mask(p2, a) !== (exact & m)) throw new Error('fallback mask ' + a);\n\
+               if (a !== 0 && dyn_rem(p2, a) !== (exact % a)) throw new Error('fallback rem ' + a);\n\
+               if (dyn_round(p2, a - 1) !== ((((exact + (a - 1)) & ~(a - 1)) - exact) >>> 0)) throw new Error('fallback round ' + a);\n\
+             }}\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn addr_diff_lowers_inline_and_single_use_locals_and_rejects_unsafe() {
+        // 1. Inline unsigned difference -> `__rt.addr_diff(a, b)`
+        let mut b_inline = vec![jsast::ret(jsast::u32_wrap(jsast::binary(
+            BinOp::Sub,
+            jsast::u32_wrap(rt_addr(jsast::id("a"), 1.0)),
+            jsast::u32_wrap(rt_addr(jsast::id("b"), 1.0)),
+        )))];
+        lower_addr_diff_stmts(&mut b_inline);
+        let p_inline = jsast::program_to_string(&b_inline);
+        assert_eq!(
+            p_inline.trim(),
+            "return __rt.addr_diff(a, b);",
+            "{p_inline}"
+        );
+
+        // 2. Inline signed `| 0` difference -> `__rt.addr_diff(a, b) | 0`
+        let mut b_i32 = vec![jsast::ret(jsast::binary(
+            BinOp::BitOr,
+            jsast::binary(
+                BinOp::Sub,
+                rt_addr(jsast::id("a"), 1.0),
+                rt_addr(jsast::id("b"), 1.0),
+            ),
+            jsast::num(0.0),
+        ))];
+        lower_addr_diff_stmts(&mut b_i32);
+        let p_i32 = jsast::program_to_string(&b_i32);
+        assert_eq!(p_i32.trim(), "return __rt.addr_diff(a, b) | 0;", "{p_i32}");
+
+        // 3. Single-use locals with pure intervening statement -> eliminates `t1`, `t2`.
+        let mut b_locals = vec![
+            Stmt::Lets(vec![("t1".to_owned(), None), ("t2".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("t1"),
+                jsast::u32_wrap(rt_addr(jsast::id("a"), 1.0)),
+            ),
+            Stmt::Let(
+                "bp".to_owned(),
+                Some(jsast::object_of(vec![
+                    ("$b", jsast::member(jsast::id("b"), "$b")),
+                    ("$o", jsast::member(jsast::id("b"), "$o")),
+                ])),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t2"),
+                jsast::u32_wrap(rt_addr(jsast::id("bp"), 1.0)),
+            ),
+            jsast::ret(jsast::u32_wrap(jsast::binary(
+                BinOp::Sub,
+                jsast::id("t1"),
+                jsast::id("t2"),
+            ))),
+        ];
+        lower_addr_diff_stmts(&mut b_locals);
+        let p_locals = jsast::program_to_string(&b_locals);
+        assert!(
+            p_locals.contains("return __rt.addr_diff(a, bp);"),
+            "{p_locals}"
+        );
+        assert!(!p_locals.contains("__rt.addr("), "{p_locals}");
+        assert!(
+            !p_locals.contains("t1") && !p_locals.contains("t2"),
+            "{p_locals}"
+        );
+
+        // 4. Negative: bare subtraction without `>>> 0` or `| 0` must NOT rewrite.
+        let mut b_bare = vec![jsast::ret(jsast::binary(
+            BinOp::Sub,
+            jsast::u32_wrap(rt_addr(jsast::id("a"), 1.0)),
+            jsast::u32_wrap(rt_addr(jsast::id("b"), 1.0)),
+        ))];
+        lower_addr_diff_stmts(&mut b_bare);
+        assert!(
+            !jsast::program_to_string(&b_bare).contains("addr_diff"),
+            "bare subtraction must not use addr_diff"
+        );
+
+        // 5. Negative: `size != 1` must NOT rewrite.
+        let mut b_sz4 = vec![jsast::ret(jsast::u32_wrap(jsast::binary(
+            BinOp::Sub,
+            jsast::u32_wrap(rt_addr(jsast::id("a"), 4.0)),
+            jsast::u32_wrap(rt_addr(jsast::id("b"), 4.0)),
+        )))];
+        lower_addr_diff_stmts(&mut b_sz4);
+        assert!(
+            !jsast::program_to_string(&b_sz4).contains("addr_diff"),
+            "size=4 must not use addr_diff"
+        );
+
+        // 6. Negative: multi-use `t1` or intervening clobber must NOT rewrite.
+        let mut b_multi = vec![
+            Stmt::Let(
+                "t1".to_owned(),
+                Some(jsast::u32_wrap(rt_addr(jsast::id("a"), 1.0))),
+            ),
+            Stmt::Let(
+                "t2".to_owned(),
+                Some(jsast::u32_wrap(rt_addr(jsast::id("b"), 1.0))),
+            ),
+            jsast::if_(
+                jsast::binary(BinOp::Lt, jsast::id("t1"), jsast::id("t2")),
+                vec![jsast::ret(jsast::num(0.0))],
+            ),
+            jsast::ret(jsast::u32_wrap(jsast::binary(
+                BinOp::Sub,
+                jsast::id("t1"),
+                jsast::id("t2"),
+            ))),
+        ];
+        lower_addr_diff_stmts(&mut b_multi);
+        assert!(
+            !jsast::program_to_string(&b_multi).contains("addr_diff"),
+            "multi-use t1/t2 must not use addr_diff"
+        );
+
+        let mut b_clobber = vec![
+            Stmt::Let(
+                "t1".to_owned(),
+                Some(jsast::u32_wrap(rt_addr(
+                    jsast::member(jsast::id("a"), "p"),
+                    1.0,
+                ))),
+            ),
+            jsast::expr_stmt(jsast::call(jsast::id("clobber"), vec![jsast::id("a")])),
+            Stmt::Let(
+                "t2".to_owned(),
+                Some(jsast::u32_wrap(rt_addr(jsast::id("b"), 1.0))),
+            ),
+            jsast::ret(jsast::u32_wrap(jsast::binary(
+                BinOp::Sub,
+                jsast::id("t1"),
+                jsast::id("t2"),
+            ))),
+        ];
+        lower_addr_diff_stmts(&mut b_clobber);
+        assert!(
+            !jsast::program_to_string(&b_clobber).contains("addr_diff"),
+            "intervening clobber must prevent addr_diff sinking"
+        );
     }
 }

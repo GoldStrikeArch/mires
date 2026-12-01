@@ -1,8 +1,71 @@
-//! Folds byte-slice roundtrips over `__rt.bstr_bytes` directly into `.slice(...)`.
+//! Folds byte-slice roundtrips over `__rt.bstr_bytes` directly into `.slice(...)`, and folds
+//! constant `__rt.bstr_char` / `__rt.bstr_of` / `__rt.bstr_in` / `__rt.bstr_out` expressions.
 
 use crate::jsast::{self, Expr};
 
-use super::super::super::js::ast_util::rt_member;
+use super::super::super::js::ast_util::{expr_has_side_effect, rt_member};
+use super::super::byte_string;
+
+/// Folds constant byte-string helper calls:
+/// - `__rt.bstr_char(N)` for a constant valid Unicode scalar `N` -> UTF-8 byte-string literal;
+/// - `__rt.bstr_of(buf, off, 0)` with side-effect-free `buf`/`off` -> `""`;
+/// - `__rt.bstr_of([b0, b1, ...], off, len)` with constant in-bounds byte literals -> literal;
+/// - `__rt.bstr_in("ASCII")` / `__rt.bstr_out("ASCII")` -> `"ASCII"`.
+pub(super) fn try_fold_bstr_const_expr(expr: &Expr) -> Option<Expr> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    let member = rt_member(callee)?;
+    match (member, args.as_slice()) {
+        ("bstr_char", [Expr::Num(n)])
+            if n.is_finite() && n.fract() == 0.0 && *n >= 0.0 && *n <= 0x0010_FFFF as f64 =>
+        {
+            let ch = char::from_u32(*n as u32)?;
+            let mut buf = [0u8; 4];
+            let utf8 = ch.encode_utf8(&mut buf);
+            Some(jsast::string(byte_string(utf8)))
+        }
+        ("bstr_of", [buf, off, len]) => {
+            if matches!(len, Expr::Num(n) if *n == 0.0)
+                && !expr_has_side_effect(buf)
+                && !expr_has_side_effect(off)
+            {
+                return Some(jsast::string(""));
+            }
+            if let (Expr::Array(elems), Expr::Num(o), Expr::Num(l)) = (buf, off, len) {
+                if o.is_finite()
+                    && l.is_finite()
+                    && o.fract() == 0.0
+                    && l.fract() == 0.0
+                    && *o >= 0.0
+                    && *l >= 0.0
+                {
+                    let start = *o as usize;
+                    let count = *l as usize;
+                    let end = start.checked_add(count)?;
+                    if end <= elems.len() {
+                        let mut out = String::with_capacity(count);
+                        for elem in &elems[start..end] {
+                            let Expr::Num(b) = elem else {
+                                return None;
+                            };
+                            if !b.is_finite() || b.fract() != 0.0 || *b < 0.0 || *b > 255.0 {
+                                return None;
+                            }
+                            out.push(char::from(*b as u8));
+                        }
+                        return Some(jsast::string(out));
+                    }
+                }
+            }
+            None
+        }
+        ("bstr_in" | "bstr_out", [Expr::Str(s)]) if s.bytes().all(|b| b < 128) => {
+            Some(jsast::string(s.clone()))
+        }
+        _ => None,
+    }
+}
 
 /// Folds `(h = __rt.{sfp,slice_from_parts}(offset(bstr_bytes(S), D), L), __rt.bstr_of(h.buf, h.off, h.len))`
 /// (produced by `core::str::traits::SliceIndex::get_unchecked`, `str::split`, `str::lines`, etc.)
@@ -226,7 +289,13 @@ fn match_offset_obj<'a>(expr: &'a Expr, base: &str) -> Option<&'a Expr> {
     if entries[1].0 != rcgjs_object::ptr::OFF {
         return None;
     }
-    let Expr::Binary(jsast::BinOp::Add, l, r) = &entries[1].1 else {
+    let off_expr = match &entries[1].1 {
+        Expr::Binary(jsast::BinOp::UShr, l, r) if matches!(r.as_ref(), Expr::Num(n) if *n == 0.0) => {
+            l.as_ref()
+        }
+        other => other,
+    };
+    let Expr::Binary(jsast::BinOp::Add, l, r) = off_expr else {
         return None;
     };
     if !matches!(l.as_ref(), Expr::Member(o, p) if p == rcgjs_object::ptr::OFF && matches!(o.as_ref(), Expr::Ident(n) if n == base))

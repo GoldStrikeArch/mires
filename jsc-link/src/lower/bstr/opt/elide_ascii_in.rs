@@ -8,25 +8,20 @@ use crate::jsast::{
     self, walk_expr, walk_expr_mut, walk_stmt, walk_stmt_mut, Expr, Stmt, Visit, VisitMut,
 };
 
-use super::{collect_fn_locals, is_ascii_str_lit, unwrap_bstr_in_call};
+use super::{collect_fn_locals, is_const_ascii_expr, unwrap_bstr_in_call};
 
-fn is_const_ascii_init(expr: &Expr) -> bool {
-    if is_ascii_str_lit(expr) {
-        return true;
-    }
-    // Matches `["ASCII"][0]` (unboxed single-element `&str` slot constant).
-    if let Expr::Index(arr, idx) = expr {
-        if matches!(idx.as_ref(), Expr::Num(n) if *n == 0.0) {
-            if let Expr::Array(items) = arr.as_ref() {
-                return items.len() == 1 && is_ascii_str_lit(&items[0]);
-            }
-        }
-    }
-    false
+fn is_const_ascii_init(
+    expr: &Expr,
+    ascii_statics: &BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
+) -> bool {
+    is_const_ascii_expr(expr, ascii_statics, shadowed)
 }
 
 struct ConstAsciiCollector<'a> {
     locals: &'a BTreeSet<String>,
+    ascii_statics: &'a BTreeSet<String>,
+    shadowed: &'a BTreeSet<String>,
     writes: BTreeMap<String, (usize, bool)>,
 }
 
@@ -35,7 +30,7 @@ impl ConstAsciiCollector<'_> {
         if self.locals.contains(n) {
             let entry = self.writes.entry(n.to_owned()).or_insert((0, true));
             entry.0 += 1;
-            if !is_const_ascii_init(init) {
+            if !is_const_ascii_init(init, self.ascii_statics, self.shadowed) {
                 entry.1 = false;
             }
         }
@@ -101,9 +96,16 @@ impl Visit for ConstAsciiCollector<'_> {
     }
 }
 
-fn collect_const_ascii_locals(stmts: &[Stmt], locals: &BTreeSet<String>) -> BTreeSet<String> {
+fn collect_const_ascii_locals(
+    stmts: &[Stmt],
+    locals: &BTreeSet<String>,
+    ascii_statics: &BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
+) -> BTreeSet<String> {
     let mut collector = ConstAsciiCollector {
         locals,
+        ascii_statics,
+        shadowed,
         writes: BTreeMap::new(),
     };
     collector.visit_stmts(stmts);
@@ -115,8 +117,14 @@ fn collect_const_ascii_locals(stmts: &[Stmt], locals: &BTreeSet<String>) -> BTre
         .collect()
 }
 
-fn is_ascii_expr(expr: &Expr, const_ascii: &BTreeSet<String>) -> bool {
-    is_ascii_str_lit(expr) || matches!(expr, Expr::Ident(n) if const_ascii.contains(n))
+fn is_ascii_expr(
+    expr: &Expr,
+    const_ascii: &BTreeSet<String>,
+    ascii_statics: &BTreeSet<String>,
+    shadowed: &BTreeSet<String>,
+) -> bool {
+    is_const_ascii_init(expr, ascii_statics, shadowed)
+        || matches!(expr, Expr::Ident(n) if const_ascii.contains(n))
 }
 
 #[derive(Default)]
@@ -231,11 +239,17 @@ fn is_emptiness_cmp<'a>(
 struct AsciiInScan<'a> {
     locals: &'a BTreeSet<String>,
     const_ascii: &'a BTreeSet<String>,
+    ascii_statics: &'a BTreeSet<String>,
+    shadowed: &'a BTreeSet<String>,
     in_closure: bool,
     info: BTreeMap<String, LocalInfo>,
 }
 
 impl AsciiInScan<'_> {
+    fn is_ascii(&self, expr: &Expr) -> bool {
+        is_ascii_expr(expr, self.const_ascii, self.ascii_statics, self.shadowed)
+    }
+
     fn mark_bad_expr(&mut self, expr: &Expr) {
         let prev = self.in_closure;
         self.in_closure = true;
@@ -247,12 +261,12 @@ impl AsciiInScan<'_> {
         if let Expr::Binary(op, l, r) = expr {
             if matches!(op, jsast::BinOp::StrictEq | jsast::BinOp::StrictNe) {
                 if let Expr::Ident(n) = l.as_ref() {
-                    if self.locals.contains(n) && is_ascii_expr(r, self.const_ascii) {
+                    if self.locals.contains(n) && self.is_ascii(r) {
                         return true;
                     }
                 }
                 if let Expr::Ident(n) = r.as_ref() {
-                    if self.locals.contains(n) && is_ascii_expr(l, self.const_ascii) {
+                    if self.locals.contains(n) && self.is_ascii(l) {
                         return true;
                     }
                 }
@@ -264,7 +278,7 @@ impl AsciiInScan<'_> {
             }
         }
         if let Expr::Call(callee, args) = expr {
-            if args.len() == 1 && is_ascii_expr(&args[0], self.const_ascii) {
+            if args.len() == 1 && self.is_ascii(&args[0]) {
                 if let Expr::Member(obj, method) = callee.as_ref() {
                     if matches!(method.as_str(), "startsWith" | "endsWith" | "includes") {
                         if let Expr::Ident(n) = obj.as_ref() {
@@ -285,7 +299,7 @@ impl AsciiInScan<'_> {
             self.visit_expr(&arg);
             return true;
         }
-        if is_ascii_expr(rhs, self.const_ascii) {
+        if self.is_ascii(rhs) {
             return true;
         }
         if let Expr::Ident(src) = rhs {
@@ -301,7 +315,7 @@ impl AsciiInScan<'_> {
         if let Expr::Cond(cond, t, f) = rhs {
             let check_arm = |arm: &Expr| {
                 unwrap_bstr_in_call(arm).is_some()
-                    || is_ascii_expr(arm, self.const_ascii)
+                    || self.is_ascii(arm)
                     || matches!(arm, Expr::Ident(s) if self.locals.contains(s))
             };
             if check_arm(t) && check_arm(f) {
@@ -354,7 +368,7 @@ impl Visit for AsciiInScan<'_> {
             Stmt::Switch(d, cases) => {
                 let all_ascii_cases = cases
                     .iter()
-                    .all(|c| c.tests.iter().all(|t| is_ascii_expr(t, self.const_ascii)));
+                    .all(|c| c.tests.iter().all(|t| self.is_ascii(t)));
                 if !self.in_closure && all_ascii_cases {
                     if let Expr::Ident(n) = d {
                         if self.locals.contains(n) {
@@ -517,18 +531,33 @@ impl VisitMut for AsciiInRewriter<'_> {
 }
 
 /// Elides `__rt.bstr_in(X)` when the bound local (and any pure copy aliases of it) is ONLY
-/// compared via `===`/`!==`/`switch` against all-ASCII string literals (`c < 128`) or
-/// single-assignment const ASCII string locals (`F = "ASCII"` / `F = ["ASCII"][0]`).
+/// compared via `===`/`!==`/`switch` against all-ASCII string literals (`c < 128`),
+/// hoisted module-level ASCII static constants (`$ms$...` / `$ms$...[0]`), or
+/// single-assignment const ASCII string locals (`F = "ASCII"` / `F = ["ASCII"][0]` / `F = $ms$...[0]`).
+#[cfg(test)]
 pub(in crate::lower::bstr) fn elide_ascii_only_bstr_in(body: &mut [Stmt]) {
+    let empty = BTreeSet::new();
+    elide_ascii_only_bstr_in_with_statics(body, &[], &empty);
+}
+
+pub(in crate::lower::bstr) fn elide_ascii_only_bstr_in_with_statics(
+    body: &mut [Stmt],
+    params: &[String],
+    ascii_statics: &BTreeSet<String>,
+) {
     let mut locals = BTreeSet::new();
     collect_fn_locals(body, &mut locals);
     if locals.is_empty() {
         return;
     }
-    let const_ascii = collect_const_ascii_locals(body, &locals);
+    let mut shadowed = locals.clone();
+    shadowed.extend(params.iter().cloned());
+    let const_ascii = collect_const_ascii_locals(body, &locals, ascii_statics, &shadowed);
     let mut scan = AsciiInScan {
         locals: &locals,
         const_ascii: &const_ascii,
+        ascii_statics,
+        shadowed: &shadowed,
         in_closure: false,
         info: BTreeMap::new(),
     };

@@ -40,6 +40,11 @@ pub use convert::host_convert;
 pub use convert::{
     host_convert_carrier_for, host_convert_for, reaches_str, synthesize_converters_for, Crossing,
 };
+#[allow(
+    unused_imports,
+    reason = "re-exported for driver.rs integration with hoisted ASCII statics"
+)]
+pub use opt::rewrite_with_ascii_statics;
 pub use opt::{leftover_helper, rewrite};
 
 /// How Rust `&str` values cross between Rust and the JavaScript host when `&str` is NOT a plain

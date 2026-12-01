@@ -5,8 +5,8 @@
 
 use super::convert::{make_link_item, ConvCx, ConvTarget, Mode};
 use super::opt::{
-    elide_ascii_only_bstr_in, elide_known_ascii_bstr_out, elide_proven_bstr_sub,
-    elide_readonly_bstr_bytes,
+    elide_ascii_only_bstr_in, elide_ascii_only_bstr_in_with_statics, elide_known_ascii_bstr_out,
+    elide_proven_bstr_sub, elide_readonly_bstr_bytes,
 };
 use super::*;
 
@@ -1278,5 +1278,334 @@ fn elide_proven_bstr_sub_folds_guarded_and_loop_invariant_slices_soundly() {
     assert!(
         jsast::stmt_to_string(&f_wrap).contains("bstr_sub_from"),
         "{f_wrap}"
+    );
+}
+
+#[test]
+fn elide_ascii_in_recognizes_hoisted_ascii_statics_and_respects_shadowing() {
+    use std::collections::BTreeSet;
+
+    let mut statics = BTreeSet::new();
+    statics.insert("$ms$h907f7b9b920376ec".to_owned());
+    statics.insert("$ms$bare_ascii".to_owned());
+
+    let speed_opts = crate::opts::Opts {
+        optimizer: crate::opts::OptimizerMode::On,
+        ..Default::default()
+    };
+
+    // 1. Local initialized from hoisted static array `$ms$h907f7b9b920376ec[0]` (`"OrExpression"`):
+    let mut f_hoisted_local = Stmt::FunctionDecl {
+        name: "hoisted_local".to_owned(),
+        params: vec!["x".to_owned()],
+        body: vec![
+            Stmt::Let(
+                "f".to_owned(),
+                Some(jsast::index(
+                    jsast::id("$ms$h907f7b9b920376ec"),
+                    jsast::num(0.0),
+                )),
+            ),
+            Stmt::Let("s".to_owned(), Some(rt("bstr_in", vec![jsast::id("x")]))),
+            jsast::ret(jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::id("s"),
+                jsast::id("f"),
+            )),
+        ],
+    };
+    rewrite_with_ascii_statics(&mut f_hoisted_local, &speed_opts, &statics);
+    let out1 = jsast::stmt_to_string(&f_hoisted_local);
+    assert!(
+        !out1.contains("bstr_in"),
+        "expected hoisted static array[0] to elide bstr_in:\n{out1}"
+    );
+
+    // 2. Direct comparison and method call against `$ms$...[0]` and bare `$ms$bare_ascii`:
+    let mut f_direct = Stmt::FunctionDecl {
+        name: "hoisted_direct".to_owned(),
+        params: vec!["x".to_owned()],
+        body: vec![
+            Stmt::Let("s".to_owned(), Some(rt("bstr_in", vec![jsast::id("x")]))),
+            jsast::ret(jsast::binary(
+                jsast::BinOp::Or,
+                jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::id("s"),
+                    jsast::index(jsast::id("$ms$h907f7b9b920376ec"), jsast::num(0.0)),
+                ),
+                jsast::method_call(
+                    jsast::id("s"),
+                    "startsWith",
+                    vec![jsast::id("$ms$bare_ascii")],
+                ),
+            )),
+        ],
+    };
+    rewrite_with_ascii_statics(&mut f_direct, &speed_opts, &statics);
+    let out2 = jsast::stmt_to_string(&f_direct);
+    assert!(
+        !out2.contains("bstr_in"),
+        "expected direct hoisted static eq/startsWith to elide bstr_in:\n{out2}"
+    );
+
+    // 3. Inline `__rt.bstr_in(x) === $ms$h907f7b9b920376ec[0]` (no local variable):
+    let mut f_inline = Stmt::FunctionDecl {
+        name: "hoisted_inline".to_owned(),
+        params: vec!["x".to_owned()],
+        body: vec![jsast::ret(jsast::binary(
+            jsast::BinOp::StrictEq,
+            rt("bstr_in", vec![jsast::id("x")]),
+            jsast::index(jsast::id("$ms$h907f7b9b920376ec"), jsast::num(0.0)),
+        ))],
+    };
+    rewrite_with_ascii_statics(&mut f_inline, &speed_opts, &statics);
+    let out3 = jsast::stmt_to_string(&f_inline);
+    assert!(
+        !out3.contains("bstr_in"),
+        "expected inline hoisted static eq to elide bstr_in:\n{out3}"
+    );
+
+    // 4. Negative: unknown static not in `ascii_statics` must NOT elide `bstr_in`.
+    let mut f_unknown = Stmt::FunctionDecl {
+        name: "unknown_static".to_owned(),
+        params: vec!["x".to_owned()],
+        body: vec![
+            Stmt::Let("s".to_owned(), Some(rt("bstr_in", vec![jsast::id("x")]))),
+            jsast::ret(jsast::binary(
+                jsast::BinOp::StrictEq,
+                jsast::id("s"),
+                jsast::index(jsast::id("$ms$non_ascii"), jsast::num(0.0)),
+            )),
+        ],
+    };
+    rewrite_with_ascii_statics(&mut f_unknown, &speed_opts, &statics);
+    assert!(
+        jsast::stmt_to_string(&f_unknown).contains("bstr_in"),
+        "unknown static must NOT elide bstr_in"
+    );
+
+    // 5. Negative: parameter shadowing a hoisted static name must NOT elide `bstr_in`.
+    let mut shadowed_body = vec![
+        Stmt::Let("s".to_owned(), Some(rt("bstr_in", vec![jsast::id("x")]))),
+        jsast::ret(jsast::binary(
+            jsast::BinOp::StrictEq,
+            jsast::id("s"),
+            jsast::id("$ms$bare_ascii"),
+        )),
+    ];
+    elide_ascii_only_bstr_in_with_statics(
+        &mut shadowed_body,
+        &["x".to_owned(), "$ms$bare_ascii".to_owned()],
+        &statics,
+    );
+    assert!(
+        jsast::program_to_string(&shadowed_body).contains("bstr_in"),
+        "shadowed parameter must NOT be treated as hoisted ASCII static"
+    );
+}
+
+#[test]
+fn elide_readonly_bstr_bytes_handles_scalarized_iter_loops_and_rejects_mutations() {
+    // 1. Positive: scalarized `str::as_bytes().iter()` loop reading `buf = v.$b; i = v.$o; end = i + v.$l`:
+    let mut loop_body = vec![
+        Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
+        Stmt::Let("buf".to_owned(), Some(jsast::member(jsast::id("v"), "$b"))),
+        Stmt::Let("i".to_owned(), Some(jsast::member(jsast::id("v"), "$o"))),
+        Stmt::Let(
+            "end".to_owned(),
+            Some(jsast::u32_wrap(jsast::binary(
+                jsast::BinOp::Add,
+                jsast::id("i"),
+                jsast::member(jsast::id("v"), "$l"),
+            ))),
+        ),
+        Stmt::Let("acc".to_owned(), Some(jsast::num(0.0))),
+        Stmt::While(
+            jsast::binary(jsast::BinOp::StrictNe, jsast::id("i"), jsast::id("end")),
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("acc"),
+                    jsast::binary(
+                        jsast::BinOp::Add,
+                        jsast::id("acc"),
+                        jsast::index(jsast::id("buf"), jsast::id("i")),
+                    ),
+                ),
+                jsast::assign_stmt(
+                    jsast::id("i"),
+                    jsast::u32_wrap(jsast::binary(
+                        jsast::BinOp::Add,
+                        jsast::id("i"),
+                        jsast::num(1.0),
+                    )),
+                ),
+            ],
+        ),
+        jsast::ret(jsast::id("acc")),
+    ];
+    elide_readonly_bstr_bytes(&mut loop_body);
+    let out_loop = jsast::program_to_string(&loop_body);
+    assert!(!out_loop.contains("bstr_bytes"), "{out_loop}");
+    assert!(out_loop.contains("let v = s;"), "{out_loop}");
+    assert!(out_loop.contains("let buf = v;"), "{out_loop}");
+    assert!(out_loop.contains("let i = 0;"), "{out_loop}");
+    assert!(out_loop.contains("v.length"), "{out_loop}");
+    assert!(out_loop.contains("buf.charCodeAt(i)"), "{out_loop}");
+
+    // 2. Negative: mutating `buf[0] = 65` must disqualify both `buf` and `v`.
+    let mut mut_body = vec![
+        Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
+        Stmt::Let("buf".to_owned(), Some(jsast::member(jsast::id("v"), "$b"))),
+        jsast::assign_stmt(
+            jsast::index(jsast::id("buf"), jsast::num(0.0)),
+            jsast::num(65.0),
+        ),
+        jsast::ret(jsast::index(jsast::id("buf"), jsast::num(0.0))),
+    ];
+    elide_readonly_bstr_bytes(&mut mut_body);
+    assert!(
+        jsast::program_to_string(&mut_body).contains("bstr_bytes"),
+        "mutating buf alias must NOT elide bstr_bytes"
+    );
+
+    // 3. Negative: escaping `buf` to a call must disqualify both `buf` and `v`.
+    let mut esc_body = vec![
+        Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
+        Stmt::Let("buf".to_owned(), Some(jsast::member(jsast::id("v"), "$b"))),
+        jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("buf")])),
+        jsast::ret(jsast::index(jsast::id("buf"), jsast::num(0.0))),
+    ];
+    elide_readonly_bstr_bytes(&mut esc_body);
+    assert!(
+        jsast::program_to_string(&esc_body).contains("bstr_bytes"),
+        "escaping buf alias must NOT elide bstr_bytes"
+    );
+
+    // 4. Negative: mixing `buf` with another non-bstr buffer must disqualify both.
+    let mut mix_body = vec![
+        Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
+        Stmt::Let("buf".to_owned(), Some(jsast::member(jsast::id("v"), "$b"))),
+        jsast::if_(
+            jsast::id("cond"),
+            vec![jsast::assign_stmt(jsast::id("buf"), jsast::id("other"))],
+        ),
+        jsast::ret(jsast::index(jsast::id("buf"), jsast::num(0.0))),
+    ];
+    elide_readonly_bstr_bytes(&mut mix_body);
+    assert!(
+        jsast::program_to_string(&mix_body).contains("bstr_bytes"),
+        "mixed buf alias must NOT elide bstr_bytes"
+    );
+
+    // 5. Negative: value-producing assignment `sink(buf = v.$b)` escapes the buffer.
+    let mut assign_esc_body = vec![
+        Stmt::Let("v".to_owned(), Some(rt("bstr_bytes", vec![jsast::id("s")]))),
+        Stmt::Let("buf".to_owned(), None),
+        jsast::expr_stmt(jsast::call(
+            jsast::id("sink"),
+            vec![jsast::assign(
+                jsast::id("buf"),
+                jsast::member(jsast::id("v"), "$b"),
+            )],
+        )),
+        jsast::ret(jsast::index(jsast::id("buf"), jsast::num(0.0))),
+    ];
+    elide_readonly_bstr_bytes(&mut assign_esc_body);
+    assert!(
+        jsast::program_to_string(&assign_esc_body).contains("bstr_bytes"),
+        "value-producing assignment escape must NOT elide bstr_bytes"
+    );
+}
+
+#[test]
+fn fold_bstr_const_expr_folds_char_empty_const_array_and_u32_slice_offset() {
+    let opts = crate::opts::Opts::default();
+
+    // 1. `__rt.bstr_char(10)` -> `"\n"` and non-ASCII `__rt.bstr_char(0xE9)` -> UTF-8 byte string.
+    let mut s_nl = jsast::ret(rt("bstr_char", vec![jsast::num(10.0)]));
+    rewrite(&mut s_nl, &opts);
+    assert_eq!(jsast::stmt_to_string(&s_nl).trim(), "return \"\\n\";");
+
+    let mut s_non_ascii = jsast::ret(rt("bstr_char", vec![jsast::num(0xE9 as f64)]));
+    rewrite(&mut s_non_ascii, &opts);
+    assert!(
+        !jsast::stmt_to_string(&s_non_ascii).contains("bstr_char"),
+        "constant bstr_char(0xE9) should fold"
+    );
+    assert_eq!(s_non_ascii, jsast::ret(jsast::string(byte_string("é"))));
+
+    // 2. `__rt.bstr_of(buf, off, 0)` -> `""` (pure), and impure `buf` NOT folded.
+    let mut s_empty = jsast::ret(rt(
+        "bstr_of",
+        vec![jsast::id("buf"), jsast::id("off"), jsast::num(0.0)],
+    ));
+    rewrite(&mut s_empty, &opts);
+    assert_eq!(jsast::stmt_to_string(&s_empty).trim(), "return \"\";");
+
+    let mut s_impure = jsast::ret(rt(
+        "bstr_of",
+        vec![
+            jsast::call(jsast::id("side_effect"), Vec::new()),
+            jsast::num(0.0),
+            jsast::num(0.0),
+        ],
+    ));
+    rewrite(&mut s_impure, &opts);
+    assert!(
+        jsast::stmt_to_string(&s_impure).contains("bstr_of"),
+        "impure bstr_of(_, _, 0) must NOT drop side effect"
+    );
+
+    // 3. `__rt.bstr_of([72, 105, 10], 0, 3)` -> `"Hi\n"`
+    let mut s_arr = jsast::ret(rt(
+        "bstr_of",
+        vec![
+            jsast::array(vec![jsast::num(72.0), jsast::num(105.0), jsast::num(10.0)]),
+            jsast::num(0.0),
+            jsast::num(3.0),
+        ],
+    ));
+    rewrite(&mut s_arr, &opts);
+    assert_eq!(jsast::stmt_to_string(&s_arr).trim(), "return \"Hi\\n\";");
+
+    // 4. `bstr_bytes` slice roundtrip with wrapped `(g.$o + d) >>> 0` offset folds to `.slice(d, d + len)`.
+    let mut s_slice = jsast::ret(Expr::Seq(vec![
+        jsast::assign(
+            jsast::id("$t1"),
+            rt(
+                "sfp",
+                vec![
+                    Expr::Seq(vec![
+                        jsast::assign(jsast::id("$t0"), rt("bstr_bytes", vec![jsast::id("s")])),
+                        jsast::object_of(vec![
+                            ("$b", jsast::member(jsast::id("$t0"), "$b")),
+                            (
+                                "$o",
+                                jsast::u32_wrap(jsast::binary(
+                                    jsast::BinOp::Add,
+                                    jsast::member(jsast::id("$t0"), "$o"),
+                                    jsast::id("d"),
+                                )),
+                            ),
+                        ]),
+                    ]),
+                    jsast::id("n"),
+                ],
+            ),
+        ),
+        rt(
+            "bstr_of",
+            vec![
+                jsast::member(jsast::id("$t1"), "$b"),
+                jsast::member(jsast::id("$t1"), "$o"),
+                jsast::member(jsast::id("$t1"), "$l"),
+            ],
+        ),
+    ]));
+    rewrite(&mut s_slice, &opts);
+    assert_eq!(
+        jsast::stmt_to_string(&s_slice).trim(),
+        "return s.slice(d, d + n);"
     );
 }

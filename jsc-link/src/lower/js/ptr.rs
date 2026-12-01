@@ -6,7 +6,7 @@ use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::types::{
     EnumRepr, FieldKey, NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
 };
-use rcgjs_object::jsast::{self, BinOp, Expr, Stmt};
+use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use rcgjs_object::ptr::{self, BUF, LEN, META, OFF, PTR};
 
 use super::ast_util::{is_one_num, is_zero_num, rt_member};
@@ -1449,12 +1449,7 @@ impl<'a> JsCx<'a> {
             }
             Some(TypeKind::Slice(element)) => self.cast_to_byte_ptr(*element, value, depth + 1),
             Some(TypeKind::Array { element, length }) => {
-                let args = if *length > 0 {
-                    vec![value, jsast::num(*length as f64)]
-                } else {
-                    vec![value]
-                };
-                let unwindowed = jsast::rt_call("unwindow", args);
+                let unwindowed = Self::lower_unwindow(value, *length);
                 self.cast_to_byte_ptr(*element, unwindowed, depth + 1)
             }
             _ => {
@@ -2007,12 +2002,7 @@ impl<'a> JsCx<'a> {
             }
             if !(is_vec_alloc_hook && !table.crosses_transparent_union(from_pointee)) {
                 let element = *element;
-                let args = if *length > 0 {
-                    vec![value, jsast::num(*length as f64)]
-                } else {
-                    vec![value]
-                };
-                let unwindowed = jsast::rt_call("unwindow", args);
+                let unwindowed = Self::lower_unwindow(value, *length);
                 return self.cast_pointer_at(element, to, unwindowed, depth + 1);
             }
         }
@@ -2075,6 +2065,7 @@ impl<'a> JsCx<'a> {
                     to_size,
                     p_id,
                     depth,
+                    false,
                 )
                 .map(|body| jsast::arrow(vec!["$p".to_owned()], body))
                 .unwrap_or_else(jsast::null);
@@ -2097,6 +2088,7 @@ impl<'a> JsCx<'a> {
             to_size,
             value.clone(),
             depth,
+            true,
         ) {
             // For `MaybeUninit<Agg> -> *mut T` with no offset-0 prefix or equal-size POD view
             // (where `cast_initialized_aggregate_ptr` only matched byte-scaling), still allow
@@ -2122,6 +2114,7 @@ impl<'a> JsCx<'a> {
                         to_size,
                         jsast::id("$p"),
                         depth,
+                        false,
                     )
                     .map(|body| jsast::arrow(vec!["$p".to_owned()], body))
                     .unwrap_or_else(jsast::null);
@@ -2151,22 +2144,95 @@ impl<'a> JsCx<'a> {
         unsupported(self)
     }
 
+    /// Lowers `__rt.unwindow(value, length)` directly to `{ $b: x.f, $o: 0 }` when `value` is a
+    /// statically-known field slot `{ $b: x, $o: "f" }` or owned field slot `{ $b: x, $o: k, $f: 1 }`
+    /// for a fixed-size `[T; N]` field (never a slice of arrays), or `{ $b: buf, $o: off }` for a
+    /// window slot `{ $b: buf, $o: off, $w: N }`.
+    fn lower_unwindow(value: Expr, length: u64) -> Expr {
+        let (prefix, tail) = peel_seq(value);
+        if let Expr::Object(entries) = &tail {
+            // 1. Window slot `{ $b: buf, $o: off, $w: N }` -> `{ $b: buf, $o: off }`.
+            if let [(k0, buf), (k1, off), (k2, win)] = entries.as_slice() {
+                if k0 == BUF
+                    && k1 == OFF
+                    && k2 == ptr::WINDOW
+                    && matches!(win, Expr::Num(_) | Expr::RawNum(_))
+                {
+                    return sequenced_vec(prefix, ptr::slot(buf.clone(), off.clone()));
+                }
+                // 2. Owned field slot `{ $b: x, $o: k, $f: 1 }` (struct/tuple/enum owned `[T; N]`
+                //    field, never a slice of arrays) -> `{ $b: x.f, $o: 0 }` / `{ $b: x[k], $o: 0 }`.
+                if k0 == BUF && k1 == OFF && k2 == ptr::FIELD_OWNED && !is_non_object_literal(buf) {
+                    if let Expr::Str(name) = off {
+                        let arr = prop_access(buf.clone(), name);
+                        return sequenced_vec(prefix, ptr::slot(arr, jsast::num(0.0)));
+                    }
+                    if matches!(off, Expr::Num(_) | Expr::RawNum(_)) {
+                        let arr = jsast::index(buf.clone(), off.clone());
+                        return sequenced_vec(prefix, ptr::slot(arr, jsast::num(0.0)));
+                    }
+                }
+            }
+            // 3. String-keyed field slot `{ $b: x, $o: "f" }` (from `&x.f as *const [T; N]` or
+            //    `project_field`) -> `{ $b: x.f, $o: 0 }`.
+            if let [(k0, buf), (k1, Expr::Str(name))] = entries.as_slice() {
+                if k0 == BUF && k1 == OFF && !is_non_object_literal(buf) {
+                    let arr = prop_access(buf.clone(), name);
+                    return sequenced_vec(prefix, ptr::slot(arr, jsast::num(0.0)));
+                }
+            }
+        }
+        let orig = sequenced_vec(prefix, tail);
+        let args = if length > 0 {
+            vec![orig, jsast::num(length as f64)]
+        } else {
+            vec![orig]
+        };
+        jsast::rt_call("unwindow", args)
+    }
+
+    /// Compile-time fast path for `count == 1` single-field struct chains (`UnsafeCell<usize>`,
+    /// `AtomicUsize`, `AtomicPtr`, `Cell<usize>`): emits inline field-chain dereferencing with
+    /// `$pr` provenance preservation and lazy fallback to `__rt.pod_elem_view` for uninitialized
+    /// slots (`MaybeUninit`) or numeric/non-string pointers.
+    fn fold_single_field_pod_elem_view(
+        &mut self,
+        from: TypeId,
+        to: TypeId,
+        value: &Expr,
+        dag: &Expr,
+    ) -> Option<Expr> {
+        let table = self.table;
+        let interns = self.interns;
+        fold_single_field_pod_elem_view_with(table, interns, from, to, value, dag, &mut || {
+            self.alloc_temp()
+        })
+    }
+
     /// Homogeneous-element aggregate <-> element pointer (`GenericArray<i32, U4> <-> *const i32`)
     /// and equal-or-shrinking aggregate -> aggregate over the same homogeneous leaf type
     /// (`from_size >= to_size`, keeping size-growing struct puns like `Pair -> Triple` a zombie).
     fn cast_pod_elem_aggregate_ptr(
-        &self,
+        &mut self,
         from: TypeId,
         to: TypeId,
         from_size: u64,
         to_size: u64,
         value: &Expr,
+        allow_temp: bool,
     ) -> Option<Expr> {
         let table = self.table;
         if !(to_size == 1 && !table.is_indirect(to)) {
             if let Some((count, dag)) =
                 super::pod_codec::classify_pod_elem_dag(table, self.interns, from, to, true)
             {
+                if count == 1 && allow_temp {
+                    if let Some(folded) =
+                        self.fold_single_field_pod_elem_view(from, to, value, &dag)
+                    {
+                        return Some(folded);
+                    }
+                }
                 return Some(jsast::rt_call(
                     "pod_elem_view",
                     vec![value.clone(), jsast::num(count as f64), dag],
@@ -2222,7 +2288,7 @@ impl<'a> JsCx<'a> {
         reason = "mirrors PointerCast fields plus precomputed pointee sizes"
     )]
     fn cast_initialized_aggregate_ptr(
-        &self,
+        &mut self,
         from_pointee: TypeId,
         to_pointee: TypeId,
         from: TypeId,
@@ -2231,6 +2297,7 @@ impl<'a> JsCx<'a> {
         to_size: u64,
         value: Expr,
         depth: u32,
+        allow_temp: bool,
     ) -> Option<Expr> {
         let table = self.table;
         // Null/sentinel-niche enum (e.g. `Option<String>`, `Option<Vec<T>>`) stores its `Some`
@@ -2282,7 +2349,7 @@ impl<'a> JsCx<'a> {
             }
         }
         if let Some(elem_cast) =
-            self.cast_pod_elem_aggregate_ptr(from, to, from_size, to_size, &value)
+            self.cast_pod_elem_aggregate_ptr(from, to, from_size, to_size, &value, allow_temp)
         {
             return Some(elem_cast);
         }
@@ -2935,12 +3002,7 @@ impl<'a> JsCx<'a> {
                 if table.is_zst(elem) {
                     return None;
                 }
-                let args = if *length > 0 {
-                    vec![pointer, jsast::num(*length as f64)]
-                } else {
-                    vec![pointer]
-                };
-                pointer = jsast::rt_call("unwindow", args);
+                pointer = Self::lower_unwindow(pointer, *length);
                 current = elem;
                 steps += 1;
                 if current == to {
@@ -3676,16 +3738,262 @@ pub(super) fn bytes_str_args(expr: Expr) -> Result<(Expr, Expr, Expr), Expr> {
     }
 }
 
-fn unwrap_addr_ptr(expr: &Expr) -> Option<(Expr, Expr)> {
-    let inner = match expr {
-        Expr::Binary(BinOp::UShr, lhs, rhs) if is_zero_num(rhs) => lhs.as_ref(),
-        other => other,
+/// Walks a chain of 1-field `#[repr(Rust/C)]` structs (e.g. `UnsafeCell<usize>`,
+/// `AtomicUsize`, `AtomicPtr<T>`, `Cell<usize>`) from `from` down to `to` where every step
+/// has a single non-ZST named field at offset 0 of matching byte size.
+fn single_field_struct_chain_for(
+    table: &TypeTable,
+    interns: &rcgjs_object::jir::Interns,
+    from: TypeId,
+    to: TypeId,
+) -> Option<Vec<String>> {
+    let to = table.peeled(to);
+    let target_size = size_of(table, to)?;
+    if target_size == 0 {
+        return None;
+    }
+    let mut current = table.peeled(from);
+    if current == to {
+        return None;
+    }
+    let mut keys = Vec::new();
+    for _ in 0..4 {
+        let desc = table.get(current)?;
+        if !desc.layout.sized
+            || desc.layout.zst
+            || !table.is_indirect(current)
+            || desc.meta.candidate != RepresentationCandidate::None
+            || desc.layout.size != Some(target_size)
+        {
+            return None;
+        }
+        let TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } = &desc.kind
+        else {
+            return None;
+        };
+        let [variant] = variants.as_slice() else {
+            return None;
+        };
+        let mut live = variant.fields.iter().filter(|f| !table.is_zst(f.ty));
+        let field = live.next()?;
+        if live.next().is_some() || field.offset != 0 {
+            return None;
+        }
+        let FieldKey::Name(name_id) = field.key else {
+            return None;
+        };
+        let key = interns.str(name_id)?;
+        if key == "__proto__" {
+            return None;
+        }
+        keys.push(key.to_owned());
+        current = table.peeled(field.ty);
+        if current == to {
+            return Some(keys);
+        }
+    }
+    None
+}
+
+fn fold_single_field_pod_elem_view_with(
+    table: &TypeTable,
+    interns: &rcgjs_object::jir::Interns,
+    from: TypeId,
+    to: TypeId,
+    value: &Expr,
+    dag: &Expr,
+    alloc_temp: &mut impl FnMut() -> String,
+) -> Option<Expr> {
+    let keys = single_field_struct_chain_for(table, interns, from, to)?;
+    let is_obj_expr = |e: &Expr| {
+        jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::StrictNe, e.clone(), jsast::null()),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, e.clone()),
+                jsast::string("object"),
+            ),
+        )
+    };
+    let build_chain_cond_and_result = |alloc_t: &mut dyn FnMut() -> String,
+                                       mut cond: Expr,
+                                       first_read: Expr,
+                                       initial_pr: Expr|
+     -> (Expr, Expr) {
+        let t0 = jsast::id(alloc_t());
+        let step0 = jsast::seq(vec![
+            jsast::assign(t0.clone(), first_read),
+            is_obj_expr(&t0),
+        ]);
+        cond = jsast::binary(BinOp::And, cond, step0);
+        let mut cur = t0;
+        let mut prev_pr = initial_pr;
+        for key in &keys[..keys.len() - 1] {
+            prev_pr = jsast::object_of(vec![
+                (BUF, cur.clone()),
+                (OFF, jsast::string(key.as_str())),
+                ("$pr", prev_pr),
+            ]);
+            let next_id = jsast::id(alloc_t());
+            let read = prop_access(cur, key);
+            let step = jsast::seq(vec![
+                jsast::assign(next_id.clone(), read),
+                is_obj_expr(&next_id),
+            ]);
+            cond = jsast::binary(BinOp::And, cond, step);
+            cur = next_id;
+        }
+        let last_key = keys.last().expect("non-empty chain");
+        let result = jsast::object_of(vec![
+            (BUF, cur),
+            (OFF, jsast::string(last_key.as_str())),
+            ("$pr", prev_pr),
+        ]);
+        (cond, result)
+    };
+
+    // Shape A: syntactic field slot `{ $b: base, $o: "field"[, $f: 1] }`.
+    let (mut prefix, tail) = peel_seq(value.clone());
+    if let Expr::Object(entries) = &tail {
+        let field_slot = match entries.as_slice() {
+            [(k0, base), (k1, Expr::Str(field))]
+                if k0 == BUF && k1 == OFF && !is_non_object_literal(base) =>
+            {
+                Some((base.clone(), field.clone(), false))
+            }
+            [(k0, base), (k1, Expr::Str(field)), (k2, flag)]
+                if k0 == BUF
+                    && k1 == OFF
+                    && k2 == ptr::FIELD_OWNED
+                    && is_one_num(flag)
+                    && !is_non_object_literal(base) =>
+            {
+                Some((base.clone(), field.clone(), true))
+            }
+            _ => None,
+        };
+        if let Some((base, field, has_f)) = field_slot {
+            let base_ref = if matches!(&base, Expr::Ident(_)) {
+                base
+            } else {
+                let tb = jsast::id(alloc_temp());
+                prefix.push(jsast::assign(tb.clone(), base));
+                tb
+            };
+            let slot = if has_f {
+                ptr::owned_field_slot(base_ref.clone(), jsast::string(field.as_str()))
+            } else {
+                ptr::slot(base_ref.clone(), jsast::string(field.as_str()))
+            };
+            let first_read = prop_access(base_ref.clone(), &field);
+            let (cond, fast) = build_chain_cond_and_result(
+                alloc_temp,
+                is_obj_expr(&base_ref),
+                first_read,
+                slot.clone(),
+            );
+            let fallback =
+                jsast::rt_call("pod_elem_view", vec![slot, jsast::num(1.0), dag.clone()]);
+            return Some(sequenced_vec(prefix, jsast::cond(cond, fast, fallback)));
+        }
+    }
+
+    // Shape C: local/parameter pointer `p` — check `typeof p.$o === "string"` (skipping
+    // numeric-offset array/view paths cleanly without touching any private WeakMap tables).
+    if prefix.is_empty() && matches!(&tail, Expr::Ident(_)) {
+        let p = tail;
+        let base_guard = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::And,
+                        is_obj_expr(&p),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::member(p.clone(), ptr::SCALE),
+                            jsast::undefined(),
+                        ),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::member(p.clone(), ptr::WINDOW),
+                        jsast::undefined(),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(UnOp::TypeOf, ptr::slot_off(p.clone())),
+                    jsast::string("string"),
+                ),
+            ),
+            is_obj_expr(&ptr::slot_buf(p.clone())),
+        );
+        let first_read = jsast::index(ptr::slot_buf(p.clone()), ptr::slot_off(p.clone()));
+        let (cond, fast) =
+            build_chain_cond_and_result(alloc_temp, base_guard, first_read, p.clone());
+        let fallback = jsast::rt_call("pod_elem_view", vec![p, jsast::num(1.0), dag.clone()]);
+        return Some(jsast::cond(cond, fast, fallback));
+    }
+
+    None
+}
+
+fn is_non_object_literal(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Null
+            | Expr::Undefined
+            | Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::Bool(_)
+            | Expr::Str(_)
+            | Expr::BigInt(_)
+    )
+}
+
+fn is_valid_js_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_' || first == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn prop_access(obj: Expr, key: &str) -> Expr {
+    if is_valid_js_ident(key) {
+        jsast::member(obj, key)
+    } else {
+        jsast::index(obj, jsast::string(key))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AddrWrap {
+    Bare,
+    U32,
+    I32,
+}
+
+fn unwrap_addr_ptr_wrapped(expr: &Expr) -> Option<(Expr, Expr, AddrWrap)> {
+    let (inner, wrap) = match expr {
+        Expr::Binary(BinOp::UShr, lhs, rhs) if is_zero_num(rhs) => (lhs.as_ref(), AddrWrap::U32),
+        Expr::Binary(BinOp::BitOr, lhs, rhs) if is_zero_num(rhs) => (lhs.as_ref(), AddrWrap::I32),
+        other => (other, AddrWrap::Bare),
     };
     let Expr::Call(callee, args) = inner else {
         return None;
     };
     if args.len() == 2 && rt_member(callee) == Some("addr") && jsast::is_droppable(&args[1]) {
-        Some((args[0].clone(), args[1].clone()))
+        Some((args[0].clone(), args[1].clone(), wrap))
     } else {
         None
     }
@@ -3699,6 +4007,34 @@ fn exact_u32_lit(expr: &Expr) -> Option<u32> {
             Some(*n as u32)
         }
         Expr::RawNum(s) => s.parse::<u32>().ok(),
+        _ => None,
+    }
+}
+
+fn exact_i32_lit(expr: &Expr) -> Option<i32> {
+    match expr {
+        Expr::Num(n)
+            if n.is_finite()
+                && n.fract() == 0.0
+                && *n >= f64::from(i32::MIN)
+                && *n <= f64::from(i32::MAX) =>
+        {
+            Some(*n as i32)
+        }
+        Expr::Unary(UnOp::Neg, inner) => {
+            if let Expr::Num(n) = inner.as_ref() {
+                let neg = -*n;
+                if neg.is_finite()
+                    && neg.fract() == 0.0
+                    && neg >= f64::from(i32::MIN)
+                    && neg <= f64::from(i32::MAX)
+                {
+                    return Some(neg as i32);
+                }
+            }
+            None
+        }
+        Expr::RawNum(s) => s.parse::<i32>().ok(),
         _ => None,
     }
 }
@@ -3738,23 +4074,138 @@ fn unwrap_addr_ptr_for_mask(expr: &Expr, mask: u32) -> Option<(Expr, Expr)> {
     }
 }
 
-/// Matches a strict comparison between `__rt.addr(ptr, align)` (optionally `>>> 0`) and `0`,
-/// returning `__rt.ptr_is_null(ptr)` (or `__rt.ptr_is_null(ptr, align)` when `align != 1`) so
-/// callers avoid `_addr_mint`.
+/// Matches a strict comparison between `__rt.addr(ptr, align)` (optionally `>>> 0` or `| 0`) and:
+/// - `0`: returns `__rt.ptr_is_null(ptr)` (or `__rt.ptr_is_null(ptr, align)` when `align != 1`);
+/// - any non-16-aligned constant `C` (`(C & 15) != 0`, including `4294967295` / `usize::MAX` in
+///   `Weak::is_dangling`, `-1` for `| 0`, and `1, 2, 4, 8` dangling alignments): guards `__rt.addr`
+///   with `typeof ptr === "number"` and `__rt.ptr_align_mask(ptr, align, 15) === (C & 15)` so live
+///   aligned pointers never trigger `_addr_mint` or `FinalizationRegistry.register`;
+/// - any 16-aligned dangling constant `16 <= C < 4096`: handles bare integers directly and
+///   short-circuits non-empty TypedArray offset-0 slots (`ArrayBuffer.isView(p.$b) && p.$b.byteLength > 0`)
+///   without touching private `__rt._*` state or minting a synthetic address.
 pub fn simplify_addr_zero_eq(lhs: &Expr, rhs: &Expr) -> Option<Expr> {
-    let (ptr, align) = if is_zero_num(rhs) {
-        unwrap_addr_ptr(lhs)?
-    } else if is_zero_num(lhs) {
-        unwrap_addr_ptr(rhs)?
+    let ((ptr, align, wrap), const_expr) = if let Some(info) = unwrap_addr_ptr_wrapped(lhs) {
+        (info, rhs)
     } else {
+        (unwrap_addr_ptr_wrapped(rhs)?, lhs)
+    };
+
+    if is_zero_num(const_expr) {
+        let args = if is_one_num(&align) {
+            vec![ptr]
+        } else {
+            vec![ptr, align]
+        };
+        return Some(jsast::rt_call("ptr_is_null", args));
+    }
+
+    // Non-zero constant fast paths evaluate `ptr` in multiple positions, so require a cheap
+    // side-effect-free expression.
+    if !duplicable(&ptr, &[]) {
         return None;
+    }
+
+    let c_u32 = match wrap {
+        AddrWrap::U32 | AddrWrap::Bare => exact_u32_lit(const_expr)?,
+        AddrWrap::I32 => exact_i32_lit(const_expr)? as u32,
     };
-    let args = if is_one_num(&align) {
-        vec![ptr]
-    } else {
-        vec![ptr, align]
+    if c_u32 == 0 {
+        return None;
+    }
+
+    let num_val = match wrap {
+        AddrWrap::Bare => ptr.clone(),
+        AddrWrap::U32 => jsast::u32_wrap(ptr.clone()),
+        AddrWrap::I32 => jsast::binary(BinOp::BitOr, ptr.clone(), jsast::num(0.0)),
     };
-    Some(jsast::rt_call("ptr_is_null", args))
+    let num_cmp = jsast::binary(BinOp::StrictEq, num_val, const_expr.clone());
+
+    let addr_call = jsast::rt_call("addr", vec![ptr.clone(), align.clone()]);
+    let addr_val = match wrap {
+        AddrWrap::Bare => addr_call,
+        AddrWrap::U32 => jsast::u32_wrap(addr_call),
+        AddrWrap::I32 => jsast::binary(BinOp::BitOr, addr_call, jsast::num(0.0)),
+    };
+    let addr_cmp = jsast::binary(BinOp::StrictEq, addr_val, const_expr.clone());
+
+    let is_num = jsast::binary(
+        BinOp::StrictEq,
+        jsast::unary(UnOp::TypeOf, ptr.clone()),
+        jsast::string("number"),
+    );
+    let non_nullish = jsast::binary(
+        BinOp::And,
+        jsast::binary(BinOp::StrictNe, ptr.clone(), jsast::null()),
+        jsast::binary(BinOp::StrictNe, ptr.clone(), jsast::undefined()),
+    );
+
+    let low = c_u32 & 15;
+    if low != 0 {
+        // Every synthetic base minted by `_addr_mint` is a multiple of at least 16, and
+        // `_zst_addr` (`2^29`) is also a multiple of 16, so `ptr_align_mask(ptr, align, 15)`
+        // filters out all offset-0 / 16-aligned live pointers without minting.
+        let mask_match = jsast::binary(
+            BinOp::StrictEq,
+            jsast::rt_call("ptr_align_mask", vec![ptr, align, jsast::num(15.0)]),
+            jsast::num(f64::from(low)),
+        );
+        let obj_branch = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::And, non_nullish, mask_match),
+            addr_cmp,
+        );
+        return Some(jsast::cond(is_num, num_cmp, obj_branch));
+    }
+
+    if c_u32 < 4096 {
+        // 16-aligned dangling constant `16 <= C < 4096`: a live non-empty TypedArray slot at
+        // offset 0 with no `$pr`/`$f` cannot be `_dangling(C)` (which uses frozen empty `[]`),
+        // `_boxed`, or `_field_view_of`, and its synthetic base is always in `[4096, 2^32 - span]`.
+        // Uses only standard JS predicates so InlinePrelude/ESM shim pruning is unaffected.
+        let is_live_typed_array_slot0 = [
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, ptr.clone()),
+                jsast::string("object"),
+            ),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(ptr.clone(), "$pr"),
+                jsast::undefined(),
+            ),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::member(ptr.clone(), "$f"),
+                jsast::undefined(),
+            ),
+            jsast::binary(BinOp::StrictEq, ptr::slot_off(ptr.clone()), jsast::num(0.0)),
+            jsast::call(
+                jsast::member(jsast::id("ArrayBuffer"), "isView"),
+                vec![ptr::slot_buf(ptr.clone())],
+            ),
+            jsast::binary(
+                BinOp::Gt,
+                jsast::member(ptr::slot_buf(ptr), "byteLength"),
+                jsast::num(0.0),
+            ),
+        ]
+        .into_iter()
+        .reduce(|acc, item| jsast::binary(BinOp::And, acc, item))
+        .expect("non-empty predicate list");
+
+        let obj_branch = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                non_nullish,
+                jsast::not(is_live_typed_array_slot0),
+            ),
+            addr_cmp,
+        );
+        return Some(jsast::cond(is_num, num_cmp, obj_branch));
+    }
+
+    None
 }
 
 /// Matches `__rt.addr(ptr, size)` (optionally wrapped in `>>> 0`, `| 0`, or a wider bitmask)
@@ -3999,5 +4450,428 @@ fn str_bytes_operand(expr: Expr) -> Result<Expr, Expr> {
             Ok(args.pop().expect("one argument"))
         }
         other => Err(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::semantic::DefinitionId;
+    use rcgjs_object::jir::types::{
+        FieldDescriptor, JsFacts, LayoutFacts, TypeDescriptor, TypeMeta, VariantDescriptor,
+    };
+
+    fn make_struct_desc(
+        id: u128,
+        size: u64,
+        fields: Vec<FieldDescriptor>,
+        name: rcgjs_object::jir::interns::StrId,
+    ) -> TypeDescriptor {
+        TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name,
+                    fields: fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(size),
+                unsized_prefix: None,
+                align: Some(size.min(4)),
+                sized: true,
+                zst: false,
+                one_zst: false,
+                needs_drop: false,
+                has_own_drop: false,
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: TypeId(id),
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields,
+            },
+        }
+    }
+
+    fn make_usize_desc(id: u128) -> TypeDescriptor {
+        TypeDescriptor {
+            id: TypeId(id),
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                unsized_prefix: None,
+                align: Some(4),
+                sized: true,
+                zst: false,
+                one_zst: false,
+                needs_drop: false,
+                has_own_drop: false,
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: TypeId(id),
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn simplify_addr_zero_eq_handles_null_usize_max_dangling_and_executes_in_node() {
+        let addr_u32 =
+            |p: Expr, sz: f64| jsast::u32_wrap(jsast::rt_call("addr", vec![p, jsast::num(sz)]));
+        let addr_i32 = |p: Expr, sz: f64| {
+            jsast::binary(
+                BinOp::BitOr,
+                jsast::rt_call("addr", vec![p, jsast::num(sz)]),
+                jsast::num(0.0),
+            )
+        };
+
+        // 1. C === 0 -> __rt.ptr_is_null(p)
+        let eq0 = simplify_addr_zero_eq(&addr_u32(jsast::id("p"), 1.0), &jsast::num(0.0))
+            .expect("C=0 must simplify");
+        assert_eq!(jsast::expr_to_string(&eq0), "__rt.ptr_is_null(p)");
+
+        // 2. C === 4294967295 (usize::MAX in Weak::is_dangling) -> zero-mint guard
+        let eq_max =
+            simplify_addr_zero_eq(&addr_u32(jsast::id("p"), 1.0), &jsast::num(4_294_967_295.0))
+                .expect("usize::MAX must simplify");
+        let eq_max_js = jsast::expr_to_string(&eq_max);
+        assert!(eq_max_js.contains("typeof p === \"number\""), "{eq_max_js}");
+        assert!(
+            eq_max_js.contains("__rt.ptr_align_mask(p, 1, 15) === 15"),
+            "{eq_max_js}"
+        );
+
+        // 3. Signed `| 0` with `-1` -> zero-mint guard
+        let eq_neg1 = simplify_addr_zero_eq(
+            &addr_i32(jsast::id("p"), 1.0),
+            &jsast::unary(UnOp::Neg, jsast::num(1.0)),
+        )
+        .expect("i32 -1 must simplify");
+        let eq_neg1_js = jsast::expr_to_string(&eq_neg1);
+        assert!(eq_neg1_js.contains("(p | 0) === -1"), "{eq_neg1_js}");
+        assert!(
+            eq_neg1_js.contains("__rt.ptr_align_mask(p, 1, 15) === 15"),
+            "{eq_neg1_js}"
+        );
+
+        // 4. Dangling alignments C = 4 (non-16-aligned) and C = 16 (16-aligned < 4096)
+        let eq4 = simplify_addr_zero_eq(&addr_u32(jsast::id("p"), 4.0), &jsast::num(4.0))
+            .expect("C=4 must simplify");
+        let eq4_js = jsast::expr_to_string(&eq4);
+        assert!(
+            eq4_js.contains("__rt.ptr_align_mask(p, 4, 15) === 4"),
+            "{eq4_js}"
+        );
+
+        let eq16 = simplify_addr_zero_eq(&addr_u32(jsast::id("p"), 16.0), &jsast::num(16.0))
+            .expect("C=16 must simplify");
+        let eq16_js = jsast::expr_to_string(&eq16);
+        assert!(eq16_js.contains("ArrayBuffer.isView"), "{eq16_js}");
+        assert!(
+            !eq16_js.contains("__rt._"),
+            "must not reference private __rt._* state: {eq16_js}"
+        );
+
+        // 5. Real heap-aligned constants >= 4096 must NOT simplify.
+        assert!(
+            simplify_addr_zero_eq(&addr_u32(jsast::id("p"), 1.0), &jsast::num(4096.0)).is_none()
+        );
+        assert!(
+            simplify_addr_zero_eq(&addr_u32(jsast::id("p"), 1.0), &jsast::num(8192.0)).is_none()
+        );
+
+        // 6. Non-duplicable impure pointer must NOT simplify for non-zero constants.
+        assert!(simplify_addr_zero_eq(
+            &addr_u32(jsast::call(jsast::id("impure"), Vec::new()), 1.0),
+            &jsast::num(4_294_967_295.0),
+        )
+        .is_none());
+
+        // 7. Execute all generated expressions in Node against runtime/shim.js and verify
+        //    exact equivalence AND zero `_addr_mint` on live pointers.
+        let script = format!(
+            "{shim}\n\
+             const checkMax = (p) => {eq_max_js};\n\
+             const checkNeg1 = (p) => {eq_neg1_js};\n\
+             const check4 = (p) => {eq4_js};\n\
+             const check16 = (p) => {eq16_js};\n\
+             const rcInner = {{ strong: 1, weak: 1 }};\n\
+             const liveSlot = {{ $b: [rcInner], $o: 0 }};\n\
+             const live16 = {{ $b: new Uint8Array(32), $o: 0 }};\n\
+             if (checkMax(liveSlot) !== false) throw new Error('liveSlot max');\n\
+             if (checkMax(rcInner) !== false) throw new Error('rcInner max');\n\
+             if (checkNeg1(liveSlot) !== false) throw new Error('liveSlot neg1');\n\
+             if (check4(liveSlot) !== false) throw new Error('liveSlot 4');\n\
+             if (check16(live16) !== false) throw new Error('live16 16');\n\
+             if (__rt._addrs.has(liveSlot.$b) || __rt._addrs.has(rcInner) || __rt._addrs.has(live16.$b)) {{\n\
+               throw new Error('live pointer must NOT mint');\n\
+             }}\n\
+             if (checkMax(4294967295) !== true || checkMax(-1) !== true) throw new Error('num max');\n\
+             if (checkMax(null) !== false || checkMax(undefined) !== false) throw new Error('nullish max');\n\
+             if (checkMax({{ $b: 4294967295, $o: 0 }}) !== true) throw new Error('num-buf max');\n\
+             if (checkMax({{ $pr: 4294967295 }}) !== true) throw new Error('pr max');\n\
+             if (checkNeg1(-1) !== true || checkNeg1(4294967295) !== true) throw new Error('num neg1');\n\
+             if (check4(4) !== true || check4(__rt._dangling(4)) !== true) throw new Error('dangling 4');\n\
+             if (check16(16) !== true || check16(__rt._dangling(16)) !== true) throw new Error('dangling 16');\n\
+             if (check16(__rt.box(__rt._dangling(16).$b)) !== true) throw new Error('boxed dangling 16');\n\
+             const interior = {{ $b: new Uint8Array(32), $o: 15 }};\n\
+             if (checkMax(interior) !== false) throw new Error('interior max');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn lower_unwindow_folds_field_slots_and_windows_and_preserves_array_slices() {
+        // 1. Owned field slot `{ $b: x, $o: "buf", $f: 1 }` -> `{ $b: x.buf, $o: 0 }`
+        let owned = JsCx::lower_unwindow(
+            ptr::owned_field_slot(jsast::id("x"), jsast::string("buf")),
+            16,
+        );
+        assert_eq!(jsast::expr_to_string(&owned), "{ $b: x.buf, $o: 0 }");
+
+        // 2. String-keyed field slot `{ $b: x, $o: "buf" }` -> `{ $b: x.buf, $o: 0 }`
+        let field = JsCx::lower_unwindow(ptr::slot(jsast::id("x"), jsast::string("buf")), 16);
+        assert_eq!(jsast::expr_to_string(&field), "{ $b: x.buf, $o: 0 }");
+
+        // 3. Owned tuple field slot `{ $b: tup, $o: 0, $f: 1 }` -> `{ $b: tup[0], $o: 0 }`
+        let tup_field =
+            JsCx::lower_unwindow(ptr::owned_field_slot(jsast::id("tup"), jsast::num(0.0)), 4);
+        assert_eq!(jsast::expr_to_string(&tup_field), "{ $b: tup[0], $o: 0 }");
+
+        // 4. Window slot `{ $b: arr, $o: 2, $w: 4 }` -> `{ $b: arr, $o: 2 }`
+        let win = JsCx::lower_unwindow(ptr::window_slot(jsast::id("arr"), jsast::num(2.0), 4), 4);
+        assert_eq!(jsast::expr_to_string(&win), "{ $b: arr, $o: 2 }");
+
+        // 5. Negative: numeric slice-of-arrays slot `{ $b: mat, $o: 0 }` (no `$f: 1`) MUST keep `__rt.unwindow`.
+        let mat = JsCx::lower_unwindow(ptr::slot(jsast::id("mat"), jsast::num(0.0)), 4);
+        assert_eq!(
+            jsast::expr_to_string(&mat),
+            "__rt.unwindow({ $b: mat, $o: 0 }, 4)"
+        );
+
+        // 6. Negative: bare identifier `p` MUST keep `__rt.unwindow`.
+        let ident = JsCx::lower_unwindow(jsast::id("p"), 4);
+        assert_eq!(jsast::expr_to_string(&ident), "__rt.unwindow(p, 4)");
+    }
+
+    #[test]
+    fn single_field_pod_elem_view_folding_matches_runtime_shim_in_node() {
+        let mut interns = Interns::new();
+        let usize_id = TypeId(1);
+        let cell_id = TypeId(2);
+        let atomic_id = TypeId(3);
+        let pair_id = TypeId(4);
+        let k_zero = interns.intern_str("_0");
+        let k_v = interns.intern_str("v");
+        let k_a = interns.intern_str("a");
+        let k_b = interns.intern_str("b");
+        let n_cell = interns.intern_str("UnsafeCell");
+        let n_atomic = interns.intern_str("AtomicUsize");
+        let n_pair = interns.intern_str("Pair");
+
+        let table = TypeTable::from(vec![
+            make_usize_desc(usize_id.0),
+            make_struct_desc(
+                cell_id.0,
+                4,
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(k_zero),
+                    ty: usize_id,
+                    offset: 0,
+                }],
+                n_cell,
+            ),
+            make_struct_desc(
+                atomic_id.0,
+                4,
+                vec![FieldDescriptor {
+                    key: FieldKey::Name(k_v),
+                    ty: cell_id,
+                    offset: 0,
+                }],
+                n_atomic,
+            ),
+            make_struct_desc(
+                pair_id.0,
+                8,
+                vec![
+                    FieldDescriptor {
+                        key: FieldKey::Name(k_a),
+                        ty: usize_id,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Name(k_b),
+                        ty: usize_id,
+                        offset: 4,
+                    },
+                ],
+                n_pair,
+            ),
+        ]);
+
+        // Verify `classify_pod_elem_dag` recognizes count == 1 for UnsafeCell & AtomicUsize,
+        // and count == 2 for Pair.
+        let (c_cell, dag_cell) = super::super::pod_codec::classify_pod_elem_dag(
+            &table, &interns, cell_id, usize_id, true,
+        )
+        .expect("UnsafeCell<usize> DAG");
+        assert_eq!(c_cell, 1);
+        let (c_atomic, dag_atomic) = super::super::pod_codec::classify_pod_elem_dag(
+            &table, &interns, atomic_id, usize_id, true,
+        )
+        .expect("AtomicUsize DAG");
+        assert_eq!(c_atomic, 1);
+        let (c_pair, _) = super::super::pod_codec::classify_pod_elem_dag(
+            &table, &interns, pair_id, usize_id, true,
+        )
+        .expect("Pair DAG");
+        assert_eq!(c_pair, 2);
+
+        // Verify `single_field_struct_chain_for` and `fold_single_field_pod_elem_view` via
+        // direct end-to-end execution of the generated AST expressions in Node.
+        let mut next_t = 0usize;
+        let mut alloc_t = || {
+            let n = format!("$t{next_t}");
+            next_t += 1;
+            n
+        };
+        let slot_cell = ptr::owned_field_slot(jsast::id("a"), jsast::string("v"));
+        let folded_cell = fold_single_field_pod_elem_view_with(
+            &table,
+            &interns,
+            cell_id,
+            usize_id,
+            &slot_cell,
+            &dag_cell,
+            &mut alloc_t,
+        )
+        .expect("UnsafeCell field slot must fold");
+        let slot_atomic = ptr::owned_field_slot(jsast::id("s"), jsast::string("cnt"));
+        let folded_atomic = fold_single_field_pod_elem_view_with(
+            &table,
+            &interns,
+            atomic_id,
+            usize_id,
+            &slot_atomic,
+            &dag_atomic,
+            &mut alloc_t,
+        )
+        .expect("AtomicUsize field slot must fold");
+        let folded_ident = fold_single_field_pod_elem_view_with(
+            &table,
+            &interns,
+            cell_id,
+            usize_id,
+            &jsast::id("p"),
+            &dag_cell,
+            &mut alloc_t,
+        )
+        .expect("Ident pointer must fold");
+        assert!(
+            fold_single_field_pod_elem_view_with(
+                &table,
+                &interns,
+                pair_id,
+                usize_id,
+                &jsast::id("p"),
+                &dag_cell,
+                &mut alloc_t,
+            )
+            .is_none(),
+            "2-field Pair must NOT fold as single-field chain"
+        );
+
+        let cell_js = jsast::expr_to_string(&folded_cell);
+        let atomic_js = jsast::expr_to_string(&folded_atomic);
+        let ident_js = jsast::expr_to_string(&folded_ident);
+        let dag_cell_js = jsast::expr_to_string(&dag_cell);
+        let dag_atomic_js = jsast::expr_to_string(&dag_atomic);
+        let script = format!(
+            "{shim}\n\
+             let $t0, $t1, $t2, $t3, $t4;\n\
+             const foldCell = (a) => {cell_js};\n\
+             const foldAtomic = (s) => {atomic_js};\n\
+             const foldIdent = (p) => {ident_js};\n\
+             const cellU = {{ _0: 7 }};\n\
+             const atomicU = {{ v: cellU }};\n\
+             const v1 = foldCell(atomicU);\n\
+             if (__rt._pod_elem_view_of !== null) throw new Error('must not allocate Proxy');\n\
+             if (v1.$b[v1.$o] !== 7) throw new Error('cell read');\n\
+             v1.$b[v1.$o] = 99;\n\
+             if (cellU._0 !== 99) throw new Error('cell write');\n\
+             const pU = {{ $b: atomicU, $o: 'v', $f: 1 }};\n\
+             if (!__rt.ptr_eq(v1, pU) || __rt.addr(v1, 4) !== __rt.addr(pU, 4)) throw new Error('cell provenance');\n\
+             const shared = {{ cnt: {{ v: {{ _0: 5 }} }} }};\n\
+             const v2 = foldAtomic(shared);\n\
+             if (__rt._pod_elem_view_of !== null) throw new Error('2-level must not allocate Proxy');\n\
+             v2.$b[v2.$o] = 123;\n\
+             if (shared.cnt.v._0 !== 123) throw new Error('2-level write');\n\
+             if (!__rt.ptr_eq(v2, {{ $b: shared, $o: 'cnt', $f: 1 }})) throw new Error('2-level ptr_eq');\n\
+             if (__rt.pod_unelem_view(v2, 1, {dag_atomic_js}).$b !== shared) throw new Error('2-level unelem');\n\
+             const v3 = foldIdent(pU);\n\
+             if (v3.$b[v3.$o] !== 99 || __rt.pod_unelem_view(v3, 1, {dag_cell_js}) !== pU) throw new Error('ident fold');\n\
+             // Uninitialized field falls back cleanly to pod_elem_view.\n\
+             const uninit = {{ v: undefined }};\n\
+             const vu = foldCell(uninit);\n\
+             vu.$b[vu.$o] = 55;\n\
+             if (uninit.v._0 !== 55) throw new Error('uninit fallback');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
     }
 }
