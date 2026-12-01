@@ -1306,7 +1306,7 @@ pub(super) fn product_node(table: &TypeTable, ty: TypeId, depth: usize) -> Optio
 fn flat_shape(table: &TypeTable, aggregate: TypeId) -> Option<(Vec<TypeId>, Vec<u32>)> {
     if !matches!(
         table.get(aggregate).map(|d| &d.kind),
-        Some(TypeKind::Tuple(_) | TypeKind::Array { .. })
+        Some(TypeKind::Tuple(_) | TypeKind::Array { .. } | TypeKind::Closure { .. })
             | Some(TypeKind::Adt {
                 form: NominalForm::Struct,
                 ..
@@ -1656,5 +1656,166 @@ pub(super) fn mask_bits(bits: u128, bytes: u8) -> u128 {
         0 => 0,
         1..=15 => bits & ((1_u128 << (u32::from(bytes) * 8)) - 1),
         _ => bits,
+    }
+}
+
+#[cfg(test)]
+mod v6_2d_tests {
+    use super::*;
+    use crate::jir::semantic::DefinitionId;
+    use crate::jir::types::{
+        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor,
+        TypeMeta,
+    };
+
+    #[test]
+    fn flat_param_flattens_closure_by_value_shared_ref_and_mut_ref() {
+        let mut table = TypeTable::new();
+        let i32_ty = TypeId(1);
+        let closure_ty = TypeId(2);
+        let ref_closure_ty = TypeId(3);
+        let mut_ref_closure_ty = TypeId(4);
+
+        table.insert(TypeDescriptor {
+            id: i32_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            js: JsFacts {
+                int: Some(IntFacts {
+                    signed: true,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                unsized_tail: None,
+                peeled: i32_ty,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+            meta: TypeMeta::default(),
+        });
+        table.insert(TypeDescriptor {
+            id: closure_ty,
+            name: None,
+            kind: TypeKind::Closure {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 10,
+                },
+                upvars: vec![i32_ty, i32_ty],
+                fn_pointer_shim: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: true,
+                needs_clone: true,
+                crosses_transparent_union: false,
+                transparent: None,
+                unsized_tail: None,
+                peeled: closure_ty,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: i32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: i32_ty,
+                        offset: 4,
+                    },
+                ],
+            },
+            meta: TypeMeta::default(),
+        });
+        for (id, mutable) in [(ref_closure_ty, false), (mut_ref_closure_ty, true)] {
+            table.insert(TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Reference {
+                    pointee: closure_ty,
+                    mutable,
+                },
+                layout: LayoutFacts {
+                    size: Some(8),
+                    align: Some(8),
+                    sized: true,
+                    ..LayoutFacts::default()
+                },
+                js: JsFacts {
+                    int: None,
+                    is_indirect: false,
+                    needs_clone: false,
+                    crosses_transparent_union: false,
+                    transparent: None,
+                    unsized_tail: None,
+                    peeled: id,
+                    enum_repr: None,
+                    is_primitive_enum: false,
+                    pointer_form: Some(PointerForm::Thin),
+                    byte_element: false,
+                    fields: Vec::new(),
+                },
+                meta: TypeMeta::default(),
+            });
+        }
+
+        // By-value Closure
+        let by_val = flat_param(&table, closure_ty, false).expect("by-value Closure must flatten");
+        assert!(matches!(
+            by_val.kind,
+            FlatParamKind::Aggregate {
+                ref passed,
+                access: ParamAccess::ByValue,
+                ..
+            } if passed == &[0, 1]
+        ));
+        // &Closure (`Fn::call`)
+        let shared =
+            flat_param(&table, ref_closure_ty, false).expect("&Closure must flatten");
+        assert!(matches!(
+            shared.kind,
+            FlatParamKind::Aggregate {
+                ref passed,
+                access: ParamAccess::SharedRef,
+                ..
+            } if passed == &[0, 1]
+        ));
+        // &mut Closure (`FnMut::call_mut`)
+        let mutable =
+            flat_param(&table, mut_ref_closure_ty, true).expect("&mut Closure must flatten");
+        assert!(matches!(
+            mutable.kind,
+            FlatParamKind::Aggregate {
+                ref passed,
+                access: ParamAccess::MutRef { written: true },
+                ..
+            } if passed == &[0, 1]
+        ));
     }
 }

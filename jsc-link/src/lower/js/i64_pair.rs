@@ -10,14 +10,18 @@
 //! `i128` and `u128` remain canonical `BigInt`, and explicit JS FFI / public export / memory /
 //! aggregate boundaries convert seamlessly between `(lo, hi)` and canonical 64-bit `BigInt`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rcgjs_object::item::{ItemMap, JsName, LinkItem, Linkage};
 use rcgjs_object::jir::semantic::BinaryOp;
 use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
-use rcgjs_object::jsast::{self, BinOp as JsBinOp, Expr, Stmt, UnOp as JsUnOp};
+use rcgjs_object::jsast::{
+    self, ArrowBody, BinOp as JsBinOp, Expr, Stmt, UnOp as JsUnOp, Visit, VisitMut,
+};
 use rcgjs_object::object::ItemKind;
+use rcgjs_object::opts::Profile;
 
+use super::function::LoweringFacts;
 use super::JsCx;
 
 pub const HELPER_HI: &str = "$__mires_i64_hi";
@@ -315,7 +319,10 @@ pub fn neg_pair(cx: &mut JsCx<'_>, stmts: &mut Vec<Stmt>, (al, ah): (Expr, Expr)
     (lo_var, hi)
 }
 
-/// Computes `(lo, hi)` for 64-bit `Mul`, using `$__mires_i64_mul` + `$__mires_i64_hi`.
+/// Computes `(lo, hi)` for 64-bit `Mul`. Under optimized non-`ReleaseSize` profiles, inlines
+/// 16-bit `Math.imul` partial products directly into `stmts` (eliminating the `$__mires_i64_mul`
+/// call and `$__mires_i64_hi` global spill while specializing away zero high halves and constant
+/// 16-bit limbs); under `ReleaseSize` / debug falls back to `$__mires_i64_mul` + `$__mires_i64_hi`.
 pub fn mul_pair(
     cx: &mut JsCx<'_>,
     stmts: &mut Vec<Stmt>,
@@ -388,10 +395,149 @@ pub fn mul_pair(
         ));
         return (lo, hi);
     }
+    if cx.opts.is_optimized() && cx.opts.profile != Some(Profile::ReleaseSize) {
+        return inline_mul_pair(cx, stmts, (al, ah), (bl, bh));
+    }
     let call = jsast::call(jsast::id(HELPER_MUL), vec![al, ah, bl, bh]);
     let (bind, lo_var) = cx.temp(call);
     stmts.push(bind);
     (lo_var, jsast::id(HELPER_HI))
+}
+
+/// Inline bit-exact 64-bit wrapping multiplication via 16-bit `Math.imul` partial products with
+/// zero global spills (`$__mires_i64_hi`), specializing away zero high halves and constant limbs.
+fn inline_mul_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    (al, ah): (Expr, Expr),
+    (bl, bh): (Expr, Expr),
+) -> (Expr, Expr) {
+    let imul_opt = |x: Expr, y: Expr| -> Expr {
+        match (const_i32(&x), const_i32(&y)) {
+            (Some(0), _) | (_, Some(0)) => jsast::num(0.0),
+            (Some(1), _) => y,
+            (_, Some(1)) => x,
+            (Some(xv), Some(yv)) => jsast::num(f64::from(xv.wrapping_mul(yv))),
+            _ => jsast::imul(x, y),
+        }
+    };
+    let ushr16_opt = |x: Expr| -> Expr {
+        match const_i32(&x) {
+            Some(v) => jsast::num(f64::from(((v as u32) >> 16) as i32)),
+            None => jsast::binary(JsBinOp::UShr, x, jsast::num(16.0)),
+        }
+    };
+    let mask16_opt = |x: Expr| -> Expr {
+        match const_i32(&x) {
+            Some(v) => jsast::num(f64::from(v & 0xffff)),
+            None => jsast::binary(JsBinOp::BitAnd, x, jsast::num(65535.0)),
+        }
+    };
+
+    let al = materialize(cx, stmts, al);
+    let bl = materialize(cx, stmts, bl);
+    let ah_zero = const_i32(&ah) == Some(0);
+    let bh_zero = const_i32(&bh) == Some(0);
+    let ah = if ah_zero {
+        discard_effect(stmts, ah);
+        jsast::num(0.0)
+    } else {
+        materialize(cx, stmts, ah)
+    };
+    let bh = if bh_zero {
+        discard_effect(stmts, bh);
+        jsast::num(0.0)
+    } else {
+        materialize(cx, stmts, bh)
+    };
+
+    let (a0, a1) = if let Some(av) = const_i32(&al) {
+        (
+            jsast::num(f64::from(av & 0xffff)),
+            jsast::num(f64::from(((av as u32) >> 16) as i32)),
+        )
+    } else {
+        let a0 = materialize(
+            cx,
+            stmts,
+            jsast::binary(JsBinOp::BitAnd, al.clone(), jsast::num(65535.0)),
+        );
+        let a1 = materialize(
+            cx,
+            stmts,
+            jsast::binary(JsBinOp::UShr, al.clone(), jsast::num(16.0)),
+        );
+        (a0, a1)
+    };
+    let (b0, b1) = if let Some(bv) = const_i32(&bl) {
+        (
+            jsast::num(f64::from(bv & 0xffff)),
+            jsast::num(f64::from(((bv as u32) >> 16) as i32)),
+        )
+    } else {
+        let b0 = materialize(
+            cx,
+            stmts,
+            jsast::binary(JsBinOp::BitAnd, bl.clone(), jsast::num(65535.0)),
+        );
+        let b1 = materialize(
+            cx,
+            stmts,
+            jsast::binary(JsBinOp::UShr, bl.clone(), jsast::num(16.0)),
+        );
+        (b0, b1)
+    };
+
+    // `p00 = a0 * b0` (unsigned 0..=0xfffe_0001).
+    let p00 = materialize(cx, stmts, imul_opt(a0.clone(), b0.clone()));
+    // `v = (p00 >>> 16) + a1 * b0 | 0` (exact unsigned 32-bit, <= 0xfffe_ffff).
+    let p00_hi = ushr16_opt(p00.clone());
+    let p10 = imul_opt(a1.clone(), b0);
+    let v_expr = if const_i32(&p10) == Some(0) {
+        p00_hi
+    } else if const_i32(&p00_hi) == Some(0) {
+        p10
+    } else {
+        jsast::i32_wrap(jsast::binary(JsBinOp::Add, p00_hi, p10))
+    };
+    let v = materialize(cx, stmts, v_expr);
+    // `f = (v & 65535) + a0 * b1 | 0` (exact unsigned 32-bit, <= 0xffff_0000).
+    let v_lo = mask16_opt(v.clone());
+    let p01 = imul_opt(a0, b1.clone());
+    let f_expr = if const_i32(&p01) == Some(0) {
+        v_lo
+    } else if const_i32(&v_lo) == Some(0) {
+        p01
+    } else {
+        jsast::i32_wrap(jsast::binary(JsBinOp::Add, v_lo, p01))
+    };
+    let f = materialize(cx, stmts, f_expr);
+
+    let lo = fold_bit_or_i32(mask16_opt(p00), fold_shl(f.clone(), jsast::num(16.0)));
+
+    let mut hi_terms: Vec<Expr> = Vec::with_capacity(5);
+    for term in [
+        imul_opt(ah, bl),
+        imul_opt(a1, b1),
+        imul_opt(al, bh),
+        ushr16_opt(v),
+        ushr16_opt(f),
+    ] {
+        if const_i32(&term) != Some(0) {
+            hi_terms.push(term);
+        }
+    }
+    let hi = match hi_terms.len() {
+        0 => jsast::num(0.0),
+        1 => jsast::i32_wrap(hi_terms.pop().expect("len 1")),
+        _ => {
+            let mut iter = hi_terms.into_iter();
+            let first = iter.next().expect("non-empty");
+            let sum = iter.fold(first, |acc, t| jsast::binary(JsBinOp::Add, acc, t));
+            jsast::i32_wrap(sum)
+        }
+    };
+    (lo, hi)
 }
 
 fn small_mul_const(lo: &Expr, hi: &Expr) -> Option<u32> {
@@ -475,7 +621,74 @@ pub fn div_rem_pair(
                     jsast::num(f64::from(32 + bhi_u32.trailing_zeros())),
                 );
             }
+            // Compile-time small positive unsigned constant divisor `2 <= v <= 2^21`:
+            // `(uah % v) * 2^32 + ual < 2^21 * 2^32 = 2^53`, which is 100% exact in IEEE-754 f64.
+            if !signed
+                && bhi == 0
+                && cx.opts.is_optimized()
+                && cx.opts.profile != Some(Profile::ReleaseSize)
+            {
+                let v = blo as u32;
+                if (2..=2_097_152).contains(&v) {
+                    if const_i32(&ah) == Some(0) {
+                        discard_effect(stmts, ah);
+                        let op = if is_rem { JsBinOp::Rem } else { JsBinOp::Div };
+                        let lo = jsast::i32_wrap(jsast::binary(
+                            op,
+                            jsast::u32_wrap(al),
+                            jsast::num(f64::from(v)),
+                        ));
+                        return (lo, jsast::num(0.0));
+                    }
+                    let uah = jsast::u32_wrap(ah);
+                    let ual = jsast::u32_wrap(al);
+                    let v_expr = jsast::num(f64::from(v));
+                    if is_rem {
+                        let r0 = jsast::binary(JsBinOp::Rem, uah, v_expr.clone());
+                        let mid = jsast::binary(
+                            JsBinOp::Add,
+                            jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
+                            ual,
+                        );
+                        let rl = jsast::i32_wrap(jsast::binary(JsBinOp::Rem, mid, v_expr));
+                        return (rl, jsast::num(0.0));
+                    }
+                    // `v >= 2`, so `qh = (uah / v) | 0` fits in `[0, 2^31 - 1]` and
+                    // `qh * v <= uah < 2^32` is exact in IEEE-754 `f64` (unlike `Math.imul`,
+                    // which wraps `>= 2^31` negative!).
+                    let uah = materialize(cx, stmts, uah);
+                    let qh = materialize(
+                        cx,
+                        stmts,
+                        jsast::i32_wrap(jsast::binary(JsBinOp::Div, uah.clone(), v_expr.clone())),
+                    );
+                    let r0 = jsast::binary(
+                        JsBinOp::Sub,
+                        uah,
+                        jsast::binary(JsBinOp::Mul, qh.clone(), v_expr.clone()),
+                    );
+                    let mid = jsast::binary(
+                        JsBinOp::Add,
+                        jsast::binary(JsBinOp::Mul, r0, jsast::num(4_294_967_296.0)),
+                        ual,
+                    );
+                    let ql = jsast::i32_wrap(jsast::binary(JsBinOp::Div, mid, v_expr));
+                    return (ql, qh);
+                }
+            }
         }
+    }
+    // Compile-time zero high halves for unsigned division/remainder: single JS 32-bit `/` or `%`.
+    if !signed && const_i32(&ah) == Some(0) && const_i32(&bh) == Some(0) {
+        discard_effect(stmts, ah);
+        discard_effect(stmts, bh);
+        let op = if is_rem { JsBinOp::Rem } else { JsBinOp::Div };
+        let lo = jsast::i32_wrap(jsast::binary(
+            op,
+            jsast::u32_wrap(al),
+            jsast::u32_wrap(bl),
+        ));
+        return (lo, jsast::num(0.0));
     }
     let helper = match (signed, is_rem) {
         (true, false) => HELPER_SDIV,
@@ -2208,6 +2421,1153 @@ pub fn helper_preamble_js() -> String {
     out
 }
 
+// =================================================================================================
+// Post-Lowering `i64` Div/DivRem Fast-Path Specialization & Dead `BigInt` Unpack-Repack Elision
+// =================================================================================================
+
+fn is_pure_atom(expr: &Expr) -> bool {
+    matches!(expr, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_))
+}
+
+#[derive(Clone, Copy)]
+enum DivKind {
+    Udiv,
+    Urem,
+    Sdiv,
+    Srem,
+    Udivrem,
+    Sdivrem,
+}
+
+fn match_div_helper_assign(stmt: &Stmt) -> Option<(String, DivKind, [Expr; 4])> {
+    let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = stmt else {
+        return None;
+    };
+    let Expr::Ident(dst) = lhs.as_ref() else {
+        return None;
+    };
+    let Expr::Call(callee, args) = rhs.as_ref() else {
+        return None;
+    };
+    let Expr::Ident(name) = callee.as_ref() else {
+        return None;
+    };
+    if args.len() != 4 || !args.iter().all(is_pure_atom) {
+        return None;
+    }
+    let kind = match name.as_str() {
+        HELPER_UDIV => DivKind::Udiv,
+        HELPER_UREM => DivKind::Urem,
+        HELPER_SDIV => DivKind::Sdiv,
+        HELPER_SREM => DivKind::Srem,
+        HELPER_UDIVREM => DivKind::Udivrem,
+        HELPER_SDIVREM => DivKind::Sdivrem,
+        _ => return None,
+    };
+    Some((
+        dst.clone(),
+        kind,
+        [
+            args[0].clone(),
+            args[1].clone(),
+            args[2].clone(),
+            args[3].clone(),
+        ],
+    ))
+}
+
+fn match_helper_read_assign(stmt: &Stmt, helper_ident: &str) -> Option<String> {
+    let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = stmt else {
+        return None;
+    };
+    let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) else {
+        return None;
+    };
+    (src == helper_ident).then(|| dst.clone())
+}
+
+/// Wraps standalone `$__mires_i64_{udiv,urem,sdiv,srem}` and post-fusion
+/// `$__mires_i64_{udivrem,sdivrem}` calls with an inline 32-bit fast path when both operands fit
+/// in `u32` (`(ah | bh) === 0`) or signed `i32` (`ah === (al >> 31) && bh === (bl >> 31)`),
+/// eliminating the helper call and `$__mires_i64_{hi,rl,rh}` global spills on the hot path.
+///
+/// Runs AFTER `post_opt::shape::fuse_i64_div_rem` so consecutive `div`+`rem` pairs fuse first.
+pub(super) fn specialize_i64_div_fast_paths(body: &mut Vec<Stmt>) {
+    let mut all_idents = HashSet::new();
+    for s in body.iter() {
+        jsast::visit_idents(s, &mut |id| {
+            all_idents.insert(id.to_owned());
+        });
+    }
+    if !all_idents.contains(HELPER_UDIV)
+        && !all_idents.contains(HELPER_UREM)
+        && !all_idents.contains(HELPER_SDIV)
+        && !all_idents.contains(HELPER_SREM)
+        && !all_idents.contains(HELPER_UDIVREM)
+        && !all_idents.contains(HELPER_SDIVREM)
+    {
+        return;
+    }
+    if all_idents.contains("Math") {
+        return;
+    }
+    let mut tmp_counter = 0usize;
+    let mut fresh = |prefix: &str| -> String {
+        loop {
+            let name = if tmp_counter == 0 {
+                prefix.to_owned()
+            } else {
+                format!("{prefix}{tmp_counter}")
+            };
+            tmp_counter += 1;
+            if all_idents.insert(name.clone()) {
+                return name;
+            }
+        }
+    };
+    specialize_div_in_block(body, &mut fresh);
+}
+
+fn specialize_div_in_block(block: &mut Vec<Stmt>, fresh: &mut impl FnMut(&str) -> String) {
+    let mut i = 0usize;
+    while i < block.len() {
+        if let Some((qlo, kind, [al, ah, bl, bh])) = match_div_helper_assign(&block[i]) {
+            let mut end_idx = i;
+            let mut qhi: Option<String> = None;
+            let mut rlo: Option<String> = None;
+            let mut rhi: Option<String> = None;
+            if let Some(next) = block.get(end_idx + 1) {
+                if let Some(d) = match_helper_read_assign(next, HELPER_HI) {
+                    qhi = Some(d);
+                    end_idx += 1;
+                }
+            }
+            if matches!(kind, DivKind::Udivrem | DivKind::Sdivrem) {
+                if let Some(next) = block.get(end_idx + 1) {
+                    if let Some(d) = match_helper_read_assign(next, HELPER_RL) {
+                        rlo = Some(d);
+                        end_idx += 1;
+                    }
+                }
+                if let Some(next) = block.get(end_idx + 1) {
+                    if let Some(d) = match_helper_read_assign(next, HELPER_RH) {
+                        rhi = Some(d);
+                        end_idx += 1;
+                    }
+                }
+            }
+
+            let slow_stmts = block[i..=end_idx].to_vec();
+            let bl_nonzero = jsast::binary(JsBinOp::StrictNe, bl.clone(), jsast::num(0.0));
+            let fast_cond = match kind {
+                DivKind::Udiv | DivKind::Urem | DivKind::Udivrem => {
+                    let hi_zero = jsast::binary(
+                        JsBinOp::StrictEq,
+                        jsast::binary(JsBinOp::BitOr, ah.clone(), bh.clone()),
+                        jsast::num(0.0),
+                    );
+                    if const_i32(&bl).is_some_and(|v| v != 0) {
+                        hi_zero
+                    } else {
+                        jsast::binary(JsBinOp::And, hi_zero, bl_nonzero)
+                    }
+                }
+                DivKind::Sdiv | DivKind::Srem | DivKind::Sdivrem => {
+                    let a_i32 = jsast::binary(
+                        JsBinOp::StrictEq,
+                        ah.clone(),
+                        jsast::binary(JsBinOp::Shr, al.clone(), jsast::num(31.0)),
+                    );
+                    let b_i32 = jsast::binary(
+                        JsBinOp::StrictEq,
+                        bh.clone(),
+                        jsast::binary(JsBinOp::Shr, bl.clone(), jsast::num(31.0)),
+                    );
+                    let no_min_neg1 = jsast::binary(
+                        JsBinOp::Or,
+                        jsast::binary(JsBinOp::StrictNe, al.clone(), jsast::num(-2147483648.0)),
+                        jsast::binary(JsBinOp::StrictNe, bl.clone(), jsast::num(-1.0)),
+                    );
+                    let core = jsast::binary(
+                        JsBinOp::And,
+                        jsast::binary(JsBinOp::And, a_i32, b_i32),
+                        no_min_neg1,
+                    );
+                    if const_i32(&bl).is_some_and(|v| v != 0) {
+                        core
+                    } else {
+                        jsast::binary(JsBinOp::And, core, bl_nonzero)
+                    }
+                }
+            };
+
+            let q_tmp = fresh("$q");
+            let mut fast_stmts = Vec::with_capacity(6);
+            match kind {
+                DivKind::Udiv => {
+                    let q_expr = jsast::i32_wrap(jsast::binary(
+                        JsBinOp::Div,
+                        jsast::u32_wrap(al),
+                        jsast::u32_wrap(bl),
+                    ));
+                    fast_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
+                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(q_tmp)));
+                    if let Some(qh) = qhi {
+                        fast_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
+                    }
+                }
+                DivKind::Urem => {
+                    let r_expr = jsast::i32_wrap(jsast::binary(
+                        JsBinOp::Rem,
+                        jsast::u32_wrap(al),
+                        jsast::u32_wrap(bl),
+                    ));
+                    fast_stmts.push(Stmt::Const(q_tmp.clone(), r_expr));
+                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(q_tmp)));
+                    if let Some(qh) = qhi {
+                        fast_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
+                    }
+                }
+                DivKind::Sdiv => {
+                    let q_expr = jsast::i32_wrap(jsast::binary(JsBinOp::Div, al, bl));
+                    fast_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
+                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&q_tmp)));
+                    if let Some(qh) = qhi {
+                        fast_stmts.push(jsast::assign_stmt(
+                            jsast::id(qh),
+                            jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
+                        ));
+                    }
+                }
+                DivKind::Srem => {
+                    let r_expr = jsast::i32_wrap(jsast::binary(JsBinOp::Rem, al, bl));
+                    fast_stmts.push(Stmt::Const(q_tmp.clone(), r_expr));
+                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&q_tmp)));
+                    if let Some(qh) = qhi {
+                        fast_stmts.push(jsast::assign_stmt(
+                            jsast::id(qh),
+                            jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
+                        ));
+                    }
+                }
+                DivKind::Udivrem => {
+                    let r_tmp = fresh("$r");
+                    let q_expr = jsast::i32_wrap(jsast::binary(
+                        JsBinOp::Div,
+                        jsast::u32_wrap(al.clone()),
+                        jsast::u32_wrap(bl.clone()),
+                    ));
+                    let r_expr = jsast::i32_wrap(jsast::binary(
+                        JsBinOp::Sub,
+                        al,
+                        jsast::imul(jsast::id(&q_tmp), bl),
+                    ));
+                    fast_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
+                    fast_stmts.push(Stmt::Const(r_tmp.clone(), r_expr));
+                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&q_tmp)));
+                    if let Some(qh) = qhi {
+                        fast_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
+                    }
+                    if let Some(rl) = rlo {
+                        fast_stmts.push(jsast::assign_stmt(jsast::id(rl), jsast::id(&r_tmp)));
+                    }
+                    if let Some(rh) = rhi {
+                        fast_stmts.push(jsast::assign_stmt(jsast::id(rh), jsast::num(0.0)));
+                    }
+                }
+                DivKind::Sdivrem => {
+                    let r_tmp = fresh("$r");
+                    let q_expr = jsast::i32_wrap(jsast::binary(
+                        JsBinOp::Div,
+                        al.clone(),
+                        bl.clone(),
+                    ));
+                    let r_expr = jsast::i32_wrap(jsast::binary(
+                        JsBinOp::Sub,
+                        al,
+                        jsast::imul(jsast::id(&q_tmp), bl),
+                    ));
+                    fast_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
+                    fast_stmts.push(Stmt::Const(r_tmp.clone(), r_expr));
+                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&q_tmp)));
+                    if let Some(qh) = qhi {
+                        fast_stmts.push(jsast::assign_stmt(
+                            jsast::id(qh),
+                            jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
+                        ));
+                    }
+                    if let Some(rl) = rlo {
+                        fast_stmts.push(jsast::assign_stmt(jsast::id(rl), jsast::id(&r_tmp)));
+                    }
+                    if let Some(rh) = rhi {
+                        fast_stmts.push(jsast::assign_stmt(
+                            jsast::id(rh),
+                            jsast::binary(JsBinOp::Shr, jsast::id(&r_tmp), jsast::num(31.0)),
+                        ));
+                    }
+                }
+            }
+
+            let guarded = Stmt::If(fast_cond, fast_stmts, Some(slow_stmts));
+            block.splice(i..=end_idx, std::iter::once(guarded));
+            i += 1;
+            continue;
+        }
+
+        match &mut block[i] {
+            Stmt::If(_, then_b, else_b) => {
+                specialize_div_in_block(then_b, fresh);
+                if let Some(eb) = else_b {
+                    specialize_div_in_block(eb, fresh);
+                }
+            }
+            Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                specialize_div_in_block(b, fresh);
+            }
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                    specialize_div_in_block(b, fresh);
+                }
+                _ => {}
+            },
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    specialize_div_in_block(&mut c.body, fresh);
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                specialize_div_in_block(body, fresh);
+                specialize_div_in_block(handler, fresh);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn is_bigint_const(expr: &Expr, val: u64) -> bool {
+    match expr {
+        Expr::BigInt(s) => s.parse::<u64>().ok() == Some(val),
+        Expr::Call(callee, args) if args.len() == 1 => {
+            matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt")
+                && super::ast_util::exact_u64(&args[0]) == Some(val)
+        }
+        _ => false,
+    }
+}
+
+fn strip_i32_u32_wrap(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Binary(JsBinOp::BitOr, l, r) if const_i32(r) == Some(0) => l.as_ref(),
+        Expr::Binary(JsBinOp::UShr, l, r) if const_i32(r) == Some(0) => l.as_ref(),
+        other => other,
+    }
+}
+
+fn match_bigint_as_32_inner(expr: &Expr) -> Option<&Expr> {
+    let inner = strip_i32_u32_wrap(expr);
+    let Expr::Call(num_callee, num_args) = inner else {
+        return None;
+    };
+    if !matches!(num_callee.as_ref(), Expr::Ident(id) if id == "Number") || num_args.len() != 1 {
+        return None;
+    }
+    let Expr::Call(as_callee, as_args) = &num_args[0] else {
+        return None;
+    };
+    let Expr::Member(obj, prop) = as_callee.as_ref() else {
+        return None;
+    };
+    if !matches!(obj.as_ref(), Expr::Ident(id) if id == "BigInt")
+        || !matches!(prop.as_str(), "asIntN" | "asUintN")
+        || as_args.len() != 2
+        || const_i32(&as_args[0]) != Some(32)
+    {
+        return None;
+    }
+    Some(&as_args[1])
+}
+
+/// Matches `Number(BigInt.asIntN(32, X)) [| 0 | >>> 0]` (not shifted by 32n) -> `Some(X)`.
+fn match_bigint_unpack_lo(expr: &Expr) -> Option<&Expr> {
+    let arg = match_bigint_as_32_inner(expr)?;
+    if matches!(arg, Expr::Binary(JsBinOp::Shr, _, r) if is_bigint_const(r, 32)) {
+        return None;
+    }
+    Some(arg)
+}
+
+/// Matches `Number(BigInt.asIntN(32, X >> 32n)) [| 0 | >>> 0]` -> `Some(X)`.
+fn match_bigint_unpack_hi(expr: &Expr) -> Option<&Expr> {
+    let arg = match_bigint_as_32_inner(expr)?;
+    let Expr::Binary(JsBinOp::Shr, l, r) = arg else {
+        return None;
+    };
+    is_bigint_const(r, 32).then_some(l.as_ref())
+}
+
+/// Matches `(BigInt(hi_word) << 32n) | BigInt(lo >>> 0)` (in either operand order) and returns
+/// `(signed, lo_expr, hi_expr)`.
+fn match_bigint_pack(expr: &Expr) -> Option<(bool, &Expr, &Expr)> {
+    let Expr::Binary(JsBinOp::BitOr, a, b) = expr else {
+        return None;
+    };
+    fn parse_hi(e: &Expr) -> Option<(bool, &Expr)> {
+        let Expr::Binary(JsBinOp::Shl, l, r) = e else {
+            return None;
+        };
+        if !is_bigint_const(r, 32) {
+            return None;
+        }
+        let Expr::Call(callee, args) = l.as_ref() else {
+            return None;
+        };
+        if !matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt") || args.len() != 1 {
+            return None;
+        }
+        match &args[0] {
+            Expr::Binary(JsBinOp::UShr, hi_inner, z) if const_i32(z) == Some(0) => {
+                Some((false, hi_inner.as_ref()))
+            }
+            other => Some((true, other)),
+        }
+    }
+    fn parse_lo(e: &Expr) -> Option<&Expr> {
+        let Expr::Call(callee, args) = e else {
+            return None;
+        };
+        if !matches!(callee.as_ref(), Expr::Ident(id) if id == "BigInt") || args.len() != 1 {
+            return None;
+        }
+        match &args[0] {
+            Expr::Binary(JsBinOp::UShr, lo_inner, z) if const_i32(z) == Some(0) => {
+                Some(lo_inner.as_ref())
+            }
+            _ => None,
+        }
+    }
+    if let (Some((signed, hi)), Some(lo)) = (parse_hi(a), parse_lo(b)) {
+        return Some((signed, lo, hi));
+    }
+    if let (Some((signed, hi)), Some(lo)) = (parse_hi(b), parse_lo(a)) {
+        return Some((signed, lo, hi));
+    }
+    None
+}
+
+/// Matches `(d => d === 0n ? null : d)(pack(lo, hi))` (NonZeroU64 niche wrapper).
+fn match_nonzero_u64_pack_iife(expr: &Expr) -> Option<(bool, &Expr, &Expr)> {
+    let Expr::Call(callee, args) = expr else {
+        return None;
+    };
+    if args.len() != 1 {
+        return None;
+    }
+    let Expr::Arrow(params, ArrowBody::Expr(body)) = callee.as_ref() else {
+        return None;
+    };
+    let [p] = params.as_slice() else {
+        return None;
+    };
+    let Expr::Cond(cond, t, f) = body.as_ref() else {
+        return None;
+    };
+    let is_eq_zero = match cond.as_ref() {
+        Expr::Binary(JsBinOp::StrictEq, l, r) => {
+            (matches!(l.as_ref(), Expr::Ident(id) if id == p) && is_bigint_const(r, 0))
+                || (is_bigint_const(l, 0) && matches!(r.as_ref(), Expr::Ident(id) if id == p))
+        }
+        _ => false,
+    };
+    if !is_eq_zero || !matches!(t.as_ref(), Expr::Null) || !matches!(f.as_ref(), Expr::Ident(id) if id == p)
+    {
+        return None;
+    }
+    match_bigint_pack(&args[0])
+}
+
+fn is_pure_bigint_source(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Member(obj, _) => is_pure_bigint_source(obj),
+        Expr::Index(obj, idx) => is_pure_bigint_source(obj) && is_pure_atom(idx),
+        _ => false,
+    }
+}
+
+fn expr_is_canonical_u64(
+    expr: &Expr,
+    facts: &LoweringFacts,
+    canon_u64_locals: &HashSet<String>,
+) -> bool {
+    if facts.all_bigints_u64 {
+        return true;
+    }
+    match expr {
+        Expr::Ident(id) => facts.u64_bigint_params.contains(id) || canon_u64_locals.contains(id),
+        Expr::Member(_, prop) => facts.u64_only_fields.contains(prop),
+        _ => false,
+    }
+}
+
+fn expr_is_canonical_i64(
+    expr: &Expr,
+    facts: &LoweringFacts,
+    canon_i64_locals: &HashSet<String>,
+) -> bool {
+    if facts.all_bigints_i64 {
+        return true;
+    }
+    match expr {
+        Expr::Ident(id) => facts.i64_bigint_params.contains(id) || canon_i64_locals.contains(id),
+        Expr::Member(_, prop) => facts.i64_only_fields.contains(prop),
+        _ => false,
+    }
+}
+
+/// Elides dead `BigInt` unpack-repack, pack-unpack (including single-slot cell `c[0]`), and
+/// local `NonZeroU64` niche pack-unpack round-trips (seen in `yaml-rust2`'s `foldhash` and
+/// `hashbrown`). Uses MIR [`LoweringFacts`] to elide `BigInt.asUintN(64, X)` / `BigInt.asIntN(64, X)`
+/// completely when `X` is proven canonical `u64` / `i64`, while failing closed to `asUintN`/`asIntN`
+/// otherwise.
+pub(super) fn elide_dead_bigint_unpack_repack(body: &mut [Stmt], facts: &LoweringFacts) {
+    let mut mentions_bigint = false;
+    let mut has_raw = false;
+    let mut shadowed_bigint_or_number = false;
+    struct QuickScan<'a> {
+        mentions_bigint: &'a mut bool,
+        has_raw: &'a mut bool,
+        shadowed: &'a mut bool,
+    }
+    impl Visit for QuickScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => return,
+                Stmt::Let(n, _) | Stmt::Const(n, _) if n == "BigInt" || n == "Number" => {
+                    *self.shadowed = true;
+                }
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        if n == "BigInt" || n == "Number" {
+                            *self.shadowed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => jsast::walk_expr(self, expr),
+                Expr::Raw(_) => *self.has_raw = true,
+                Expr::Ident(id) if id == "BigInt" => *self.mentions_bigint = true,
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    QuickScan {
+        mentions_bigint: &mut mentions_bigint,
+        has_raw: &mut has_raw,
+        shadowed: &mut shadowed_bigint_or_number,
+    }
+    .visit_stmts(body);
+    if !mentions_bigint || has_raw || shadowed_bigint_or_number {
+        return;
+    }
+
+    // Phase 1: Elide non-escaping `NonZeroU64` niche pack-unpack locals (`n = (d => d === 0n ? null : d)(pack(lo, hi))`).
+    elide_nonzero_u64_niche_packs(body);
+
+    // Phase 2: Straight-line unpack-repack and pack-unpack elision across all blocks.
+    let mut env = BigIntElideEnv::default();
+    elide_bigint_in_block(body, &mut env, facts);
+}
+
+#[derive(Clone, Default)]
+struct BigIntElideEnv {
+    /// Local `id` holds `Number(BigInt.asIntN(32, src)) | 0` (low 32 bits of `src`).
+    unpacked_lo: HashMap<String, Expr>,
+    /// Local `id` holds `Number(BigInt.asIntN(32, src >> 32n)) | 0` (high 32 bits of `src`).
+    unpacked_hi: HashMap<String, Expr>,
+    /// Local `id` holds `pack(lo, hi)` where `lo` and `hi` are pure atoms.
+    packed_var: HashMap<String, (Expr, Expr)>,
+    /// Single-slot cell `c[0]` holds `pack(lo, hi)` where `lo` and `hi` are pure atoms.
+    packed_cell0: HashMap<String, (Expr, Expr)>,
+    /// Locals known to hold canonical `u64` / `i64` `BigInt` values.
+    canon_u64_locals: HashSet<String>,
+    canon_i64_locals: HashSet<String>,
+}
+
+impl BigIntElideEnv {
+    fn invalidate_ident(&mut self, id: &str) {
+        self.unpacked_lo.remove(id);
+        self.unpacked_lo
+            .retain(|_, src| !super::ast_util::expr_reads_ident(src, id));
+        self.unpacked_hi.remove(id);
+        self.unpacked_hi
+            .retain(|_, src| !super::ast_util::expr_reads_ident(src, id));
+        self.packed_var.remove(id);
+        self.packed_var.retain(|_, (lo, hi)| {
+            !super::ast_util::expr_reads_ident(lo, id) && !super::ast_util::expr_reads_ident(hi, id)
+        });
+        self.packed_cell0.remove(id);
+        self.packed_cell0.retain(|_, (lo, hi)| {
+            !super::ast_util::expr_reads_ident(lo, id) && !super::ast_util::expr_reads_ident(hi, id)
+        });
+        self.canon_u64_locals.remove(id);
+        self.canon_i64_locals.remove(id);
+    }
+
+    fn invalidate_heap(&mut self) {
+        self.unpacked_lo.retain(|_, src| matches!(src, Expr::Ident(_)));
+        self.unpacked_hi.retain(|_, src| matches!(src, Expr::Ident(_)));
+        self.packed_cell0.clear();
+    }
+}
+
+fn rewrite_bigint_expr(expr: &mut Expr, env: &BigIntElideEnv, facts: &LoweringFacts) {
+    // Bottom-up so nested packs/unpacks simplify cleanly first.
+    struct Walk<'a> {
+        env: &'a BigIntElideEnv,
+        facts: &'a LoweringFacts,
+    }
+    impl VisitMut for Walk<'_> {
+        fn visit_expr_mut(&mut self, e: &mut Expr) {
+            if matches!(e, Expr::Arrow(..)) {
+                return;
+            }
+            jsast::walk_expr_mut(self, e);
+
+            // 1. Direct or tracked unpack of a packed local / cell / inline pack.
+            if let Some(src) = match_bigint_unpack_lo(e) {
+                let repl = if let Some((_, lo, _)) = match_bigint_pack(src) {
+                    is_pure_atom(lo).then(|| jsast::i32_wrap(lo.clone()))
+                } else if let Expr::Ident(id) = src {
+                    self.env
+                        .packed_var
+                        .get(id)
+                        .map(|(lo, _)| jsast::i32_wrap(lo.clone()))
+                } else if let Expr::Index(base, idx) = src {
+                    if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
+                        self.env
+                            .packed_cell0
+                            .get(c)
+                            .map(|(lo, _)| jsast::i32_wrap(lo.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(r) = repl {
+                    *e = r;
+                    return;
+                }
+            }
+            if let Some(src) = match_bigint_unpack_hi(e) {
+                let repl = if let Some((_, _, hi)) = match_bigint_pack(src) {
+                    is_pure_atom(hi).then(|| jsast::i32_wrap(hi.clone()))
+                } else if let Expr::Ident(id) = src {
+                    self.env
+                        .packed_var
+                        .get(id)
+                        .map(|(_, hi)| jsast::i32_wrap(hi.clone()))
+                } else if let Expr::Index(base, idx) = src {
+                    if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
+                        self.env
+                            .packed_cell0
+                            .get(c)
+                            .map(|(_, hi)| jsast::i32_wrap(hi.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(r) = repl {
+                    *e = r;
+                    return;
+                }
+            }
+
+            // 2. Direct or tracked unpack-then-repack:
+            //    `(BigInt(hi [>>> 0]) << 32n) | BigInt(lo >>> 0)` where `lo` and `hi` unpack the
+            //    same pure `BigInt` source `X`.
+            if let Some((signed, lo_raw, hi_raw)) = match_bigint_pack(e) {
+                let lo_src = match_bigint_unpack_lo(lo_raw).cloned().or_else(|| {
+                    if let Expr::Ident(id) = strip_i32_u32_wrap(lo_raw) {
+                        self.env.unpacked_lo.get(id).cloned()
+                    } else {
+                        None
+                    }
+                });
+                let hi_src = match_bigint_unpack_hi(hi_raw).cloned().or_else(|| {
+                    if let Expr::Ident(id) = strip_i32_u32_wrap(hi_raw) {
+                        self.env.unpacked_hi.get(id).cloned()
+                    } else {
+                        None
+                    }
+                });
+                if let (Some(ls), Some(hs)) = (lo_src, hi_src) {
+                    if ls == hs && is_pure_bigint_source(&ls) {
+                        let is_canon = if signed {
+                            expr_is_canonical_i64(&ls, self.facts, &self.env.canon_i64_locals)
+                        } else {
+                            expr_is_canonical_u64(&ls, self.facts, &self.env.canon_u64_locals)
+                        };
+                        if is_canon {
+                            *e = ls;
+                        } else {
+                            let method = if signed { "asIntN" } else { "asUintN" };
+                            *e = jsast::call(
+                                jsast::member(jsast::id("BigInt"), method),
+                                vec![jsast::num(64.0), ls],
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Walk { env, facts }.visit_expr_mut(expr);
+}
+
+fn record_bigint_binding(env: &mut BigIntElideEnv, dst: &str, rhs: &Expr) {
+    let lo_src = match_bigint_unpack_lo(rhs)
+        .filter(|e| is_pure_bigint_source(e))
+        .cloned();
+    let hi_src = match_bigint_unpack_hi(rhs)
+        .filter(|e| is_pure_bigint_source(e))
+        .cloned();
+    let packed = match_bigint_pack(rhs).and_then(|(signed, lo, hi)| {
+        let lo_s = strip_i32_u32_wrap(lo);
+        let hi_s = strip_i32_u32_wrap(hi);
+        (is_pure_atom(lo_s) && is_pure_atom(hi_s))
+            .then(|| (signed, lo_s.clone(), hi_s.clone()))
+    });
+    let is_canon_u64 = matches!(
+        rhs,
+        Expr::Call(c, a) if a.len() == 2
+            && matches!(c.as_ref(), Expr::Member(o, p) if matches!(o.as_ref(), Expr::Ident(i) if i == "BigInt") && p == "asUintN")
+            && const_i32(&a[0]) == Some(64)
+    ) || packed.as_ref().is_some_and(|(s, _, _)| !s);
+    let is_canon_i64 = matches!(
+        rhs,
+        Expr::Call(c, a) if a.len() == 2
+            && matches!(c.as_ref(), Expr::Member(o, p) if matches!(o.as_ref(), Expr::Ident(i) if i == "BigInt") && p == "asIntN")
+            && const_i32(&a[0]) == Some(64)
+    ) || packed.as_ref().is_some_and(|(s, _, _)| *s);
+
+    env.invalidate_ident(dst);
+    if let Some(src) = lo_src {
+        if !super::ast_util::expr_reads_ident(&src, dst) {
+            env.unpacked_lo.insert(dst.to_owned(), src);
+        }
+    }
+    if let Some(src) = hi_src {
+        if !super::ast_util::expr_reads_ident(&src, dst) {
+            env.unpacked_hi.insert(dst.to_owned(), src);
+        }
+    }
+    if let Some((_, lo, hi)) = packed {
+        if !super::ast_util::expr_reads_ident(&lo, dst)
+            && !super::ast_util::expr_reads_ident(&hi, dst)
+        {
+            env.packed_var.insert(dst.to_owned(), (lo, hi));
+        }
+    }
+    if is_canon_u64 {
+        env.canon_u64_locals.insert(dst.to_owned());
+    }
+    if is_canon_i64 {
+        env.canon_i64_locals.insert(dst.to_owned());
+    }
+}
+
+fn process_bigint_stmt_expr(expr: &mut Expr, env: &mut BigIntElideEnv, facts: &LoweringFacts) {
+    match expr {
+        Expr::Seq(items) => {
+            for item in items {
+                process_bigint_stmt_expr(item, env, facts);
+            }
+        }
+        Expr::Assign(lhs, rhs) => {
+            rewrite_bigint_expr(rhs, env, facts);
+            if super::ast_util::expr_has_call(rhs) && !is_pure_bigint_expr_call(rhs) {
+                env.invalidate_heap();
+            }
+            if let Expr::Ident(dst) = lhs.as_ref() {
+                let dst = dst.clone();
+                record_bigint_binding(env, &dst, rhs);
+                return;
+            }
+            if let Expr::Index(base, idx) = lhs.as_ref() {
+                if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
+                    let c = c.clone();
+                    env.invalidate_heap();
+                    if let Some((_, lo, hi)) = match_bigint_pack(rhs) {
+                        let lo_s = strip_i32_u32_wrap(lo);
+                        let hi_s = strip_i32_u32_wrap(hi);
+                        if is_pure_atom(lo_s) && is_pure_atom(hi_s) {
+                            env.packed_cell0
+                                .insert(c, (lo_s.clone(), hi_s.clone()));
+                        }
+                    }
+                    return;
+                }
+            }
+            rewrite_bigint_expr(lhs, env, facts);
+            env.invalidate_heap();
+        }
+        other => {
+            rewrite_bigint_expr(other, env, facts);
+            let mut w = HashSet::new();
+            super::ast_util::collect_written_idents_expr(other, &mut w);
+            for id in w {
+                env.invalidate_ident(&id);
+            }
+            if super::ast_util::expr_has_call(other) {
+                env.invalidate_heap();
+            }
+        }
+    }
+}
+
+fn is_pure_bigint_expr_call(expr: &Expr) -> bool {
+    match_bigint_pack(expr).is_some()
+        || match_bigint_unpack_lo(expr).is_some()
+        || match_bigint_unpack_hi(expr).is_some()
+}
+
+fn elide_bigint_in_block(stmts: &mut [Stmt], env: &mut BigIntElideEnv, facts: &LoweringFacts) {
+    for stmt in stmts.iter_mut() {
+        match stmt {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::ExprStmt(e) => process_bigint_stmt_expr(e, env, facts),
+            Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
+                rewrite_bigint_expr(rhs, env, facts);
+                if super::ast_util::expr_has_call(rhs) && !is_pure_bigint_expr_call(rhs) {
+                    env.invalidate_heap();
+                }
+                let n = n.clone();
+                record_bigint_binding(env, &n, rhs);
+            }
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if let Some(rhs) = init {
+                        rewrite_bigint_expr(rhs, env, facts);
+                        if super::ast_util::expr_has_call(rhs) && !is_pure_bigint_expr_call(rhs) {
+                            env.invalidate_heap();
+                        }
+                        record_bigint_binding(env, n, rhs);
+                    }
+                }
+            }
+            Stmt::Return(Some(e)) | Stmt::Throw(e) => {
+                rewrite_bigint_expr(e, env, facts);
+            }
+            Stmt::If(c, then_b, else_b) => {
+                rewrite_bigint_expr(c, env, facts);
+                let mut w = HashSet::new();
+                super::ast_util::collect_written_idents_expr(c, &mut w);
+                for id in &w {
+                    env.invalidate_ident(id);
+                }
+                if super::ast_util::expr_has_call(c) {
+                    env.invalidate_heap();
+                }
+                let mut t_env = env.clone();
+                elide_bigint_in_block(then_b, &mut t_env, facts);
+                super::ast_util::collect_written_idents_stmts_with(
+                    then_b,
+                    &mut w,
+                    super::ast_util::WriteScanMode::NON_DIVERGING,
+                );
+                if let Some(eb) = else_b {
+                    let mut e_env = env.clone();
+                    elide_bigint_in_block(eb, &mut e_env, facts);
+                    super::ast_util::collect_written_idents_stmts_with(
+                        eb,
+                        &mut w,
+                        super::ast_util::WriteScanMode::NON_DIVERGING,
+                    );
+                }
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_heap();
+            }
+            Stmt::Block(b) => elide_bigint_in_block(b, env, facts),
+            Stmt::Labeled(_, inner) => {
+                elide_bigint_in_block(std::slice::from_mut(inner.as_mut()), env, facts);
+                env.invalidate_heap();
+            }
+            Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                let mut w = HashSet::new();
+                super::ast_util::collect_written_idents_stmts_with(
+                    b,
+                    &mut w,
+                    super::ast_util::WriteScanMode::ALL,
+                );
+                for id in &w {
+                    env.invalidate_ident(id);
+                }
+                env.invalidate_heap();
+                let mut inner_env = env.clone();
+                elide_bigint_in_block(b, &mut inner_env, facts);
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_heap();
+            }
+            Stmt::Switch(d, cases) => {
+                rewrite_bigint_expr(d, env, facts);
+                let mut w = HashSet::new();
+                for c in cases {
+                    let mut c_env = env.clone();
+                    elide_bigint_in_block(&mut c.body, &mut c_env, facts);
+                    super::ast_util::collect_written_idents_stmts_with(
+                        &c.body,
+                        &mut w,
+                        super::ast_util::WriteScanMode::ALL,
+                    );
+                }
+                for id in w {
+                    env.invalidate_ident(&id);
+                }
+                env.invalidate_heap();
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                let mut b_env = env.clone();
+                elide_bigint_in_block(body, &mut b_env, facts);
+                env.unpacked_lo.clear();
+                env.unpacked_hi.clear();
+                env.packed_var.clear();
+                env.packed_cell0.clear();
+                let mut h_env = BigIntElideEnv::default();
+                elide_bigint_in_block(handler, &mut h_env, facts);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Elides local `NonZeroU64` niche wrappers `n = (d => d === 0n ? null : d)(pack(lo, hi))`
+/// when `n` is a single-def local that is ONLY ever compared against `null` (`=== null` /
+/// `!== null`) and unpacked via `BigInt.asIntN(32, n)` / `n >> 32n` while `lo` and `hi` are
+/// never reassigned in the function.
+fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
+    let mut local_names: HashSet<String> = HashSet::new();
+    for s in body.iter() {
+        match s {
+            Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                local_names.insert(n.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (n, _) in decls {
+                    local_names.insert(n.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    if local_names.is_empty() {
+        return;
+    }
+
+    let mut def_counts: HashMap<String, usize> = HashMap::new();
+    let mut write_counts: HashMap<String, usize> = HashMap::new();
+    let mut candidates: HashMap<String, (Expr, Expr)> = HashMap::new();
+    let mut disqualified: HashSet<String> = HashSet::new();
+
+    struct NicheScan<'a> {
+        local_names: &'a HashSet<String>,
+        def_counts: &'a mut HashMap<String, usize>,
+        write_counts: &'a mut HashMap<String, usize>,
+        candidates: &'a mut HashMap<String, (Expr, Expr)>,
+        disqualified: &'a mut HashSet<String>,
+    }
+    impl NicheScan<'_> {
+        fn check_def(&mut self, dst: &str, rhs: &Expr) {
+            *self.def_counts.entry(dst.to_owned()).or_insert(0) += 1;
+            *self.write_counts.entry(dst.to_owned()).or_insert(0) += 1;
+            if let Some((_, lo, hi)) = match_nonzero_u64_pack_iife(rhs) {
+                let lo_s = strip_i32_u32_wrap(lo);
+                let hi_s = strip_i32_u32_wrap(hi);
+                if self.local_names.contains(dst)
+                    && is_pure_atom(lo_s)
+                    && is_pure_atom(hi_s)
+                    && !super::ast_util::expr_reads_ident(lo_s, dst)
+                    && !super::ast_util::expr_reads_ident(hi_s, dst)
+                {
+                    self.candidates
+                        .insert(dst.to_owned(), (lo_s.clone(), hi_s.clone()));
+                    return;
+                }
+            }
+            self.disqualified.insert(dst.to_owned());
+            self.visit_expr(rhs);
+        }
+    }
+    impl Visit for NicheScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => self.check_def(n, rhs),
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(rhs) = init {
+                            self.check_def(n, rhs);
+                        }
+                    }
+                }
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                    if let Expr::Ident(dst) = lhs.as_ref() {
+                        self.check_def(dst, rhs);
+                        return;
+                    }
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                }
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                // Any variable read inside a nested closure is disqualified.
+                struct ClosureRead<'a>(&'a mut HashSet<String>);
+                impl Visit for ClosureRead<'_> {
+                    fn visit_expr(&mut self, e: &Expr) {
+                        if let Expr::Ident(id) = e {
+                            self.0.insert(id.clone());
+                        }
+                        jsast::walk_expr(self, e);
+                    }
+                }
+                ClosureRead(self.disqualified).visit_expr(expr);
+                return;
+            }
+            // Allowed read 1: `n === null` / `n !== null` / `null === n` / `null !== n`.
+            if let Expr::Binary(JsBinOp::StrictEq | JsBinOp::StrictNe, l, r) = expr {
+                if (matches!(l.as_ref(), Expr::Ident(_)) && matches!(r.as_ref(), Expr::Null))
+                    || (matches!(l.as_ref(), Expr::Null) && matches!(r.as_ref(), Expr::Ident(_)))
+                {
+                    return;
+                }
+            }
+            // Allowed read 2: `Number(BigInt.asIntN(32, n))` / `Number(BigInt.asIntN(32, n >> 32n))`.
+            if let Some(Expr::Ident(_)) = match_bigint_unpack_lo(expr) {
+                return;
+            }
+            if let Some(Expr::Ident(_)) = match_bigint_unpack_hi(expr) {
+                return;
+            }
+            if let Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) = expr {
+                if let Expr::Ident(dst) = lhs.as_ref() {
+                    *self.write_counts.entry(dst.clone()).or_insert(0) += 1;
+                    self.disqualified.insert(dst.clone());
+                }
+                self.visit_expr(lhs);
+                self.visit_expr(rhs);
+                return;
+            }
+            if let Expr::Ident(id) = expr {
+                self.disqualified.insert(id.clone());
+                return;
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    NicheScan {
+        local_names: &local_names,
+        def_counts: &mut def_counts,
+        write_counts: &mut write_counts,
+        candidates: &mut candidates,
+        disqualified: &mut disqualified,
+    }
+    .visit_stmts(body);
+
+    // Retain only single-def candidates whose `lo`/`hi` idents are written at most once (immutable
+    // across the function) so replacing unpacks of `n` with `lo | 0` / `hi | 0` is always sound.
+    candidates.retain(|name, (lo, hi)| {
+        if disqualified.contains(name) || def_counts.get(name).copied() != Some(1) {
+            return false;
+        }
+        let atom_stable = |e: &Expr| match e {
+            Expr::Ident(id) => write_counts.get(id).copied().unwrap_or(0) <= 1,
+            Expr::Num(_) | Expr::RawNum(_) => true,
+            _ => false,
+        };
+        atom_stable(lo) && atom_stable(hi)
+    });
+    if candidates.is_empty() {
+        return;
+    }
+
+    struct NicheRewriter<'a>(&'a HashMap<String, (Expr, Expr)>);
+    impl VisitMut for NicheRewriter<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
+                    if let Some((lo, hi)) = self.0.get(n) {
+                        *rhs = jsast::cond(
+                            jsast::binary(
+                                JsBinOp::StrictEq,
+                                jsast::binary(JsBinOp::BitOr, lo.clone(), hi.clone()),
+                                jsast::num(0.0),
+                            ),
+                            jsast::null(),
+                            jsast::num(1.0),
+                        );
+                        return;
+                    }
+                    self.visit_expr_mut(rhs);
+                }
+                Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                    if let Expr::Ident(n) = lhs.as_ref() {
+                        if let Some((lo, hi)) = self.0.get(n) {
+                            **rhs = jsast::cond(
+                                jsast::binary(
+                                    JsBinOp::StrictEq,
+                                    jsast::binary(JsBinOp::BitOr, lo.clone(), hi.clone()),
+                                    jsast::num(0.0),
+                                ),
+                                jsast::null(),
+                                jsast::num(1.0),
+                            );
+                            return;
+                        }
+                    }
+                    self.visit_expr_mut(lhs);
+                    self.visit_expr_mut(rhs);
+                }
+                _ => jsast::walk_stmt_mut(self, stmt),
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Some(Expr::Ident(n)) = match_bigint_unpack_lo(expr) {
+                if let Some((lo, _)) = self.0.get(n) {
+                    *expr = jsast::i32_wrap(lo.clone());
+                    return;
+                }
+            }
+            if let Some(Expr::Ident(n)) = match_bigint_unpack_hi(expr) {
+                if let Some((_, hi)) = self.0.get(n) {
+                    *expr = jsast::i32_wrap(hi.clone());
+                    return;
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+    NicheRewriter(&candidates).visit_stmts_mut(body);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2701,6 +4061,452 @@ for (let i = 0; i < 4000; i++) {{
             "i64 div/divrem Node verification failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn with_speed_cx(f: impl FnOnce(&mut JsCx<'_>, &mut Vec<Stmt>)) {
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: rcgjs_object::jir::semantic::DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 0,
+                    spread: None,
+                    caller_location: false,
+                    inline: rcgjs_object::jir::semantic::InlineHint::None,
+                },
+                arguments: Vec::new(),
+                result: TypeId(1),
+            },
+        );
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+        let interns = Interns::new();
+        let opts = Opts {
+            optimizer: rcgjs_object::opts::OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: "test".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+        let mut stmts = Vec::new();
+        f(&mut cx, &mut stmts);
+    }
+
+    #[test]
+    fn inline_mul_pair_is_spill_free_and_bit_exact_in_node() {
+        let mut full_js = String::new();
+        let mut lo32_js = String::new();
+        with_speed_cx(|cx, stmts| {
+            let (lo, hi) = mul_pair(
+                cx,
+                stmts,
+                (jsast::id("al"), jsast::id("ah")),
+                (jsast::id("bl"), jsast::id("bh")),
+            );
+            let mut body = vec![jsast::lets(
+                cx.temps().into_iter().map(|t| (t, None)).collect(),
+            )];
+            body.extend(std::mem::take(stmts));
+            body.push(Stmt::Return(Some(jsast::array(vec![lo, hi]))));
+            full_js = jsast::stmt_to_string(&jsast::function(
+                "mul64",
+                vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
+                body,
+            ));
+
+            // Zero high halves (`foldhash` u32*u32 -> u64): no `ah`/`bh` imul terms!
+            let (lo2, hi2) = mul_pair(
+                cx,
+                stmts,
+                (jsast::id("al"), jsast::num(0.0)),
+                (jsast::id("bl"), jsast::num(0.0)),
+            );
+            let mut body2 = vec![jsast::lets(
+                cx.temps().into_iter().map(|t| (t, None)).collect(),
+            )];
+            body2.extend(std::mem::take(stmts));
+            body2.push(Stmt::Return(Some(jsast::array(vec![lo2, hi2]))));
+            lo32_js = jsast::stmt_to_string(&jsast::function(
+                "mul32to64",
+                vec!["al".into(), "bl".into()],
+                body2,
+            ));
+        });
+
+        assert!(
+            !full_js.contains(HELPER_MUL) && !full_js.contains(HELPER_HI),
+            "inline mul_pair must not call HELPER_MUL or spill HELPER_HI:\n{full_js}"
+        );
+        assert!(
+            !lo32_js.contains(HELPER_MUL) && !lo32_js.contains(HELPER_HI),
+            "zero-hi mul_pair must inline cleanly:\n{lo32_js}"
+        );
+
+        let script = format!(
+            r#"{full_js}
+{lo32_js}
+const toPair = x => [Number(BigInt.asIntN(32, x)), Number(BigInt.asIntN(32, x >> 32n))];
+const fromPair = (lo, hi) => (BigInt(hi >>> 0) << 32n) | BigInt(lo >>> 0);
+const edges = [
+  0n, 1n, 2n, 3n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn,
+  0x100000000n, 0x100000001n, 0x7fffffffffffffffn, 0x8000000000000000n,
+  0xffffffffffffffffn, 0x9e3779b97f4a7c15n, 0xfffeffff0001ffffn,
+];
+for (const a of edges) {{
+  for (const b of edges) {{
+    const [al, ah] = toPair(a), [bl, bh] = toPair(b);
+    const [rl, rh] = mul64(al, ah, bl, bh);
+    const exp = BigInt.asUintN(64, a * b);
+    if (fromPair(rl, rh) !== exp) {{
+      throw new Error(`mul64 mismatch ${{a}} * ${{b}}: got ${{fromPair(rl, rh)}} exp ${{exp}}`);
+    }}
+  }}
+}}
+for (const a of [0n, 1n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn]) {{
+  for (const b of [0n, 1n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn]) {{
+    const [rl, rh] = mul32to64(Number(BigInt.asIntN(32, a)), Number(BigInt.asIntN(32, b)));
+    if (fromPair(rl, rh) !== a * b) throw new Error(`mul32to64 mismatch ${{a}} * ${{b}}`);
+  }}
+}}"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "inline mul_pair Node test failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn specialized_div_and_divrem_fast_paths_are_bit_exact_in_node() {
+        let referenced: BTreeSet<JsName> = [
+            HELPER_UDIV,
+            HELPER_SDIV,
+            HELPER_UDIVREM,
+            HELPER_SDIVREM,
+        ]
+        .into_iter()
+        .map(|n| JsName::new(n.to_owned()))
+        .collect();
+        let helpers_js: String = needed_helper_items(&referenced, &BTreeSet::new())
+            .into_iter()
+            .map(|it| it.js)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        // Build functions with aliased destinations (`al = udiv(al, ah, bl, bh); ah = hi;`) and
+        // fused `udivrem` / `sdivrem`, run `specialize_i64_div_fast_paths`, and verify in Node.
+        let mut udivrem_body = vec![
+            jsast::lets(vec![("rl".into(), None), ("rh".into(), None)]),
+            jsast::assign_stmt(
+                jsast::id("al"),
+                jsast::call(
+                    jsast::id(HELPER_UDIVREM),
+                    vec![
+                        jsast::id("al"),
+                        jsast::id("ah"),
+                        jsast::id("bl"),
+                        jsast::id("bh"),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(jsast::id("ah"), jsast::id(HELPER_HI)),
+            jsast::assign_stmt(jsast::id("rl"), jsast::id(HELPER_RL)),
+            jsast::assign_stmt(jsast::id("rh"), jsast::id(HELPER_RH)),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("al"),
+                jsast::id("ah"),
+                jsast::id("rl"),
+                jsast::id("rh"),
+            ]))),
+        ];
+        specialize_i64_div_fast_paths(&mut udivrem_body);
+        let udivrem_js = jsast::stmt_to_string(&jsast::function(
+            "fast_udivrem",
+            vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
+            udivrem_body,
+        ));
+        assert!(
+            udivrem_js.contains("(ah | bh) === 0"),
+            "expected inline u32 fast path:\n{udivrem_js}"
+        );
+
+        let mut sdivrem_body = vec![
+            jsast::lets(vec![("rl".into(), None), ("rh".into(), None)]),
+            jsast::assign_stmt(
+                jsast::id("al"),
+                jsast::call(
+                    jsast::id(HELPER_SDIVREM),
+                    vec![
+                        jsast::id("al"),
+                        jsast::id("ah"),
+                        jsast::id("bl"),
+                        jsast::id("bh"),
+                    ],
+                ),
+            ),
+            jsast::assign_stmt(jsast::id("ah"), jsast::id(HELPER_HI)),
+            jsast::assign_stmt(jsast::id("rl"), jsast::id(HELPER_RL)),
+            jsast::assign_stmt(jsast::id("rh"), jsast::id(HELPER_RH)),
+            Stmt::Return(Some(jsast::array(vec![
+                jsast::id("al"),
+                jsast::id("ah"),
+                jsast::id("rl"),
+                jsast::id("rh"),
+            ]))),
+        ];
+        specialize_i64_div_fast_paths(&mut sdivrem_body);
+        let sdivrem_js = jsast::stmt_to_string(&jsast::function(
+            "fast_sdivrem",
+            vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
+            sdivrem_body,
+        ));
+        assert!(
+            sdivrem_js.contains("ah === al >> 31"),
+            "expected inline i32 fast path:\n{sdivrem_js}"
+        );
+
+        // Compile-time small positive constant divisors (`10` and boundary `2_097_151 = 2^21 - 1`).
+        let mut div10_js = String::new();
+        let mut rem10_js = String::new();
+        let mut divmax_js = String::new();
+        let mut remmax_js = String::new();
+        with_speed_cx(|cx, stmts| {
+            let mut emit_const_div = |name: &str, v: u128, is_rem: bool| -> String {
+                let (lo, hi) = div_rem_pair(
+                    cx,
+                    stmts,
+                    false,
+                    is_rem,
+                    (jsast::id("al"), jsast::id("ah")),
+                    literal_pair(v),
+                );
+                let mut body = vec![jsast::lets(
+                    cx.temps().into_iter().map(|t| (t, None)).collect(),
+                )];
+                body.extend(std::mem::take(stmts));
+                body.push(Stmt::Return(Some(jsast::array(vec![lo, hi]))));
+                jsast::stmt_to_string(&jsast::function(
+                    name,
+                    vec!["al".into(), "ah".into()],
+                    body,
+                ))
+            };
+            div10_js = emit_const_div("udiv10", 10, false);
+            rem10_js = emit_const_div("urem10", 10, true);
+            divmax_js = emit_const_div("udivmax", 2_097_151, false);
+            remmax_js = emit_const_div("uremmax", 2_097_151, true);
+        });
+        assert!(
+            !div10_js.contains(HELPER_UDIV)
+                && !rem10_js.contains(HELPER_UREM)
+                && !divmax_js.contains(HELPER_UDIV)
+                && !remmax_js.contains(HELPER_UREM),
+            "small const udiv/urem must inline:\n{div10_js}\n{rem10_js}\n{divmax_js}\n{remmax_js}"
+        );
+
+        let script = format!(
+            r#"{helpers_js}
+{udivrem_js}
+{sdivrem_js}
+{div10_js}
+{rem10_js}
+{divmax_js}
+{remmax_js}
+const toPair = x => [Number(BigInt.asIntN(32, x)), Number(BigInt.asIntN(32, x >> 32n))];
+const fromPair = (lo, hi, s) => ((s ? BigInt(hi) : BigInt(hi >>> 0)) << 32n) | BigInt(lo >>> 0);
+const uEdges = [
+  0n, 1n, 2n, 10n, 0x7fffffffn, 0x80000000n, 0xffffffffn, 0x100000000n,
+  0xffffffffn * 2097151n - 1n, 0xffffffffn * 2097151n,
+  0x80000001n * 2097151n - 1n, 0x80000000n * 2097151n - 1n,
+  0xffffffffffffffffn
+];
+for (const a of uEdges) {{
+  const [al, ah] = toPair(a);
+  const [q10l, q10h] = udiv10(al, ah);
+  const [r10l, r10h] = urem10(al, ah);
+  if (fromPair(q10l, q10h, false) !== a / 10n || fromPair(r10l, r10h, false) !== a % 10n) {{
+    throw new Error(`div10 mismatch on ${{a}}`);
+  }}
+  const [qml, qmh] = udivmax(al, ah);
+  const [rml, rmh] = uremmax(al, ah);
+  if (fromPair(qml, qmh, false) !== a / 2097151n || fromPair(rml, rmh, false) !== a % 2097151n) {{
+    throw new Error(`divmax mismatch on ${{a}}`);
+  }}
+  for (const b of uEdges) {{
+    if (b === 0n) continue;
+    const [bl, bh] = toPair(b);
+    const [ql, qh, rl, rh] = fast_udivrem(al, ah, bl, bh);
+    if (fromPair(ql, qh, false) !== a / b || fromPair(rl, rh, false) !== a % b) {{
+      throw new Error(`fast_udivrem mismatch ${{a}} / ${{b}}`);
+    }}
+  }}
+}}
+const sEdges = [0n, 1n, -1n, 2n, -2n, 0x7fffffffn, -0x80000000n, 0x100000000n, -0x100000000n, 0x7fffffffffffffffn, -0x8000000000000000n];
+for (const a of sEdges) {{
+  for (const b of sEdges) {{
+    if (b === 0n || (a === -0x8000000000000000n && b === -1n)) continue;
+    const [al, ah] = toPair(a), [bl, bh] = toPair(b);
+    const [ql, qh, rl, rh] = fast_sdivrem(al, ah, bl, bh);
+    if (fromPair(ql, qh, true) !== a / b || fromPair(rl, rh, true) !== a % b) {{
+      throw new Error(`fast_sdivrem mismatch ${{a}} / ${{b}}`);
+    }}
+  }}
+}}"#
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "div fast-path Node test failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn elides_dead_bigint_unpack_repack_cell_and_nonzero_u64_safely() {
+        // 1. Canonical u64 field unpack-repack (`yaml-rust2` foldhash) folds to bare `a.seed`.
+        let (lo_e, hi_e) = unpack_bigint_exprs(jsast::member(jsast::id("a"), "seed"));
+        let mut canon_body = vec![
+            jsast::lets(vec![("e".into(), None), ("f".into(), None), ("out".into(), None)]),
+            jsast::assign_stmt(jsast::id("e"), lo_e),
+            jsast::assign_stmt(jsast::id("f"), hi_e),
+            jsast::assign_stmt(
+                jsast::id("out"),
+                pack_bigint(false, jsast::id("e"), jsast::id("f")),
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        let mut facts = LoweringFacts::default();
+        facts.u64_only_fields.insert("seed".into());
+        elide_dead_bigint_unpack_repack(&mut canon_body, &facts);
+        let canon_js = jsast::stmt_to_string(&jsast::function("f", vec!["a".into()], canon_body));
+        assert!(
+            canon_js.contains("out = a.seed;"),
+            "canonical u64 field unpack-repack must fold to bare `a.seed`:\n{canon_js}"
+        );
+
+        // 2. Unproved signed-to-unsigned (`i64 as u64`) MUST fail closed to `BigInt.asUintN(64, x)`
+        //    so negative BigInt `-1n` becomes `0xffff_ffff_ffff_ffffn`, NOT `-1n`.
+        let (lo_x, hi_x) = unpack_bigint_exprs(jsast::id("x"));
+        let mut unproved_body = vec![
+            jsast::lets(vec![("e".into(), None), ("f".into(), None), ("out".into(), None)]),
+            jsast::assign_stmt(jsast::id("e"), lo_x),
+            jsast::assign_stmt(jsast::id("f"), hi_x),
+            jsast::assign_stmt(
+                jsast::id("out"),
+                pack_bigint(false, jsast::id("e"), jsast::id("f")),
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        elide_dead_bigint_unpack_repack(&mut unproved_body, &LoweringFacts::default());
+        let unproved_js =
+            jsast::stmt_to_string(&jsast::function("cast_u64", vec!["x".into()], unproved_body));
+        assert!(
+            unproved_js.contains("BigInt.asUintN(64, x)"),
+            "unproved unpack-repack must fail closed to BigInt.asUintN(64, x):\n{unproved_js}"
+        );
+
+        // 3. Pack-then-unpack via single-slot cell `c[0]` and `NonZeroU64` niche IIFE.
+        let (cell_lo, cell_hi) =
+            unpack_bigint_exprs(Expr::Index(Box::new(jsast::id("c")), Box::new(jsast::num(0.0))));
+        let (nz_lo, nz_hi) = unpack_bigint_exprs(jsast::id("nz"));
+        let nz_iife = jsast::call(
+            Expr::Arrow(
+                vec!["d".into()],
+                ArrowBody::Expr(Box::new(jsast::cond(
+                    jsast::binary(JsBinOp::StrictEq, jsast::id("d"), jsast::bigint(0u32)),
+                    jsast::null(),
+                    jsast::id("d"),
+                ))),
+            ),
+            vec![pack_bigint(false, jsast::id("lo"), jsast::id("hi"))],
+        );
+        let mut cell_nz_body = vec![
+            jsast::lets(vec![
+                ("c".into(), Some(jsast::array(Vec::new()))),
+                ("nz".into(), None),
+                ("r1".into(), None),
+                ("r2".into(), None),
+            ]),
+            jsast::assign_stmt(
+                Expr::Index(Box::new(jsast::id("c")), Box::new(jsast::num(0.0))),
+                pack_bigint(false, jsast::id("lo"), jsast::id("hi")),
+            ),
+            jsast::assign_stmt(jsast::id("r1"), cell_lo),
+            jsast::assign_stmt(jsast::id("r2"), cell_hi),
+            jsast::assign_stmt(jsast::id("nz"), nz_iife),
+            Stmt::If(
+                jsast::binary(JsBinOp::StrictNe, jsast::id("nz"), jsast::null()),
+                vec![
+                    jsast::assign_stmt(jsast::id("r1"), nz_lo),
+                    jsast::assign_stmt(jsast::id("r2"), nz_hi),
+                ],
+                None,
+            ),
+            Stmt::Return(Some(jsast::array(vec![jsast::id("r1"), jsast::id("r2")]))),
+        ];
+        elide_dead_bigint_unpack_repack(&mut cell_nz_body, &LoweringFacts::default());
+        let cell_nz_js = jsast::stmt_to_string(&jsast::function(
+            "cell_nz",
+            vec!["lo".into(), "hi".into()],
+            cell_nz_body,
+        ));
+        assert!(
+            !cell_nz_js.contains("BigInt.asIntN"),
+            "cell[0] and NonZeroU64 niche unpacks should elide BigInt.asIntN:\n{cell_nz_js}"
+        );
+        assert!(
+            cell_nz_js.contains("(lo | hi) === 0 ? null : 1"),
+            "NonZeroU64 niche should lower to (lo | hi) === 0 ? null : 1:\n{cell_nz_js}"
         );
     }
 }

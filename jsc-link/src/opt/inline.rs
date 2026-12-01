@@ -86,7 +86,12 @@ const SPEED_TRACK_CALLER_SHARED_FOOTPRINT: u64 = 384;
 const SPEED_LOOP_CALLEE_FOOTPRINT: u64 = 1_024;
 const SPEED_INLINE_HINT_FOOTPRINT: u64 = 448;
 const SPEED_INLINE_ALWAYS_FOOTPRINT: u64 = 640;
-const SPEED_CALLER_CAP: u64 = 32_768;
+/// Hard megafunction caller size ceiling under `ReleaseSpeed`: keeps hot callers (e.g. `long`'s
+/// dispatch/arithmetic drivers) under V8 TurboFan's bytecode/register-spilling cliff while still
+/// permitting `speed_tiny_exempt` tiny leaves past the cap.
+const SPEED_CALLER_CAP: u64 = 10_240;
+/// Modest extra ceiling reserved for hot-loop leaves and tiny leaves before hitting the hard wall.
+const SPEED_HOT_LOOP_CALLER_CAP: u64 = 12_288;
 const SPEED_BUDGET_FLOOR: u64 = 24_576;
 
 /// Why a candidate call site was not inlined.
@@ -336,7 +341,6 @@ struct SiteCostInput<'a> {
     is_sole: bool,
     caller_recursive: bool,
     in_loop: bool,
-    entry_bytes: u64,
     limit: u64,
     bytes: u64,
     after: u64,
@@ -370,8 +374,7 @@ impl CostModel {
         if self.speed {
             entry_bytes
                 .saturating_mul(2)
-                .max(4_096)
-                .min(entry_bytes.saturating_add(8_192).max(SPEED_CALLER_CAP))
+                .clamp(4_096, SPEED_CALLER_CAP)
         } else {
             entry_bytes.saturating_mul(2)
         }
@@ -485,18 +488,16 @@ impl CostModel {
         let size_limit = if speed_tiny_exempt {
             input
                 .limit
-                .max(input.entry_bytes.saturating_add(8_192))
-                .max(SPEED_CALLER_CAP)
+                .max(SPEED_HOT_LOOP_CALLER_CAP)
                 .max(input.bytes.saturating_add(effective_callee_bytes))
         } else if speed_budget_free {
-            input
-                .limit
-                .max(input.entry_bytes.saturating_add(8_192))
-                .max(SPEED_CALLER_CAP)
+            input.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
         } else if input.is_sole && net <= 0 {
-            input
-                .limit
-                .max(if self.speed { SPEED_CALLER_CAP } else { 16_384 })
+            if self.speed {
+                input.limit.max(SPEED_CALLER_CAP)
+            } else {
+                input.limit.max(16_384)
+            }
         } else if self.speed && input.is_sole && input.callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT {
             input.limit.max(SPEED_CALLER_CAP)
         } else {
@@ -1369,10 +1370,7 @@ impl CallerWorker<'_, '_> {
         if cold_capped.len() < 4 {
             return;
         }
-        let max_cold_limit = state
-            .limit
-            .max(state.entry_bytes.saturating_add(8_192))
-            .max(SPEED_CALLER_CAP);
+        let max_cold_limit = state.limit.max(SPEED_HOT_LOOP_CALLER_CAP);
         let mut cursor = 0usize;
         let mut cap_saturated = false;
         while cursor < cold_capped.len() {
@@ -1684,14 +1682,10 @@ impl CallerWorker<'_, '_> {
         let size_limit = if all_exempt {
             state
                 .limit
-                .max(state.entry_bytes.saturating_add(8_192))
-                .max(SPEED_CALLER_CAP)
+                .max(SPEED_HOT_LOOP_CALLER_CAP)
                 .max(max_growth_bound)
         } else if all_budget_free {
-            state
-                .limit
-                .max(state.entry_bytes.saturating_add(8_192))
-                .max(SPEED_CALLER_CAP)
+            state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
         } else {
             state.limit
         };
@@ -1744,10 +1738,7 @@ impl CallerWorker<'_, '_> {
             state.accepted = Some(candidate);
             return SpeedBatchOutcome::Committed;
         }
-        let max_cold_limit = state
-            .limit
-            .max(state.entry_bytes.saturating_add(8_192))
-            .max(SPEED_CALLER_CAP);
+        let max_cold_limit = state.limit.max(SPEED_HOT_LOOP_CALLER_CAP);
         if !all_exempt && after > max_cold_limit && after > state.bytes {
             SpeedBatchOutcome::CapOverflow
         } else {
@@ -1917,14 +1908,10 @@ impl CallerWorker<'_, '_> {
             let size_limit = if speed_tiny_exempt {
                 state
                     .limit
-                    .max(state.entry_bytes.saturating_add(8_192))
-                    .max(SPEED_CALLER_CAP)
+                    .max(SPEED_HOT_LOOP_CALLER_CAP)
                     .max(max_growth_bound)
             } else if speed_budget_free {
-                state
-                    .limit
-                    .max(state.entry_bytes.saturating_add(8_192))
-                    .max(SPEED_CALLER_CAP)
+                state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
             } else if is_sole && (net <= 0 || callee_bytes <= SPEED_LOOP_CALLEE_FOOTPRINT) {
                 state.limit.max(SPEED_CALLER_CAP)
             } else {
@@ -2116,7 +2103,6 @@ impl CallerWorker<'_, '_> {
             is_sole,
             caller_recursive: self.config.graph.recursive(state.caller),
             in_loop: state.looping.get(site.block).copied().unwrap_or(false),
-            entry_bytes: state.entry_bytes,
             limit: state.limit,
             bytes: state.bytes,
             after,
@@ -2929,20 +2915,78 @@ fn callee_retargets_collide(
     })
 }
 
-/// Whether the callee body or call-site arguments/result cross a committed non-baseline carrier.
+/// Whether a carrier is a committed representation carrier that can be spliced verbatim when
+/// both caller and callee agree on the carrier at every argument and return edge.
+fn is_spliceable_carrier(carrier: crate::jir::repr::Carrier) -> bool {
+    use crate::jir::repr::Carrier;
+    matches!(
+        carrier,
+        Carrier::Baseline
+            | Carrier::HostString
+            | Carrier::StringBuilder
+            | Carrier::NativeVec
+            | Carrier::SliceView
+            | Carrier::NativeBox
+            | Carrier::NativeMap
+    )
+}
+
+/// Whether the callee body or call-site arguments/result cross an incompatible or unspliceable
+/// carrier boundary.
+///
+/// Splicing is allowed across matching committed representation carriers (`Baseline`, `HostString`,
+/// `StringBuilder`, `NativeVec`, `SliceView`, `NativeBox`, `NativeMap`) — unlocking closure and
+/// helper inlining over native `String`/`Vec` values — while strictly refusing mismatched carrier
+/// edges (requiring conversion) and non-committed ABI/virtual carriers (`Virtual`, `Flat`,
+/// `Opaque`).
 fn has_non_baseline_carrier(
     func: &Func,
     callee_func: &Func,
     args: &[ValueId],
     result: Option<ValueId>,
 ) -> bool {
-    let baseline = crate::jir::repr::Carrier::Baseline;
-    callee_func.values.iter().any(|def| def.carrier != baseline)
-        || args
-            .iter()
-            .copied()
-            .chain(result)
-            .any(|v| func.values[v].carrier != baseline)
+    use crate::jir::repr::Carrier;
+
+    if callee_func
+        .values
+        .iter()
+        .any(|def| !is_spliceable_carrier(def.carrier))
+    {
+        return true;
+    }
+    if args
+        .iter()
+        .copied()
+        .chain(result)
+        .any(|v| !is_spliceable_carrier(func.values[v].carrier))
+    {
+        return true;
+    }
+    if args.len() > callee_func.params.len() {
+        return true;
+    }
+    for (&arg, &param) in args.iter().zip(callee_func.params.iter()) {
+        if func.values[arg].carrier != callee_func.values[param].carrier {
+            return true;
+        }
+    }
+    // Any implicit trailing parameter (e.g. `#[track_caller]` location) must remain baseline.
+    for &extra_param in &callee_func.params[args.len()..] {
+        if callee_func.values[extra_param].carrier != Carrier::Baseline {
+            return true;
+        }
+    }
+    if let Some(res) = result {
+        let expected = func.values[res].carrier;
+        for block in &callee_func.blocks {
+            if let RTerm::Return(Some(ret_v)) = block.term {
+                if callee_func.values[ret_v].carrier != expected {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Whether a callee is the narrow iterator step whose inlining exposes scalar pointer state.
@@ -3514,8 +3558,8 @@ fn strip_unused_last_param(callee: &mut Func) {
     }
 }
 
-/// Whether `recv_ty` (`&mut Vec<T, Global>`) is a `TypedArray`-eligible numeric/scalar vector
-/// whose `Vec::resize` is intercepted directly by `call.rs` (Phase 1B `TypedArray.fill`).
+/// Whether `recv_ty` (`&mut Vec<T, Global>`) has a `Copy` primitive element whose `Vec::resize`
+/// is intercepted directly by `call/native_vec.rs` (`grow-once + .fill()`).
 fn is_ta_vec_resize_receiver(table: &TypeTable, recv_ty: TypeId) -> bool {
     let Some(vec_ty) = table.pointee(recv_ty) else {
         return false;
@@ -3523,10 +3567,23 @@ fn is_ta_vec_resize_receiver(table: &TypeTable, recv_ty: TypeId) -> bool {
     let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, vec_ty) else {
         return false;
     };
-    crate::analysis::heap::native_vec_ta_kind(table, elem_ty).is_some()
+    if crate::analysis::heap::native_vec_ta_kind(table, elem_ty).is_some() {
+        return true;
+    }
+    let Some(desc) = table.get(elem_ty) else {
+        return false;
+    };
+    if desc.layout.zst || desc.layout.needs_drop || desc.js.is_indirect || desc.js.needs_clone {
+        return false;
+    }
+    let peeled = table.peeled(elem_ty);
+    let Some(pdesc) = table.get(peeled) else {
+        return false;
+    };
+    pdesc.js.is_primitive_enum
         || matches!(
-            table.get(table.peeled(elem_ty)).map(|d| &d.kind),
-            Some(TypeKind::Bool | TypeKind::Char)
+            pdesc.kind,
+            TypeKind::Bool | TypeKind::Char | TypeKind::Float { .. } | TypeKind::Integer { .. }
         )
 }
 
@@ -4118,3 +4175,102 @@ fn fuse_straight_lines(func: &mut Func) {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod v6_2d_tests {
+    use super::*;
+    use crate::jir::repr::{Carrier, FuncBuilder};
+    use crate::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
+
+    fn make_sig(params: usize, ty: TypeId) -> Signature {
+        Signature {
+            abi: AbiSignature {
+                parameters: params as u16,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![ty; params],
+            result: ty,
+        }
+    }
+
+    #[test]
+    fn matching_committed_carriers_are_accepted_while_mismatched_and_virtual_are_refused() {
+        let ty = TypeId(1);
+        let item_f = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 1,
+            },
+            instantiation: 0,
+        };
+        let item_g = ItemId {
+            definition: DefinitionId {
+                crate_id: 0,
+                local_hash: 2,
+            },
+            instantiation: 0,
+        };
+
+        let mut g_b = FuncBuilder::new(item_g, make_sig(1, ty));
+        let gp = g_b.param(ty, OriginId(0));
+        g_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(gp)));
+        let mut g = g_b.finish();
+        g.values[gp].carrier = Carrier::NativeVec;
+
+        let mut f_b = FuncBuilder::new(item_f, make_sig(1, ty));
+        let fp = f_b.param(ty, OriginId(0));
+        let call_res = f_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Copy(fp),
+            ty,
+            OriginId(0),
+        );
+        f_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(call_res)));
+        let mut f = f_b.finish();
+
+        // 1. Matching NativeVec -> NativeVec boundary is allowed!
+        f.values[fp].carrier = Carrier::NativeVec;
+        f.values[call_res].carrier = Carrier::NativeVec;
+        assert!(
+            !has_non_baseline_carrier(&f, &g, &[fp], Some(call_res)),
+            "matching committed NativeVec carriers must be spliceable"
+        );
+
+        // 2. Matching HostString -> HostString boundary is allowed!
+        f.values[fp].carrier = Carrier::HostString;
+        f.values[call_res].carrier = Carrier::HostString;
+        g.values[gp].carrier = Carrier::HostString;
+        assert!(
+            !has_non_baseline_carrier(&f, &g, &[fp], Some(call_res)),
+            "matching committed HostString carriers must be spliceable"
+        );
+
+        // 3. Mismatched Baseline -> NativeVec boundary is refused!
+        f.values[fp].carrier = Carrier::Baseline;
+        g.values[gp].carrier = Carrier::NativeVec;
+        assert!(
+            has_non_baseline_carrier(&f, &g, &[fp], Some(call_res)),
+            "mismatched carrier edge must be refused"
+        );
+
+        // 4. Non-committed Virtual carrier is always refused even when matching!
+        f.values[fp].carrier = Carrier::Virtual;
+        f.values[call_res].carrier = Carrier::Virtual;
+        g.values[gp].carrier = Carrier::Virtual;
+        assert!(
+            has_non_baseline_carrier(&f, &g, &[fp], Some(call_res)),
+            "Virtual carrier must remain refused"
+        );
+    }
+
+    #[test]
+    fn megafunction_caller_cap_blocks_bloating_past_speed_cap() {
+        let cost = CostModel::new(true, 100_000);
+        // A 9 KB caller has `caller_limit` capped at `SPEED_CALLER_CAP` (10_240 B), NOT 32 KB.
+        assert_eq!(cost.caller_limit(9_000), SPEED_CALLER_CAP);
+        assert_eq!(cost.caller_limit(15_000), SPEED_CALLER_CAP);
+        const { assert!(SPEED_CALLER_CAP <= 12_288) };
+    }
+}

@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp, Visit, VisitMut};
 
 use super::super::ast_util::{
-    any_local_expr_in_stmts, exact_i32, math_member, visit_local_writes_stmts_with,
-    FunctionSafetyScan, LocalWrite, WriteScanMode,
+    any_local_expr_in_stmts, exact_i32, exact_u32, ident_member, math_member,
+    visit_local_writes_stmts_with, FunctionSafetyScan, LocalWrite, WriteScanMode,
 };
 
 /// Integer TypedArray constructors whose element stores perform exact modulo-2^N bit truncation
@@ -60,60 +60,119 @@ fn ta_subview_source(expr: &Expr) -> Option<&str> {
 /// Demotes `... >>> 0` to `... | 0` (or bare expression when already `Int32`) on declared locals
 /// whose EVERY read across the function transitively feeds bit-exact 32-bit consumers (`|`, `&`,
 /// `^`, `~`, `<<`, `>>`, `>>>`, `Math.imul`, `Math.clz32`, wrapping `+`/`-`, non-escaping local
-/// arrays and their copy aliases like SHA-256's `aH = [j,p,q,x,k,r,s,y]; aF = aH; aE = aF;`, or
-/// element stores into proven integer TypedArrays like `Uint32Array`/`Int32Array` in
-/// `sha3$permute`).
+/// arrays and their copy aliases, proven integer TypedArrays, or MIR-known `&mut [u32; N]`/`[u32]`
+/// parameters), and converts non-escaping bit32-only local `new Uint32Array(N)` allocations to
+/// `new Int32Array(N)`.
 ///
 /// Array indices and relational/equality comparisons are NEVER treated as bit-exact sinks so
 /// V8 TurboFan keeps `Range(0, 2^32 - 1)` non-negativity proofs on index expressions.
 pub(in super::super) fn demote_bitexact_u32_wraps(body: &mut [Stmt], params: &[String]) {
-    let Some((mut var_cands, mut arr_cands, ta_cands)) = collect_demote_candidates(body, params)
-    else {
+    let Some(mut cands) = collect_demote_candidates(body, params) else {
         return;
     };
 
     loop {
         let mut removed = false;
         PruneWalk {
-            var_cands: &mut var_cands,
-            arr_cands: &mut arr_cands,
-            ta_cands: &ta_cands,
+            var_cands: &mut cands.var_cands,
+            arr_cands: &mut cands.arr_cands,
+            ta_cands: &cands.ta_cands,
+            ta_vec_params: &cands.ta_vec_params,
+            guarded_u32_cands: &mut cands.guarded_u32_cands,
+            u32_to_i32_ta_cands: &mut cands.u32_to_i32_ta_cands,
             removed: &mut removed,
         }
         .visit_stmts(body);
-        if !removed || (var_cands.is_empty() && arr_cands.is_empty()) {
+        if !removed
+            || (cands.var_cands.is_empty()
+                && cands.arr_cands.is_empty()
+                && cands.guarded_u32_cands.is_empty()
+                && cands.u32_to_i32_ta_cands.is_empty())
+        {
             break;
         }
     }
-    if var_cands.is_empty() && arr_cands.is_empty() && ta_cands.is_empty() {
+    if cands.var_cands.is_empty()
+        && cands.arr_cands.is_empty()
+        && cands.ta_cands.is_empty()
+        && cands.ta_vec_params.is_empty()
+        && cands.guarded_u32_cands.is_empty()
+        && cands.u32_to_i32_ta_cands.is_empty()
+    {
         return;
     }
 
+    let mut demoted_guarded: HashSet<String> = HashSet::new();
     DemoteRewriter {
-        var_cands: &var_cands,
-        arr_cands: &arr_cands,
-        ta_cands: &ta_cands,
+        var_cands: &cands.var_cands,
+        arr_cands: &cands.arr_cands,
+        ta_cands: &cands.ta_cands,
+        ta_vec_params: &cands.ta_vec_params,
+        guarded_u32_cands: &cands.guarded_u32_cands,
+        u32_to_i32_ta_cands: &cands.u32_to_i32_ta_cands,
+        demoted_guarded: &mut demoted_guarded,
     }
     .visit_stmts_mut(body);
+
+    if !demoted_guarded.is_empty() {
+        let mut guarded_sorted: Vec<String> = demoted_guarded.into_iter().collect();
+        guarded_sorted.sort();
+        insert_plain_array_u32_exit_guards(body, &guarded_sorted, &cands.all_idents);
+    }
+}
+
+struct DemoteCandidates {
+    var_cands: HashSet<String>,
+    arr_cands: HashSet<String>,
+    ta_cands: HashSet<String>,
+    ta_vec_params: HashSet<String>,
+    guarded_u32_cands: HashSet<String>,
+    u32_to_i32_ta_cands: HashSet<String>,
+    all_idents: HashSet<String>,
 }
 
 #[derive(Clone)]
 enum InitShape {
     DirectIntTa,
+    DirectU32ConstLenTa,
     DirectArray,
     Alias(String),
     TaSubview(String),
+    VecBufOf(String),
+    FatBufOf(String),
     Other,
+}
+
+fn is_new_u32_const_len_ta(expr: &Expr, shadowed: &HashSet<&str>) -> bool {
+    if shadowed.contains("Uint32Array") {
+        return false;
+    }
+    matches!(
+        expr,
+        Expr::New(callee, args)
+            if matches!(callee.as_ref(), Expr::Ident(c) if c == "Uint32Array")
+                && args.len() == 1
+                && exact_u32(&args[0]).is_some()
+    )
 }
 
 fn classify_init_shape(rhs: &Expr, shadowed: &HashSet<&str>) -> InitShape {
     let is_int_ta = |c: &str| is_unshadowed_int_ta_ctor(c, shadowed);
     let is_plain_arr = |c: &str| c == "Array" && !shadowed.contains("Array");
+    if is_new_u32_const_len_ta(rhs, shadowed) {
+        return InitShape::DirectU32ConstLenTa;
+    }
     if is_new_ctor(rhs, is_int_ta) || is_new_ctor_fill(rhs, is_int_ta) {
         return InitShape::DirectIntTa;
     }
     if let Some(src) = ta_subview_source(rhs) {
         return InitShape::TaSubview(src.to_owned());
+    }
+    if let Some(vec_id) = ident_member(rhs, "buf") {
+        return InitShape::VecBufOf(vec_id.to_owned());
+    }
+    if let Some(fat_id) = ident_member(rhs, rcgjs_object::ptr::BUF) {
+        return InitShape::FatBufOf(fat_id.to_owned());
     }
     if matches!(rhs, Expr::Array(_))
         || is_new_ctor(rhs, is_plain_arr)
@@ -127,14 +186,11 @@ fn classify_init_shape(rhs: &Expr, shadowed: &HashSet<&str>) -> InitShape {
     InitShape::Other
 }
 
-fn collect_demote_candidates(
-    body: &[Stmt],
-    params: &[String],
-) -> Option<(HashSet<String>, HashSet<String>, HashSet<String>)> {
+fn collect_demote_candidates(body: &[Stmt], params: &[String]) -> Option<DemoteCandidates> {
     let param_set: HashSet<&str> = params.iter().map(String::as_str).collect();
     let mut safety = FunctionSafetyScan::default();
     safety.visit_stmts(body);
-    if safety.has_raw || safety.decl_counts.is_empty() {
+    if safety.has_raw {
         return None;
     }
 
@@ -142,7 +198,16 @@ fn collect_demote_candidates(
         body,
         |expr| matches!(expr, Expr::Binary(BinOp::UShr, _, r) if exact_i32(r) == Some(0)),
     );
-    if !has_ushr_zero {
+    let has_new_u32_ta = any_local_expr_in_stmts(body, |expr| {
+        matches!(
+            expr,
+            Expr::New(callee, args)
+                if matches!(callee.as_ref(), Expr::Ident(c) if c == "Uint32Array")
+                    && args.len() == 1
+                    && exact_u32(&args[0]).is_some()
+        )
+    });
+    if !has_ushr_zero && !has_new_u32_ta {
         return None;
     }
 
@@ -159,6 +224,13 @@ fn collect_demote_candidates(
     }
     for f in &forbidden {
         shadowed_globals.insert(f.as_str());
+    }
+
+    let mut all_idents: HashSet<String> = params.iter().cloned().collect();
+    for s in body {
+        jsast::visit_idents(s, &mut |id| {
+            all_idents.insert(id.to_owned());
+        });
     }
 
     let mut writes: HashMap<String, Vec<InitShape>> = HashMap::new();
@@ -182,6 +254,17 @@ fn collect_demote_candidates(
         },
     );
 
+    let (u32_slice_params, i32_slice_params, u32_fat_slice_params, i32_fat_slice_params, ta_i32_u32_vec_params) =
+        super::super::function::with_current_lowering_facts(|f| {
+            (
+                f.u32_slice_params.clone(),
+                f.i32_slice_params.clone(),
+                f.u32_fat_slice_params.clone(),
+                f.i32_fat_slice_params.clone(),
+                f.ta_i32_u32_vec_params.clone(),
+            )
+        });
+
     let eligible: Vec<String> = decl_counts
         .into_iter()
         .filter_map(|(name, count)| {
@@ -190,9 +273,30 @@ fn collect_demote_candidates(
         })
         .collect();
 
-    // Inductively identify proven integer TypedArray locals (`new Uint32Array(...)`, copy aliases,
-    // and `.subarray`/`.slice` views of proven integer TypedArrays).
-    let mut ta_cands: HashSet<String> = HashSet::new();
+    let ta_vec_params: HashSet<String> = ta_i32_u32_vec_params
+        .into_iter()
+        .filter(|p| {
+            param_set.contains(p.as_str()) && !forbidden.contains(p) && !writes.contains_key(p)
+        })
+        .collect();
+
+    // Inductively identify proven integer TypedArray locals and MIR-known i32 slice/array params.
+    let mut ta_cands: HashSet<String> = i32_slice_params
+        .into_iter()
+        .filter(|p| {
+            param_set.contains(p.as_str()) && !forbidden.contains(p) && !writes.contains_key(p)
+        })
+        .collect();
+    let i32_fat_params: HashSet<String> = i32_fat_slice_params
+        .into_iter()
+        .filter(|p| {
+            param_set.contains(p.as_str()) && !forbidden.contains(p) && !writes.contains_key(p)
+        })
+        .collect();
+
+    let mut u32_to_i32_ta_cands: HashSet<String> = HashSet::new();
+    let can_convert_to_i32_ta = !shadowed_globals.contains("Int32Array");
+
     loop {
         let mut grew = false;
         for name in &eligible {
@@ -206,17 +310,56 @@ fn collect_demote_candidates(
                 continue;
             }
             let all_ta = shapes.iter().all(|s| match s {
-                InitShape::DirectIntTa => true,
+                InitShape::DirectIntTa | InitShape::DirectU32ConstLenTa => true,
                 InitShape::Alias(src) | InitShape::TaSubview(src) => ta_cands.contains(src),
+                InitShape::VecBufOf(v) => ta_vec_params.contains(v),
+                InitShape::FatBufOf(f) => i32_fat_params.contains(f),
                 InitShape::DirectArray | InitShape::Other => false,
             });
             if all_ta {
                 ta_cands.insert(name.clone());
+                if can_convert_to_i32_ta
+                    && shapes.len() == 1
+                    && matches!(shapes[0], InitShape::DirectU32ConstLenTa)
+                {
+                    u32_to_i32_ta_cands.insert(name.clone());
+                }
                 grew = true;
             }
         }
         if !grew {
             break;
+        }
+    }
+
+    // MIR-known `&mut [u32; N]` / `&mut [u32]` params (and their local `.$b` extractions), which
+    // may be backed by either `Uint32Array` or plain JS `Array` and therefore require both
+    // bit32-only read verification and a cold `!ArrayBuffer.isView(p)` exit guard if demoted.
+    let mut guarded_u32_cands: HashSet<String> = HashSet::new();
+    if !shadowed_globals.contains("ArrayBuffer") {
+        for p in u32_slice_params {
+            if param_set.contains(p.as_str()) && !forbidden.contains(&p) && !writes.contains_key(&p)
+            {
+                guarded_u32_cands.insert(p);
+            }
+        }
+        let u32_fat_params: HashSet<String> = u32_fat_slice_params
+            .into_iter()
+            .filter(|p| {
+                param_set.contains(p.as_str()) && !forbidden.contains(p) && !writes.contains_key(p)
+            })
+            .collect();
+        for name in &eligible {
+            if ta_cands.contains(name) {
+                continue;
+            }
+            if let Some(shapes) = writes.get(name) {
+                if shapes.len() == 1
+                    && matches!(&shapes[0], InitShape::FatBufOf(f) if u32_fat_params.contains(f))
+                {
+                    guarded_u32_cands.insert(name.clone());
+                }
+            }
         }
     }
 
@@ -226,7 +369,10 @@ fn collect_demote_candidates(
     loop {
         let mut grew = false;
         for name in &eligible {
-            if ta_cands.contains(name) || arr_cands.contains(name) {
+            if ta_cands.contains(name)
+                || arr_cands.contains(name)
+                || guarded_u32_cands.contains(name)
+            {
                 continue;
             }
             let Some(shapes) = writes.get(name) else {
@@ -238,7 +384,7 @@ fn collect_demote_candidates(
             let all_arr = shapes.iter().all(|s| match s {
                 InitShape::DirectArray => true,
                 InitShape::Alias(src) => arr_cands.contains(src),
-                InitShape::DirectIntTa | InitShape::TaSubview(_) | InitShape::Other => false,
+                _ => false,
             });
             if all_arr {
                 arr_cands.insert(name.clone());
@@ -252,12 +398,28 @@ fn collect_demote_candidates(
 
     let mut var_cands: HashSet<String> = HashSet::new();
     for name in eligible {
-        if !ta_cands.contains(&name) && !arr_cands.contains(&name) {
+        if !ta_cands.contains(&name)
+            && !arr_cands.contains(&name)
+            && !guarded_u32_cands.contains(&name)
+        {
             var_cands.insert(name);
         }
     }
-    (!var_cands.is_empty() || !arr_cands.is_empty() || !ta_cands.is_empty())
-        .then_some((var_cands, arr_cands, ta_cands))
+    (!var_cands.is_empty()
+        || !arr_cands.is_empty()
+        || !ta_cands.is_empty()
+        || !ta_vec_params.is_empty()
+        || !guarded_u32_cands.is_empty()
+        || !u32_to_i32_ta_cands.is_empty())
+    .then_some(DemoteCandidates {
+        var_cands,
+        arr_cands,
+        ta_cands,
+        ta_vec_params,
+        guarded_u32_cands,
+        u32_to_i32_ta_cands,
+        all_idents,
+    })
 }
 
 fn is_safe_int_add_sub_operand(e: &Expr) -> bool {
@@ -332,6 +494,9 @@ struct PruneWalk<'a> {
     var_cands: &'a mut HashSet<String>,
     arr_cands: &'a mut HashSet<String>,
     ta_cands: &'a HashSet<String>,
+    ta_vec_params: &'a HashSet<String>,
+    guarded_u32_cands: &'a mut HashSet<String>,
+    u32_to_i32_ta_cands: &'a mut HashSet<String>,
     removed: &'a mut bool,
 }
 
@@ -344,6 +509,18 @@ impl PruneWalk<'_> {
 
     fn drop_arr(&mut self, name: &str) {
         if self.arr_cands.remove(name) {
+            *self.removed = true;
+        }
+    }
+
+    fn drop_guarded(&mut self, name: &str) {
+        if self.guarded_u32_cands.remove(name) {
+            *self.removed = true;
+        }
+    }
+
+    fn drop_u32_ta(&mut self, name: &str) {
+        if self.u32_to_i32_ta_cands.remove(name) {
             *self.removed = true;
         }
     }
@@ -385,18 +562,34 @@ impl PruneWalk<'_> {
             }
             if let Expr::Ident(src) = rhs {
                 if self.ta_cands.contains(src) {
+                    // Aliasing a `Uint32Array` prevents converting its constructor to `Int32Array`.
+                    self.drop_u32_ta(src);
+                    self.drop_u32_ta(name);
                     return;
                 }
             }
-            if let Expr::Call(callee, args) = rhs {
-                if ta_subview_source(rhs).is_some_and(|src| self.ta_cands.contains(src)) {
-                    let _ = callee;
-                    for a in args {
-                        self.prune_expr(a, PruneCtx::NON_BIT32);
+            if let Expr::Call(_, args) = rhs {
+                if let Some(src) = ta_subview_source(rhs) {
+                    if self.ta_cands.contains(src) {
+                        self.drop_u32_ta(src);
+                        self.drop_u32_ta(name);
+                        for a in args {
+                            self.prune_expr(a, PruneCtx::NON_BIT32);
+                        }
+                        return;
                     }
-                    return;
                 }
             }
+            if ident_member(rhs, "buf").is_some_and(|v| self.ta_vec_params.contains(v)) {
+                return;
+            }
+            self.drop_u32_ta(name);
+            self.prune_expr(rhs, PruneCtx::NON_BIT32);
+        } else if self.guarded_u32_cands.contains(name) {
+            if ident_member(rhs, rcgjs_object::ptr::BUF).is_some() {
+                return;
+            }
+            self.drop_guarded(name);
             self.prune_expr(rhs, PruneCtx::NON_BIT32);
         } else if self.arr_cands.contains(name) {
             if let Expr::Array(items) = rhs {
@@ -420,6 +613,8 @@ impl PruneWalk<'_> {
         if let Expr::Ident(dst) = lhs {
             if !ctx.val_discarded {
                 self.drop_arr(dst);
+                self.drop_guarded(dst);
+                self.drop_u32_ta(dst);
                 if !ctx.bit32 {
                     self.drop_var(dst);
                 }
@@ -438,6 +633,13 @@ impl PruneWalk<'_> {
                     self.prune_expr(rhs, rhs_ctx);
                     return;
                 }
+                if self.guarded_u32_cands.contains(arr) {
+                    if ctx.val_discarded {
+                        self.prune_expr(rhs, PruneCtx::BIT32);
+                        return;
+                    }
+                    self.drop_guarded(arr);
+                }
                 if self.arr_cands.contains(arr) {
                     if ctx.val_discarded {
                         self.prune_expr(rhs, PruneCtx::BIT32);
@@ -445,6 +647,14 @@ impl PruneWalk<'_> {
                     }
                     self.drop_arr(arr);
                 }
+            } else if ident_member(obj, "buf").is_some_and(|v| self.ta_vec_params.contains(v)) {
+                let rhs_ctx = if ctx.val_discarded || ctx.bit32 {
+                    PruneCtx::BIT32
+                } else {
+                    PruneCtx::NON_BIT32
+                };
+                self.prune_expr(rhs, rhs_ctx);
+                return;
             }
             self.prune_expr(obj, PruneCtx::NON_BIT32);
             self.prune_expr(rhs, PruneCtx::NON_BIT32);
@@ -458,10 +668,14 @@ impl PruneWalk<'_> {
         if let Expr::Ident(dst) = lhs {
             self.drop_var(dst);
             self.drop_arr(dst);
+            self.drop_guarded(dst);
+            self.drop_u32_ta(dst);
         }
         if let Expr::Index(obj, _) = lhs {
             if let Expr::Ident(arr) = obj.as_ref() {
                 self.drop_arr(arr);
+                self.drop_guarded(arr);
+                self.drop_u32_ta(arr);
             }
         }
         self.prune_expr(lhs, PruneCtx::NON_BIT32);
@@ -484,6 +698,8 @@ impl PruneWalk<'_> {
         match e {
             Expr::Ident(id) => {
                 self.drop_arr(id);
+                self.drop_guarded(id);
+                self.drop_u32_ta(id);
                 if !ctx.bit32 {
                     self.drop_var(id);
                 }
@@ -497,13 +713,28 @@ impl PruneWalk<'_> {
                         }
                         return;
                     }
+                    if self.guarded_u32_cands.contains(arr) {
+                        if !ctx.bit32 {
+                            self.drop_guarded(arr);
+                        }
+                        return;
+                    }
+                    if self.u32_to_i32_ta_cands.contains(arr) {
+                        if !ctx.bit32 {
+                            self.drop_u32_ta(arr);
+                        }
+                        return;
+                    }
                 }
                 self.prune_expr(obj, PruneCtx::NON_BIT32);
             }
             Expr::Member(obj, prop) => {
                 if prop == "length" {
                     if let Expr::Ident(arr) = obj.as_ref() {
-                        if self.arr_cands.contains(arr) {
+                        if self.arr_cands.contains(arr)
+                            || self.guarded_u32_cands.contains(arr)
+                            || self.u32_to_i32_ta_cands.contains(arr)
+                        {
                             return;
                         }
                     }
@@ -585,9 +816,16 @@ impl PruneWalk<'_> {
                     self.prune_expr(v, PruneCtx::NON_BIT32);
                 }
             }
-            Expr::Raw(_) if !self.var_cands.is_empty() || !self.arr_cands.is_empty() => {
+            Expr::Raw(_)
+                if !self.var_cands.is_empty()
+                    || !self.arr_cands.is_empty()
+                    || !self.guarded_u32_cands.is_empty()
+                    || !self.u32_to_i32_ta_cands.is_empty() =>
+            {
                 self.var_cands.clear();
                 self.arr_cands.clear();
+                self.guarded_u32_cands.clear();
+                self.u32_to_i32_ta_cands.clear();
                 *self.removed = true;
             }
             _ => {}
@@ -617,25 +855,26 @@ impl Visit for PruneWalk<'_> {
     }
 }
 
-fn demote_rhs(expr: &mut Expr) {
+fn demote_rhs(expr: &mut Expr) -> bool {
     match expr {
         Expr::Binary(BinOp::UShr, l, r) if exact_i32(r) == Some(0) => {
             if super::super::post_opt::is_already_i32_expr(l) {
                 *expr = (**l).clone();
+                true
             } else if !matches!(l.as_ref(), Expr::Binary(BinOp::UShr, _, _)) {
                 *expr = Expr::Binary(BinOp::BitOr, l.clone(), Box::new(Expr::Num(0.0)));
+                true
+            } else {
+                false
             }
         }
         Expr::Cond(_, t, f) => {
-            demote_rhs(t);
-            demote_rhs(f);
+            let a = demote_rhs(t);
+            let b = demote_rhs(f);
+            a || b
         }
-        Expr::Seq(items) => {
-            if let Some(last) = items.last_mut() {
-                demote_rhs(last);
-            }
-        }
-        _ => {}
+        Expr::Seq(items) => items.last_mut().is_some_and(demote_rhs),
+        _ => false,
     }
 }
 
@@ -643,6 +882,10 @@ struct DemoteRewriter<'a> {
     var_cands: &'a HashSet<String>,
     arr_cands: &'a HashSet<String>,
     ta_cands: &'a HashSet<String>,
+    ta_vec_params: &'a HashSet<String>,
+    guarded_u32_cands: &'a HashSet<String>,
+    u32_to_i32_ta_cands: &'a HashSet<String>,
+    demoted_guarded: &'a mut HashSet<String>,
 }
 
 impl DemoteRewriter<'_> {
@@ -659,7 +902,17 @@ impl DemoteRewriter<'_> {
         }
     }
 
-    fn demote_target(&self, name: &str, rhs: &mut Expr) {
+    fn demote_target(&mut self, name: &str, rhs: &mut Expr) {
+        if self.u32_to_i32_ta_cands.contains(name) {
+            if let Expr::New(callee, _) = rhs {
+                if let Expr::Ident(ctor) = callee.as_mut() {
+                    if ctor == "Uint32Array" {
+                        *ctor = "Int32Array".to_owned();
+                    }
+                }
+            }
+            return;
+        }
         if self.var_cands.contains(name) {
             demote_rhs(rhs);
         } else if self.arr_cands.contains(name) {
@@ -675,14 +928,62 @@ impl DemoteRewriter<'_> {
         }
     }
 
-    fn demote_assign(&self, lhs: &Expr, rhs: &mut Expr) {
+    fn rhs_may_be_signed_i32(&self, expr: &Expr) -> bool {
+        if matches!(expr, Expr::Binary(BinOp::UShr, _, r) if exact_i32(r) == Some(0)) {
+            return false;
+        }
+        let mut hit = false;
+        struct Scan<'a> {
+            var_cands: &'a HashSet<String>,
+            arr_cands: &'a HashSet<String>,
+            u32_to_i32_ta_cands: &'a HashSet<String>,
+            guarded_u32_cands: &'a HashSet<String>,
+            hit: &'a mut bool,
+        }
+        impl Visit for Scan<'_> {
+            fn visit_expr(&mut self, e: &Expr) {
+                if *self.hit || matches!(e, Expr::Arrow(..)) {
+                    return;
+                }
+                if let Expr::Ident(id) = e {
+                    if self.var_cands.contains(id)
+                        || self.arr_cands.contains(id)
+                        || self.u32_to_i32_ta_cands.contains(id)
+                        || self.guarded_u32_cands.contains(id)
+                    {
+                        *self.hit = true;
+                        return;
+                    }
+                }
+                jsast::walk_expr(self, e);
+            }
+        }
+        Scan {
+            var_cands: self.var_cands,
+            arr_cands: self.arr_cands,
+            u32_to_i32_ta_cands: self.u32_to_i32_ta_cands,
+            guarded_u32_cands: self.guarded_u32_cands,
+            hit: &mut hit,
+        }
+        .visit_expr(expr);
+        hit
+    }
+
+    fn demote_assign(&mut self, lhs: &Expr, rhs: &mut Expr) {
         match lhs {
             Expr::Ident(dst) => self.demote_target(dst, rhs),
             Expr::Index(obj, _) => {
                 if let Expr::Ident(arr) = obj.as_ref() {
                     if self.ta_cands.contains(arr) || self.arr_cands.contains(arr) {
                         demote_rhs(rhs);
+                    } else if self.guarded_u32_cands.contains(arr) {
+                        let demoted = demote_rhs(rhs);
+                        if demoted || self.rhs_may_be_signed_i32(rhs) {
+                            self.demoted_guarded.insert(arr.clone());
+                        }
                     }
+                } else if ident_member(obj, "buf").is_some_and(|v| self.ta_vec_params.contains(v)) {
+                    demote_rhs(rhs);
                 }
             }
             _ => {}
@@ -715,4 +1016,230 @@ impl VisitMut for DemoteRewriter<'_> {
     }
 
     fn visit_expr_mut(&mut self, _: &mut Expr) {}
+}
+
+/// Inserts a cold `!ArrayBuffer.isView(p)` normalization guard before every `return`/`throw` (and
+/// implicit function exit) for each demoted `&mut [u32; N]`/`&mut [u32]` buffer `p`.
+/// On `Uint32Array` (the hot path), `ArrayBuffer.isView(p)` is true and this compiles to a single
+/// predicted not-taken branch; on a plain JS `Array`, negative `Int32` stores are normalized back
+/// to unsigned `u32` before returning to the caller.
+fn insert_plain_array_u32_exit_guards(
+    body: &mut [Stmt],
+    guarded_names: &[String],
+    all_idents: &HashSet<String>,
+) {
+    let mut idx_var = "$ta".to_owned();
+    let mut suffix = 1usize;
+    while all_idents.contains(&idx_var) {
+        idx_var = format!("$ta{suffix}");
+        suffix += 1;
+    }
+
+    let build_guards = || -> Vec<Stmt> {
+        guarded_names
+            .iter()
+            .map(|p| {
+                let is_not_view = Expr::Unary(
+                    UnOp::Not,
+                    Box::new(jsast::method_call(
+                        jsast::id("ArrayBuffer"),
+                        "isView",
+                        vec![jsast::id(p)],
+                    )),
+                );
+                let cond = Expr::Binary(
+                    BinOp::And,
+                    Box::new(jsast::id(p)),
+                    Box::new(is_not_view),
+                );
+                let elem = Expr::Index(Box::new(jsast::id(p)), Box::new(jsast::id(&idx_var)));
+                let fix_elem = Stmt::If(
+                    Expr::Binary(BinOp::Lt, Box::new(elem.clone()), Box::new(Expr::Num(0.0))),
+                    vec![jsast::assign_stmt(
+                        elem.clone(),
+                        Expr::Binary(BinOp::UShr, Box::new(elem), Box::new(Expr::Num(0.0))),
+                    )],
+                    None,
+                );
+                let step = Stmt::ExprStmt(Expr::CompoundAssign(
+                    jsast::CompoundOp::Add,
+                    Box::new(jsast::id(&idx_var)),
+                    Box::new(Expr::Num(1.0)),
+                ));
+                let loop_stmt = Stmt::While(
+                    Expr::Binary(
+                        BinOp::Lt,
+                        Box::new(jsast::id(&idx_var)),
+                        Box::new(jsast::member(jsast::id(p), "length")),
+                    ),
+                    vec![fix_elem, step],
+                );
+                Stmt::If(
+                    cond,
+                    vec![Stmt::Let(idx_var.clone(), Some(Expr::Num(0.0))), loop_stmt],
+                    None,
+                )
+            })
+            .collect()
+    };
+
+    struct ExitGuardInserter<F: Fn() -> Vec<Stmt>> {
+        build_guards: F,
+    }
+    impl<F: Fn() -> Vec<Stmt>> VisitMut for ExitGuardInserter<F> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::Return(_) | Stmt::Throw(_) => {
+                    let orig = std::mem::replace(stmt, Stmt::Block(Vec::new()));
+                    let mut block = (self.build_guards)();
+                    block.push(orig);
+                    *stmt = Stmt::Block(block);
+                }
+                _ => jsast::walk_stmt_mut(self, stmt),
+            }
+        }
+        fn visit_expr_mut(&mut self, _: &mut Expr) {}
+    }
+
+    ExitGuardInserter {
+        build_guards: &build_guards,
+    }
+    .visit_stmts_mut(body);
+
+    // If control can fall off the end of the function without hitting `return`/`throw`, attach
+    // the cold normalization guard after the final statement.
+    let ends_with_exit = match body.last() {
+        Some(Stmt::Return(_) | Stmt::Throw(_)) => true,
+        Some(Stmt::Block(b)) => matches!(b.last(), Some(Stmt::Return(_) | Stmt::Throw(_))),
+        _ => false,
+    };
+    if !ends_with_exit {
+        if let Some(last) = body.last_mut() {
+            let orig = std::mem::replace(last, Stmt::Block(Vec::new()));
+            let mut block = vec![orig];
+            block.extend(build_guards());
+            *last = Stmt::Block(block);
+        }
+    }
+}
+
+#[cfg(test)]
+mod v6_2d_tests {
+    use super::*;
+    use crate::lower::js::function::{with_lowering_facts, LoweringFacts};
+
+    #[test]
+    fn keccak_u32_param_demotes_writes_converts_local_ta_to_i32_and_guards_plain_arrays_in_node() {
+        let mut body = vec![
+            jsast::lets(vec![
+                ("b".into(), None),
+                ("t".into(), None),
+                ("m".into(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::id("b"),
+                jsast::new(jsast::id("Uint32Array"), vec![jsast::num(10.0)]),
+            ),
+            // V8 Guardrail #1: index `m = k + 1 >>> 0` MUST NOT be demoted to `| 0`!
+            jsast::assign_stmt(
+                jsast::id("m"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Add, jsast::id("k"), jsast::num(1.0)),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::assign_stmt(
+                Expr::Index(Box::new(jsast::id("b")), Box::new(jsast::num(0.0))),
+                jsast::binary(
+                    BinOp::BitXor,
+                    Expr::Index(Box::new(jsast::id("a")), Box::new(jsast::num(0.0))),
+                    Expr::Index(Box::new(jsast::id("a")), Box::new(jsast::id("m"))),
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::BitOr,
+                        jsast::binary(
+                            BinOp::Shl,
+                            Expr::Index(Box::new(jsast::id("b")), Box::new(jsast::num(0.0))),
+                            jsast::num(1.0),
+                        ),
+                        jsast::binary(
+                            BinOp::UShr,
+                            Expr::Index(Box::new(jsast::id("b")), Box::new(jsast::num(0.0))),
+                            jsast::num(31.0),
+                        ),
+                    ),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::assign_stmt(
+                Expr::Index(Box::new(jsast::id("a")), Box::new(jsast::num(0.0))),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::BitXor,
+                        Expr::Index(Box::new(jsast::id("a")), Box::new(jsast::num(0.0))),
+                        jsast::id("t"),
+                    ),
+                    jsast::num(0.0),
+                ),
+            ),
+            Stmt::Return(None),
+        ];
+
+        let mut facts = LoweringFacts::default();
+        facts.u32_slice_params.insert("a".into());
+        with_lowering_facts(facts, || {
+            demote_bitexact_u32_wraps(&mut body, &["a".into(), "k".into()]);
+        });
+
+        let js = jsast::stmt_to_string(&jsast::function(
+            "kec",
+            vec!["a".into(), "k".into()],
+            body,
+        ));
+        assert!(
+            js.contains("new Int32Array(10)"),
+            "non-escaping bit32 local Uint32Array(10) should become Int32Array(10):\n{js}"
+        );
+        assert!(
+            js.contains("a[0] = a[0] ^ t;"),
+            "u32 slice param store should drop redundant >>> 0:\n{js}"
+        );
+        assert!(
+            js.contains("m = k + 1 >>> 0"),
+            "V8 Guardrail #1: array index >>> 0 must NEVER be demoted:\n{js}"
+        );
+        assert!(
+            js.contains("!ArrayBuffer.isView(a)"),
+            "plain-Array soundness exit guard must be emitted for demoted u32 slice param:\n{js}"
+        );
+
+        // Execute in Node on BOTH `Uint32Array` AND plain JS `Array` with high-bit u32 values.
+        let script = format!(
+            "{js}\n\
+            const ta = new Uint32Array([0x80000001, 0x40000000]);\n\
+            const pa = [0x80000001, 0x40000000];\n\
+            kec(ta, 0);\n\
+            kec(pa, 0);\n\
+            if (ta[0] !== pa[0] || pa[0] < 0) throw new Error('mismatch: ta=' + ta[0] + ' pa=' + pa[0]);"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "Node check failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

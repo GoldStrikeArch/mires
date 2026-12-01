@@ -109,8 +109,9 @@ impl NativeVecInfo {
 }
 
 impl JsCx<'_> {
-    /// Lowers `Vec::resize(&mut self, new_len, value)` on numeric `TypedArray`-backed
-    /// `Vec<T, Global>` directly to reserve + native `TypedArray.prototype.fill` (C++ `memset`).
+    /// Lowers `Vec::resize(&mut self, new_len, value)` on `Copy` primitive `Vec<T, Global>`
+    /// (TypedArray numerics, `bool`, `char`, `i64`/`u64`, and primitive enums) directly to
+    /// grow-once + native `.fill(val, old_len, new_len)` instead of a per-element push loop.
     pub(super) fn lower_native_vec_resize(&mut self, args: &[ValueId]) -> Res<Option<Lowered>> {
         let [v_v, new_len_v, val_v] = args else {
             return Ok(None);
@@ -120,28 +121,34 @@ impl JsCx<'_> {
         let Some(vec_ty) = value::pointee_of(table, arg_ty) else {
             return Ok(None);
         };
-        let Some(elem_ty) = crate::analysis::heap::global_vec_elem_ty(table, vec_ty) else {
+        let Some(info) = NativeVecInfo::from_vec_ty(self, vec_ty) else {
             return Ok(None);
         };
-        let Some(elem_desc) = table.get(elem_ty) else {
-            return Ok(None);
-        };
-        if elem_desc.layout.zst {
+        if info.is_zst || info.needs_drop || info.tracked {
             return Ok(None);
         }
-        let Some(k) = crate::analysis::heap::native_vec_ta_kind(table, elem_ty) else {
+        let Some(elem_desc) = table.get(info.elem_ty) else {
             return Ok(None);
         };
-        let elem_size = elem_desc.layout.size.unwrap_or(1).max(1);
-        let min_cap: u64 = if elem_size == 1 {
-            8
-        } else if elem_size <= 1024 {
-            4
-        } else {
-            1
-        };
-        let max_elems: u64 = 2_147_483_647u64 / elem_size;
-        let suffix = TA_SUFFIXES[k as usize];
+        if info.ta_kind.is_none() {
+            if elem_desc.js.is_indirect || elem_desc.js.needs_clone {
+                return Ok(None);
+            }
+            let Some(pdesc) = table.get(info.peeled_elem) else {
+                return Ok(None);
+            };
+            let is_copy_prim = pdesc.js.is_primitive_enum
+                || matches!(
+                    pdesc.kind,
+                    TypeKind::Bool
+                        | TypeKind::Char
+                        | TypeKind::Float { .. }
+                        | TypeKind::Integer { .. }
+                );
+            if !is_copy_prim {
+                return Ok(None);
+            }
+        }
 
         let mut setup = Vec::new();
         let v_expr = self.expr_of(*v_v)?;
@@ -153,35 +160,105 @@ impl JsCx<'_> {
 
         let (b_ol, ol) = self.temp(jsast::member(v.clone(), "len"));
         setup.push(b_ol);
-        let grow_body = vec![
-            jsast::if_(
-                jsast::binary(
-                    jsast::BinOp::Gt,
-                    nl.clone(),
-                    jsast::member(jsast::member(v.clone(), "buf"), "length"),
+
+        if let Some(k) = info.ta_kind {
+            let suffix = TA_SUFFIXES[k as usize];
+            let grow_body = vec![
+                jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        nl.clone(),
+                        jsast::member(jsast::member(v.clone(), "buf"), "length"),
+                    ),
+                    vec![jsast::expr_stmt(jsast::rt_call(
+                        format!("nv_reserve_{suffix}"),
+                        vec![
+                            v.clone(),
+                            ol.clone(),
+                            jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
+                            jsast::num(info.min_cap as f64),
+                            Expr::Bool(false),
+                            jsast::num(info.max_elems as f64),
+                        ],
+                    ))],
                 ),
-                vec![jsast::expr_stmt(jsast::rt_call(
-                    format!("nv_reserve_{suffix}"),
-                    vec![
-                        v.clone(),
-                        ol.clone(),
-                        jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
-                        jsast::num(min_cap as f64),
-                        Expr::Bool(false),
-                        jsast::num(max_elems as f64),
-                    ],
-                ))],
-            ),
-            jsast::expr_stmt(jsast::method_call(
-                jsast::member(v.clone(), "buf"),
-                "fill",
-                vec![val, ol.clone(), nl.clone()],
-            )),
-        ];
-        setup.push(jsast::if_(
-            jsast::binary(jsast::BinOp::Gt, nl.clone(), ol),
-            grow_body,
-        ));
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::member(v.clone(), "buf"),
+                    "fill",
+                    vec![val, ol.clone(), nl.clone()],
+                )),
+            ];
+            setup.push(jsast::if_(
+                jsast::binary(jsast::BinOp::Gt, nl.clone(), ol),
+                grow_body,
+            ));
+        } else if info.packed_arr {
+            // Packed-array `NativeVec` maintains `v.buf.length === v.len` on both grow and shrink.
+            let grow_body = vec![
+                jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        nl.clone(),
+                        jsast::num(info.max_elems as f64),
+                    ),
+                    vec![jsast::expr_stmt(jsast::rt_call(
+                        "js_abort",
+                        vec![jsast::string("capacity overflow")],
+                    ))],
+                ),
+                jsast::assign_stmt(
+                    jsast::member(jsast::member(v.clone(), "buf"), "length"),
+                    nl.clone(),
+                ),
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::member(v.clone(), "buf"),
+                    "fill",
+                    vec![val, ol.clone(), nl.clone()],
+                )),
+            ];
+            let shrink_body = vec![jsast::assign_stmt(
+                jsast::member(jsast::member(v.clone(), "buf"), "length"),
+                nl.clone(),
+            )];
+            setup.push(jsast::if_else(
+                jsast::binary(jsast::BinOp::Gt, nl.clone(), ol.clone()),
+                grow_body,
+                vec![jsast::if_(
+                    jsast::binary(jsast::BinOp::Lt, nl.clone(), ol),
+                    shrink_body,
+                )],
+            ));
+        } else {
+            let grow_body = vec![
+                jsast::if_(
+                    jsast::binary(
+                        jsast::BinOp::Gt,
+                        nl.clone(),
+                        jsast::member(jsast::member(v.clone(), "buf"), "length"),
+                    ),
+                    vec![jsast::expr_stmt(jsast::rt_call(
+                        "nv_reserve_arr",
+                        vec![
+                            v.clone(),
+                            ol.clone(),
+                            jsast::binary(jsast::BinOp::Sub, nl.clone(), ol.clone()),
+                            jsast::num(info.min_cap as f64),
+                            Expr::Bool(false),
+                            jsast::num(info.max_elems as f64),
+                        ],
+                    ))],
+                ),
+                jsast::expr_stmt(jsast::method_call(
+                    jsast::member(v.clone(), "buf"),
+                    "fill",
+                    vec![val, ol.clone(), nl.clone()],
+                )),
+            ];
+            setup.push(jsast::if_(
+                jsast::binary(jsast::BinOp::Gt, nl.clone(), ol),
+                grow_body,
+            ));
+        }
         setup.push(jsast::assign_stmt(jsast::member(v, "len"), nl));
         Ok(Some(Lowered::Done(setup)))
     }
@@ -1221,5 +1298,275 @@ impl JsCx<'_> {
             setup,
             ptr::fat_slice(buf, jsast::num(0), l),
         )))
+    }
+}
+
+#[cfg(test)]
+mod v6_2d_tests {
+    use super::*;
+    use crate::analysis::heap::HeapPlan;
+    use crate::lower::js::ProgramPlans;
+    use rcgjs_object::item::Linkage;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::origin::OriginId;
+    use rcgjs_object::jir::repr::{FuncBuilder, RTerm};
+    use rcgjs_object::jir::semantic::{AbiSignature, DefinitionId, InlineHint, ItemId, Signature};
+    use rcgjs_object::jir::summary::{Availability, ItemClass, ItemSummary, SemanticKey};
+    use rcgjs_object::jir::types::{
+        AllocatorIdentity, JsFacts, LayoutFacts, PointerForm, RepresentationCandidate,
+        TypeDescriptor, TypeMeta, TypeTable,
+    };
+    use rcgjs_object::object::{BlobRef, ItemKind};
+    use rcgjs_object::opts::Opts;
+
+    fn run_resize_lowering(
+        elem_kind: TypeKind,
+        is_indirect: bool,
+        packed_arr: bool,
+    ) -> Option<String> {
+        let mut interns = Interns::new();
+        let unit_ty = TypeId(1);
+        let elem_ty = TypeId(2);
+        let vec_ty = TypeId(3);
+        let mut_vec_ty = TypeId(4);
+        let usize_ty = TypeId(5);
+
+        let base_js = |id: TypeId| JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            unsized_tail: None,
+            peeled: id,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+
+        let table: &mut TypeTable = &mut interns.types;
+        table.insert(TypeDescriptor {
+            id: unit_ty,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                sized: true,
+                zst: true,
+                ..LayoutFacts::default()
+            },
+            js: base_js(unit_ty),
+            meta: TypeMeta::default(),
+        });
+        let mut elem_js = base_js(elem_ty);
+        elem_js.is_indirect = is_indirect;
+        elem_js.needs_clone = is_indirect;
+        table.insert(TypeDescriptor {
+            id: elem_ty,
+            name: None,
+            kind: elem_kind,
+            layout: LayoutFacts {
+                size: Some(1),
+                align: Some(1),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            js: elem_js,
+            meta: TypeMeta::default(),
+        });
+        let vec_meta = TypeMeta {
+            candidate: RepresentationCandidate::Vec,
+            allocator: AllocatorIdentity::Global,
+            ..TypeMeta::default()
+        };
+        let mut vec_js = base_js(vec_ty);
+        vec_js.is_indirect = true;
+        table.insert(TypeDescriptor {
+            id: vec_ty,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                form: NominalForm::Struct,
+                args: vec![elem_ty],
+                variants: Vec::new(),
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(24),
+                align: Some(8),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            js: vec_js,
+            meta: vec_meta,
+        });
+        let mut ref_js = base_js(mut_vec_ty);
+        ref_js.pointer_form = Some(PointerForm::Thin);
+        table.insert(TypeDescriptor {
+            id: mut_vec_ty,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: vec_ty,
+                mutable: true,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(8),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            js: ref_js,
+            meta: TypeMeta::default(),
+        });
+        let mut usize_js = base_js(usize_ty);
+        usize_js.int = Some(rcgjs_object::jir::types::IntFacts {
+            signed: false,
+            bits: 32,
+            repr: rcgjs_object::jir::types::IntRepr::Number,
+        });
+        table.insert(TypeDescriptor {
+            id: usize_ty,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            js: usize_js,
+            meta: TypeMeta::default(),
+        });
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 1,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![mut_vec_ty, usize_ty, elem_ty],
+                result: unit_ty,
+            },
+        );
+        let p_v = b.param(mut_vec_ty, OriginId(0));
+        let p_nl = b.param(usize_ty, OriginId(0));
+        let p_val = b.param(elem_ty, OriginId(0));
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+
+        let opts = Opts::default();
+        let plan = crate::lower::fuse::plan(&func, None, &interns.types, &interns, &opts);
+        let mut heap = HeapPlan {
+            native_vec_enabled: true,
+            ..HeapPlan::default()
+        };
+        if packed_arr {
+            heap.packed_arr_vec_types.insert(vec_ty);
+        }
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: "test".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let mut cx = JsCx::with_plans(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            ProgramPlans {
+                heap: Some(&heap),
+                ..ProgramPlans::default()
+            },
+        );
+        let lowered = cx
+            .lower_native_vec_resize(&[p_v, p_nl, p_val])
+            .expect("lowering must succeed")?;
+        let Lowered::Done(stmts) = lowered else {
+            panic!("expected Lowered::Done");
+        };
+        Some(jsast::stmt_to_string(&jsast::function(
+            "resize_test",
+            vec!["v".into(), "nl".into(), "val".into()],
+            stmts,
+        )))
+    }
+
+    #[test]
+    fn vec_resize_lowers_copy_primitives_to_bulk_fill_and_skips_indirect_structs() {
+        // 1. `Vec<bool>` capacity-Array -> `nv_reserve_arr` + `.buf.fill(val, ol, nl)`.
+        let js_bool_cap = run_resize_lowering(TypeKind::Bool, false, false)
+            .expect("Vec<bool> must lower to bulk fill");
+        assert!(
+            js_bool_cap.contains("nv_reserve_arr") && js_bool_cap.contains(".fill("),
+            "expected nv_reserve_arr + .fill for Vec<bool>:\n{js_bool_cap}"
+        );
+
+        // 2. `Vec<bool>` packed-Array -> `v.buf.length = nl` + `.fill(val, ol, nl)` + shrink truncate!
+        let js_bool_packed = run_resize_lowering(TypeKind::Bool, false, true)
+            .expect("packed Vec<bool> must lower to bulk fill");
+        assert!(
+            js_bool_packed.contains(".buf.length =") && js_bool_packed.contains(".fill("),
+            "expected packed length adjust + .fill for Vec<bool>:\n{js_bool_packed}"
+        );
+
+        // 3. `Vec<Struct>` (indirect) MUST NOT be intercepted (preserves clone/drop semantics).
+        let indirect = run_resize_lowering(
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 99,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: Vec::new(),
+                niche: None,
+            },
+            true,
+            false,
+        );
+        assert!(
+            indirect.is_none(),
+            "indirect Vec<Struct> must decline resize bulk fill"
+        );
     }
 }

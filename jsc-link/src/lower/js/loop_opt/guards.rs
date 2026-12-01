@@ -657,11 +657,524 @@ fn stmts_have_if(stmts: &[Stmt]) -> bool {
 }
 
 pub(in super::super) fn eliminate_dominated_guards(stmts: &mut Vec<Stmt>) {
-    if !stmts_have_if(stmts) || stmts_have_mutating_nested_fn(stmts) {
+    if stmts_have_mutating_nested_fn(stmts) {
+        return;
+    }
+    fold_fresh_array_const_reads(stmts);
+    if !stmts_have_if(stmts) {
         return;
     }
     let mut env = GuardEnv::default();
     elim_guards_in_block(stmts, &mut env);
+}
+
+/// Folds constant-index reads from non-escaping fresh array literals and their copy aliases
+/// (e.g. SHA-256's unrolled tail `aF = [h,p,q,A,i,r,s,B]; aD = aF; (_=0, aC=aD), Z=0; ... aB = aC[0]`)
+/// directly to the captured element expressions, then deletes the now-dead array allocation and
+/// alias assignments so downstream `u32_demote` sees direct register-to-TypedArray flows.
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-pass fresh array literal discovery, constant-index substitution, and dead-def pruning"
+)]
+fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
+    use rcgjs_object::jsast::VisitMut;
+
+    let mut has_array_lit = false;
+    let mut has_raw = false;
+    struct QuickCheck<'a> {
+        has_array_lit: &'a mut bool,
+        has_raw: &'a mut bool,
+    }
+    impl Visit for QuickCheck<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Array(items) if !items.is_empty() && items.len() <= 16 => {
+                    *self.has_array_lit = true;
+                    jsast::walk_expr(self, expr);
+                }
+                Expr::Raw(_) => *self.has_raw = true,
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    QuickCheck {
+        has_array_lit: &mut has_array_lit,
+        has_raw: &mut has_raw,
+    }
+    .visit_stmts(stmts);
+    if !has_array_lit || has_raw {
+        return;
+    }
+
+    // Collect top-level declared locals (never delete writes to params/globals).
+    let mut local_names: HashSet<String> = HashSet::new();
+    for s in stmts.iter() {
+        match s {
+            Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                local_names.insert(n.clone());
+            }
+            Stmt::Lets(decls) => {
+                for (n, _) in decls {
+                    local_names.insert(n.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Scan every use of every ident: an ident is `pure_array_local` only if it is in `local_names`,
+    // never captured/mutated as an array element (`arr[i] = ...`), never escapes bare (except on
+    // the RHS of `other = arr` where `other` is also a `pure_array_local`), and every index read
+    // `arr[k]` has a constant u32 index.
+    let mut def_counts: HashMap<String, usize> = HashMap::new();
+    let mut array_defs: HashMap<String, Vec<Expr>> = HashMap::new();
+    let mut alias_edges: HashMap<String, String> = HashMap::new();
+    let mut disqualified: HashSet<String> = HashSet::new();
+
+    fn is_pure_elem_expr(e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_) | Expr::Bool(_) | Expr::Null
+        )
+    }
+
+    struct UseScan<'a> {
+        local_names: &'a HashSet<String>,
+        def_counts: &'a mut HashMap<String, usize>,
+        array_defs: &'a mut HashMap<String, Vec<Expr>>,
+        alias_edges: &'a mut HashMap<String, String>,
+        disqualified: &'a mut HashSet<String>,
+    }
+    impl UseScan<'_> {
+        fn visit_binding(&mut self, dst: &str, rhs: &Expr) {
+            *self.def_counts.entry(dst.to_owned()).or_insert(0) += 1;
+            if let Expr::Array(items) = rhs {
+                if !items.is_empty()
+                    && items.len() <= 16
+                    && items.iter().all(is_pure_elem_expr)
+                    && self.local_names.contains(dst)
+                {
+                    self.array_defs.insert(dst.to_owned(), items.clone());
+                    for item in items {
+                        self.visit_expr(item);
+                    }
+                    return;
+                }
+            }
+            if let Expr::Ident(src) = rhs {
+                if self.local_names.contains(dst) && self.local_names.contains(src) && dst != src {
+                    self.alias_edges.insert(dst.to_owned(), src.clone());
+                    return;
+                }
+            }
+            self.disqualified.insert(dst.to_owned());
+            self.visit_expr(rhs);
+        }
+    }
+    impl Visit for UseScan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::FunctionDecl { .. } => {}
+                Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => self.visit_binding(n, rhs),
+                Stmt::Lets(decls) => {
+                    for (n, init) in decls {
+                        if let Some(rhs) = init {
+                            self.visit_binding(n, rhs);
+                        }
+                    }
+                }
+                Stmt::ExprStmt(e) => self.visit_discarded_expr(e),
+                _ => jsast::walk_stmt(self, stmt),
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Index(base, idx) => {
+                    if let Expr::Ident(arr) = base.as_ref() {
+                        if exact_u32(idx).is_none() {
+                            self.disqualified.insert(arr.clone());
+                        }
+                        self.visit_expr(idx);
+                        return;
+                    }
+                    jsast::walk_expr(self, expr);
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if let Expr::Ident(dst) = lhs.as_ref() {
+                        // Value of assignment is used: disqualify `dst`.
+                        self.disqualified.insert(dst.clone());
+                        *self.def_counts.entry(dst.clone()).or_insert(0) += 1;
+                    } else if let Expr::Index(base, _) = lhs.as_ref() {
+                        if let Expr::Ident(arr) = base.as_ref() {
+                            self.disqualified.insert(arr.clone());
+                        }
+                    }
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                }
+                Expr::Ident(id) => {
+                    self.disqualified.insert(id.clone());
+                }
+                _ => jsast::walk_expr(self, expr),
+            }
+        }
+    }
+    impl UseScan<'_> {
+        fn visit_discarded_expr(&mut self, expr: &Expr) {
+            match expr {
+                Expr::Seq(items) => {
+                    for item in items {
+                        self.visit_discarded_expr(item);
+                    }
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if let Expr::Ident(dst) = lhs.as_ref() {
+                        self.visit_binding(dst, rhs);
+                        return;
+                    }
+                    if let Expr::Index(base, idx) = lhs.as_ref() {
+                        if let Expr::Ident(arr) = base.as_ref() {
+                            self.disqualified.insert(arr.clone());
+                        }
+                        self.visit_expr(idx);
+                        self.visit_expr(rhs);
+                        return;
+                    }
+                    self.visit_expr(lhs);
+                    self.visit_expr(rhs);
+                }
+                other => self.visit_expr(other),
+            }
+        }
+    }
+    UseScan {
+        local_names: &local_names,
+        def_counts: &mut def_counts,
+        array_defs: &mut array_defs,
+        alias_edges: &mut alias_edges,
+        disqualified: &mut disqualified,
+    }
+    .visit_stmts(stmts);
+
+    // Every candidate array or alias must be assigned at most once and never disqualified.
+    for (id, count) in &def_counts {
+        if *count > 1 {
+            disqualified.insert(id.clone());
+        }
+    }
+    // Propagate disqualification backwards across alias chains: if `dst = src` and `dst` is
+    // disqualified (or escapes), `src` is disqualified too; if `src` is not a valid array chain,
+    // `dst` is disqualified.
+    loop {
+        let mut changed = false;
+        for (dst, src) in &alias_edges {
+            if disqualified.contains(dst) && disqualified.insert(src.clone()) {
+                changed = true;
+            }
+            if disqualified.contains(src) && disqualified.insert(dst.clone()) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Resolve each surviving alias to its root array literal.
+    let mut resolved_root: HashMap<String, String> = HashMap::new();
+    for root in array_defs.keys() {
+        if !disqualified.contains(root) {
+            resolved_root.insert(root.clone(), root.clone());
+        }
+    }
+    loop {
+        let mut grew = false;
+        for (dst, src) in &alias_edges {
+            if disqualified.contains(dst) || resolved_root.contains_key(dst) {
+                continue;
+            }
+            if let Some(root) = resolved_root.get(src).cloned() {
+                resolved_root.insert(dst.clone(), root);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    if resolved_root.is_empty() {
+        return;
+    }
+
+    // Straight-line per-block substitution: track active `root -> elems` while none of the
+    // captured element idents have been mutated, replacing `alias[k]` -> `elems[k]`.
+    let mut folded_roots: HashSet<String> = HashSet::new();
+    let mut failed_roots: HashSet<String> = HashSet::new();
+
+    struct SubBlock<'a> {
+        array_defs: &'a HashMap<String, Vec<Expr>>,
+        resolved_root: &'a HashMap<String, String>,
+        folded_roots: &'a mut HashSet<String>,
+        failed_roots: &'a mut HashSet<String>,
+    }
+    impl SubBlock<'_> {
+        fn process_stmts(
+            &mut self,
+            stmts: &mut [Stmt],
+            active: &mut HashMap<String, Vec<Expr>>,
+        ) {
+            for stmt in stmts.iter_mut() {
+                match stmt {
+                    Stmt::FunctionDecl { .. } => {}
+                    Stmt::ExprStmt(expr) => self.process_stmt_expr(expr, active),
+                    Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
+                        self.rewrite_expr(rhs, active);
+                        self.invalidate_written(n, active);
+                        if let Some(elems) = self.array_defs.get(n) {
+                            if self.resolved_root.get(n).is_some_and(|r| r == n) {
+                                active.insert(n.clone(), elems.clone());
+                            }
+                        }
+                    }
+                    Stmt::If(c, then_b, else_b) => {
+                        self.rewrite_expr(c, active);
+                        let mut w = HashSet::new();
+                        collect_written_idents_expr(c, &mut w);
+                        for id in &w {
+                            self.invalidate_written(id, active);
+                        }
+                        let mut t_act = active.clone();
+                        self.process_stmts(then_b, &mut t_act);
+                        collect_written_idents_stmts_with(
+                            then_b,
+                            &mut w,
+                            WriteScanMode::NON_DIVERGING,
+                        );
+                        if let Some(eb) = else_b {
+                            let mut e_act = active.clone();
+                            self.process_stmts(eb, &mut e_act);
+                            collect_written_idents_stmts_with(
+                                eb,
+                                &mut w,
+                                WriteScanMode::NON_DIVERGING,
+                            );
+                        }
+                        for id in w {
+                            self.invalidate_written(&id, active);
+                        }
+                    }
+                    Stmt::Block(b) => self.process_stmts(b, active),
+                    Stmt::Labeled(_, inner) => {
+                        self.process_stmts(std::slice::from_mut(inner.as_mut()), active);
+                    }
+                    other => {
+                        let mut w = HashSet::new();
+                        collect_written_idents_stmts_with(
+                            std::slice::from_ref(other),
+                            &mut w,
+                            WriteScanMode::ALL,
+                        );
+                        // Conservatively invalidate any active array whose elements are written
+                        // inside loops/switches/try blocks before rewriting inside them.
+                        for id in &w {
+                            self.invalidate_written(id, active);
+                        }
+                        struct FallBackRewriter<'a, 'b> {
+                            sub: &'a mut SubBlock<'b>,
+                            active: &'a HashMap<String, Vec<Expr>>,
+                        }
+                        impl VisitMut for FallBackRewriter<'_, '_> {
+                            fn visit_stmt_mut(&mut self, s: &mut Stmt) {
+                                if !matches!(s, Stmt::FunctionDecl { .. }) {
+                                    jsast::walk_stmt_mut(self, s);
+                                }
+                            }
+                            fn visit_expr_mut(&mut self, e: &mut Expr) {
+                                self.sub.rewrite_expr(e, self.active);
+                            }
+                        }
+                        FallBackRewriter {
+                            sub: self,
+                            active,
+                        }
+                        .visit_stmt_mut(other);
+                    }
+                }
+            }
+        }
+
+        fn process_stmt_expr(&mut self, expr: &mut Expr, active: &mut HashMap<String, Vec<Expr>>) {
+            match expr {
+                Expr::Seq(items) => {
+                    for item in items {
+                        self.process_stmt_expr(item, active);
+                    }
+                }
+                Expr::Assign(lhs, rhs) => {
+                    if let Expr::Ident(dst) = lhs.as_ref() {
+                        if let Some(elems) = self.array_defs.get(dst) {
+                            if self.resolved_root.get(dst).is_some_and(|r| r == dst) {
+                                self.rewrite_expr(rhs, active);
+                                active.insert(dst.clone(), elems.clone());
+                                return;
+                            }
+                        }
+                        if self.resolved_root.contains_key(dst) {
+                            // Pure alias assignment `aD = aF`: leave untouched until dead-def pruning.
+                            return;
+                        }
+                    }
+                    self.rewrite_expr(rhs, active);
+                    let mut w = HashSet::new();
+                    collect_written_idents_expr(rhs, &mut w);
+                    if let Expr::Ident(dst) = lhs.as_ref() {
+                        w.insert(dst.clone());
+                    } else {
+                        self.rewrite_expr(lhs, active);
+                        collect_written_idents_expr(lhs, &mut w);
+                    }
+                    for id in w {
+                        self.invalidate_written(&id, active);
+                    }
+                }
+                other => {
+                    self.rewrite_expr(other, active);
+                    let mut w = HashSet::new();
+                    collect_written_idents_expr(other, &mut w);
+                    for id in w {
+                        self.invalidate_written(&id, active);
+                    }
+                }
+            }
+        }
+
+        fn invalidate_written(&self, id: &str, active: &mut HashMap<String, Vec<Expr>>) {
+            active.retain(|_, elems| !elems.iter().any(|e| expr_reads_ident(e, id)));
+        }
+
+        fn rewrite_expr(&mut self, expr: &mut Expr, active: &HashMap<String, Vec<Expr>>) {
+            match expr {
+                Expr::Arrow(..) => {}
+                Expr::Index(base, idx) => {
+                    self.rewrite_expr(idx, active);
+                    if let Expr::Ident(arr) = base.as_ref() {
+                        if let Some(root) = self.resolved_root.get(arr) {
+                            if let Some(k) = exact_u32(idx).map(|u| u as usize) {
+                                if let Some(elems) = active.get(root) {
+                                    if let Some(elem) = elems.get(k) {
+                                        *expr = elem.clone();
+                                        self.folded_roots.insert(root.clone());
+                                        return;
+                                    }
+                                }
+                            }
+                            self.failed_roots.insert(root.clone());
+                            return;
+                        }
+                    }
+                    self.rewrite_expr(base, active);
+                }
+                _ => {
+                    struct Walk<'a, 'b> {
+                        sub: &'a mut SubBlock<'b>,
+                        active: &'a HashMap<String, Vec<Expr>>,
+                    }
+                    impl VisitMut for Walk<'_, '_> {
+                        fn visit_expr_mut(&mut self, e: &mut Expr) {
+                            self.sub.rewrite_expr(e, self.active);
+                        }
+                    }
+                    jsast::walk_expr_mut(
+                        &mut Walk {
+                            sub: self,
+                            active,
+                        },
+                        expr,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut active = HashMap::new();
+    SubBlock {
+        array_defs: &array_defs,
+        resolved_root: &resolved_root,
+        folded_roots: &mut folded_roots,
+        failed_roots: &mut failed_roots,
+    }
+    .process_stmts(stmts, &mut active);
+
+    let dead_vars: HashSet<String> = resolved_root
+        .iter()
+        .filter(|(_, root)| folded_roots.contains(*root) && !failed_roots.contains(*root))
+        .map(|(var, _)| var.clone())
+        .collect();
+    if dead_vars.is_empty() {
+        return;
+    }
+
+    // Delete now-dead array literal definitions and pure alias assignments (`aF = [...]`, `aD = aF`,
+    // `aC = aD` inside `Seq` expressions).
+    fn prune_dead_expr(expr: &mut Expr, dead: &HashSet<String>) -> bool {
+        match expr {
+            Expr::Assign(lhs, _) => matches!(lhs.as_ref(), Expr::Ident(id) if dead.contains(id)),
+            Expr::Seq(items) => {
+                items.retain_mut(|item| !prune_dead_expr(item, dead));
+                if items.is_empty() {
+                    true
+                } else if items.len() == 1 {
+                    *expr = items.remove(0);
+                    false
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn prune_dead_stmts(stmts: &mut Vec<Stmt>, dead: &HashSet<String>) {
+        stmts.retain_mut(|stmt| match stmt {
+            Stmt::ExprStmt(e) => !prune_dead_expr(e, dead),
+            Stmt::Let(n, Some(_)) | Stmt::Const(n, _) if dead.contains(n) => false,
+            Stmt::If(_, a, b) => {
+                prune_dead_stmts(a, dead);
+                if let Some(eb) = b {
+                    prune_dead_stmts(eb, dead);
+                }
+                true
+            }
+            Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                prune_dead_stmts(b, dead);
+                true
+            }
+            Stmt::Labeled(_, inner) => {
+                match inner.as_mut() {
+                    Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                        prune_dead_stmts(b, dead);
+                    }
+                    _ => {}
+                }
+                true
+            }
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    prune_dead_stmts(&mut c.body, dead);
+                }
+                true
+            }
+            _ => true,
+        });
+    }
+    prune_dead_stmts(stmts, &dead_vars);
 }
 
 fn apply_guard_expr_step(expr: &Expr, env: &mut GuardEnv) {
@@ -2519,5 +3032,79 @@ impl CheckStripper<'_> {
             }
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod v6_2d_tests {
+    use super::*;
+
+    #[test]
+    fn fold_fresh_array_const_reads_eliminates_sha256_tail_array() {
+        let mut body = vec![
+            jsast::lets(vec![
+                ("aF".into(), None),
+                ("aD".into(), None),
+                ("aC".into(), None),
+                ("aB".into(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::id("aF"),
+                jsast::array(vec![jsast::id("h"), jsast::id("p"), jsast::id("q")]),
+            ),
+            jsast::assign_stmt(jsast::id("aD"), jsast::id("aF")),
+            Stmt::ExprStmt(Expr::Seq(vec![
+                jsast::assign(jsast::id("aC"), jsast::id("aD")),
+                jsast::assign(jsast::id("z"), jsast::num(0.0)),
+            ])),
+            jsast::assign_stmt(
+                jsast::id("aB"),
+                Expr::Index(Box::new(jsast::id("aC")), Box::new(jsast::num(0.0))),
+            ),
+            jsast::assign_stmt(
+                Expr::Index(Box::new(jsast::id("a")), Box::new(jsast::num(0.0))),
+                jsast::id("aB"),
+            ),
+            jsast::assign_stmt(
+                jsast::id("aB"),
+                Expr::Index(Box::new(jsast::id("aC")), Box::new(jsast::num(2.0))),
+            ),
+            jsast::assign_stmt(
+                Expr::Index(Box::new(jsast::id("a")), Box::new(jsast::num(2.0))),
+                jsast::id("aB"),
+            ),
+        ];
+
+        eliminate_dominated_guards(&mut body);
+        let js = jsast::stmt_to_string(&jsast::function(
+            "f",
+            vec!["a".into(), "h".into(), "p".into(), "q".into()],
+            body,
+        ));
+        assert!(
+            !js.contains("[h, p, q]") && !js.contains("aC["),
+            "expected fresh array literal and alias reads to fold away:\n{js}"
+        );
+        assert!(
+            js.contains("aB = h;") && js.contains("aB = q;"),
+            "expected direct element reads `h` and `q`:\n{js}"
+        );
+
+        // Negative: mutating `h` before reading `aC[0]` must NOT substitute the mutated `h`.
+        let mut mutated = vec![
+            jsast::lets(vec![("aF".into(), None), ("aB".into(), None)]),
+            jsast::assign_stmt(jsast::id("aF"), jsast::array(vec![jsast::id("h")])),
+            jsast::assign_stmt(jsast::id("h"), jsast::num(99.0)),
+            jsast::assign_stmt(
+                jsast::id("aB"),
+                Expr::Index(Box::new(jsast::id("aF")), Box::new(jsast::num(0.0))),
+            ),
+        ];
+        eliminate_dominated_guards(&mut mutated);
+        let js_mut = jsast::stmt_to_string(&jsast::function("g", vec!["h".into()], mutated));
+        assert!(
+            js_mut.contains("aF[0]"),
+            "mutated captured element must keep array load:\n{js_mut}"
+        );
     }
 }
