@@ -1648,3 +1648,991 @@ fn dominated_guard_eliminates_cast_wrapped_and_seq_checks_and_respects_reassignm
         "reassigning `c` must invalidate dominated check: {nc_out}"
     );
 }
+
+#[test]
+fn u32_demote_follows_copy_aliases_and_typed_array_stores_without_demoting_indices() {
+    let ushr0 = |e: Expr| Expr::Binary(BinOp::UShr, Box::new(e), Box::new(Expr::Num(0.0)));
+    let add = |l: Expr, r: Expr| Expr::Binary(BinOp::Add, Box::new(l), Box::new(r));
+    let xor = |l: Expr, r: Expr| Expr::Binary(BinOp::BitXor, Box::new(l), Box::new(r));
+
+    // Positive 1: `noble-hashes/sha256` copy-alias chain `aH = [h, p]; aF = aH; aE = aF;`.
+    let mut alias_chain = Stmt::FunctionDecl {
+        name: "sha256_copy_alias".to_owned(),
+        params: vec!["x".to_owned(), "y".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("h".to_owned(), None),
+                ("p".to_owned(), None),
+                ("aH".to_owned(), None),
+                ("aF".to_owned(), None),
+                ("aE".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("h"), ushr0(add(jsast::id("x"), jsast::id("y")))),
+            jsast::assign_stmt(jsast::id("p"), ushr0(add(jsast::id("h"), Expr::Num(7.0)))),
+            jsast::assign_stmt(
+                jsast::id("aH"),
+                jsast::array(vec![jsast::id("h"), jsast::id("p")]),
+            ),
+            jsast::assign_stmt(jsast::id("aF"), jsast::id("aH")),
+            jsast::assign_stmt(jsast::id("aE"), jsast::id("aF")),
+            Stmt::Return(Some(ushr0(xor(
+                jsast::index(jsast::id("aE"), Expr::Num(0.0)),
+                jsast::index(jsast::id("aE"), Expr::Num(1.0)),
+            )))),
+        ],
+    };
+    run_speed_post_opts(&mut alias_chain);
+    let sa = jsast::stmt_to_string(&alias_chain);
+    assert!(
+        sa.contains("h = x + y | 0;") && sa.contains("p = h + 7 | 0;"),
+        "copy-alias chain `aH -> aF -> aE` must demote bit32 locals: {sa}"
+    );
+
+    // Positive 2: `noble-hashes/sha3_256` `Uint32Array` & `Int32Array` store sinks.
+    let mut ta_store = Stmt::FunctionDecl {
+        name: "sha3_ta_store".to_owned(),
+        params: vec!["x".to_owned(), "y".to_owned(), "i".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("u".to_owned(), None),
+                ("s".to_owned(), None),
+                ("v".to_owned(), None),
+                ("m".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::id("u"),
+                jsast::new(jsast::id("Uint32Array"), vec![Expr::Num(25.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("s"),
+                jsast::new(jsast::id("Int32Array"), vec![Expr::Num(25.0)]),
+            ),
+            jsast::assign_stmt(jsast::id("v"), ushr0(add(jsast::id("x"), jsast::id("y")))),
+            // `m` is used as an `Int32Array` index -> MUST KEEP `>>> 0` (V8 negative ablation!).
+            jsast::assign_stmt(jsast::id("m"), ushr0(add(jsast::id("i"), Expr::Num(1.0)))),
+            jsast::assign_stmt(
+                jsast::index(jsast::id("u"), jsast::id("m")),
+                ushr0(add(jsast::id("v"), Expr::Num(3.0))),
+            ),
+            jsast::assign_stmt(
+                jsast::index(jsast::id("s"), jsast::id("m")),
+                ushr0(xor(jsast::id("v"), Expr::Num(9.0))),
+            ),
+            Stmt::Return(Some(jsast::id("u"))),
+        ],
+    };
+    run_speed_post_opts(&mut ta_store);
+    let st = jsast::stmt_to_string(&ta_store);
+    assert!(
+        st.contains("v = x + y | 0;")
+            && st.contains("u[m] = v + 3 | 0;")
+            && st.contains("s[m] = v ^ 9;")
+            && st.contains("m = i + 1 >>> 0;"),
+        "TypedArray stores must demote RHS while NEVER demoting array index `m`: {st}"
+    );
+
+    // Negative: `Float64Array`, `Uint8ClampedArray`, and unknown parameter array stores must keep `>>> 0`.
+    let mut neg_stores = Stmt::FunctionDecl {
+        name: "neg_stores".to_owned(),
+        params: vec!["x".to_owned(), "y".to_owned(), "ext".to_owned()],
+        body: vec![
+            jsast::lets(vec![("f".to_owned(), None), ("cl".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("f"),
+                jsast::new(jsast::id("Float64Array"), vec![Expr::Num(4.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("cl"),
+                jsast::new(jsast::id("Uint8ClampedArray"), vec![Expr::Num(4.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::index(jsast::id("f"), Expr::Num(0.0)),
+                ushr0(add(jsast::id("x"), jsast::id("y"))),
+            ),
+            jsast::assign_stmt(
+                jsast::index(jsast::id("cl"), Expr::Num(0.0)),
+                ushr0(add(jsast::id("x"), jsast::id("y"))),
+            ),
+            jsast::assign_stmt(
+                jsast::index(jsast::id("ext"), Expr::Num(0.0)),
+                ushr0(add(jsast::id("x"), jsast::id("y"))),
+            ),
+            Stmt::Return(Some(jsast::id("f"))),
+        ],
+    };
+    run_speed_post_opts(&mut neg_stores);
+    let sn = jsast::stmt_to_string(&neg_stores);
+    assert_eq!(
+        sn.matches("x + y >>> 0").count(),
+        3,
+        "Float64Array, Uint8ClampedArray, and unknown param stores must preserve >>> 0: {sn}"
+    );
+}
+
+#[test]
+fn unrolls_24_iter_const_table_loop_and_skips_non_table_or_large_24_iter_loops() {
+    let table_24: Vec<Expr> = (0..24)
+        .map(|k| Expr::Num(f64::from((k * 7 + 1) % 25)))
+        .collect();
+    let rot_24: Vec<Expr> = (0..24)
+        .map(|k| Expr::Num(f64::from((k + 1) % 31)))
+        .collect();
+
+    // Positive: 24-iteration rho/pi constant-table loop with 3 body statements -> unrolls!
+    let mut sha3_loop = Stmt::FunctionDecl {
+        name: "sha3_rho_pi".to_owned(),
+        params: vec!["st".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i".to_owned(), None),
+                ("t".to_owned(), None),
+                ("idx".to_owned(), None),
+                ("tbl".to_owned(), None),
+                ("rot".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("tbl"), jsast::array(table_24.clone())),
+            jsast::assign_stmt(jsast::id("rot"), jsast::array(rot_24)),
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::index(jsast::id("st"), Expr::Num(1.0)),
+            ),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), Expr::Num(24.0)),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("idx"),
+                        jsast::index(jsast::id("tbl"), jsast::id("i")),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("t"),
+                        jsast::binary(
+                            BinOp::BitXor,
+                            jsast::id("t"),
+                            jsast::index(jsast::id("rot"), jsast::id("i")),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::index(jsast::id("st"), jsast::id("idx")),
+                        jsast::id("t"),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("i"),
+                        jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("t"))),
+        ],
+    };
+    run_speed_post_opts(&mut sha3_loop);
+    let s_pos = jsast::stmt_to_string(&sha3_loop);
+    assert!(
+        !s_pos.contains("while (") && s_pos.contains("i = 24;"),
+        "24-iter tiny constant-table loop must unroll completely: {s_pos}"
+    );
+
+    // Negative 1: 24-iter loop WITHOUT a constant table index must NOT unroll.
+    let mut no_table = Stmt::FunctionDecl {
+        name: "no_table_24".to_owned(),
+        params: vec!["st".to_owned()],
+        body: vec![
+            jsast::lets(vec![("i".to_owned(), None), ("acc".to_owned(), None)]),
+            jsast::assign_stmt(jsast::id("acc"), Expr::Num(0.0)),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), Expr::Num(24.0)),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("acc"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::id("acc"),
+                            jsast::index(jsast::id("st"), jsast::id("i")),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("i"),
+                        jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("acc"))),
+        ],
+    };
+    run_speed_post_opts(&mut no_table);
+    let s_nt = jsast::stmt_to_string(&no_table);
+    assert!(
+        s_nt.contains("while ("),
+        "24-iter loop without constant table must NOT unroll: {s_nt}"
+    );
+
+    // Negative 2: 24-iter constant-table loop with > 6 non-guard statements must NOT unroll.
+    let mut too_big = Stmt::FunctionDecl {
+        name: "too_big_24".to_owned(),
+        params: vec!["st".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i".to_owned(), None),
+                ("a".to_owned(), None),
+                ("tbl".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("tbl"), jsast::array(table_24)),
+            jsast::assign_stmt(jsast::id("a"), Expr::Num(0.0)),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), Expr::Num(24.0)),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::id("a"),
+                            jsast::index(jsast::id("tbl"), jsast::id("i")),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        jsast::binary(BinOp::BitXor, jsast::id("a"), Expr::Num(1.0)),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        jsast::binary(BinOp::BitXor, jsast::id("a"), Expr::Num(2.0)),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        jsast::binary(BinOp::BitXor, jsast::id("a"), Expr::Num(3.0)),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        jsast::binary(BinOp::BitXor, jsast::id("a"), Expr::Num(4.0)),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        jsast::binary(BinOp::BitXor, jsast::id("a"), Expr::Num(5.0)),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        jsast::binary(BinOp::BitXor, jsast::id("a"), Expr::Num(6.0)),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("i"),
+                        jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("a"))),
+        ],
+    };
+    run_speed_post_opts(&mut too_big);
+    let s_tb = jsast::stmt_to_string(&too_big);
+    assert!(
+        s_tb.contains("while ("),
+        "24-iter loop with > 6 statements must NOT unroll: {s_tb}"
+    );
+}
+
+#[test]
+fn rewrites_memchr_byte_string_and_uint8array_loops_to_index_of_and_rejects_unsafe() {
+    let step_i = |op: BinOp| {
+        jsast::assign_stmt(
+            jsast::id("i"),
+            jsast::binary(
+                op,
+                jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                Expr::Num(0.0),
+            ),
+        )
+    };
+
+    // Positive 1: byte-string `while (i < n) { if (s.charCodeAt(i) === 10) break; i = i + 1 | 0; }`
+    let mut bstr_nl = Stmt::FunctionDecl {
+        name: "scan_nl".to_owned(),
+        params: vec!["s".to_owned(), "n".to_owned()],
+        body: vec![
+            jsast::lets(vec![("i".to_owned(), None)]),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                vec![
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::method_call(jsast::id("s"), "charCodeAt", vec![jsast::id("i")]),
+                            Expr::Num(10.0),
+                        ),
+                        vec![Stmt::Break(None)],
+                        None,
+                    ),
+                    step_i(BinOp::BitOr),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("i"))),
+        ],
+    };
+    run_speed_post_opts(&mut bstr_nl);
+    let s1 = jsast::stmt_to_string(&bstr_nl);
+    assert!(
+        s1.contains("s.indexOf(\"\\n\", i)")
+            && s1.contains("if (i < n)")
+            && !s1.contains("while ("),
+        "expected byte-string newline scan to rewrite to indexOf: {s1}"
+    );
+
+    // Positive 2: non-ASCII Latin-1 byte (0x80 = 128) in `for (;;)` with hit/miss arms + outer loop.
+    let mut nested_latin1 = Stmt::FunctionDecl {
+        name: "scan_latin1_lines".to_owned(),
+        params: vec!["s".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i".to_owned(), None),
+                ("n".to_owned(), None),
+                ("cnt".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("n"), jsast::member(jsast::id("s"), "length")),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            jsast::assign_stmt(jsast::id("cnt"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                vec![
+                    Stmt::LoopForever(
+                        None,
+                        vec![Stmt::If(
+                            jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                            vec![
+                                Stmt::If(
+                                    jsast::binary(
+                                        BinOp::StrictEq,
+                                        jsast::method_call(
+                                            jsast::id("s"),
+                                            "charCodeAt",
+                                            vec![jsast::id("i")],
+                                        ),
+                                        Expr::Num(128.0),
+                                    ),
+                                    vec![
+                                        jsast::assign_stmt(
+                                            jsast::id("cnt"),
+                                            jsast::binary(
+                                                BinOp::Add,
+                                                jsast::id("cnt"),
+                                                Expr::Num(1.0),
+                                            ),
+                                        ),
+                                        Stmt::Break(None),
+                                    ],
+                                    None,
+                                ),
+                                step_i(BinOp::UShr),
+                            ],
+                            Some(vec![Stmt::Break(None)]),
+                        )],
+                    ),
+                    step_i(BinOp::UShr),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("cnt"))),
+        ],
+    };
+    run_speed_post_opts(&mut nested_latin1);
+    let s2 = jsast::stmt_to_string(&nested_latin1);
+    assert!(
+        s2.contains("s.indexOf(") && !s2.contains("for (;;)"),
+        "expected nested Latin-1 0x80 memchr loop to rewrite to indexOf: {s2}"
+    );
+
+    // Positive 3: proven `Uint8Array` scan (`buf[i] === 10`) -> `buf.indexOf(10, i)`.
+    let mut u8_arr_scan = Stmt::FunctionDecl {
+        name: "scan_u8_arr".to_owned(),
+        params: vec!["n".to_owned()],
+        body: vec![
+            jsast::lets(vec![("buf".to_owned(), None), ("i".to_owned(), None)]),
+            jsast::assign_stmt(
+                jsast::id("buf"),
+                jsast::new(jsast::id("Uint8Array"), vec![jsast::id("n")]),
+            ),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                vec![
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::index(jsast::id("buf"), jsast::id("i")),
+                            Expr::Num(10.0),
+                        ),
+                        vec![Stmt::Break(None)],
+                        None,
+                    ),
+                    step_i(BinOp::UShr),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("i"))),
+        ],
+    };
+    run_speed_post_opts(&mut u8_arr_scan);
+    let s3 = jsast::stmt_to_string(&u8_arr_scan);
+    assert!(
+        s3.contains("buf.indexOf(10, i)") && !s3.contains("while ("),
+        "expected proven Uint8Array scan to rewrite to buf.indexOf(10, i): {s3}"
+    );
+
+    // Negative 1: unknown parameter `buf` (could be plain Array / Proxy) must NOT use `indexOf`.
+    let mut unknown_buf = Stmt::FunctionDecl {
+        name: "scan_unknown_buf".to_owned(),
+        params: vec!["buf".to_owned(), "n".to_owned()],
+        body: vec![
+            jsast::lets(vec![("i".to_owned(), None)]),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                vec![
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::index(jsast::id("buf"), jsast::id("i")),
+                            Expr::Num(10.0),
+                        ),
+                        vec![Stmt::Break(None)],
+                        None,
+                    ),
+                    step_i(BinOp::UShr),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("i"))),
+        ],
+    };
+    run_speed_post_opts(&mut unknown_buf);
+    let sn1 = jsast::stmt_to_string(&unknown_buf);
+    assert!(
+        !sn1.contains(".indexOf(") && sn1.contains("while ("),
+        "unknown parameter buf must NOT rewrite to indexOf: {sn1}"
+    );
+
+    // Negative 2: unproven parameter `i` (could be negative or fractional) must NOT rewrite.
+    let mut neg_iv = Stmt::FunctionDecl {
+        name: "scan_unproven_i".to_owned(),
+        params: vec!["s".to_owned(), "i".to_owned(), "n".to_owned()],
+        body: vec![
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                vec![
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::method_call(jsast::id("s"), "charCodeAt", vec![jsast::id("i")]),
+                            Expr::Num(10.0),
+                        ),
+                        vec![Stmt::Break(None)],
+                        None,
+                    ),
+                    step_i(BinOp::BitOr),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("i"))),
+        ],
+    };
+    run_speed_post_opts(&mut neg_iv);
+    let sn2 = jsast::stmt_to_string(&neg_iv);
+    assert!(
+        !sn2.contains(".indexOf(") && sn2.contains("while ("),
+        "unproven/possibly-negative iv must NOT rewrite to indexOf: {sn2}"
+    );
+}
+
+#[test]
+fn rewrites_dead_vec_self_slice_clone_to_copy_within_and_guards_aliases_and_bounds() {
+    let make_body = |with_guard: bool, ta_helper: &str, read_old_alias: bool| {
+        let mut body = vec![
+            jsast::lets(vec![
+                ("h".to_owned(), None),
+                ("n".to_owned(), None),
+                ("D".to_owned(), None),
+                ("old_b".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::id("h"),
+                jsast::binary(BinOp::UShr, jsast::id("raw_h"), Expr::Num(0.0)),
+            ),
+        ];
+        if read_old_alias {
+            body.push(jsast::assign_stmt(
+                jsast::id("old_b"),
+                jsast::member(jsast::id("e"), "buf"),
+            ));
+        }
+        if with_guard {
+            body.push(Stmt::If(
+                jsast::binary(
+                    BinOp::Gt,
+                    jsast::id("h"),
+                    jsast::member(jsast::id("e"), "len"),
+                ),
+                vec![Stmt::Throw(Expr::Call(
+                    Box::new(jsast::id("core$panicking$panic_bounds_check$h1")),
+                    vec![jsast::id("h"), jsast::member(jsast::id("e"), "len")],
+                ))],
+                None,
+            ));
+        }
+        body.extend([
+            jsast::assign_stmt(
+                jsast::id("n"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(jsast::id("e"), "len"),
+                        jsast::id("h"),
+                    ),
+                    Expr::Num(0.0),
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::id("D"),
+                jsast::rt_call(ta_helper, vec![jsast::id("n"), Expr::Num(2147483647.0)]),
+            ),
+            Stmt::If(
+                jsast::binary(BinOp::Gt, jsast::id("n"), Expr::Num(0.0)),
+                vec![
+                    Stmt::Const("db".to_owned(), jsast::member(jsast::id("D"), "buf")),
+                    Stmt::Const("sb".to_owned(), jsast::member(jsast::id("e"), "buf")),
+                    Stmt::If(
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(
+                                BinOp::And,
+                                jsast::method_call(
+                                    jsast::id("ArrayBuffer"),
+                                    "isView",
+                                    vec![jsast::id("db")],
+                                ),
+                                jsast::method_call(
+                                    jsast::id("ArrayBuffer"),
+                                    "isView",
+                                    vec![jsast::id("sb")],
+                                ),
+                            ),
+                            jsast::binary(
+                                BinOp::StrictEq,
+                                jsast::member(jsast::id("db"), "constructor"),
+                                jsast::member(jsast::id("sb"), "constructor"),
+                            ),
+                        ),
+                        vec![Stmt::ExprStmt(jsast::method_call(
+                            jsast::id("db"),
+                            "set",
+                            vec![
+                                jsast::method_call(
+                                    jsast::id("sb"),
+                                    "subarray",
+                                    vec![
+                                        jsast::id("h"),
+                                        jsast::binary(BinOp::Add, jsast::id("h"), jsast::id("n")),
+                                    ],
+                                ),
+                                Expr::Num(0.0),
+                            ],
+                        ))],
+                        Some(vec![Stmt::ExprStmt(jsast::rt_call(
+                            "copy_nonoverlapping",
+                            vec![
+                                jsast::object_of(vec![
+                                    (rcgjs_object::ptr::BUF, jsast::id("db")),
+                                    (rcgjs_object::ptr::OFF, Expr::Num(0.0)),
+                                ]),
+                                jsast::object_of(vec![
+                                    (rcgjs_object::ptr::BUF, jsast::id("sb")),
+                                    (rcgjs_object::ptr::OFF, jsast::id("h")),
+                                ]),
+                                jsast::id("n"),
+                            ],
+                        ))]),
+                    ),
+                ],
+                None,
+            ),
+            jsast::assign_stmt(jsast::member(jsast::id("D"), "len"), jsast::id("n")),
+            jsast::assign_stmt(
+                jsast::member(jsast::id("e"), "buf"),
+                jsast::member(jsast::id("D"), "buf"),
+            ),
+            jsast::assign_stmt(
+                jsast::member(jsast::id("e"), "len"),
+                jsast::member(jsast::id("D"), "len"),
+            ),
+        ]);
+        if read_old_alias {
+            body.push(Stmt::Return(Some(jsast::index(
+                jsast::id("old_b"),
+                Expr::Num(0.0),
+            ))));
+        } else {
+            body.push(Stmt::Return(Some(jsast::member(jsast::id("e"), "len"))));
+        }
+        Stmt::FunctionDecl {
+            name: "big_normalize".to_owned(),
+            params: vec!["e".to_owned(), "raw_h".to_owned()],
+            body,
+        }
+    };
+
+    // Positive: guarded `nv_with_cap_u8` self-slice clone -> `e.buf.copyWithin(0, h, e.len); e.len = n;`.
+    let mut pos = make_body(true, "nv_with_cap_u8", false);
+    run_speed_post_opts(&mut pos);
+    let sp = jsast::stmt_to_string(&pos);
+    assert!(
+        sp.contains("e.buf.copyWithin(0, h, e.len);")
+            && sp.contains("e.len = n;")
+            && !sp.contains("nv_with_cap_u8"),
+        "expected dead self-slice clone rewritten to copyWithin: {sp}"
+    );
+
+    // Negative 1: missing `h <= e.len` guard must NOT rewrite.
+    let mut no_guard = make_body(false, "nv_with_cap_u8", false);
+    run_speed_post_opts(&mut no_guard);
+    let sng = jsast::stmt_to_string(&no_guard);
+    assert!(
+        !sng.contains("copyWithin") && sng.contains("nv_with_cap_u8"),
+        "unguarded self-slice clone must NOT rewrite to copyWithin: {sng}"
+    );
+
+    // Negative 2: live alias `old_b = e.buf` read afterward must NOT mutate in place.
+    let mut live_alias = make_body(true, "nv_with_cap_u8", true);
+    run_speed_post_opts(&mut live_alias);
+    let sla = jsast::stmt_to_string(&live_alias);
+    assert!(
+        !sla.contains("copyWithin") && sla.contains("nv_with_cap_u8"),
+        "live e.buf alias must block copyWithin: {sla}"
+    );
+
+    // Negative 3: `nv_with_cap_arr` (non-TypedArray Vec) must NOT rewrite.
+    let mut arr_vec = make_body(true, "nv_with_cap_arr", false);
+    run_speed_post_opts(&mut arr_vec);
+    let sav = jsast::stmt_to_string(&arr_vec);
+    assert!(
+        !sav.contains("copyWithin") && sav.contains("nv_with_cap_arr"),
+        "nv_with_cap_arr must NOT rewrite to copyWithin: {sav}"
+    );
+}
+
+#[test]
+fn affine_dynamic_bce_supports_positive_offsets_strides_and_multi_slice_dominated_lengths() {
+    let bounds_if = |idx: Expr, len: Expr| {
+        Stmt::If(
+            Expr::Unary(
+                UnOp::Not,
+                Box::new(jsast::binary(BinOp::Lt, idx.clone(), len.clone())),
+            ),
+            vec![Stmt::Throw(Expr::Call(
+                Box::new(jsast::id("core$panicking$panic_bounds_check$h1")),
+                vec![idx, len],
+            ))],
+            None,
+        )
+    };
+
+    // 1. Positive constant offsets `i + 1` and `i + 3` against dynamic `end` -> subsumed single
+    //    `end + 3 <= len` guard.
+    let mut pos_off = Stmt::FunctionDecl {
+        name: "pos_offset_bce".to_owned(),
+        params: vec!["buf".to_owned(), "len".to_owned(), "end".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i".to_owned(), None),
+                ("a".to_owned(), None),
+                ("b".to_owned(), None),
+                ("acc".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            jsast::assign_stmt(jsast::id("acc"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("end")),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                    bounds_if(jsast::id("a"), jsast::id("len")),
+                    jsast::assign_stmt(
+                        jsast::id("b"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(3.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                    bounds_if(jsast::id("b"), jsast::id("len")),
+                    jsast::assign_stmt(
+                        jsast::id("acc"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::id("acc"),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::index(jsast::id("buf"), jsast::id("a")),
+                                jsast::index(jsast::id("buf"), jsast::id("b")),
+                            ),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("i"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("acc"))),
+        ],
+    };
+    run_speed_post_opts(&mut pos_off);
+    let sp1 = jsast::stmt_to_string(&pos_off);
+    assert!(
+        sp1.contains("end + 3 <= len")
+            && !sp1.contains("end + 1 <= len")
+            && sp1.contains("0 <= end"),
+        "expected subsumed dynamic positive-offset BCE guard `end + 3 <= len`: {sp1}"
+    );
+
+    // 2. Small constant stride `(i << 2)` and `(i << 2) + 3` against dynamic `end` -> subsumed
+    //    `end === 0 || (end - 1) * 4 + 3 < len`.
+    let mut strided = Stmt::FunctionDecl {
+        name: "strided_bce".to_owned(),
+        params: vec!["buf".to_owned(), "len".to_owned(), "end".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("i".to_owned(), None),
+                ("p0".to_owned(), None),
+                ("p3".to_owned(), None),
+                ("acc".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+            jsast::assign_stmt(jsast::id("acc"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("end")),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("p0"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Shl, jsast::id("i"), Expr::Num(2.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                    bounds_if(jsast::id("p0"), jsast::id("len")),
+                    jsast::assign_stmt(
+                        jsast::id("p3"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("p0"), Expr::Num(3.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                    bounds_if(jsast::id("p3"), jsast::id("len")),
+                    jsast::assign_stmt(
+                        jsast::id("acc"),
+                        jsast::binary(
+                            BinOp::Add,
+                            jsast::id("acc"),
+                            jsast::binary(
+                                BinOp::Add,
+                                jsast::index(jsast::id("buf"), jsast::id("p0")),
+                                jsast::index(jsast::id("buf"), jsast::id("p3")),
+                            ),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("i"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("acc"))),
+        ],
+    };
+    run_speed_post_opts(&mut strided);
+    let sp2 = jsast::stmt_to_string(&strided);
+    assert!(
+        sp2.contains("end <= 536870912")
+            && sp2.contains("(end - 1) * 4 + 3 < len")
+            && !sp2.contains("(end - 1) * 4 < len"),
+        "expected subsumed strided BCE guard: {sp2}"
+    );
+
+    // 3. Multi-slice dominated length guard (`k.len <= m.len && k.len <= n.len`): eliminates BOTH
+    //    bounds checks inside the loop with ZERO loop versioning!
+    let mut multi_dom = Stmt::FunctionDecl {
+        name: "multi_slice_dom".to_owned(),
+        params: vec!["k".to_owned(), "m".to_owned(), "n".to_owned()],
+        body: vec![
+            jsast::lets(vec![("i".to_owned(), None)]),
+            Stmt::If(
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::Le,
+                        jsast::member(jsast::id("k"), "len"),
+                        jsast::member(jsast::id("m"), "len"),
+                    ),
+                    jsast::binary(
+                        BinOp::Le,
+                        jsast::member(jsast::id("k"), "len"),
+                        jsast::member(jsast::id("n"), "len"),
+                    ),
+                ),
+                vec![
+                    jsast::assign_stmt(jsast::id("i"), Expr::Num(0.0)),
+                    Stmt::While(
+                        jsast::binary(
+                            BinOp::Lt,
+                            jsast::id("i"),
+                            jsast::member(jsast::id("k"), "len"),
+                        ),
+                        vec![
+                            bounds_if(jsast::id("i"), jsast::member(jsast::id("m"), "len")),
+                            jsast::assign_stmt(
+                                jsast::index(jsast::member(jsast::id("m"), "buf"), jsast::id("i")),
+                                jsast::index(jsast::member(jsast::id("k"), "buf"), jsast::id("i")),
+                            ),
+                            bounds_if(jsast::id("i"), jsast::member(jsast::id("n"), "len")),
+                            jsast::assign_stmt(
+                                jsast::index(jsast::member(jsast::id("n"), "buf"), jsast::id("i")),
+                                jsast::index(jsast::member(jsast::id("m"), "buf"), jsast::id("i")),
+                            ),
+                            jsast::assign_stmt(
+                                jsast::id("i"),
+                                jsast::binary(
+                                    BinOp::UShr,
+                                    jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                                    Expr::Num(0.0),
+                                ),
+                            ),
+                        ],
+                    ),
+                ],
+                None,
+            ),
+        ],
+    };
+    run_speed_post_opts(&mut multi_dom);
+    let sp3 = jsast::stmt_to_string(&multi_dom);
+    assert!(
+        !sp3.contains("panic_bounds_check") && sp3.matches("while (").count() == 1,
+        "dominated k.len <= m.len && k.len <= n.len must eliminate checks with zero versioning: {sp3}"
+    );
+}
+
+#[test]
+fn hoists_slice_buf_and_off_through_seq_copy_alias_and_if_else_join() {
+    // Models `fflate` CRC32 where slice `D` is created via `if/else` `__rt.subslice` / `__rt.slice`
+    // (or `Expr::Seq` + copy alias) and accessed via `D.$b[D.$o + i]` inside a hot loop.
+    let mut crc_fn = Stmt::FunctionDecl {
+        name: "fflate_crc32".to_owned(),
+        params: vec![
+            "flag".to_owned(),
+            "a".to_owned(),
+            "b".to_owned(),
+            "tbl".to_owned(),
+        ],
+        body: vec![
+            jsast::lets(vec![
+                ("D".to_owned(), None),
+                ("S".to_owned(), None),
+                ("i".to_owned(), None),
+                ("n".to_owned(), None),
+                ("c".to_owned(), None),
+            ]),
+            Stmt::If(
+                jsast::id("flag"),
+                vec![jsast::assign_stmt(
+                    jsast::id("S"),
+                    jsast::rt_call(
+                        "subslice",
+                        vec![jsast::id("a"), Expr::Num(0.0), Expr::Num(16.0)],
+                    ),
+                )],
+                Some(vec![jsast::assign_stmt(
+                    jsast::id("S"),
+                    jsast::rt_call(
+                        "slice",
+                        vec![jsast::id("b"), Expr::Num(0.0), Expr::Num(16.0)],
+                    ),
+                )]),
+            ),
+            Stmt::ExprStmt(Expr::Seq(vec![
+                Expr::Assign(Box::new(jsast::id("D")), Box::new(jsast::id("S"))),
+                Expr::Assign(Box::new(jsast::id("i")), Box::new(Expr::Num(0.0))),
+            ])),
+            jsast::assign_stmt(
+                jsast::id("n"),
+                jsast::member(jsast::id("D"), rcgjs_object::ptr::LEN),
+            ),
+            jsast::assign_stmt(jsast::id("c"), Expr::Num(0.0)),
+            Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id("i"), jsast::id("n")),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("c"),
+                        jsast::binary(
+                            BinOp::BitXor,
+                            jsast::index(
+                                jsast::id("tbl"),
+                                jsast::binary(
+                                    BinOp::BitAnd,
+                                    jsast::binary(
+                                        BinOp::BitXor,
+                                        jsast::id("c"),
+                                        jsast::index(
+                                            jsast::member(jsast::id("D"), rcgjs_object::ptr::BUF),
+                                            jsast::binary(
+                                                BinOp::Add,
+                                                jsast::member(
+                                                    jsast::id("D"),
+                                                    rcgjs_object::ptr::OFF,
+                                                ),
+                                                jsast::id("i"),
+                                            ),
+                                        ),
+                                    ),
+                                    Expr::Num(255.0),
+                                ),
+                            ),
+                            jsast::binary(BinOp::UShr, jsast::id("c"), Expr::Num(8.0)),
+                        ),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("i"),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(BinOp::Add, jsast::id("i"), Expr::Num(1.0)),
+                            Expr::Num(0.0),
+                        ),
+                    ),
+                ],
+            ),
+            Stmt::Return(Some(jsast::id("c"))),
+        ],
+    };
+    run_speed_post_opts(&mut crc_fn);
+    let sc = jsast::stmt_to_string(&crc_fn);
+    let while_pos = sc.find("while (").expect("while loop present");
+    let loop_part = &sc[while_pos..];
+    assert!(
+        sc.contains("$hb_0 = D.$b;")
+            && sc.contains("$ho_0 = D.$o;")
+            && !loop_part.contains("D.$b")
+            && !loop_part.contains("D.$o"),
+        "expected D.$b and D.$o hoisted out of CRC32 loop: {sc}"
+    );
+}

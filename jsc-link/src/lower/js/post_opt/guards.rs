@@ -7,9 +7,9 @@ use rcgjs_object::jsast::{self, ArrowBody, BinOp, Expr, Stmt, UnOp};
 
 use super::super::ast_util::{
     collect_written_idents_expr, collect_written_idents_stmt, collect_written_idents_stmts,
-    exact_f64_lit, exact_i32, exact_u32, ident_member, is_pos_zero, math_member,
-    stmts_definitely_exit, tally_ident_reads_stmts, visit_local_writes_expr_with,
-    visit_local_writes_stmts, LocalWrite, WriteScanMode,
+    exact_f64_lit, exact_i32, exact_u32, expr_reads_ident, ident_member, is_pos_zero,
+    is_pure_math_callee, math_member, stmts_definitely_exit, tally_ident_reads_stmts,
+    visit_local_writes_expr_with, visit_local_writes_stmts, LocalWrite, WriteScanMode,
 };
 use super::fold::is_pure_index_expr;
 
@@ -777,8 +777,9 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
 ) {
     let mut i = 0usize;
     while i < stmts.len() {
-        if let Some((consumed, repl)) = visitor.rewrite_stmt_at(stmts, i, env, in_nested_fn) {
-            if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = repl.first() {
+        if let Some((consumed, mut repl)) = visitor.rewrite_stmt_at(stmts, i, env, in_nested_fn) {
+            if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = repl.first_mut() {
+                walk_num_env_expr(visitor, rhs, env);
                 if let Expr::Ident(dst) = lhs.as_ref() {
                     env.update_assign(dst, rhs);
                 }
@@ -907,22 +908,136 @@ pub(super) fn walk_num_env_stmts<V: NumEnvVisitor>(
     }
 }
 
-/// Matches a 1- or 2-statement branch of the form `[dst = rhs]` or `[dst = rhs; break L;]`.
-fn match_assign_opt_break(stmts: &[Stmt]) -> Option<(&str, &Expr, Option<&str>)> {
-    match stmts {
+/// Result of matching an arm assigning `dst = rhs`, optionally through a dead edge-copy temp
+/// `[tmp = rhs; dst = tmp]` (or `Expr::Seq([tmp = rhs, dst = tmp])`) and optionally followed by
+/// `break [L];`.
+struct ArmAssignMatch<'a> {
+    dst: &'a str,
+    rhs: &'a Expr,
+    brk: Option<Option<&'a str>>,
+    /// Temporary variable written by a 2-statement edge-copy (`tmp = rhs; dst = tmp;`) when
+    /// `tmp != dst`. Caller must verify `tmp` is a local dead outside this statement.
+    dead_tmp: Option<&'a str>,
+}
+
+fn match_edge_copy_pair<'a>(
+    e0: &'a Expr,
+    e1: &'a Expr,
+) -> Option<(&'a str, &'a Expr, Option<&'a str>)> {
+    let (Expr::Assign(l0, r0), Expr::Assign(l1, r1)) = (e0, e1) else {
+        return None;
+    };
+    let (Expr::Ident(tmp), Expr::Ident(dst), Expr::Ident(src)) =
+        (l0.as_ref(), l1.as_ref(), r1.as_ref())
+    else {
+        return None;
+    };
+    if tmp != src || expr_reads_ident(r0, tmp) {
+        return None;
+    }
+    let dead_tmp = (tmp != dst).then_some(tmp.as_str());
+    Some((dst.as_str(), r0.as_ref(), dead_tmp))
+}
+
+/// Matches a 1- or 2-statement assignment branch (`[dst = rhs]`, `[tmp = rhs; dst = tmp]`,
+/// `[tmp = rhs, dst = tmp]`) optionally followed by `break [L];`.
+fn match_assign_opt_break(stmts: &[Stmt]) -> Option<ArmAssignMatch<'_>> {
+    let (body, brk) = match stmts.last() {
+        Some(Stmt::Break(lbl)) => (&stmts[..stmts.len() - 1], Some(lbl.as_deref())),
+        _ => (stmts, None),
+    };
+    match body {
         [Stmt::ExprStmt(Expr::Assign(lhs, rhs))] => {
             let Expr::Ident(dst) = lhs.as_ref() else {
                 return None;
             };
-            Some((dst.as_str(), rhs.as_ref(), None))
+            Some(ArmAssignMatch {
+                dst: dst.as_str(),
+                rhs: rhs.as_ref(),
+                brk,
+                dead_tmp: None,
+            })
         }
-        [Stmt::ExprStmt(Expr::Assign(lhs, rhs)), Stmt::Break(Some(lbl))] => {
-            let Expr::Ident(dst) = lhs.as_ref() else {
-                return None;
-            };
-            Some((dst.as_str(), rhs.as_ref(), Some(lbl.as_str())))
+        [Stmt::ExprStmt(Expr::Seq(items))] if items.len() == 2 => {
+            let (dst, rhs, dead_tmp) = match_edge_copy_pair(&items[0], &items[1])?;
+            Some(ArmAssignMatch {
+                dst,
+                rhs,
+                brk,
+                dead_tmp,
+            })
+        }
+        [Stmt::ExprStmt(e0), Stmt::ExprStmt(e1)] => {
+            let (dst, rhs, dead_tmp) = match_edge_copy_pair(e0, e1)?;
+            Some(ArmAssignMatch {
+                dst,
+                rhs,
+                brk,
+                dead_tmp,
+            })
         }
         _ => None,
+    }
+}
+
+/// Returns `true` iff `expr` is guaranteed to evaluate to a JS `boolean` (`true` or `false`), so
+/// `p && q` / `p || q` cannot leak a non-boolean truthy/falsy value like `0`, `1`, or `""`.
+fn is_bool_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Bool(_) | Expr::Unary(UnOp::Not, _) => true,
+        Expr::Binary(
+            BinOp::StrictEq
+            | BinOp::StrictNe
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge,
+            _,
+            _,
+        ) => true,
+        Expr::Binary(BinOp::And | BinOp::Or, l, r) => is_bool_expr(l) && is_bool_expr(r),
+        Expr::Cond(_, t, e) => is_bool_expr(t) && is_bool_expr(e),
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `expr` is side-effect-free (no calls except pure `Math.*` / `charCodeAt`,
+/// no assignments, no `new`, no raw JS) and safe to fold into a short-circuit `&&` / `||` RHS.
+fn is_pure_diamond_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(_)
+        | Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::Undefined => true,
+        Expr::Unary(
+            UnOp::Not | UnOp::Neg | UnOp::BitNot | UnOp::Pos | UnOp::TypeOf | UnOp::Void,
+            inner,
+        ) => is_pure_diamond_expr(inner),
+        Expr::Binary(_, l, r) => is_pure_diamond_expr(l) && is_pure_diamond_expr(r),
+        Expr::Cond(c, t, e) => {
+            is_pure_diamond_expr(c) && is_pure_diamond_expr(t) && is_pure_diamond_expr(e)
+        }
+        Expr::Member(obj, _) => is_pure_diamond_expr(obj),
+        Expr::Index(obj, idx) => is_pure_diamond_expr(obj) && is_pure_diamond_expr(idx),
+        Expr::Call(callee, args) => {
+            if is_pure_math_callee(callee) {
+                return args.iter().all(is_pure_diamond_expr);
+            }
+            matches!(
+                callee.as_ref(),
+                Expr::Member(obj, prop)
+                    if prop == "charCodeAt"
+                        && args.len() == 1
+                        && matches!(obj.as_ref(), Expr::Ident(_) | Expr::Str(_))
+                        && is_pure_diamond_expr(&args[0])
+            )
+        }
+        _ => false,
     }
 }
 
@@ -941,39 +1056,117 @@ fn negate_rel_cmp(expr: &Expr) -> Option<Expr> {
     Some(jsast::binary(inv, (**l).clone(), (**r).clone()))
 }
 
-/// Tries to fold `if (cmp1) { dst = cmp2; [break L;] } else { dst = false; [break L;] }` (and
-/// symmetric `true` / swapped-arm forms) into `[dst = folded_range; [break L;]]`.
+/// Returns a guaranteed-boolean expression equivalent to `!expr` that is 100% NaN-safe.
+fn negate_bool_exact(expr: &Expr, env: &NumEnv) -> Expr {
+    let is_non_nan = |e: &Expr| {
+        exact_i32(e).is_some()
+            || exact_u32(e).is_some()
+            || env
+                .classify_expr(e)
+                .is_some_and(NumKind::is_exact_int32_or_u32)
+    };
+    match expr {
+        Expr::Bool(b) => Expr::Bool(!b),
+        Expr::Unary(UnOp::Not, inner) if is_bool_expr(inner) => (**inner).clone(),
+        Expr::Binary(BinOp::StrictEq, l, r) => {
+            jsast::binary(BinOp::StrictNe, (**l).clone(), (**r).clone())
+        }
+        Expr::Binary(BinOp::StrictNe, l, r) => {
+            jsast::binary(BinOp::StrictEq, (**l).clone(), (**r).clone())
+        }
+        Expr::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, l, r)
+            if is_non_nan(l) && is_non_nan(r) =>
+        {
+            negate_rel_cmp(expr).expect("relational op")
+        }
+        _ => Expr::Unary(UnOp::Not, Box::new(expr.clone())),
+    }
+}
+
+/// Tries to fold `if (p) { [at = q;] dst = q; [break L;] } else { dst = false; [break L;] }`
+/// (and symmetric `true` / swapped-arm forms) into `[dst = folded; [break L;]]`, first trying
+/// unsigned range folding (`(x - A >>> 0) <= (B - A)`) and falling back to short-circuit boolean
+/// diamond folding (`p && q`, `p || q`, `!p && q`, `!p || q`) when `q` is pure.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "checks dead edge-copy temporaries alongside range and boolean diamond folding"
+)]
 fn try_fold_range_if_assign(
     cond: &Expr,
+    cond_tmp: Option<&str>,
     then_b: &[Stmt],
     else_b: &[Stmt],
     env: &NumEnv,
+    in_nested_fn: bool,
+    local_names: &HashSet<String>,
+    read_counts: &HashMap<String, usize>,
 ) -> Option<Vec<Stmt>> {
-    let (dst1, rhs1, brk1) = match_assign_opt_break(then_b)?;
-    let (dst2, rhs2, brk2) = match_assign_opt_break(else_b)?;
-    if dst1 != dst2 || brk1 != brk2 {
+    let m1 = match_assign_opt_break(then_b)?;
+    let m2 = match_assign_opt_break(else_b)?;
+    if m1.dst != m2.dst || m1.brk != m2.brk {
         return None;
     }
-    let folded = match (rhs1, rhs2) {
+
+    // Verify any elided temporaries (`cond_tmp`, `m1.dead_tmp`, `m2.dead_tmp`) are function-level
+    // locals whose ONLY reads in the function are the matched reads right here.
+    let mut expected_reads: HashMap<&str, usize> = HashMap::new();
+    for tmp in [cond_tmp, m1.dead_tmp, m2.dead_tmp].into_iter().flatten() {
+        *expected_reads.entry(tmp).or_default() += 1;
+    }
+    if !expected_reads.is_empty() {
+        if in_nested_fn {
+            return None;
+        }
+        for (tmp, expected) in expected_reads {
+            if !local_names.contains(tmp) || read_counts.get(tmp).copied().unwrap_or(0) != expected
+            {
+                return None;
+            }
+        }
+    }
+
+    let range_folded = match (m1.rhs, m2.rhs) {
         // `if (cmp1) { dst = cmp2; } else { dst = false; }` -> `dst = cmp1 && cmp2`
-        (cmp2, Expr::Bool(false)) => try_fold_range_pair(cond, cmp2, false, env)?,
+        (cmp2, Expr::Bool(false)) => try_fold_range_pair(cond, cmp2, false, env),
         // `if (cmp1) { dst = false; } else { dst = cmp2; }` -> `dst = !cmp1 && cmp2`
         (Expr::Bool(false), cmp2) => {
-            let neg_cond = negate_rel_cmp(cond)?;
-            try_fold_range_pair(&neg_cond, cmp2, false, env)?
+            negate_rel_cmp(cond).and_then(|neg| try_fold_range_pair(&neg, cmp2, false, env))
         }
         // `if (cmp1) { dst = true; } else { dst = cmp2; }` -> `dst = cmp1 || cmp2`
-        (Expr::Bool(true), cmp2) => try_fold_range_pair(cond, cmp2, true, env)?,
+        (Expr::Bool(true), cmp2) => try_fold_range_pair(cond, cmp2, true, env),
         // `if (cmp1) { dst = cmp2; } else { dst = true; }` -> `dst = !cmp1 || cmp2`
         (cmp2, Expr::Bool(true)) => {
-            let neg_cond = negate_rel_cmp(cond)?;
-            try_fold_range_pair(&neg_cond, cmp2, true, env)?
+            negate_rel_cmp(cond).and_then(|neg| try_fold_range_pair(&neg, cmp2, true, env))
         }
-        _ => return None,
+        _ => None,
     };
-    let mut out = vec![jsast::assign_stmt(jsast::id(dst1.to_owned()), folded)];
-    if let Some(lbl) = brk1 {
-        out.push(Stmt::Break(Some(lbl.to_owned())));
+
+    let folded = match range_folded {
+        Some(expr) => expr,
+        None => match (m1.rhs, m2.rhs) {
+            // `if (p) { y = q } else { y = false }` -> `y = p && q`
+            (q, Expr::Bool(false)) if is_bool_expr(cond) && is_pure_diamond_expr(q) => {
+                jsast::binary(BinOp::And, cond.clone(), q.clone())
+            }
+            // `if (p) { y = true } else { y = q }` -> `y = p || q`
+            (Expr::Bool(true), q) if is_bool_expr(cond) && is_pure_diamond_expr(q) => {
+                jsast::binary(BinOp::Or, cond.clone(), q.clone())
+            }
+            // `if (p) { y = false } else { y = q }` -> `y = !p && q`
+            (Expr::Bool(false), q) if is_pure_diamond_expr(q) => {
+                jsast::binary(BinOp::And, negate_bool_exact(cond, env), q.clone())
+            }
+            // `if (p) { y = q } else { y = true }` -> `y = !p || q`
+            (q, Expr::Bool(true)) if is_pure_diamond_expr(q) => {
+                jsast::binary(BinOp::Or, negate_bool_exact(cond, env), q.clone())
+            }
+            _ => return None,
+        },
+    };
+
+    let mut out = vec![jsast::assign_stmt(jsast::id(m1.dst.to_owned()), folded)];
+    if let Some(lbl) = m1.brk {
+        out.push(Stmt::Break(lbl.map(str::to_owned)));
     }
     Some(out)
 }
@@ -1026,8 +1219,8 @@ impl NumEnvVisitor for RangeCheckFolder<'_> {
         env: &NumEnv,
         in_nested_fn: bool,
     ) -> Option<(usize, Vec<Stmt>)> {
-        // Pattern 1S-b: `tmp = cmp1; if (tmp) { dst = cmp2; [break L;] } else { dst = false; [break L;] }`
-        // where `tmp` is a single-read local temp (`jmespath`, `diff`).
+        // Pattern 1S-b: `tmp = cmp1; if (tmp) { [at = cmp2;] dst = cmp2; [break L;] } else { dst = false; [break L;] }`
+        // where `tmp` (and optional `at`) are dead single-use local temps (`jmespath`, `diff`, `pilot`).
         if !in_nested_fn && i + 1 < stmts.len() {
             if let (
                 Stmt::ExprStmt(Expr::Assign(lhs, cmp1)),
@@ -1035,11 +1228,17 @@ impl NumEnvVisitor for RangeCheckFolder<'_> {
             ) = (&stmts[i], &stmts[i + 1])
             {
                 if let Expr::Ident(tmp) = lhs.as_ref() {
-                    if tmp == cond_id
-                        && self.local_names.contains(tmp)
-                        && self.read_counts.get(tmp).copied().unwrap_or(0) == 1
-                    {
-                        if let Some(repl) = try_fold_range_if_assign(cmp1, then_b, else_b, env) {
+                    if tmp == cond_id && !expr_reads_ident(cmp1, tmp) {
+                        if let Some(repl) = try_fold_range_if_assign(
+                            cmp1,
+                            Some(tmp.as_str()),
+                            then_b,
+                            else_b,
+                            env,
+                            in_nested_fn,
+                            self.local_names,
+                            &self.read_counts,
+                        ) {
                             return Some((2, repl));
                         }
                     }
@@ -1047,9 +1246,18 @@ impl NumEnvVisitor for RangeCheckFolder<'_> {
             }
         }
 
-        // Pattern 1S-a: `if (cmp1) { dst = cmp2; [break L;] } else { dst = false; [break L;] }`
+        // Pattern 1S-a: `if (cmp1) { [at = cmp2;] dst = cmp2; [break L;] } else { dst = false; [break L;] }`
         if let Stmt::If(cond, then_b, Some(else_b)) = &stmts[i] {
-            if let Some(repl) = try_fold_range_if_assign(cond, then_b, else_b, env) {
+            if let Some(repl) = try_fold_range_if_assign(
+                cond,
+                None,
+                then_b,
+                else_b,
+                env,
+                in_nested_fn,
+                self.local_names,
+                &self.read_counts,
+            ) {
                 return Some((1, repl));
             }
         }
@@ -1064,4 +1272,242 @@ pub(super) fn fold_unsigned_range_checks(body: &mut Vec<Stmt>, local_names: &Has
     };
     let mut env = NumEnv::default();
     walk_num_env_stmts(&mut folder, body, &mut env, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::js::post_opt::run_speed_post_opts;
+
+    #[test]
+    fn folds_pilot_two_stmt_edge_copy_range_and_boolean_diamonds() {
+        // 1. `pilot` idiom with proven-int `d = s.charCodeAt(0) & 255`:
+        //    `if (48 <= d) { at = d <= 57; y = at; } else { y = false; }`
+        //    -> `y = (d - 48 >>> 0) <= 9;`
+        let mut range_fn = Stmt::FunctionDecl {
+            name: "pilot_digit".to_owned(),
+            params: vec!["s".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("d".to_owned(), None),
+                    ("at".to_owned(), None),
+                    ("y".to_owned(), None),
+                ]),
+                jsast::assign_stmt(
+                    jsast::id("d"),
+                    jsast::binary(
+                        BinOp::BitAnd,
+                        jsast::method_call(jsast::id("s"), "charCodeAt", vec![Expr::Num(0.0)]),
+                        Expr::Num(255.0),
+                    ),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::Le, Expr::Num(48.0), jsast::id("d")),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::id("at"),
+                            jsast::binary(BinOp::Le, jsast::id("d"), Expr::Num(57.0)),
+                        ),
+                        jsast::assign_stmt(jsast::id("y"), jsast::id("at")),
+                    ],
+                    Some(vec![jsast::assign_stmt(jsast::id("y"), Expr::Bool(false))]),
+                ),
+                Stmt::Return(Some(jsast::id("y"))),
+            ],
+        };
+        run_speed_post_opts(&mut range_fn);
+        let p_range = jsast::stmt_to_string(&range_fn);
+        assert!(
+            p_range.contains("y = d - 48 >>> 0 <= 9;") && !p_range.contains("if ("),
+            "expected pilot 2-stmt edge-copy digit range fold: {p_range}"
+        );
+
+        // 1b. Same `pilot` 2-stmt edge-copy shape when `d` is an unrefined param -> still folds
+        //     into short-circuit `y = 48 <= d && d <= 57;`.
+        let mut param_digit = Stmt::FunctionDecl {
+            name: "pilot_param_digit".to_owned(),
+            params: vec!["d".to_owned()],
+            body: vec![
+                jsast::lets(vec![("at".to_owned(), None), ("y".to_owned(), None)]),
+                Stmt::If(
+                    jsast::binary(BinOp::Le, Expr::Num(48.0), jsast::id("d")),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::id("at"),
+                            jsast::binary(BinOp::Le, jsast::id("d"), Expr::Num(57.0)),
+                        ),
+                        jsast::assign_stmt(jsast::id("y"), jsast::id("at")),
+                    ],
+                    Some(vec![jsast::assign_stmt(jsast::id("y"), Expr::Bool(false))]),
+                ),
+                Stmt::Return(Some(jsast::id("y"))),
+            ],
+        };
+        run_speed_post_opts(&mut param_digit);
+        let p_pd = jsast::stmt_to_string(&param_digit);
+        assert!(
+            p_pd.contains("y = 48 <= d && d <= 57;") && !p_pd.contains("if ("),
+            "expected pilot 2-stmt edge-copy boolean diamond fallback: {p_pd}"
+        );
+
+        // 2. General short-circuit boolean diamond with 2-stmt edge copy (not a same-var range):
+        //    `if (a === 1) { at = b === 2; y = at; } else { y = false; }` -> `y = a === 1 && b === 2;`
+        //    `if (a === 3) { y = true; } else { at2 = b === 4; y = at2; }` -> `y = a === 3 || b === 4;`
+        let mut diamond_fn = Stmt::FunctionDecl {
+            name: "bool_diamonds".to_owned(),
+            params: vec!["a".to_owned(), "b".to_owned()],
+            body: vec![
+                jsast::lets(vec![
+                    ("at".to_owned(), None),
+                    ("at2".to_owned(), None),
+                    ("y".to_owned(), None),
+                    ("z".to_owned(), None),
+                ]),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("a"), Expr::Num(1.0)),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::id("at"),
+                            jsast::binary(BinOp::StrictEq, jsast::id("b"), Expr::Num(2.0)),
+                        ),
+                        jsast::assign_stmt(jsast::id("y"), jsast::id("at")),
+                    ],
+                    Some(vec![jsast::assign_stmt(jsast::id("y"), Expr::Bool(false))]),
+                ),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("a"), Expr::Num(3.0)),
+                    vec![jsast::assign_stmt(jsast::id("z"), Expr::Bool(true))],
+                    Some(vec![
+                        jsast::assign_stmt(
+                            jsast::id("at2"),
+                            jsast::binary(BinOp::StrictEq, jsast::id("b"), Expr::Num(4.0)),
+                        ),
+                        jsast::assign_stmt(jsast::id("z"), jsast::id("at2")),
+                    ]),
+                ),
+                Stmt::Return(Some(jsast::binary(
+                    BinOp::Or,
+                    jsast::id("y"),
+                    jsast::id("z"),
+                ))),
+            ],
+        };
+        run_speed_post_opts(&mut diamond_fn);
+        let p_diam = jsast::stmt_to_string(&diamond_fn);
+        assert!(
+            p_diam.contains("y = a === 1 && b === 2;")
+                && p_diam.contains("z = a === 3 || b === 4;")
+                && !p_diam.contains("if ("),
+            "expected short-circuit && and || diamond folds: {p_diam}"
+        );
+    }
+
+    #[test]
+    fn boolean_diamond_respects_live_temp_non_bool_cond_nan_and_impure_rhs() {
+        // Negative 1: `at` is live after the `if` -> must NOT fold & drop `at`!
+        let mut live_tmp = Stmt::FunctionDecl {
+            name: "live_tmp".to_owned(),
+            params: vec!["a".to_owned(), "b".to_owned()],
+            body: vec![
+                jsast::lets(vec![("at".to_owned(), None), ("y".to_owned(), None)]),
+                jsast::assign_stmt(jsast::id("at"), Expr::Bool(false)),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("a"), Expr::Num(1.0)),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::id("at"),
+                            jsast::binary(BinOp::StrictEq, jsast::id("b"), Expr::Num(2.0)),
+                        ),
+                        jsast::assign_stmt(jsast::id("y"), jsast::id("at")),
+                    ],
+                    Some(vec![jsast::assign_stmt(jsast::id("y"), Expr::Bool(false))]),
+                ),
+                Stmt::Return(Some(jsast::binary(
+                    BinOp::Or,
+                    jsast::id("y"),
+                    jsast::id("at"),
+                ))),
+            ],
+        };
+        run_speed_post_opts(&mut live_tmp);
+        let p_live = jsast::stmt_to_string(&live_tmp);
+        assert!(
+            p_live.contains("if (a === 1)"),
+            "must NOT drop live edge-copy temp `at`: {p_live}"
+        );
+
+        // Negative 2: non-bool `p` (`if (n) { y = b === 2 } else { y = false }`) must NOT fold
+        // to `y = n && b === 2` because `0 && ...` yields `0`, not `false`.
+        let mut non_bool = Stmt::FunctionDecl {
+            name: "non_bool".to_owned(),
+            params: vec!["n".to_owned(), "b".to_owned()],
+            body: vec![
+                jsast::lets(vec![("y".to_owned(), None)]),
+                Stmt::If(
+                    jsast::id("n"),
+                    vec![jsast::assign_stmt(
+                        jsast::id("y"),
+                        jsast::binary(BinOp::StrictEq, jsast::id("b"), Expr::Num(2.0)),
+                    )],
+                    Some(vec![jsast::assign_stmt(jsast::id("y"), Expr::Bool(false))]),
+                ),
+                Stmt::Return(Some(jsast::id("y"))),
+            ],
+        };
+        run_speed_post_opts(&mut non_bool);
+        let p_nb = jsast::stmt_to_string(&non_bool);
+        assert!(
+            p_nb.contains("if (n)"),
+            "must NOT fold non-bool cond into `n && ...`: {p_nb}"
+        );
+
+        // Negative 3: impure `q` (`foo()`) must NOT fold.
+        let mut impure = Stmt::FunctionDecl {
+            name: "impure".to_owned(),
+            params: vec!["a".to_owned()],
+            body: vec![
+                jsast::lets(vec![("y".to_owned(), None)]),
+                Stmt::If(
+                    jsast::binary(BinOp::StrictEq, jsast::id("a"), Expr::Num(1.0)),
+                    vec![jsast::assign_stmt(
+                        jsast::id("y"),
+                        Expr::Call(Box::new(jsast::id("foo")), vec![]),
+                    )],
+                    Some(vec![jsast::assign_stmt(jsast::id("y"), Expr::Bool(false))]),
+                ),
+                Stmt::Return(Some(jsast::id("y"))),
+            ],
+        };
+        run_speed_post_opts(&mut impure);
+        let p_imp = jsast::stmt_to_string(&impure);
+        assert!(
+            p_imp.contains("if (a === 1)"),
+            "must NOT fold impure call RHS: {p_imp}"
+        );
+
+        // NaN safety: negated arm `if (f < 10) { y = false; } else { y = b === 2; }` where `f`
+        // may be NaN must negate as `!(f < 10) && b === 2`, NOT `f >= 10 && b === 2`.
+        let mut nan_safe = Stmt::FunctionDecl {
+            name: "nan_safe".to_owned(),
+            params: vec!["f".to_owned(), "b".to_owned()],
+            body: vec![
+                jsast::lets(vec![("y".to_owned(), None)]),
+                Stmt::If(
+                    jsast::binary(BinOp::Lt, jsast::id("f"), Expr::Num(10.0)),
+                    vec![jsast::assign_stmt(jsast::id("y"), Expr::Bool(false))],
+                    Some(vec![jsast::assign_stmt(
+                        jsast::id("y"),
+                        jsast::binary(BinOp::StrictEq, jsast::id("b"), Expr::Num(2.0)),
+                    )]),
+                ),
+                Stmt::Return(Some(jsast::id("y"))),
+            ],
+        };
+        run_speed_post_opts(&mut nan_safe);
+        let p_nan = jsast::stmt_to_string(&nan_safe);
+        assert!(
+            p_nan.contains("y = !(f < 10) && b === 2;") && !p_nan.contains("f >= 10"),
+            "must negate potentially-NaN relational cond with `!`: {p_nan}"
+        );
+    }
 }

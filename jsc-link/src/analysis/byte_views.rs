@@ -41,6 +41,40 @@ pub struct ByteViewPlan {
     pub elide_scale_scalar: bool,
 }
 
+/// Direction of a local-scalar byte reinterpretation via `copy_nonoverlapping` (e.g.
+/// `encoding_rs`'s `u16::from_le_bytes` / `u32::to_le_bytes` sites).
+#[allow(
+    dead_code,
+    reason = "Phase-2 analysis surface consumed once ptr.rs + intrinsics.rs lower these inline"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LocalScalarByteCopyKind {
+    /// `copy_nonoverlapping(src_bytes, &mut local_scalar as *mut u8, width)`
+    LoadFromBytes,
+    /// `copy_nonoverlapping(&local_scalar as *const u8, dst_bytes, width)`
+    StoreToBytes,
+}
+
+/// Verified non-escaping local-scalar `from_le_bytes` / `to_le_bytes` `copy_nonoverlapping` site.
+///
+/// Phase 1 keeps these sites fail-closed (`elide_scale_scalar = false`) while `ptr.rs` and
+/// `intrinsics.rs` still rely on `__rt.scale_scalar`; Phase 2 can lower each returned site to
+/// inline bitwise byte loads/stores and exclude it from `scalar_byte_views`.
+#[allow(
+    dead_code,
+    reason = "Phase-2 analysis surface consumed once ptr.rs + intrinsics.rs lower these inline"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LocalScalarByteCopy {
+    pub(crate) cast_val: ValueId,
+    pub(crate) cell: CellId,
+    pub(crate) copy_block: RBlockId,
+    pub(crate) kind: LocalScalarByteCopyKind,
+    pub(crate) bits: u32,
+    pub(crate) signed: bool,
+    pub(crate) width: u64,
+}
+
 /// Scalar element identity for a non-float `scale_scalar` cast.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ScalarOrigin {
@@ -776,9 +810,17 @@ fn analyze_func(
 
     for (val, elem_size, eff_from, view) in cast_hits.scalar_scales {
         if let Some(why) = cx.scale_value_escapes(val, elem_size, eff_from, view.int_or_char()) {
+            let diag = if view
+                .int_or_char()
+                .is_some_and(|orig| cx.classify_local_scalar_byte_copy(val, orig).is_some())
+            {
+                "local_scalar_byte_copy_pending_p2"
+            } else {
+                why
+            };
             if cx.debug {
                 eprintln!(
-                    "[bv] {} ({}): scalar_scale_escape ({why})",
+                    "[bv] {} ({}): scalar_scale_escape ({diag})",
                     cx.item.name.as_str(),
                     cx.item.debug_path
                 );
@@ -899,6 +941,281 @@ impl<'a> ByteViewFuncCx<'a> {
         }
         None
     }
+
+    /// Recognizes a non-escaping local-scalar `from_le_bytes` / `to_le_bytes` `copy_nonoverlapping`
+    /// site (`P[0] = 0; ar = scale_scalar({$b:P,$o:0}, W, kind); copy_nonoverlapping(src, ar, W);
+    /// M = P[0];` or the reverse write `copy_nonoverlapping(ar, dst, W)`).
+    fn classify_local_scalar_byte_copy(
+        &self,
+        cast_val: ValueId,
+        origin: ScalarOrigin,
+    ) -> Option<LocalScalarByteCopy> {
+        classify_local_scalar_byte_copy_in(
+            self.func,
+            self.table,
+            self.interns,
+            &self.reached,
+            &self.def_map,
+            &self.uses,
+            &self.u_consts,
+            &self.scalar_origins,
+            cast_val,
+            origin,
+        )
+    }
+}
+
+fn trace_to_whole_local_scalar_cell_in(
+    func: &Func,
+    table: &TypeTable,
+    reached: &BTreeSet<RBlockId>,
+    def_map: &[Option<&Op>],
+    start: ValueId,
+    origin: ScalarOrigin,
+) -> Option<CellId> {
+    let mut cur = start;
+    let mut seen = BTreeSet::new();
+    while seen.insert(cur) {
+        let op = def_map[cur.0 as usize]?;
+        match &op.kind {
+            OpKind::Copy(v) | OpKind::Move(v) | OpKind::Cast { v, .. } => cur = *v,
+            OpKind::BorrowView {
+                root: Root::Cell(cell),
+                path,
+                ..
+            }
+            | OpKind::RawView {
+                root: Root::Cell(cell),
+                path,
+                ..
+            } if path.is_empty() => {
+                let cell_ty = func.cells.get(*cell)?.ty;
+                if scalar_view_origin(table, cell_ty) != Some(ScalarView::IntOrChar(origin)) {
+                    return None;
+                }
+                let is_local_alloc = func.blocks.iter().any(|b| {
+                    reached.contains(&b.id)
+                        && b.all_ops()
+                            .any(|o| matches!(o.kind, OpKind::CellAlloc(c) if c == *cell))
+                });
+                return is_local_alloc.then_some(*cell);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shared helper called from both ByteViewFuncCx and standalone Phase-2 detector"
+)]
+fn classify_local_scalar_byte_copy_in(
+    func: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    reached: &BTreeSet<RBlockId>,
+    def_map: &[Option<&Op>],
+    uses: &[Vec<UseSite<'_>>],
+    u_consts: &[Option<u128>],
+    scalar_origins: &[Option<ScalarOrigin>],
+    cast_val: ValueId,
+    origin: ScalarOrigin,
+) -> Option<LocalScalarByteCopy> {
+    if origin.is_char || !matches!(origin.bits, 16 | 32 | 64) {
+        return None;
+    }
+    let cast_op = def_map[cast_val.0 as usize]?;
+    let OpKind::Cast { v: cast_src, .. } = cast_op.kind else {
+        return None;
+    };
+    let cell =
+        trace_to_whole_local_scalar_cell_in(func, table, reached, def_map, cast_src, origin)?;
+
+    // Ensure `cell` itself has no escaping borrows/raw views besides the chain feeding `cast_val`
+    // (plain `CellLoad`/`CellStore`/`Drop(None)` on the scalar are allowed).
+    let mut cell_views: Vec<ValueId> = Vec::new();
+    for block in &func.blocks {
+        if !reached.contains(&block.id) {
+            continue;
+        }
+        for op in block.all_ops() {
+            match &op.kind {
+                OpKind::BorrowView {
+                    root: Root::Cell(c),
+                    ..
+                }
+                | OpKind::RawView {
+                    root: Root::Cell(c),
+                    ..
+                } if *c == cell => {
+                    let res = op.result?;
+                    cell_views.push(res);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut view_seen = BTreeSet::new();
+    while let Some(v) = cell_views.pop() {
+        if !view_seen.insert(v) {
+            continue;
+        }
+        for site in &uses[v.0 as usize] {
+            match site {
+                UseSite::Op(op) if op.result == Some(cast_val) => {}
+                UseSite::Op(op) => match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        cell_views.push(op.result?);
+                    }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        ..
+                    } if op.result.is_some_and(|r| {
+                        value::pointee_of(table, func.values[r].ty).is_some_and(|p| {
+                            scalar_view_origin(table, p) == Some(ScalarView::IntOrChar(origin))
+                        })
+                    }) =>
+                    {
+                        cell_views.push(op.result?);
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+
+    // Follow `cast_val` across trivial copies / same-sign byte-ptr casts and verify EVERY
+    // terminal use is a single whole-width `copy_nonoverlapping` with a non-scaled byte ptr.
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![cast_val];
+    let mut found: Option<(RBlockId, LocalScalarByteCopyKind)> = None;
+    while let Some(v) = queue.pop() {
+        if !visited.insert(v) {
+            continue;
+        }
+        for site in &uses[v.0 as usize] {
+            match site {
+                UseSite::Op(op) => match &op.kind {
+                    OpKind::Copy(_) | OpKind::Move(_) => {
+                        queue.push(op.result?);
+                    }
+                    OpKind::Cast { from, to, .. } if same_byte_ptr_sign(table, *from, *to) => {
+                        queue.push(op.result?);
+                    }
+                    OpKind::Intrinsic { name, args, .. }
+                        if interns.str(*name) == Some("copy_nonoverlapping") && args.len() >= 3 =>
+                    {
+                        if u_consts[args[2].0 as usize] != Some(u128::from(origin.size)) {
+                            return None;
+                        }
+                        let src = args[0];
+                        let dst = args[1];
+                        if src == v && dst == v {
+                            return None;
+                        }
+                        let kind = if dst == v {
+                            if scalar_origins[src.0 as usize].is_some()
+                                || !is_byte_ptr(table, func.values[src].ty)
+                            {
+                                return None;
+                            }
+                            LocalScalarByteCopyKind::LoadFromBytes
+                        } else if src == v {
+                            if scalar_origins[dst.0 as usize].is_some()
+                                || !is_byte_ptr(table, func.values[dst].ty)
+                            {
+                                return None;
+                            }
+                            LocalScalarByteCopyKind::StoreToBytes
+                        } else {
+                            return None;
+                        };
+                        if found.is_some() {
+                            return None;
+                        }
+                        let target_ptr = std::ptr::from_ref(*op);
+                        let copy_block = func.blocks.iter().find_map(|b| {
+                            (reached.contains(&b.id)
+                                && b.all_ops().any(|o| std::ptr::from_ref(o) == target_ptr))
+                            .then_some(b.id)
+                        })?;
+                        found = Some((copy_block, kind));
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+    }
+    let (copy_block, kind) = found?;
+    Some(LocalScalarByteCopy {
+        cast_val,
+        cell,
+        copy_block,
+        kind,
+        bits: origin.bits,
+        signed: origin.signed,
+        width: origin.size,
+    })
+}
+
+/// Identifies all verified non-escaping local-scalar `from_le_bytes` / `to_le_bytes`
+/// `copy_nonoverlapping` sites in `func` (Phase-2 lowering hook).
+#[allow(
+    dead_code,
+    reason = "Phase-2 analysis surface consumed once ptr.rs + intrinsics.rs lower these inline"
+)]
+pub(crate) fn find_local_scalar_byte_copies(
+    func: &Func,
+    interns: &Interns,
+) -> Vec<LocalScalarByteCopy> {
+    let ty_table = &interns.types;
+    let reached = reachable_blocks(func, ty_table);
+    let (uses, _cell_reads) = collect_value_uses(func, &reached);
+    let def_map = collect_def_map(func, &reached);
+    let u_consts = collect_unsigned_consts(func, ty_table, &reached);
+
+    let mut cast_hits = CastHits::default();
+    for block in &func.blocks {
+        if !reached.contains(&block.id) {
+            continue;
+        }
+        for op in block.all_ops() {
+            if matches!(op.kind, OpKind::Cast { .. }) {
+                let _ = classify_cast(ty_table, op, &mut cast_hits);
+            }
+        }
+    }
+    if cast_hits.scalar_scales.is_empty() {
+        return Vec::new();
+    }
+    let scalar_scale_origins: Vec<(ValueId, ScalarView)> = cast_hits
+        .scalar_scales
+        .iter()
+        .map(|&(val, _, _, view)| (val, view))
+        .collect();
+    let scalar_origins = propagate_scalar_origins(func, &reached, ty_table, &scalar_scale_origins);
+    cast_hits
+        .scalar_scales
+        .into_iter()
+        .filter_map(|(val, _, _, view)| {
+            let orig = view.int_or_char()?;
+            classify_local_scalar_byte_copy_in(
+                func,
+                ty_table,
+                interns,
+                &reached,
+                &def_map,
+                &uses,
+                &u_consts,
+                &scalar_origins,
+                val,
+                orig,
+            )
+        })
+        .collect()
 }
 
 fn is_stdlib_alloc_wrapper(item: &LinkItem, std_crate_ids: &BTreeSet<u64>) -> bool {
@@ -2106,6 +2423,22 @@ fn matches_unscale_target(
     elem_size.is_some_and(|sz| value::size_of(table, p) == Some(sz))
 }
 
+fn matches_exact_unscale_target(
+    table: &TypeTable,
+    res_ty: TypeId,
+    eff_from: TypeId,
+    elem_size: u64,
+    expected_origin: Option<ScalarOrigin>,
+) -> bool {
+    let Some(p) = value::pointee_of(table, res_ty) else {
+        return false;
+    };
+    if let Some(orig) = expected_origin {
+        return scalar_view_origin(table, p) == Some(ScalarView::IntOrChar(orig));
+    }
+    table.peeled(p) == eff_from && value::size_of(table, p) == Some(elem_size)
+}
+
 fn classify_wrapper_cast_result(
     func: &Func,
     table: &TypeTable,
@@ -2308,6 +2641,16 @@ impl<'a> ByteViewFuncCx<'a> {
                                 queue.push(res);
                             }
                         }
+                        // Direct `PtrToPtr` cast back to the exact original scalar/element type:
+                        // `__rt.unscale_scalar` / `__rt.unscale` unscales `{ $b, $o, $s: elem_size }`
+                        // back to `{ $b, $o }` without needing a byte-view Proxy.
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            to,
+                            ..
+                        } if matches_exact_unscale_target(
+                            self.table, *to, eff_from, elem_size, origin,
+                        ) => {}
                         OpKind::Aggregate { ty, .. }
                             if !self.in_stdlib_alloc
                                 && is_sealed_wide_vec_container(
@@ -2383,6 +2726,29 @@ impl<'a> ByteViewFuncCx<'a> {
                             }
                             if !self.only_used_for_zero_equality(res) {
                                 return Some("compare_bytes_ord");
+                            }
+                        }
+                        OpKind::Intrinsic { name, args, .. }
+                            if origin.is_some()
+                                && matches!(
+                                    self.interns.str(*name),
+                                    Some("copy" | "copy_nonoverlapping")
+                                ) =>
+                        {
+                            if args.len() < 3 {
+                                return Some("copy_args");
+                            }
+                            let (Some(o0), Some(o1)) = (
+                                self.scalar_origins[args[0].0 as usize],
+                                self.scalar_origins[args[1].0 as usize],
+                            ) else {
+                                return Some("copy_origin");
+                            };
+                            if o0 != o1 {
+                                return Some("copy_type_mismatch");
+                            }
+                            if !self.is_multiple_of_elem_size(args[2], o0.size) {
+                                return Some("copy_unaligned_count");
                             }
                         }
                         OpKind::Drop { glue, .. } => {
@@ -3287,5 +3653,333 @@ mod tests {
             t_f64,
             None
         ));
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "constructs synthetic JIR fixtures for unscale, aligned copy, and local-scalar byte copy"
+    )]
+    fn same_origin_aligned_copy_and_unscale_cast_do_not_escape_and_local_scalar_byte_copy_detected()
+    {
+        use rcgjs_object::jir::repr::CellDef;
+
+        let mut interns = Interns::default();
+        let sym_copy = interns.intern_str("copy_nonoverlapping");
+        let t_u8 = TypeId(0);
+        let t_u16 = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_u8_ptr = TypeId(3);
+        let t_u8_mut_ptr = TypeId(4);
+        let t_u16_ptr = TypeId(5);
+        let t_u16_mut_ptr = TypeId(6);
+        let t_u32_ptr = TypeId(7);
+
+        interns.types.insert(make_desc(
+            0,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            Some((false, 8)),
+        ));
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 16,
+            },
+            2,
+            Some((false, 16)),
+        ));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            Some((false, 32)),
+        ));
+        interns.types.insert(make_desc(
+            3,
+            TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: false,
+            },
+            4,
+            None,
+        ));
+        interns.types.insert(make_desc(
+            4,
+            TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: true,
+            },
+            4,
+            None,
+        ));
+        interns.types.insert(make_desc(
+            5,
+            TypeKind::RawPointer {
+                pointee: t_u16,
+                mutable: false,
+            },
+            4,
+            None,
+        ));
+        interns.types.insert(make_desc(
+            6,
+            TypeKind::RawPointer {
+                pointee: t_u16,
+                mutable: true,
+            },
+            4,
+            None,
+        ));
+        interns.types.insert(make_desc(
+            7,
+            TypeKind::RawPointer {
+                pointee: t_u32,
+                mutable: false,
+            },
+            4,
+            None,
+        ));
+
+        // Case 1: encoding_rs-style `u16::from_le_bytes` local-scalar `copy_nonoverlapping(src_u8, &mut local_u16 as *mut u8, 2)`.
+        let mut f_le = make_func(
+            vec![t_u8_ptr, t_u16, t_u16_mut_ptr, t_u8_mut_ptr, t_u32, t_u16],
+            vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    op(None, OpKind::CellAlloc(CellId(0))),
+                    op(
+                        Some(1),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
+                    ),
+                    op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(1),
+                        },
+                    ),
+                    op(
+                        Some(2),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(0)),
+                            path: vec![],
+                            mutable: true,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: t_u16_mut_ptr,
+                            to: t_u8_mut_ptr,
+                        },
+                    ),
+                    op(
+                        Some(4),
+                        OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    ),
+                    op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_copy,
+                            types: vec![t_u8],
+                            args: vec![ValueId(0), ValueId(3), ValueId(4)],
+                            fallback: None,
+                            track_caller: rcgjs_object::jir::CallerLocation::default(),
+                        },
+                    ),
+                    op(Some(5), OpKind::CellLoad(CellId(0))),
+                ],
+                term: RTerm::Return(Some(ValueId(5))),
+            }],
+        );
+        f_le.cells.push(CellDef {
+            ty: t_u16,
+            origin: OriginId(0),
+            boxed: true,
+        });
+        let hits = find_local_scalar_byte_copies(&f_le, &interns);
+        assert_eq!(hits.len(), 1, "expected 1 local scalar byte copy: {hits:?}");
+        assert_eq!(hits[0].cast_val, ValueId(3));
+        assert_eq!(hits[0].cell, CellId(0));
+        assert_eq!(hits[0].kind, LocalScalarByteCopyKind::LoadFromBytes);
+        assert_eq!(hits[0].bits, 16);
+        assert!(!hits[0].signed);
+        assert_eq!(hits[0].width, 2);
+
+        // Wrong byte count (3 != 2) must be rejected.
+        let mut f_bad_count = f_le.clone();
+        f_bad_count.blocks[RBlockId(0)].plain_ops[5] = op(
+            Some(4),
+            OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+        );
+        assert!(find_local_scalar_byte_copies(&f_bad_count, &interns).is_empty());
+
+        // Case 2: same-origin aligned `copy_nonoverlapping` (`*const u16 -> *const u8` into
+        // `*mut u16 -> *mut u8`, count = 4) and direct `PtrToPtr` cast back to `*const u16`
+        // are already lowered cleanly without `scale_scalar` -> must NOT escape.
+        let f_same = make_func(
+            vec![
+                t_u16_ptr,
+                t_u16_mut_ptr,
+                t_u8_ptr,
+                t_u8_mut_ptr,
+                t_u32,
+                t_u16_ptr,
+            ],
+            vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: t_u16_ptr,
+                            to: t_u8_ptr,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: t_u16_mut_ptr,
+                            to: t_u8_mut_ptr,
+                        },
+                    ),
+                    op(
+                        Some(4),
+                        OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                    ),
+                    op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_copy,
+                            types: vec![t_u8],
+                            args: vec![ValueId(2), ValueId(3), ValueId(4)],
+                            fallback: None,
+                            track_caller: rcgjs_object::jir::CallerLocation::default(),
+                        },
+                    ),
+                    op(
+                        Some(5),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: t_u8_ptr,
+                            to: t_u16_ptr,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }],
+        );
+        let reached = reachable_blocks(&f_same, &interns.types);
+        let (uses, cell_reads) = collect_value_uses(&f_same, &reached);
+        let def_map = collect_def_map(&f_same, &reached);
+        let zero_consts = collect_zero_consts(&f_same, &reached);
+        let u_consts = collect_unsigned_consts(&f_same, &interns.types, &reached);
+        let u16_orig = ScalarOrigin {
+            bits: 16,
+            signed: false,
+            is_char: false,
+            size: 2,
+        };
+        let scalar_origins = propagate_scalar_origins(
+            &f_same,
+            &reached,
+            &interns.types,
+            &[
+                (ValueId(2), ScalarView::IntOrChar(u16_orig)),
+                (ValueId(3), ScalarView::IntOrChar(u16_orig)),
+            ],
+        );
+        let empty_items = BTreeMap::new();
+        let empty_std = BTreeSet::new();
+        // Verify via `matches_exact_unscale_target` and `copy_nonoverlapping` handling:
+        assert!(matches_exact_unscale_target(
+            &interns.types,
+            t_u16_ptr,
+            t_u16,
+            2,
+            Some(u16_orig)
+        ));
+        assert!(!matches_exact_unscale_target(
+            &interns.types,
+            t_u32_ptr,
+            t_u16,
+            2,
+            Some(u16_orig)
+        ));
+        let dummy_link = LinkItem {
+            name: JsName::new("f_same".to_owned()),
+            kind: rcgjs_object::item::ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: rcgjs_object::item::Linkage::internal(),
+            debug_path: "demo::f_same".to_owned(),
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: rcgjs_object::object::ItemMap::default(),
+            dts: None,
+            optimization: rcgjs_object::item::OptimizationInfo::default(),
+            allocator_provider: rcgjs_object::item::AllocatorProvider::default(),
+            jir: rcgjs_object::item::LinkJir::default(),
+        };
+        let cx = ByteViewFuncCx {
+            item: &dummy_link,
+            func: &f_same,
+            table: &interns.types,
+            interns: &interns,
+            items: &empty_items,
+            std_crate_ids: &empty_std,
+            in_stdlib_alloc: false,
+            reached,
+            def_map,
+            uses,
+            cell_reads,
+            zero_consts,
+            u_consts,
+            scalar_origins,
+            debug: false,
+        };
+        assert_eq!(
+            cx.scale_value_escapes(ValueId(2), 2, t_u16, Some(u16_orig)),
+            None,
+            "same-origin aligned copy_nonoverlapping + exact unscale cast must not escape"
+        );
+        assert_eq!(
+            cx.scale_value_escapes(ValueId(3), 2, t_u16, Some(u16_orig)),
+            None
+        );
+
+        // Phase-1 fail-closed check: `f_le` (plain byte ptr -> local u16) MUST still report escape
+        // (`copy_origin`) so `elide_scale_scalar` stays `false` until Phase 2 lowers it inline.
+        let (raw_le, scalar_le) = analyze_func(
+            &dummy_link,
+            &f_le,
+            &interns,
+            &empty_items,
+            &empty_std,
+            false,
+        );
+        assert!(!raw_le);
+        assert!(
+            scalar_le,
+            "local_scalar_byte_copy must remain fail-closed in Phase 1"
+        );
     }
 }

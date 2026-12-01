@@ -10,7 +10,11 @@ use super::super::ast_util::{
     stmts_definitely_diverge, WriteScanMode,
 };
 use super::unroll::{detect_loop_counter, CounterInfo};
-use super::util::{count_stmts, expr_has_non_panic_call, stmts_have_mutating_nested_fn};
+use super::util::{
+    collect_any_prop_name_writes_expr, collect_any_prop_name_writes_stmts, count_stmts,
+    expr_has_non_panic_call, stmts_have_index_write, stmts_have_mutating_nested_fn,
+    stmts_have_non_panic_call,
+};
 
 // =================================================================================================
 // 4. Dominated Redundant Guard Elimination & Constant-Table / Bitmask Bounds
@@ -66,6 +70,28 @@ impl PureKey {
             Self::BitAnd(a, b) => a.has_member() || b.has_member(),
         }
     }
+
+    fn mentions_any_prop(&self, props: &HashSet<String>) -> bool {
+        match self {
+            Self::Const(_) | Self::Ident(_) => false,
+            Self::Member(_, p) => props.contains(p),
+            Self::UShr0(a) | Self::BitOr0(a) | Self::AddConst(a, _) | Self::SubConst(a, _) => {
+                a.mentions_any_prop(props)
+            }
+            Self::BitAnd(a, b) => a.mentions_any_prop(props) || b.mentions_any_prop(props),
+        }
+    }
+
+    fn is_non_nan_key(&self) -> bool {
+        match self {
+            Self::Const(_) | Self::UShr0(_) | Self::BitOr0(_) | Self::BitAnd(..) => true,
+            Self::Member(_, prop) => {
+                prop == "len" || prop == "length" || prop == rcgjs_object::ptr::LEN
+            }
+            Self::AddConst(a, _) | Self::SubConst(a, _) => a.is_non_nan_key(),
+            Self::Ident(_) => false,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -74,6 +100,8 @@ struct GuardEnv {
     known_false: HashSet<String>,
     /// Pairs `(idx_key, len_key)` proven `idx < len`.
     known_lt: HashSet<(PureKey, PureKey)>,
+    /// Pairs `(a_key, b_key)` proven `a <= b` (multi-slice length domination & equality).
+    known_le: HashSet<(PureKey, PureKey)>,
     /// Maps bool var `H` -> `(idx_key, len_key)` when `H = idx < len`.
     bool_lt_def: HashMap<String, (PureKey, PureKey)>,
     /// Maps local var `v` -> canonical pure expression (e.g. `t = g >>> 0` -> `UShr0(Ident("g"))`).
@@ -84,11 +112,13 @@ struct GuardEnv {
     alias_deps: HashMap<String, Vec<String>>,
     bool_lt_deps: HashMap<String, Vec<String>>,
     known_lt_deps: HashMap<String, Vec<(PureKey, PureKey)>>,
+    known_le_deps: HashMap<String, Vec<(PureKey, PureKey)>>,
     /// Member-bearing entries tracked explicitly so `invalidate_members` is O(member entries)
     /// rather than scanning all pure scalar entries on every function call.
     member_aliases: Vec<String>,
     member_bool_lts: Vec<String>,
     member_known_lts: Vec<(PureKey, PureKey)>,
+    member_known_les: Vec<(PureKey, PureKey)>,
 }
 
 impl GuardEnv {
@@ -131,6 +161,57 @@ impl GuardEnv {
         }
     }
 
+    fn insert_known_le(&mut self, pair: (PureKey, PureKey)) {
+        if pair.0 == pair.1 {
+            return;
+        }
+        if self.known_le.insert(pair.clone()) {
+            if pair.0.has_member() || pair.1.has_member() {
+                self.member_known_les.push(pair.clone());
+            }
+            let mut refs = Vec::new();
+            pair.0.collect_idents(&mut refs);
+            pair.1.collect_idents(&mut refs);
+            for r in refs {
+                self.known_le_deps.entry(r).or_default().push(pair.clone());
+            }
+        }
+    }
+
+    fn resolve_raw_key(&self, expr: &Expr) -> Option<PureKey> {
+        if let Some(c) = exact_u32(expr) {
+            return Some(PureKey::Const(c));
+        }
+        match expr {
+            Expr::Ident(id) => Some(PureKey::Ident(id.clone())),
+            Expr::Member(obj, prop) => match obj.as_ref() {
+                Expr::Ident(base) => Some(PureKey::Member(base.clone(), prop.clone())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn record_le_exprs(&mut self, l: &Expr, r: &Expr) {
+        if let (Some(lk), Some(rk)) = (self.resolve_key(l), self.resolve_key(r)) {
+            self.insert_known_le((lk, rk));
+        }
+        if let (Some(rlk), Some(rrk)) = (self.resolve_raw_key(l), self.resolve_raw_key(r)) {
+            self.insert_known_le((rlk, rrk));
+        }
+    }
+
+    fn record_lt_exprs(&mut self, l: &Expr, r: &Expr) {
+        if let (Some(lk), Some(rk)) = (self.resolve_key(l), self.resolve_key(r)) {
+            self.insert_known_lt((lk.clone(), rk.clone()));
+            self.insert_known_le((lk, rk));
+        }
+        if let (Some(rlk), Some(rrk)) = (self.resolve_raw_key(l), self.resolve_raw_key(r)) {
+            self.insert_known_lt((rlk.clone(), rrk.clone()));
+            self.insert_known_le((rlk, rrk));
+        }
+    }
+
     fn invalidate(&mut self, ident: &str) {
         self.known_true.remove(ident);
         self.known_false.remove(ident);
@@ -164,6 +245,11 @@ impl GuardEnv {
                 self.known_lt.remove(&pair);
             }
         }
+        if let Some(pairs) = self.known_le_deps.remove(ident) {
+            for pair in pairs {
+                self.known_le.remove(&pair);
+            }
+        }
     }
 
     /// Invalidates all keys that read heap properties (`Member(obj, prop)`), preserving pure
@@ -186,6 +272,68 @@ impl GuardEnv {
         for pair in self.member_known_lts.drain(..) {
             self.known_lt.remove(&pair);
         }
+        for pair in self.member_known_les.drain(..) {
+            self.known_le.remove(&pair);
+        }
+    }
+
+    /// Fine-grained invalidation for call-free loops: preserves invariant `.len`/`$l` facts like
+    /// `k.len <= m.len && k.len <= n.len` when the loop never writes `.len`/`$l`.
+    fn invalidate_prop_names(&mut self, written_props: &HashSet<String>, has_index_write: bool) {
+        if written_props.is_empty() && !has_index_write {
+            return;
+        }
+        let mut props = written_props.clone();
+        if has_index_write {
+            props.insert("length".to_owned());
+        }
+        let mut kept_aliases = Vec::new();
+        for k in self.member_aliases.drain(..) {
+            if self
+                .expr_alias
+                .get(&k)
+                .is_some_and(|v| v.mentions_any_prop(&props))
+            {
+                self.expr_alias.remove(&k);
+            } else {
+                kept_aliases.push(k);
+            }
+        }
+        self.member_aliases = kept_aliases;
+
+        let mut kept_blt = Vec::new();
+        for k in self.member_bool_lts.drain(..) {
+            if self
+                .bool_lt_def
+                .get(&k)
+                .is_some_and(|(a, b)| a.mentions_any_prop(&props) || b.mentions_any_prop(&props))
+            {
+                self.bool_lt_def.remove(&k);
+            } else {
+                kept_blt.push(k);
+            }
+        }
+        self.member_bool_lts = kept_blt;
+
+        let mut kept_lt = Vec::new();
+        for pair in self.member_known_lts.drain(..) {
+            if pair.0.mentions_any_prop(&props) || pair.1.mentions_any_prop(&props) {
+                self.known_lt.remove(&pair);
+            } else {
+                kept_lt.push(pair);
+            }
+        }
+        self.member_known_lts = kept_lt;
+
+        let mut kept_le = Vec::new();
+        for pair in self.member_known_les.drain(..) {
+            if pair.0.mentions_any_prop(&props) || pair.1.mentions_any_prop(&props) {
+                self.known_le.remove(&pair);
+            } else {
+                kept_le.push(pair);
+            }
+        }
+        self.member_known_les = kept_le;
     }
 
     fn resolve_key(&self, expr: &Expr) -> Option<PureKey> {
@@ -256,6 +404,7 @@ impl GuardEnv {
                 self.known_true.insert(h.clone());
                 if let Some((a, b)) = self.bool_lt_def.get(h).cloned() {
                     self.insert_known_lt((a.clone(), b.clone()));
+                    self.insert_known_le((a.clone(), b.clone()));
                     if let (PureKey::Ident(var), PureKey::Const(c)) = (&a, &b) {
                         if *c >= 1 {
                             self.tighten_upper(var, c - 1);
@@ -266,22 +415,42 @@ impl GuardEnv {
             Expr::Unary(UnOp::Not, inner) => {
                 if let Expr::Ident(b) = inner.as_ref() {
                     self.known_false.insert(b.clone());
+                } else {
+                    self.record_cond_false(inner);
                 }
             }
             Expr::Binary(BinOp::Lt, l, r) => {
-                if let (Some(lk), Some(rk)) = (self.resolve_key(l), self.resolve_key(r)) {
-                    self.insert_known_lt((lk, rk));
-                }
+                self.record_lt_exprs(l, r);
                 if let (Expr::Ident(v), Some(c)) = (l.as_ref(), exact_u32(r)) {
                     if c >= 1 {
                         self.tighten_upper(v, c - 1);
                     }
                 }
             }
+            Expr::Binary(BinOp::Gt, l, r) => {
+                self.record_lt_exprs(r, l);
+                if let (Some(c), Expr::Ident(v)) = (exact_u32(l), r.as_ref()) {
+                    if c >= 1 {
+                        self.tighten_upper(v, c - 1);
+                    }
+                }
+            }
             Expr::Binary(BinOp::Le, l, r) => {
+                self.record_le_exprs(l, r);
                 if let (Expr::Ident(v), Some(c)) = (l.as_ref(), exact_u32(r)) {
                     self.tighten_upper(v, c);
                 }
+            }
+            Expr::Binary(BinOp::Ge, l, r) => {
+                self.record_le_exprs(r, l);
+                if let (Some(c), Expr::Ident(v)) = (exact_u32(l), r.as_ref()) {
+                    self.tighten_upper(v, c);
+                }
+            }
+            Expr::Binary(BinOp::StrictEq, l, r) => {
+                // `NaN === NaN` is false, so `l === r` guarantees neither is NaN and `l <= r && r <= l`.
+                self.record_le_exprs(l, r);
+                self.record_le_exprs(r, l);
             }
             Expr::Binary(BinOp::And, l, r) => {
                 self.record_cond_true(l);
@@ -292,11 +461,81 @@ impl GuardEnv {
     }
 
     fn record_cond_false(&mut self, cond: &Expr) {
-        if let Expr::Unary(UnOp::Not, inner) = cond {
-            self.record_cond_true(inner);
-        } else if let Expr::Ident(b) = cond {
-            self.known_false.insert(b.clone());
+        match cond {
+            Expr::Unary(UnOp::Not, inner) => self.record_cond_true(inner),
+            Expr::Ident(b) => {
+                self.known_false.insert(b.clone());
+            }
+            Expr::Binary(BinOp::StrictNe, l, r) => {
+                // `NaN !== x` is true, so `l !== r` being false proves `l === r` (non-NaN).
+                self.record_le_exprs(l, r);
+                self.record_le_exprs(r, l);
+            }
+            Expr::Binary(BinOp::Gt, l, r) => {
+                if let (Some(lk), Some(rk)) = (self.resolve_key(l), self.resolve_key(r)) {
+                    if lk.is_non_nan_key() && rk.is_non_nan_key() {
+                        self.record_le_exprs(l, r);
+                    }
+                }
+            }
+            Expr::Binary(BinOp::Lt, l, r) => {
+                if let (Some(lk), Some(rk)) = (self.resolve_key(l), self.resolve_key(r)) {
+                    if lk.is_non_nan_key() && rk.is_non_nan_key() {
+                        self.record_le_exprs(r, l);
+                    }
+                }
+            }
+            Expr::Binary(BinOp::Or, l, r) => {
+                self.record_cond_false(l);
+                self.record_cond_false(r);
+            }
+            _ => {}
         }
+    }
+
+    fn is_le_proven(&self, a: &PureKey, b: &PureKey) -> bool {
+        if a == b || self.known_le.contains(&(a.clone(), b.clone())) {
+            return true;
+        }
+        // 1-hop transitivity: `a <= mid && mid <= b`.
+        for (x, mid) in &self.known_le {
+            if x == a && self.known_le.contains(&(mid.clone(), b.clone())) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_lt_proven(&self, lk: &PureKey, rk: &PureKey) -> bool {
+        if self.known_lt.contains(&(lk.clone(), rk.clone())) {
+            return true;
+        }
+        // Multi-slice dominated/equal length transitivity: `lk < mid && mid <= rk`.
+        for (x, mid) in &self.known_lt {
+            if x == lk && self.is_le_proven(mid, rk) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_lt_expr_proven(&self, l: &Expr, r: &Expr) -> bool {
+        if let (Some(lk), Some(rk)) = (self.resolve_key(l), self.resolve_key(r)) {
+            if self.is_lt_proven(&lk, &rk) {
+                return true;
+            }
+        }
+        if let (Some(rlk), Some(rrk)) = (self.resolve_raw_key(l), self.resolve_raw_key(r)) {
+            if self.is_lt_proven(&rlk, &rrk) {
+                return true;
+            }
+        }
+        if let Some(len_c) = exact_u32(r) {
+            if self.expr_upper_bound(l).is_some_and(|hi| hi < len_c) {
+                return true;
+            }
+        }
+        false
     }
 
     fn tighten_upper(&mut self, var: &str, bound: u32) {
@@ -373,32 +612,44 @@ impl GuardEnv {
         match cond {
             Expr::Bool(false) => true,
             Expr::Ident(b) => self.known_false.contains(b),
+            Expr::Binary(BinOp::Ge, l, r) => self.is_lt_expr_proven(l, r),
+            Expr::Binary(BinOp::Le, l, r) => self.is_lt_expr_proven(r, l),
             Expr::Unary(UnOp::Not, inner) => match inner.as_ref() {
                 Expr::Ident(h) => {
                     self.known_true.contains(h)
                         || self
                             .bool_lt_def
                             .get(h)
-                            .is_some_and(|pair| self.known_lt.contains(pair))
+                            .is_some_and(|(a, b)| self.is_lt_proven(a, b))
                 }
-                Expr::Binary(BinOp::Lt, l, r) => {
-                    if let (Some(lk), Some(rk)) = (self.resolve_key(l), self.resolve_key(r)) {
-                        if self.known_lt.contains(&(lk, rk)) {
-                            return true;
-                        }
-                    }
-                    if let Some(len_c) = exact_u32(r) {
-                        if self.expr_upper_bound(l).is_some_and(|hi| hi < len_c) {
-                            return true;
-                        }
-                    }
-                    false
-                }
+                Expr::Binary(BinOp::Lt, l, r) => self.is_lt_expr_proven(l, r),
+                Expr::Binary(BinOp::Gt, l, r) => self.is_lt_expr_proven(r, l),
                 _ => false,
             },
             _ => false,
         }
     }
+}
+
+fn collect_math_min_upper_keys(expr: &Expr, env: &GuardEnv) -> Vec<PureKey> {
+    let Expr::Call(callee, args) = expr else {
+        return Vec::new();
+    };
+    if args.len() != 2 || math_member(callee) != Some("min") {
+        return Vec::new();
+    }
+    let mut keys = Vec::new();
+    for a in args {
+        if let Some(k) = env.resolve_key(a) {
+            keys.push(k);
+        }
+        if let Some(rk) = env.resolve_raw_key(a) {
+            if !keys.contains(&rk) {
+                keys.push(rk);
+            }
+        }
+    }
+    keys
 }
 
 fn stmts_have_if(stmts: &[Stmt]) -> bool {
@@ -432,6 +683,7 @@ fn apply_guard_expr_step(expr: &Expr, env: &mut GuardEnv) {
                     _ => None,
                 };
                 let alias_key = env.resolve_key(rhs);
+                let min_keys = collect_math_min_upper_keys(rhs, env);
                 let mut rhs_written = HashSet::new();
                 collect_written_idents_expr(rhs, &mut rhs_written);
                 for w in rhs_written {
@@ -448,11 +700,24 @@ fn apply_guard_expr_step(expr: &Expr, env: &mut GuardEnv) {
                 }
                 if let Some(ak) = alias_key {
                     if !ak.mentions_ident(&dst) {
-                        env.insert_alias(dst, ak);
+                        env.insert_alias(dst.clone(), ak);
+                    }
+                }
+                for mk in min_keys {
+                    if !mk.mentions_ident(&dst) {
+                        env.insert_known_le((PureKey::Ident(dst.clone()), mk));
                     }
                 }
             } else {
-                env.invalidate_members();
+                match lhs.as_ref() {
+                    Expr::Index(..) => env.invalidate_prop_names(&HashSet::new(), true),
+                    Expr::Member(_, prop) => {
+                        let mut p = HashSet::new();
+                        p.insert(prop.clone());
+                        env.invalidate_prop_names(&p, false);
+                    }
+                    _ => env.invalidate_members(),
+                }
                 let mut written = HashSet::new();
                 collect_written_idents_expr(lhs, &mut written);
                 collect_written_idents_expr(rhs, &mut written);
@@ -477,12 +742,14 @@ fn apply_guard_expr_step(expr: &Expr, env: &mut GuardEnv) {
 fn apply_guard_decl(name: &str, init: Option<&Expr>, env: &mut GuardEnv) {
     let mut alias_key = None;
     let mut ub = None;
+    let mut min_keys = Vec::new();
     if let Some(e) = init {
         if expr_has_non_panic_call(e) {
             env.invalidate_members();
         }
         ub = env.expr_upper_bound(e);
         alias_key = env.resolve_key(e);
+        min_keys = collect_math_min_upper_keys(e, env);
         let mut written = HashSet::new();
         collect_written_idents_expr(e, &mut written);
         for w in written {
@@ -496,6 +763,11 @@ fn apply_guard_decl(name: &str, init: Option<&Expr>, env: &mut GuardEnv) {
     if let Some(ak) = alias_key {
         if !ak.mentions_ident(name) {
             env.insert_alias(name.to_owned(), ak);
+        }
+    }
+    for mk in min_keys {
+        if !mk.mentions_ident(name) {
+            env.insert_known_le((PureKey::Ident(name.to_owned()), mk));
         }
     }
 }
@@ -594,7 +866,19 @@ fn elim_guards_in_block(stmts: &mut Vec<Stmt>, env: &mut GuardEnv) {
         }
 
         if let Some(lp) = stmts[i].as_loop_mut() {
-            env.invalidate_members();
+            let loop_has_call = lp.cond.as_deref().is_some_and(expr_has_non_panic_call)
+                || stmts_have_non_panic_call(lp.body);
+            if loop_has_call {
+                env.invalidate_members();
+            } else {
+                let mut prop_writes = HashSet::new();
+                if let Some(cond) = lp.cond.as_deref() {
+                    collect_any_prop_name_writes_expr(cond, &mut prop_writes);
+                }
+                collect_any_prop_name_writes_stmts(lp.body, &mut prop_writes);
+                let has_idx_w = stmts_have_index_write(lp.body);
+                env.invalidate_prop_names(&prop_writes, has_idx_w);
+            }
             let mut written = HashSet::new();
             if let Some(cond) = lp.cond.as_deref() {
                 collect_written_idents_expr(cond, &mut written);
@@ -724,6 +1008,76 @@ struct VersionEnv {
     active_masked: HashMap<String, Expr>,
     /// Variables initialized to exact `u32` constants.
     active_consts: HashMap<String, u32>,
+    /// Variables proven non-null on entry (e.g. object literal or prior `.prop` dereference).
+    non_null: HashSet<String>,
+    /// Pairs `(a, b)` proven `a <= b` at this program point (e.g. `k.len <= m.len`).
+    known_le: Vec<(Expr, Expr)>,
+}
+
+fn is_slice_len_prop(prop: &str) -> bool {
+    prop == "len" || prop == "length" || prop == rcgjs_object::ptr::LEN
+}
+
+fn is_slice_len_member_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Member(obj, prop) if matches!(obj.as_ref(), Expr::Ident(_)) && is_slice_len_prop(prop)
+    )
+}
+
+fn expr_has_member(expr: &Expr) -> bool {
+    match expr {
+        Expr::Member(..) => true,
+        Expr::Binary(_, l, r) => expr_has_member(l) || expr_has_member(r),
+        Expr::Unary(_, e) => expr_has_member(e),
+        _ => false,
+    }
+}
+
+fn collect_uncond_member_bases(expr: &Expr, out: &mut HashSet<String>) {
+    match expr {
+        Expr::Member(obj, _) => {
+            if let Expr::Ident(id) = obj.as_ref() {
+                out.insert(id.clone());
+            }
+            collect_uncond_member_bases(obj, out);
+        }
+        Expr::Binary(op, l, r) => {
+            collect_uncond_member_bases(l, out);
+            if !matches!(op, BinOp::And | BinOp::Or) {
+                collect_uncond_member_bases(r, out);
+            }
+        }
+        Expr::Unary(_, e) => collect_uncond_member_bases(e, out),
+        Expr::Assign(l, r) | Expr::CompoundAssign(_, l, r) => {
+            collect_uncond_member_bases(r, out);
+            if !matches!(l.as_ref(), Expr::Ident(_)) {
+                collect_uncond_member_bases(l, out);
+            }
+        }
+        Expr::Index(o, i) => {
+            collect_uncond_member_bases(o, out);
+            collect_uncond_member_bases(i, out);
+        }
+        Expr::Call(c, args) | Expr::New(c, args) => {
+            collect_uncond_member_bases(c, out);
+            for a in args {
+                collect_uncond_member_bases(a, out);
+            }
+        }
+        Expr::Cond(c, _, _) => collect_uncond_member_bases(c, out),
+        Expr::Seq(items) | Expr::Array(items) => {
+            for e in items {
+                collect_uncond_member_bases(e, out);
+            }
+        }
+        Expr::Object(entries) => {
+            for (_, v) in entries {
+                collect_uncond_member_bases(v, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl VersionEnv {
@@ -732,11 +1086,134 @@ impl VersionEnv {
         self.active_masked
             .retain(|_, mask_expr| !expr_reads_ident(mask_expr, ident));
         self.active_consts.remove(ident);
+        self.non_null.remove(ident);
+        self.known_le
+            .retain(|(a, b)| !expr_reads_ident(a, ident) && !expr_reads_ident(b, ident));
     }
 
     fn invalidate_all(&mut self, idents: &HashSet<String>) {
         for ident in idents {
             self.invalidate(ident);
+        }
+    }
+
+    fn invalidate_member_les(&mut self) {
+        self.known_le
+            .retain(|(a, b)| !expr_has_member(a) && !expr_has_member(b));
+    }
+
+    fn record_le(&mut self, a: Expr, b: Expr) {
+        if a == b || expr_has_side_effect(&a) || expr_has_side_effect(&b) {
+            return;
+        }
+        if !self.known_le.iter().any(|(x, y)| x == &a && y == &b) {
+            self.known_le.push((a, b));
+        }
+    }
+
+    fn record_cond_true(&mut self, cond: &Expr) {
+        match cond {
+            Expr::Binary(BinOp::And, l, r) => {
+                self.record_cond_true(l);
+                self.record_cond_true(r);
+            }
+            Expr::Binary(BinOp::Le | BinOp::Lt, l, r) => {
+                self.record_le((**l).clone(), (**r).clone());
+            }
+            Expr::Binary(BinOp::Ge | BinOp::Gt, l, r) => {
+                self.record_le((**r).clone(), (**l).clone());
+            }
+            Expr::Binary(BinOp::StrictEq, l, r) => {
+                self.record_le((**l).clone(), (**r).clone());
+                self.record_le((**r).clone(), (**l).clone());
+            }
+            Expr::Unary(UnOp::Not, inner) => self.record_cond_false(inner),
+            _ => {}
+        }
+    }
+
+    fn record_cond_false(&mut self, cond: &Expr) {
+        match cond {
+            Expr::Unary(UnOp::Not, inner) => self.record_cond_true(inner),
+            Expr::Binary(BinOp::Or, l, r) => {
+                self.record_cond_false(l);
+                self.record_cond_false(r);
+            }
+            Expr::Binary(BinOp::StrictNe, l, r) => {
+                self.record_le((**l).clone(), (**r).clone());
+                self.record_le((**r).clone(), (**l).clone());
+            }
+            Expr::Binary(BinOp::Gt, l, r)
+                if (is_slice_len_member_expr(l) || exact_u32(l).is_some())
+                    && (is_slice_len_member_expr(r) || exact_u32(r).is_some()) =>
+            {
+                self.record_le((**l).clone(), (**r).clone());
+            }
+            Expr::Binary(BinOp::Lt, l, r)
+                if (is_slice_len_member_expr(l) || exact_u32(l).is_some())
+                    && (is_slice_len_member_expr(r) || exact_u32(r).is_some()) =>
+            {
+                self.record_le((**r).clone(), (**l).clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn proves_le(&self, a: &Expr, b: &Expr) -> bool {
+        if a == b {
+            return true;
+        }
+        if self.known_le.iter().any(|(x, y)| x == a && y == b) {
+            return true;
+        }
+        self.known_le
+            .iter()
+            .any(|(x, mid)| x == a && self.known_le.iter().any(|(m2, y)| m2 == mid && y == b))
+    }
+
+    fn record_binding(&mut self, id: &str, rhs: &Expr, no_assigned: &HashSet<String>) {
+        collect_uncond_member_bases(rhs, &mut self.non_null);
+        if expr_has_non_panic_call(rhs) {
+            self.invalidate_member_les();
+        }
+        let mut rhs_w = HashSet::new();
+        collect_written_idents_expr(rhs, &mut rhs_w);
+        self.invalidate_all(&rhs_w);
+        let mask = extract_bitand_mask(rhs, no_assigned).filter(|m| !expr_reads_ident(m, id));
+        let c_val = exact_u32(rhs);
+        let is_nn = matches!(rhs, Expr::Object(_) | Expr::Array(_) | Expr::New(..))
+            || matches!(rhs, Expr::Ident(src) if self.non_null.contains(src));
+        let math_min_args = match rhs {
+            Expr::Call(c, args) if args.len() == 2 && math_member(c) == Some("min") => {
+                Some((args[0].clone(), args[1].clone()))
+            }
+            _ => None,
+        };
+        let copy_src = (!expr_has_side_effect(rhs)
+            && !expr_reads_ident(rhs, id)
+            && (matches!(rhs, Expr::Ident(_)) || is_slice_len_member_expr(rhs)))
+        .then(|| rhs.clone());
+        self.invalidate(id);
+        if let Some(m) = mask {
+            self.active_masked.insert(id.to_owned(), m);
+        }
+        if let Some(c) = c_val {
+            self.active_consts.insert(id.to_owned(), c);
+        }
+        if is_nn {
+            self.non_null.insert(id.to_owned());
+        }
+        if let Some((a, b)) = math_min_args {
+            if !expr_reads_ident(&a, id) {
+                self.record_le(Expr::Ident(id.to_owned()), a);
+            }
+            if !expr_reads_ident(&b, id) {
+                self.record_le(Expr::Ident(id.to_owned()), b);
+            }
+        }
+        if let Some(src) = copy_src {
+            self.record_le(Expr::Ident(id.to_owned()), src.clone());
+            self.record_le(src, Expr::Ident(id.to_owned()));
         }
     }
 }
@@ -764,6 +1241,20 @@ fn version_loops_in_block(stmts: &mut [Stmt], env: &mut VersionEnv) {
         if stmts[i].as_loop().is_some() {
             let pre_loop_env = env.clone();
             if let Some(lp) = stmts[i].as_loop_mut() {
+                if lp.cond.as_deref().is_some_and(expr_has_non_panic_call)
+                    || stmts_have_non_panic_call(lp.body)
+                {
+                    env.invalidate_member_les();
+                } else {
+                    let mut prop_w = HashSet::new();
+                    if let Some(c) = lp.cond.as_deref() {
+                        collect_any_prop_name_writes_expr(c, &mut prop_w);
+                    }
+                    collect_any_prop_name_writes_stmts(lp.body, &mut prop_w);
+                    if !prop_w.is_empty() || stmts_have_index_write(lp.body) {
+                        env.invalidate_member_les();
+                    }
+                }
                 let mut w = HashSet::new();
                 if let Some(c) = lp.cond.as_deref() {
                     collect_written_idents_expr(c, &mut w);
@@ -782,44 +1273,80 @@ fn version_loops_in_block(stmts: &mut [Stmt], env: &mut VersionEnv) {
         }
         match &mut stmts[i] {
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                let mut rhs_w = HashSet::new();
-                collect_written_idents_expr(rhs, &mut rhs_w);
-                env.invalidate_all(&rhs_w);
                 if let Expr::Ident(id) = lhs.as_ref() {
                     let id = id.clone();
-                    let mask = extract_bitand_mask(rhs, &no_assigned)
-                        .filter(|m| !expr_reads_ident(m, &id));
-                    let c_val = exact_u32(rhs);
-                    env.invalidate(&id);
-                    if let Some(m) = mask {
-                        env.active_masked.insert(id.clone(), m);
-                    }
-                    if let Some(c) = c_val {
-                        env.active_consts.insert(id, c);
-                    }
+                    env.record_binding(&id, rhs, &no_assigned);
                 } else {
-                    let mut lhs_w = HashSet::new();
-                    collect_written_idents_expr(lhs, &mut lhs_w);
-                    env.invalidate_all(&lhs_w);
+                    collect_uncond_member_bases(rhs, &mut env.non_null);
+                    collect_uncond_member_bases(lhs, &mut env.non_null);
+                    if expr_has_non_panic_call(rhs)
+                        || expr_has_non_panic_call(lhs)
+                        || !matches!(lhs.as_ref(), Expr::Index(..))
+                    {
+                        env.invalidate_member_les();
+                    }
+                    let mut w = HashSet::new();
+                    collect_written_idents_expr(lhs, &mut w);
+                    collect_written_idents_expr(rhs, &mut w);
+                    env.invalidate_all(&w);
+                }
+            }
+            Stmt::Let(id, Some(rhs)) | Stmt::Const(id, rhs) => {
+                let id = id.clone();
+                env.record_binding(&id, rhs, &no_assigned);
+            }
+            Stmt::Lets(decls) => {
+                for (id, init) in decls {
+                    if let Some(rhs) = init {
+                        env.record_binding(id, rhs, &no_assigned);
+                    } else {
+                        env.invalidate(id);
+                    }
                 }
             }
             Stmt::If(cond, a, b) => {
+                collect_uncond_member_bases(cond, &mut env.non_null);
+                if expr_has_non_panic_call(cond) {
+                    env.invalidate_member_les();
+                }
                 let mut w = HashSet::new();
                 collect_written_idents_expr(cond, &mut w);
                 env.invalidate_all(&w);
+                let a_div = stmts_definitely_diverge(a);
                 if super::util::stmts_have_loop(a) {
                     let mut a_env = env.clone();
+                    a_env.record_cond_true(cond);
                     version_loops_in_block(a, &mut a_env);
                 }
-                collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
                 if let Some(b) = b {
+                    let b_div = stmts_definitely_diverge(b);
                     if super::util::stmts_have_loop(b) {
                         let mut b_env = env.clone();
+                        b_env.record_cond_false(cond);
                         version_loops_in_block(b, &mut b_env);
                     }
+                    if b_div && !a_div {
+                        env.record_cond_true(cond);
+                    } else if a_div && !b_div {
+                        env.record_cond_false(cond);
+                    }
+                    collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
                     collect_written_idents_stmts_with(b, &mut w, WriteScanMode::NON_DIVERGING);
+                    if (!a_div && stmts_have_non_panic_call(a))
+                        || (!b_div && stmts_have_non_panic_call(b))
+                    {
+                        env.invalidate_member_les();
+                    }
+                    env.invalidate_all(&w);
+                } else if a_div {
+                    env.record_cond_false(cond);
+                } else {
+                    collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
+                    if stmts_have_non_panic_call(a) {
+                        env.invalidate_member_les();
+                    }
+                    env.invalidate_all(&w);
                 }
-                env.invalidate_all(&w);
             }
             Stmt::Switch(disc, cases) => {
                 let mut w = HashSet::new();
@@ -1029,47 +1556,126 @@ fn is_panic_bounds_check_if(
     }
 }
 
-/// Resolves an expression into an affine form `scale * iv + offset` (exact over u32 without wrap
-/// when guards hold), walking through `local_defs` up to depth 10.
+#[derive(Clone, Copy, Debug)]
+struct AffineIv {
+    scale: i64,
+    offset: i64,
+    /// Maximum intermediate positive multiplier on `iv` (guards against intermediate overflow).
+    max_scale: i64,
+    /// Maximum intermediate positive additive offset (guards against intermediate overflow).
+    max_off: i64,
+    /// Minimum `iv` required so no intermediate or final value underflows below 0.
+    min_iv: i64,
+    /// True if any step used signed 32-bit coercion (`| 0`, `<<`, `Math.imul`), capping max at `i32::MAX`.
+    signed32: bool,
+}
+
+/// Resolves an expression into an affine form `scale * iv + offset` (exact over u32/i32 without
+/// wrap when guards hold), walking through `local_defs` up to depth 10.
 fn resolve_affine_iv(
     expr: &Expr,
     iv: &str,
     local_defs: &HashMap<String, Expr>,
     depth: u8,
-) -> Option<(i64, i64)> {
+) -> Option<AffineIv> {
     if depth >= 10 {
         return None;
     }
-    let inner = match expr {
-        Expr::Binary(BinOp::UShr, l, r) if exact_u32(r) == Some(0) => l.as_ref(),
-        Expr::Binary(BinOp::BitOr, l, r) if exact_i32(r) == Some(0) => l.as_ref(),
-        other => other,
-    };
-    if let Expr::Ident(id) = inner {
+    match expr {
+        Expr::Binary(BinOp::UShr, l, r) if exact_u32(r) == Some(0) => {
+            return resolve_affine_iv(l, iv, local_defs, depth + 1);
+        }
+        Expr::Binary(BinOp::BitOr, l, r) if exact_i32(r) == Some(0) => {
+            let mut a = resolve_affine_iv(l, iv, local_defs, depth + 1)?;
+            a.signed32 = true;
+            return Some(a);
+        }
+        _ => {}
+    }
+    if let Expr::Ident(id) = expr {
         if id == iv {
-            return Some((1, 0));
+            return Some(AffineIv {
+                scale: 1,
+                offset: 0,
+                max_scale: 1,
+                max_off: 0,
+                min_iv: 0,
+                signed32: false,
+            });
         }
         if let Some(def) = local_defs.get(id) {
             return resolve_affine_iv(def, iv, local_defs, depth + 1);
         }
         return None;
     }
-    match inner {
+    let scale_affine = |a: AffineIv, k: i64| -> Option<AffineIv> {
+        let new_scale = a.scale.checked_mul(k)?;
+        if !(1..=64).contains(&new_scale) {
+            return None;
+        }
+        let new_off = a.offset.checked_mul(k)?;
+        let new_max_scale = a.max_scale.checked_mul(k)?.max(new_scale);
+        let new_max_off = a.max_off.checked_mul(k)?.max(new_off);
+        Some(AffineIv {
+            scale: new_scale,
+            offset: new_off,
+            max_scale: new_max_scale,
+            max_off: new_max_off,
+            min_iv: a.min_iv,
+            signed32: true,
+        })
+    };
+    match expr {
         Expr::Binary(BinOp::Add, l, r) => {
             if let Some(c) = exact_u32(r) {
-                let (s, o) = resolve_affine_iv(l, iv, local_defs, depth + 1)?;
-                return Some((s, o + i64::from(c)));
+                let mut a = resolve_affine_iv(l, iv, local_defs, depth + 1)?;
+                a.offset = a.offset.checked_add(i64::from(c))?;
+                a.max_off = a.max_off.max(a.offset);
+                return Some(a);
             }
             if let Some(c) = exact_u32(l) {
-                let (s, o) = resolve_affine_iv(r, iv, local_defs, depth + 1)?;
-                return Some((s, o + i64::from(c)));
+                let mut a = resolve_affine_iv(r, iv, local_defs, depth + 1)?;
+                a.offset = a.offset.checked_add(i64::from(c))?;
+                a.max_off = a.max_off.max(a.offset);
+                return Some(a);
             }
-            None
+            // Support `iv + iv` -> `2 * iv`.
+            let a = resolve_affine_iv(l, iv, local_defs, depth + 1)?;
+            let b = resolve_affine_iv(r, iv, local_defs, depth + 1)?;
+            let new_scale = a.scale.checked_add(b.scale)?;
+            if !(1..=64).contains(&new_scale) {
+                return None;
+            }
+            let new_off = a.offset.checked_add(b.offset)?;
+            let new_max_scale = a.max_scale.checked_add(b.max_scale)?.max(new_scale);
+            let new_max_off = a.max_off.checked_add(b.max_off)?.max(new_off);
+            Some(AffineIv {
+                scale: new_scale,
+                offset: new_off,
+                max_scale: new_max_scale,
+                max_off: new_max_off,
+                min_iv: a.min_iv.max(b.min_iv),
+                signed32: a.signed32 || b.signed32,
+            })
         }
         Expr::Binary(BinOp::Sub, l, r) => {
             let c = exact_u32(r)?;
-            let (s, o) = resolve_affine_iv(l, iv, local_defs, depth + 1)?;
-            Some((s, o - i64::from(c)))
+            let mut a = resolve_affine_iv(l, iv, local_defs, depth + 1)?;
+            a.offset = a.offset.checked_sub(i64::from(c))?;
+            if a.offset < 0 {
+                // `scale * iv + offset >= 0` -> `iv >= ceil(-offset / scale)`
+                let need = (-a.offset + a.scale - 1) / a.scale;
+                a.min_iv = a.min_iv.max(need);
+            }
+            Some(a)
+        }
+        Expr::Binary(BinOp::Shl, l, r) => {
+            let sh = exact_u32(r)?;
+            if !(1..=6).contains(&sh) {
+                return None;
+            }
+            let a = resolve_affine_iv(l, iv, local_defs, depth + 1)?;
+            scale_affine(a, 1i64 << sh)
         }
         Expr::Call(callee, args) if args.len() == 2 => {
             if math_member(callee) != Some("imul") {
@@ -1077,14 +1683,14 @@ fn resolve_affine_iv(
             }
             if let Some(k) = exact_u32(&args[1]) {
                 if (1..=64).contains(&k) {
-                    let (s, o) = resolve_affine_iv(&args[0], iv, local_defs, depth + 1)?;
-                    return Some((s * i64::from(k), o * i64::from(k)));
+                    let a = resolve_affine_iv(&args[0], iv, local_defs, depth + 1)?;
+                    return scale_affine(a, i64::from(k));
                 }
             }
             if let Some(k) = exact_u32(&args[0]) {
                 if (1..=64).contains(&k) {
-                    let (s, o) = resolve_affine_iv(&args[1], iv, local_defs, depth + 1)?;
-                    return Some((s * i64::from(k), o * i64::from(k)));
+                    let a = resolve_affine_iv(&args[1], iv, local_defs, depth + 1)?;
+                    return scale_affine(a, i64::from(k));
                 }
             }
             None
@@ -1172,18 +1778,51 @@ fn resolve_base_iv_shape(
     None
 }
 
-fn derive_affine_guards(scale: i64, offset: i64, c: &CounterInfo, len: &Expr) -> Option<Vec<Expr>> {
-    if scale < 1 {
+fn build_strided_max_idx(end: &Expr, scale: i64, offset: i64) -> Expr {
+    let end_minus_1 = Expr::Binary(BinOp::Sub, Box::new(end.clone()), Box::new(Expr::Num(1.0)));
+    let scaled = Expr::Binary(
+        BinOp::Mul,
+        Box::new(end_minus_1),
+        Box::new(Expr::Num(scale as f64)),
+    );
+    if offset > 0 {
+        Expr::Binary(
+            BinOp::Add,
+            Box::new(scaled),
+            Box::new(Expr::Num(offset as f64)),
+        )
+    } else if offset < 0 {
+        Expr::Binary(
+            BinOp::Sub,
+            Box::new(scaled),
+            Box::new(Expr::Num((-offset) as f64)),
+        )
+    } else {
+        scaled
+    }
+}
+
+fn derive_affine_guards(aff: AffineIv, c: &CounterInfo, len: &Expr) -> Option<Vec<Expr>> {
+    let scale = aff.scale;
+    let offset = aff.offset;
+    if !(1..=64).contains(&scale) {
+        return None;
+    }
+    let limit = if aff.signed32 {
+        i64::from(i32::MAX)
+    } else {
+        i64::from(u32::MAX)
+    };
+    let max_off = aff.max_off.max(offset).max(0);
+    if max_off > limit {
         return None;
     }
     let mut guards = Vec::new();
-    // Lower-bound guard (no underflow on `iv + offset`).
-    let need_min: i64 = if offset < 0 {
-        // `scale * iv + offset >= 0` -> `iv >= ceil(-offset / scale)`
-        (-offset + scale - 1) / scale
-    } else {
-        0
-    };
+    // Lower-bound guard (no underflow on intermediate or final `scale * iv + offset`).
+    let mut need_min = aff.min_iv.max(0);
+    if offset < 0 {
+        need_min = need_min.max((-offset + scale - 1) / scale);
+    }
     if c.iv_min.is_none_or(|m| i64::from(m) < need_min) {
         guards.push(Expr::Binary(
             BinOp::Le,
@@ -1195,10 +1834,10 @@ fn derive_affine_guards(scale: i64, offset: i64, c: &CounterInfo, len: &Expr) ->
         if b_const == 0 {
             return Some(Vec::new());
         }
-        let max_val = scale
-            .checked_mul(i64::from(b_const) - 1)?
-            .checked_add(offset)?;
-        if max_val < 0 || max_val > i64::from(u32::MAX) {
+        let last_iv = i64::from(b_const) - 1;
+        let max_val = scale.checked_mul(last_iv)?.checked_add(offset)?;
+        let max_inter = aff.max_scale.checked_mul(last_iv)?.checked_add(max_off)?;
+        if max_val < 0 || max_val > limit || max_inter > limit {
             return None;
         }
         if let Some(lc) = exact_u32(len) {
@@ -1211,16 +1850,111 @@ fn derive_affine_guards(scale: i64, offset: i64, c: &CounterInfo, len: &Expr) ->
         ));
         return Some(guards);
     }
+
+    // Dynamic `bound` (`end`):
     if scale == 1 && offset <= 0 {
         // `iv + offset < bound <= len`
-        guards.push(Expr::Binary(
-            BinOp::Le,
-            Box::new(c.bound.clone()),
-            Box::new(len.clone()),
-        ));
+        if c.bound != *len {
+            guards.push(Expr::Binary(
+                BinOp::Le,
+                Box::new(c.bound.clone()),
+                Box::new(len.clone()),
+            ));
+        }
+        if max_off > 0 {
+            if !is_slice_len_member_expr(&c.bound) {
+                guards.push(Expr::Binary(
+                    BinOp::Le,
+                    Box::new(Expr::Num(0.0)),
+                    Box::new(c.bound.clone()),
+                ));
+            }
+            let sum_max = Expr::Binary(
+                BinOp::Add,
+                Box::new(c.bound.clone()),
+                Box::new(Expr::Num(max_off as f64)),
+            );
+            guards.push(Expr::Binary(
+                BinOp::Le,
+                Box::new(sum_max),
+                Box::new(Expr::Num((limit + 1) as f64)),
+            ));
+        }
         return Some(guards);
     }
-    None
+
+    if scale == 1 && offset > 0 {
+        // `0 <= end && end + offset <= len && end + max_off <= limit + 1`
+        if !is_slice_len_member_expr(&c.bound) {
+            guards.push(Expr::Binary(
+                BinOp::Le,
+                Box::new(Expr::Num(0.0)),
+                Box::new(c.bound.clone()),
+            ));
+        }
+        let end_plus_off = Expr::Binary(
+            BinOp::Add,
+            Box::new(c.bound.clone()),
+            Box::new(Expr::Num(offset as f64)),
+        );
+        guards.push(Expr::Binary(
+            BinOp::Le,
+            Box::new(end_plus_off.clone()),
+            Box::new(len.clone()),
+        ));
+        let limit_plus_1 = (limit + 1) as u64;
+        let len_proves_no_overflow =
+            max_off == offset && exact_u32(len).is_some_and(|lc| u64::from(lc) <= limit_plus_1);
+        if !len_proves_no_overflow {
+            let overflow_lhs = if max_off == offset {
+                end_plus_off
+            } else {
+                Expr::Binary(
+                    BinOp::Add,
+                    Box::new(c.bound.clone()),
+                    Box::new(Expr::Num(max_off as f64)),
+                )
+            };
+            guards.push(Expr::Binary(
+                BinOp::Le,
+                Box::new(overflow_lhs),
+                Box::new(Expr::Num(limit_plus_1 as f64)),
+            ));
+        }
+        return Some(guards);
+    }
+
+    // Small positive constant stride `scale > 1` (`2..=64`):
+    // `0 <= end && end <= max_end && (end === 0 || (end - 1) * scale + offset < len)`
+    let max_end = (limit - max_off) / aff.max_scale + 1;
+    if !is_slice_len_member_expr(&c.bound) {
+        guards.push(Expr::Binary(
+            BinOp::Le,
+            Box::new(Expr::Num(0.0)),
+            Box::new(c.bound.clone()),
+        ));
+    }
+    guards.push(Expr::Binary(
+        BinOp::Le,
+        Box::new(c.bound.clone()),
+        Box::new(Expr::Num(max_end as f64)),
+    ));
+    let max_idx = build_strided_max_idx(&c.bound, scale, offset);
+    let strided_guard = Expr::Binary(
+        BinOp::Or,
+        Box::new(Expr::Binary(
+            BinOp::StrictEq,
+            Box::new(c.bound.clone()),
+            Box::new(Expr::Num(0.0)),
+        )),
+        Box::new(Expr::Binary(
+            BinOp::Lt,
+            Box::new(max_idx),
+            Box::new(len.clone()),
+        )),
+    );
+    guards.push(strided_guard);
+    Some(guards)
 }
 
 fn derive_base_iv_guards(shape: BaseIvShape, c: &CounterInfo, len: &Expr) -> Vec<Expr> {
@@ -1323,13 +2057,70 @@ fn derive_base_iv_guards(shape: BaseIvShape, c: &CounterInfo, len: &Expr) -> Vec
     guards
 }
 
+/// Matches `base + c` (`c: u32`) or bare `base` (returning `c = 0`).
+fn split_add_u32(expr: &Expr) -> (&Expr, u32) {
+    if let Expr::Binary(BinOp::Add, l, r) = expr {
+        if let Some(c) = exact_u32(r) {
+            return (l.as_ref(), c);
+        }
+    }
+    (expr, 0)
+}
+
+/// Matches `end === 0 || (end - 1) * scale [+|- off] < len` and returns `(end, scale, off, len)`.
+fn parse_strided_guard(expr: &Expr) -> Option<(&Expr, u32, i64, &Expr)> {
+    let Expr::Binary(BinOp::Or, eq0, lt) = expr else {
+        return None;
+    };
+    let Expr::Binary(BinOp::StrictEq, eq_l, eq_r) = eq0.as_ref() else {
+        return None;
+    };
+    if exact_u32(eq_r) != Some(0) {
+        return None;
+    }
+    let end = eq_l.as_ref();
+    let Expr::Binary(BinOp::Lt, lhs, len) = lt.as_ref() else {
+        return None;
+    };
+    let (mul_part, offset): (&Expr, i64) = match lhs.as_ref() {
+        Expr::Binary(BinOp::Add, a, b) => (a.as_ref(), i64::from(exact_u32(b)?)),
+        Expr::Binary(BinOp::Sub, a, b) => (a.as_ref(), -i64::from(exact_u32(b)?)),
+        other => (other, 0),
+    };
+    let Expr::Binary(BinOp::Mul, sub_part, scale_e) = mul_part else {
+        return None;
+    };
+    let scale = exact_u32(scale_e)?;
+    let Expr::Binary(BinOp::Sub, s_end, one) = sub_part.as_ref() else {
+        return None;
+    };
+    if s_end.as_ref() != end || exact_u32(one) != Some(1) {
+        return None;
+    }
+    Some((end, scale, offset, len.as_ref()))
+}
+
 fn simplify_guards(all_guards: Vec<Expr>) -> Vec<Expr> {
     // First pass: record the strictest constant LHS for `K < rhs` (keep max K) and `C <= rhs`
-    // (keep max C), and strictest constant RHS for `lhs <= C` (keep min C).
+    // (keep max C), strictest constant RHS for `lhs <= C` (keep min C), strictest offset for
+    // `base + c <= rhs` (keep max c), and strictest offset for strided guards (keep max off).
     let mut max_lt: Vec<(Expr, u32)> = Vec::new();
     let mut max_le: Vec<(Expr, u32)> = Vec::new();
     let mut min_le_rhs: Vec<(Expr, u64)> = Vec::new();
+    let mut max_add_le: Vec<(Expr, Expr, u32)> = Vec::new();
+    let mut max_strided_off: Vec<(Expr, u32, Expr, i64)> = Vec::new();
     for g in &all_guards {
+        if let Some((end, scale, off, len)) = parse_strided_guard(g) {
+            if let Some((_, _, _, cur)) = max_strided_off
+                .iter_mut()
+                .find(|(e, s, l, _)| e == end && *s == scale && l == len)
+            {
+                *cur = (*cur).max(off);
+            } else {
+                max_strided_off.push((end.clone(), scale, len.clone(), off));
+            }
+            continue;
+        }
         match g {
             Expr::Binary(BinOp::Lt, l, r) => {
                 if let Some(k) = exact_u32(l) {
@@ -1347,6 +2138,16 @@ fn simplify_guards(all_guards: Vec<Expr>) -> Vec<Expr> {
                     } else {
                         max_le.push((r.as_ref().clone(), c));
                     }
+                } else {
+                    let (base, add_c) = split_add_u32(l);
+                    if let Some((_, _, cur)) = max_add_le
+                        .iter_mut()
+                        .find(|(b, rhs, _)| b == base && rhs == r.as_ref())
+                    {
+                        *cur = (*cur).max(add_c);
+                    } else {
+                        max_add_le.push((base.clone(), r.as_ref().clone(), add_c));
+                    }
                 }
                 if let Some(c) = exact_u64(r) {
                     if let Some((_, cur)) = min_le_rhs.iter_mut().find(|(e, _)| e == l.as_ref()) {
@@ -1362,6 +2163,16 @@ fn simplify_guards(all_guards: Vec<Expr>) -> Vec<Expr> {
 
     let mut deduped: Vec<Expr> = Vec::new();
     for g in &all_guards {
+        if let Some((end, scale, off, len)) = parse_strided_guard(g) {
+            if let Some((_, _, _, max_o)) = max_strided_off
+                .iter()
+                .find(|(e, s, l, _)| e == end && *s == scale && l == len)
+            {
+                if off < *max_o {
+                    continue;
+                }
+            }
+        }
         if let Expr::Binary(BinOp::Le, l, r) = g {
             // If `all_guards` already contains strict `l < r`, drop weaker `l <= r`.
             let has_strict = all_guards
@@ -1386,6 +2197,16 @@ fn simplify_guards(all_guards: Vec<Expr>) -> Vec<Expr> {
                         continue;
                     }
                 }
+            } else {
+                let (base, add_c) = split_add_u32(l);
+                if let Some((_, _, max_c)) = max_add_le
+                    .iter()
+                    .find(|(b, rhs, _)| b == base && rhs == r.as_ref())
+                {
+                    if add_c < *max_c {
+                        continue;
+                    }
+                }
             }
             if let Some(c) = exact_u64(r) {
                 if let Some((_, min_c)) = min_le_rhs.iter().find(|(e, _)| e == l.as_ref()) {
@@ -1407,13 +2228,23 @@ fn try_version_loop_at(
     loop_idx: usize,
     pre_loop_env: &VersionEnv,
 ) -> Option<Stmt> {
-    let body = enclosing[loop_idx].as_loop()?.body;
+    let lp = enclosing[loop_idx].as_loop()?;
+    let body = lp.body;
     if count_stmts(body) > 180 {
         return None;
     }
 
     let mut assigned_in_loop = HashSet::new();
     collect_written_idents_stmts_with(body, &mut assigned_in_loop, WriteScanMode::NON_DIVERGING);
+    let loop_has_call =
+        lp.cond.is_some_and(expr_has_non_panic_call) || stmts_have_non_panic_call(body);
+    let mut prop_writes_in_loop = HashSet::new();
+    if let Some(c) = lp.cond {
+        collect_any_prop_name_writes_expr(c, &mut prop_writes_in_loop);
+    }
+    collect_any_prop_name_writes_stmts(body, &mut prop_writes_in_loop);
+    let loop_has_index_write = stmts_have_index_write(body);
+
     let counter = detect_loop_counter(
         enclosing,
         loop_idx,
@@ -1428,12 +2259,25 @@ fn try_version_loop_at(
         &pre_loop_env.active_masked,
     );
 
+    // Any object whose property is read in the loop's entry condition (`while (i < k.len)`)
+    // is non-null on entry too.
+    let mut entry_non_null = pre_loop_env.non_null.clone();
+    if let Some(c) = lp.cond {
+        collect_uncond_member_bases(c, &mut entry_non_null);
+    } else if let Some(c) = &counter {
+        collect_uncond_member_bases(&c.bound, &mut entry_non_null);
+    }
+
     // Clone the loop and strip all bounds checks we can prove with invariant pre-loop guards.
     let mut fast_loop = enclosing[loop_idx].clone();
     let mut stripper = CheckStripper {
         counter: counter.as_ref(),
         loop_masked: &loop_masked,
         assigned_in_loop: &assigned_in_loop,
+        entry_non_null: &entry_non_null,
+        loop_has_call,
+        prop_writes_in_loop: &prop_writes_in_loop,
+        loop_has_index_write,
         all_guards: Vec::new(),
         removed: 0,
     };
@@ -1446,7 +2290,13 @@ fn try_version_loop_at(
         return None;
     }
 
-    let mut deduped = simplify_guards(stripper.all_guards);
+    // Drop guards already proven by dominating pre-loop checks (`k.len <= m.len`, `Math.min`, etc.).
+    let filtered_guards: Vec<Expr> = stripper
+        .all_guards
+        .into_iter()
+        .filter(|g| !matches!(g, Expr::Binary(BinOp::Le, l, r) if pre_loop_env.proves_le(l, r)))
+        .collect();
+    let mut deduped = simplify_guards(filtered_guards);
     if deduped.is_empty() {
         // Every check proved unconditionally! No versioning needed.
         return Some(fast_loop);
@@ -1496,6 +2346,10 @@ struct CheckStripper<'a> {
     counter: Option<&'a CounterInfo>,
     loop_masked: &'a HashMap<String, Expr>,
     assigned_in_loop: &'a HashSet<String>,
+    entry_non_null: &'a HashSet<String>,
+    loop_has_call: bool,
+    prop_writes_in_loop: &'a HashSet<String>,
+    loop_has_index_write: bool,
     all_guards: Vec<Expr>,
     removed: usize,
 }
@@ -1508,7 +2362,8 @@ impl CheckStripper<'_> {
         local_defs: &HashMap<String, Expr>,
     ) -> Option<Vec<Expr>> {
         // Resolve `len` through up to 4 hops of `local_defs` (e.g. `ao = $hl_0; N = ao;`), then
-        // verify `len` is a constant u32 or a loop-invariant identifier.
+        // verify `len` is a constant u32, loop-invariant identifier, or invariant non-null
+        // slice/vec length property (`m.len`, `m.$l`, `m.length`).
         let mut resolved_len = len.clone();
         for _ in 0..4 {
             let Expr::Ident(id) = &resolved_len else {
@@ -1522,6 +2377,16 @@ impl CheckStripper<'_> {
         let len = &resolved_len;
         let len_inv = match len {
             Expr::Ident(id) => !self.assigned_in_loop.contains(id),
+            Expr::Member(obj, prop) if is_slice_len_prop(prop) => match obj.as_ref() {
+                Expr::Ident(id) => {
+                    !self.assigned_in_loop.contains(id)
+                        && !self.loop_has_call
+                        && !self.prop_writes_in_loop.contains(prop)
+                        && (prop != "length" || !self.loop_has_index_write)
+                        && self.entry_non_null.contains(id)
+                }
+                _ => false,
+            },
             other => exact_u32(other).is_some(),
         };
         if !len_inv {
@@ -1567,9 +2432,9 @@ impl CheckStripper<'_> {
 
         let c = self.counter?;
 
-        // 3. Affine in `iv`: `scale * iv + offset`.
-        if let Some((scale, offset)) = resolve_affine_iv(idx, &c.iv, local_defs, 0) {
-            if let Some(guards) = derive_affine_guards(scale, offset, c, len) {
+        // 3. Affine in `iv`: `scale * iv + offset` (supports positive offsets & small strides).
+        if let Some(aff) = resolve_affine_iv(idx, &c.iv, local_defs, 0) {
+            if let Some(guards) = derive_affine_guards(aff, c, len) {
                 return Some(guards);
             }
         }

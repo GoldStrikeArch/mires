@@ -143,13 +143,146 @@ fn hoist_props_in_block(stmts: &mut Vec<Stmt>, cx: &mut HoistPropsCx<'_>, state:
 fn record_binding_init(name: &str, init: Option<&Expr>, state: &mut LicmState) {
     if let Some(rhs) = init {
         state.record_unconditional_expr(rhs);
-        let guaranteed_nn = is_guaranteed_non_null_rhs(rhs);
+        let alias = match rhs {
+            Expr::Member(base, prop) => match base.as_ref() {
+                Expr::Ident(b) => Some((b.clone(), prop.clone())),
+                _ => None,
+            },
+            _ => None,
+        };
+        let guaranteed_nn = is_guaranteed_non_null_rhs_in(rhs, state);
         state.invalidate_ident(name);
         if guaranteed_nn {
             state.non_null.insert(name.to_owned());
         }
+        if let Some((b, p)) = alias {
+            if b != name {
+                state.prop_aliases.insert(name.to_owned(), (b, p));
+            }
+        }
     } else {
         state.invalidate_ident(name);
+    }
+}
+
+fn step_expr_licm_state(expr: &Expr, state: &mut LicmState) {
+    match expr {
+        Expr::Seq(items) => {
+            for item in items {
+                step_expr_licm_state(item, state);
+            }
+        }
+        Expr::Assign(lhs, rhs) => {
+            state.record_unconditional_expr(rhs);
+            if let Expr::Ident(dst) = lhs.as_ref() {
+                let dst_clone = dst.clone();
+                let alias = match rhs.as_ref() {
+                    Expr::Member(base, prop) => match base.as_ref() {
+                        Expr::Ident(b) => Some((b.clone(), prop.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let guaranteed_nn = is_guaranteed_non_null_rhs_in(rhs, state);
+                state.invalidate_ident(&dst_clone);
+                if guaranteed_nn {
+                    state.non_null.insert(dst_clone.clone());
+                }
+                if let Some((b, p)) = alias {
+                    if b != dst_clone {
+                        state.prop_aliases.insert(dst_clone, (b, p));
+                    }
+                }
+            } else {
+                state.record_unconditional_expr(lhs);
+                if let Expr::Member(_, prop) = lhs.as_ref() {
+                    state.invalidate_prop_name(prop);
+                }
+                let mut written = HashSet::new();
+                collect_written_idents_expr(lhs, &mut written);
+                for w in written {
+                    state.invalidate_ident(&w);
+                }
+            }
+        }
+        other => {
+            state.record_unconditional_expr(other);
+            let mut written = HashSet::new();
+            collect_written_idents_expr(other, &mut written);
+            for w in written {
+                state.invalidate_ident(&w);
+            }
+        }
+    }
+}
+
+fn join_licm_states(a: &LicmState, b: &LicmState) -> LicmState {
+    let non_null = a.non_null.intersection(&b.non_null).cloned().collect();
+    let non_null_props = a
+        .non_null_props
+        .intersection(&b.non_null_props)
+        .cloned()
+        .collect();
+    let prop_aliases = a
+        .prop_aliases
+        .iter()
+        .filter(|(k, v)| b.prop_aliases.get(*k) == Some(*v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    LicmState {
+        non_null,
+        non_null_props,
+        prop_aliases,
+    }
+}
+
+fn update_licm_state_stmts(stmts: &[Stmt], state: &mut LicmState) {
+    for stmt in stmts {
+        match stmt {
+            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
+                step_expr_licm_state(e, state);
+            }
+            Stmt::Let(n, init) => record_binding_init(n, init.as_ref(), state),
+            Stmt::Const(n, rhs) => record_binding_init(n, Some(rhs), state),
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    record_binding_init(n, init.as_ref(), state);
+                }
+            }
+            Stmt::Block(b) => update_licm_state_stmts(b, state),
+            Stmt::If(cond, a, b) => {
+                state.record_unconditional_expr(cond);
+                let mut a_st = state.clone();
+                update_licm_state_stmts(a, &mut a_st);
+                let a_div = stmts_definitely_diverge(a);
+                if let Some(eb) = b {
+                    let mut b_st = state.clone();
+                    update_licm_state_stmts(eb, &mut b_st);
+                    let b_div = stmts_definitely_diverge(eb);
+                    if b_div && !a_div {
+                        *state = a_st;
+                    } else if a_div && !b_div {
+                        *state = b_st;
+                    } else {
+                        *state = join_licm_states(&a_st, &b_st);
+                    }
+                } else if !a_div {
+                    *state = join_licm_states(state, &a_st);
+                }
+            }
+            other => {
+                let mut written = HashSet::new();
+                let mut prop_w = HashSet::new();
+                collect_written_idents_stmts_with(
+                    std::slice::from_ref(other),
+                    &mut written,
+                    WriteScanMode::NON_DIVERGING,
+                );
+                collect_any_prop_name_writes_stmts(std::slice::from_ref(other), &mut prop_w);
+                let has_call = stmts_have_non_panic_call(std::slice::from_ref(other));
+                state.invalidate_effects(written, prop_w, has_call);
+            }
+        }
     }
 }
 
@@ -161,27 +294,45 @@ fn hoist_props_if(
     state: &mut LicmState,
 ) {
     state.record_unconditional_expr(cond);
+    let mut a_st = state.clone();
     if stmts_have_loop(a) {
-        let mut a_st = state.clone();
         hoist_props_in_block(a, cx, &mut a_st);
-    }
-    if let Some(b) = b {
-        if stmts_have_loop(b) {
-            let mut b_st = state.clone();
-            hoist_props_in_block(b, cx, &mut b_st);
+        // Step any trailing loop-free statements after the last loop in `a`.
+        if let Some(last_lp) = a
+            .iter()
+            .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
+        {
+            update_licm_state_stmts(&a[last_lp + 1..], &mut a_st);
         }
+    } else {
+        update_licm_state_stmts(a, &mut a_st);
     }
-    let mut written = HashSet::new();
-    let mut prop_w = HashSet::new();
-    collect_written_idents_stmts_with(a, &mut written, WriteScanMode::NON_DIVERGING);
-    collect_any_prop_name_writes_stmts(a, &mut prop_w);
-    let mut has_call = stmts_have_non_panic_call(a);
-    if let Some(b) = b {
-        collect_written_idents_stmts_with(b, &mut written, WriteScanMode::NON_DIVERGING);
-        collect_any_prop_name_writes_stmts(b, &mut prop_w);
-        has_call |= stmts_have_non_panic_call(b);
+    let a_div = stmts_definitely_diverge(a);
+
+    if let Some(eb) = b {
+        let mut b_st = state.clone();
+        if stmts_have_loop(eb) {
+            hoist_props_in_block(eb, cx, &mut b_st);
+            if let Some(last_lp) = eb
+                .iter()
+                .rposition(|s| stmts_have_loop(std::slice::from_ref(s)))
+            {
+                update_licm_state_stmts(&eb[last_lp + 1..], &mut b_st);
+            }
+        } else {
+            update_licm_state_stmts(eb, &mut b_st);
+        }
+        let b_div = stmts_definitely_diverge(eb);
+        if b_div && !a_div {
+            *state = a_st;
+        } else if a_div && !b_div {
+            *state = b_st;
+        } else {
+            *state = join_licm_states(&a_st, &b_st);
+        }
+    } else if !a_div {
+        *state = join_licm_states(state, &a_st);
     }
-    state.invalidate_effects(written, prop_w, has_call);
 }
 
 fn hoist_props_switch(
@@ -252,50 +403,14 @@ fn hoist_props_in_stmt(stmt: &mut Stmt, cx: &mut HoistPropsCx<'_>, state: &mut L
                 state.invalidate_effects(written, std::iter::empty(), true);
             }
         },
-        Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-            state.record_unconditional_expr(rhs);
-            if let Expr::Ident(dst) = lhs.as_ref() {
-                let dst_clone = dst.clone();
-                let alias = match rhs.as_ref() {
-                    Expr::Member(base, prop) => match base.as_ref() {
-                        Expr::Ident(b) => Some((b.clone(), prop.clone())),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                let guaranteed_nn = is_guaranteed_non_null_rhs(rhs)
-                    || alias
-                        .as_ref()
-                        .is_some_and(|pair| state.non_null_props.contains(pair));
-                state.invalidate_ident(&dst_clone);
-                if guaranteed_nn {
-                    state.non_null.insert(dst_clone.clone());
-                }
-                if let Some((b, p)) = alias {
-                    if b != dst_clone {
-                        state.prop_aliases.insert(dst_clone, (b, p));
-                    }
-                }
-            } else {
-                state.record_unconditional_expr(lhs);
-                if let Expr::Member(_, prop) = lhs.as_ref() {
-                    state.invalidate_prop_name(prop);
-                }
-            }
+        Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
+            step_expr_licm_state(e, state);
         }
         Stmt::Let(n, init) => record_binding_init(n, init.as_ref(), state),
         Stmt::Const(n, rhs) => record_binding_init(n, Some(rhs), state),
         Stmt::Lets(decls) => {
             for (n, init) in decls {
                 record_binding_init(n, init.as_ref(), state);
-            }
-        }
-        Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) => {
-            state.record_unconditional_expr(e);
-            let mut written = HashSet::new();
-            collect_written_idents_expr(e, &mut written);
-            for w in written {
-                state.invalidate_ident(&w);
             }
         }
         _ => {}
@@ -363,7 +478,9 @@ fn analyze_loop_hoist_candidates(
                 if let Some(body0) = iter0_body {
                     for s in body0 {
                         match s {
-                            Stmt::ExprStmt(e) if !expr_has_non_panic_call(e) => {
+                            Stmt::ExprStmt(e) | Stmt::Const(_, e) | Stmt::Let(_, Some(e))
+                                if !expr_has_non_panic_call(e) =>
+                            {
                                 collect_unconditional_prop_bases_expr(e, &mut loop_non_null);
                             }
                             Stmt::If(cond, then_b, None)
@@ -371,6 +488,10 @@ fn analyze_loop_hoist_candidates(
                                     && !expr_has_non_panic_call(cond) =>
                             {
                                 collect_unconditional_prop_bases_expr(cond, &mut loop_non_null);
+                            }
+                            Stmt::If(cond, _, _) if !expr_has_non_panic_call(cond) => {
+                                collect_unconditional_prop_bases_expr(cond, &mut loop_non_null);
+                                break;
                             }
                             _ => break,
                         }
@@ -612,9 +733,34 @@ fn is_slice_prop(prop: &str) -> bool {
     )
 }
 
-fn is_guaranteed_non_null_rhs(expr: &Expr) -> bool {
+fn is_non_null_rt_method(name: &str) -> bool {
+    matches!(
+        name,
+        "sfp"
+            | "bstr_bytes"
+            | "str_bytes"
+            | "slice"
+            | "subslice"
+            | "unwindow_slice"
+            | "scale"
+            | "scale_scalar"
+            | "unscale"
+            | "unscale_scalar"
+    ) || name.starts_with("nv_with_cap_")
+        || name.starts_with("nv_zeroed_")
+        || name.starts_with("nv_from_slice_")
+}
+
+fn is_guaranteed_non_null_rhs_in(expr: &Expr, state: &LicmState) -> bool {
     match expr {
         Expr::Object(_) | Expr::Array(_) | Expr::New(..) => true,
+        Expr::Ident(src) => state.non_null.contains(src),
+        Expr::Member(obj, prop) => {
+            matches!(obj.as_ref(), Expr::Ident(b) if state.non_null_props.contains(&(b.clone(), prop.clone())))
+        }
+        Expr::Cond(_, t, e) => {
+            is_guaranteed_non_null_rhs_in(t, state) && is_guaranteed_non_null_rhs_in(e, state)
+        }
         Expr::Call(callee, _) => match callee.as_ref() {
             Expr::Ident(n) => {
                 n.contains("_deref$")
@@ -627,11 +773,9 @@ fn is_guaranteed_non_null_rhs(expr: &Expr) -> bool {
                     || n.contains("$deref_mut$")
                     || n.contains("$as_slice$")
                     || n.contains("$as_mut_slice$")
-                    || n == "$rt_sfp"
-                    || n == "$rt_bstr_bytes"
-                    || n == "$rt_str_bytes"
+                    || n.strip_prefix("$rt_").is_some_and(is_non_null_rt_method)
             }
-            _ => matches!(rt_member(callee), Some("sfp" | "bstr_bytes" | "str_bytes")),
+            _ => rt_member(callee).is_some_and(is_non_null_rt_method),
         },
         _ => false,
     }
@@ -815,6 +959,51 @@ fn propagate_loop_slice_aliases_expr(expr: &mut Expr, aliases: &HashMap<String, 
     Rewriter(aliases).visit_expr_mut(expr);
 }
 
+fn propagate_loop_slice_aliases_assign(
+    expr: &mut Expr,
+    assigned_in_loop: &HashSet<String>,
+    aliases: &mut HashMap<String, String>,
+) {
+    match expr {
+        Expr::Seq(items) => {
+            for item in items {
+                propagate_loop_slice_aliases_assign(item, assigned_in_loop, aliases);
+            }
+        }
+        Expr::Assign(lhs, rhs) => {
+            propagate_loop_slice_aliases_expr(rhs, aliases);
+            if let Expr::Ident(dst) = lhs.as_ref() {
+                let dst = dst.clone();
+                aliases.remove(&dst);
+                if let Expr::Ident(src) = rhs.as_ref() {
+                    if !assigned_in_loop.contains(src) && src != &dst {
+                        aliases.insert(dst, src.clone());
+                    }
+                }
+            } else {
+                if let Expr::Member(base, _) = lhs.as_mut() {
+                    propagate_loop_slice_aliases_expr(base, aliases);
+                } else {
+                    propagate_loop_slice_aliases_expr(lhs, aliases);
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(lhs, &mut w);
+                for k in w {
+                    aliases.remove(&k);
+                }
+            }
+        }
+        other => {
+            propagate_loop_slice_aliases_expr(other, aliases);
+            let mut w = HashSet::new();
+            collect_written_idents_expr(other, &mut w);
+            for k in w {
+                aliases.remove(&k);
+            }
+        }
+    }
+}
+
 fn propagate_loop_slice_aliases_stmts(
     stmts: &mut [Stmt],
     assigned_in_loop: &HashSet<String>,
@@ -822,30 +1011,20 @@ fn propagate_loop_slice_aliases_stmts(
 ) {
     for stmt in stmts.iter_mut() {
         match stmt {
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+            Stmt::ExprStmt(e) => {
+                propagate_loop_slice_aliases_assign(e, assigned_in_loop, aliases);
+            }
+            Stmt::Const(dst, rhs) | Stmt::Let(dst, Some(rhs)) => {
                 propagate_loop_slice_aliases_expr(rhs, aliases);
-                if let Expr::Ident(dst) = lhs.as_ref() {
-                    let dst = dst.clone();
-                    aliases.remove(&dst);
-                    if let Expr::Ident(src) = rhs.as_ref() {
-                        if !assigned_in_loop.contains(src) && src != &dst {
-                            aliases.insert(dst, src.clone());
-                        }
-                    }
-                } else {
-                    if let Expr::Member(base, _) = lhs.as_mut() {
-                        propagate_loop_slice_aliases_expr(base, aliases);
-                    } else {
-                        propagate_loop_slice_aliases_expr(lhs, aliases);
-                    }
-                    let mut w = HashSet::new();
-                    collect_written_idents_expr(lhs, &mut w);
-                    for k in w {
-                        aliases.remove(&k);
+                let dst = dst.clone();
+                aliases.remove(&dst);
+                if let Expr::Ident(src) = rhs {
+                    if !assigned_in_loop.contains(src) && src != &dst {
+                        aliases.insert(dst, src.clone());
                     }
                 }
             }
-            Stmt::ExprStmt(e) | Stmt::Throw(e) | Stmt::Return(Some(e)) | Stmt::Const(_, e) => {
+            Stmt::Throw(e) | Stmt::Return(Some(e)) => {
                 propagate_loop_slice_aliases_expr(e, aliases);
                 let mut w = HashSet::new();
                 collect_written_idents_expr(e, &mut w);
@@ -958,6 +1137,18 @@ fn collect_first_eval_prop_bases_expr(
         Expr::Assign(lhs, rhs) if matches!(lhs.as_ref(), Expr::Ident(id) if local_names.contains(id)) => {
             collect_first_eval_prop_bases_expr(rhs, local_names, out)
         }
+        Expr::Seq(items) => {
+            for item in items {
+                if !collect_first_eval_prop_bases_expr(item, local_names, out) {
+                    return false;
+                }
+            }
+            true
+        }
+        Expr::Call(callee, _) => {
+            collect_first_eval_prop_bases_expr(callee, local_names, out);
+            false
+        }
         _ => false,
     }
 }
@@ -993,12 +1184,18 @@ fn extract_iter0_guard_and_bases(stmt: &Stmt) -> Option<(Expr, HashSet<String>)>
     let mut bases = HashSet::new();
     for s in body0 {
         match s {
-            Stmt::ExprStmt(e) if !expr_has_non_panic_call(e) => {
+            Stmt::ExprStmt(e) | Stmt::Const(_, e) | Stmt::Let(_, Some(e))
+                if !expr_has_non_panic_call(e) =>
+            {
                 collect_unconditional_prop_bases_expr(e, &mut bases);
             }
             Stmt::If(cond, then_b, None)
                 if stmts_definitely_diverge(then_b) && !expr_has_non_panic_call(cond) =>
             {
+                collect_unconditional_prop_bases_expr(cond, &mut bases);
+                break;
+            }
+            Stmt::If(cond, _, _) if !expr_has_non_panic_call(cond) => {
                 collect_unconditional_prop_bases_expr(cond, &mut bases);
                 break;
             }

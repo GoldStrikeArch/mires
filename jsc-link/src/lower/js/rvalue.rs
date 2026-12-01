@@ -2416,9 +2416,39 @@ impl<'a> JsCx<'a> {
                 .unwrap_or_else(jsast::undefined));
         }
         match &descriptor.kind {
-            TypeKind::Array { .. }
-            | TypeKind::Closure { .. }
-            | TypeKind::CoroutineClosure { .. } => Ok(jsast::array(values)),
+            TypeKind::Array { element, length } => {
+                if self.opts.is_optimized()
+                    && !table.needs_clone(*element)
+                    && (8..=0x7fff_ffff).contains(length)
+                    && values.len() == *length as usize
+                {
+                    if let Some((ctor, is_float)) = typed_array_ctor(table, *element) {
+                        let crosses_union = table.crosses_transparent_union(*element);
+                        if values
+                            .iter()
+                            .all(|v| is_typed_array_zero_elem(v, is_float, crosses_union))
+                        {
+                            return Ok(jsast::new(
+                                jsast::id(ctor),
+                                vec![jsast::num(*length as f64)],
+                            ));
+                        }
+                        if let Some(first) = values.first() {
+                            if super::ast_util::is_pure_atom(first)
+                                && values.iter().skip(1).all(|v| v == first)
+                            {
+                                let alloc =
+                                    jsast::new(jsast::id(ctor), vec![jsast::num(*length as f64)]);
+                                return Ok(jsast::method_call(alloc, "fill", vec![first.clone()]));
+                            }
+                        }
+                    }
+                }
+                Ok(jsast::array(values))
+            }
+            TypeKind::Closure { .. } | TypeKind::CoroutineClosure { .. } => {
+                Ok(jsast::array(values))
+            }
             TypeKind::Coroutine { .. } => {
                 let upvars = values
                     .into_iter()
@@ -2511,51 +2541,11 @@ impl<'a> JsCx<'a> {
         is_constant: bool,
     ) -> Expr {
         if !self.table.needs_clone(element_ty) {
-            if self.opts.is_optimized()
-                && (8..=0x7fff_ffff).contains(&count)
-                && !self
-                    .table
-                    .get(element_ty)
-                    .is_some_and(|d| d.js.crosses_transparent_union)
-            {
-                let typed_ctor = match self
-                    .table
-                    .get(self.table.peeled(element_ty))
-                    .map(|d| &d.kind)
-                {
-                    Some(TypeKind::Integer {
-                        signed: false,
-                        bits: 8,
-                    }) => Some("Uint8Array"),
-                    Some(TypeKind::Integer {
-                        signed: true,
-                        bits: 8,
-                    }) => Some("Int8Array"),
-                    Some(TypeKind::Integer {
-                        signed: false,
-                        bits: 16,
-                    }) => Some("Uint16Array"),
-                    Some(TypeKind::Integer {
-                        signed: true,
-                        bits: 16,
-                    }) => Some("Int16Array"),
-                    Some(TypeKind::Integer {
-                        signed: false,
-                        bits: 32,
-                    }) => Some("Uint32Array"),
-                    Some(TypeKind::Integer {
-                        signed: true,
-                        bits: 32,
-                    }) => Some("Int32Array"),
-                    Some(TypeKind::Float { bits: 32 }) => Some("Float32Array"),
-                    Some(TypeKind::Float { bits: 64 }) => Some("Float64Array"),
-                    _ => None,
-                };
-                if let Some(ctor) = typed_ctor {
+            if self.opts.is_optimized() && (8..=0x7fff_ffff).contains(&count) {
+                if let Some((ctor, is_float)) = typed_array_ctor(self.table, element_ty) {
                     let alloc = jsast::new(jsast::id(ctor), vec![jsast::num(count as f64)]);
-                    let is_pos_zero = matches!(&element, Expr::Num(n) if *n == 0.0 && n.is_sign_positive())
-                        || matches!(&element, Expr::RawNum(s) if s == "0");
-                    return if is_pos_zero {
+                    let crosses_union = self.table.crosses_transparent_union(element_ty);
+                    return if is_typed_array_zero_elem(&element, is_float, crosses_union) {
                         alloc
                     } else {
                         jsast::method_call(alloc, "fill", vec![element])
@@ -2792,6 +2782,82 @@ fn reinterp_scalar_kind(table: &TypeTable, ty: TypeId) -> Option<&'static str> {
     }
 }
 
+/// Returns `(ctor_name, is_float)` when `element_ty` (unwrapping transparent wrappers and
+/// transparent unions such as `MaybeUninit<T>` of identical byte size) has a TypedArray-eligible
+/// scalar JS representation.
+fn typed_array_ctor(table: &TypeTable, element_ty: TypeId) -> Option<(&'static str, bool)> {
+    let peeled = table.peeled(element_ty);
+    if value::size_of(table, element_ty)? != value::size_of(table, peeled)? {
+        return None;
+    }
+    match table.get(peeled).map(|d| &d.kind) {
+        Some(TypeKind::Integer {
+            signed: false,
+            bits: 8,
+        }) => Some(("Uint8Array", false)),
+        Some(TypeKind::Integer {
+            signed: true,
+            bits: 8,
+        }) => Some(("Int8Array", false)),
+        Some(TypeKind::Integer {
+            signed: false,
+            bits: 16,
+        }) => Some(("Uint16Array", false)),
+        Some(TypeKind::Integer {
+            signed: true,
+            bits: 16,
+        }) => Some(("Int16Array", false)),
+        Some(TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        }) => Some(("Uint32Array", false)),
+        Some(TypeKind::Integer {
+            signed: true,
+            bits: 32,
+        }) => Some(("Int32Array", false)),
+        Some(TypeKind::Float { bits: 32 }) => Some(("Float32Array", true)),
+        Some(TypeKind::Float { bits: 64 }) => Some(("Float64Array", true)),
+        _ => None,
+    }
+}
+
+/// Whether `element` initializes every lane of a newly constructed JS TypedArray to all-zero bits
+/// (so `new <TypedArray>(N)` needs no `.fill(...)`).
+///
+/// For `Float32Array`/`Float64Array`, `-0.0` is NOT treated as zero because its sign bit differs
+/// from `+0.0`. For transparent unions (`MaybeUninit<T>`), `undefined` / pure `void ...` represents
+/// uninitialized storage, for which TypedArray's spec-guaranteed zero fill is sound.
+fn is_typed_array_zero_elem(element: &Expr, is_float: bool, crosses_union: bool) -> bool {
+    if matches!(element, Expr::Num(n) if *n == 0.0 && (!is_float || n.is_sign_positive()))
+        || matches!(element, Expr::RawNum(s) if s == "0")
+    {
+        return true;
+    }
+    if !is_float
+        && matches!(
+            element,
+            Expr::Unary(jsast::UnOp::Neg, inner)
+                if matches!(inner.as_ref(), Expr::Num(n) if *n == 0.0)
+                    || matches!(inner.as_ref(), Expr::RawNum(s) if s == "0")
+        )
+    {
+        return true;
+    }
+    if crosses_union {
+        if matches!(element, Expr::Undefined) {
+            return true;
+        }
+        if matches!(
+            element,
+            Expr::Unary(jsast::UnOp::Void, inner)
+                if super::ast_util::is_side_effect_free_expr(inner)
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Rounds to `f32` precision if `ty` is `f32`.
 fn float_round(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId, value: Expr) -> Expr {
     match value::float_bits(table, ty) {
@@ -2803,3 +2869,347 @@ fn float_round(table: &rcgjs_object::jir::types::TypeTable, ty: TypeId, value: E
 /// Unused marker to keep `ValueId` imported for the doc references above.
 #[allow(dead_code, reason = "keeps ValueId in scope for rustdoc links")]
 fn _value_id(_: ValueId) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgjs_object::jir::interns::Interns;
+    use rcgjs_object::jir::semantic::DefinitionId;
+    use rcgjs_object::jir::types::{
+        FieldDescriptor, IntFacts, JsFacts, LayoutFacts, TransparentField, TypeDescriptor,
+        TypeMeta, VariantDescriptor,
+    };
+
+    fn scalar_desc(
+        id: u128,
+        kind: TypeKind,
+        size: u64,
+        int: Option<(bool, u32)>,
+    ) -> TypeDescriptor {
+        let tid = TypeId(id);
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(size),
+                align: Some(size.max(1)),
+                sized: true,
+                zst: size == 0,
+                ..LayoutFacts::default()
+            },
+            js: JsFacts {
+                int: int.map(|(signed, bits)| IntFacts {
+                    signed,
+                    bits,
+                    repr: if bits > 32 {
+                        IntRepr::BigInt
+                    } else {
+                        IntRepr::Number
+                    },
+                }),
+                is_indirect: false,
+                needs_clone: false,
+                peeled: tid,
+                transparent: None,
+                crosses_transparent_union: false,
+                enum_repr: None,
+                is_primitive_enum: false,
+                unsized_tail: None,
+                byte_element: matches!(int, Some((_, 8))),
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+            meta: TypeMeta::default(),
+        }
+    }
+
+    fn maybe_uninit_desc(
+        id: u128,
+        inner: TypeId,
+        size: u64,
+        interns: &mut Interns,
+    ) -> TypeDescriptor {
+        let name = interns.intern_str("MaybeUninit");
+        let tid = TypeId(id);
+        TypeDescriptor {
+            id: tid,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: id as u64,
+                },
+                args: vec![inner],
+                form: NominalForm::Union,
+                variants: vec![VariantDescriptor {
+                    name,
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Transparent,
+                        ty: inner,
+                        offset: 0,
+                    }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(size),
+                align: Some(size.max(1)),
+                sized: true,
+                zst: false,
+                ..LayoutFacts::default()
+            },
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                peeled: inner,
+                transparent: Some(TransparentField {
+                    field: 0,
+                    ty: inner,
+                }),
+                crosses_transparent_union: true,
+                enum_repr: None,
+                is_primitive_enum: false,
+                unsized_tail: None,
+                byte_element: size == 1,
+                pointer_form: None,
+                fields: Vec::new(),
+            },
+            meta: TypeMeta::default(),
+        }
+    }
+
+    #[test]
+    fn typed_array_ctor_unwraps_maybe_uninit_scalars_and_checks_size_and_zero_elem() {
+        let mut interns = Interns::default();
+        let t_u8 = TypeId(1);
+        let t_f64 = TypeId(2);
+        let t_bool = TypeId(3);
+        let t_mu_u8 = TypeId(4);
+        let t_mu_f64 = TypeId(5);
+        let t_mu_bool = TypeId(6);
+        let t_padded_u8 = TypeId(7);
+
+        let mut table = TypeTable::new();
+        table.insert(scalar_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            Some((false, 8)),
+        ));
+        table.insert(scalar_desc(2, TypeKind::Float { bits: 64 }, 8, None));
+        table.insert(scalar_desc(3, TypeKind::Bool, 1, None));
+        table.insert(maybe_uninit_desc(4, t_u8, 1, &mut interns));
+        table.insert(maybe_uninit_desc(5, t_f64, 8, &mut interns));
+        table.insert(maybe_uninit_desc(6, t_bool, 1, &mut interns));
+        table.insert(maybe_uninit_desc(7, t_u8, 2, &mut interns));
+
+        assert_eq!(typed_array_ctor(&table, t_u8), Some(("Uint8Array", false)));
+        assert_eq!(
+            typed_array_ctor(&table, t_mu_u8),
+            Some(("Uint8Array", false))
+        );
+        assert_eq!(
+            typed_array_ctor(&table, t_mu_f64),
+            Some(("Float64Array", true))
+        );
+        assert_eq!(typed_array_ctor(&table, t_mu_bool), None);
+        assert_eq!(
+            typed_array_ctor(&table, t_padded_u8),
+            None,
+            "size mismatch between wrapper and peeled scalar must not use TypedArray"
+        );
+
+        assert!(is_typed_array_zero_elem(&Expr::Num(0.0), false, false));
+        assert!(is_typed_array_zero_elem(&Expr::Num(-0.0), false, false));
+        assert!(!is_typed_array_zero_elem(&Expr::Num(-0.0), true, false));
+        assert!(is_typed_array_zero_elem(&Expr::Num(0.0), true, false));
+        assert!(is_typed_array_zero_elem(&Expr::Undefined, false, true));
+        assert!(is_typed_array_zero_elem(&Expr::Undefined, true, true));
+        assert!(!is_typed_array_zero_elem(&Expr::Undefined, true, false));
+        assert!(is_typed_array_zero_elem(
+            &Expr::Unary(jsast::UnOp::Void, Box::new(Expr::Num(0.0))),
+            false,
+            true
+        ));
+        assert!(!is_typed_array_zero_elem(&Expr::Num(1.0), false, true));
+    }
+
+    #[test]
+    fn repeat_and_aggregate_emit_typed_arrays_for_maybe_uninit_and_splats() {
+        use crate::lower::js::ItemSummary;
+        use crate::lower::plan::Plan;
+        use crate::opts::{Opts, Profile};
+        use rcgjs_object::item::{Availability, ItemKind, Linkage, SemanticKey};
+        use rcgjs_object::jir::repr::{Func, RBlock, RBlockId, RTerm};
+        use rcgjs_object::jir::semantic::{AbiSignature, ItemId, Signature};
+        use rcgjs_object::jir::ItemClass;
+        use rcgjs_object::object::BlobRef;
+
+        let mut interns = Interns::default();
+        let t_u8 = TypeId(1);
+        let t_f64 = TypeId(2);
+        let t_bool = TypeId(3);
+        let t_mu_u8 = TypeId(4);
+        let t_mu_f64 = TypeId(5);
+        let t_arr_u8_8 = TypeId(6);
+        let t_arr_mu_u8_8 = TypeId(7);
+
+        let mut table = TypeTable::new();
+        table.insert(scalar_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            Some((false, 8)),
+        ));
+        table.insert(scalar_desc(2, TypeKind::Float { bits: 64 }, 8, None));
+        table.insert(scalar_desc(3, TypeKind::Bool, 1, None));
+        table.insert(maybe_uninit_desc(4, t_u8, 1, &mut interns));
+        table.insert(maybe_uninit_desc(5, t_f64, 8, &mut interns));
+        table.insert(scalar_desc(
+            6,
+            TypeKind::Array {
+                element: t_u8,
+                length: 8,
+            },
+            8,
+            None,
+        ));
+        table.insert(scalar_desc(
+            7,
+            TypeKind::Array {
+                element: t_mu_u8,
+                length: 8,
+            },
+            8,
+            None,
+        ));
+
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 99,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: Vec::new(),
+                result: t_u8,
+                abi: AbiSignature::default(),
+            },
+            values: IndexVec::new(),
+            cells: IndexVec::new(),
+            params: Vec::new(),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: Vec::new(),
+                plain_ops: Vec::new(),
+                term: RTerm::Return(None),
+            }]),
+        };
+        let plan = Plan::default();
+        let summary = ItemSummary {
+            key: SemanticKey {
+                link_name: "f".to_owned(),
+                item: None,
+            },
+            body_hash: None,
+            semantic_hash: None,
+            availability: Availability::Available,
+            deps: Vec::new(),
+            abi: None,
+            physical: None,
+            kind: ItemKind::Fn,
+            linkage: Linkage::internal(),
+            order: None,
+            dts: false,
+            fallback: BlobRef {
+                offset: 0,
+                clen: 0,
+                ulen: 0,
+            },
+            body: None,
+            origin: None,
+            estimated_bytes: 0,
+            class: ItemClass::default(),
+        };
+        let opts = Opts {
+            optimizer: crate::opts::OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let mut cx = JsCx::new(&func, &plan, &table, &interns, &opts, &summary, None);
+
+        // `[MaybeUninit::<u8>::uninit(); 40]` -> `new Uint8Array(40)` (zero Proxy allocs in itoa).
+        let mu_repeat = cx.repeat(t_mu_u8, Expr::Undefined, 40, true);
+        assert_eq!(jsast::expr_to_string(&mu_repeat), "new Uint8Array(40)");
+
+        // `[MaybeUninit::<f64>::uninit(); 8]` -> `new Float64Array(8)`.
+        let mu_f64_repeat = cx.repeat(t_mu_f64, Expr::Undefined, 8, true);
+        assert_eq!(jsast::expr_to_string(&mu_f64_repeat), "new Float64Array(8)");
+
+        // `[0u8; 8]` -> `new Uint8Array(8)` (omits `.fill(0)`).
+        let zero_repeat = cx.repeat(t_u8, Expr::Num(0.0), 8, true);
+        assert_eq!(jsast::expr_to_string(&zero_repeat), "new Uint8Array(8)");
+
+        // `[b; 8]` -> `new Uint8Array(8).fill(b)`.
+        let splat_repeat = cx.repeat(t_u8, jsast::id("b"), 8, false);
+        assert_eq!(
+            jsast::expr_to_string(&splat_repeat),
+            "new Uint8Array(8).fill(b)"
+        );
+
+        // `[-0.0f64; 8]` preserves sign bit with `.fill(-0)`.
+        let neg_zero_f64 = cx.repeat(t_f64, Expr::Num(-0.0), 8, true);
+        assert_eq!(
+            jsast::expr_to_string(&neg_zero_f64),
+            "new Float64Array(8).fill(-0)"
+        );
+
+        // `[false; 8]` stays plain JS Array.
+        let bool_repeat = cx.repeat(t_bool, Expr::Bool(false), 8, true);
+        assert_eq!(
+            jsast::expr_to_string(&bool_repeat),
+            "new Array(8).fill(false)"
+        );
+
+        // Aggregate `[b, b, b, b, b, b, b, b]` -> `new Uint8Array(8).fill(b)`.
+        let agg_splat = cx
+            .aggregate(t_arr_u8_8, 0, None, vec![jsast::id("b"); 8], None)
+            .unwrap();
+        assert_eq!(
+            jsast::expr_to_string(&agg_splat),
+            "new Uint8Array(8).fill(b)"
+        );
+
+        // Aggregate `[MaybeUninit::uninit(); 8]` -> `new Uint8Array(8)`.
+        let agg_mu_uninit = cx
+            .aggregate(t_arr_mu_u8_8, 0, None, vec![Expr::Undefined; 8], None)
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&agg_mu_uninit), "new Uint8Array(8)");
+
+        // Heterogeneous aggregate stays plain array literal (no double allocation).
+        let agg_het = cx
+            .aggregate(
+                t_arr_u8_8,
+                0,
+                None,
+                (0..8).map(|i| Expr::Num(f64::from(i))).collect(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(jsast::expr_to_string(&agg_het), "[0, 1, 2, 3, 4, 5, 6, 7]");
+    }
+}

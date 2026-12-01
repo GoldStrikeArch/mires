@@ -159,6 +159,32 @@ pub(super) fn collect_any_prop_name_writes_stmts(stmts: &[Stmt], out: &mut HashS
     AnyPropNameWriteCollector(out).visit_stmts(stmts);
 }
 
+pub(super) fn stmts_have_index_write(stmts: &[Stmt]) -> bool {
+    struct Finder;
+    impl TryVisit for Finder {
+        type Break = ();
+        fn visit_stmt(&mut self, stmt: &Stmt) -> ControlFlow<()> {
+            if matches!(stmt, Stmt::FunctionDecl { .. }) {
+                ControlFlow::Continue(())
+            } else {
+                jsast::try_walk_stmt(self, stmt)
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if matches!(expr, Expr::Arrow(..)) {
+                return ControlFlow::Continue(());
+            }
+            if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
+                if matches!(lhs.as_ref(), Expr::Index(..)) {
+                    return ControlFlow::Break(());
+                }
+            }
+            jsast::try_walk_expr(self, expr)
+        }
+    }
+    Finder.visit_stmts(stmts).is_break()
+}
+
 fn stmts_continue_current_loop(stmts: &[Stmt], loop_label: Option<&str>) -> bool {
     struct ContinueFinder<'a> {
         loop_label: Option<&'a str>,
