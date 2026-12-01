@@ -10,8 +10,8 @@ use syn::{
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
     spanned::Spanned,
-    Attribute, Field, Fields, GenericArgument, Ident, Item, LitStr, Path, PathArguments, Token,
-    Type, Visibility,
+    Attribute, Field, Fields, GenericArgument, GenericParam, Generics, Ident, Item, LitStr, Path,
+    PathArguments, Token, Type, TypePath, Visibility, WhereClause, WherePredicate,
 };
 
 use crate::export::{rt_support_path, unwrap_type_group};
@@ -22,6 +22,7 @@ struct InterfaceAttr {
     ts: Option<String>,
     rename_all: Option<RenameRule>,
     mutable: bool,
+    extends: Vec<TypePath>,
     crate_path: Option<Path>,
 }
 
@@ -30,7 +31,71 @@ enum InterfaceEntry {
     Ts(Span, String),
     RenameAll(Span, String),
     Mutable(Span),
+    Extends(Vec<TypePath>),
     Crate(Span, Path),
+}
+
+/// Parses a single base type path inside `extends = <TypePath>` or `extends(<TypePath>, ..)`.
+fn parse_extends_base(input: ParseStream<'_>, fallback_span: Span) -> syn::Result<TypePath> {
+    if input.is_empty() || input.peek(Token![,]) {
+        return Err(syn::Error::new(
+            fallback_span,
+            "expected a Rust type path in `extends`, e.g. `#[js_interface(extends = BaseProps)]`",
+        ));
+    }
+    if input.peek(LitStr) {
+        let lit: LitStr = input.parse()?;
+        return Err(syn::Error::new(
+            lit.span(),
+            "`extends` expects a Rust type path, not a string literal, \
+             e.g. `#[js_interface(extends = BaseProps)]`",
+        ));
+    }
+    let base: TypePath = input.parse()?;
+    Ok(base)
+}
+
+/// Parses the value following `extends` in `#[js_interface(..)]`.
+fn parse_extends_arg(key_span: Span, input: ParseStream<'_>) -> syn::Result<Vec<TypePath>> {
+    if input.peek(Token![=]) {
+        let eq = input.parse::<Token![=]>()?;
+        if input.peek(syn::token::Paren) {
+            let content;
+            let paren = syn::parenthesized!(content in input);
+            return Err(syn::Error::new(
+                paren.span.join(),
+                "use `extends(Base1, Base2)` without `=` for multiple base types",
+            ));
+        }
+        let base = parse_extends_base(input, eq.span())?;
+        Ok(vec![base])
+    } else if input.peek(syn::token::Paren) {
+        let content;
+        let paren = syn::parenthesized!(content in input);
+        let mut bases = Vec::new();
+        while !content.is_empty() {
+            bases.push(parse_extends_base(&content, paren.span.join())?);
+            if content.is_empty() {
+                break;
+            }
+            content.parse::<Token![,]>()?;
+        }
+        if bases.is_empty() {
+            return Err(syn::Error::new(
+                paren.span.join(),
+                "`extends(..)` in `#[js_interface(..)]` requires at least one base type, \
+                 e.g. `#[js_interface(extends(BaseA, BaseB))]`",
+            ));
+        }
+        Ok(bases)
+    } else {
+        Err(syn::Error::new(
+            key_span,
+            "`extends` in `#[js_interface(..)]` requires a base type or parenthesized \
+             list, e.g. `#[js_interface(extends = BaseProps)]` or \
+             `#[js_interface(extends(BaseA, BaseB))]`",
+        ))
+    }
 }
 
 impl Parse for InterfaceEntry {
@@ -84,11 +149,13 @@ impl Parse for InterfaceEntry {
                 }
                 Ok(Self::Mutable(key.span()))
             }
+            "extends" => parse_extends_arg(key.span(), input).map(Self::Extends),
             other => Err(syn::Error::new(
                 key.span(),
                 format!(
                     "unknown `#[js_interface]` argument `{other}`; expected `ts = \"..\"`, \
-                     `rename_all = \"..\"`, `mutable`, or `crate = <path>`"
+                     `rename_all = \"..\"`, `mutable`, `extends = <Type>`, `extends(<Type>, ..)`, \
+                     or `crate = <path>`"
                 ),
             )),
         }
@@ -100,6 +167,8 @@ impl Parse for InterfaceAttr {
         let mut ts = None;
         let mut rename_all = None;
         let mut mutable = false;
+        let mut extends = Vec::new();
+        let mut seen_extends = Vec::<String>::new();
         let mut crate_path = None;
 
         for entry in Punctuated::<InterfaceEntry, Token![,]>::parse_terminated(input)? {
@@ -148,6 +217,19 @@ impl Parse for InterfaceAttr {
                     }
                     mutable = true;
                 }
+                InterfaceEntry::Extends(bases) => {
+                    for base in bases {
+                        let key = quote!(#base).to_string();
+                        if seen_extends.contains(&key) {
+                            return Err(syn::Error::new(
+                                base.span(),
+                                "duplicate base type in `extends` of `#[js_interface(..)]`",
+                            ));
+                        }
+                        seen_extends.push(key);
+                        extends.push(base);
+                    }
+                }
                 InterfaceEntry::Crate(span, path) => {
                     if crate_path.is_some() {
                         return Err(syn::Error::new(
@@ -164,6 +246,7 @@ impl Parse for InterfaceAttr {
             ts,
             rename_all,
             mutable,
+            extends,
             crate_path,
         })
     }
@@ -275,6 +358,80 @@ fn parse_field_js_opts(attrs: &[Attribute]) -> syn::Result<FieldJsOpts> {
     Ok(opts)
 }
 
+/// Validated generic type parameters on a `#[js_interface]` struct.
+struct ParsedGenerics<'a> {
+    generics: &'a Generics,
+    type_param_idents: Vec<Ident>,
+    type_param_names: BTreeSet<String>,
+}
+
+impl<'a> ParsedGenerics<'a> {
+    fn is_generic(&self) -> bool {
+        !self.type_param_idents.is_empty()
+    }
+
+    fn phantom_tuple(&self) -> TokenStream {
+        match self.type_param_idents.as_slice() {
+            [single] => quote! { (#single,) },
+            many => quote! { (#(#many),*) },
+        }
+    }
+
+    fn type_path_prefix(&self, ident: &Ident) -> TokenStream {
+        if self.is_generic() {
+            let (_, ty_generics, _) = self.generics.split_for_impl();
+            quote! { <#ident #ty_generics> }
+        } else {
+            quote! { #ident }
+        }
+    }
+}
+
+/// Validates that `generics` contains only type parameters (rejecting lifetimes and const params).
+fn parse_generics(generics: &Generics) -> syn::Result<ParsedGenerics<'_>> {
+    let mut type_param_idents = Vec::new();
+    let mut type_param_names = BTreeSet::new();
+    for param in &generics.params {
+        match param {
+            GenericParam::Type(tp) => {
+                type_param_names.insert(tp.ident.to_string());
+                type_param_idents.push(tp.ident.clone());
+            }
+            GenericParam::Lifetime(lt) => {
+                return Err(syn::Error::new(
+                    lt.span(),
+                    "`#[js_interface]` does not support lifetime parameters",
+                ));
+            }
+            GenericParam::Const(cp) => {
+                return Err(syn::Error::new(
+                    cp.span(),
+                    "`#[js_interface]` does not support const generic parameters",
+                ));
+            }
+        }
+    }
+    Ok(ParsedGenerics {
+        generics,
+        type_param_idents,
+        type_param_names,
+    })
+}
+
+/// How a `#[js_interface]` field's core value converts to a `JsValue` in builders and setters.
+#[derive(Clone, Copy)]
+enum FieldValueLowering {
+    /// Converts via `#rt::JsValue::erase(v)` (`HostValue` types and direct type parameters).
+    HostValue { needs_host_bound: bool },
+    /// Converts via `v.as_value()` (`HostBox<T>`, `TypedPromise<T>`).
+    AsValue,
+    /// Converts via `v.forget().as_value()` (`DisposableCallback<Args, Ret>`), transferring
+    /// ownership to JavaScript so Rust's `Drop` does not immediately dispose the callback.
+    DisposableCallback,
+    /// Converts via `#rt::JsObject::__erase_array(v)` (`JsArray<T>` for any element type `T`).
+    JsArray,
+}
+
 /// Normalized field description for code generation and TypeScript synthesis.
 struct InterfaceField {
     vis: Visibility,
@@ -282,20 +439,155 @@ struct InterfaceField {
     raw_name: String,
     ty: Type,
     option_inner: Option<Type>,
+    lowering: FieldValueLowering,
     js_key: String,
     mutable: bool,
     docs: Vec<Attribute>,
 }
 
+impl InterfaceField {
+    fn core_ty(&self) -> &Type {
+        self.option_inner.as_ref().unwrap_or(&self.ty)
+    }
+
+    fn erase_expr(&self, expr: TokenStream, rt: &TokenStream) -> TokenStream {
+        match self.lowering {
+            FieldValueLowering::HostValue { .. } => quote! { #rt::JsValue::erase(#expr) },
+            FieldValueLowering::AsValue => quote! { #expr.as_value() },
+            FieldValueLowering::DisposableCallback => quote! { #expr.forget().as_value() },
+            FieldValueLowering::JsArray => quote! { #rt::JsObject::__erase_array(#expr) },
+        }
+    }
+
+    fn host_value_where(&self, rt: &TokenStream) -> TokenStream {
+        if matches!(
+            self.lowering,
+            FieldValueLowering::HostValue {
+                needs_host_bound: true,
+            }
+        ) {
+            let core_ty = self.core_ty();
+            quote! { where #core_ty: #rt::HostValue }
+        } else {
+            quote! {}
+        }
+    }
+}
+
+/// Returns whether `ty` syntactically mentions any type parameter in `type_params`.
+fn type_mentions_any_param(ty: &Type, type_params: &BTreeSet<String>) -> bool {
+    if type_params.is_empty() {
+        return false;
+    }
+    match unwrap_type(ty) {
+        Type::Path(type_path) => {
+            if let Some(qself) = &type_path.qself {
+                if type_mentions_any_param(&qself.ty, type_params) {
+                    return true;
+                }
+            } else if type_path.path.segments.len() == 1 {
+                let seg = &type_path.path.segments[0];
+                if matches!(seg.arguments, PathArguments::None)
+                    && type_params.contains(&seg.ident.to_string())
+                {
+                    return true;
+                }
+            }
+            type_path
+                .path
+                .segments
+                .iter()
+                .any(|seg| match &seg.arguments {
+                    PathArguments::None => false,
+                    PathArguments::AngleBracketed(bracketed) => {
+                        bracketed.args.iter().any(|arg| match arg {
+                            GenericArgument::Type(inner) => {
+                                type_mentions_any_param(inner, type_params)
+                            }
+                            GenericArgument::AssocType(assoc) => {
+                                type_mentions_any_param(&assoc.ty, type_params)
+                            }
+                            _ => false,
+                        })
+                    }
+                    PathArguments::Parenthesized(paren) => {
+                        paren
+                            .inputs
+                            .iter()
+                            .any(|input| type_mentions_any_param(input, type_params))
+                            || matches!(
+                                &paren.output,
+                                syn::ReturnType::Type(_, ret)
+                                    if type_mentions_any_param(ret, type_params)
+                            )
+                    }
+                })
+        }
+        Type::Tuple(tuple) => tuple
+            .elems
+            .iter()
+            .any(|elem| type_mentions_any_param(elem, type_params)),
+        Type::Array(array) => type_mentions_any_param(&array.elem, type_params),
+        Type::Slice(slice) => type_mentions_any_param(&slice.elem, type_params),
+        Type::Reference(reference) => type_mentions_any_param(&reference.elem, type_params),
+        Type::Ptr(ptr) => type_mentions_any_param(&ptr.elem, type_params),
+        Type::BareFn(bare_fn) => {
+            bare_fn
+                .inputs
+                .iter()
+                .any(|input| type_mentions_any_param(&input.ty, type_params))
+                || matches!(
+                    &bare_fn.output,
+                    syn::ReturnType::Type(_, ret) if type_mentions_any_param(ret, type_params)
+                )
+        }
+        _ => false,
+    }
+}
+
+/// Classifies how a field's core (non-`Option`) type converts to `JsValue`.
+fn classify_field_lowering(core_ty: &Type, type_params: &BTreeSet<String>) -> FieldValueLowering {
+    if let Type::Path(type_path) = unwrap_type(core_ty) {
+        if type_path.qself.is_none() {
+            if let Some(last) = type_path.path.segments.last() {
+                let ident = last.ident.to_string();
+                if type_path.path.segments.len() == 1
+                    && matches!(last.arguments, PathArguments::None)
+                    && type_params.contains(&ident)
+                {
+                    return FieldValueLowering::HostValue {
+                        needs_host_bound: true,
+                    };
+                }
+                return match ident.as_str() {
+                    "HostBox" | "TypedPromise" => FieldValueLowering::AsValue,
+                    "DisposableCallback" => FieldValueLowering::DisposableCallback,
+                    "JsArray" => FieldValueLowering::JsArray,
+                    "JsFn" => FieldValueLowering::HostValue {
+                        needs_host_bound: false,
+                    },
+                    _ => FieldValueLowering::HostValue {
+                        needs_host_bound: type_mentions_any_param(core_ty, type_params),
+                    },
+                };
+            }
+        }
+    }
+    FieldValueLowering::HostValue {
+        needs_host_bound: type_mentions_any_param(core_ty, type_params),
+    }
+}
+
 fn parse_fields(
     named: &syn::FieldsNamed,
     args: &InterfaceAttr,
+    type_params: &BTreeSet<String>,
 ) -> syn::Result<Vec<InterfaceField>> {
     let mut parsed = Vec::with_capacity(named.named.len());
     let mut seen_keys = BTreeSet::new();
 
     for field in &named.named {
-        let item = parse_one_field(field, args)?;
+        let item = parse_one_field(field, args, type_params)?;
         if !seen_keys.insert(item.js_key.clone()) {
             return Err(syn::Error::new(
                 field.span(),
@@ -311,7 +603,11 @@ fn parse_fields(
     Ok(parsed)
 }
 
-fn parse_one_field(field: &Field, args: &InterfaceAttr) -> syn::Result<InterfaceField> {
+fn parse_one_field(
+    field: &Field,
+    args: &InterfaceAttr,
+    type_params: &BTreeSet<String>,
+) -> syn::Result<InterfaceField> {
     let ident = field
         .ident
         .clone()
@@ -331,6 +627,8 @@ fn parse_one_field(field: &Field, args: &InterfaceAttr) -> syn::Result<Interface
     };
     let mutable = opts.mutable.is_some() || (args.mutable && opts.readonly.is_none());
     let option_inner = extract_option_inner(&field.ty).cloned();
+    let core_ty = option_inner.as_ref().unwrap_or(&field.ty);
+    let lowering = classify_field_lowering(core_ty, type_params);
     let docs = field
         .attrs
         .iter()
@@ -344,6 +642,7 @@ fn parse_one_field(field: &Field, args: &InterfaceAttr) -> syn::Result<Interface
         raw_name,
         ty: field.ty.clone(),
         option_inner,
+        lowering,
         js_key,
         mutable,
         docs,
@@ -463,9 +762,9 @@ fn format_ts_prop_key(name: &str) -> String {
     }
 }
 
-/// Formats a TypeScript array type, parenthesizing unions and function types.
+/// Formats a TypeScript array type, parenthesizing unions, intersections, and function types.
 fn ts_array_type(inner: String) -> String {
-    if inner.contains(" | ") || inner.contains(" => ") {
+    if inner.contains(" | ") || inner.contains(" & ") || inner.contains(" => ") {
         format!("({inner})[]")
     } else {
         format!("{inner}[]")
@@ -492,13 +791,41 @@ fn angle_type_args(args: &PathArguments) -> Vec<&Type> {
         .collect()
 }
 
+/// Formats the `(arg0: A, ...) => Ret` TypeScript function type shared by `JsFn` and
+/// `DisposableCallback`.
+fn format_ts_fn_type(type_args: &[&Type], type_params: &BTreeSet<String>) -> String {
+    let params = match type_args.first() {
+        Some(args_ty) => match unwrap_type(args_ty) {
+            Type::Tuple(tuple) => tuple
+                .elems
+                .iter()
+                .enumerate()
+                .map(|(idx, elem)| format!("arg{idx}: {}", rust_type_to_ts(elem, type_params)))
+                .collect::<Vec<_>>()
+                .join(", "),
+            other => format!("arg0: {}", rust_type_to_ts(other, type_params)),
+        },
+        None => String::new(),
+    };
+    let ret = match type_args.get(1) {
+        Some(ret_ty) if is_unit_type(ret_ty) => "void".to_owned(),
+        Some(ret_ty) => rust_type_to_ts(ret_ty, type_params),
+        None => "void".to_owned(),
+    };
+    format!("({params}) => {ret}")
+}
+
 /// Synthesizes a TypeScript type spelling for a Rust field type without requiring `TyCtxt`.
-fn rust_type_to_ts(ty: &Type) -> String {
+fn rust_type_to_ts(ty: &Type, type_params: &BTreeSet<String>) -> String {
     match unwrap_type(ty) {
         Type::Never(_) => "never".to_owned(),
         Type::Tuple(tuple) if tuple.elems.is_empty() => "undefined".to_owned(),
         Type::Tuple(tuple) => {
-            let elems: Vec<String> = tuple.elems.iter().map(rust_type_to_ts).collect();
+            let elems: Vec<String> = tuple
+                .elems
+                .iter()
+                .map(|elem| rust_type_to_ts(elem, type_params))
+                .collect();
             format!("[{}]", elems.join(", "))
         }
         Type::Reference(reference) => {
@@ -507,20 +834,29 @@ fn rust_type_to_ts(ty: &Type) -> String {
                     Type::Path(p) if p.qself.is_none() && p.path.is_ident("str") => {
                         return "string".to_owned();
                     }
-                    Type::Slice(slice) => return ts_array_type(rust_type_to_ts(&slice.elem)),
+                    Type::Slice(slice) => {
+                        return ts_array_type(rust_type_to_ts(&slice.elem, type_params));
+                    }
                     _ => {}
                 }
             }
             "unknown".to_owned()
         }
-        Type::Slice(slice) => ts_array_type(rust_type_to_ts(&slice.elem)),
-        Type::Array(array) => ts_array_type(rust_type_to_ts(&array.elem)),
+        Type::Slice(slice) => ts_array_type(rust_type_to_ts(&slice.elem, type_params)),
+        Type::Array(array) => ts_array_type(rust_type_to_ts(&array.elem, type_params)),
         Type::Path(type_path) if type_path.qself.is_none() => {
             let Some(last) = type_path.path.segments.last() else {
                 return "unknown".to_owned();
             };
+            let ident_name = last.ident.to_string();
+            if type_path.path.segments.len() == 1
+                && matches!(last.arguments, PathArguments::None)
+                && type_params.contains(&ident_name)
+            {
+                return ident_name;
+            }
             let type_args = angle_type_args(&last.arguments);
-            match last.ident.to_string().as_str() {
+            match ident_name.as_str() {
                 "bool" => "boolean".to_owned(),
                 "i8" | "i16" | "i32" | "isize" | "u8" | "u16" | "u32" | "usize" | "f32" | "f64"
                 | "char" => "number".to_owned(),
@@ -529,10 +865,14 @@ fn rust_type_to_ts(ty: &Type) -> String {
                 "JsUint8Array" => "Uint8Array".to_owned(),
                 "JsValue" | "HostHandle" => "unknown".to_owned(),
                 "JsObject" => "Record<string, unknown>".to_owned(),
+                "HostBox" => match type_args.first() {
+                    Some(inner) => format!("HostBox<{}>", rust_type_to_ts(inner, type_params)),
+                    None => "HostBox<unknown>".to_owned(),
+                },
                 "JsArray" | "Vec" => {
                     let elem = type_args
                         .first()
-                        .map(|t| rust_type_to_ts(t))
+                        .map(|t| rust_type_to_ts(t, type_params))
                         .unwrap_or_else(|| "unknown".to_owned());
                     ts_array_type(elem)
                 }
@@ -543,7 +883,7 @@ fn rust_type_to_ts(ty: &Type) -> String {
                         if is_unit_type(resolved) {
                             "Promise<void>".to_owned()
                         } else {
-                            format!("Promise<{}>", rust_type_to_ts(resolved))
+                            format!("Promise<{}>", rust_type_to_ts(resolved, type_params))
                         }
                     }
                     None => "Promise<unknown>".to_owned(),
@@ -551,34 +891,20 @@ fn rust_type_to_ts(ty: &Type) -> String {
                 "Option" => {
                     let inner = type_args
                         .first()
-                        .map(|t| rust_type_to_ts(t))
+                        .map(|t| rust_type_to_ts(t, type_params))
                         .unwrap_or_else(|| "unknown".to_owned());
-                    if inner.contains(" => ") {
+                    if inner.contains(" => ") || inner.contains(" & ") {
                         format!("({inner}) | undefined")
                     } else {
                         format!("{inner} | undefined")
                     }
                 }
-                "JsFn" => {
-                    let params = match type_args.first() {
-                        Some(args_ty) => match unwrap_type(args_ty) {
-                            Type::Tuple(tuple) => tuple
-                                .elems
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, elem)| format!("arg{idx}: {}", rust_type_to_ts(elem)))
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            other => format!("arg0: {}", rust_type_to_ts(other)),
-                        },
-                        None => String::new(),
-                    };
-                    let ret = match type_args.get(1) {
-                        Some(ret_ty) if is_unit_type(ret_ty) => "void".to_owned(),
-                        Some(ret_ty) => rust_type_to_ts(ret_ty),
-                        None => "void".to_owned(),
-                    };
-                    format!("({params}) => {ret}")
+                "JsFn" => format_ts_fn_type(&type_args, type_params),
+                "DisposableCallback" => {
+                    format!(
+                        "({}) & {{ dispose(): void }}",
+                        format_ts_fn_type(&type_args, type_params)
+                    )
                 }
                 _ => "unknown".to_owned(),
             }
@@ -587,24 +913,65 @@ fn rust_type_to_ts(ty: &Type) -> String {
     }
 }
 
-/// Synthesizes an inline TypeScript object interface type string from the parsed fields.
-fn synthesize_ts_interface(fields: &[InterfaceField]) -> String {
-    if fields.is_empty() {
-        return "{}".to_owned();
+/// Formats one `extends` base type path as a TypeScript type reference (preserving generic args).
+fn format_extends_base_ts(base: &TypePath, type_params: &BTreeSet<String>) -> String {
+    let Some(last) = base.path.segments.last() else {
+        return "unknown".to_owned();
+    };
+    let name = last.ident.to_string();
+    let type_args = angle_type_args(&last.arguments);
+    if type_args.is_empty() {
+        if name == "JsObject" {
+            "Record<string, unknown>".to_owned()
+        } else {
+            name
+        }
+    } else {
+        let rendered: Vec<String> = type_args
+            .into_iter()
+            .map(|arg| rust_type_to_ts(arg, type_params))
+            .collect();
+        format!("{name}<{}>", rendered.join(", "))
     }
-    let members: Vec<String> = fields
+}
+
+/// Synthesizes an inline TypeScript interface (or intersection with `extends` bases) from the
+/// parsed fields and base types.
+fn synthesize_ts_interface(
+    fields: &[InterfaceField],
+    extends: &[TypePath],
+    type_params: &BTreeSet<String>,
+) -> String {
+    let object_body = if fields.is_empty() {
+        None
+    } else {
+        let members: Vec<String> = fields
+            .iter()
+            .map(|field| {
+                let prefix = if field.mutable { "" } else { "readonly " };
+                let key = format_ts_prop_key(&field.js_key);
+                if let Some(inner) = &field.option_inner {
+                    format!("{prefix}{key}?: {}", rust_type_to_ts(inner, type_params))
+                } else {
+                    format!("{prefix}{key}: {}", rust_type_to_ts(&field.ty, type_params))
+                }
+            })
+            .collect();
+        Some(format!("{{ {} }}", members.join("; ")))
+    };
+
+    if extends.is_empty() {
+        return object_body.unwrap_or_else(|| "{}".to_owned());
+    }
+
+    let mut parts: Vec<String> = extends
         .iter()
-        .map(|field| {
-            let prefix = if field.mutable { "" } else { "readonly " };
-            let key = format_ts_prop_key(&field.js_key);
-            if let Some(inner) = &field.option_inner {
-                format!("{prefix}{key}?: {}", rust_type_to_ts(inner))
-            } else {
-                format!("{prefix}{key}: {}", rust_type_to_ts(&field.ty))
-            }
-        })
+        .map(|base| format_extends_base_ts(base, type_params))
         .collect();
-    format!("{{ {} }}", members.join("; "))
+    if let Some(body) = object_body {
+        parts.push(body);
+    }
+    parts.join(" & ")
 }
 
 /// Encodes a `#[js_extern]` / `js_bindings!` descriptor section string for one property op.
@@ -621,7 +988,12 @@ fn encode_property_descriptor(shape: Shape, return_kind: ReturnKind, name: Strin
 }
 
 /// Emits the lazy property getter method for one `#[js_interface]` field.
-fn emit_field_getter(struct_ident: &Ident, field: &InterfaceField) -> TokenStream {
+fn emit_field_getter(
+    struct_ident: &Ident,
+    generics: &Generics,
+    field: &InterfaceField,
+) -> TokenStream {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let field_vis = &field.vis;
     let field_ident = &field.ident;
     let field_ty = &field.ty;
@@ -650,7 +1022,7 @@ fn emit_field_getter(struct_ident: &Ident, field: &InterfaceField) -> TokenStrea
                     unused_variables,
                     reason = "marker body is a placeholder lowered by rustc_codegen_js"
                 )]
-                fn __mires_get(obj: #struct_ident) -> #field_ty {
+                fn __mires_get #impl_generics (obj: #struct_ident #ty_generics) -> #field_ty #where_clause {
                     ::core::unreachable!(#unreachable_msg)
                 }
                 __mires_get(*self)
@@ -669,7 +1041,7 @@ fn emit_field_getter(struct_ident: &Ident, field: &InterfaceField) -> TokenStrea
                     unused_variables,
                     reason = "marker body is a placeholder lowered by rustc_codegen_js"
                 )]
-                fn __mires_get(obj: #struct_ident, key: &str) -> #field_ty {
+                fn __mires_get #impl_generics (obj: #struct_ident #ty_generics, key: &str) -> #field_ty #where_clause {
                     ::core::unreachable!(#unreachable_msg)
                 }
                 __mires_get(*self, #js_key)
@@ -681,45 +1053,62 @@ fn emit_field_getter(struct_ident: &Ident, field: &InterfaceField) -> TokenStrea
 /// Emits the mutable property setter method (`set_<field>`) for a mutable `#[js_interface]` field.
 fn emit_field_setter(
     struct_ident: &Ident,
+    generics: &Generics,
     field: &InterfaceField,
     rt: &TokenStream,
 ) -> TokenStream {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let field_vis = &field.vis;
     let setter_ident = format_ident!("set_{}", field.raw_name);
     let field_ty = &field.ty;
     let js_key = &field.js_key;
-    let is_option = field.option_inner.is_some();
     let unreachable_msg = format!(
         "mires JS interface property setter '{struct_ident}.{js_key}' is only available on the \
          mires JS target"
     );
 
-    let (marker_val_ty, arg_prep) = if is_option {
+    let (marker_val_ty, arg_prep, method_where) = if field.option_inner.is_some() {
+        let some_expr = field.erase_expr(quote! { v }, rt);
         (
             quote! { #rt::JsValue },
             quote! {
                 let __mires_val = match value {
-                    ::core::option::Option::Some(v) => #rt::JsValue::erase(v),
+                    ::core::option::Option::Some(v) => #some_expr,
                     ::core::option::Option::None => #rt::JsValue::undefined(),
                 };
             },
+            field.host_value_where(rt),
+        )
+    } else if matches!(
+        field.lowering,
+        FieldValueLowering::AsValue | FieldValueLowering::DisposableCallback
+    ) {
+        let erased = field.erase_expr(quote! { value }, rt);
+        (
+            quote! { #rt::JsValue },
+            quote! { let __mires_val = #erased; },
+            quote! {},
         )
     } else {
-        (quote! { #field_ty }, quote! { let __mires_val = value; })
+        (
+            quote! { #field_ty },
+            quote! { let __mires_val = value; },
+            quote! {},
+        )
     };
 
     if is_js_ident(js_key) {
         let section = encode_property_descriptor(Shape::Set, ReturnKind::Plain, js_key.clone());
         quote! {
             #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
-            #field_vis fn #setter_ident(&self, value: #field_ty) {
+            #field_vis fn #setter_ident(&self, value: #field_ty) #method_where {
                 #[cfg_attr(mires, unsafe(link_section = #section))]
                 #[inline(never)]
                 #[allow(
                     unused_variables,
                     reason = "marker body is a placeholder lowered by rustc_codegen_js"
                 )]
-                fn __mires_set(obj: #struct_ident, val: #marker_val_ty) {
+                fn __mires_set #impl_generics (obj: #struct_ident #ty_generics, val: #marker_val_ty) #where_clause {
                     ::core::unreachable!(#unreachable_msg)
                 }
                 #arg_prep
@@ -730,18 +1119,91 @@ fn emit_field_setter(
         let section = encode_property_descriptor(Shape::IndexSet, ReturnKind::Plain, String::new());
         quote! {
             #[allow(unexpected_cfgs, reason = "mires target cfg is supplied by cargo-mires")]
-            #field_vis fn #setter_ident(&self, value: #field_ty) {
+            #field_vis fn #setter_ident(&self, value: #field_ty) #method_where {
                 #[cfg_attr(mires, unsafe(link_section = #section))]
                 #[inline(never)]
                 #[allow(
                     unused_variables,
                     reason = "marker body is a placeholder lowered by rustc_codegen_js"
                 )]
-                fn __mires_set(obj: #struct_ident, key: &str, val: #marker_val_ty) {
+                fn __mires_set #impl_generics (obj: #struct_ident #ty_generics, key: &str, val: #marker_val_ty) #where_clause {
                     ::core::unreachable!(#unreachable_msg)
                 }
                 #arg_prep
                 __mires_set(*self, #js_key, __mires_val);
+            }
+        }
+    }
+}
+
+/// Emits the value and reactive `_getter` builder methods for one `#[js_interface]` field.
+fn emit_builder_field_methods(field: &InterfaceField, rt: &TokenStream) -> TokenStream {
+    let field_vis = &field.vis;
+    let field_ident = &field.ident;
+    let getter_ident = format_ident!("{}_getter", field.raw_name);
+    let field_ty = &field.ty;
+    let js_key = &field.js_key;
+    let method_where = field.host_value_where(rt);
+
+    if field.option_inner.is_some() {
+        let some_expr = field.erase_expr(quote! { v }, rt);
+        quote! {
+            #[must_use]
+            #field_vis fn #field_ident(self, value: #field_ty) -> Self #method_where {
+                let __mires_val = match value {
+                    ::core::option::Option::Some(v) => #some_expr,
+                    ::core::option::Option::None => #rt::JsValue::undefined(),
+                };
+                let _ = self.obj.set(#js_key, __mires_val);
+                self
+            }
+
+            #[must_use]
+            #field_vis fn #getter_ident<__MiresF: ::core::ops::Fn() -> #field_ty + 'static>(
+                self,
+                getter: __MiresF,
+            ) -> Self #method_where {
+                self.obj.define_getter(#js_key, move || match getter() {
+                    ::core::option::Option::Some(v) => #some_expr,
+                    ::core::option::Option::None => #rt::JsValue::undefined(),
+                });
+                self
+            }
+        }
+    } else if matches!(field.lowering, FieldValueLowering::HostValue { .. }) {
+        quote! {
+            #[must_use]
+            #field_vis fn #field_ident(self, value: #field_ty) -> Self #method_where {
+                let _ = self.obj.set(#js_key, #rt::JsValue::erase(value));
+                self
+            }
+
+            #[must_use]
+            #field_vis fn #getter_ident<__MiresF: #rt::IntoJsCallback<(), #field_ty>>(
+                self,
+                getter: __MiresF,
+            ) -> Self #method_where {
+                self.obj.define_getter(#js_key, getter);
+                self
+            }
+        }
+    } else {
+        let value_expr = field.erase_expr(quote! { value }, rt);
+        let getter_expr = field.erase_expr(quote! { getter() }, rt);
+        quote! {
+            #[must_use]
+            #field_vis fn #field_ident(self, value: #field_ty) -> Self {
+                let _ = self.obj.set(#js_key, #value_expr);
+                self
+            }
+
+            #[must_use]
+            #field_vis fn #getter_ident<__MiresF: ::core::ops::Fn() -> #field_ty + 'static>(
+                self,
+                getter: __MiresF,
+            ) -> Self {
+                self.obj.define_getter(#js_key, move || #getter_expr);
+                self
             }
         }
     }
@@ -752,72 +1214,41 @@ fn emit_builder(
     struct_ident: &Ident,
     builder_ident: &Ident,
     vis: &Visibility,
+    parsed_generics: &ParsedGenerics<'_>,
     fields: &[InterfaceField],
     rt: &TokenStream,
 ) -> TokenStream {
-    let mut methods = Vec::with_capacity(fields.len() * 2);
-    for field in fields {
-        let field_vis = &field.vis;
-        let field_ident = &field.ident;
-        let getter_ident = format_ident!("{}_getter", field.raw_name);
-        let field_ty = &field.ty;
-        let js_key = &field.js_key;
+    let generics = parsed_generics.generics;
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let methods: Vec<TokenStream> = fields
+        .iter()
+        .map(|field| emit_builder_field_methods(field, rt))
+        .collect();
+    let struct_prefix = parsed_generics.type_path_prefix(struct_ident);
 
-        if field.option_inner.is_some() {
-            methods.push(quote! {
-                #[must_use]
-                #field_vis fn #field_ident(self, value: #field_ty) -> Self {
-                    let __mires_val = match value {
-                        ::core::option::Option::Some(v) => #rt::JsValue::erase(v),
-                        ::core::option::Option::None => #rt::JsValue::undefined(),
-                    };
-                    let _ = self.obj.set(#js_key, __mires_val);
-                    self
-                }
-
-                #[must_use]
-                #field_vis fn #getter_ident<__MiresF: ::core::ops::Fn() -> #field_ty + 'static>(
-                    self,
-                    getter: __MiresF,
-                ) -> Self {
-                    self.obj.define_getter(#js_key, move || match getter() {
-                        ::core::option::Option::Some(v) => #rt::JsValue::erase(v),
-                        ::core::option::Option::None => #rt::JsValue::undefined(),
-                    });
-                    self
-                }
-            });
-        } else {
-            methods.push(quote! {
-                #[must_use]
-                #field_vis fn #field_ident(self, value: #field_ty) -> Self {
-                    let _ = self.obj.set(#js_key, #rt::JsValue::erase(value));
-                    self
-                }
-
-                #[must_use]
-                #field_vis fn #getter_ident<__MiresF: #rt::IntoJsCallback<(), #field_ty>>(
-                    self,
-                    getter: __MiresF,
-                ) -> Self {
-                    self.obj.define_getter(#js_key, getter);
-                    self
-                }
-            });
-        }
-    }
+    let (builder_marker_field, builder_marker_init) = if parsed_generics.is_generic() {
+        let phantom_tuple = parsed_generics.phantom_tuple();
+        (
+            quote! { _marker: ::core::marker::PhantomData<fn() -> #phantom_tuple>, },
+            quote! { _marker: ::core::marker::PhantomData, },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
 
     quote! {
-        #vis struct #builder_ident {
+        #vis struct #builder_ident #generics #where_clause {
             obj: #rt::JsObject,
+            #builder_marker_field
         }
 
-        impl #builder_ident {
+        impl #impl_generics #builder_ident #ty_generics #where_clause {
             /// Creates a new empty builder backed by a fresh JavaScript object.
             #[must_use]
             #vis fn new() -> Self {
                 Self {
                     obj: #rt::JsObject::new(),
+                    #builder_marker_init
                 }
             }
 
@@ -825,16 +1256,201 @@ fn emit_builder(
 
             /// Finalizes the builder and returns the typed JavaScript interface view.
             #[must_use]
-            #vis fn build(self) -> #struct_ident {
-                #struct_ident::from_value_unchecked(self.obj.as_value())
+            #vis fn build(self) -> #struct_ident #ty_generics {
+                #struct_prefix::from_value_unchecked(self.obj.as_value())
             }
         }
 
-        impl ::core::default::Default for #builder_ident {
+        impl #impl_generics ::core::default::Default for #builder_ident #ty_generics #where_clause {
             fn default() -> Self {
                 Self::new()
             }
         }
+    }
+}
+
+/// Returns `base` with an additional `where` predicate appended.
+fn where_clause_with_predicate(
+    base: Option<&WhereClause>,
+    predicate: WherePredicate,
+) -> WhereClause {
+    let mut clause = base.cloned().unwrap_or_else(|| syn::parse_quote!(where));
+    clause.predicates.push(predicate);
+    clause
+}
+
+/// Whether `extends` already explicitly includes `JsObject` (so we avoid a duplicate `From` impl).
+fn extends_contains_js_object(extends: &[TypePath]) -> bool {
+    extends.iter().any(|base| {
+        base.qself.is_none()
+            && base.path.segments.last().is_some_and(|seg| {
+                seg.ident == "JsObject" && matches!(seg.arguments, PathArguments::None)
+            })
+    })
+}
+
+/// Emits zero-cost safe `From<Self> for Base` upcast impls for each `extends` base type.
+fn emit_extends_impls(
+    ident: &Ident,
+    generics: &Generics,
+    extends: &[TypePath],
+) -> syn::Result<Vec<TokenStream>> {
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let self_rendered = quote!(#ident #ty_generics).to_string();
+    let mut impls = Vec::with_capacity(extends.len());
+    for base in extends {
+        let is_self = base.qself.is_none()
+            && (base.path.is_ident(ident)
+                || (base.path.segments.len() == 1
+                    && base.path.segments[0].ident == *ident
+                    && quote!(#base).to_string() == self_rendered));
+        if is_self {
+            return Err(syn::Error::new(
+                base.span(),
+                format!("`#[js_interface]` type `{ident}` cannot extend itself"),
+            ));
+        }
+        let needs_angle_brackets = base.qself.is_some()
+            || base
+                .path
+                .segments
+                .iter()
+                .any(|seg| !matches!(seg.arguments, PathArguments::None));
+        let from_call = if needs_angle_brackets {
+            quote! { <#base>::from_value_unchecked(value.as_value()) }
+        } else {
+            quote! { #base::from_value_unchecked(value.as_value()) }
+        };
+        impls.push(quote! {
+            impl #impl_generics ::core::convert::From<#ident #ty_generics> for #base #where_clause {
+                #[inline]
+                fn from(value: #ident #ty_generics) -> Self {
+                    #from_call
+                }
+            }
+        });
+    }
+    Ok(impls)
+}
+
+/// Emits `#[derive(..)]` (for non-generic structs) or manual `Clone`/`Copy` impls (for generic
+/// structs), along with `HostSealed` and `HostValue` impls.
+struct CloneCopyAndHostTokens {
+    derive_attr: TokenStream,
+    clone_copy_impls: TokenStream,
+    host_impls: TokenStream,
+    accessors_need_copy_bound: bool,
+}
+
+fn emit_clone_copy_and_host_impls(
+    ident: &Ident,
+    parsed_generics: &ParsedGenerics<'_>,
+    attrs: &[Attribute],
+    rt: &TokenStream,
+) -> CloneCopyAndHostTokens {
+    let generics = parsed_generics.generics;
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
+    let (has_clone, has_copy) = check_existing_clone_copy(attrs);
+
+    if !parsed_generics.is_generic() {
+        let derive_attr = match (has_clone, has_copy) {
+            (true, true) => quote! {},
+            (true, false) => quote! { #[derive(::core::marker::Copy)] },
+            (false, true) => quote! { #[derive(::core::clone::Clone)] },
+            (false, false) => quote! { #[derive(::core::clone::Clone, ::core::marker::Copy)] },
+        };
+        let host_impls = quote! {
+            impl #impl_generics #rt::HostSealed for #ident #ty_generics #where_clause {}
+
+            impl #impl_generics #rt::HostValue for #ident #ty_generics #where_clause {
+                fn accepts(value: #rt::JsValue) -> bool {
+                    value.is_object()
+                }
+            }
+        };
+        return CloneCopyAndHostTokens {
+            derive_attr,
+            clone_copy_impls: quote! {},
+            host_impls,
+            accessors_need_copy_bound: false,
+        };
+    }
+
+    let clone_impl = if has_clone {
+        quote! {}
+    } else if has_copy {
+        let clone_where = where_clause_with_predicate(
+            where_clause,
+            syn::parse_quote!(Self: ::core::marker::Copy),
+        );
+        quote! {
+            impl #impl_generics ::core::clone::Clone for #ident #ty_generics #clone_where {
+                fn clone(&self) -> Self {
+                    *self
+                }
+            }
+        }
+    } else {
+        quote! {
+            impl #impl_generics ::core::clone::Clone for #ident #ty_generics #where_clause {
+                fn clone(&self) -> Self {
+                    *self
+                }
+            }
+        }
+    };
+
+    let copy_impl = if has_copy {
+        quote! {}
+    } else if has_clone {
+        let copy_where = where_clause_with_predicate(
+            where_clause,
+            syn::parse_quote!(Self: ::core::clone::Clone),
+        );
+        quote! {
+            impl #impl_generics ::core::marker::Copy for #ident #ty_generics #copy_where {}
+        }
+    } else {
+        quote! {
+            impl #impl_generics ::core::marker::Copy for #ident #ty_generics #where_clause {}
+        }
+    };
+
+    let accessors_need_copy_bound = has_clone || has_copy;
+    let host_impls = if accessors_need_copy_bound {
+        let hv_where = where_clause_with_predicate(
+            where_clause,
+            syn::parse_quote!(Self: ::core::marker::Copy),
+        );
+        quote! {
+            impl #impl_generics #rt::HostSealed for #ident #ty_generics #hv_where {}
+
+            impl #impl_generics #rt::HostValue for #ident #ty_generics #hv_where {
+                fn accepts(value: #rt::JsValue) -> bool {
+                    value.is_object()
+                }
+            }
+        }
+    } else {
+        quote! {
+            impl #impl_generics #rt::HostSealed for #ident #ty_generics #where_clause {}
+
+            impl #impl_generics #rt::HostValue for #ident #ty_generics #where_clause {
+                fn accepts(value: #rt::JsValue) -> bool {
+                    value.is_object()
+                }
+            }
+        }
+    };
+
+    CloneCopyAndHostTokens {
+        derive_attr: quote! {},
+        clone_copy_impls: quote! {
+            #clone_impl
+            #copy_impl
+        },
+        host_impls,
+        accessors_need_copy_bound,
     }
 }
 
@@ -849,19 +1465,7 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         ));
     };
 
-    if let Some(param) = item_struct.generics.params.first() {
-        return Err(syn::Error::new(
-            param.span(),
-            "`#[js_interface]` does not support generic parameters",
-        ));
-    }
-    if let Some(where_clause) = &item_struct.generics.where_clause {
-        return Err(syn::Error::new(
-            where_clause.span(),
-            "`#[js_interface]` does not support `where` clauses",
-        ));
-    }
-
+    let parsed_generics = parse_generics(&item_struct.generics)?;
     let Fields::Named(named_fields) = &item_struct.fields else {
         return Err(syn::Error::new(
             item_struct.fields.span(),
@@ -887,58 +1491,122 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
         quote! { #[repr(transparent)] }
     };
 
-    let derive_attr = match check_existing_clone_copy(&item_struct.attrs) {
-        (true, true) => quote! {},
-        (true, false) => quote! { #[derive(::core::marker::Copy)] },
-        (false, true) => quote! { #[derive(::core::clone::Clone)] },
-        (false, false) => quote! { #[derive(::core::clone::Clone, ::core::marker::Copy)] },
-    };
-
-    let fields = parse_fields(named_fields, &args)?;
+    let fields = parse_fields(named_fields, &args, &parsed_generics.type_param_names)?;
     let rt = rt_support_path(args.crate_path.as_ref());
     let ident = &item_struct.ident;
     let vis = &item_struct.vis;
     let kept_attrs = &item_struct.attrs;
+    let generics = &item_struct.generics;
+    let (impl_generics, ty_generics, where_clause) = generics.split_for_impl();
     let builder_ident = format_ident!("{ident}Builder");
+    let builder_prefix = parsed_generics.type_path_prefix(&builder_ident);
     let ts_const_ident = Ident::new(OPAQUE_TS_CONST_NAME, Span::call_site());
-    let ts_type = args.ts.unwrap_or_else(|| synthesize_ts_interface(&fields));
+    let ts_type = args.ts.unwrap_or_else(|| {
+        synthesize_ts_interface(&fields, &args.extends, &parsed_generics.type_param_names)
+    });
+
+    let extends_impls = emit_extends_impls(ident, generics, &args.extends)?;
+    let from_js_object_impl = if extends_contains_js_object(&args.extends) {
+        quote! {}
+    } else {
+        quote! {
+            impl #impl_generics ::core::convert::From<#ident #ty_generics> for #rt::JsObject #where_clause {
+                fn from(value: #ident #ty_generics) -> Self {
+                    value.as_object()
+                }
+            }
+        }
+    };
+
+    let CloneCopyAndHostTokens {
+        derive_attr,
+        clone_copy_impls,
+        host_impls,
+        accessors_need_copy_bound,
+    } = emit_clone_copy_and_host_impls(ident, &parsed_generics, kept_attrs, &rt);
+
+    let (marker_field, marker_init) = if parsed_generics.is_generic() {
+        let phantom_tuple = parsed_generics.phantom_tuple();
+        (
+            quote! { _marker: ::core::marker::PhantomData<fn() -> #phantom_tuple>, },
+            quote! { _marker: ::core::marker::PhantomData, },
+        )
+    } else {
+        (quote! {}, quote! {})
+    };
 
     let mut accessors = Vec::with_capacity(fields.len() * 2);
     for field in &fields {
-        accessors.push(emit_field_getter(ident, field));
+        accessors.push(emit_field_getter(ident, generics, field));
         if field.mutable {
-            accessors.push(emit_field_setter(ident, field, &rt));
+            accessors.push(emit_field_setter(ident, generics, field, &rt));
         }
     }
+    let (inline_accessors, copy_bounded_accessors) = if accessors_need_copy_bound {
+        let acc_where = where_clause_with_predicate(
+            where_clause,
+            syn::parse_quote!(Self: ::core::marker::Copy),
+        );
+        (
+            quote! {},
+            quote! {
+                impl #impl_generics #ident #ty_generics #acc_where {
+                    #(#accessors)*
+                }
+            },
+        )
+    } else {
+        (quote! { #(#accessors)* }, quote! {})
+    };
 
-    let builder_tokens = emit_builder(ident, &builder_ident, vis, &fields, &rt);
+    let builder_tokens = emit_builder(ident, &builder_ident, vis, &parsed_generics, &fields, &rt);
+    let mut ts_dep_tys: Vec<TokenStream> =
+        args.extends.iter().map(|base| quote! { #base }).collect();
+    for field in &fields {
+        let ty = &field.ty;
+        if !matches!(unwrap_type(ty), Type::Reference(_) | Type::Slice(_)) {
+            ts_dep_tys.push(quote! { #ty });
+        }
+    }
+    let ts_deps_fn = if ts_dep_tys.is_empty() {
+        quote! {}
+    } else {
+        quote! {
+            #[doc(hidden)]
+            #[allow(dead_code, reason = "queried by rustc_codegen_mires to emit referenced TypeScript definitions")]
+            fn __mires_ts_deps(_: (#(#ts_dep_tys,)*)) {}
+        }
+    };
 
     Ok(quote! {
         #(#kept_attrs)*
         #repr_attr
         #derive_attr
-        #vis struct #ident {
+        #vis struct #ident #generics #where_clause {
             #[allow(dead_code, reason = "opaque host interface handle lowered by backend")]
             handle: #rt::HostHandle,
+            #marker_field
         }
 
-        impl #rt::HostSealed for #ident {}
+        #clone_copy_impls
 
-        impl #rt::HostValue for #ident {
-            fn accepts(value: #rt::JsValue) -> bool {
-                value.is_object()
-            }
-        }
+        #host_impls
 
-        impl ::core::convert::From<#ident> for #rt::JsValue {
-            fn from(value: #ident) -> Self {
+        impl #impl_generics ::core::convert::From<#ident #ty_generics> for #rt::JsValue #where_clause {
+            fn from(value: #ident #ty_generics) -> Self {
                 value.as_value()
             }
         }
 
-        impl #ident {
+        #from_js_object_impl
+
+        #(#extends_impls)*
+
+        impl #impl_generics #ident #ty_generics #where_clause {
             #[doc(hidden)]
             pub const #ts_const_ident: &'static str = #ts_type;
+
+            #ts_deps_fn
 
             /// Erases this typed JavaScript interface view to an opaque [`JsValue`].
             #[must_use]
@@ -957,17 +1625,20 @@ pub(crate) fn expand_interface(attr: TokenStream, item: TokenStream) -> syn::Res
             pub fn from_value_unchecked(value: #rt::JsValue) -> Self {
                 Self {
                     handle: #rt::HostHandle::from_value(value),
+                    #marker_init
                 }
             }
 
             /// Creates a typed, getter-capable builder for constructing this JavaScript object.
             #[must_use]
-            #vis fn builder() -> #builder_ident {
-                #builder_ident::new()
+            #vis fn builder() -> #builder_ident #ty_generics {
+                #builder_prefix::new()
             }
 
-            #(#accessors)*
+            #inline_accessors
         }
+
+        #copy_bounded_accessors
 
         #builder_tokens
     })
@@ -1259,6 +1930,269 @@ mod tests {
     }
 
     #[test]
+    fn generic_list_props_with_phantom_manual_copy_builder_and_ts() {
+        let expanded = expand_str(
+            r#"rename_all = "camelCase""#,
+            r#"
+                pub struct ListProps<T> {
+                    pub items: JsArray<T>,
+                    pub on_select: JsFn<(T,), ()>,
+                    pub selected: Option<T>,
+                    pub label: JsString,
+                }
+            "#,
+        )
+        .unwrap();
+
+        syn::parse_file(&expanded).expect("generic interface parses as valid Rust");
+        assert!(expanded.contains("# [repr (transparent)]"), "{expanded}");
+        assert!(!expanded.contains("derive ("), "{expanded}");
+        assert!(
+            expanded.contains("_marker : :: core :: marker :: PhantomData < fn () -> (T ,) >"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("impl < T > :: core :: clone :: Clone for ListProps < T >"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("impl < T > :: core :: marker :: Copy for ListProps < T >"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("impl < T > :: mires :: __export :: HostSealed for ListProps < T >"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("impl < T > :: mires :: __export :: HostValue for ListProps < T >"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains(
+                "impl < T > :: core :: convert :: From < ListProps < T > > for :: mires :: __export :: JsObject"
+            ),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("pub struct ListPropsBuilder < T >"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains(":: mires :: __export :: JsObject :: __erase_array (value)"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("where T : :: mires :: __export :: HostValue"),
+            "{expanded}"
+        );
+        assert_eq!(
+            extract_ts_const(&expanded),
+            "{ readonly items: T[]; readonly onSelect: (arg0: T) => void; readonly selected?: T; readonly label: string }"
+        );
+        // Never emit unsafe blocks, unsafe fn, or unsafe impl in user crates.
+        assert!(!expanded.contains("unsafe {"), "{expanded}");
+        assert!(!expanded.contains("unsafe fn"), "{expanded}");
+        assert!(!expanded.contains("unsafe impl"), "{expanded}");
+    }
+
+    #[test]
+    fn multi_param_generics_bounds_and_where_clauses() {
+        let map_expanded = expand_str(
+            r#"rename_all = "camelCase", mutable"#,
+            r#"
+                pub struct MapProps<K, V>
+                where
+                    K: 'static,
+                {
+                    pub keys: JsArray<K>,
+                    pub values: JsArray<V>,
+                    pub on_pair: JsFn<(K, V), bool>,
+                    pub active: Option<V>,
+                }
+            "#,
+        )
+        .unwrap();
+
+        syn::parse_file(&map_expanded).expect("multi-param generic interface parses as valid Rust");
+        assert!(
+            map_expanded.contains("PhantomData < fn () -> (K , V) >"),
+            "{map_expanded}"
+        );
+        assert!(
+            map_expanded.contains("pub struct MapPropsBuilder < K , V > where K : 'static"),
+            "{map_expanded}"
+        );
+        assert!(
+            map_expanded.contains(
+                "impl < K , V > :: core :: marker :: Copy for MapProps < K , V > where K : 'static"
+            ),
+            "{map_expanded}"
+        );
+        assert!(
+            map_expanded.contains("fn set_active (& self , value : Option < V >) where V : :: mires :: __export :: HostValue"),
+            "{map_expanded}"
+        );
+        assert_eq!(
+            extract_ts_const(&map_expanded),
+            "{ keys: K[]; values: V[]; onPair: (arg0: K, arg1: V) => boolean; active?: V }"
+        );
+
+        let bounded = expand_str(
+            "",
+            "pub struct AccessorProps<T: HostValue> { pub current: T }",
+        )
+        .unwrap();
+        syn::parse_file(&bounded).expect("bounded generic interface parses as valid Rust");
+        assert!(
+            bounded.contains("pub struct AccessorProps < T : HostValue >"),
+            "{bounded}"
+        );
+        assert!(
+            bounded.contains("pub struct AccessorPropsBuilder < T : HostValue >"),
+            "{bounded}"
+        );
+        assert_eq!(extract_ts_const(&bounded), "{ readonly current: T }");
+    }
+
+    #[test]
+    fn extends_single_multiple_empty_generic_and_ts_override() {
+        let single = expand_str(
+            r#"extends = BaseProps"#,
+            "pub struct ButtonProps { pub label: JsString }",
+        )
+        .unwrap();
+        syn::parse_file(&single).expect("single extends interface parses");
+        assert_eq!(
+            extract_ts_const(&single),
+            "BaseProps & { readonly label: string }"
+        );
+        assert!(
+            single.contains(
+                "impl :: core :: convert :: From < ButtonProps > for BaseProps { # [inline] fn from (value : ButtonProps) -> Self { BaseProps :: from_value_unchecked (value . as_value ()) } }"
+            ),
+            "{single}"
+        );
+
+        let multi_empty = expand_str(
+            "extends(BaseA, crate::props::BaseB,)",
+            "pub struct EmptySub {}",
+        )
+        .unwrap();
+        syn::parse_file(&multi_empty).expect("multi extends empty interface parses");
+        assert_eq!(extract_ts_const(&multi_empty), "BaseA & BaseB");
+        assert!(
+            multi_empty.contains("From < EmptySub > for BaseA"),
+            "{multi_empty}"
+        );
+        assert!(
+            multi_empty.contains("From < EmptySub > for crate :: props :: BaseB"),
+            "{multi_empty}"
+        );
+        // Empty struct has no property markers at all -> literally zero `unsafe` tokens anywhere.
+        assert!(!multi_empty.contains("unsafe"), "{multi_empty}");
+
+        let generic_base = expand_str(
+            r#"extends = ListProps<T>, rename_all = "camelCase""#,
+            "pub struct FilterListProps<T> { pub search_query: JsString }",
+        )
+        .unwrap();
+        syn::parse_file(&generic_base).expect("generic extends interface parses");
+        assert_eq!(
+            extract_ts_const(&generic_base),
+            "ListProps<T> & { readonly searchQuery: string }"
+        );
+        assert!(
+            generic_base.contains(
+                "impl < T > :: core :: convert :: From < FilterListProps < T > > for ListProps < T > { # [inline] fn from (value : FilterListProps < T >) -> Self { < ListProps < T > > :: from_value_unchecked (value . as_value ()) } }"
+            ),
+            "{generic_base}"
+        );
+
+        let custom_ts = expand_str(
+            r#"ts = "CustomSub<T>", extends = BaseProps"#,
+            "pub struct CustomSub<T> { pub item: T }",
+        )
+        .unwrap();
+        syn::parse_file(&custom_ts).expect("custom ts + extends + generic parses");
+        assert_eq!(extract_ts_const(&custom_ts), "CustomSub<T>");
+        assert!(
+            custom_ts.contains(
+                "impl < T > :: core :: convert :: From < CustomSub < T > > for BaseProps"
+            ),
+            "{custom_ts}"
+        );
+
+        let ext_obj = expand_str(
+            "extends = JsObject",
+            "pub struct DynProps { pub tag: JsString }",
+        )
+        .unwrap();
+        syn::parse_file(&ext_obj).expect("extends = JsObject parses");
+        assert_eq!(
+            extract_ts_const(&ext_obj),
+            "Record<string, unknown> & { readonly tag: string }"
+        );
+        // Must emit exactly one `From<DynProps> for JsObject` (no duplicate).
+        assert_eq!(
+            ext_obj.matches("for JsObject").count()
+                + ext_obj
+                    .matches("for :: mires :: __export :: JsObject")
+                    .count(),
+            1,
+            "{ext_obj}"
+        );
+    }
+
+    #[test]
+    fn richer_framework_field_types_js_object_host_box_and_disposable_callback() {
+        let expanded = expand_str(
+            r#"rename_all = "camelCase", mutable"#,
+            r#"
+                pub struct FrameworkProps<T> {
+                    pub extra: JsObject,
+                    pub boxed: HostBox<T>,
+                    pub opt_boxed: Option<HostBox<T>>,
+                    pub on_dispose: DisposableCallback<(i32,), ()>,
+                    pub opt_dispose: Option<DisposableCallback<(T,), bool>>,
+                    pub pending: TypedPromise<T>,
+                }
+            "#,
+        )
+        .unwrap();
+
+        syn::parse_file(&expanded).expect("framework field types interface parses");
+        assert_eq!(
+            extract_ts_const(&expanded),
+            concat!(
+                "{ ",
+                "extra: Record<string, unknown>; ",
+                "boxed: HostBox<T>; ",
+                "optBoxed?: HostBox<T>; ",
+                "onDispose: ((arg0: number) => void) & { dispose(): void }; ",
+                "optDispose?: ((arg0: T) => boolean) & { dispose(): void }; ",
+                "pending: Promise<T>",
+                " }"
+            )
+        );
+        // HostBox and TypedPromise erase via `.as_value()`; DisposableCallback erases via
+        // `.forget().as_value()` to transfer ownership cleanly to JS.
+        assert!(expanded.contains("value . as_value ()"), "{expanded}");
+        assert!(
+            expanded.contains("value . forget () . as_value ()"),
+            "{expanded}"
+        );
+        assert!(
+            expanded.contains("getter () . forget () . as_value ()"),
+            "{expanded}"
+        );
+        // None of these framework wrapper fields should require `T: HostValue`.
+        assert!(
+            !expanded.contains("where T : :: mires :: __export :: HostValue"),
+            "{expanded}"
+        );
+    }
+
+    #[test]
     fn rejects_invalid_items_and_attributes() {
         for (attr, item, expected) in [
             ("", "pub fn f() {}", "only be applied to structs"),
@@ -1275,13 +2209,13 @@ mod tests {
             ),
             (
                 "",
-                "pub struct Generic<T> { pub x: T }",
-                "does not support generic parameters",
+                "pub struct Borrowed<'a> { pub s: &'a str }",
+                "does not support lifetime parameters",
             ),
             (
                 "",
-                "pub struct WithWhere where (): Copy { pub x: i32 }",
-                "does not support `where` clauses",
+                "pub struct Fixed<const N: usize> { pub x: i32 }",
+                "does not support const generic parameters",
             ),
             (
                 "",
@@ -1332,6 +2266,56 @@ mod tests {
                 "mutable, mutable",
                 "pub struct P { pub x: i32 }",
                 "duplicate `mutable`",
+            ),
+            (
+                "extends",
+                "pub struct P { pub x: i32 }",
+                "requires a base type or parenthesized list",
+            ),
+            (
+                "extends =",
+                "pub struct P { pub x: i32 }",
+                "expected a Rust type path",
+            ),
+            (
+                r#"extends = "BaseProps""#,
+                "pub struct P { pub x: i32 }",
+                "not a string literal",
+            ),
+            (
+                "extends = (BaseA, BaseB)",
+                "pub struct P { pub x: i32 }",
+                "without `=` for multiple base types",
+            ),
+            (
+                "extends()",
+                "pub struct P { pub x: i32 }",
+                "requires at least one base type",
+            ),
+            (
+                "extends(,)",
+                "pub struct P { pub x: i32 }",
+                "expected a Rust type path",
+            ),
+            (
+                "extends(BaseA, BaseA)",
+                "pub struct P { pub x: i32 }",
+                "duplicate base type",
+            ),
+            (
+                "extends = BaseA, extends = BaseA",
+                "pub struct P { pub x: i32 }",
+                "duplicate base type",
+            ),
+            (
+                "extends = SelfProps",
+                "pub struct SelfProps { pub x: i32 }",
+                "cannot extend itself",
+            ),
+            (
+                "extends = SelfGeneric<T>",
+                "pub struct SelfGeneric<T> { pub x: T }",
+                "cannot extend itself",
             ),
             (
                 "crate = a, crate = b",

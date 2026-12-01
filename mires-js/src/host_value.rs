@@ -162,8 +162,11 @@ impl TryFrom<JsValue> for JsString {
 
 /// A JavaScript array whose elements have the host representation of `T`.
 ///
-/// Only `JsArray<JsValue>` exposes construction and element access. This prevents a caller from
-/// reinterpreting one native array as unrelated Rust element types.
+/// Length, construction, and erasure methods work for any `T`. Typed element access (`get`,
+/// `get_checked`, `set`, `push`, `pop_checked`) is available for any `T: HostValue` (validating
+/// element types through [`JsValue::read`] / [`JsValue::try_read`]). `HostValue` / `TryFrom<JsValue>`
+/// remain restricted to `JsArray<JsValue>` because `Array.isArray` checks the outer array without
+/// scanning every element.
 #[repr(transparent)]
 pub struct JsArray<T> {
     #[allow(dead_code, reason = "opaque host handle lowered by backend")]
@@ -186,17 +189,17 @@ impl HostValue for JsArray<JsValue> {
     }
 }
 
-impl JsArray<JsValue> {
+impl<T> JsArray<T> {
     /// Creates an empty native array.
     #[must_use]
     pub fn new() -> Self {
-        array_new()
+        Self::from_value_unchecked(array_new().as_value())
     }
 
     /// Returns the array length.
     #[must_use]
     pub fn len(&self) -> usize {
-        array_len(*self)
+        array_len(self.as_untyped())
     }
 
     /// Whether the array has no elements.
@@ -205,42 +208,90 @@ impl JsArray<JsValue> {
         self.len() == 0
     }
 
-    /// Reads an index. A missing index returns JavaScript `undefined`.
+    /// Erases the element type marker, viewing this array as `JsArray<JsValue>`.
     #[must_use]
-    pub fn get(&self, index: usize) -> JsValue {
-        array_get(*self, index)
-    }
-
-    /// Writes an index using JavaScript array semantics.
-    pub fn set(&mut self, index: usize, value: JsValue) {
-        array_set(*self, index, value);
-    }
-
-    /// Appends one value and returns the new length.
-    pub fn push(&mut self, value: JsValue) -> usize {
-        array_push(*self, value)
-    }
-
-    /// Removes and returns the final value. An empty array returns JavaScript `undefined`.
-    pub fn pop(&mut self) -> JsValue {
-        array_pop(*self)
+    pub fn as_untyped(self) -> JsArray<JsValue> {
+        JsArray {
+            handle: self.handle,
+            marker: PhantomData,
+        }
     }
 
     /// Erases the array to an opaque host value.
     #[must_use]
     pub fn as_value(self) -> JsValue {
-        JsValue::erase(self)
+        self.handle.as_value()
+    }
+
+    /// Wraps an opaque [`JsValue`] as a typed `JsArray<T>` without runtime element checks.
+    #[must_use]
+    pub fn from_value_unchecked(value: JsValue) -> Self {
+        Self {
+            handle: HostHandle::from_value(value),
+            marker: PhantomData,
+        }
     }
 }
 
-impl Default for JsArray<JsValue> {
+impl<T: HostValue> JsArray<T> {
+    /// Reads an index as `T`.
+    ///
+    /// For `JsArray<JsValue>`, a missing index returns JavaScript `undefined`. For typed
+    /// elements (`JsString`, `i32`, etc.), validates the element type via [`JsValue::read`].
+    #[must_use]
+    pub fn get(&self, index: usize) -> T {
+        array_get(self.as_untyped(), index).read()
+    }
+
+    /// Reads an index as `Option<T>`, returning `None` when out of bounds, `undefined`, or of an
+    /// unexpected runtime type.
+    #[must_use]
+    pub fn get_checked(&self, index: usize) -> Option<T> {
+        let raw = array_get(self.as_untyped(), index);
+        if raw.is_undefined() {
+            None
+        } else {
+            raw.try_read().ok()
+        }
+    }
+
+    /// Writes an index using JavaScript array semantics.
+    pub fn set(&mut self, index: usize, value: T) {
+        array_set(self.as_untyped(), index, JsValue::erase(value));
+    }
+
+    /// Appends one value and returns the new length.
+    pub fn push(&mut self, value: T) -> usize {
+        array_push(self.as_untyped(), JsValue::erase(value))
+    }
+
+    /// Removes and returns the final element, or `None` if empty / `undefined` / mismatched type.
+    #[must_use]
+    pub fn pop_checked(&mut self) -> Option<T> {
+        let raw = array_pop(self.as_untyped());
+        if raw.is_undefined() {
+            None
+        } else {
+            raw.try_read().ok()
+        }
+    }
+}
+
+impl JsArray<JsValue> {
+    /// Removes and returns the final value. An empty array returns JavaScript `undefined`.
+    pub fn pop(&mut self) -> JsValue {
+        array_pop(*self)
+    }
+}
+
+impl<T> Default for JsArray<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl From<JsArray<JsValue>> for JsValue {
-    fn from(value: JsArray<JsValue>) -> Self {
+impl<T> From<JsArray<T>> for JsValue {
+    fn from(value: JsArray<T>) -> Self {
         value.as_value()
     }
 }

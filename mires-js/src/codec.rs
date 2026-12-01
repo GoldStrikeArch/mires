@@ -257,6 +257,32 @@ impl JsObject {
     pub fn as_value(self) -> JsValue {
         self.handle.as_value()
     }
+
+    /// Erases a typed [`JsArray<T>`] handle to an opaque [`JsValue`] for `#[js_interface]`
+    /// builders and setters without requiring `JsArray<T>: HostValue`.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn __erase_array<T>(array: JsArray<T>) -> JsValue {
+        #[cfg(mires)]
+        {
+            #[allow(
+                unsafe_code,
+                reason = "host marker link_section lowered by rustc_codegen_js"
+            )]
+            #[unsafe(link_section = "rcgjs.host.erase")]
+            #[inline(never)]
+            fn host_erase_array<T>(value: JsArray<T>) -> JsValue {
+                let _ = value;
+                unreachable!("mires-js array erase marker is only available on the mires JS target")
+            }
+            host_erase_array(array)
+        }
+        #[cfg(not(mires))]
+        {
+            let _ = array;
+            unreachable!("mires-js array erase marker is only available on the mires JS target")
+        }
+    }
 }
 
 impl Default for JsObject {
@@ -807,7 +833,12 @@ mod tests {
 
     #[forbid(unsafe_code)]
     mod forbid_unsafe_js_interface_and_getters {
-        use crate::{HostHandle, HostValue, JsFn, JsObject, JsString, JsValue};
+        use alloc::string::String;
+
+        use crate::{
+            DisposableCallback, HostBox, HostHandle, HostValue, JsArray, JsFn, JsObject, JsString,
+            JsValue, TypedPromise,
+        };
 
         #[crate::js_interface(rename_all = "camelCase", crate = crate)]
         pub struct CounterProps {
@@ -962,6 +993,300 @@ mod tests {
             assert_eq!(local.as_value().raw(), 9);
             let _check: fn(&LocalProps) -> i32 = LocalProps::item_count;
             let _builder_check: fn() -> LocalPropsBuilder = LocalProps::builder;
+        }
+
+        struct NonCopyModel {
+            #[allow(dead_code, reason = "exercises non-Copy generic type parameter")]
+            title: String,
+        }
+
+        #[crate::js_interface(rename_all = "camelCase", crate = crate)]
+        pub struct BaseProps {
+            pub id: JsString,
+        }
+
+        #[crate::js_interface(rename_all = "camelCase", crate = crate)]
+        pub struct TagProps {
+            pub tag_name: JsString,
+        }
+
+        #[crate::js_interface(rename_all = "camelCase", crate = crate)]
+        pub struct ListProps<T> {
+            pub items: JsArray<T>,
+            pub on_select: JsFn<(T,), ()>,
+            #[js(mutable)]
+            pub selected: Option<T>,
+            pub label: JsString,
+            pub boxed: HostBox<T>,
+            pub extra: JsObject,
+            #[js(mutable)]
+            pub on_dispose: DisposableCallback<(i32,), ()>,
+            pub pending: TypedPromise<T>,
+        }
+
+        #[crate::js_interface(extends = BaseProps, rename_all = "camelCase", crate = crate)]
+        pub struct ExtendedProps<T> {
+            pub items: JsArray<T>,
+            pub active: Option<T>,
+            pub state: Option<HostBox<T>>,
+            pub cleanup: Option<DisposableCallback<(T,), ()>>,
+        }
+
+        #[crate::js_interface(extends = ListProps<T>, rename_all = "camelCase", crate = crate)]
+        pub struct FilterListProps<T> {
+            pub query: JsString,
+        }
+
+        #[crate::js_interface(extends(BaseProps, TagProps), crate = crate)]
+        pub struct CombinedEmptyProps {}
+
+        #[crate::js_interface(rename_all = "camelCase", mutable, crate = crate)]
+        pub struct MapProps<K, V>
+        where
+            K: 'static,
+        {
+            pub keys: JsArray<K>,
+            pub values: JsArray<V>,
+            pub on_pair: JsFn<(K, V), bool>,
+            pub active_val: Option<V>,
+        }
+
+        #[crate::js_interface(crate = crate)]
+        pub struct AccessorProps<T: HostValue> {
+            pub current: T,
+        }
+
+        #[test]
+        fn generic_and_extended_js_interfaces_compile_and_round_trip_under_forbid_unsafe() {
+            fn assert_copy_host_value<T: HostValue + Copy + Clone>() {}
+            // Generic `#[js_interface]` must be `Copy + Clone + HostValue` even when `T` is neither
+            // `Copy` nor `HostValue`.
+            assert_copy_host_value::<BaseProps>();
+            assert_copy_host_value::<ListProps<i32>>();
+            assert_copy_host_value::<ListProps<NonCopyModel>>();
+            assert_copy_host_value::<ExtendedProps<NonCopyModel>>();
+            assert_copy_host_value::<FilterListProps<NonCopyModel>>();
+            assert_copy_host_value::<CombinedEmptyProps>();
+            assert_copy_host_value::<MapProps<JsString, NonCopyModel>>();
+            assert_copy_host_value::<AccessorProps<i32>>();
+
+            assert_eq!(
+                core::mem::size_of::<ListProps<NonCopyModel>>(),
+                core::mem::size_of::<HostHandle>()
+            );
+            assert_eq!(
+                core::mem::size_of::<ExtendedProps<NonCopyModel>>(),
+                core::mem::size_of::<HostHandle>()
+            );
+            assert_eq!(
+                core::mem::size_of::<MapProps<JsString, NonCopyModel>>(),
+                core::mem::size_of::<HostHandle>()
+            );
+
+            assert_eq!(
+                ListProps::<i32>::__MIRES_TS_TYPE,
+                concat!(
+                    "{ ",
+                    "readonly items: T[]; ",
+                    "readonly onSelect: (arg0: T) => void; ",
+                    "selected?: T; ",
+                    "readonly label: string; ",
+                    "readonly boxed: HostBox<T>; ",
+                    "readonly extra: Record<string, unknown>; ",
+                    "onDispose: ((arg0: number) => void) & { dispose(): void }; ",
+                    "readonly pending: Promise<T>",
+                    " }"
+                )
+            );
+            assert_eq!(
+                ExtendedProps::<NonCopyModel>::__MIRES_TS_TYPE,
+                "BaseProps & { readonly items: T[]; readonly active?: T; readonly state?: HostBox<T>; readonly cleanup?: ((arg0: T) => void) & { dispose(): void } }"
+            );
+            assert_eq!(
+                FilterListProps::<i32>::__MIRES_TS_TYPE,
+                "ListProps<T> & { readonly query: string }"
+            );
+            assert_eq!(CombinedEmptyProps::__MIRES_TS_TYPE, "BaseProps & TagProps");
+            assert_eq!(
+                MapProps::<JsString, i32>::__MIRES_TS_TYPE,
+                "{ keys: K[]; values: V[]; onPair: (arg0: K, arg1: V) => boolean; activeVal?: V }"
+            );
+            assert_eq!(
+                AccessorProps::<i32>::__MIRES_TS_TYPE,
+                "{ readonly current: T }"
+            );
+
+            // Handle round-trip and zero-cost `From` upcasts on native host tests.
+            let raw = JsValue::from_raw(77);
+            let ext = ExtendedProps::<NonCopyModel>::from_value_unchecked(raw);
+            let ext_copy = ext;
+            assert_eq!(ext.as_value().raw(), 77);
+            assert_eq!(ext_copy.as_value().raw(), 77);
+            assert_eq!(JsValue::from(ext).raw(), 77);
+            assert_eq!(JsObject::from(ext).as_value().raw(), 77);
+
+            let base: BaseProps = BaseProps::from(ext);
+            assert_eq!(base.as_value().raw(), 77);
+
+            let filtered = FilterListProps::<NonCopyModel>::from_value_unchecked(raw);
+            let list: ListProps<NonCopyModel> = ListProps::from(filtered);
+            assert_eq!(list.as_value().raw(), 77);
+
+            let combined = CombinedEmptyProps::from_value_unchecked(raw);
+            assert_eq!(BaseProps::from(combined).as_value().raw(), 77);
+            assert_eq!(TagProps::from(combined).as_value().raw(), 77);
+
+            // Compile-time type check of generic getters, setters, and builders (both with
+            // `T: HostValue` and with non-`Copy` / non-`HostValue` `T`).
+            fn check_generic_surfaces(
+                list_i32: ListProps<i32>,
+                list_non_copy: ListProps<NonCopyModel>,
+                ext_i32: ExtendedProps<i32>,
+                map: MapProps<JsString, i32>,
+                acc: AccessorProps<i32>,
+            ) {
+                let items_i32: JsArray<i32> = list_i32.items();
+                let cb_i32: JsFn<(i32,), ()> = list_i32.on_select();
+                let _sel: Option<i32> = list_i32.selected();
+                list_i32.set_selected(Some(7));
+                list_i32.set_selected(None);
+                let boxed_i32: HostBox<i32> = list_i32.boxed();
+                let extra: JsObject = list_i32.extra();
+                let disp: DisposableCallback<(i32,), ()> = list_i32.on_dispose();
+                list_i32.set_on_dispose(disp);
+                let pending_i32: TypedPromise<i32> = list_i32.pending();
+
+                let _built_i32: ListProps<i32> = ListProps::<i32>::builder()
+                    .items(items_i32)
+                    .items_getter(move || items_i32)
+                    .on_select(cb_i32)
+                    .on_select_getter(move || cb_i32)
+                    .selected(Some(3))
+                    .selected_getter(|| Some(4))
+                    .label(JsString::new("nums"))
+                    .boxed(boxed_i32)
+                    .boxed_getter(|| HostBox::new(11))
+                    .extra(extra)
+                    .extra_getter(move || extra)
+                    .on_dispose(DisposableCallback::new(|_n: i32| {}))
+                    .on_dispose_getter(|| DisposableCallback::new(|_n: i32| {}))
+                    .pending(pending_i32)
+                    .pending_getter(move || pending_i32)
+                    .build();
+
+                // Non-Copy / non-HostValue `T` still supports `JsArray<T>`, `JsFn<(T,), ()>`,
+                // `HostBox<T>`, `TypedPromise<T>`, `JsObject`, and `DisposableCallback`!
+                let nc_items: JsArray<NonCopyModel> = list_non_copy.items();
+                let nc_cb: JsFn<(NonCopyModel,), ()> = list_non_copy.on_select();
+                let nc_box: HostBox<NonCopyModel> = list_non_copy.boxed();
+                let nc_prom: TypedPromise<NonCopyModel> = list_non_copy.pending();
+                let _nc_sel: Option<NonCopyModel> = list_non_copy.selected();
+                let _built_nc: ListProps<NonCopyModel> =
+                    ListPropsBuilder::<NonCopyModel>::default()
+                        .items(nc_items)
+                        .items_getter(move || nc_items)
+                        .on_select(nc_cb)
+                        .label(JsString::new("models"))
+                        .boxed(nc_box)
+                        .boxed_getter(|| {
+                            HostBox::new(NonCopyModel {
+                                title: String::from("a"),
+                            })
+                        })
+                        .extra(extra)
+                        .pending(nc_prom)
+                        .build();
+
+                let _ext_items: JsArray<i32> = ext_i32.items();
+                let _ext_active: Option<i32> = ext_i32.active();
+                let _ext_state: Option<HostBox<i32>> = ext_i32.state();
+                let _ext_cleanup: Option<DisposableCallback<(i32,), ()>> = ext_i32.cleanup();
+                let _built_ext: ExtendedProps<i32> = ExtendedProps::<i32>::builder()
+                    .items(items_i32)
+                    .active(Some(1))
+                    .active_getter(|| None)
+                    .state(Some(HostBox::new(2)))
+                    .state_getter(|| None)
+                    .cleanup(Some(DisposableCallback::new(|_x: i32| {})))
+                    .cleanup_getter(|| None)
+                    .build();
+
+                let keys: JsArray<JsString> = map.keys();
+                let vals: JsArray<i32> = map.values();
+                map.set_keys(keys);
+                map.set_values(vals);
+                map.set_active_val(Some(9));
+                let _built_map: MapProps<JsString, i32> = MapProps::builder()
+                    .keys(keys)
+                    .values(vals)
+                    .active_val(None)
+                    .build();
+
+                let _cur: i32 = acc.current();
+                let _built_acc: AccessorProps<i32> = AccessorProps::builder()
+                    .current(5)
+                    .current_getter(|| 6)
+                    .build();
+            }
+            let _keep = check_generic_surfaces;
+        }
+
+        #[crate::js_interface(rename_all = "camelCase", crate = crate)]
+        #[derive(Clone, Copy)]
+        pub struct DerivedGenericProps<T> {
+            pub value: T,
+        }
+
+        #[crate::js_interface(extends = JsObject, crate = crate)]
+        pub struct DynamicExtProps {
+            pub tag: JsString,
+        }
+
+        #[crate::js_interface(crate = crate)]
+        pub struct DefaultedProps<T = JsValue> {
+            pub item: Option<T>,
+        }
+
+        #[test]
+        fn generic_derive_default_param_and_extends_js_object_compile_under_forbid_unsafe() {
+            fn assert_host<T: HostValue + Copy + Clone>() {}
+            assert_host::<DerivedGenericProps<i32>>();
+            assert_host::<DynamicExtProps>();
+            assert_host::<DefaultedProps>();
+            assert_host::<DefaultedProps<JsString>>();
+
+            assert_eq!(
+                DerivedGenericProps::<i32>::__MIRES_TS_TYPE,
+                "{ readonly value: T }"
+            );
+            assert_eq!(
+                DynamicExtProps::__MIRES_TS_TYPE,
+                "Record<string, unknown> & { readonly tag: string }"
+            );
+            assert_eq!(
+                DefaultedProps::<JsValue>::__MIRES_TS_TYPE,
+                "{ readonly item?: T }"
+            );
+
+            let raw = JsValue::from_raw(19);
+            let dyn_props = DynamicExtProps::from_value_unchecked(raw);
+            assert_eq!(JsObject::from(dyn_props).as_value().raw(), 19);
+            let def_props: DefaultedProps = DefaultedProps::from_value_unchecked(raw);
+            assert_eq!(def_props.as_value().raw(), 19);
+            let drv = DerivedGenericProps::<i32>::from_value_unchecked(raw);
+            assert_eq!(drv.as_value().raw(), 19);
+
+            fn check_edge_surfaces(
+                drv: DerivedGenericProps<i32>,
+                dyn_props: DynamicExtProps,
+                def_props: DefaultedProps,
+            ) {
+                let _v: i32 = drv.value();
+                let _t: JsString = dyn_props.tag();
+                let _i: Option<JsValue> = def_props.item();
+                let _ = DefaultedProps::<JsValue>::builder().item(None).build();
+            }
+            let _keep = check_edge_surfaces;
         }
     }
 }
