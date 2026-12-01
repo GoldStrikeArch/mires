@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end verification of the Mires DX Architecture (Waves 1-3):
+# End-to-end verification of the Mires DX Architecture (Waves 1-4):
 #   Wave 1:
 #     - Rich `[package.metadata.mires.npm]` (`name`, `side-effects`, `keywords`, `repository`,
 #       `peer-dependencies`) + `--message-format=json` `external_imports`
@@ -24,6 +24,17 @@
 #     - Fast relink (`cargo mires link`)
 #     - Strict TypeScript (`tsc --noEmit --strict --module nodenext --moduleResolution nodenext`)
 #     - Zero-dependency `packages/vite-plugin-mires` unit suite
+#   Wave 4:
+#     - 4A: Direct `HostBox`-backed `#[js_export] impl Class` (zero `class_handle` slab, zero
+#           `cls_reg`/`cls_unreg`, `TypeError("Illegal invocation")` `instanceof` guards, and
+#           defensive `HostBox` handle type guard)
+#     - 4B: `MarshalPool` honoring `#[js(default)]` (with custom `Default::default` monomorphization),
+#           `#[js(skip)]`, `#[js(skip_serializing_if_none)]`, variant `#[js(rename)]`/`rename_all`,
+#           plus `#[derive(ToJs, FromJs)]` convergence (both `MarshalPool` fast path and custom
+#           manual `ToJs`/`FromJs` fallback)
+#     - 4C: Generic `#[js_interface]` (`ListProps<T>`) + `#[js_interface(extends = BaseWidgetProps)]`
+#           with automatic `.d.mts` dependency hoisting, plus direct `HostBox<T>`, `JsObject`, and
+#           `DisposableCallback` on `#[js_export]` boundaries & strict `tsc`
 
 set -euo pipefail
 
@@ -813,6 +824,194 @@ pub fn lazy_panel_answer() -> i32 {
 pub fn load_panel() -> Promise {
     import_chunk("lazy_panel")
 }
+
+// -----------------------------------------------------------------------------
+// Wave 4A/4B/4C: HostBox/JsObject/DisposableCallback boundaries, ExportSchema
+//                (`default`/`skip`/`skip_serializing_if_none`/variant rename),
+//                derived codec + custom manual fallback, generic #[js_interface]
+//                + #[js_interface(extends = BaseWidgetProps)]
+// -----------------------------------------------------------------------------
+#[js_export]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomTimeout {
+    pub ms: u32,
+}
+
+impl Default for CustomTimeout {
+    fn default() -> Self {
+        Self { ms: 5000 }
+    }
+}
+
+#[js_export(rename_all = "camelCase")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterConfig {
+    pub query: String,
+    #[js(default)]
+    pub max_results: u32,
+    #[js(default)]
+    pub custom_timeout: CustomTimeout,
+    #[js(skip)]
+    pub internal_epoch: u32,
+    #[js(default, skip_serializing_if_none)]
+    pub cursor: Option<String>,
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn normalize_filter_config(mut cfg: FilterConfig) -> FilterConfig {
+    cfg.internal_epoch = 777;
+    cfg
+}
+
+#[js_export(tag = "type")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelEvent {
+    #[js(rename = "ping-pong")]
+    PingPong,
+    #[js(rename = "resize-panel", rename_all = "camelCase")]
+    ResizePanel {
+        view_width: u32,
+        #[js(default)]
+        view_height: u32,
+        #[js(skip)]
+        secret_rev: u32,
+    },
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn echo_panel_event(ev: PanelEvent) -> PanelEvent {
+    match ev {
+        PanelEvent::PingPong => PanelEvent::PingPong,
+        PanelEvent::ResizePanel {
+            view_width,
+            view_height,
+            secret_rev: _,
+        } => PanelEvent::ResizePanel {
+            view_width: view_width + 1,
+            view_height,
+            secret_rev: 99,
+        },
+    }
+}
+
+/// Custom hand-written `ToJs`/`FromJs` type verifying Wave 4B automatic fallback alongside derived
+/// types lowered directly through `MarshalPool`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustomHex(pub u32);
+
+impl ToJs for CustomHex {
+    fn to_js(&self) -> JsValue {
+        JsValue::erase(format!("hex:{}", self.0).as_str())
+    }
+}
+
+impl FromJs for CustomHex {
+    fn from_js(value: JsValue) -> Result<Self, JsDecodeError> {
+        let s = String::from_js(value)?;
+        let rest = s
+            .strip_prefix("hex:")
+            .ok_or_else(|| JsDecodeError::new("expected hex: prefix"))?;
+        let n = rest
+            .parse::<u32>()
+            .map_err(|_| JsDecodeError::new("invalid hex integer"))?;
+        Ok(Self(n))
+    }
+}
+
+#[derive(ToJs, FromJs, Debug, Clone, PartialEq, Eq)]
+#[js(rename_all = "camelCase")]
+pub struct HybridEnvelope<T> {
+    pub label: String,
+    pub payload: T,
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn verify_wave4_codec_convergence() -> Result<String, JsError> {
+    // Pure derived type -> lowered directly through MarshalPool (`BodySemantic::JsCodec*`).
+    let pure = HybridEnvelope {
+        label: String::from("fast"),
+        payload: 42_u32,
+    };
+    let pure_json = to_json_string(&pure)?;
+    let pure_back: HybridEnvelope<u32> = from_json_str(&pure_json)?;
+    if pure_back != pure {
+        return Err(JsError::new("pure HybridEnvelope<u32> round-trip mismatch"));
+    }
+
+    // Hybrid derived type containing a custom manual ToJs/FromJs -> automatic Rust fallback!
+    let custom = HybridEnvelope {
+        label: String::from("custom"),
+        payload: CustomHex(99),
+    };
+    let custom_json = to_json_string(&custom)?;
+    if custom_json != r#"{"label":"custom","payload":"hex:99"}"# {
+        return Err(JsError::new(format!(
+            "unexpected custom codec json: {custom_json}"
+        )));
+    }
+    let custom_back: HybridEnvelope<CustomHex> = from_json_str(&custom_json)?;
+    if custom_back != custom {
+        return Err(JsError::new(
+            "hybrid HybridEnvelope<CustomHex> round-trip mismatch",
+        ));
+    }
+    Ok(pure_json)
+}
+
+#[js_interface]
+pub struct BaseWidgetProps {
+    pub id: JsString,
+}
+
+#[js_interface(extends = BaseWidgetProps, rename_all = "camelCase")]
+pub struct ListProps<T> {
+    pub items: JsArray<T>,
+    pub on_select: JsFn<(T,), ()>,
+    pub selected: Option<T>,
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn inspect_list_props(props: ListProps<JsString>) -> (String, usize, Option<String>) {
+    let base: BaseWidgetProps = props.into();
+    let id = base.id().to_rust_string();
+    let items = props.items();
+    let len = items.len();
+    if len > 0 {
+        props.on_select().call1(items.get(0));
+    }
+    let selected = props.selected().map(|s| s.to_rust_string());
+    (id, len, selected)
+}
+
+#[js_export]
+pub struct SharedState {
+    pub tag: String,
+    pub hits: u32,
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn create_shared_state(tag: String) -> HostBox<SharedState> {
+    HostBox::new(SharedState { tag, hits: 0 })
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn bump_shared_state(state: HostBox<SharedState>) -> String {
+    state.with_mut(|s| {
+        s.hits += 1;
+        format!("{}:{}", s.tag, s.hits)
+    })
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn merge_js_object(obj: JsObject, extra_key: &str, val: i32) -> JsObject {
+    let _ = obj.set(extra_key, JsValue::erase(val));
+    obj
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn make_direct_disposable(factor: i32) -> DisposableCallback<(i32,), i32> {
+    DisposableCallback::new_mut(move |x: i32| x * factor)
+}
 EOF
 
 # ------------------------------------------------------------------------------
@@ -1164,6 +1363,121 @@ assert.ok(
   defaultClsDts
 );
 
+// -- Wave 4A: HostBox-backed classes (no slab/cls_reg) + instanceof/handle guards --
+const solidJs = fs.readFileSync(solidBuild.program, "utf8");
+const defaultClsJs = fs.readFileSync(defaultClsBuild.program, "utf8");
+assert.ok(!solidJs.includes("cls_reg"), "HostBox-backed Cart must not emit cls_reg");
+assert.ok(!solidJs.includes("cls_unreg"), "HostBox-backed Cart must not emit cls_unreg");
+assert.ok(!solidJs.includes("class_handle"), "HostBox-backed Cart must not pull class_handle slab");
+assert.ok(!defaultClsJs.includes("cls_reg"), "HostBox-backed DefaultCounter must not emit cls_reg");
+assert.ok(!defaultClsJs.includes("class_handle"), "HostBox-backed DefaultCounter must not pull class_handle slab");
+
+const liveCart = new solidMod.Cart("guarded");
+assert.throws(
+  () => solidMod.Cart.prototype.pushItem.call({}, "bad"),
+  { name: "TypeError", message: /Illegal invocation/ }
+);
+assert.throws(
+  () => solidMod.Cart.prototype.free.call(null),
+  { name: "TypeError", message: /Illegal invocation/ }
+);
+const labelGetter = Object.getOwnPropertyDescriptor(solidMod.Cart.prototype, "label").get;
+assert.throws(
+  () => labelGetter.call({}),
+  { name: "TypeError", message: /Illegal invocation/ }
+);
+const otherCls = new DefaultCounter(1);
+assert.throws(
+  () => solidMod.Cart.prototype.pushItem.call(otherCls, "cross-class"),
+  { name: "TypeError", message: /Illegal invocation/ }
+);
+otherCls.free();
+liveCart.free();
+
+// -- Wave 4B: ExportSchema (default, skip, skip_serializing_if_none, variant rename) & codec --
+const normDefault = solidMod.normalizeFilterConfig({ query: "rust" });
+assert.deepEqual(normDefault, {
+  query: "rust",
+  maxResults: 0,
+  customTimeout: { ms: 5000 },
+});
+assert.equal(
+  Object.prototype.hasOwnProperty.call(normDefault, "cursor"),
+  false,
+  "#[js(skip_serializing_if_none)] must omit cursor when None"
+);
+assert.equal(
+  Object.prototype.hasOwnProperty.call(normDefault, "internalEpoch"),
+  false,
+  "#[js(skip)] must omit internalEpoch on output"
+);
+
+const normFull = solidMod.normalizeFilterConfig({
+  query: "mires",
+  maxResults: 25,
+  customTimeout: { ms: 1200 },
+  cursor: "abc",
+});
+assert.deepEqual(normFull, {
+  query: "mires",
+  maxResults: 25,
+  customTimeout: { ms: 1200 },
+  cursor: "abc",
+});
+
+assert.deepEqual(solidMod.echoPanelEvent({ type: "ping-pong" }), { type: "ping-pong" });
+const resized = solidMod.echoPanelEvent({ type: "resize-panel", viewWidth: 800 });
+assert.deepEqual(resized, {
+  type: "resize-panel",
+  viewWidth: 801,
+  viewHeight: 0,
+});
+assert.equal(Object.prototype.hasOwnProperty.call(resized, "secretRev"), false);
+
+assert.deepEqual(JSON.parse(solidMod.verifyWave4CodecConvergence()), {
+  label: "fast",
+  payload: 42,
+});
+
+// -- Wave 4C: Generic #[js_interface] + extends + direct HostBox/JsObject/DisposableCallback --
+const picked = [];
+const listOut = solidMod.inspectListProps({
+  id: "w-1",
+  items: ["alpha", "beta"],
+  onSelect: (item) => picked.push(item),
+  selected: "beta",
+});
+assert.deepEqual(listOut, ["w-1", 2, "beta"]);
+assert.deepEqual(picked, ["alpha"]);
+
+const shared = solidMod.createSharedState("counter");
+assert.equal(solidMod.bumpSharedState(shared), "counter:1");
+assert.equal(solidMod.bumpSharedState(shared), "counter:2");
+assert.throws(
+  () => solidMod.bumpSharedState({}),
+  { name: "TypeError", message: /invalid mires HostBox handle/ }
+);
+
+const mergedObj = solidMod.mergeJsObject({ a: 1 }, "b", 2);
+assert.deepEqual(mergedObj, { a: 1, b: 2 });
+
+const directDisp = solidMod.makeDirectDisposable(3);
+assert.equal(directDisp(4), 12);
+assert.equal(directDisp(7), 21);
+directDisp.dispose();
+assert.throws(() => directDisp(1), "disposed DisposableCallback must throw");
+
+// Verify Wave 4 `.d.mts` surface
+assert.ok(!solidDts.includes("internalEpoch"), "skipped field must not appear in .d.mts:\n" + solidDts);
+assert.ok(solidDts.includes("maxResults?: number"), "default field must be optional in .d.mts:\n" + solidDts);
+assert.ok(solidDts.includes('type: "resize-panel"'), "variant rename missing in .d.mts:\n" + solidDts);
+assert.ok(solidDts.includes("export type BaseWidgetProps ="), "extends base interface missing in .d.mts:\n" + solidDts);
+assert.ok(solidDts.includes("export type ListProps<T> ="), "generic ListProps<T> missing in .d.mts:\n" + solidDts);
+assert.ok(solidDts.includes("ListProps<string>"), "ListProps<string> instantiation missing in .d.mts:\n" + solidDts);
+assert.ok(solidDts.includes("export type HostBox<T> ="), "HostBox<T> brand alias missing in .d.mts:\n" + solidDts);
+assert.ok(solidDts.includes("Record<string, unknown>"), "JsObject Record<string, unknown> missing in .d.mts:\n" + solidDts);
+assert.ok(solidDts.includes("dispose(): void"), "DisposableCallback .dispose() missing in .d.mts:\n" + solidDts);
+
 console.log("DX_ARCHITECTURE_E2E_NODE_OK");
 EOF
 
@@ -1182,13 +1496,29 @@ import type { Element, Node, Signal } from "mock-solid";
 import defaultGreet, {
   Cart,
   buildCounterPropsFromRust,
+  bumpSharedState,
   createNumberSignal,
+  createSharedState,
+  echoPanelEvent,
   echoUiAction,
   inspectCounterPropsLazy,
+  inspectListProps,
   load_panel,
+  makeDirectDisposable,
+  mergeJsObject,
+  normalizeFilterConfig,
   upcastElement,
 } from "@acme/solid-demo";
-import type { CounterProps, UiAction } from "@acme/solid-demo";
+import type {
+  BaseWidgetProps,
+  CounterProps,
+  FilterConfig,
+  HostBox,
+  ListProps,
+  PanelEvent,
+  SharedState,
+  UiAction,
+} from "@acme/solid-demo";
 import { lazy_panel_answer } from "@acme/solid-demo/lazy_panel";
 import DefaultCounter from "./default-cls-out/default_cls_demo.mjs";
 
@@ -1230,6 +1560,27 @@ const dcVal: number = dc.value;
 const dcNext: number = dc.increment(3);
 dc.free();
 
+// Wave 4B: ExportSchema optional defaults, skipped fields omitted, variant renames
+const minFilter: FilterConfig = { query: "rust" };
+const normFilter: FilterConfig = normalizeFilterConfig(minFilter);
+const pingEv: PanelEvent = { type: "ping-pong" };
+const resizeEv: PanelEvent = echoPanelEvent({ type: "resize-panel", viewWidth: 640 });
+
+// Wave 4C: Generic #[js_interface] + extends + HostBox/JsObject/DisposableCallback
+const listProps: ListProps<string> = {
+  id: "list-1",
+  items: ["a", "b"],
+  onSelect: (_v: string) => {},
+};
+const asBase: BaseWidgetProps = listProps;
+const listRes: [string, number, string | undefined] = inspectListProps(listProps);
+const stateBox: HostBox<SharedState> = createSharedState("s");
+const stateMsg: string = bumpSharedState(stateBox);
+const merged: Record<string, unknown> = mergeJsObject({ x: 1 }, "y", 2);
+const dispCb: ((arg0: number) => number) & { dispose(): void } = makeDirectDisposable(2);
+const dispVal: number = dispCb(5);
+dispCb.dispose();
+
 export {
   greeting,
   node,
@@ -1246,6 +1597,14 @@ export {
   panelAnswer,
   dcVal,
   dcNext,
+  normFilter,
+  pingEv,
+  resizeEv,
+  asBase,
+  listRes,
+  stateMsg,
+  merged,
+  dispVal,
 };
 EOF
 	"$tsc_bin" --noEmit --strict --lib es2022 --module nodenext --moduleResolution nodenext "$tmp/check.mts"
@@ -1262,4 +1621,4 @@ if [ -f "$root/packages/vite-plugin-mires/test.mjs" ]; then
 	node --test "$root/packages/vite-plugin-mires/test.mjs"
 fi
 
-echo "=== DX ARCHITECTURE WAVES 1-3 E2E PASSED ==="
+echo "=== DX ARCHITECTURE WAVES 1-4 E2E PASSED ==="
