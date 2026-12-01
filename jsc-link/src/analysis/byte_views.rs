@@ -42,28 +42,20 @@ pub struct ByteViewPlan {
 }
 
 /// Direction of a local-scalar byte reinterpretation via `copy_nonoverlapping` (e.g.
-/// `encoding_rs`'s `u16::from_le_bytes` / `u32::to_le_bytes` sites).
-#[allow(
-    dead_code,
-    reason = "Phase-2 analysis surface consumed once ptr.rs + intrinsics.rs lower these inline"
-)]
+/// `encoding_rs`'s `u16::from_le_bytes` / `u32::to_le_bytes` and `zmij`'s prefix `u64` store).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LocalScalarByteCopyKind {
     /// `copy_nonoverlapping(src_bytes, &mut local_scalar as *mut u8, width)`
     LoadFromBytes,
-    /// `copy_nonoverlapping(&local_scalar as *const u8, dst_bytes, width)`
+    /// `copy_nonoverlapping(&local_scalar as *const u8, dst_bytes, copy_count)` (`1 <= copy_count <= width`)
     StoreToBytes,
 }
 
 /// Verified non-escaping local-scalar `from_le_bytes` / `to_le_bytes` `copy_nonoverlapping` site.
 ///
-/// Phase 1 keeps these sites fail-closed (`elide_scale_scalar = false`) while `ptr.rs` and
-/// `intrinsics.rs` still rely on `__rt.scale_scalar`; Phase 2 can lower each returned site to
-/// inline bitwise byte loads/stores and exclude it from `scalar_byte_views`.
-#[allow(
-    dead_code,
-    reason = "Phase-2 analysis surface consumed once ptr.rs + intrinsics.rs lower these inline"
-)]
+/// Lowered inline by `ptr.rs` + `intrinsics.rs` to direct little-endian bitwise loads/stores
+/// without `__rt.scale_scalar` or `__rt.copy_nonoverlapping`, and excluded from
+/// `scalar_byte_views`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct LocalScalarByteCopy {
     pub(crate) cast_val: ValueId,
@@ -73,6 +65,7 @@ pub(crate) struct LocalScalarByteCopy {
     pub(crate) bits: u32,
     pub(crate) signed: bool,
     pub(crate) width: u64,
+    pub(crate) copy_count: u64,
 }
 
 /// Scalar element identity for a non-float `scale_scalar` cast.
@@ -339,8 +332,13 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
                                     }
                                 }
                                 Callee::Intrinsic {
-                                    fallback: Some(d), ..
-                                } => {
+                                    name: intr_name,
+                                    fallback: Some(d),
+                                    ..
+                                } if !interns
+                                    .str(*intr_name)
+                                    .is_some_and(intrinsic_never_uses_fallback) =>
+                                {
                                     if let Some(s) = interns.str(d.link_name) {
                                         if item.refs.contains(s) {
                                             reachable_refs.insert(s);
@@ -356,7 +354,8 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
                             args,
                             ..
                         } => {
-                            if interns.str(*name) == Some("const_eval_select") {
+                            let intr_name = interns.str(*name);
+                            if intr_name == Some("const_eval_select") {
                                 if let Some(rt_arg) = args.get(2) {
                                     let ty = func.values[*rt_arg].ty;
                                     if let Some(TypeKind::FnDef {
@@ -369,10 +368,12 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
                                     }
                                 }
                             }
-                            if let Some(d) = fallback {
-                                if let Some(s) = interns.str(d.link_name) {
-                                    if item.refs.contains(s) {
-                                        reachable_refs.insert(s);
+                            if !intr_name.is_some_and(intrinsic_never_uses_fallback) {
+                                if let Some(d) = fallback {
+                                    if let Some(s) = interns.str(d.link_name) {
+                                        if item.refs.contains(s) {
+                                            reachable_refs.insert(s);
+                                        }
                                     }
                                 }
                             }
@@ -438,6 +439,41 @@ impl ReachPolicy<JsName> for ByteViewReachPolicy<'_> {
             }
         }
     }
+}
+
+/// Intrinsics that `lower::js::intrinsics` unconditionally lowers natively in both dev and
+/// optimized builds without ever emitting a call to their MIR `fallback` body (e.g.
+/// `typed_swap_nonoverlapping` -> `typed_swap()`, whose dead libcore fallback is
+/// `core::ptr::swap_nonoverlapping` -> `swap_nonoverlapping_bytes`).
+fn intrinsic_never_uses_fallback(name: &str) -> bool {
+    matches!(
+        name,
+        "typed_swap_nonoverlapping"
+            | "read_via_copy"
+            | "volatile_load"
+            | "unaligned_volatile_load"
+            | "write_via_move"
+            | "volatile_store"
+            | "unaligned_volatile_store"
+            | "nontemporal_store"
+            | "copy"
+            | "copy_nonoverlapping"
+            | "volatile_copy_memory"
+            | "volatile_copy_nonoverlapping_memory"
+            | "write_bytes"
+            | "volatile_set_memory"
+            | "compare_bytes"
+            | "raw_eq"
+            | "offset"
+            | "arith_offset"
+            | "ptr_offset_from"
+            | "ptr_offset_from_unsigned"
+            | "ptr_metadata"
+            | "aggregate_raw_ptr"
+            | "slice_get_unchecked"
+            | "transmute"
+            | "transmute_unchecked"
+    )
 }
 
 pub(crate) fn collect_reachable_items(
@@ -810,17 +846,15 @@ fn analyze_func(
 
     for (val, elem_size, eff_from, view) in cast_hits.scalar_scales {
         if let Some(why) = cx.scale_value_escapes(val, elem_size, eff_from, view.int_or_char()) {
-            let diag = if view
+            if view
                 .int_or_char()
                 .is_some_and(|orig| cx.classify_local_scalar_byte_copy(val, orig).is_some())
             {
-                "local_scalar_byte_copy_pending_p2"
-            } else {
-                why
-            };
+                continue;
+            }
             if cx.debug {
                 eprintln!(
-                    "[bv] {} ({}): scalar_scale_escape ({diag})",
+                    "[bv] {} ({}): scalar_scale_escape ({why})",
                     cx.item.name.as_str(),
                     cx.item.debug_path
                 );
@@ -1032,8 +1066,9 @@ fn classify_local_scalar_byte_copy_in(
     let cell =
         trace_to_whole_local_scalar_cell_in(func, table, reached, def_map, cast_src, origin)?;
 
-    // Ensure `cell` itself has no escaping borrows/raw views besides the chain feeding `cast_val`
-    // (plain `CellLoad`/`CellStore`/`Drop(None)` on the scalar are allowed).
+    // Ensure `cell` itself has no escaping borrows/raw views besides byte-ptr casts that are ALL
+    // verified `LocalScalarByteCopy` sites (plain `CellLoad`/`CellStore`/`Drop(None)` on the
+    // scalar are allowed).
     let mut cell_views: Vec<ValueId> = Vec::new();
     for block in &func.blocks {
         if !reached.contains(&block.id) {
@@ -1043,12 +1078,17 @@ fn classify_local_scalar_byte_copy_in(
             match &op.kind {
                 OpKind::BorrowView {
                     root: Root::Cell(c),
+                    path,
                     ..
                 }
                 | OpKind::RawView {
                     root: Root::Cell(c),
+                    path,
                     ..
                 } if *c == cell => {
+                    if !path.is_empty() {
+                        return None;
+                    }
                     let res = op.result?;
                     cell_views.push(res);
                 }
@@ -1056,6 +1096,7 @@ fn classify_local_scalar_byte_copy_in(
             }
         }
     }
+    let mut sibling_casts = BTreeSet::new();
     let mut view_seen = BTreeSet::new();
     while let Some(v) = cell_views.pop() {
         if !view_seen.insert(v) {
@@ -1063,7 +1104,9 @@ fn classify_local_scalar_byte_copy_in(
         }
         for site in &uses[v.0 as usize] {
             match site {
-                UseSite::Op(op) if op.result == Some(cast_val) => {}
+                UseSite::Op(op) if op.result == Some(cast_val) => {
+                    sibling_casts.insert(cast_val);
+                }
                 UseSite::Op(op) => match &op.kind {
                     OpKind::Copy(_) | OpKind::Move(_) => {
                         cell_views.push(op.result?);
@@ -1079,77 +1122,103 @@ fn classify_local_scalar_byte_copy_in(
                     {
                         cell_views.push(op.result?);
                     }
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        ..
+                    } if op
+                        .result
+                        .is_some_and(|r| is_byte_ptr(table, func.values[r].ty)) =>
+                    {
+                        sibling_casts.insert(op.result?);
+                    }
                     _ => return None,
                 },
                 _ => return None,
             }
         }
+    }
+    if !sibling_casts.contains(&cast_val) {
+        return None;
     }
 
-    // Follow `cast_val` across trivial copies / same-sign byte-ptr casts and verify EVERY
-    // terminal use is a single whole-width `copy_nonoverlapping` with a non-scaled byte ptr.
-    let mut visited = BTreeSet::new();
-    let mut queue = vec![cast_val];
-    let mut found: Option<(RBlockId, LocalScalarByteCopyKind)> = None;
-    while let Some(v) = queue.pop() {
-        if !visited.insert(v) {
-            continue;
-        }
-        for site in &uses[v.0 as usize] {
-            match site {
-                UseSite::Op(op) => match &op.kind {
-                    OpKind::Copy(_) | OpKind::Move(_) => {
-                        queue.push(op.result?);
-                    }
-                    OpKind::Cast { from, to, .. } if same_byte_ptr_sign(table, *from, *to) => {
-                        queue.push(op.result?);
-                    }
-                    OpKind::Intrinsic { name, args, .. }
-                        if interns.str(*name) == Some("copy_nonoverlapping") && args.len() >= 3 =>
-                    {
-                        if u_consts[args[2].0 as usize] != Some(u128::from(origin.size)) {
-                            return None;
+    let verify_cast = |target_cast: ValueId| -> Option<(RBlockId, LocalScalarByteCopyKind, u64)> {
+        // Follow `target_cast` across trivial copies / same-sign byte-ptr casts and verify EVERY
+        // terminal use is a single `copy_nonoverlapping` with a non-scaled byte ptr (`count == W`
+        // for `LoadFromBytes`, `1 <= count <= W` for `StoreToBytes`).
+        let mut visited = BTreeSet::new();
+        let mut queue = vec![target_cast];
+        let mut found: Option<(RBlockId, LocalScalarByteCopyKind, u64)> = None;
+        while let Some(v) = queue.pop() {
+            if !visited.insert(v) {
+                continue;
+            }
+            for site in &uses[v.0 as usize] {
+                match site {
+                    UseSite::Op(op) => match &op.kind {
+                        OpKind::Copy(_) | OpKind::Move(_) => {
+                            queue.push(op.result?);
                         }
-                        let src = args[0];
-                        let dst = args[1];
-                        if src == v && dst == v {
-                            return None;
+                        OpKind::Cast { from, to, .. } if same_byte_ptr_sign(table, *from, *to) => {
+                            queue.push(op.result?);
                         }
-                        let kind = if dst == v {
-                            if scalar_origins[src.0 as usize].is_some()
-                                || !is_byte_ptr(table, func.values[src].ty)
-                            {
+                        OpKind::Intrinsic { name, args, .. }
+                            if interns.str(*name) == Some("copy_nonoverlapping")
+                                && args.len() >= 3 =>
+                        {
+                            let count = u64::try_from(u_consts[args[2].0 as usize]?).ok()?;
+                            let src = args[0];
+                            let dst = args[1];
+                            if src == v && dst == v {
                                 return None;
                             }
-                            LocalScalarByteCopyKind::LoadFromBytes
-                        } else if src == v {
-                            if scalar_origins[dst.0 as usize].is_some()
-                                || !is_byte_ptr(table, func.values[dst].ty)
-                            {
+                            let kind = if dst == v {
+                                if count != origin.size
+                                    || scalar_origins[src.0 as usize].is_some()
+                                    || !is_byte_ptr(table, func.values[src].ty)
+                                {
+                                    return None;
+                                }
+                                LocalScalarByteCopyKind::LoadFromBytes
+                            } else if src == v {
+                                if count == 0
+                                    || count > origin.size
+                                    || scalar_origins[dst.0 as usize].is_some()
+                                    || !is_byte_ptr(table, func.values[dst].ty)
+                                {
+                                    return None;
+                                }
+                                LocalScalarByteCopyKind::StoreToBytes
+                            } else {
+                                return None;
+                            };
+                            if found.is_some() {
                                 return None;
                             }
-                            LocalScalarByteCopyKind::StoreToBytes
-                        } else {
-                            return None;
-                        };
-                        if found.is_some() {
-                            return None;
+                            let target_ptr = std::ptr::from_ref(*op);
+                            let copy_block = func.blocks.iter().find_map(|b| {
+                                (reached.contains(&b.id)
+                                    && b.all_ops().any(|o| std::ptr::from_ref(o) == target_ptr))
+                                .then_some(b.id)
+                            })?;
+                            found = Some((copy_block, kind, count));
                         }
-                        let target_ptr = std::ptr::from_ref(*op);
-                        let copy_block = func.blocks.iter().find_map(|b| {
-                            (reached.contains(&b.id)
-                                && b.all_ops().any(|o| std::ptr::from_ref(o) == target_ptr))
-                            .then_some(b.id)
-                        })?;
-                        found = Some((copy_block, kind));
-                    }
+                        _ => return None,
+                    },
                     _ => return None,
-                },
-                _ => return None,
+                }
             }
         }
+        found
+    };
+
+    let mut result_info = None;
+    for sibling in sibling_casts {
+        let info = verify_cast(sibling)?;
+        if sibling == cast_val {
+            result_info = Some(info);
+        }
     }
-    let (copy_block, kind) = found?;
+    let (copy_block, kind, copy_count) = result_info?;
     Some(LocalScalarByteCopy {
         cast_val,
         cell,
@@ -1158,15 +1227,12 @@ fn classify_local_scalar_byte_copy_in(
         bits: origin.bits,
         signed: origin.signed,
         width: origin.size,
+        copy_count,
     })
 }
 
 /// Identifies all verified non-escaping local-scalar `from_le_bytes` / `to_le_bytes`
-/// `copy_nonoverlapping` sites in `func` (Phase-2 lowering hook).
-#[allow(
-    dead_code,
-    reason = "Phase-2 analysis surface consumed once ptr.rs + intrinsics.rs lower these inline"
-)]
+/// `copy_nonoverlapping` sites in `func`.
 pub(crate) fn find_local_scalar_byte_copies(
     func: &Func,
     interns: &Interns,
@@ -1238,34 +1304,49 @@ fn is_stdlib_alloc_wrapper(item: &LinkItem, std_crate_ids: &BTreeSet<u64>) -> bo
     }
     path.starts_with("core::alloc::")
         || path.starts_with("alloc::alloc::")
+        || path.starts_with("std::alloc::")
         || path.starts_with("alloc::Global::")
         || path.starts_with("<alloc::Global as ")
         || path.starts_with("<alloc::alloc::Global as ")
+        || path.starts_with("<std::alloc::Global as ")
         || path.starts_with("alloc::raw_vec::")
+        || path.starts_with("std::raw_vec::")
         || path.starts_with("raw_vec::")
         || path.starts_with("alloc::boxed::")
         || path.starts_with("<alloc::boxed::")
+        || path.starts_with("std::boxed::")
+        || path.starts_with("<std::boxed::")
         || path.starts_with("boxed::")
         || path.starts_with("<boxed::")
         || path.starts_with("alloc::rc::")
         || path.starts_with("<alloc::rc::")
+        || path.starts_with("std::rc::")
+        || path.starts_with("<std::rc::")
         || path.starts_with("rc::")
         || path.starts_with("<rc::")
         || path.starts_with("alloc::sync::")
         || path.starts_with("<alloc::sync::")
+        || path.starts_with("std::sync::")
+        || path.starts_with("<std::sync::")
         || path.starts_with("sync::")
         || path.starts_with("<sync::")
         || path.starts_with("alloc::vec::")
         || path.starts_with("<alloc::vec::")
+        || path.starts_with("std::vec::")
+        || path.starts_with("<std::vec::")
         || path.starts_with("vec::")
         || path.starts_with("<vec::")
         || path.starts_with("alloc::string::")
         || path.starts_with("<alloc::string::")
+        || path.starts_with("std::string::")
+        || path.starts_with("<std::string::")
         || path.starts_with("string::")
         || path.starts_with("<string::")
         || path.starts_with("alloc::slice::")
+        || path.starts_with("std::slice::")
         || path.starts_with("slice::")
         || path.contains(" as alloc::slice::")
+        || path.contains(" as std::slice::")
         || path.contains(" as slice::")
 }
 
@@ -1295,15 +1376,26 @@ fn is_direct_alloc_callee(
                 let dp = target.debug_path.as_str();
                 return matches!(
                     dp,
-                    "alloc::alloc::alloc" | "alloc::alloc::alloc_zeroed" | "alloc::alloc::realloc"
+                    "alloc::alloc::alloc"
+                        | "alloc::alloc::alloc_zeroed"
+                        | "alloc::alloc::realloc"
+                        | "std::alloc::alloc"
+                        | "std::alloc::alloc_zeroed"
+                        | "std::alloc::realloc"
                 ) || dp.starts_with("alloc::alloc::Global::alloc_impl")
+                    || dp.starts_with("std::alloc::Global::alloc_impl")
                     || dp.starts_with("alloc::Global::alloc_impl")
                     || dp.starts_with("alloc::alloc::Global::grow_impl")
+                    || dp.starts_with("std::alloc::Global::grow_impl")
                     || dp.starts_with("alloc::Global::grow_impl")
                     || dp
                         .starts_with("<alloc::alloc::Global as core::alloc::Allocator>::allocate")
+                    || dp.starts_with("<std::alloc::Global as core::alloc::Allocator>::allocate")
+                    || dp.starts_with("<std::alloc::Global as std::alloc::Allocator>::allocate")
                     || dp.starts_with("<alloc::Global as core::alloc::Allocator>::allocate")
                     || dp.starts_with("<alloc::alloc::Global as core::alloc::Allocator>::grow")
+                    || dp.starts_with("<std::alloc::Global as core::alloc::Allocator>::grow")
+                    || dp.starts_with("<std::alloc::Global as std::alloc::Allocator>::grow")
                     || dp.starts_with("<alloc::Global as core::alloc::Allocator>::grow");
             }
             false
@@ -2167,6 +2259,11 @@ fn is_safe_std_drop_path(dp: &str) -> bool {
         || dp.starts_with("core::ptr::drop_in_place<alloc::vec::Vec<")
         || dp.starts_with("core::ptr::drop_in_place<alloc::vec::into_iter::IntoIter<")
         || dp.starts_with("core::ptr::drop_in_place<alloc::boxed::Box<")
+        || dp.starts_with("std::ptr::drop_in_place<std::raw_vec::RawVec")
+        || dp.starts_with("std::ptr::drop_in_place<alloc::raw_vec::RawVec")
+        || dp.starts_with("std::ptr::drop_in_place<std::vec::Vec<")
+        || dp.starts_with("std::ptr::drop_in_place<std::vec::into_iter::IntoIter<")
+        || dp.starts_with("std::ptr::drop_in_place<std::boxed::Box<")
 }
 
 fn is_std_drop_container(
@@ -2294,7 +2391,13 @@ impl<'a> ByteViewFuncCx<'a> {
                     || dp.starts_with("core::ptr::mut_ptr::<impl *mut T>::is_null")
                     || is_safe_std_drop_path(dp)
                     || (target_is_std
-                        && (dp.ends_with("::deallocate")
+                        && (dp.starts_with("std::alloc::Global::deallocate")
+                            || dp.starts_with("<std::alloc::Global as ")
+                                && dp.ends_with("::deallocate")
+                            || dp.starts_with("std::alloc::dealloc")
+                            || dp.starts_with("std::ptr::const_ptr::<impl *const T>::is_null")
+                            || dp.starts_with("std::ptr::mut_ptr::<impl *mut T>::is_null")
+                            || dp.ends_with("::deallocate")
                             || dp.ends_with("::deallocate_managed")
                             || dp.ends_with("::dealloc_elems")
                             || dp.contains("rcgjs_typed_dealloc")))
@@ -2314,7 +2417,11 @@ impl<'a> ByteViewFuncCx<'a> {
                     || dp.starts_with("alloc::Global::grow_impl")
                     || dp.starts_with("alloc::alloc::Global::shrink_impl")
                     || dp.starts_with("alloc::Global::shrink_impl")
-                    || (target_is_std && dp.ends_with("::realloc_elems"))
+                    || (target_is_std
+                        && (dp.starts_with("std::alloc::realloc")
+                            || dp.starts_with("std::alloc::Global::grow_impl")
+                            || dp.starts_with("std::alloc::Global::shrink_impl")
+                            || dp.ends_with("::realloc_elems")))
                     || matches!(
                         target.jir.body.as_ref().map(|b| b.semantic),
                         Some(rcgjs_object::jir::semantic::BodySemantic::Standard(
@@ -2327,6 +2434,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 // NonNull / Unique constructors & pointer accessors ONLY (never read/write/as_ref!).
                 if target_is_std
                     && (dp.starts_with("core::ptr::non_null::NonNull")
+                        || dp.starts_with("std::ptr::non_null::NonNull")
                         || dp.starts_with("ptr::non_null::NonNull"))
                 {
                     if dp.ends_with("::new_unchecked")
@@ -2351,6 +2459,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 }
                 if target_is_std
                     && (dp.starts_with("core::ptr::unique::Unique")
+                        || dp.starts_with("std::ptr::unique::Unique")
                         || dp.starts_with("ptr::unique::Unique"))
                 {
                     if dp.ends_with("::new_unchecked")
@@ -2377,6 +2486,7 @@ impl<'a> ByteViewFuncCx<'a> {
                 // `alloc::raw_vec` internal plumbing: deallocate/reserve/capacity/grow/etc.
                 if target_is_std
                     && (dp.starts_with("alloc::raw_vec::")
+                        || dp.starts_with("std::raw_vec::")
                         || dp.starts_with("raw_vec::RawVecInner"))
                 {
                     if let Some(res) = result {
@@ -3966,8 +4076,9 @@ mod tests {
             None
         );
 
-        // Phase-1 fail-closed check: `f_le` (plain byte ptr -> local u16) MUST still report escape
-        // (`copy_origin`) so `elide_scale_scalar` stays `false` until Phase 2 lowers it inline.
+        // Phase-2 verified local-scalar byte copy: `f_le` (plain byte ptr -> local u16) is
+        // lowered inline to bitwise LE loads/stores by `ptr.rs` + `intrinsics.rs`, so it must be
+        // excluded from `scalar_byte_views` and allow `elide_scale_scalar = true`.
         let (raw_le, scalar_le) = analyze_func(
             &dummy_link,
             &f_le,
@@ -3978,8 +4089,532 @@ mod tests {
         );
         assert!(!raw_le);
         assert!(
-            scalar_le,
-            "local_scalar_byte_copy must remain fail-closed in Phase 1"
+            !scalar_le,
+            "verified local_scalar_byte_copy must be excluded from scalar_byte_views in Phase 2"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "self-contained MIR fixture covering positive and fail-closed cases"
+    )]
+    fn local_scalar_byte_copy_supports_partial_u64_store_multi_cast_and_rejects_escapes() {
+        use rcgjs_object::jir::repr::CellDef;
+        let mut interns = Interns::new();
+        let sym_copy = interns.intern_str("copy_nonoverlapping");
+        let t_u8 = TypeId(0);
+        let t_u64 = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_u8_mut_ptr = TypeId(3);
+        let t_u8_ptr = TypeId(4);
+        let t_u64_ptr = TypeId(5);
+        let t_u64_mut_ptr = TypeId(6);
+        let t_f64 = TypeId(7);
+        let t_f64_ptr = TypeId(8);
+
+        interns.types.insert(make_desc(
+            0,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            Some((false, 8)),
+        ));
+        interns.types.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 64,
+            },
+            8,
+            Some((false, 64)),
+        ));
+        interns.types.insert(make_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            Some((false, 32)),
+        ));
+        for (id, pointee, mutable) in [
+            (3, t_u8, true),
+            (4, t_u8, false),
+            (5, t_u64, false),
+            (6, t_u64, true),
+            (8, t_f64, false),
+        ] {
+            interns.types.insert(make_desc(
+                id,
+                TypeKind::RawPointer { pointee, mutable },
+                4,
+                None,
+            ));
+        }
+        interns
+            .types
+            .insert(make_desc(7, TypeKind::Float { bits: 64 }, 8, None));
+
+        let dummy_link = LinkItem {
+            name: JsName::new("zmij_store".to_owned()),
+            kind: rcgjs_object::item::ItemKind::Fn,
+            js: String::new(),
+            refs: BTreeSet::new(),
+            zombies: Vec::new(),
+            linkage: rcgjs_object::item::Linkage::internal(),
+            debug_path: "demo::zmij_store".to_owned(),
+            crate_name: "demo".to_owned(),
+            order: None,
+            map: rcgjs_object::object::ItemMap::default(),
+            dts: None,
+            optimization: rcgjs_object::item::OptimizationInfo::default(),
+            allocator_provider: rcgjs_object::item::AllocatorProvider::default(),
+            jir: rcgjs_object::item::LinkJir::default(),
+        };
+
+        // 1. Partial prefix StoreToBytes (`copy_count = 5` on local `u64`, as in `zmij`).
+        let mut f_partial = make_func(
+            vec![t_u8_mut_ptr, t_u64, t_u64_ptr, t_u8_ptr, t_u32],
+            vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    op(None, OpKind::CellAlloc(CellId(0))),
+                    op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(1),
+                        },
+                    ),
+                    op(
+                        Some(2),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(0)),
+                            path: vec![],
+                            mutable: false,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: t_u64_ptr,
+                            to: t_u8_ptr,
+                        },
+                    ),
+                    op(
+                        Some(4),
+                        OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+                    ),
+                    op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_copy,
+                            types: vec![t_u8],
+                            args: vec![ValueId(3), ValueId(0), ValueId(4)],
+                            fallback: None,
+                            track_caller: rcgjs_object::jir::CallerLocation::default(),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }],
+        );
+        f_partial.cells.push(CellDef {
+            ty: t_u64,
+            origin: OriginId(0),
+            boxed: true,
+        });
+        let hits = find_local_scalar_byte_copies(&f_partial, &interns);
+        assert_eq!(hits.len(), 1, "expected partial u64 store hit: {hits:?}");
+        assert_eq!(hits[0].kind, LocalScalarByteCopyKind::StoreToBytes);
+        assert_eq!(hits[0].width, 8);
+        assert_eq!(hits[0].copy_count, 5);
+        assert_eq!(hits[0].bits, 64);
+        let (raw_p, scalar_p) = analyze_func(
+            &dummy_link,
+            &f_partial,
+            &interns,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        assert!(!raw_p && !scalar_p);
+
+        // 2. Fail-closed: `copy_count = 0` or `9` (> width) MUST be rejected.
+        for bad in [0u128, 9u128] {
+            let mut f_bad = f_partial.clone();
+            f_bad.blocks[RBlockId(0)].plain_ops[4] = op(
+                Some(4),
+                OpKind::Const(ConstTree::Scalar {
+                    bits: bad,
+                    bytes: 4,
+                }),
+            );
+            assert!(
+                find_local_scalar_byte_copies(&f_bad, &interns).is_empty(),
+                "count {bad} must fail closed"
+            );
+        }
+
+        // 3. Fail-closed: partial LoadFromBytes (`5 != 8`) MUST be rejected.
+        let mut f_partial_load = make_func(
+            vec![t_u8_ptr, t_u64_mut_ptr, t_u8_mut_ptr, t_u32],
+            vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    op(None, OpKind::CellAlloc(CellId(0))),
+                    op(
+                        Some(1),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(0)),
+                            path: vec![],
+                            mutable: true,
+                        },
+                    ),
+                    op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(1),
+                            from: t_u64_mut_ptr,
+                            to: t_u8_mut_ptr,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+                    ),
+                    op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_copy,
+                            types: vec![t_u8],
+                            args: vec![ValueId(0), ValueId(2), ValueId(3)],
+                            fallback: None,
+                            track_caller: rcgjs_object::jir::CallerLocation::default(),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }],
+        );
+        f_partial_load.cells.push(CellDef {
+            ty: t_u64,
+            origin: OriginId(0),
+            boxed: true,
+        });
+        assert!(find_local_scalar_byte_copies(&f_partial_load, &interns).is_empty());
+
+        // 4. Fail-closed: sibling RawView of the same cell escaping to Return rejects the cell.
+        let mut f_escape = f_partial.clone();
+        f_escape.values.push(ValueDef {
+            ty: t_u64_ptr,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        f_escape.blocks[RBlockId(0)].plain_ops.push(op(
+            Some(5),
+            OpKind::RawView {
+                root: Root::Cell(CellId(0)),
+                path: vec![],
+                mutable: false,
+            },
+        ));
+        f_escape.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(5)));
+        assert!(find_local_scalar_byte_copies(&f_escape, &interns).is_empty());
+
+        // 5. Multi-cast on the same cell (two non-escaping casts, both in StoreToBytes) succeeds.
+        let mut f_multi = f_partial.clone();
+        f_multi.values.push(ValueDef {
+            ty: t_u64_ptr,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        f_multi.values.push(ValueDef {
+            ty: t_u8_ptr,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        });
+        f_multi.blocks[RBlockId(0)].plain_ops.extend([
+            op(
+                Some(5),
+                OpKind::RawView {
+                    root: Root::Cell(CellId(0)),
+                    path: vec![],
+                    mutable: false,
+                },
+            ),
+            op(
+                Some(6),
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: ValueId(5),
+                    from: t_u64_ptr,
+                    to: t_u8_ptr,
+                },
+            ),
+            op(
+                None,
+                OpKind::Intrinsic {
+                    name: sym_copy,
+                    types: vec![t_u8],
+                    args: vec![ValueId(6), ValueId(0), ValueId(4)],
+                    fallback: None,
+                    track_caller: rcgjs_object::jir::CallerLocation::default(),
+                },
+            ),
+        ]);
+        assert_eq!(find_local_scalar_byte_copies(&f_multi, &interns).len(), 2);
+
+        // 6. Fail-closed: float (`f64`) local cell is NOT lowered by integer LE path.
+        let mut f_float = make_func(
+            vec![t_u8_mut_ptr, t_f64, t_f64_ptr, t_u8_ptr, t_u32],
+            vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    op(None, OpKind::CellAlloc(CellId(0))),
+                    op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(1),
+                        },
+                    ),
+                    op(
+                        Some(2),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(0)),
+                            path: vec![],
+                            mutable: false,
+                        },
+                    ),
+                    op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: t_f64_ptr,
+                            to: t_u8_ptr,
+                        },
+                    ),
+                    op(
+                        Some(4),
+                        OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                    ),
+                    op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: sym_copy,
+                            types: vec![t_u8],
+                            args: vec![ValueId(3), ValueId(0), ValueId(4)],
+                            fallback: None,
+                            track_caller: rcgjs_object::jir::CallerLocation::default(),
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }],
+        );
+        f_float.cells.push(CellDef {
+            ty: t_f64,
+            origin: OriginId(0),
+            boxed: true,
+        });
+        assert!(find_local_scalar_byte_copies(&f_float, &interns).is_empty());
+    }
+
+    #[test]
+    fn dead_typed_swap_fallback_is_not_enqueued_and_std_paths_require_auth() {
+        assert!(intrinsic_never_uses_fallback("typed_swap_nonoverlapping"));
+        assert!(intrinsic_never_uses_fallback("copy_nonoverlapping"));
+        assert!(intrinsic_never_uses_fallback("read_via_copy"));
+        assert!(!intrinsic_never_uses_fallback("unknown_fallback_intrinsic"));
+
+        let make_link = |name: &str, crate_name: &str, debug_path: &str, crate_id: u64| {
+            let mut item = LinkItem {
+                name: JsName::new(name.to_owned()),
+                kind: rcgjs_object::item::ItemKind::Fn,
+                js: String::new(),
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: rcgjs_object::item::Linkage::internal(),
+                debug_path: debug_path.to_owned(),
+                crate_name: crate_name.to_owned(),
+                order: None,
+                map: rcgjs_object::object::ItemMap::default(),
+                dts: None,
+                optimization: rcgjs_object::item::OptimizationInfo::default(),
+                allocator_provider: rcgjs_object::item::AllocatorProvider::default(),
+                jir: rcgjs_object::item::LinkJir::default(),
+            };
+            item.jir.body = Some(rcgjs_object::jir::semantic::Body {
+                item: rcgjs_object::jir::semantic::ItemId {
+                    definition: DefinitionId {
+                        crate_id,
+                        local_hash: 1,
+                    },
+                    instantiation: 1,
+                },
+                kind: rcgjs_object::jir::semantic::BodyKind::Function {
+                    locals: rcgjs_object::index_vec::IndexVec::new(),
+                    blocks: rcgjs_object::index_vec::IndexVec::new(),
+                },
+                semantic: rcgjs_object::jir::semantic::BodySemantic::Ordinary,
+                signature: Signature {
+                    arguments: vec![],
+                    result: TypeId(0),
+                    abi: AbiSignature::default(),
+                },
+            });
+            item
+        };
+
+        let std_ids = BTreeSet::from([42u64]);
+        let std_global = make_link(
+            "alloc_global",
+            "alloc",
+            "<std::alloc::Global as core::alloc::Allocator>::allocate",
+            42,
+        );
+        let user_spoof = make_link(
+            "user_global",
+            "evil_user",
+            "<std::alloc::Global as core::alloc::Allocator>::allocate",
+            999,
+        );
+        assert!(is_stdlib_alloc_wrapper(&std_global, &std_ids));
+        assert!(
+            !is_stdlib_alloc_wrapper(&user_spoof, &std_ids),
+            "unauthenticated user crate must NOT be treated as stdlib alloc wrapper"
+        );
+        assert!(is_safe_std_drop_path(
+            "std::ptr::drop_in_place<std::vec::Vec<u8>>"
+        ));
+        assert!(!is_safe_std_drop_path(
+            "user_crate::ptr::drop_in_place<user_crate::vec::Vec<u8>>"
+        ));
+
+        // Verify `ByteViewReachPolicy::expand` skips `fallback` on `typed_swap_nonoverlapping`
+        // while still enqueueing `fallback` on an unknown intrinsic.
+        let mut interns = Interns::new();
+        let sym_typed_swap = interns.intern_str("typed_swap_nonoverlapping");
+        let sym_unknown = interns.intern_str("custom_fallback_intrinsic");
+        let fb_name_str = "core$ptr$swap_nonoverlapping$h0123456789abcdef";
+        let sym_fb = interns.intern_str(fb_name_str);
+        let fb_ref = rcgjs_object::jir::semantic::DirectItemRef {
+            item: rcgjs_object::jir::semantic::ItemId {
+                definition: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 77,
+                },
+                instantiation: 1,
+            },
+            link_name: sym_fb,
+        };
+        let caller_native_name = JsName::new("caller_native".to_owned());
+        let caller_unknown_name = JsName::new("caller_unknown".to_owned());
+        let fb_js_name = JsName::new(fb_name_str.to_owned());
+
+        let f_native = make_func(
+            vec![],
+            vec![RBlock {
+                id: RBlockId(0),
+                params: vec![],
+                plain_ops: vec![op(
+                    None,
+                    OpKind::Intrinsic {
+                        name: sym_typed_swap,
+                        types: vec![],
+                        args: vec![],
+                        fallback: Some(fb_ref),
+                        track_caller: rcgjs_object::jir::CallerLocation::default(),
+                    },
+                )],
+                term: RTerm::Return(None),
+            }],
+        );
+        let f_unknown = make_func(
+            vec![],
+            vec![RBlock {
+                id: RBlockId(0),
+                params: vec![],
+                plain_ops: vec![op(
+                    None,
+                    OpKind::Intrinsic {
+                        name: sym_unknown,
+                        types: vec![],
+                        args: vec![],
+                        fallback: Some(fb_ref),
+                        track_caller: rcgjs_object::jir::CallerLocation::default(),
+                    },
+                )],
+                term: RTerm::Return(None),
+            }],
+        );
+
+        let shared_interns = std::sync::Arc::new(interns);
+        let mut caller_native_item = make_link("caller_native", "demo", "demo::caller_native", 7);
+        caller_native_item
+            .jir
+            .use_shared_interns(std::sync::Arc::clone(&shared_interns));
+        caller_native_item.refs.insert(fb_js_name.clone());
+        let mut caller_unknown_item =
+            make_link("caller_unknown", "demo", "demo::caller_unknown", 7);
+        caller_unknown_item
+            .jir
+            .use_shared_interns(std::sync::Arc::clone(&shared_interns));
+        caller_unknown_item.refs.insert(fb_js_name.clone());
+        let fb_item = make_link(fb_name_str, "core", "core::ptr::swap_nonoverlapping", 2);
+
+        let mut table = BTreeMap::new();
+        table.insert(caller_native_name.clone(), caller_native_item);
+        table.insert(caller_unknown_name.clone(), caller_unknown_item);
+        table.insert(fb_js_name.clone(), fb_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(caller_native_name.clone(), Ok(f_native));
+        funcs.insert(caller_unknown_name.clone(), Ok(f_unknown));
+        funcs.insert(
+            fb_js_name.clone(),
+            Ok(make_func(
+                vec![],
+                vec![RBlock {
+                    id: RBlockId(0),
+                    params: vec![],
+                    plain_ops: vec![],
+                    term: RTerm::Return(None),
+                }],
+            )),
+        );
+
+        let native_bodies = BTreeMap::new();
+        let mut policy = ByteViewReachPolicy {
+            table: &table,
+            funcs: &funcs,
+            native_bodies: &native_bodies,
+        };
+
+        let mut enqueued_native = Vec::new();
+        policy.expand(&caller_native_name, &mut |n| enqueued_native.push(n));
+        assert!(
+            enqueued_native.is_empty(),
+            "dead fallback of natively-lowered typed_swap_nonoverlapping must not be enqueued: {enqueued_native:?}"
+        );
+
+        let mut enqueued_unknown = Vec::new();
+        policy.expand(&caller_unknown_name, &mut |n| enqueued_unknown.push(n));
+        assert_eq!(
+            enqueued_unknown,
+            vec![fb_js_name],
+            "unknown intrinsic fallback MUST still be enqueued fail-closed"
         );
     }
 }

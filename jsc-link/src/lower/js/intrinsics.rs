@@ -26,7 +26,7 @@ use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
 use rcgjs_object::jir::repr::{Op, OpKind, ValueId};
-use rcgjs_object::jir::semantic::{BinaryOp, ConstTree, DirectItemRef};
+use rcgjs_object::jir::semantic::{BinaryOp, CastKind, ConstTree, DirectItemRef};
 use rcgjs_object::jir::types::{IntRepr, NominalForm, TypeId, TypeKind};
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt};
 use rcgjs_object::ptr;
@@ -71,8 +71,36 @@ pub fn lower(
             "an intrinsic whose name is not in the interns",
         ));
     };
+    if name == "copy_nonoverlapping" && args.len() == 3 {
+        if let Some(stmts) = try_lower_local_scalar_byte_copy(cx, args[0], args[1], args[2])? {
+            return Ok(Lowered::Done(stmts));
+        }
+    }
     let result_ty = op.result.map(|result| cx.ty_of(result)).transpose()?;
     let int32_only = op.result.is_some_and(|result| cx.is_int32_only(result));
+    if cx.opts.is_optimized() {
+        if let Some(lowered) =
+            try_lower_unscale_scalar_access(cx, name, types, args, result_ty, int32_only)?
+        {
+            return Ok(lowered);
+        }
+        if matches!(name, "transmute" | "transmute_unchecked") && args.len() == 1 {
+            if let Some(ret_ty) = result_ty {
+                let from_ty = cx.ty_of(args[0])?;
+                let mut stmts = Vec::new();
+                if let Some(pair) =
+                    cx.try_fold_byte_splat_to_i64_pair(&mut stmts, from_ty, ret_ty, args[0])?
+                {
+                    return Ok(Lowered::Pair(stmts, pair));
+                }
+                if let Some(expr) =
+                    cx.try_fold_byte_splat_to_int(from_ty, ret_ty, args[0], int32_only)?
+                {
+                    return Ok(Lowered::Value(stmts, expr));
+                }
+            }
+        }
+    }
     let mut prelude = Vec::new();
     let mut captured = None;
     let has_i64 = result_ty.is_some_and(|ty| cx.is_i64_ty(ty))
@@ -2518,6 +2546,621 @@ fn unwrap_safe_slot(expr: &Expr) -> Option<(Expr, Expr)> {
     Some((buf, off))
 }
 
+/// Traces an inline raw-pointer expression `ptr_val` back to an inline `Cast(PtrToPtr)` from a
+/// non-uninit 1-byte pointer (`*const/mut u8|i8`) to a wide integer scalar pointer matching
+/// `pointee`, returning `(byte_ptr_val, from_pointee, to_pointee, from_signed)`.
+fn match_inline_unscale_scalar_cast(
+    cx: &mut JsCx<'_>,
+    ptr_val: ValueId,
+    pointee: TypeId,
+) -> Option<(ValueId, TypeId, TypeId, bool)> {
+    let table = cx.table;
+    let target_peeled = table.peeled(pointee);
+    let mut cur = ptr_val;
+    let mut all_inline = true;
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(cur) {
+        if !cx.is_inline(cur) {
+            all_inline = false;
+        }
+        let op = cx.def_of(cur)?;
+        match &op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => cur = *inner,
+            OpKind::Aggregate { fields, .. } if fields.len() == 1 => cur = fields[0],
+            OpKind::Field { base, field: 0, .. } => cur = *base,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                v,
+                from,
+                to,
+            } => {
+                let fp = value::pointee_of(table, table.peeled(*from))?;
+                let tp = value::pointee_of(table, table.peeled(*to))?;
+                if table.crosses_transparent_union(fp) {
+                    return None;
+                }
+                let fp_peeled = table.peeled(fp);
+                let Some(TypeKind::Integer {
+                    signed: from_signed,
+                    bits: 8,
+                }) = value::kind(table, fp_peeled)
+                else {
+                    return None;
+                };
+                if table.peeled(tp) != target_peeled {
+                    return None;
+                }
+                if !all_inline
+                    && (cx.is_inline(*v)
+                        || !cx.all_unscale_scalar_casts_are_intrinsic_access(
+                            fp_peeled,
+                            target_peeled,
+                        ))
+                {
+                    return None;
+                }
+                return Some((*v, fp, tp, *from_signed));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Cross-track hook for `emit.rs::emit_i64_value_op_stmts` (`OpKind::Deref(ptr)`), and shared
+/// 64-bit pair load path for `read_via_copy` / `volatile_load` / `unaligned_volatile_load`:
+/// lowers a single-access 64-bit deref through an inline byte-to-`u64`/`i64` `unscale_scalar`
+/// cast directly into an `Int32` `(lo, hi)` pair (zero `BigInt`, zero Float64, zero Proxy on
+/// flat byte buffers), falling back to `__rt.unscale_scalar` for scaled/fresh/Proxy pointers.
+pub(super) fn try_lower_unscale_scalar_read_pair(
+    cx: &mut JsCx<'_>,
+    stmts: &mut Vec<Stmt>,
+    pointee: TypeId,
+    ptr_val: ValueId,
+) -> Res<Option<(Expr, Expr)>> {
+    if !cx.opts.is_optimized() || !cx.is_i64_ty(pointee) || cx.is_direct_ref_copy_cast(ptr_val) {
+        return Ok(None);
+    }
+    let Some((_signed, 64)) = super::ptr::scalar_int_le_spec(cx.table, pointee) else {
+        return Ok(None);
+    };
+    let Some((byte_ptr_val, from_pointee, to_pointee, from_signed)) =
+        match_inline_unscale_scalar_cast(cx, ptr_val, pointee)
+    else {
+        return Ok(None);
+    };
+    let peeled_to = cx.table.peeled(to_pointee);
+    let byte_ptr_expr = cx.expr_of(byte_ptr_val)?;
+    let p = if matches!(byte_ptr_expr, Expr::Ident(_)) {
+        byte_ptr_expr
+    } else {
+        let (bp, id_p) = cx.temp(byte_ptr_expr);
+        stmts.push(bp);
+        id_p
+    };
+    let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, 8, p.clone());
+    let (_, buf_id) = cx.temp(jsast::undefined());
+    let (_, off_id) = cx.temp(jsast::undefined());
+    let guard = super::ptr::flat_byte_buf_guard(cx, &p, &buf_id, &off_id, 8, from_signed);
+    let (_, res_lo) = cx.temp(jsast::undefined());
+    let (_, res_hi) = cx.temp(jsast::undefined());
+    let (fast_lo, fast_hi) = super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true);
+    let fast = vec![
+        jsast::assign_stmt(res_lo.clone(), fast_lo),
+        jsast::assign_stmt(res_hi.clone(), fast_hi),
+    ];
+    let (bu, u_id) = cx.temp(fb_ptr);
+    let (bf, fb_val) = cx.temp(ptr::slot_element(u_id));
+    let (slow_lo, slow_hi) = super::i64_pair::unpack_bigint_exprs(fb_val);
+    let slow = vec![
+        bu,
+        bf,
+        jsast::assign_stmt(res_lo.clone(), slow_lo),
+        jsast::assign_stmt(res_hi.clone(), slow_hi),
+    ];
+    stmts.push(jsast::if_else(guard, fast, slow));
+    Ok(Some((res_lo, res_hi)))
+}
+
+/// Lowers single-access `read_via_copy` / `write_via_move` (and volatile/unaligned siblings)
+/// through an inline byte-to-scalar `unscale_scalar` cast directly to guarded bitwise LE byte
+/// loads/stores (returning `(lo, hi)` `Lowered::Pair` for 64-bit reads and reading `(lo, hi)`
+/// directly via `pair_of` for 64-bit writes — never Float64, and avoiding `BigInt` + Proxy
+/// overhead on `hashbrown`, `memchr`, `serde_json`, and `regex`).
+fn try_lower_unscale_scalar_access(
+    cx: &mut JsCx<'_>,
+    name: &str,
+    types: &[TypeId],
+    args: &[ValueId],
+    result_ty: Option<TypeId>,
+    int32_only: bool,
+) -> Res<Option<Lowered>> {
+    let is_read = matches!(
+        name,
+        "read_via_copy" | "volatile_load" | "unaligned_volatile_load"
+    );
+    let is_write = matches!(
+        name,
+        "write_via_move"
+            | "volatile_store"
+            | "unaligned_volatile_store"
+            | "nontemporal_store"
+    );
+    if !is_read && !is_write {
+        return Ok(None);
+    }
+    let Some(&pointee) = types.first() else {
+        return Ok(None);
+    };
+    let Some((signed, bits)) = super::ptr::scalar_int_le_spec(cx.table, pointee) else {
+        return Ok(None);
+    };
+    let Some(&ptr_val) = args.first() else {
+        return Ok(None);
+    };
+    if cx.is_direct_ref_copy_cast(ptr_val) {
+        return Ok(None);
+    }
+    if is_read && bits == 64 && result_ty.is_some_and(|rt| cx.is_i64_ty(rt)) {
+        let mut stmts = Vec::new();
+        if let Some(pair) = try_lower_unscale_scalar_read_pair(cx, &mut stmts, pointee, ptr_val)? {
+            return Ok(Some(Lowered::Pair(stmts, pair)));
+        }
+    }
+    let Some((byte_ptr_val, from_pointee, to_pointee, from_signed)) =
+        match_inline_unscale_scalar_cast(cx, ptr_val, pointee)
+    else {
+        return Ok(None);
+    };
+    let width = u64::from(bits / 8);
+    let peeled_to = cx.table.peeled(to_pointee);
+
+    let mut stmts = Vec::new();
+    let byte_ptr_expr = cx.expr_of(byte_ptr_val)?;
+    let p = if matches!(byte_ptr_expr, Expr::Ident(_)) {
+        byte_ptr_expr
+    } else {
+        let (bp, id_p) = cx.temp(byte_ptr_expr);
+        stmts.push(bp);
+        id_p
+    };
+    let fb_ptr = cx.unscale_byte_ptr_to(from_pointee, to_pointee, peeled_to, width, p.clone());
+
+    if is_read {
+        let (_, buf_id) = cx.temp(jsast::undefined());
+        let (_, off_id) = cx.temp(jsast::undefined());
+        let guard = super::ptr::flat_byte_buf_guard(cx, &p, &buf_id, &off_id, width, from_signed);
+        let (_, res) = cx.temp(jsast::undefined());
+        let fast_val = match bits {
+            16 | 32 => super::ptr::le_byte_load_32(
+                &buf_id,
+                &off_id,
+                0,
+                bits,
+                signed,
+                true,
+                int32_only,
+            ),
+            64 => {
+                let (lo, hi) = super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true);
+                super::i64_pair::pack_bigint(signed, lo, hi)
+            }
+            _ => unreachable!(),
+        };
+        let (bu, u_id) = cx.temp(fb_ptr);
+        let fast = vec![jsast::assign_stmt(res.clone(), fast_val)];
+        let slow = vec![bu, jsast::assign_stmt(res.clone(), ptr::slot_element(u_id))];
+        stmts.push(jsast::if_else(guard, fast, slow));
+        return Ok(Some(Lowered::Value(stmts, res)));
+    }
+
+    // Write path (`write_via_move` / `volatile_store` / `unaligned_volatile_store` / `nontemporal_store`).
+    let Some(&val_arg) = args.get(1) else {
+        return Ok(None);
+    };
+    let (_, buf_id) = cx.temp(jsast::undefined());
+    let (_, off_id) = cx.temp(jsast::undefined());
+    let guard = super::ptr::flat_byte_buf_guard(cx, &p, &buf_id, &off_id, width, from_signed);
+    if bits == 64 && cx.is_i64_value(val_arg) {
+        let (lo_raw, hi_raw) = cx.pair_of(val_arg)?;
+        let lo = super::i64_pair::materialize(cx, &mut stmts, lo_raw);
+        let hi = super::i64_pair::materialize(cx, &mut stmts, hi_raw);
+        let fast =
+            super::ptr::le_byte_store_stmts(&buf_id, &off_id, &lo, Some(&hi), 8, from_signed);
+        let (bu, u_id) = cx.temp(fb_ptr);
+        let slow = vec![
+            bu,
+            jsast::assign_stmt(
+                ptr::slot_element(u_id),
+                super::i64_pair::pack_bigint(signed, lo, hi),
+            ),
+        ];
+        stmts.push(jsast::if_else(guard, fast, slow));
+        return Ok(Some(Lowered::Done(stmts)));
+    }
+    let val_expr = cx.expr_of(val_arg)?;
+    let v = if matches!(val_expr, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+        val_expr
+    } else {
+        let (bv, id_v) = cx.temp(val_expr);
+        stmts.push(bv);
+        id_v
+    };
+    let fast = if bits == 64 {
+        let (lo_e, hi_e) = super::i64_pair::unpack_bigint_exprs(v.clone());
+        let (bl, lo_id) = cx.temp(lo_e);
+        let (bh, hi_id) = cx.temp(hi_e);
+        let mut body = vec![bl, bh];
+        body.extend(super::ptr::le_byte_store_stmts(
+            &buf_id,
+            &off_id,
+            &lo_id,
+            Some(&hi_id),
+            8,
+            from_signed,
+        ));
+        body
+    } else {
+        super::ptr::le_byte_store_stmts(&buf_id, &off_id, &v, None, width, from_signed)
+    };
+    let (bu, u_id) = cx.temp(fb_ptr);
+    let slow = vec![bu, jsast::assign_stmt(ptr::slot_element(u_id), v)];
+    stmts.push(jsast::if_else(guard, fast, slow));
+    Ok(Some(Lowered::Done(stmts)))
+}
+
+/// Resolves `v` through trivial `Copy`/`Move` chains to an integer constant `1..=8`.
+fn small_const_copy_count(cx: &JsCx<'_>, mut v: ValueId) -> Option<u64> {
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(v) {
+        let op = cx.def_of(v)?;
+        match op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => v = inner,
+            OpKind::Const(ConstTree::Scalar { bits, .. }) if (1..=8).contains(&bits) => {
+                return Some(bits as u64);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn byte_ptr_signedness(cx: &JsCx<'_>, ty: TypeId) -> Option<bool> {
+    let p = value::pointee_of(cx.table, ty)?;
+    match value::kind(cx.table, cx.table.peeled(p)) {
+        Some(TypeKind::Integer { signed, bits: 8 }) => Some(*signed),
+        _ => None,
+    }
+}
+
+/// Walks `v` backwards through `Copy`/`Move` and same-sign byte-pointer casts looking for `target`.
+fn traces_to_byte_cast(cx: &JsCx<'_>, mut v: ValueId, target: ValueId) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
+    while seen.insert(v) {
+        if v == target {
+            return true;
+        }
+        let Some(op) = cx.def_of(v) else {
+            return false;
+        };
+        match op.kind {
+            OpKind::Copy(inner) | OpKind::Move(inner) => v = inner,
+            OpKind::Cast {
+                v: inner, from, to, ..
+            } if byte_ptr_signedness(cx, from).is_some()
+                && byte_ptr_signedness(cx, from) == byte_ptr_signedness(cx, to) =>
+            {
+                v = inner;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Lowers verified `LocalScalarByteCopy` `copy_nonoverlapping(src, dst, count)` sites inline to
+/// direct little-endian bitwise loads/stores on the byte buffer, avoiding `__rt.scale_scalar` and
+/// `__rt.copy_nonoverlapping`.
+fn try_lower_local_scalar_byte_copy(
+    cx: &mut JsCx<'_>,
+    src_val: ValueId,
+    dst_val: ValueId,
+    count_val: ValueId,
+) -> Res<Option<Vec<Stmt>>> {
+    let Some(count) = small_const_copy_count(cx, count_val) else {
+        return Ok(None);
+    };
+    let (Ok(src_ty), Ok(dst_ty)) = (cx.ty_of(src_val), cx.ty_of(dst_val)) else {
+        return Ok(None);
+    };
+    let (Some(src_signed), Some(dst_signed)) = (
+        byte_ptr_signedness(cx, src_ty),
+        byte_ptr_signedness(cx, dst_ty),
+    ) else {
+        return Ok(None);
+    };
+
+    let copies = crate::analysis::byte_views::find_local_scalar_byte_copies(cx.func, cx.interns);
+    if copies.is_empty() {
+        return Ok(None);
+    }
+
+    let matched = copies.into_iter().find_map(|copy| {
+        if copy.copy_count != count {
+            return None;
+        }
+        match copy.kind {
+            crate::analysis::byte_views::LocalScalarByteCopyKind::LoadFromBytes
+                if traces_to_byte_cast(cx, dst_val, copy.cast_val) =>
+            {
+                Some((copy, src_val, src_signed))
+            }
+            crate::analysis::byte_views::LocalScalarByteCopyKind::StoreToBytes
+                if traces_to_byte_cast(cx, src_val, copy.cast_val) =>
+            {
+                Some((copy, dst_val, dst_signed))
+            }
+            _ => None,
+        }
+    });
+    let Some((copy, other_val, other_signed)) = matched else {
+        return Ok(None);
+    };
+
+    let other_expr = cx.expr_of(other_val)?;
+    let cell_expr = cx.cell_expr(copy.cell)?;
+    let mut stmts = Vec::new();
+
+    if cx.byte_views.raw_byte_derefs {
+        return lower_local_scalar_byte_copy_guarded(cx, copy, other_expr, cell_expr, other_signed);
+    }
+
+    // Fast `!raw_byte_derefs` path: `other_expr` is guaranteed to be a flat byte slot `{ $b, $o }`.
+    let candidate = super::ptr::unwrap_offset_cond(other_expr);
+    let (buf_raw, off_raw) = if let Some((b, o)) = unwrap_safe_slot(&candidate) {
+        (b, o)
+    } else if matches!(candidate, Expr::Ident(_)) {
+        (ptr::slot_buf(candidate.clone()), ptr::slot_off(candidate))
+    } else {
+        let (bp, p) = cx.temp(candidate);
+        stmts.push(bp);
+        (ptr::slot_buf(p.clone()), ptr::slot_off(p))
+    };
+    let reuse = copy.copy_count > 1;
+    let buf = if !reuse || matches!(buf_raw, Expr::Ident(_)) {
+        buf_raw
+    } else {
+        let (bb, b) = cx.temp(buf_raw);
+        stmts.push(bb);
+        b
+    };
+    let off = if !reuse || matches!(off_raw, Expr::Ident(_) | Expr::Num(_)) {
+        off_raw
+    } else {
+        let (bo, o) = cx.temp(off_raw);
+        stmts.push(bo);
+        o
+    };
+
+    match copy.kind {
+        crate::analysis::byte_views::LocalScalarByteCopyKind::LoadFromBytes => {
+            let loaded = match copy.bits {
+                16 | 32 => super::ptr::le_byte_load_32(
+                    &buf,
+                    &off,
+                    0,
+                    copy.bits,
+                    copy.signed,
+                    other_signed,
+                    false,
+                ),
+                64 => {
+                    let (lo, hi) = super::ptr::le_byte_load_64_pair(&buf, &off, other_signed);
+                    super::i64_pair::pack_bigint(copy.signed, lo, hi)
+                }
+                _ => return Ok(None),
+            };
+            stmts.push(jsast::assign_stmt(cell_expr, loaded));
+        }
+        crate::analysis::byte_views::LocalScalarByteCopyKind::StoreToBytes => {
+            let (lo_id, hi_id) = if copy.bits == 64 {
+                let (bv, v) = cx.temp(cell_expr);
+                stmts.push(bv);
+                let (lo_e, hi_e) = super::i64_pair::unpack_bigint_exprs(v);
+                let (bl, l) = cx.temp(lo_e);
+                stmts.push(bl);
+                let h = if copy.copy_count > 4 {
+                    let (bh, h) = cx.temp(hi_e);
+                    stmts.push(bh);
+                    Some(h)
+                } else {
+                    None
+                };
+                (l, h)
+            } else if copy.copy_count > 1 {
+                let (bv, v) = cx.temp(cell_expr);
+                stmts.push(bv);
+                (v, None)
+            } else {
+                (cell_expr, None)
+            };
+            stmts.extend(super::ptr::le_byte_store_stmts(
+                &buf,
+                &off,
+                &lo_id,
+                hi_id.as_ref(),
+                copy.copy_count,
+                other_signed,
+            ));
+        }
+    }
+    Ok(Some(stmts))
+}
+
+/// Guarded `raw_byte_derefs == true` lowering for a verified `LocalScalarByteCopy`, using the
+/// inline bitwise LE fast path on flat byte buffers and falling back to `__rt.read_byte` /
+/// `__rt.write_byte` on byte-view Proxies or scaled pointers.
+fn lower_local_scalar_byte_copy_guarded(
+    cx: &mut JsCx<'_>,
+    copy: crate::analysis::byte_views::LocalScalarByteCopy,
+    other_expr: Expr,
+    cell_expr: Expr,
+    other_signed: bool,
+) -> Res<Option<Vec<Stmt>>> {
+    let mut stmts = Vec::new();
+    let p = if matches!(other_expr, Expr::Ident(_)) {
+        other_expr
+    } else {
+        let (bind_p, id_p) = cx.temp(other_expr);
+        stmts.push(bind_p);
+        id_p
+    };
+    let (_, buf_id) = cx.temp(jsast::undefined());
+    let (_, off_id) = cx.temp(jsast::undefined());
+    let guard =
+        super::ptr::flat_byte_buf_guard(cx, &p, &buf_id, &off_id, copy.copy_count, other_signed);
+    let (fast_stmts, slow_stmts) = match copy.kind {
+        crate::analysis::byte_views::LocalScalarByteCopyKind::LoadFromBytes => {
+            let fast_val = match copy.bits {
+                16 | 32 => super::ptr::le_byte_load_32(
+                    &buf_id,
+                    &off_id,
+                    0,
+                    copy.bits,
+                    copy.signed,
+                    true,
+                    false,
+                ),
+                64 => {
+                    let (lo, hi) = super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true);
+                    super::i64_pair::pack_bigint(copy.signed, lo, hi)
+                }
+                _ => return Ok(None),
+            };
+            let fast = vec![jsast::assign_stmt(cell_expr.clone(), fast_val)];
+            let read_k = |k: u64| {
+                let pk = if k == 0 {
+                    p.clone()
+                } else {
+                    jsast::rt_call("offset", vec![p.clone(), jsast::num(k as f64), jsast::num(1)])
+                };
+                jsast::rt_call("read_byte", vec![pk])
+            };
+            let combine_32 = |base: u64, bits: u32, signed: bool| match bits {
+                16 => {
+                    let raw = jsast::binary(
+                        BinOp::BitOr,
+                        read_k(base),
+                        jsast::binary(BinOp::Shl, read_k(base + 1), jsast::num(8)),
+                    );
+                    if signed {
+                        jsast::binary(
+                            BinOp::Shr,
+                            jsast::binary(BinOp::Shl, raw, jsast::num(16)),
+                            jsast::num(16),
+                        )
+                    } else {
+                        raw
+                    }
+                }
+                32 => {
+                    let lo16 = jsast::binary(
+                        BinOp::BitOr,
+                        read_k(base),
+                        jsast::binary(BinOp::Shl, read_k(base + 1), jsast::num(8)),
+                    );
+                    let lo24 = jsast::binary(
+                        BinOp::BitOr,
+                        lo16,
+                        jsast::binary(BinOp::Shl, read_k(base + 2), jsast::num(16)),
+                    );
+                    let raw = jsast::binary(
+                        BinOp::BitOr,
+                        lo24,
+                        jsast::binary(BinOp::Shl, read_k(base + 3), jsast::num(24)),
+                    );
+                    if signed {
+                        raw
+                    } else {
+                        jsast::u32_wrap(raw)
+                    }
+                }
+                _ => unreachable!(),
+            };
+            let slow_val = match copy.bits {
+                16 | 32 => combine_32(0, copy.bits, copy.signed),
+                64 => {
+                    let lo = combine_32(0, 32, true);
+                    let hi = combine_32(4, 32, true);
+                    super::i64_pair::pack_bigint(copy.signed, lo, hi)
+                }
+                _ => unreachable!(),
+            };
+            let slow = vec![jsast::assign_stmt(cell_expr, slow_val)];
+            (fast, slow)
+        }
+        crate::analysis::byte_views::LocalScalarByteCopyKind::StoreToBytes => {
+            let (bind_v, v_id) = cx.temp(cell_expr);
+            stmts.push(bind_v);
+            let (lo_id, hi_id) = if copy.bits == 64 {
+                let (lo_e, hi_e) = super::i64_pair::unpack_bigint_exprs(v_id);
+                let (bl, l) = cx.temp(lo_e);
+                stmts.push(bl);
+                let h = if copy.copy_count > 4 {
+                    let (bh, h) = cx.temp(hi_e);
+                    stmts.push(bh);
+                    Some(h)
+                } else {
+                    None
+                };
+                (l, h)
+            } else {
+                (v_id, None)
+            };
+            let fast = super::ptr::le_byte_store_stmts(
+                &buf_id,
+                &off_id,
+                &lo_id,
+                hi_id.as_ref(),
+                copy.copy_count,
+                other_signed,
+            );
+            let mut slow = Vec::with_capacity(copy.copy_count as usize);
+            for k in 0..copy.copy_count {
+                let word = if k < 4 {
+                    &lo_id
+                } else {
+                    hi_id.as_ref().expect("hi lane required for k >= 4")
+                };
+                let shift = (k % 4) * 8;
+                let byte_val = if shift == 0 {
+                    jsast::binary(BinOp::BitAnd, word.clone(), jsast::num(255))
+                } else if shift == 24 {
+                    jsast::binary(BinOp::UShr, word.clone(), jsast::num(24))
+                } else {
+                    jsast::binary(
+                        BinOp::BitAnd,
+                        jsast::binary(BinOp::UShr, word.clone(), jsast::num(shift as f64)),
+                        jsast::num(255),
+                    )
+                };
+                let pk = if k == 0 {
+                    p.clone()
+                } else {
+                    jsast::rt_call("offset", vec![p.clone(), jsast::num(k as f64), jsast::num(1)])
+                };
+                slow.push(jsast::expr_stmt(jsast::rt_call(
+                    "write_byte",
+                    vec![pk, byte_val],
+                )));
+            }
+            (fast, slow)
+        }
+    };
+    stmts.push(jsast::if_else(guard, fast_stmts, slow_stmts));
+    Ok(Some(stmts))
+}
+
 /// Whether a type has no values at all, as far as this schema can tell.
 fn is_uninhabited(cx: &JsCx<'_>, ty: TypeId) -> bool {
     value::is_uninhabited(cx.table, ty)
@@ -2916,5 +3559,606 @@ mod tests {
         let js_0 = lower(&f_0);
         assert!(!js_0.contains("copy_nonoverlapping"), "{js_0}");
         assert!(!js_0.contains("ArrayBuffer.isView"), "{js_0}");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "self-contained MIR fixture covering load, partial store, guarded fallback, and Node execution"
+    )]
+    fn local_scalar_byte_copy_lowers_u16_load_and_partial_u64_store_and_executes_in_node() {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::jir::repr::{CellDef, CellId, Root};
+        use rcgjs_object::jir::semantic::CastKind;
+
+        let mut interns = Interns::new();
+        let copy_name = interns.intern_str("copy_nonoverlapping");
+        let unit = TypeId(1);
+        let u8_ty = TypeId(2);
+        let u16_ty = TypeId(3);
+        let usize_ty = TypeId(4);
+        let u64_ty = TypeId(5);
+        let ptr_u8 = TypeId(6);
+        let ptr_mut_u8 = TypeId(7);
+        let ptr_mut_u16 = TypeId(8);
+        let ptr_u64 = TypeId(9);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+        ));
+        interns.types.insert(mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                bits: 16,
+            },
+            2,
+        ));
+        interns.types.insert(mk_desc(
+            4,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+        ));
+        let mut u64_desc = mk_desc(
+            5,
+            TypeKind::Integer {
+                signed: false,
+                bits: 64,
+            },
+            8,
+        );
+        u64_desc.js.int = Some(IntFacts {
+            signed: false,
+            bits: 64,
+            repr: IntRepr::BigInt,
+        });
+        interns.types.insert(u64_desc);
+        for (id, pointee, mutable) in [
+            (6, u8_ty, false),
+            (7, u8_ty, true),
+            (8, u16_ty, true),
+            (9, u64_ty, false),
+        ] {
+            let mut d = mk_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
+            d.js.pointer_form = Some(PointerForm::Slot);
+            interns.types.insert(d);
+        }
+
+        let lower_fn = |name: &str, func: &Func, raw_byte_derefs: bool| -> String {
+            let body = Body {
+                item: func.item,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            };
+            let summary = ItemSummary {
+                key: SemanticKey {
+                    link_name: name.to_owned(),
+                    item: None,
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: Availability::Available,
+                deps: Vec::new(),
+                abi: None,
+                physical: None,
+                kind: ItemKind::Fn,
+                linkage: Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: ItemClass::default(),
+            };
+            let js_name = JsName::new(name.to_owned());
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                ..Opts::default()
+            };
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: false,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                bigints: None,
+                byte_views: ByteViewPlan {
+                    raw_byte_derefs,
+                    elide_scale_scalar: !raw_byte_derefs,
+                },
+                heap: None,
+                nested_clone: NestedClone::default(),
+                fat_str: false,
+            };
+            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+        };
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+
+        // 1. Local u16 LoadFromBytes (`copy_nonoverlapping(src_u8, &mut local_u16 as *mut u8, 2)`).
+        let f_u16_load = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 20,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ptr_u8],
+                result: u16_ty,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::from(vec![CellDef {
+                ty: u16_ty,
+                origin: OriginId(0),
+                boxed: true,
+            }]),
+            values: IndexVec::from(vec![
+                vdef(ptr_u8),
+                vdef(u16_ty),
+                vdef(ptr_mut_u16),
+                vdef(ptr_mut_u8),
+                vdef(usize_ty),
+                vdef(u16_ty),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(None, OpKind::CellAlloc(CellId(0))),
+                    mk_op(
+                        Some(1),
+                        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 2 }),
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(1),
+                        },
+                    ),
+                    mk_op(
+                        Some(2),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(0)),
+                            path: vec![],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: ptr_mut_u16,
+                            to: ptr_mut_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: copy_name,
+                            types: vec![u8_ty],
+                            fallback: None,
+                            args: vec![ValueId(0), ValueId(3), ValueId(4)],
+                            track_caller: super::CallerLocation::None,
+                        },
+                    ),
+                    mk_op(Some(5), OpKind::CellLoad(CellId(0))),
+                ],
+                term: RTerm::Return(Some(ValueId(5))),
+            }]),
+        };
+        let js_u16_fast = lower_fn("load_u16_le", &f_u16_load, false);
+        assert!(
+            !js_u16_fast.contains("scale_scalar") && !js_u16_fast.contains("copy_nonoverlapping"),
+            "must lower inline without scale_scalar/copy_nonoverlapping: {js_u16_fast}"
+        );
+        let js_u16_guarded = lower_fn("load_u16_le_guarded", &f_u16_load, true);
+        assert!(
+            js_u16_guarded.contains("__rt.read_byte(")
+                && !js_u16_guarded.contains("copy_nonoverlapping"),
+            "raw_byte_derefs=true must emit guarded read_byte fallback: {js_u16_guarded}"
+        );
+
+        // 2. Partial 5-byte u64 StoreToBytes (`zmij` prefix store).
+        let f_u64_store5 = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 21,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ptr_mut_u8, u64_ty],
+                result: unit,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0), ValueId(1)],
+            cells: IndexVec::from(vec![CellDef {
+                ty: u64_ty,
+                origin: OriginId(0),
+                boxed: true,
+            }]),
+            values: IndexVec::from(vec![
+                vdef(ptr_mut_u8),
+                vdef(u64_ty),
+                vdef(ptr_u64),
+                vdef(ptr_u8),
+                vdef(usize_ty),
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(None, OpKind::CellAlloc(CellId(0))),
+                    mk_op(
+                        None,
+                        OpKind::CellStore {
+                            cell: CellId(0),
+                            v: ValueId(1),
+                        },
+                    ),
+                    mk_op(
+                        Some(2),
+                        OpKind::RawView {
+                            root: Root::Cell(CellId(0)),
+                            path: vec![],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(
+                        Some(3),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: ptr_u64,
+                            to: ptr_u8,
+                        },
+                    ),
+                    mk_op(
+                        Some(4),
+                        OpKind::Const(ConstTree::Scalar { bits: 5, bytes: 4 }),
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: copy_name,
+                            types: vec![u8_ty],
+                            fallback: None,
+                            args: vec![ValueId(3), ValueId(0), ValueId(4)],
+                            track_caller: super::CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+        let js_u64_store5 = lower_fn("store_u64_5", &f_u64_store5, false);
+        assert!(
+            !js_u64_store5.contains("scale_scalar")
+                && !js_u64_store5.contains("copy_nonoverlapping"),
+            "partial u64 store must lower inline: {js_u64_store5}"
+        );
+
+        let script = format!(
+            "{shim}\n{js_u16_fast}\n{js_u16_guarded}\n{js_u64_store5}\n\
+             const src = new Uint8Array([0x00, 0x34, 0x12, 0xfe]);\n\
+             if (load_u16_le({{ $b: src, $o: 1 }}) !== 0x1234) throw new Error('load_u16_le');\n\
+             if (load_u16_le_guarded({{ $b: src, $o: 1 }}) !== 0x1234) throw new Error('load_u16_le_guarded');\n\
+             const dst = new Uint8Array([0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa]);\n\
+             store_u64_5({{ $b: dst, $o: 1 }}, 0x8877665544332211n);\n\
+             if (dst[0] !== 0xaa || dst[1] !== 0x11 || dst[2] !== 0x22 || dst[3] !== 0x33 || dst[4] !== 0x44 || dst[5] !== 0x55 || dst[6] !== 0xaa) {{\n\
+               throw new Error('store_u64_5: ' + Array.from(dst));\n\
+             }}\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn unscale_scalar_read_via_copy_u64_pair_and_write_via_move_execute_in_node() {
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::jir::semantic::CastKind;
+
+        let mut interns = Interns::new();
+        let read_name = interns.intern_str("read_via_copy");
+        let write_name = interns.intern_str("write_via_move");
+        let unit = TypeId(1);
+        let u8_ty = TypeId(2);
+        let u64_ty = TypeId(3);
+        let ptr_u8 = TypeId(4);
+        let ptr_mut_u8 = TypeId(5);
+        let ptr_u64 = TypeId(6);
+        let ptr_mut_u64 = TypeId(7);
+
+        interns
+            .types
+            .insert(mk_desc(1, TypeKind::Tuple(Vec::new()), 0));
+        interns.types.insert(mk_desc(
+            2,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+        ));
+        let mut u64_desc = mk_desc(
+            3,
+            TypeKind::Integer {
+                signed: false,
+                bits: 64,
+            },
+            8,
+        );
+        u64_desc.js.int = Some(IntFacts {
+            signed: false,
+            bits: 64,
+            repr: IntRepr::BigInt,
+        });
+        interns.types.insert(u64_desc);
+        for (id, pointee, mutable) in [
+            (4, u8_ty, false),
+            (5, u8_ty, true),
+            (6, u64_ty, false),
+            (7, u64_ty, true),
+        ] {
+            let mut d = mk_desc(id, TypeKind::RawPointer { pointee, mutable }, 4);
+            d.js.pointer_form = Some(PointerForm::Slot);
+            interns.types.insert(d);
+        }
+
+        let lower_fn = |name: &str, func: &Func| -> String {
+            let body = Body {
+                item: func.item,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            };
+            let summary = ItemSummary {
+                key: SemanticKey {
+                    link_name: name.to_owned(),
+                    item: None,
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: Availability::Available,
+                deps: Vec::new(),
+                abi: None,
+                physical: None,
+                kind: ItemKind::Fn,
+                linkage: Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: ItemClass::default(),
+            };
+            let js_name = JsName::new(name.to_owned());
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                ..Opts::default()
+            };
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: false,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                bigints: None,
+                byte_views: ByteViewPlan {
+                    raw_byte_derefs: false,
+                    elide_scale_scalar: true,
+                },
+                heap: None,
+                nested_clone: NestedClone::default(),
+                fat_str: false,
+            };
+            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+        };
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+
+        let f_read = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 30,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ptr_u8],
+                result: u64_ty,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(ptr_u8), vdef(ptr_u64), vdef(u64_ty)]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(1),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: ptr_u8,
+                            to: ptr_u64,
+                        },
+                    ),
+                    mk_op(
+                        Some(2),
+                        OpKind::Intrinsic {
+                            name: read_name,
+                            types: vec![u64_ty],
+                            fallback: None,
+                            args: vec![ValueId(1)],
+                            track_caller: super::CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        };
+        let f_write = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 9,
+                    local_hash: 31,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![ptr_mut_u8, u64_ty],
+                result: unit,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0), ValueId(1)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(ptr_mut_u8), vdef(u64_ty), vdef(ptr_mut_u64)]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(2),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(0),
+                            from: ptr_mut_u8,
+                            to: ptr_mut_u64,
+                        },
+                    ),
+                    mk_op(
+                        None,
+                        OpKind::Intrinsic {
+                            name: write_name,
+                            types: vec![u64_ty],
+                            fallback: None,
+                            args: vec![ValueId(2), ValueId(1)],
+                            track_caller: super::CallerLocation::None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+
+        let js_read = lower_fn("read_u64_unaligned", &f_read);
+        let js_write = lower_fn("write_u64_unaligned", &f_write);
+        assert!(
+            js_read.contains("<< 24") && js_read.contains("__rt.unscale_scalar("),
+            "read_via_copy must emit bitwise LE load with unscale_scalar fallback: {js_read}"
+        );
+        assert!(
+            js_write.contains(">>> 24") && js_write.contains("__rt.unscale_scalar("),
+            "write_via_move must emit bitwise LE store with unscale_scalar fallback: {js_write}"
+        );
+
+        let script = format!(
+            "{shim}\n{js_read}\n{js_write}\n\
+             const buf = new Uint8Array(12);\n\
+             write_u64_unaligned({{ $b: buf, $o: 3 }}, 0xfedcba9876543210n);\n\
+             if (read_u64_unaligned({{ $b: buf, $o: 3 }}) !== 0xfedcba9876543210n) throw new Error('roundtrip ta');\n\
+             const arr = [0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe];\n\
+             if (read_u64_unaligned({{ $b: arr, $o: 0 }}) !== 0xfedcba9876543210n) throw new Error('plain arr');\n\
+             const u64src = new BigUint64Array([0x0123456789abcdefn]);\n\
+             const scaled = __rt.scale_scalar({{ $b: u64src, $o: 0 }}, 8, 'u64');\n\
+             if (read_u64_unaligned(scaled) !== 0x0123456789abcdefn) throw new Error('scaled fallback');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
     }
 }
