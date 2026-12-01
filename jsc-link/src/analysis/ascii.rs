@@ -135,6 +135,7 @@ struct FuncState<'a> {
     name: &'a JsName,
     func: &'a Func,
     val_types: IndexVec<ValueId, AsciiType>,
+    disqualified: BTreeSet<ValueId>,
     rules: IndexVec<ValueId, Rule>,
     returns: Vec<ValueId>,
     is_open: bool,
@@ -409,7 +410,21 @@ impl<'a> AsciiFuncCx<'a> {
                 }
                 let src_ty = self.val_types[val];
                 if incoming.iter().all(|&src| self.val_types[src] == src_ty) {
-                    rules[val] = Rule::BlockParam(incoming);
+                    let mut rule = Rule::BlockParam(incoming);
+                    if src_ty == AsciiType::OwnedString {
+                        if let Some(mut_deps) = self.owned_strings.val_mut_deps.get(&val) {
+                            if !mut_deps.is_empty() {
+                                rule = match rule {
+                                    Rule::BlockParam(mut inc) if inc.len() == 1 => {
+                                        inc.extend_from_slice(mut_deps);
+                                        Rule::All(inc)
+                                    }
+                                    _ => Rule::Never,
+                                };
+                            }
+                        }
+                    }
+                    rules[val] = rule;
                 }
             }
         }
@@ -601,6 +616,7 @@ impl<'a> AsciiFuncCx<'a> {
             name: self.caller_name,
             func,
             val_types: self.val_types,
+            disqualified: self.disqualified,
             rules,
             returns,
             is_open,
@@ -752,6 +768,9 @@ fn wire_entry_params(
             incoming_calls[idx].iter_mut().enumerate().take(param_count)
         {
             let val = states[idx].func.params[param_idx];
+            if states[idx].disqualified.contains(&val) {
+                continue;
+            }
             let val_ty = states[idx].val_types[val];
             if val_ty == AsciiType::Other {
                 continue;
@@ -1034,7 +1053,7 @@ fn analyze_owned_strings(
     collect_owned_string_ops(func, val_types, &mut state);
     propagate_mut_string_refs(func, &mut state.mut_refs);
     audit_mut_string_ref_uses(&cx, &mut state);
-    finalize_owned_string_analysis(state)
+    finalize_owned_string_analysis(func, state)
 }
 
 fn collect_owned_string_ops(func: &Func, val_types: &[AsciiType], state: &mut OwnedStringState) {
@@ -1269,7 +1288,7 @@ fn audit_mut_string_std_call(
     }
 }
 
-fn finalize_owned_string_analysis(mut state: OwnedStringState) -> OwnedStringAnalysis {
+fn finalize_owned_string_analysis(func: &Func, mut state: OwnedStringState) -> OwnedStringAnalysis {
     let mut out = OwnedStringAnalysis::default();
     for cell in state.owned_cells {
         let target = StringTarget::Cell(cell);
@@ -1293,6 +1312,15 @@ fn finalize_owned_string_analysis(mut state: OwnedStringState) -> OwnedStringAna
             continue;
         };
         if state.bad.contains(&target) {
+            continue;
+        }
+        let has_mut_deps = state
+            .mut_deps
+            .get(&target)
+            .is_some_and(|deps| !deps.is_empty());
+        // Entry function parameters wire `Rule::FuncParam` later without merging `val_mut_deps`;
+        // keep mutated entry parameters disqualified so non-ASCII appends cannot be missed.
+        if has_mut_deps && func.params.contains(&v) {
             continue;
         }
         out.accounted_mut_values.insert(v);
@@ -3377,5 +3405,289 @@ mod tests {
         assert!(cf.is_slice_reverse(real_rev_id));
         assert!(!cf.is_slice_reverse(spoof_rev_id));
         assert!(cf.is_slice_starts_with(real_sw_id));
+    }
+
+    #[test]
+    fn block_and_entry_param_owned_strings_respect_push_str_mutations() {
+        let (mut interns, ..) = test_interns();
+        let native_str_ty = TypeId(40);
+        let ref_native_str_ty = TypeId(41);
+        let mut_ref_native_str_ty = TypeId(42);
+        let mut ns_desc = desc(
+            native_str_ty,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 40,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: Vec::new(),
+                niche: None,
+            },
+        );
+        ns_desc.meta.candidate = RepresentationCandidate::String;
+        interns.types.insert(ns_desc);
+        interns.types.insert(desc(
+            ref_native_str_ty,
+            TypeKind::Reference {
+                pointee: native_str_ty,
+                mutable: false,
+            },
+        ));
+        interns.types.insert(desc(
+            mut_ref_native_str_ty,
+            TypeKind::Reference {
+                pointee: native_str_ty,
+                mutable: true,
+            },
+        ));
+
+        let ascii_id = interns.intern_str("char_indices");
+        let ascii_suffix_id = interns.intern_str("_ok");
+        let utf8_id = interns.intern_str("é");
+        let helper_link = interns.intern_str("helper");
+        let callee_link = interns.intern_str("mutate_param");
+        let o = OriginId(0);
+
+        // Case 1 & 2: single-predecessor block-param `OwnedString` (post-`prune_invoke` `Goto`
+        // shape) mutated via `NativeStrPushStr`: ASCII append stays proven, non-ASCII append must
+        // NOT be proven ASCII.
+        let build_block_param_fn = |id_num: u64, append_id: StrId| {
+            let mut b = FuncBuilder::new(item_id(id_num), sig(Vec::new(), STR_REF, false));
+            let init_lit = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Const(ConstTree::Str(ascii_id)),
+                STR_REF,
+                o,
+            );
+            let s0 = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item_id(300),
+                        link_name: helper_link,
+                    },
+                    function: None,
+                    args: vec![init_lit],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
+                    host: None,
+                },
+                native_str_ty,
+                o,
+            );
+            let b1 = b.block();
+            let s_param = b.block_param(b1, native_str_ty, o);
+            b.terminate(FuncBuilder::ENTRY, RTerm::Goto(b1, vec![s0]));
+
+            let mref = b.op(
+                b1,
+                OpKind::BorrowView {
+                    root: Root::Value(s_param),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                mut_ref_native_str_ty,
+                o,
+            );
+            let suffix = b.op(b1, OpKind::Const(ConstTree::Str(append_id)), STR_REF, o);
+            b.effect(
+                b1,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item_id(301),
+                        link_name: helper_link,
+                    },
+                    function: None,
+                    args: vec![mref, suffix],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrPushStr),
+                    host: None,
+                },
+                o,
+            );
+            let sref = b.op(
+                b1,
+                OpKind::BorrowView {
+                    root: Root::Value(s_param),
+                    path: Vec::new(),
+                    mutable: false,
+                },
+                ref_native_str_ty,
+                o,
+            );
+            let as_str = b.op(
+                b1,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item_id(302),
+                        link_name: helper_link,
+                    },
+                    function: None,
+                    args: vec![sref],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
+                    host: None,
+                },
+                STR_REF,
+                o,
+            );
+            b.terminate(b1, RTerm::Return(Some(as_str)));
+            (b.finish(), as_str)
+        };
+
+        let (good_bp_func, good_bp_ret) = build_block_param_fn(70, ascii_suffix_id);
+        let (bad_bp_func, bad_bp_ret) = build_block_param_fn(71, utf8_id);
+
+        // Case 3: private callee receives ASCII `OwnedString` entry parameter, appends non-ASCII
+        // via `NativeStrPushStr`, and returns it as `&str` — must NOT be proven ASCII.
+        let mut callee_b =
+            FuncBuilder::new(item_id(72), sig(vec![native_str_ty], STR_REF, false));
+        let p_str = callee_b.param(native_str_ty, o);
+        let p_mref = callee_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(p_str),
+                path: Vec::new(),
+                mutable: true,
+            },
+            mut_ref_native_str_ty,
+            o,
+        );
+        let p_utf8 = callee_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(utf8_id)),
+            STR_REF,
+            o,
+        );
+        callee_b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(301),
+                    link_name: helper_link,
+                },
+                function: None,
+                args: vec![p_mref, p_utf8],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrPushStr),
+                host: None,
+            },
+            o,
+        );
+        let p_sref = callee_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(p_str),
+                path: Vec::new(),
+                mutable: false,
+            },
+            ref_native_str_ty,
+            o,
+        );
+        let callee_ret = callee_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(302),
+                    link_name: helper_link,
+                },
+                function: None,
+                args: vec![p_sref],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrAsStr),
+                host: None,
+            },
+            STR_REF,
+            o,
+        );
+        callee_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(callee_ret)));
+        let callee_func = callee_b.finish();
+
+        let mut caller_b = FuncBuilder::new(item_id(73), sig(Vec::new(), STR_REF, false));
+        let init_lit = caller_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Str(ascii_id)),
+            STR_REF,
+            o,
+        );
+        let owned = caller_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(300),
+                    link_name: helper_link,
+                },
+                function: None,
+                args: vec![init_lit],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::NativeStrFromStr),
+                host: None,
+            },
+            native_str_ty,
+            o,
+        );
+        let called = caller_b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(72),
+                    link_name: callee_link,
+                },
+                function: None,
+                args: vec![owned],
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            STR_REF,
+            o,
+        );
+        caller_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(called)));
+        let caller_func = caller_b.finish();
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(JsName::new("good_bp".to_owned()), good_bp_func);
+        funcs.insert(JsName::new("bad_bp".to_owned()), bad_bp_func);
+        funcs.insert(JsName::new("mutate_param".to_owned()), callee_func);
+        funcs.insert(JsName::new("caller".to_owned()), caller_func);
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::new("good_bp".to_owned()),
+            link_item("good_bp", Linkage::exported("good_bp".to_owned()), ""),
+        );
+        table.insert(
+            JsName::new("bad_bp".to_owned()),
+            link_item("bad_bp", Linkage::exported("bad_bp".to_owned()), ""),
+        );
+        table.insert(
+            JsName::new("mutate_param".to_owned()),
+            link_item("mutate_param", Linkage::internal(), ""),
+        );
+        table.insert(
+            JsName::new("caller".to_owned()),
+            link_item("caller", Linkage::exported("caller".to_owned()), ""),
+        );
+
+        let roots = BTreeSet::from([
+            JsName::new("good_bp".to_owned()),
+            JsName::new("bad_bp".to_owned()),
+            JsName::new("caller".to_owned()),
+        ]);
+        let facts = run(&funcs, &table, &interns, &roots);
+        assert!(facts
+            .for_item(&JsName::new("good_bp".to_owned()))
+            .is_known_ascii(good_bp_ret));
+        assert!(!facts
+            .for_item(&JsName::new("bad_bp".to_owned()))
+            .is_known_ascii(bad_bp_ret));
+        assert!(!facts
+            .for_item(&JsName::new("mutate_param".to_owned()))
+            .is_known_ascii(callee_ret));
+        assert!(!facts
+            .for_item(&JsName::new("caller".to_owned()))
+            .is_known_ascii(called));
     }
 }
