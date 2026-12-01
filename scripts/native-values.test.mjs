@@ -418,6 +418,16 @@ test("retyped alloc byte arithmetic, compiler-typed non-scalar copy/abort, and p
   rt.write_array({ $b: wp.$b, $o: 0, $w: 2 }, [{ a: 1, b: 2 }, { a: 3, b: 4 }], true);
   assert.equal(rt.ptr_eq({ $b: wa.$b, $o: 8 }, wp.$b[1]), true);
   assert.equal(rt.addr(wp.$b[1], 1), rt.addr({ $b: wa.$b, $o: 8 }, 1));
+
+  // nv_box_track_arr registers elements without $es; erase_indirect must enrich the slot with $es
+  // so addr() on an erased element agrees with a scaled byte pointer to the same element.
+  const nvPairs = rt.nv_box_track_arr([{ a: 1, b: 2 }, { a: 3, b: 4 }]);
+  const nvBase = { $b: nvPairs, $o: 0 };
+  const nvScaled = rt.scale(nvBase, 8, clonePair, [[0, "a", 4], [4, "b", 4]]);
+  const nvByte1 = { $b: nvScaled.$b, $o: nvScaled.$o + 8, $s: nvScaled.$s };
+  const nvErased1 = rt.erase_indirect({ $b: nvPairs, $o: 1 }, 8);
+  assert.equal(rt.ptr_eq(nvByte1, nvErased1), true);
+  assert.equal(rt.addr(nvByte1, 1) >>> 0, rt.addr(nvErased1, 1) >>> 0);
   const borrowed = { a: 42, b: 43 };
   const ra = rt.alloc(8, 4);
   const rp = rt.unscale(ra, 4, () => 0);

@@ -2939,6 +2939,15 @@ globalThis.__rt.erase_indirect = (p, size) => {
             ? globalThis.__rt.erase(p, size)
             : p;
           globalThis.__rt._boxes.set(v, slot);
+        } else if (
+          size !== undefined &&
+          size > 1 &&
+          cur.$b === p.$b &&
+          cur.$o === p.$o &&
+          cur.$es === undefined &&
+          cur.$s === undefined
+        ) {
+          globalThis.__rt._boxes.set(v, globalThis.__rt.erase(cur, size));
         }
       }
       return v;
