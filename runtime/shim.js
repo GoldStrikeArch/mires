@@ -3649,6 +3649,7 @@ globalThis.__rt._bv_write = (buf, off, sc, value) => {
     globalThis.__rt._byte_store(block.typed, elem, off - elem * block.es, parts, value);
     return;
   }
+  if (block !== undefined && block.es === 1 && block.fresh) block.fresh = false;
   buf[off] = value;
 };
 
@@ -4280,6 +4281,8 @@ globalThis.__rt.read_byte = (p, signed) => {
 globalThis.__rt.write_byte = (p, value) => {
   globalThis.__rt._bv_enable;
   if (p.$s === undefined && p.$b.length !== 0 && p.$b[globalThis.__rt._retyped] !== true && p.$b[globalThis.__rt._freed] !== true) {
+    const blk = globalThis.__rt._blk_get(p.$b);
+    if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
     p.$b[p.$o] = value;
     return;
   }
@@ -4305,6 +4308,8 @@ globalThis.__rt.read_byte_at = (buf, off, signed) => {
 globalThis.__rt.write_byte_at = (buf, off, value) => {
   globalThis.__rt._bv_enable;
   if (buf.length !== 0 && buf[globalThis.__rt._retyped] !== true && buf[globalThis.__rt._freed] !== true) {
+    const blk = globalThis.__rt._blk_get(buf);
+    if (blk !== undefined && blk.es === 1 && blk.fresh) blk.fresh = false;
     buf[off] = value;
     return;
   }

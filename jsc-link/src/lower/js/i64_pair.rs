@@ -2886,6 +2886,11 @@ pub(super) fn specialize_i64_div_fast_paths(body: &mut Vec<Stmt>) {
         return;
     }
     let allow_math = !math_is_locally_shadowed(body);
+    let helper_live = (
+        all_idents.contains(HELPER_HI),
+        all_idents.contains(HELPER_RL),
+        all_idents.contains(HELPER_RH),
+    );
     let mut tmp_counter = 0usize;
     let mut fresh = |prefix: &str| -> String {
         loop {
@@ -2900,7 +2905,7 @@ pub(super) fn specialize_i64_div_fast_paths(body: &mut Vec<Stmt>) {
             }
         }
     };
-    specialize_div_in_block(body, allow_math, None, &mut fresh);
+    specialize_div_in_block(body, allow_math, helper_live, None, &mut fresh);
 }
 
 #[allow(
@@ -2910,9 +2915,11 @@ pub(super) fn specialize_i64_div_fast_paths(body: &mut Vec<Stmt>) {
 fn specialize_div_in_block(
     block: &mut Vec<Stmt>,
     allow_math: bool,
+    helper_live: (bool, bool, bool),
     mut loop_ctx: Option<&mut LoopDivHoist>,
     fresh: &mut impl FnMut(&str) -> String,
 ) {
+    let (has_helper_hi, has_helper_rl, has_helper_rh) = helper_live;
     let mut i = 0usize;
     while i < block.len() {
         if let Some((qlo, kind, [al, ah, bl, bh])) = match_div_helper_assign(&block[i]) {
@@ -2942,6 +2949,21 @@ fn specialize_div_in_block(
             }
 
             let slow_stmts = block[i..=end_idx].to_vec();
+            // If an output scratch register (`HELPER_HI`/`HELPER_RL`/`HELPER_RH`) was NOT
+            // immediately captured into a local, downstream expressions in the function may still
+            // read the global scratch directly. Write it in every specialized fast branch whenever
+            // the function mentions that scratch global.
+            if qhi.is_none() && has_helper_hi {
+                qhi = Some(HELPER_HI.to_owned());
+            }
+            if matches!(kind, DivKind::Udivrem | DivKind::Sdivrem) {
+                if rlo.is_none() && has_helper_rl {
+                    rlo = Some(HELPER_RL.to_owned());
+                }
+                if rhi.is_none() && has_helper_rh {
+                    rhi = Some(HELPER_RH.to_owned());
+                }
+            }
             let bl_nonzero = jsast::binary(JsBinOp::StrictNe, bl.clone(), jsast::num(0.0));
 
             // 1. Compact 32-bit fast path (emitted both inside and outside loops).
@@ -3590,13 +3612,25 @@ fn specialize_div_in_block(
         let mut pre_loop: Vec<Stmt> = Vec::new();
         match &mut block[i] {
             Stmt::If(_, then_b, else_b) => {
-                specialize_div_in_block(then_b, allow_math, loop_ctx.as_deref_mut(), fresh);
+                specialize_div_in_block(
+                    then_b,
+                    allow_math,
+                    helper_live,
+                    loop_ctx.as_deref_mut(),
+                    fresh,
+                );
                 if let Some(eb) = else_b {
-                    specialize_div_in_block(eb, allow_math, loop_ctx.as_deref_mut(), fresh);
+                    specialize_div_in_block(
+                        eb,
+                        allow_math,
+                        helper_live,
+                        loop_ctx.as_deref_mut(),
+                        fresh,
+                    );
                 }
             }
             Stmt::Block(b) => {
-                specialize_div_in_block(b, allow_math, loop_ctx.as_deref_mut(), fresh);
+                specialize_div_in_block(b, allow_math, helper_live, loop_ctx.as_deref_mut(), fresh);
             }
             Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
                 let mut written = HashSet::new();
@@ -3606,12 +3640,18 @@ fn specialize_div_in_block(
                     hoisted_invs: HashMap::new(),
                     pre_loop_stmts: Vec::new(),
                 };
-                specialize_div_in_block(b, allow_math, Some(&mut child_ctx), fresh);
+                specialize_div_in_block(b, allow_math, helper_live, Some(&mut child_ctx), fresh);
                 pre_loop = child_ctx.pre_loop_stmts;
             }
             Stmt::Labeled(_, inner) => match inner.as_mut() {
                 Stmt::Block(b) => {
-                    specialize_div_in_block(b, allow_math, loop_ctx.as_deref_mut(), fresh);
+                    specialize_div_in_block(
+                        b,
+                        allow_math,
+                        helper_live,
+                        loop_ctx.as_deref_mut(),
+                        fresh,
+                    );
                 }
                 Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
                     let mut written = HashSet::new();
@@ -3621,19 +3661,43 @@ fn specialize_div_in_block(
                         hoisted_invs: HashMap::new(),
                         pre_loop_stmts: Vec::new(),
                     };
-                    specialize_div_in_block(b, allow_math, Some(&mut child_ctx), fresh);
+                    specialize_div_in_block(
+                        b,
+                        allow_math,
+                        helper_live,
+                        Some(&mut child_ctx),
+                        fresh,
+                    );
                     pre_loop = child_ctx.pre_loop_stmts;
                 }
                 _ => {}
             },
             Stmt::Switch(_, cases) => {
                 for c in cases {
-                    specialize_div_in_block(&mut c.body, allow_math, loop_ctx.as_deref_mut(), fresh);
+                    specialize_div_in_block(
+                        &mut c.body,
+                        allow_math,
+                        helper_live,
+                        loop_ctx.as_deref_mut(),
+                        fresh,
+                    );
                 }
             }
             Stmt::TryCatch { body, handler, .. } => {
-                specialize_div_in_block(body, allow_math, loop_ctx.as_deref_mut(), fresh);
-                specialize_div_in_block(handler, allow_math, loop_ctx.as_deref_mut(), fresh);
+                specialize_div_in_block(
+                    body,
+                    allow_math,
+                    helper_live,
+                    loop_ctx.as_deref_mut(),
+                    fresh,
+                );
+                specialize_div_in_block(
+                    handler,
+                    allow_math,
+                    helper_live,
+                    loop_ctx.as_deref_mut(),
+                    fresh,
+                );
             }
             _ => {}
         }

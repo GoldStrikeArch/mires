@@ -2897,6 +2897,25 @@ fn visit_in_loop_blocks_mut(stmts: &mut Vec<Stmt>, in_loop: bool, f: &mut impl F
 
 /// Removes dead trivially-pure local assignments inside loops (`aL = l; aR = 0; X = e;` left behind
 /// after `version_checked_loops` strips bounds checks) and propagates single-assignment
+fn match_single_write_local_copy(
+    stmt: &Stmt,
+    local_names: &HashSet<String>,
+    writes: &HashMap<String, usize>,
+) -> Option<(String, String)> {
+    let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = stmt else {
+        return None;
+    };
+    let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) else {
+        return None;
+    };
+    (dst != src
+        && local_names.contains(dst)
+        && local_names.contains(src)
+        && writes.get(dst).copied().unwrap_or(0) == 1)
+        .then(|| (dst.clone(), src.clone()))
+}
+
+/// Drops dead pure local assignments inside loops and propagates single-write
 /// local-to-local copies (`W = k;`) across trailing statements where `k` is not rewritten.
 pub(super) fn cleanup_dead_local_assigns_and_loop_copies(
     body: &mut Vec<Stmt>,
@@ -2974,23 +2993,9 @@ pub(super) fn cleanup_dead_local_assigns_and_loop_copies(
     visit_in_loop_blocks_mut(body, false, &mut |stmts| {
         let mut i = 0usize;
         while i + 1 < stmts.len() {
-            let pair = if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &stmts[i] {
-                if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
-                    if dst != src
-                        && local_names.contains(dst)
-                        && write_counts.get(dst).copied().unwrap_or(0) == 1
-                    {
-                        Some((dst.clone(), src.clone()))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let Some((dst, src)) = pair else {
+            let Some((dst, src)) =
+                match_single_write_local_copy(&stmts[i], local_names, &write_counts)
+            else {
                 i += 1;
                 continue;
             };
@@ -3111,23 +3116,9 @@ pub(super) fn cleanup_dead_local_assigns_and_loop_copies(
             visit_in_loop_blocks_mut(tb, false, &mut |blk| {
                 let mut i = 0usize;
                 while i + 1 < blk.len() {
-                    let pair = if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = &blk[i] {
-                        if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
-                            if dst != src
-                                && local_names.contains(dst)
-                                && fast_writes.get(dst).copied().unwrap_or(0) == 1
-                            {
-                                Some((dst.clone(), src.clone()))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    let Some((dst, src)) = pair else {
+                    let Some((dst, src)) =
+                        match_single_write_local_copy(&blk[i], local_names, &fast_writes)
+                    else {
                         i += 1;
                         continue;
                     };

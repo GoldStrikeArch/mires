@@ -778,6 +778,11 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
     let mut array_defs: HashMap<String, Vec<Expr>> = HashMap::new();
     let mut alias_edges: HashMap<String, String> = HashMap::new();
     let mut disqualified: HashSet<String> = HashSet::new();
+    // Arrays whose element reads escape as bare objects (`arr[k]` not immediately followed by
+    // `.prop`): cloning an `Expr::Object` element at multiple/escaping sites would break JS
+    // object identity (`ptr::eq(&a[1], &a[1])`), so `Expr::Object` elements may only fold when
+    // every read is a direct property projection (`arr[k].field`, e.g. `sha512` `[{hi, lo}]`).
+    let mut bare_elem_read: HashSet<String> = HashSet::new();
 
     fn is_pure_scalar_expr(e: &Expr) -> bool {
         matches!(
@@ -803,6 +808,7 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
         array_defs: &'a mut HashMap<String, Vec<Expr>>,
         alias_edges: &'a mut HashMap<String, String>,
         disqualified: &'a mut HashSet<String>,
+        bare_elem_read: &'a mut HashSet<String>,
     }
     impl UseScan<'_> {
         fn visit_binding(&mut self, dst: &str, rhs: &Expr) {
@@ -877,10 +883,24 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
                         self.disqualify_all_idents_in_stmts(stmts);
                     }
                 },
+                Expr::Member(base, _) => {
+                    if let Expr::Index(arr_expr, idx) = base.as_ref() {
+                        if let Expr::Ident(arr) = arr_expr.as_ref() {
+                            if exact_u32(idx).is_none() {
+                                self.disqualified.insert(arr.clone());
+                            }
+                            self.visit_expr(idx);
+                            return;
+                        }
+                    }
+                    jsast::walk_expr(self, expr);
+                }
                 Expr::Index(base, idx) => {
                     if let Expr::Ident(arr) = base.as_ref() {
                         if exact_u32(idx).is_none() {
                             self.disqualified.insert(arr.clone());
+                        } else {
+                            self.bare_elem_read.insert(arr.clone());
                         }
                         self.visit_expr(idx);
                         return;
@@ -895,6 +915,14 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
                     } else if let Expr::Index(base, _) = lhs.as_ref() {
                         if let Expr::Ident(arr) = base.as_ref() {
                             self.disqualified.insert(arr.clone());
+                        }
+                    } else if let Expr::Member(base, _) = lhs.as_ref() {
+                        if let Expr::Index(arr_expr, _) = base.as_ref() {
+                            if let Expr::Ident(arr) = arr_expr.as_ref() {
+                                // Mutating a field of an object element (`arr[k].f = ...`) must
+                                // not fold/clone the object literal.
+                                self.disqualified.insert(arr.clone());
+                            }
                         }
                     }
                     self.visit_expr(lhs);
@@ -930,6 +958,13 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
                         self.visit_expr(rhs);
                         return;
                     }
+                    if let Expr::Member(base, _) = lhs.as_ref() {
+                        if let Expr::Index(arr_expr, _) = base.as_ref() {
+                            if let Expr::Ident(arr) = arr_expr.as_ref() {
+                                self.disqualified.insert(arr.clone());
+                            }
+                        }
+                    }
                     self.visit_expr(lhs);
                     self.visit_expr(rhs);
                 }
@@ -943,6 +978,7 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
         array_defs: &mut array_defs,
         alias_edges: &mut alias_edges,
         disqualified: &mut disqualified,
+        bare_elem_read: &mut bare_elem_read,
     }
     .visit_stmts(stmts);
 
@@ -950,6 +986,27 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
     for (id, count) in &def_counts {
         if *count > 1 {
             disqualified.insert(id.clone());
+        }
+    }
+    // Propagate `bare_elem_read` across alias chains and disqualify any array containing
+    // `Expr::Object` elements whose elements are read bare (outside `.field`).
+    loop {
+        let mut changed = false;
+        for (dst, src) in &alias_edges {
+            if bare_elem_read.contains(dst) && bare_elem_read.insert(src.clone()) {
+                changed = true;
+            }
+            if bare_elem_read.contains(src) && bare_elem_read.insert(dst.clone()) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (root, items) in &array_defs {
+        if bare_elem_read.contains(root) && items.iter().any(|e| matches!(e, Expr::Object(_))) {
+            disqualified.insert(root.clone());
         }
     }
     // Propagate disqualification backwards across alias chains: if `dst = src` and `dst` is

@@ -286,6 +286,26 @@ fn fuse_i64_div_rem_block(
             i += first.span;
             continue;
         };
+        // If either call did not immediately capture `HELPER_HI` into a local, verify no later
+        // statement in this block reads `HELPER_HI` directly — otherwise fusing into `divrem`
+        // would overwrite `rem_hi` with `quot_hi` or route `rem_hi` to `HELPER_RH`.
+        if first.dst_hi.is_none() || second.dst_hi.is_none() {
+            let mut reads_helper_hi = false;
+            for stmt in &stmts[i + first.span..] {
+                jsast::visit_idents(stmt, &mut |id| {
+                    if id == i64_pair::HELPER_HI {
+                        reads_helper_hi = true;
+                    }
+                });
+                if reads_helper_hi {
+                    break;
+                }
+            }
+            if reads_helper_hi {
+                i += first.span;
+                continue;
+            }
+        }
 
         let tmp_lo = alloc_fresh_local(local_names, extra_decls, "$dr_lo");
         let tmp_hi = second
