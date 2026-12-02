@@ -173,18 +173,24 @@ pub fn lower_with_plans(
             return Ok(lowered);
         }
     }
-    let mut cx = build_js_cx(input, func, plan, physical, ascii, soa);
+    let mut cx = crate::profile::time("js_emit.build_cx", || {
+        build_js_cx(input, func, plan, physical, ascii, soa)
+    });
     let mut lowered_params = setup_flat_abi_params(&mut cx, input, func, plan, physical)?;
-    let mut lowered_body = lower_body_regions(
-        &mut cx,
-        plan,
-        region,
-        &lowered_params.formal_param_names,
-        &lowered_params.param_names,
-        std::mem::take(&mut lowered_params.unpacked_i64_params),
-    )?;
+    let mut lowered_body = crate::profile::time("js_emit.emit_body", || {
+        lower_body_regions(
+            &mut cx,
+            plan,
+            region,
+            &lowered_params.formal_param_names,
+            &lowered_params.param_names,
+            std::mem::take(&mut lowered_params.unpacked_i64_params),
+        )
+    })?;
     apply_local_post_passes(&cx, input, &mut lowered_body);
-    build_function_decl(&mut cx, input, func, plan, lowered_params, lowered_body)
+    crate::profile::time("js_emit.build_decl", || {
+        build_function_decl(&mut cx, input, func, plan, lowered_params, lowered_body)
+    })
 }
 
 fn try_lower_noop_drop_glue(input: &LowerInput<'_>, func: &Func) -> Option<LoweredItem> {
@@ -386,6 +392,7 @@ fn build_js_cx<'a>(
             nested_clone: input.nested_clone,
             ascii,
             fat_str: input.fat_str,
+            track_alloc_origins: input.final_lowering && input.opts.needs_lane_telemetry(),
         },
     )
 }
@@ -763,13 +770,16 @@ fn build_function_decl(
         }
     }
     let facts = collect_lowering_facts(cx, input, func, plan, &formal_param_names);
-    let allocation_origins = cx
-        .take_allocation_origins()
-        .into_iter()
-        .map(|(value, expression)| {
-            crate::analysis::js_alloc::Origin::of(expression, value, func, input.interns, plan)
-        })
-        .collect();
+    let allocation_origins = if input.final_lowering && input.opts.needs_lane_telemetry() {
+        cx.take_allocation_origins()
+            .into_iter()
+            .map(|(value, expression)| {
+                crate::analysis::js_alloc::Origin::of(expression, value, func, input.interns, plan)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     finish(
         input,
         decl,
@@ -790,7 +800,7 @@ fn collect_lowering_facts(
     plan: &Plan,
     formal_param_names: &HashSet<String>,
 ) -> LoweringFacts {
-    use rcgjs_object::jir::types::{FieldKey, TypeKind};
+    use rcgjs_object::jir::types::TypeKind;
 
     let mut facts = LoweringFacts::default();
     let table = input.table;
@@ -937,34 +947,9 @@ fn collect_lowering_facts(
     facts.all_bigints_u64 = has_u64 && !has_i64 && !has_128;
     facts.all_bigints_i64 = has_i64 && !has_u64 && !has_128;
 
-    // Classify struct field names across the type table: a field name is `u64`-only (or `i64`-only)
-    // when every descriptor that declares that named property gives it a `u64` (resp. `i64`) type.
-    // Bits: 1 = u64, 2 = i64, 4 = other.
-    let mut field_kinds: HashMap<&str, u8> = HashMap::new();
-    for desc in table.descriptors() {
-        for field in &desc.js.fields {
-            let FieldKey::Name(str_id) = field.key else {
-                continue;
-            };
-            let Some(fname) = input.interns.str(str_id) else {
-                continue;
-            };
-            let mask = match table.int_info(table.peeled(field.ty)) {
-                Some((false, 64)) => 1,
-                Some((true, 64)) => 2,
-                _ => 4,
-            };
-            *field_kinds.entry(fname).or_insert(0) |= mask;
-        }
-    }
-    for (fname, mask) in field_kinds {
-        if mask == 1 {
-            facts.u64_only_fields.insert(fname.to_owned());
-        } else if mask == 2 {
-            facts.i64_only_fields.insert(fname.to_owned());
-        }
-    }
-
+    // `u64_only_fields` / `i64_only_fields` are populated lazily inside
+    // `i64_pair::elide_dead_bigint_unpack_repack_with_table` only when the lowered body actually
+    // mentions `BigInt` and accesses struct fields, avoiding an O(|TypeTable|) scan per probe.
     facts
 }
 
@@ -1343,30 +1328,42 @@ fn finish(
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
-    let decl = if input.opts.applies(OptimizerPass::Sroa) {
+    let (decl, sroa_changed) = if input.opts.applies(OptimizerPass::Sroa) {
         let speed_priority = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
         crate::profile::time("finish.sroa", || {
-            rcgjs_object::sroa::optimize_jir_for_speed(
-                decl,
-                input.opts.optimizer,
-                input.opts.ecma_target,
-                input.opts.str_repr,
-                speed_priority,
-            )
+            if input.final_lowering {
+                rcgjs_object::sroa::optimize_jir_for_speed_tracked(
+                    decl,
+                    input.opts.optimizer,
+                    input.opts.ecma_target,
+                    input.opts.str_repr,
+                    speed_priority,
+                )
+            } else {
+                rcgjs_object::sroa::optimize_jir_for_probe_tracked(
+                    decl,
+                    input.opts.optimizer,
+                    input.opts.ecma_target,
+                    input.opts.str_repr,
+                    speed_priority,
+                )
+            }
         })
     } else {
-        decl
+        (decl, false)
     };
-    let mut decl = if input.opts.applies(OptimizerPass::AstDce) {
+    let (mut decl, ast_opt_changed) = if input.opts.applies(OptimizerPass::AstDce) {
         crate::profile::time("finish.ast_opt", || {
-            rcgjs_object::optimizer::optimize(decl, input.opts.optimizer)
+            rcgjs_object::optimizer::optimize_tracked(decl, input.opts.optimizer)
         })
     } else {
-        decl
+        (decl, false)
     };
     if input.opts.applies(OptimizerPass::AstDce) {
-        if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
-            fn_opt::run_post_sroa_passes(params, body);
+        if input.final_lowering || sroa_changed || ast_opt_changed {
+            if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
+                fn_opt::run_post_sroa_passes(params, body);
+            }
         }
         with_lowering_facts(facts.clone(), || {
             super::post_opt::run_speed_post_opts_with_mode(
@@ -1377,14 +1374,22 @@ fn finish(
         });
         if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
             if input.opts.is_optimized() {
-                super::i64_pair::elide_dead_bigint_unpack_repack(body, facts);
+                super::i64_pair::elide_dead_bigint_unpack_repack_with_table(
+                    body,
+                    facts,
+                    input.table,
+                    input.interns,
+                    input.final_lowering,
+                );
                 if input.final_lowering
                     && input.opts.profile != Some(rcgjs_object::opts::Profile::ReleaseSize)
                 {
                     super::i64_pair::specialize_i64_div_fast_paths(body);
                 }
             }
-            fn_opt::run_post_speed_cleanup(params, body);
+            if input.final_lowering {
+                fn_opt::run_post_speed_cleanup(params, body);
+            }
         }
     }
     // On the ES2018 target a BigInt constant is a call that parses its digits whenever it runs, so

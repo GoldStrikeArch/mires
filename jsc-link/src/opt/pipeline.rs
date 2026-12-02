@@ -140,6 +140,8 @@ struct PipelineCx<'a> {
     opts: &'a Opts,
     facts: Option<&'a ProgramBoundsFacts>,
     inject_fault: bool,
+    verify_steps: bool,
+    max_pea_rounds: usize,
 }
 
 /// Runs the lane's optimizer over one function, in place.
@@ -179,6 +181,8 @@ pub fn optimize_with_facts(
         opts,
         facts,
         inject_fault: true,
+        verify_steps: true,
+        max_pea_rounds: 3,
     };
     run(func, &cx, stats)
 }
@@ -198,8 +202,42 @@ pub fn optimize_for_probe(
         opts,
         facts: None,
         inject_fault: false,
+        verify_steps: true,
+        max_pea_rounds: 3,
     };
     run(func, &cx, stats)
+}
+
+/// Lightweight optimizer for throwaway inliner byte-sizing probes (`measure_inline_item`).
+///
+/// The candidate has already been verified and cleaned by `inline::clean_candidate` and the probe
+/// clone is immediately discarded after measuring its compact byte length (committed functions
+/// always undergo full verification and witness replay in Phase C). Capping the PEA/DCE fixpoint
+/// to one round and omitting redundant intermediate verifier/witness passes on the throwaway clone
+/// cuts `cost.opt_probe` time substantially without affecting final codegen soundness.
+pub fn optimize_for_inline_probe(
+    func: &mut Func,
+    table: &TypeTable,
+    interns: &crate::jir::interns::Interns,
+    opts: &Opts,
+    stats: &mut OptStats,
+) -> Result<(), Decline> {
+    let cx = PipelineCx {
+        table,
+        interns,
+        opts,
+        facts: None,
+        inject_fault: false,
+        verify_steps: false,
+        max_pea_rounds: 1,
+    };
+    run(func, &cx, stats)?;
+    // Verify the final post-probe IR once (instead of after every sub-pass) so invalid inlined
+    // candidates still decline cleanly with `CostUnavailable` before commit.
+    if stats.ast_dce_changed || stats.sroa_changed || stats.range_changed {
+        verified(func, table, "inline-probe")?;
+    }
+    Ok(())
 }
 
 /// The passes themselves, over whichever function the caller is willing to have rewritten.
@@ -218,7 +256,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
     if runs_dce && passes.dce && passes.host_args {
         stats.host_args = super::host_args::run(func, table, interns);
         if stats.host_args.would_lower > 0 {
-            verified(func, table, "host-arguments")?;
+            verified_cx(func, cx, "host-arguments")?;
             stats.ast_dce_changed = true;
         }
     }
@@ -248,7 +286,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
     // per-field parameters are deleted wherever nothing varies.
     let mut dce_clean = false;
     let mut pea_clean = false;
-    for _ in 0..3 {
+    for _ in 0..cx.max_pea_rounds {
         let mut round = false;
         if runs_pea
             && !func.cells.is_empty()
@@ -259,7 +297,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
             stats.sroa_changed = true;
             round = true;
             dce_clean = false;
-            verified(func, table, "sroa")?;
+            verified_cx(func, cx, "sroa")?;
         }
         if runs_dce {
             let changed = crate::profile::time("opt.dce", || {
@@ -269,7 +307,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
             round |= changed;
             dce_clean = !changed;
             if changed {
-                verified(func, table, "ast-dce")?;
+                verified_cx(func, cx, "ast-dce")?;
             }
         }
         if runs_pea {
@@ -287,7 +325,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
                 stats.sroa_changed = true;
                 round = true;
                 dce_clean = false;
-                verified(func, table, "sroa")?;
+                verified_cx(func, cx, "sroa")?;
             }
         }
         if !round {
@@ -300,7 +338,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
         stats.ast_dce_changed |= changed;
         if changed {
             pea_clean = false;
-            verified(func, table, "ast-dce")?;
+            verified_cx(func, cx, "ast-dce")?;
         }
     }
 
@@ -315,10 +353,10 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
         let forwarded = super::slice_forward::run(func, table);
         if forwarded > 0 {
             pea_clean = false;
-            verified(func, table, "slice-forward")?;
+            verified_cx(func, cx, "slice-forward")?;
             if dce::run_with(func, table, &dce_options, &mut witnesses) {
                 stats.ast_dce_changed = true;
-                verified(func, table, "ast-dce")?;
+                verified_cx(func, cx, "ast-dce")?;
             }
         }
     }
@@ -332,7 +370,7 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
             stats.range_changed = true;
             stats.asserts_removed += range.asserts_removed;
             stats.range_comparisons_folded += range.comparisons_folded;
-            verified(func, table, "range")?;
+            verified_cx(func, cx, "range")?;
         }
     }
 
@@ -347,26 +385,26 @@ fn run(func: &mut Func, cx: &PipelineCx<'_>, stats: &mut OptStats) -> Result<(),
         if dce::run_with(func, table, &dce_options, &mut cleanup) {
             pea_clean = false;
             stats.ast_dce_changed = true;
-            verified(func, table, "ast-dce")?;
+            verified_cx(func, cx, "ast-dce")?;
         }
         checked(&mut cleanup, func, cx, stats)?;
     }
     if runs_pea && !pea_clean && !func.cells.is_empty() {
         if super::partial_escape::promote_cell_borrows(func, table) {
             stats.sroa_changed = true;
-            verified(func, table, "sroa")?;
+            verified_cx(func, cx, "sroa")?;
             if runs_dce {
                 let mut cleanup: Vec<Witness> = Vec::new();
                 if dce::run_with(func, table, &dce_options, &mut cleanup) {
                     stats.ast_dce_changed = true;
-                    verified(func, table, "ast-dce")?;
+                    verified_cx(func, cx, "ast-dce")?;
                 }
                 checked(&mut cleanup, func, cx, stats)?;
             }
         }
         if super::partial_escape::unbox_cells(func, table) {
             stats.sroa_changed = true;
-            verified(func, table, "sroa")?;
+            verified_cx(func, cx, "sroa")?;
         }
     }
     Ok(())
@@ -400,7 +438,7 @@ fn run_slice_iter(
     if dce::run_with(func, cx.table, dce_options, witnesses) {
         stats.ast_dce_changed = true;
     }
-    verified(func, cx.table, "slice-iterator-cursor")?;
+    verified_cx(func, cx, "slice-iterator-cursor")?;
     Ok(true)
 }
 
@@ -413,7 +451,7 @@ fn checked(
     stats: &mut OptStats,
 ) -> Result<(), Decline> {
     stats.witnesses_recorded += witnesses.len() as u32;
-    if !witness::enabled() || witnesses.is_empty() {
+    if !cx.verify_steps || !witness::enabled() || witnesses.is_empty() {
         return Ok(());
     }
     if cx.inject_fault {
@@ -458,6 +496,13 @@ fn corrupt(witnesses: &mut [Witness], target: &str) {
 /// exact committed policy — a pass must not decline the item for carrying them. A pass cannot
 /// invent a carrier (it only moves and copies `ValueDef`s), so deriving the policy from the
 /// values keeps the canary while accepting the plan's work.
+fn verified_cx(func: &Func, cx: &PipelineCx<'_>, pass: &str) -> Result<(), Decline> {
+    if !cx.verify_steps {
+        return Ok(());
+    }
+    verified(func, cx.table, pass)
+}
+
 fn verified(func: &Func, table: &TypeTable, pass: &str) -> Result<(), Decline> {
     crate::profile::time("opt.verify", || {
         func.verify_carriers(table, observed_carriers(func))

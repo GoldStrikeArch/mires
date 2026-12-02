@@ -1382,7 +1382,9 @@ impl CallerWorker<'_, '_> {
                     .get(&sites[idx].callee)
                     .copied()
                     .unwrap_or(u64::MAX);
-                if cb > headroom.saturating_add(128) {
+                let is_small_sole =
+                    cb <= 512 && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
+                if !is_small_sole && cb > headroom.saturating_add(128) {
                     processed[idx] = true;
                     self.stats.declined_budget += 1;
                     self.stats.decline(InlineDecline::CostRejected);
@@ -1406,7 +1408,12 @@ impl CallerWorker<'_, '_> {
                 while end < cold_capped.len() && end - cursor < 32 {
                     let s = &sites[cold_capped[end]];
                     let cb = self.sizes.get(&s.callee).copied().unwrap_or(u64::MAX);
-                    if deferred_blocks.contains(&s.block) || cb <= headroom.saturating_add(128) {
+                    let is_small_sole =
+                        cb <= 512 && (self.config.sole_referrer)(&s.callee, state.caller);
+                    if deferred_blocks.contains(&s.block)
+                        || is_small_sole
+                        || cb <= headroom.saturating_add(128)
+                    {
                         break;
                     }
                     end += 1;
@@ -1553,11 +1560,14 @@ impl CallerWorker<'_, '_> {
             SpeedBatchOutcome::CapOverflow => {
                 let headroom = max_cold_limit.saturating_sub(state.bytes);
                 if slice.iter().all(|&idx| {
-                    self.sizes
+                    let cb = self
+                        .sizes
                         .get(&sites[idx].callee)
                         .copied()
-                        .unwrap_or(u64::MAX)
-                        > headroom.saturating_add(128)
+                        .unwrap_or(u64::MAX);
+                    let is_small_sole =
+                        cb <= 512 && (self.config.sole_referrer)(&sites[idx].callee, state.caller);
+                    !is_small_sole && cb > headroom.saturating_add(128)
                 }) {
                     *cap_saturated = true;
                     for &idx in slice {
@@ -2019,6 +2029,27 @@ impl CallerWorker<'_, '_> {
         };
         let callee_bytes = self.sizes.get(&site.callee).copied().unwrap_or(u64::MAX);
         let trivial_leaf = trivial_pure_leaf(callee_func);
+        // Fast pre-splice cap check: if this site is not cap-exempt and the caller is already
+        // well above the highest `size_limit` `evaluate_site` can grant (leaving 512 B headroom
+        // in case constant folding shrinks the caller below the cap), reject immediately without
+        // cloning, cleaning, lowering, and pretty-printing the caller.
+        let cap_exempt = self.cost.speed
+            && (is_speed_tiny_exempt(callee_func, callee_bytes, trivial_leaf)
+                || (is_sole && callee_bytes <= 512));
+        if !cap_exempt {
+            let max_size_limit = if self.cost.speed {
+                state.limit.max(SPEED_HOT_LOOP_CALLER_CAP)
+            } else if is_sole {
+                state.limit.max(16_384)
+            } else {
+                state.limit
+            };
+            if state.bytes > max_size_limit.saturating_add(512) {
+                self.stats.declined_budget += 1;
+                self.stats.decline(InlineDecline::CostRejected);
+                return;
+            }
+        }
         let iterator_step = lookup.metadata.get(&site.callee).is_some_and(|meta| {
             bounded_iterator_step(callee_func, &self.backend.interns_of(meta).types)
         });

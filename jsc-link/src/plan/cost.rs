@@ -63,7 +63,11 @@ impl Cost {
 }
 
 /// Runs the probe optimizer and JS lowerer for one function with `OptimizerMode::On`.
-fn lower_for_probe(input: &LowerInput<'_>, func: &Func) -> Result<(LoweredItem, Opts), Decline> {
+fn lower_for_probe(
+    input: &LowerInput<'_>,
+    func: &Func,
+    inline_sizing: bool,
+) -> Result<(LoweredItem, Opts), Decline> {
     crate::profile::bump(crate::profile::Counter::LowerItem);
     let mut func = func.clone();
     let mut opts = input.opts.clone();
@@ -74,7 +78,17 @@ fn lower_for_probe(input: &LowerInput<'_>, func: &Func) -> Result<(LoweredItem, 
     };
     let mut stats = OptStats::default();
     crate::profile::time("cost.opt_probe", || {
-        crate::opt::optimize_for_probe(&mut func, input.table, input.interns, &opts, &mut stats)
+        if inline_sizing {
+            crate::opt::optimize_for_inline_probe(
+                &mut func,
+                input.table,
+                input.interns,
+                &opts,
+                &mut stats,
+            )
+        } else {
+            crate::opt::optimize_for_probe(&mut func, input.table, input.interns, &opts, &mut stats)
+        }
     })?;
     let lowered = crate::profile::time("cost.lower_func", || {
         crate::lower::lower_func(&input, &func)
@@ -85,7 +99,7 @@ fn lower_for_probe(input: &LowerInput<'_>, func: &Func) -> Result<(LoweredItem, 
 /// Lowers one function with optimizer mode forced on, returning the exact declaration, its
 /// allocation sites, and the allocation term of the final JIR-R body.
 pub fn lower_item(input: &LowerInput<'_>, func: &Func) -> Result<MeasuredItem, Decline> {
-    let (lowered, opts) = lower_for_probe(input, func)?;
+    let (lowered, opts) = lower_for_probe(input, func, false)?;
     let sites = JsAllocSites::of(&lowered.decl);
     let alloc_term = Cost::new(&opts).alloc_term(&sites);
     Ok(MeasuredItem {
@@ -102,7 +116,7 @@ pub fn measure_inline_item(
     renames: &BTreeMap<String, String>,
 ) -> Option<(u64, BTreeSet<crate::item::JsName>)> {
     crate::profile::bump(crate::profile::Counter::LowerInline);
-    let (mut lowered, opts) = lower_for_probe(input, func).ok()?;
+    let (mut lowered, opts) = lower_for_probe(input, func, true).ok()?;
     let bytes = crate::profile::time("cost.compact_rename", || {
         let compact = compact_decl_in_place(&mut lowered.decl, &opts);
         crate::minify::renamed_len(&compact, renames) as u64

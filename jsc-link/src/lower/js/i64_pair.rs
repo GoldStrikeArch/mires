@@ -2925,14 +2925,49 @@ fn expr_is_canonical_i64(
 /// `hashbrown`). Uses MIR [`LoweringFacts`] to elide `BigInt.asUintN(64, X)` / `BigInt.asIntN(64, X)`
 /// completely when `X` is proven canonical `u64` / `i64`, while failing closed to `asUintN`/`asIntN`
 /// otherwise.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "direct helper used by i64_pair unit tests")
+)]
 pub(super) fn elide_dead_bigint_unpack_repack(body: &mut [Stmt], facts: &LoweringFacts) {
+    elide_dead_bigint_unpack_repack_impl(body, facts, None);
+}
+
+/// Like [`elide_dead_bigint_unpack_repack`], lazily populating `u64_only_fields` /
+/// `i64_only_fields` from `table` only when `body` actually mentions `BigInt` and reads named
+/// properties (and only on final lowering or small tables, avoiding O(|TypeTable|) scans per
+/// inliner probe).
+pub(super) fn elide_dead_bigint_unpack_repack_with_table(
+    body: &mut [Stmt],
+    facts: &LoweringFacts,
+    table: &rcgjs_object::jir::types::TypeTable,
+    interns: &rcgjs_object::jir::Interns,
+    final_lowering: bool,
+) {
+    let table_ctx = (final_lowering || table.descriptors().len() <= 256).then_some((table, interns));
+    elide_dead_bigint_unpack_repack_impl(body, facts, table_ctx);
+}
+
+fn elide_dead_bigint_unpack_repack_impl(
+    body: &mut [Stmt],
+    facts: &LoweringFacts,
+    table_ctx: Option<(
+        &rcgjs_object::jir::types::TypeTable,
+        &rcgjs_object::jir::Interns,
+    )>,
+) {
     let mut mentions_bigint = false;
     let mut has_raw = false;
     let mut shadowed_bigint_or_number = false;
+    let mut member_props: HashSet<String> = HashSet::new();
+    let collect_props =
+        table_ctx.is_some() && facts.u64_only_fields.is_empty() && facts.i64_only_fields.is_empty();
     struct QuickScan<'a> {
         mentions_bigint: &'a mut bool,
         has_raw: &'a mut bool,
         shadowed: &'a mut bool,
+        member_props: &'a mut HashSet<String>,
+        collect_props: bool,
     }
     impl Visit for QuickScan<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
@@ -2957,6 +2992,12 @@ pub(super) fn elide_dead_bigint_unpack_repack(body: &mut [Stmt], facts: &Lowerin
                 Expr::Arrow(..) => jsast::walk_expr(self, expr),
                 Expr::Raw(_) => *self.has_raw = true,
                 Expr::Ident(id) if id == "BigInt" => *self.mentions_bigint = true,
+                Expr::Member(obj, prop) => {
+                    if self.collect_props {
+                        self.member_props.insert(prop.clone());
+                    }
+                    self.visit_expr(obj);
+                }
                 _ => jsast::walk_expr(self, expr),
             }
         }
@@ -2965,18 +3006,59 @@ pub(super) fn elide_dead_bigint_unpack_repack(body: &mut [Stmt], facts: &Lowerin
         mentions_bigint: &mut mentions_bigint,
         has_raw: &mut has_raw,
         shadowed: &mut shadowed_bigint_or_number,
+        member_props: &mut member_props,
+        collect_props,
     }
     .visit_stmts(body);
     if !mentions_bigint || has_raw || shadowed_bigint_or_number {
         return;
     }
 
+    let mut owned_facts: Option<LoweringFacts> = None;
+    if let Some((table, interns)) = table_ctx {
+        if collect_props && !member_props.is_empty() {
+            use rcgjs_object::jir::types::FieldKey;
+            let mut field_kinds: HashMap<&str, u8> = HashMap::new();
+            for desc in table.descriptors() {
+                for field in &desc.js.fields {
+                    let FieldKey::Name(str_id) = field.key else {
+                        continue;
+                    };
+                    let Some(fname) = interns.str(str_id) else {
+                        continue;
+                    };
+                    if !member_props.contains(fname) {
+                        continue;
+                    }
+                    let mask = match table.int_info(table.peeled(field.ty)) {
+                        Some((false, 64)) => 1,
+                        Some((true, 64)) => 2,
+                        _ => 4,
+                    };
+                    *field_kinds.entry(fname).or_insert(0) |= mask;
+                }
+            }
+            if !field_kinds.is_empty() {
+                let mut populated = facts.clone();
+                for (fname, mask) in field_kinds {
+                    if mask == 1 {
+                        populated.u64_only_fields.insert(fname.to_owned());
+                    } else if mask == 2 {
+                        populated.i64_only_fields.insert(fname.to_owned());
+                    }
+                }
+                owned_facts = Some(populated);
+            }
+        }
+    }
+    let effective_facts = owned_facts.as_ref().unwrap_or(facts);
+
     // Phase 1: Elide non-escaping `NonZeroU64` niche pack-unpack locals (`n = (d => d === 0n ? null : d)(pack(lo, hi))`).
     elide_nonzero_u64_niche_packs(body);
 
     // Phase 2: Straight-line unpack-repack and pack-unpack elision across all blocks.
     let mut env = BigIntElideEnv::default();
-    elide_bigint_in_block(body, &mut env, facts);
+    elide_bigint_in_block(body, &mut env, effective_facts);
 }
 
 #[derive(Clone, Default)]

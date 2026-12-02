@@ -174,6 +174,7 @@ pub struct ProgramPlans<'a> {
     pub nested_clone: crate::lower::NestedClone,
     pub ascii: Option<crate::analysis::ascii::FuncAsciiFacts<'a>>,
     pub fat_str: bool,
+    pub track_alloc_origins: bool,
 }
 
 impl Default for ProgramPlans<'_> {
@@ -194,6 +195,7 @@ impl Default for ProgramPlans<'_> {
             nested_clone: crate::lower::NestedClone::default(),
             ascii: None,
             fat_str: false,
+            track_alloc_origins: false,
         }
     }
 }
@@ -249,6 +251,7 @@ pub struct LowerEnv<'a> {
     /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
     /// slices (`analysis::str_provenance`).
     pub fat_str: bool,
+    track_alloc_origins: bool,
     /// The defining op of every value an op defines: `(block, index)`, indexed O(1) by
     /// [`ValueId`].
     pub(super) defs: IndexVec<ValueId, Option<(u32, u32)>>,
@@ -1324,6 +1327,7 @@ impl<'a> JsCx<'a> {
                 nested_clone,
                 ascii: plans.ascii,
                 fat_str: plans.fat_str,
+                track_alloc_origins: plans.track_alloc_origins,
                 defs,
                 carried_pairs,
                 int32_only,
@@ -1582,6 +1586,9 @@ impl<'a> JsCx<'a> {
 
     /// Records an expression when its defining JIR op is itself an allocation site.
     pub(super) fn record_allocation_origin(&mut self, value: ValueId, expression: &Expr) {
+        if !self.env.track_alloc_origins {
+            return;
+        }
         let Some(op) = self.env.def_of(value) else {
             return;
         };

@@ -73,12 +73,12 @@
 //!   *item* names an item mentions; recomputing it would only swap one set of junk entries (`acc`,
 //!   `_3`) for another (`a`, `b`), and the junk is what the intersection exists to discard.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::item::{ItemMap, JsItem, LinkItem};
-use crate::jsast::{self, Expr, Stmt};
+use crate::jsast::{self, CompoundOp, Expr, Stmt};
 use crate::jslex;
-use crate::opts::MinifyMode;
+use crate::opts::{EcmaTarget, MinifyMode};
 
 /// Globals the emitted JavaScript reads. A generated name is never one of these.
 ///
@@ -245,6 +245,351 @@ fn rename_source_names(names: &mut [(String, String)], renames: &BTreeMap<String
 /// half-minified.
 pub fn shorten_locals_for_measurement(decl: &mut Stmt) {
     let _ = shorten_locals_in(decl);
+}
+
+/// Computes the exact signed compact-byte length delta that [`shorten_locals_for_measurement`]
+/// would apply to `decl`, without cloning or mutating `decl`.
+///
+/// Returns `None` if `target == EcmaTarget::Es2018` and `decl` contains an `&&=`/`||=` compound
+/// assignment (which the ES2018 printer duplicates when lowering `a ||= b` to `a || (a = b)`),
+/// signalling the caller to fall back to the exact clone-and-rename path.
+pub fn shorten_locals_len_delta(decl: &Stmt, target: EcmaTarget) -> Option<isize> {
+    let mut collect = CollectRef::default();
+    let own: Option<&str> = match decl {
+        Stmt::FunctionDecl { name, params, body } => {
+            for param in params {
+                collect.add_param(param.as_str());
+            }
+            let mut walker = ReadOnlyNameWalker(&mut collect);
+            for stmt in body {
+                walker.visit_stmt(stmt);
+            }
+            Some(name.as_str())
+        }
+        Stmt::Let(name, Some(init)) | Stmt::Const(name, init) => {
+            let mut walker = ReadOnlyNameWalker(&mut collect);
+            walker.visit_expr(init);
+            Some(name.as_str())
+        }
+        _ => return Some(0),
+    };
+    if collect.has_raw {
+        return Some(0);
+    }
+    if target == EcmaTarget::Es2018 && collect.has_es2018_logical_assign {
+        return None;
+    }
+
+    let mut excluded: HashSet<&str> = HashSet::with_capacity(
+        GLOBALS.len() + collect.catch_bindings.len() + collect.tally.len() + 1,
+    );
+    for &g in GLOBALS {
+        excluded.insert(g);
+    }
+    if let Some(own) = own {
+        excluded.insert(own);
+    }
+    for &cb in &collect.catch_bindings {
+        excluded.insert(cb);
+    }
+    for &name in collect.tally.keys() {
+        if !collect.declared.contains(name) {
+            excluded.insert(name);
+        }
+    }
+
+    let mut delta: isize = 0;
+
+    // Variables: parameters positionally, then remaining declared locals by descending tally then
+    // lexicographical name — matching `assign()` identically.
+    let mut next_var = 0usize;
+    let mut assigned_params: HashSet<&str> = HashSet::with_capacity(collect.params.len());
+    for &param in &collect.params {
+        if assigned_params.insert(param) {
+            let short_len = take_local_name_len(&mut next_var, &excluded);
+            if !collect.catch_bindings.contains(param) {
+                if let Some(&count) = collect.tally.get(param) {
+                    delta += (short_len as isize - param.len() as isize) * count as isize;
+                }
+            }
+        }
+    }
+    let mut rest: Vec<(&str, usize)> = collect
+        .tally
+        .iter()
+        .filter(|(&name, _)| collect.declared.contains(name) && !assigned_params.contains(name))
+        .map(|(&name, &count)| (name, count))
+        .collect();
+    rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    for (name, count) in rest {
+        let short_len = take_local_name_len(&mut next_var, &excluded);
+        if !collect.catch_bindings.contains(name) {
+            delta += (short_len as isize - name.len() as isize) * count as isize;
+        }
+    }
+
+    // Labels: separate namespace with empty exclusion set.
+    if !collect.labels.is_empty() {
+        let empty_excl: HashSet<&str> = HashSet::new();
+        let mut next_label = 0usize;
+        let mut label_rest: Vec<(&str, usize)> = collect
+            .label_tally
+            .iter()
+            .filter(|(&name, _)| collect.labels.contains(name))
+            .map(|(&name, &count)| (name, count))
+            .collect();
+        label_rest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        for (name, count) in label_rest {
+            let short_len = take_local_name_len(&mut next_label, &empty_excl);
+            delta += (short_len as isize - name.len() as isize) * count as isize;
+        }
+    }
+
+    Some(delta)
+}
+
+/// Computes the byte length of the next available local/label name without allocating a `String`.
+fn take_local_name_len(next: &mut usize, excluded: &HashSet<&str>) -> usize {
+    let first = LOCAL_FIRST.as_bytes();
+    let rest = REST.as_bytes();
+    let mut buf = [0u8; 16];
+    loop {
+        let mut n = *next;
+        *next += 1;
+        buf[0] = first[n % first.len()];
+        n /= first.len();
+        let mut len = 1usize;
+        while n > 0 {
+            n -= 1;
+            buf[len] = rest[n % rest.len()];
+            n /= rest.len();
+            len += 1;
+        }
+        // SAFETY: `LOCAL_FIRST` and `REST` are pure ASCII literals; `from_utf8` never fails.
+        let name = std::str::from_utf8(&buf[..len]).expect("identifier alphabets are ASCII");
+        if jsast::is_reserved(name)
+            || name.starts_with(IMPORT_PREFIX)
+            || name.starts_with(RUNTIME_INLINE_PREFIX)
+            || excluded.contains(name)
+        {
+            continue;
+        }
+        return len;
+    }
+}
+
+#[derive(Default)]
+struct CollectRef<'a> {
+    declared: HashSet<&'a str>,
+    params: Vec<&'a str>,
+    tally: HashMap<&'a str, usize>,
+    labels: HashSet<&'a str>,
+    label_tally: HashMap<&'a str, usize>,
+    has_raw: bool,
+    has_es2018_logical_assign: bool,
+    catch_bindings: HashSet<&'a str>,
+}
+
+impl<'a> CollectRef<'a> {
+    fn add_param(&mut self, name: &'a str) {
+        if self.declared.insert(name) {
+            self.params.push(name);
+        }
+        *self.tally.entry(name).or_default() += 1;
+    }
+
+    fn declared(&mut self, name: &'a str) {
+        self.declared.insert(name);
+        *self.tally.entry(name).or_default() += 1;
+    }
+
+    fn used(&mut self, name: &'a str) {
+        *self.tally.entry(name).or_default() += 1;
+    }
+
+    fn label_declared(&mut self, name: &'a str) {
+        self.labels.insert(name);
+        *self.label_tally.entry(name).or_default() += 1;
+    }
+
+    fn label_used(&mut self, name: &'a str) {
+        *self.label_tally.entry(name).or_default() += 1;
+    }
+
+    fn catch_binding(&mut self, name: &'a str) {
+        self.catch_bindings.insert(name);
+        self.used(name);
+    }
+}
+
+struct ReadOnlyNameWalker<'a, 'b>(&'b mut CollectRef<'a>);
+
+impl<'a> ReadOnlyNameWalker<'a, '_> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        match stmt {
+            Stmt::Let(name, init) => {
+                self.0.declared(name.as_str());
+                if let Some(init) = init {
+                    self.visit_expr(init);
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    self.0.declared(name.as_str());
+                    if let Some(init) = init {
+                        self.visit_expr(init);
+                    }
+                }
+            }
+            Stmt::Const(name, init) => {
+                self.0.declared(name.as_str());
+                self.visit_expr(init);
+            }
+            Stmt::Labeled(label, inner) => {
+                self.0.label_declared(label.as_str());
+                self.visit_stmt(inner);
+            }
+            Stmt::LoopForever(label, body) => {
+                if let Some(label) = label {
+                    self.0.label_declared(label.as_str());
+                }
+                for s in body {
+                    self.visit_stmt(s);
+                }
+            }
+            Stmt::Continue(label) | Stmt::Break(label) => {
+                if let Some(label) = label {
+                    self.0.label_used(label.as_str());
+                }
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                self.0.declared(name.as_str());
+                for param in params {
+                    self.0.add_param(param.as_str());
+                }
+                for s in body {
+                    self.visit_stmt(s);
+                }
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                for s in body {
+                    self.visit_stmt(s);
+                }
+                self.0.catch_binding(binding.as_str());
+                for s in handler {
+                    self.visit_stmt(s);
+                }
+            }
+            Stmt::Raw(_) => self.0.has_raw = true,
+            Stmt::Import { .. } => {}
+            Stmt::Comment(_) | Stmt::Loc(_) => {}
+            Stmt::Return(expr) => {
+                if let Some(e) = expr {
+                    self.visit_expr(e);
+                }
+            }
+            Stmt::Throw(expr) | Stmt::ExprStmt(expr) => self.visit_expr(expr),
+            Stmt::If(cond, then_b, else_b) => {
+                self.visit_expr(cond);
+                for s in then_b {
+                    self.visit_stmt(s);
+                }
+                if let Some(eb) = else_b {
+                    for s in eb {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+            Stmt::While(cond, body) => {
+                self.visit_expr(cond);
+                for s in body {
+                    self.visit_stmt(s);
+                }
+            }
+            Stmt::Block(body) => {
+                for s in body {
+                    self.visit_stmt(s);
+                }
+            }
+            Stmt::Switch(disc, cases) => {
+                self.visit_expr(disc);
+                for case in cases {
+                    for test in &case.tests {
+                        self.visit_expr(test);
+                    }
+                    for s in &case.body {
+                        self.visit_stmt(s);
+                    }
+                }
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Ident(name) => self.0.used(name.as_str()),
+            Expr::Arrow(params, body) => {
+                for param in params {
+                    self.0.add_param(param.as_str());
+                }
+                match body {
+                    jsast::ArrowBody::Expr(e) => self.visit_expr(e),
+                    jsast::ArrowBody::Block(stmts) => {
+                        for s in stmts {
+                            self.visit_stmt(s);
+                        }
+                    }
+                }
+            }
+            Expr::Raw(_) => self.0.has_raw = true,
+            Expr::CompoundAssign(op, target, value) => {
+                if matches!(op, CompoundOp::And | CompoundOp::Or) {
+                    self.0.has_es2018_logical_assign = true;
+                }
+                self.visit_expr(target);
+                self.visit_expr(value);
+            }
+            Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::Bool(_)
+            | Expr::Str(_)
+            | Expr::BigInt(_)
+            | Expr::Undefined
+            | Expr::Null => {}
+            Expr::Unary(_, inner) | Expr::Spread(inner) | Expr::Member(inner, _) => {
+                self.visit_expr(inner);
+            }
+            Expr::Binary(_, l, r) | Expr::Assign(l, r) | Expr::Index(l, r) => {
+                self.visit_expr(l);
+                self.visit_expr(r);
+            }
+            Expr::Cond(c, t, f) => {
+                self.visit_expr(c);
+                self.visit_expr(t);
+                self.visit_expr(f);
+            }
+            Expr::Call(callee, args) | Expr::New(callee, args) => {
+                self.visit_expr(callee);
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            Expr::Array(items) | Expr::Seq(items) => {
+                for item in items {
+                    self.visit_expr(item);
+                }
+            }
+            Expr::Object(entries) => {
+                for (_, val) in entries {
+                    self.visit_expr(val);
+                }
+            }
+        }
+    }
 }
 
 /// Renames the locals of one declaration.
@@ -1280,5 +1625,73 @@ let beta = obj.gamma + "delta" + 0x1f + eps;
                 "generated item name `{name}` collides with inline runtime prefix `{RUNTIME_INLINE_PREFIX}`"
             );
         }
+    }
+
+    #[test]
+    fn shorten_locals_len_delta_matches_clone_and_shorten() {
+        let decl = jsast::function(
+            "fn$h1",
+            vec!["alpha_param".into(), "beta_param".into()],
+            vec![
+                jsast::lets(vec![
+                    ("long_counter".into(), Some(jsast::num(0.0))),
+                    ("accum_total".into(), Some(jsast::id("alpha_param"))),
+                ]),
+                Stmt::LoopForever(
+                    Some("outer_loop".into()),
+                    vec![
+                        Stmt::If(
+                            jsast::binary(
+                                jsast::BinOp::Ge,
+                                jsast::id("long_counter"),
+                                jsast::id("beta_param"),
+                            ),
+                            vec![Stmt::Break(Some("outer_loop".into()))],
+                            None,
+                        ),
+                        Stmt::ExprStmt(jsast::assign(
+                            jsast::id("accum_total"),
+                            jsast::binary(
+                                jsast::BinOp::Add,
+                                jsast::id("accum_total"),
+                                jsast::id("long_counter"),
+                            ),
+                        )),
+                        Stmt::ExprStmt(jsast::assign(
+                            jsast::id("long_counter"),
+                            jsast::binary(
+                                jsast::BinOp::Add,
+                                jsast::id("long_counter"),
+                                jsast::num(1.0),
+                            ),
+                        )),
+                    ],
+                ),
+                Stmt::TryCatch {
+                    body: vec![jsast::ret(jsast::id("accum_total"))],
+                    binding: "caught_err".into(),
+                    handler: vec![Stmt::Throw(jsast::id("caught_err"))],
+                },
+            ],
+        );
+        let raw = jsast::program_to_string_with_str_repr(
+            std::slice::from_ref(&decl),
+            jsast::Style::Compact,
+            EcmaTarget::Es2018,
+            crate::opts::StrRepr::Bytes,
+        )
+        .len() as isize;
+        let delta = shorten_locals_len_delta(&decl, EcmaTarget::Es2018)
+            .expect("no ES2018 logical assign");
+        let mut cloned = decl;
+        shorten_locals_for_measurement(&mut cloned);
+        let exact = jsast::program_to_string_with_str_repr(
+            std::slice::from_ref(&cloned),
+            jsast::Style::Compact,
+            EcmaTarget::Es2018,
+            crate::opts::StrRepr::Bytes,
+        )
+        .len() as isize;
+        assert_eq!(raw + delta, exact);
     }
 }

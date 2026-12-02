@@ -256,10 +256,16 @@ pub fn lower_func_with_plans(
             return lowered;
         }
     }
-    let plan = fuse::plan(func, input.origins, input.table, input.interns, input.opts);
+    let plan = crate::profile::time("lower.fuse", || {
+        fuse::plan(func, input.origins, input.table, input.interns, input.opts)
+    });
     let force_dispatch = matches!(input.opts.structure, crate::opts::Structure::Trampoline);
-    let structured = structure::structure(func, &plan, input.table, force_dispatch)?;
-    js::function::lower_with_plans(input, func, &plan, structured.region, ascii, soa)
+    let structured = crate::profile::time("lower.structure", || {
+        structure::structure(func, &plan, input.table, force_dispatch)
+    })?;
+    crate::profile::time("lower.js_emit", || {
+        js::function::lower_with_plans(input, func, &plan, structured.region, ascii, soa)
+    })
 }
 
 #[cfg(test)]

@@ -36,11 +36,18 @@ impl SimplifyCtx<'_> {
 /// Every rewrite rule strictly reduces `(ast_nodes, lets_bindings)`, so fixpoint iteration
 /// terminates without cloning the AST or counting nodes between rounds.
 pub fn optimize(decl: Stmt, mode: OptimizerMode) -> Stmt {
+    optimize_tracked(decl, mode).0
+}
+
+/// Simplifies `decl` when optimization is enabled and reports whether any rule fired, without
+/// cloning the AST.
+pub fn optimize_tracked(decl: Stmt, mode: OptimizerMode) -> (Stmt, bool) {
     if mode == OptimizerMode::Off {
-        return decl;
+        return (decl, false);
     }
 
     let mut optimized = decl;
+    let mut any_changed = false;
     loop {
         let mut ctx = SimplifyCtx {
             changed: false,
@@ -49,8 +56,9 @@ pub fn optimize(decl: Stmt, mode: OptimizerMode) -> Stmt {
         optimized =
             simplify_stmt(optimized, false, &mut ctx).unwrap_or_else(|| Stmt::Block(Vec::new()));
         if !ctx.changed {
-            return optimized;
+            return (optimized, any_changed);
         }
+        any_changed = true;
     }
 }
 

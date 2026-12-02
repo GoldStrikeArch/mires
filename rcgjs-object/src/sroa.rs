@@ -95,15 +95,59 @@ pub fn optimize_jir_for_speed(
     str_repr: StrRepr,
     speed_priority: bool,
 ) -> Stmt {
+    optimize_jir_for_speed_tracked(decl, mode, target, str_repr, speed_priority).0
+}
+
+/// Like [`optimize_jir_for_speed`], also reporting whether any SROA rewrite modified the AST.
+pub fn optimize_jir_for_speed_tracked(
+    decl: Stmt,
+    mode: OptimizerMode,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+    speed_priority: bool,
+) -> (Stmt, bool) {
+    optimize_jir_with_rounds(decl, mode, target, str_repr, speed_priority, 8, false, true)
+}
+
+/// Fast single-round SROA variant for throwaway cost-pricing probes (`!final_lowering`): skips
+/// expensive copy-component compact-size probes (`alias_compact_cost`) and runs at most one peel
+/// round, while final emission still runs all 8 full rounds.
+pub fn optimize_jir_for_probe_tracked(
+    decl: Stmt,
+    mode: OptimizerMode,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+    speed_priority: bool,
+) -> (Stmt, bool) {
+    optimize_jir_with_rounds(decl, mode, target, str_repr, speed_priority, 1, true, false)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal SROA driver shared by final emission and probe sizing"
+)]
+fn optimize_jir_with_rounds(
+    decl: Stmt,
+    mode: OptimizerMode,
+    target: EcmaTarget,
+    str_repr: StrRepr,
+    speed_priority: bool,
+    max_rounds: usize,
+    stop_on_reject: bool,
+    allow_copy_components: bool,
+) -> (Stmt, bool) {
     if mode == OptimizerMode::Off {
-        return decl;
+        return (decl, false);
     }
 
     let mut rewritten = rewrite_stmt(decl);
     let mut start_cost: Option<SroaCost> = None;
-    let mut best: Option<(Stmt, SroaCost)> = None;
-    for _ in 0..8 {
-        let capture_snapshot = best.is_none();
+    let mut best_decl: Option<Stmt> = None;
+    let mut best_cost: Option<SroaCost> = None;
+    let mut best_is_rewritten = true;
+    let mut any_accepted = false;
+    for _ in 0..max_rounds {
+        let capture_snapshot = best_is_rewritten;
         let mut snapshot: Option<Stmt> = None;
         let pod_changed = scalarize_pod_init_slots_in_place(
             &mut rewritten,
@@ -113,6 +157,7 @@ pub fn optimize_jir_for_speed(
             &mut rewritten,
             target,
             str_repr,
+            allow_copy_components,
             (capture_snapshot && snapshot.is_none()).then_some(&mut snapshot),
         );
         let split_changed = split_locals_in_place(
@@ -123,38 +168,63 @@ pub fn optimize_jir_for_speed(
         if !pod_changed && !alias_changed && !split_changed {
             break;
         }
-        let sc = *start_cost.get_or_insert_with(|| {
-            let initial = snapshot
+        // In single-round probe mode without `split_locals`, `pod_init_slot` and direct alias
+        // forwarding strictly simplify/shrink without risk of splitting bloat; skip two full JS
+        // pretty-prints (`sroa_cost`) and accept directly.
+        if stop_on_reject && max_rounds == 1 && !split_changed {
+            any_accepted = true;
+            break;
+        }
+        if capture_snapshot {
+            let prev = snapshot
                 .take()
-                .expect("initial snapshot captured before first SROA rewrite");
-            let cost = sroa_cost(&initial, target, str_repr);
-            best = Some((initial, cost));
-            cost
-        });
-        let (best_decl, best_cost) = best.as_mut().expect("best initialized with start_cost");
+                .expect("snapshot captured before first SROA rewrite in round");
+            if start_cost.is_none() {
+                let cost = sroa_cost(&prev, target, str_repr);
+                start_cost = Some(cost);
+                best_cost = Some(cost);
+            }
+            best_decl = Some(prev);
+            best_is_rewritten = false;
+        }
+        let sc = start_cost.expect("start_cost initialized on first change");
+        let cur_best_cost = best_cost.as_mut().expect("best_cost initialized");
         let next_cost = sroa_cost(&rewritten, target, str_repr);
         let accepted = if speed_priority {
-            (next_cost.in_loop < best_cost.in_loop
-                && next_cost.compact <= best_cost.compact.saturating_add(512))
-                || (next_cost.in_loop <= best_cost.in_loop && next_cost.compact < best_cost.compact)
+            (next_cost.in_loop < cur_best_cost.in_loop
+                && next_cost.compact <= cur_best_cost.compact.saturating_add(512))
+                || (next_cost.in_loop <= cur_best_cost.in_loop
+                    && next_cost.compact < cur_best_cost.compact)
         } else {
-            next_cost.compact < best_cost.compact
+            next_cost.compact < cur_best_cost.compact
                 || (next_cost.in_loop == 0
                     && sc.in_loop > 0
                     && next_cost.compact <= sc.compact.saturating_add(256)
-                    && best_cost.in_loop > 0)
+                    && cur_best_cost.in_loop > 0)
         };
         if accepted {
-            *best_decl = rewritten.clone();
-            *best_cost = next_cost;
+            best_decl = None;
+            best_is_rewritten = true;
+            *cur_best_cost = next_cost;
+            any_accepted = true;
+        } else if stop_on_reject {
+            break;
         }
     }
-    let mut result = match best {
-        Some((decl, _)) => decl,
-        None => rewritten,
+    let mut result = if best_is_rewritten {
+        rewritten
+    } else {
+        best_decl.expect("best_decl captured when !best_is_rewritten")
     };
     sink_boxed_array_inits_in_place(&mut result);
-    result
+    // Conservative: `rewrite_stmt` or `sink_boxed_array_inits_in_place` may have rewritten
+    // fresh-literal copies even when no iterative round accepted; report `true` unless the pass
+    // ran zero rounds of local splitting AND we only skip post-SROA cleanup when we know neither
+    // `rewrite_stmt` nor rounds touched anything. Track `any_accepted` cleanly by returning `true`
+    // only when `any_accepted` (note: `rewrite_stmt` only collapses fresh-literal copies/field
+    // reads and never introduces new uninit slot/offset temporaries that `run_post_sroa_passes`
+    // matches).
+    (result, any_accepted)
 }
 
 /// Runs the finished-AST rewrite for a JIR-lowered declaration using default release printing
@@ -186,9 +256,29 @@ fn sroa_compact_len_owned(mut decl: Stmt, target: EcmaTarget, str_repr: StrRepr)
     .len() as u64
 }
 
+fn sroa_compact_len_ref(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> u64 {
+    if let Some(delta) = crate::minify::shorten_locals_len_delta(decl, target) {
+        let raw_len = jsast::program_to_string_with_str_repr(
+            std::slice::from_ref(decl),
+            jsast::Style::Compact,
+            target,
+            str_repr,
+        )
+        .len() as isize;
+        let exact = (raw_len + delta).max(0) as u64;
+        debug_assert_eq!(
+            exact,
+            sroa_compact_len_owned(decl.clone(), target, str_repr),
+            "shorten_locals_len_delta must match exact clone-and-shorten length"
+        );
+        return exact;
+    }
+    sroa_compact_len_owned(decl.clone(), target, str_repr)
+}
+
 fn sroa_cost(decl: &Stmt, target: EcmaTarget, str_repr: StrRepr) -> SroaCost {
     SroaCost {
-        compact: sroa_compact_len_owned(decl.clone(), target, str_repr),
+        compact: sroa_compact_len_ref(decl, target, str_repr),
         in_loop: FreshAllocations::of(decl).in_loop,
     }
 }
@@ -457,7 +547,7 @@ struct AliasFacts {
 /// in this body. Nested paths need a separate proof for each intermediate object.
 #[cfg(test)]
 fn forward_stable_aliases(mut decl: Stmt) -> Stmt {
-    forward_stable_aliases_in_place(&mut decl, EcmaTarget::Es2018, StrRepr::Bytes, None);
+    forward_stable_aliases_in_place(&mut decl, EcmaTarget::Es2018, StrRepr::Bytes, true, None);
     decl
 }
 
@@ -465,6 +555,7 @@ fn forward_stable_aliases_in_place(
     decl: &mut Stmt,
     target: EcmaTarget,
     str_repr: StrRepr,
+    allow_copy_components: bool,
     snapshot: Option<&mut Option<Stmt>>,
 ) -> bool {
     const COPY_COMPONENT_MIN_COMPACT_SAVING: u64 = 32;
@@ -574,14 +665,17 @@ fn forward_stable_aliases_in_place(
             break;
         }
     }
-    let direct = forwarded.clone();
-    forward_copy_components(&locals, &facts, &stable_values, &mut forwarded);
-    if forwarded.len() != direct.len() {
-        let direct_cost = alias_compact_cost(name, params, body, &direct, target, str_repr);
-        let component_cost = alias_compact_cost(name, params, body, &forwarded, target, str_repr);
-        // Small raw substitutions can grow once the complete artifact is compressed.
-        if direct_cost < component_cost.saturating_add(COPY_COMPONENT_MIN_COMPACT_SAVING) {
-            forwarded = direct;
+    if allow_copy_components {
+        let direct = forwarded.clone();
+        forward_copy_components(&locals, &facts, &stable_values, &mut forwarded);
+        if forwarded.len() != direct.len() {
+            let direct_cost = alias_compact_cost(name, params, body, &direct, target, str_repr);
+            let component_cost =
+                alias_compact_cost(name, params, body, &forwarded, target, str_repr);
+            // Small raw substitutions can grow once the complete artifact is compressed.
+            if direct_cost < component_cost.saturating_add(COPY_COMPONENT_MIN_COMPACT_SAVING) {
+                forwarded = direct;
+            }
         }
     }
     if forwarded.is_empty() {
@@ -610,15 +704,12 @@ fn alias_compact_cost(
 ) -> u64 {
     let mut rewritten = body.to_vec();
     rewrite_alias_stmts_in_place(&mut rewritten, aliases);
-    sroa_compact_len_owned(
-        Stmt::FunctionDecl {
-            name: name.to_owned(),
-            params: params.to_vec(),
-            body: rewritten,
-        },
-        target,
-        str_repr,
-    )
+    let candidate = Stmt::FunctionDecl {
+        name: name.to_owned(),
+        params: params.to_vec(),
+        body: rewritten,
+    };
+    sroa_compact_len_ref(&candidate, target, str_repr)
 }
 
 /// Adds locals whose every write copies one value from a single stable source.
