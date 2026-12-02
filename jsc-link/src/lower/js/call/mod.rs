@@ -836,6 +836,31 @@ impl JsCx<'_> {
                 Ok(Lowered::Done(stmts))
             }
             DropGlue::Direct { item, link_name } => {
+                // Guard bare `core::option::Option<T>` (`NullNiche`) drops with `if (val !== null)`
+                // so `None` skips both slot-box allocation and the `drop_in_place` call.
+                let null_niche_guard = if self.opts.is_optimized() && path.is_empty() {
+                    let root_check = match root {
+                        Root::Value(v) if !self.is_inline(*v) => {
+                            let ty = self.ty_of(*v)?;
+                            let expr = self.expr_of(*v)?;
+                            matches!(expr, Expr::Ident(_)).then_some((ty, expr))
+                        }
+                        Root::Cell(cell) => Some((self.cell_ty(*cell)?, self.cell_expr(*cell)?)),
+                        _ => None,
+                    };
+                    root_check.and_then(|(ty, expr)| {
+                        let desc = self.table.get(self.table.peeled(ty))?;
+                        (desc.meta.boundary_kind
+                            == rcgjs_object::jir::types::BoundaryKind::Option
+                            && matches!(
+                                desc.js.enum_repr,
+                                Some(rcgjs_object::jir::types::EnumRepr::NullNiche { .. })
+                            ))
+                        .then_some(expr)
+                    })
+                } else {
+                    None
+                };
                 let argument = self.borrow_view(root, path, true)?;
                 let target = self
                     .call_retargets
@@ -843,10 +868,15 @@ impl JsCx<'_> {
                     .map(|name| name.as_str().to_owned())
                     .map(Ok)
                     .unwrap_or_else(|| self.link_name(link_name))?;
-                Ok(Lowered::Done(vec![jsast::expr_stmt(jsast::call(
-                    jsast::id(target),
-                    vec![argument],
-                ))]))
+                let drop_stmt = jsast::expr_stmt(jsast::call(jsast::id(target), vec![argument]));
+                if let Some(guard_expr) = null_niche_guard {
+                    Ok(Lowered::Done(vec![jsast::if_(
+                        jsast::binary(jsast::BinOp::StrictNe, guard_expr, jsast::null()),
+                        vec![drop_stmt],
+                    )]))
+                } else {
+                    Ok(Lowered::Done(vec![drop_stmt]))
+                }
             }
             // A trait object's glue is slot 0 of the receiver's vtable, called with the data
             // pointer and skipped when the slot is null (`abi.rs::codegen_dyn_drop`).

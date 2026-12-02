@@ -2047,7 +2047,11 @@ impl<'a> JsCx<'a> {
                 } else {
                     Self::unsigned_add(off.clone(), len)
                 };
-                Ok(jsast::method_call(base, "slice", vec![off, end]))
+                if self.bstr_enabled() {
+                    Ok(jsast::rt_call("bstr_sub", vec![base, off, end]))
+                } else {
+                    Ok(jsast::method_call(base, "slice", vec![off, end]))
+                }
             }
             super::ByteViewMode::ThinPtr => Err(decline(
                 OpClass::Place,
@@ -2809,7 +2813,7 @@ impl<'a> JsCx<'a> {
         else {
             return None;
         };
-        if variants.len() <= 4 {
+        if variants.len() < 2 {
             return None;
         }
         let mut union_keys: Vec<String> = Vec::new();
@@ -2868,15 +2872,15 @@ impl<'a> JsCx<'a> {
         {
             return Expr::Object(entries);
         }
-        let is_gt4 = matches!(
+        let is_multi_variant = matches!(
             &desc.kind,
             TypeKind::Adt {
                 form: NominalForm::Enum,
                 variants,
                 ..
-            } if variants.len() > 4
+            } if variants.len() >= 2
         );
-        if !is_gt4 {
+        if !is_multi_variant {
             return Expr::Object(entries);
         }
         let Some((tag_key, tag_val)) = entries.first() else {
