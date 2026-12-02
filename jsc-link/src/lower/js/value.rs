@@ -953,12 +953,19 @@ pub fn enum_needs_clone_helper(table: &TypeTable, interns: &Interns, ty: TypeId)
     enum_payload_needs_deep_or_proto_clone(table, interns, variants)
 }
 
-/// Every synthesized large-enum clone helper name that lowerings over `work_table` may emit.
-pub fn all_large_enum_clone_helper_names(work_table: &BTreeMap<JsName, LinkItem>) -> Vec<JsName> {
+/// Every synthesized large-enum clone helper name that lowerings over reachable items of
+/// `work_table` may emit.
+pub fn all_large_enum_clone_helper_names(
+    work_table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
+) -> Vec<JsName> {
     let mut seen_tables: HashSet<(usize, usize)> = HashSet::new();
     let mut seen_types: HashSet<TypeId> = HashSet::new();
     let mut out = Vec::new();
-    for item in work_table.values() {
+    for name in reachable {
+        let Some(item) = work_table.get(name) else {
+            continue;
+        };
         let Some(interns) = item.jir.interns() else {
             continue;
         };
@@ -1048,9 +1055,12 @@ fn build_large_enum_clone_lowering(
 }
 
 /// Synthesizes [`crate::lower::LoweredItem`]s for every large-enum clone helper transitively
-/// referenced by `referenced` that is not already in `existing`.
+/// referenced by `referenced` that is not already in `existing`, using only `reachable` items'
+/// specialized `TypeTable`s (never unreachable items whose `Interns` were not rewritten by
+/// `plan::enum_repr::specialize_table`).
 pub fn needed_enum_clone_lowerings(
     work_table: &BTreeMap<JsName, LinkItem>,
+    reachable: &[JsName],
     referenced: &BTreeSet<JsName>,
     existing: &BTreeSet<JsName>,
 ) -> Vec<(JsName, crate::lower::LoweredItem)> {
@@ -1066,7 +1076,10 @@ pub fn needed_enum_clone_lowerings(
     }
     let mut type_sources: BTreeMap<TypeId, (&TypeTable, &Interns)> = BTreeMap::new();
     let mut seen_tables: HashSet<(usize, usize)> = HashSet::new();
-    for item in work_table.values() {
+    for name in reachable {
+        let Some(item) = work_table.get(name) else {
+            continue;
+        };
         let Some(interns) = item.jir.interns() else {
             continue;
         };

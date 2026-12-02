@@ -1556,7 +1556,9 @@ impl<'a> LaneDriver<'a> {
                 self.live.insert(helper_name);
             }
         }
-        for helper in crate::lower::js::value::all_large_enum_clone_helper_names(work_table) {
+        for helper in
+            crate::lower::js::value::all_large_enum_clone_helper_names(work_table, self.reachable)
+        {
             if !self.table.contains_key(&helper) {
                 self.defined.insert(helper.clone());
                 self.live.insert(helper);
@@ -1869,6 +1871,7 @@ impl<'a> LaneDriver<'a> {
         let existing_names: BTreeSet<JsName> = self.table.keys().cloned().collect();
         for (helper_name, helper_lowering) in crate::lower::js::value::needed_enum_clone_lowerings(
             work_table,
+            self.reachable,
             &clone_referenced,
             &existing_names,
         ) {

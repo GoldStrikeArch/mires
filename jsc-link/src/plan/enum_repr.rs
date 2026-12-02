@@ -2162,6 +2162,17 @@ fn rewrite_shared_interns(
         };
         item.jir.use_shared_interns(shared);
     }
+    // Keep non-reachable items sharing any rewritten `Interns` allocation on the same `Arc` so no
+    // downstream table scan can ever observe a pre-specialization `TypeTable`.
+    for item in table.values_mut() {
+        let Some(orig_interns) = item.jir.interns() else {
+            continue;
+        };
+        let key = orig_interns as *const Interns as usize;
+        if let Some(shared) = mutated_interns.get(&key) {
+            item.jir.use_shared_interns(shared.clone());
+        }
+    }
 }
 
 fn build_global_type_map(table: &BTreeMap<JsName, LinkItem>) -> BTreeMap<TypeId, TypeDescriptor> {
@@ -5946,5 +5957,174 @@ mod tests {
         assert!(!plan.immutable_int_tag_enums.contains(&t_small_mut));
         assert!(!updated.needs_clone(t_small_immut));
         assert!(updated.needs_clone(t_small_mut));
+    }
+
+    #[test]
+    fn large_enum_clone_helper_uses_specialized_reachable_interns() {
+        let mut interns = Interns::default();
+        let s_f0 = interns.intern_str("f0");
+        let s_f1 = interns.intern_str("f1");
+        let s_p0 = interns.intern_str("_0");
+        let t_u32 = TypeId(10);
+        let t_payload = TypeId(11);
+        let t_big = TypeId(12);
+        interns.intern_type(u32_desc(t_u32));
+
+        let payload_fields = vec![
+            FieldDescriptor {
+                key: FieldKey::Name(s_f0),
+                ty: t_u32,
+                offset: 0,
+            },
+            FieldDescriptor {
+                key: FieldKey::Name(s_f1),
+                ty: t_u32,
+                offset: 4,
+            },
+        ];
+        let mut payload_js = base_facts(t_payload);
+        payload_js.is_indirect = true;
+        payload_js.needs_clone = true;
+        payload_js.fields = payload_fields.clone();
+        interns.intern_type(TypeDescriptor {
+            id: t_payload,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 500,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_f0,
+                    fields: payload_fields,
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                sized: true,
+                size: Some(8),
+                align: Some(4),
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: payload_js,
+        });
+
+        let variants: Vec<VariantDescriptor> = (0..9u32)
+            .map(|i| {
+                let name = interns.intern_str(&format!("Var{i}"));
+                VariantDescriptor {
+                    name,
+                    logical_discr: i128::from(i),
+                    physical_tag: Some(NominalDiscriminant {
+                        bits: u128::from(i),
+                        bytes: 1,
+                    }),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Name(s_p0),
+                        ty: if i == 0 { t_payload } else { t_u32 },
+                        offset: 0,
+                    }],
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }
+            })
+            .collect();
+        let mut big_js = base_facts(t_big);
+        big_js.needs_clone = true;
+        big_js.is_indirect = true;
+        big_js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: t_big,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 501,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants,
+                niche: None,
+            },
+            layout: LayoutFacts {
+                sized: true,
+                size: Some(8),
+                align: Some(4),
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: big_js,
+        });
+
+        // Two distinct `Interns` clones: an unreachable item sorting alphabetically BEFORE the
+        // reachable item keeps unspecialized string tags unless skipped by `reachable` filtering.
+        let unspec_interns = Arc::new(interns.clone());
+        let spec_interns = Arc::new(interns);
+        let mk_item = |name: &str, shared: Arc<Interns>| {
+            let mut jir = LinkJir::default();
+            jir.use_shared_interns(shared);
+            LinkItem {
+                js: String::new(),
+                name: JsName::new(name.to_owned()),
+                kind: ItemKind::Fn,
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir,
+            }
+        };
+        let dead_name = JsName::new("aaa_unreachable".to_owned());
+        let live_name = JsName::new("zzz_reachable".to_owned());
+        let mut table = BTreeMap::new();
+        table.insert(dead_name.clone(), mk_item(dead_name.as_str(), unspec_interns));
+        table.insert(live_name.clone(), mk_item(live_name.as_str(), spec_interns));
+
+        let reachable = vec![live_name];
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let plan = specialize_table(&mut table, &reachable, &reachable, &BTreeSet::new(), &opts);
+        assert!(
+            matches!(plan.decisions.get(&t_big), Some(EnumRepr::IntTag { .. })),
+            "expected large enum to specialize to IntTag"
+        );
+
+        let nc = crate::lower::NestedClone {
+            map: false,
+            native_string: false,
+            native_vec: false,
+        };
+        let helper = JsName::new(crate::lower::js::value::large_enum_clone_helper_name(
+            t_big, nc,
+        ));
+        let referenced = BTreeSet::from([helper]);
+        let lowered = crate::lower::js::value::needed_enum_clone_lowerings(
+            &table,
+            &reachable,
+            &referenced,
+            &BTreeSet::new(),
+        );
+        assert_eq!(lowered.len(), 1);
+        let printed = rcgjs_object::jsast::program_to_string(&[lowered[0].1.decl.clone()]);
+        assert!(
+            printed.contains("case 0:") && !printed.contains("\"Var0\""),
+            "clone helper must use reachable specialized IntTag, got:\n{printed}"
+        );
     }
 }
