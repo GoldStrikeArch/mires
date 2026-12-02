@@ -5,9 +5,9 @@ use std::collections::BTreeSet;
 
 use rcgjs_object::jir::interns::StrId;
 use rcgjs_object::jir::origin::CallerLocation;
-use rcgjs_object::jir::repr::{CellId, Op, OpKind, Proj, RBlockId, Root, ValueId};
+use rcgjs_object::jir::repr::{CellId, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
-    CallSemantic, Callee, CastKind, ConstTree, ItemId, StandardOperation,
+    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DropGlue, ItemId, StandardOperation,
 };
 use rcgjs_object::jir::types::{TypeId, TypeKind};
 use rcgjs_object::jsast::{self, Expr, Stmt};
@@ -189,7 +189,11 @@ impl JsCx<'_> {
                 let s = self.hold_str_val(*s, prelude)?;
                 let start = self.hold_str_val(*start, prelude)?;
                 let end = self.hold_str_val(*end, prelude)?;
-                jsast::method_call(s, "slice", vec![start, end])
+                if self.opts.is_optimized() && self.bstr_enabled() {
+                    jsast::rt_call("bstr_sub", vec![s, start, end])
+                } else {
+                    jsast::method_call(s, "slice", vec![start, end])
+                }
             }
             (StandardOperation::StrEq, [a, b])
                 if self.is_str_val(*a)? && self.is_str_val(*b)? =>
@@ -1197,7 +1201,15 @@ impl JsCx<'_> {
             return Ok(None);
         }
         let mut prelude = Vec::new();
-        if let Some(bytes) = self.const_byte_slice(n_v) {
+        if let Some(bytes) = self
+            .const_byte_slice(n_v)
+            .or_else(|| self.const_utf8_bytes_from_encoded_str(n_v))
+            .or_else(|| {
+                nbv.filter(|b| b.mode == ByteViewMode::FullSlice)
+                    .and_then(|b| b.base_str)
+                    .and_then(|s| self.const_utf8_bytes_from_encoded_str(s))
+            })
+        {
             let expr =
                 self.lower_bstr_slice_search_const(is_starts, h_v, hbv, &bytes, &mut prelude)?;
             return Ok(Some(Lowered::Value(prelude, expr)));
@@ -1233,6 +1245,17 @@ impl JsCx<'_> {
         let pat = jsast::string(pat_str.clone());
         Ok(match hbv.mode {
             ByteViewMode::FullSlice => {
+                if let Some(h_bytes) = self
+                    .const_byte_slice(h_v)
+                    .or_else(|| hbv.base_str.and_then(|s| self.const_byte_slice(s)))
+                {
+                    let matched = if is_starts {
+                        h_bytes.starts_with(bytes)
+                    } else {
+                        h_bytes.ends_with(bytes)
+                    };
+                    return Ok(Expr::Bool(matched));
+                }
                 let h = self.hold_str_val(h_v, prelude)?;
                 if nlen == 1 {
                     let code = f64::from(bytes[0]);
@@ -1687,15 +1710,18 @@ impl JsCx<'_> {
         Some((ch, *dst_v))
     }
 
-    /// Resolves a `&str` / `&mut str` value produced by constant `char::encode_utf8` (either a
-    /// direct `encode_utf8_raw` call or an inlined 1-byte ASCII `StoreThrough` + `SliceView`)
-    /// directly to its JS string literal.
-    fn const_utf8_from_encoded_str(&self, mut v: ValueId) -> Option<String> {
+    /// Resolves a `&str` / `&mut str` / `&[u8]` value produced by constant `char::encode_utf8`
+    /// (either a direct `encode_utf8_raw` call or an inlined 1-byte ASCII `StoreThrough` +
+    /// `SliceView` / raw-pointer slice construction) directly to its raw UTF-8 bytes.
+    fn const_utf8_bytes_from_encoded_str(&self, mut v: ValueId) -> Option<Vec<u8>> {
         if !self.opts.is_optimized() || self.fat_str {
             return None;
         }
-        for _ in 0..12 {
-            let def = self.def_of(v)?;
+        for _ in 0..16 {
+            let Some(def) = self.def_of(v) else {
+                v = self.resolve_single_pred_block_param(v)?;
+                continue;
+            };
             match &def.kind {
                 OpKind::Copy(src)
                 | OpKind::Move(src)
@@ -1712,49 +1738,39 @@ impl JsCx<'_> {
                     root: Root::Value(src),
                     path,
                     ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
                 } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => v = *src,
                 OpKind::Call { .. } => {
                     let (ch, _) = self.encode_utf8_const_call(def)?;
                     let mut buf = [0u8; 4];
                     let utf8 = ch.encode_utf8(&mut buf);
-                    return Some(if self.bstr_enabled() {
-                        crate::lower::bstr::byte_string(utf8)
-                    } else {
-                        utf8.to_owned()
-                    });
+                    return Some(utf8.as_bytes().to_vec());
                 }
                 OpKind::SliceView { ptr: base_ptr, len } => {
-                    // Inlined `encode_utf8_raw` for 1-byte ASCII: `dst[0] = b; sfp(dst, 1)`.
-                    if self.const_scalar_u128(*len) != Some(1) {
-                        return None;
-                    }
-                    let (bb_id, op_idx) = self.def_loc(v)?;
-                    let block = self.func.blocks.get(RBlockId(bb_id))?;
-                    let target_base = self.strip_ptr_forwards(*base_ptr);
-                    let limit = (op_idx as usize).min(block.plain_ops.len());
-                    for prior in block.plain_ops[..limit].iter().rev() {
-                        match &prior.kind {
-                            OpKind::StoreThrough {
-                                ptr: store_ptr,
-                                v: val,
-                            } => {
-                                if self.is_index_zero_of(*store_ptr, target_base) {
-                                    let byte = self.const_u8_byte(*val)?;
-                                    if byte < 128 {
-                                        return Some(String::from(char::from(byte)));
-                                    }
-                                }
-                                return None;
-                            }
-                            OpKind::Call { .. }
-                            | OpKind::Intrinsic { .. }
-                            | OpKind::Host { .. }
-                            | OpKind::Drop { .. }
-                            | OpKind::CellStore { .. } => return None,
-                            _ => {}
-                        }
-                    }
-                    return None;
+                    return self.const_utf8_byte_from_slice_store(v, *base_ptr, *len);
+                }
+                OpKind::Aggregate {
+                    ty,
+                    variant: 0,
+                    active_field: None,
+                    fields,
+                } if fields.len() == 2
+                    && matches!(
+                        value::kind(self.table, self.table.peeled(*ty)),
+                        Some(TypeKind::RawPointer { .. })
+                    ) =>
+                {
+                    return self.const_utf8_byte_from_slice_store(v, fields[0], fields[1]);
+                }
+                OpKind::Intrinsic { name, args, .. }
+                    if args.len() == 2
+                        && self.interns.str(*name) == Some("aggregate_raw_ptr") =>
+                {
+                    return self.const_utf8_byte_from_slice_store(v, args[0], args[1]);
                 }
                 _ => return None,
             }
@@ -1762,9 +1778,136 @@ impl JsCx<'_> {
         None
     }
 
+    fn single_pred_non_invoke(&self, target: RBlockId) -> Option<(RBlockId, &[ValueId])> {
+        if target == RBlockId(0) {
+            return None;
+        }
+        let mut found: Option<(RBlockId, &[ValueId])> = None;
+        for block in self.func.blocks.iter() {
+            match &block.term {
+                RTerm::Goto(t, args) => {
+                    if *t == target {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some((block.id, args.as_slice()));
+                    }
+                }
+                RTerm::Switch { cases, default, .. } => {
+                    for (_, t, args) in cases {
+                        if *t == target {
+                            if found.is_some() {
+                                return None;
+                            }
+                            found = Some((block.id, args.as_slice()));
+                        }
+                    }
+                    if default.0 == target {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some((block.id, default.1.as_slice()));
+                    }
+                }
+                RTerm::Invoke { normal, unwind, .. } => {
+                    if normal.0 == target || unwind.0 == target {
+                        return None;
+                    }
+                }
+                RTerm::Return(_) | RTerm::Unreachable | RTerm::Throw(_) => {}
+            }
+        }
+        found.filter(|(pred, _)| *pred != target)
+    }
+
+    fn resolve_single_pred_block_param(&self, v: ValueId) -> Option<ValueId> {
+        for block in self.func.blocks.iter() {
+            if let Some(idx) = block.params.iter().position(|p| *p == v) {
+                let (_, args) = self.single_pred_non_invoke(block.id)?;
+                return args.get(idx).copied();
+            }
+        }
+        None
+    }
+
+    fn const_utf8_byte_from_slice_store(
+        &self,
+        slice_val: ValueId,
+        base_ptr: ValueId,
+        len: ValueId,
+    ) -> Option<Vec<u8>> {
+        // Inlined `encode_utf8_raw` for 1-byte ASCII: `dst[0] = b; sfp(dst, 1)`.
+        if self.const_scalar_u128(len) != Some(1) {
+            return None;
+        }
+        let (bb_id, op_idx) = self.def_loc(slice_val)?;
+        let mut cur_bb = RBlockId(bb_id);
+        let mut target_base = self.strip_ptr_forwards(base_ptr);
+        let mut limit = (op_idx as usize).min(self.func.blocks.get(cur_bb)?.plain_ops.len());
+        for _ in 0..5 {
+            let block = self.func.blocks.get(cur_bb)?;
+            for prior in block.plain_ops[..limit].iter().rev() {
+                match &prior.kind {
+                    OpKind::StoreThrough {
+                        ptr: store_ptr,
+                        v: val,
+                    } => {
+                        if self.is_index_zero_of(*store_ptr, target_base) {
+                            let byte = self.const_u8_byte(*val)?;
+                            if byte < 128 {
+                                return Some(vec![byte]);
+                            }
+                        }
+                        return None;
+                    }
+                    OpKind::Intrinsic { name, .. }
+                        if self
+                            .interns
+                            .str(*name)
+                            .is_some_and(is_readonly_utf8_fold_intrinsic) => {}
+                    OpKind::Drop {
+                        glue: DropGlue::None,
+                        ..
+                    } => {}
+                    OpKind::Call { .. }
+                    | OpKind::Intrinsic { .. }
+                    | OpKind::Host { .. }
+                    | OpKind::Drop { .. }
+                    | OpKind::CellStore { .. }
+                    | OpKind::SetField { .. }
+                    | OpKind::SetDiscriminant { .. } => return None,
+                    _ => {}
+                }
+            }
+            let (pred_bb, edge_args) = self.single_pred_non_invoke(cur_bb)?;
+            if let Some(pi) = block.params.iter().position(|p| *p == target_base) {
+                target_base = self.strip_ptr_forwards(*edge_args.get(pi)?);
+            }
+            cur_bb = pred_bb;
+            limit = self.func.blocks.get(cur_bb)?.plain_ops.len();
+        }
+        None
+    }
+
+    /// Resolves a `&str` / `&mut str` value produced by constant `char::encode_utf8` (either a
+    /// direct `encode_utf8_raw` call or an inlined 1-byte ASCII `StoreThrough` + `SliceView`)
+    /// directly to its JS string literal.
+    fn const_utf8_from_encoded_str(&self, v: ValueId) -> Option<String> {
+        let bytes = self.const_utf8_bytes_from_encoded_str(v)?;
+        if self.bstr_enabled() {
+            Some(bytes.into_iter().map(char::from).collect())
+        } else {
+            String::from_utf8(bytes).ok()
+        }
+    }
+
     fn strip_ptr_forwards(&self, mut v: ValueId) -> ValueId {
-        for _ in 0..8 {
+        for _ in 0..10 {
             let Some(def) = self.def_of(v) else {
+                if let Some(src) = self.resolve_single_pred_block_param(v) {
+                    v = src;
+                    continue;
+                }
                 break;
             };
             match &def.kind {
@@ -1783,19 +1926,55 @@ impl JsCx<'_> {
                     root: Root::Value(src),
                     path,
                     ..
+                }
+                | OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    ..
                 } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => v = *src,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: src,
+                    r: off,
+                    ..
+                } if self.const_scalar_u128(*off) == Some(0) => v = *src,
                 _ => break,
             }
         }
         v
     }
 
+    fn is_zero_index_proj(&self, path: &[Proj]) -> bool {
+        match path {
+            []
+            | [Proj::Deref]
+            | [Proj::ConstantIndex {
+                offset: 0,
+                from_end: false,
+                ..
+            }]
+            | [Proj::Deref, Proj::ConstantIndex {
+                offset: 0,
+                from_end: false,
+                ..
+            }] => true,
+            [Proj::Index(idx)] | [Proj::Deref, Proj::Index(idx)] => {
+                self.const_scalar_u128(*idx) == Some(0)
+            }
+            _ => false,
+        }
+    }
+
     fn is_index_zero_of(&self, mut ptr_v: ValueId, target_base: ValueId) -> bool {
-        for _ in 0..8 {
+        for _ in 0..10 {
             if ptr_v == target_base {
                 return true;
             }
             let Some(def) = self.def_of(ptr_v) else {
+                if let Some(src) = self.resolve_single_pred_block_param(ptr_v) {
+                    ptr_v = src;
+                    continue;
+                }
                 return false;
             };
             match &def.kind {
@@ -1814,35 +1993,67 @@ impl JsCx<'_> {
                     root: Root::Value(src),
                     path,
                     ..
-                } => match path.as_slice() {
-                    []
-                    | [Proj::Deref]
-                    | [Proj::ConstantIndex {
-                        offset: 0,
-                        from_end: false,
-                        ..
-                    }]
-                    | [Proj::Deref, Proj::ConstantIndex {
-                        offset: 0,
-                        from_end: false,
-                        ..
-                    }] => ptr_v = *src,
-                    [Proj::Index(idx)] | [Proj::Deref, Proj::Index(idx)]
-                        if self.const_scalar_u128(*idx) == Some(0) =>
-                    {
-                        ptr_v = *src;
-                    }
-                    _ => return false,
-                },
-                OpKind::RawView {
+                }
+                | OpKind::RawView {
                     root: Root::Value(src),
                     path,
                     ..
-                } if path.is_empty() || matches!(path.as_slice(), [Proj::Deref]) => ptr_v = *src,
-                _ => return false,
+                } if self.is_zero_index_proj(path) => ptr_v = *src,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: src,
+                    r: off,
+                    ..
+                } if self.const_scalar_u128(*off) == Some(0) => ptr_v = *src,
+                OpKind::Intrinsic { name, args, .. }
+                    if args.len() == 2
+                        && matches!(
+                            self.interns.str(*name),
+                            Some("offset" | "arith_offset" | "slice_get_unchecked")
+                        )
+                        && self.const_scalar_u128(args[1]) == Some(0) =>
+                {
+                    ptr_v = args[0];
+                }
+                _ => break,
             }
         }
-        ptr_v == target_base
+        if ptr_v == target_base {
+            return true;
+        }
+        match (
+            self.def_of(ptr_v).map(|d| &d.kind),
+            self.def_of(target_base).map(|d| &d.kind),
+        ) {
+            (Some(OpKind::CellLoad(a)), Some(OpKind::CellLoad(b))) => a == b,
+            (
+                Some(
+                    OpKind::BorrowView {
+                        root: Root::Cell(a),
+                        path: pa,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(a),
+                        path: pa,
+                        ..
+                    },
+                ),
+                Some(
+                    OpKind::BorrowView {
+                        root: Root::Cell(b),
+                        path: pb,
+                        ..
+                    }
+                    | OpKind::RawView {
+                        root: Root::Cell(b),
+                        path: pb,
+                        ..
+                    },
+                ),
+            ) => a == b && self.is_zero_index_proj(pa) && self.is_zero_index_proj(pb),
+            _ => false,
+        }
     }
 
     fn const_u8_byte(&self, mut v: ValueId) -> Option<u8> {
@@ -1891,70 +2102,97 @@ impl JsCx<'_> {
         let OpKind::Call {
             callee,
             args,
-            semantic: CallSemantic::Standard(operation),
+            semantic,
             ..
         } = &op.kind
         else {
             return false;
         };
-        match operation {
-            StandardOperation::BstrStartsWith
-            | StandardOperation::BstrEndsWith
-            | StandardOperation::BstrContains => {
-                !self.fat_str
-                    && self.opts.is_optimized()
-                    && args.len() == 2
-                    && args[1] == needle_val
-                    && args[0] != needle_val
+        if let CallSemantic::Standard(operation) = semantic {
+            match operation {
+                StandardOperation::BstrStartsWith
+                | StandardOperation::BstrEndsWith
+                | StandardOperation::BstrContains => {
+                    return !self.fat_str
+                        && self.opts.is_optimized()
+                        && args.len() == 2
+                        && args[1] == needle_val
+                        && args[0] != needle_val;
+                }
+                StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr => {
+                    return !self.fat_str
+                        && self.opts.is_optimized()
+                        && self.bstr_enabled()
+                        && args.len() == 4
+                        && args[3] == needle_val
+                        && !args[..3].contains(&needle_val);
+                }
+                StandardOperation::StrStartsWith
+                | StandardOperation::StrEndsWith
+                | StandardOperation::StrContains
+                | StandardOperation::StrStripPrefix
+                | StandardOperation::StrStripSuffix => {
+                    if !self.bstr_enabled()
+                        || args.len() != 2
+                        || args[1] != needle_val
+                        || args[0] == needle_val
+                    {
+                        return false;
+                    }
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    let Callee::Direct { item, .. } = callee else {
+                        return false;
+                    };
+                    if self.abi.is_some_and(|abi| {
+                        abi.call_signature(*item)
+                            .is_some_and(|sig| sig.result.is_some())
+                    }) {
+                        return false;
+                    }
+                    if !self.is_str_val(args[0]).unwrap_or(false)
+                        || !self.is_str_val(args[1]).unwrap_or(false)
+                    {
+                        return false;
+                    }
+                    if matches!(
+                        operation,
+                        StandardOperation::StrStripPrefix | StandardOperation::StrStripSuffix
+                    ) && self.option_variants(res).ok().flatten().is_none()
+                    {
+                        return false;
+                    }
+                    return true;
+                }
+                _ => {}
             }
-            StandardOperation::BstrFindStr | StandardOperation::BstrRfindStr => {
-                !self.fat_str
-                    && self.opts.is_optimized()
-                    && self.bstr_enabled()
-                    && args.len() == 4
-                    && args[3] == needle_val
-                    && !args[..3].contains(&needle_val)
-            }
-            StandardOperation::StrStartsWith
-            | StandardOperation::StrEndsWith
-            | StandardOperation::StrContains
-            | StandardOperation::StrStripPrefix
-            | StandardOperation::StrStripSuffix => {
-                if !self.bstr_enabled()
-                    || args.len() != 2
-                    || args[1] != needle_val
-                    || args[0] == needle_val
-                {
-                    return false;
-                }
-                let Some(res) = op.result else {
-                    return false;
-                };
-                let Callee::Direct { item, .. } = callee else {
-                    return false;
-                };
-                if self.abi.is_some_and(|abi| {
-                    abi.call_signature(*item)
-                        .is_some_and(|sig| sig.result.is_some())
-                }) {
-                    return false;
-                }
-                if !self.is_str_val(args[0]).unwrap_or(false)
-                    || !self.is_str_val(args[1]).unwrap_or(false)
-                {
-                    return false;
-                }
-                if matches!(
-                    operation,
-                    StandardOperation::StrStripPrefix | StandardOperation::StrStripSuffix
-                ) && self.option_variants(res).ok().flatten().is_none()
-                {
-                    return false;
-                }
-                true
-            }
-            _ => false,
         }
+        if let Callee::Direct { item, .. } = callee {
+            if !self.fat_str
+                && self.opts.is_optimized()
+                && args.len() == 2
+                && args[1] == needle_val
+                && args[0] != needle_val
+                && self
+                    .ascii()
+                    .is_some_and(|a| a.is_slice_starts_with(*item) || a.is_slice_ends_with(*item))
+                && op.result.is_some_and(|res| {
+                    self.ty_of(res).ok().is_some_and(|ty| {
+                        matches!(
+                            value::kind(self.table, self.table.peeled(ty)),
+                            Some(TypeKind::Bool)
+                        )
+                    })
+                })
+                && self.byte_view(args[0]).is_some_and(|hbv| {
+                    matches!(hbv.mode, ByteViewMode::FullSlice | ByteViewMode::VarSlice)
+                })
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// True iff `root_val` (an `encode_utf8_raw` result) is ONLY consumed by folded string
@@ -1987,6 +2225,11 @@ impl JsCx<'_> {
                             ..
                         } => tracked.contains(src),
                         OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            ..
+                        }
+                        | OpKind::RawView {
                             root: Root::Value(src),
                             path,
                             ..
@@ -2185,6 +2428,129 @@ impl JsCx<'_> {
         saw_folded_call
     }
 
+    /// True iff `dst_v` traces back to an SSA-value `[u8; N]` pure constant scratch array (such as
+    /// `Repeat(0u8, 4)`) whose only live uses are constant-char `encode_utf8_raw*` calls whose
+    /// results are all folded away by string predicates.
+    fn is_dead_encode_utf8_scratch_val(&self, mut dst_v: ValueId) -> bool {
+        if !self.opts.is_optimized() || !self.bstr_enabled() || self.fat_str {
+            return false;
+        }
+        let mut arr_val = None;
+        for _ in 0..8 {
+            let Some(def) = self.def_of(dst_v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind: CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
+                    v: src,
+                    ..
+                } => dst_v = *src,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path,
+                    mutable: true,
+                } if path.is_empty() => {
+                    arr_val = Some(*src);
+                    break;
+                }
+                _ => return false,
+            }
+        }
+        let Some(arr_v) = arr_val else {
+            return false;
+        };
+        let Ok(ty) = self.ty_of(arr_v) else {
+            return false;
+        };
+        let is_byte_array = matches!(
+            value::kind(self.table, self.table.peeled(ty)),
+            Some(TypeKind::Array { element, length })
+                if *length > 0 && self.table.byte_element(*element)
+        );
+        if !is_byte_array || !self.is_pure_const_u8_array_init(arr_v) {
+            return false;
+        }
+        let mut tracked = BTreeSet::new();
+        tracked.insert(arr_v);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in self.func.blocks.iter() {
+                for op in block.all_ops() {
+                    let Some(res) = op.result else {
+                        continue;
+                    };
+                    if tracked.contains(&res) {
+                        continue;
+                    }
+                    let forwards = match &op.kind {
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind:
+                                CastKind::PointerCoercion | CastKind::PtrToPtr | CastKind::Subtype,
+                            v: src,
+                            ..
+                        } => tracked.contains(src),
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            mutable: true,
+                        } if path.is_empty() => tracked.contains(src),
+                        _ => false,
+                    };
+                    if forwards {
+                        tracked.insert(res);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let mut saw_folded_call = false;
+        for block in self.func.blocks.iter() {
+            for op in block.all_ops() {
+                let mut uses_tracked = false;
+                op.kind.for_each_use(|u| {
+                    if tracked.contains(&u) {
+                        uses_tracked = true;
+                    }
+                });
+                if !uses_tracked {
+                    continue;
+                }
+                if op.result.is_some_and(|r| tracked.contains(&r)) {
+                    continue;
+                }
+                let Some((_, call_dst)) = self.encode_utf8_const_call(op) else {
+                    return false;
+                };
+                if !tracked.contains(&call_dst) {
+                    return false;
+                }
+                if !op
+                    .result
+                    .is_some_and(|r| self.all_uses_consumed_by_folded_str_pred(r))
+                {
+                    return false;
+                }
+                saw_folded_call = true;
+            }
+            let mut term_uses_tracked = false;
+            block.term.for_each_use(|u| {
+                if tracked.contains(&u) {
+                    term_uses_tracked = true;
+                }
+            });
+            if term_uses_tracked {
+                return false;
+            }
+        }
+        saw_folded_call
+    }
+
     /// Lowers authenticated constant-char `core::char::methods::encode_utf8_raw*` / `encode_utf8`:
     /// - Elides the call completely when its result only feeds folded string predicates and its
     ///   scratch `[u8; N]` cell is otherwise dead;
@@ -2202,9 +2568,10 @@ impl JsCx<'_> {
         if op
             .result
             .is_some_and(|r| self.all_uses_consumed_by_folded_str_pred(r))
-            && self
+            && (self
                 .cell_of_encode_utf8_dst(dst_v)
                 .is_some_and(|cell| self.is_dead_encode_utf8_scratch_cell(cell))
+                || self.is_dead_encode_utf8_scratch_val(dst_v))
         {
             return Ok(Some(Lowered::value(jsast::undefined())));
         }
@@ -2696,6 +3063,25 @@ fn guarded_str_affix(is_starts: bool, s: Expr, lit: &str, pos: Option<Expr>) -> 
             jsast::method_call(s, "endsWith", args),
         )
     }
+}
+
+fn is_readonly_utf8_fold_intrinsic(name: &str) -> bool {
+    matches!(
+        name,
+        "ub_checks"
+            | "assume"
+            | "likely"
+            | "unlikely"
+            | "cold_path"
+            | "aggregate_raw_ptr"
+            | "ptr_metadata"
+            | "size_of"
+            | "align_of"
+            | "const_eval_select"
+            | "slice_get_unchecked"
+            | "offset"
+            | "arith_offset"
+    )
 }
 
 fn has_16_hex_hash(s: &str) -> bool {
@@ -3326,6 +3712,445 @@ mod tests {
         assert_eq!(
             jsast::expr_to_string(&ew),
             "s.charCodeAt(s.length - 1) === 10 && s.endsWith(\"</p>\\n\")"
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end JIR fixture for RawView encode_utf8_raw folding and StrSliceUnchecked"
+    )]
+    fn v7_track_7a_encode_utf8_raw_view_folding_and_unchecked_bstr_sub() {
+        use rcgjs_object::jir::repr::{OpKind, Proj, Root};
+        use rcgjs_object::jir::semantic::{CallSemantic, Callee, CastKind, ConstTree, StandardOperation};
+
+        let mut interns = Interns::new();
+        let u8_ty = TypeId(1);
+        let arr4_u8_ty = TypeId(2);
+        let slice_u8_ty = TypeId(3);
+        let ref_slice_u8_ty = TypeId(4);
+        let raw_arr4_ty = TypeId(5);
+        let raw_slice_u8_ty = TypeId(6);
+        let char_ty = TypeId(7);
+        let str_ty = TypeId(8);
+        let ref_str_ty = TypeId(9);
+        let bool_ty = TypeId(10);
+        let usize_ty = TypeId(11);
+        let mut_ref_str_ty = TypeId(12);
+
+        interns.types.insert(mk_desc(1, TypeKind::Integer { signed: false, bits: 8 }, 1, false));
+        interns.types.insert(mk_desc(2, TypeKind::Array { element: u8_ty, length: 4 }, 4, true));
+        let mut slice_desc = mk_desc(3, TypeKind::Slice(u8_ty), 0, false);
+        slice_desc.layout.sized = false;
+        slice_desc.layout.size = None;
+        interns.types.insert(slice_desc);
+        let mut ref_slice_desc = mk_desc(
+            4,
+            TypeKind::Reference { pointee: slice_u8_ty, mutable: true },
+            8,
+            false,
+        );
+        ref_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(ref_slice_desc);
+        interns.types.insert(mk_desc(
+            5,
+            TypeKind::RawPointer { pointee: arr4_u8_ty, mutable: true },
+            4,
+            false,
+        ));
+        let mut raw_slice_desc = mk_desc(
+            6,
+            TypeKind::RawPointer { pointee: slice_u8_ty, mutable: true },
+            8,
+            false,
+        );
+        raw_slice_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(raw_slice_desc);
+        interns.types.insert(mk_desc(7, TypeKind::Char, 4, false));
+        let mut str_desc = mk_desc(8, TypeKind::Str, 0, false);
+        str_desc.layout.sized = false;
+        str_desc.layout.size = None;
+        interns.types.insert(str_desc);
+        let mut ref_str_desc = mk_desc(
+            9,
+            TypeKind::Reference { pointee: str_ty, mutable: false },
+            8,
+            false,
+        );
+        ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(ref_str_desc);
+        let mut mut_ref_str_desc = mk_desc(
+            12,
+            TypeKind::Reference { pointee: str_ty, mutable: true },
+            8,
+            false,
+        );
+        mut_ref_str_desc.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(mut_ref_str_desc);
+        interns.types.insert(mk_desc(10, TypeKind::Bool, 1, false));
+        interns.types.insert(mk_desc(11, TypeKind::Integer { signed: false, bits: 32 }, 4, false));
+
+        let encode_sym = interns.intern_str("core$char$methods$encode_utf8_raw$h0123456789abcdef");
+        let ends_sym = interns.intern_str("core$slice$ends_with$h0123456789abcdef");
+        let sub_sym = interns.intern_str("core$str$get_unchecked$h0123456789abcdef");
+        let encode_item = mk_item(101);
+        let ends_item = mk_item(102);
+        let sub_item = mk_item(103);
+
+        // Build:
+        // v0: &str param
+        // v1 = Const(0u8), v2 = Repeat(v1, 4) [SSA scratch], v3 = RawView(Value(v2), []) -> *mut [u8; 4]
+        // v4 = Cast(PointerCoercion, v3 -> *mut [u8]), v5 = BorrowView(Value(v4), [Deref]) -> &mut/[u8]
+        // v6 = Const('\n'), v7 = encode_utf8_raw(v6, v5) -> &str
+        // v8 = RawView(Value(v7), [Deref]), v9 = Cast(PtrToPtr, v8 -> *const [u8]), v10 = BorrowView(Value(v9), [Deref]) -> &[u8]
+        // v11 = Cast(Transmute, v0 -> &[u8]) (str::as_bytes)
+        // v12 = slice::ends_with(v11, v10) -> bool
+        let mut values = Vec::new();
+        let mut push_val = |ty: TypeId| {
+            let id = ValueId(values.len() as u32);
+            values.push(ValueDef {
+                ty,
+                carrier: Carrier::Baseline,
+                origin: OriginId(0),
+            });
+            id
+        };
+        let v0 = push_val(ref_str_ty);
+        let v1 = push_val(u8_ty);
+        let v2 = push_val(arr4_u8_ty);
+        let v3 = push_val(raw_arr4_ty);
+        let v4 = push_val(raw_slice_u8_ty);
+        let v5 = push_val(ref_slice_u8_ty);
+        let v6 = push_val(char_ty);
+        let v7 = push_val(mut_ref_str_ty);
+        let v8 = push_val(raw_slice_u8_ty);
+        let v9 = push_val(raw_slice_u8_ty);
+        let v10 = push_val(ref_str_ty);
+        let v11 = push_val(bool_ty);
+
+        let func = Func {
+            item: mk_item(200),
+            sig: Signature {
+                arguments: vec![ref_str_ty],
+                result: bool_ty,
+                abi: AbiSignature::default(),
+            },
+            params: vec![v0],
+            cells: IndexVec::new(),
+            values: IndexVec::from(values),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![],
+                plain_ops: vec![
+                    mk_op(Some(v1), OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 })),
+                    mk_op(Some(v2), OpKind::Repeat { v: v1, count: 4 }),
+                    mk_op(
+                        Some(v3),
+                        OpKind::BorrowView {
+                            root: Root::Value(v2),
+                            path: vec![],
+                            mutable: true,
+                        },
+                    ),
+                    mk_op(
+                        Some(v4),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: v3,
+                            from: raw_arr4_ty,
+                            to: ref_slice_u8_ty,
+                        },
+                    ),
+                    mk_op(Some(v5), OpKind::Copy(v4)),
+                    mk_op(Some(v6), OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 4 })),
+                    mk_op(
+                        Some(v7),
+                        OpKind::Call {
+                            callee: Callee::Direct {
+                                item: encode_item,
+                                link_name: encode_sym,
+                            },
+                            function: None,
+                            args: vec![v6, v5],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                            host: None,
+                        },
+                    ),
+                    mk_op(
+                        Some(v8),
+                        OpKind::RawView {
+                            root: Root::Value(v7),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(
+                        Some(v9),
+                        OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: v8,
+                            from: raw_slice_u8_ty,
+                            to: raw_slice_u8_ty,
+                        },
+                    ),
+                    mk_op(
+                        Some(v10),
+                        OpKind::BorrowView {
+                            root: Root::Value(v9),
+                            path: vec![Proj::Deref],
+                            mutable: false,
+                        },
+                    ),
+                    mk_op(
+                        Some(v11),
+                        OpKind::Call {
+                            callee: Callee::Direct {
+                                item: ends_item,
+                                link_name: ends_sym,
+                            },
+                            function: None,
+                            args: vec![v0, v10],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::BstrEndsWith),
+                            host: None,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(v11)),
+            }]),
+        };
+
+        let lower_bstr_func = |f: &Func, items: &host::ItemIndex| -> String {
+            let body = Body {
+                item: f.item,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: f.sig.clone(),
+            };
+            let summary = ItemSummary {
+                key: SemanticKey {
+                    link_name: "test_fn".to_owned(),
+                    item: None,
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: Availability::Available,
+                deps: Vec::new(),
+                abi: None,
+                physical: None,
+                kind: ItemKind::Fn,
+                linkage: Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: ItemClass::default(),
+            };
+            let js_name = JsName::new("test_fn".to_owned());
+            let opts = Opts {
+                optimizer: OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                str_repr: crate::opts::StrRepr::Bytes,
+                ..Opts::default()
+            };
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: false,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                bigints: None,
+                byte_views: ByteViewPlan {
+                    raw_byte_derefs: false,
+                    elide_scale_scalar: true,
+                },
+                heap: None,
+                nested_clone: NestedClone::default(),
+                fat_str: false,
+            };
+            jsast::stmt_to_string(&crate::lower::lower_func(&input, f).expect("lower").decl)
+        };
+
+        let mut items = host::ItemIndex::new();
+        items.insert(encode_item, mk_entry("core$char$methods$encode_utf8_raw$h0123456789abcdef", 2, true));
+        items.insert(ends_item, mk_entry("core$slice$ends_with$h0123456789abcdef", 2, true));
+        let js = lower_bstr_func(&func, &items);
+        assert!(
+            !js.contains("encode_utf8_raw") && !js.contains("__rt.bstr_of(") && js.contains("charCodeAt("),
+            "expected encode_utf8_raw through RawView to fold to charCodeAt:\n{js}"
+        );
+
+        // Verify StrSliceUnchecked emits `__rt.bstr_sub(s, start, end)` under optimized bstr.
+        let sub_func = Func {
+            item: mk_item(201),
+            sig: Signature {
+                arguments: vec![ref_str_ty, usize_ty, usize_ty],
+                result: ref_str_ty,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0), ValueId(1), ValueId(2)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef { ty: ref_str_ty, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: usize_ty, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: usize_ty, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: ref_str_ty, carrier: Carrier::Baseline, origin: OriginId(0) },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![],
+                plain_ops: vec![mk_op(
+                    Some(ValueId(3)),
+                    OpKind::Call {
+                        callee: Callee::Direct {
+                            item: sub_item,
+                            link_name: sub_sym,
+                        },
+                        function: None,
+                        args: vec![ValueId(0), ValueId(1), ValueId(2)],
+                        track_caller: CallerLocation::None,
+                        semantic: CallSemantic::Standard(StandardOperation::StrSliceUnchecked),
+                        host: None,
+                    },
+                )],
+                term: RTerm::Return(Some(ValueId(3))),
+            }]),
+        };
+        let sub_js = lower_bstr_func(&sub_func, &items);
+        assert!(
+            sub_js.contains("__rt.bstr_sub("),
+            "StrSliceUnchecked under optimized bstr should emit __rt.bstr_sub:\n{sub_js}"
+        );
+    }
+
+    #[test]
+    fn v7_track_7a_cross_block_inlined_encode_utf8_slice_view_folds() {
+        let mut interns = Interns::new();
+        let (u8_ty, arr4_ty, slice_u8_ty, mut_slice_ty) =
+            (TypeId(1), TypeId(2), TypeId(3), TypeId(4));
+        let (mut_arr4_ty, raw_mut_slice_ty, raw_mut_u8_ty) = (TypeId(5), TypeId(6), TypeId(7));
+        let (str_ty, ref_str_ty, mut_str_ty, bool_ty, usize_ty) =
+            (TypeId(8), TypeId(9), TypeId(10), TypeId(11), TypeId(12));
+        interns.types.insert(mk_desc(1, TypeKind::Integer { signed: false, bits: 8 }, 1, false));
+        interns.types.insert(mk_desc(2, TypeKind::Array { element: u8_ty, length: 4 }, 4, true));
+        let mut sd = mk_desc(3, TypeKind::Slice(u8_ty), 0, false);
+        sd.layout.sized = false;
+        sd.layout.size = None;
+        interns.types.insert(sd);
+        let mut msd = mk_desc(4, TypeKind::Reference { pointee: slice_u8_ty, mutable: true }, 8, false);
+        msd.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(msd);
+        let mut mad = mk_desc(5, TypeKind::Reference { pointee: arr4_ty, mutable: true }, 4, false);
+        mad.js.pointer_form = Some(PointerForm::Thin);
+        interns.types.insert(mad);
+        let mut rmsd = mk_desc(6, TypeKind::RawPointer { pointee: slice_u8_ty, mutable: true }, 8, false);
+        rmsd.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(rmsd);
+        let mut rmud = mk_desc(7, TypeKind::RawPointer { pointee: u8_ty, mutable: true }, 4, false);
+        rmud.js.pointer_form = Some(PointerForm::Slot);
+        interns.types.insert(rmud);
+        let mut strd = mk_desc(8, TypeKind::Str, 0, false);
+        strd.layout.sized = false;
+        strd.layout.size = None;
+        interns.types.insert(strd);
+        let mut rsd = mk_desc(9, TypeKind::Reference { pointee: str_ty, mutable: false }, 8, false);
+        rsd.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(rsd);
+        let mut mutsd = mk_desc(10, TypeKind::Reference { pointee: str_ty, mutable: true }, 8, false);
+        mutsd.js.pointer_form = Some(PointerForm::FatSlice);
+        interns.types.insert(mutsd);
+        interns.types.insert(mk_desc(11, TypeKind::Bool, 1, false));
+        interns.types.insert(mk_desc(12, TypeKind::Integer { signed: false, bits: 32 }, 4, false));
+
+        let ends_item = mk_item(31);
+        let ends_sym = interns.intern_str("core$str$ends_with_bstr$h0123456789abcdef");
+        let assume_sym = interns.intern_str("assume");
+        let v = |ty| ValueDef { ty, carrier: Carrier::Baseline, origin: OriginId(0) };
+        let func = Func {
+            item: mk_item(300),
+            sig: Signature { arguments: vec![ref_str_ty], result: bool_ty, abi: AbiSignature::default() },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                v(ref_str_ty), v(u8_ty), v(arr4_ty), v(mut_arr4_ty), v(mut_slice_ty),
+                v(raw_mut_slice_ty), v(raw_mut_u8_ty), v(u8_ty), v(bool_ty),
+                v(raw_mut_slice_ty), v(raw_mut_u8_ty), v(usize_ty), v(raw_mut_slice_ty),
+                v(mut_str_ty), v(ref_str_ty), v(ref_str_ty), v(bool_ty),
+            ]),
+            blocks: IndexVec::from(vec![
+                RBlock {
+                    id: RBlockId(0),
+                    params: vec![ValueId(0)],
+                    plain_ops: vec![
+                        mk_op(Some(ValueId(1)), OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 })),
+                        mk_op(Some(ValueId(2)), OpKind::Repeat { v: ValueId(1), count: 4 }),
+                        mk_op(Some(ValueId(3)), OpKind::BorrowView { root: Root::Value(ValueId(2)), path: vec![], mutable: true }),
+                        mk_op(Some(ValueId(4)), OpKind::Cast { kind: CastKind::PointerCoercion, v: ValueId(3), from: mut_arr4_ty, to: mut_slice_ty }),
+                        mk_op(Some(ValueId(5)), OpKind::RawView { root: Root::Value(ValueId(4)), path: vec![Proj::Deref], mutable: true }),
+                        mk_op(Some(ValueId(6)), OpKind::Cast { kind: CastKind::PtrToPtr, v: ValueId(5), from: raw_mut_slice_ty, to: raw_mut_u8_ty }),
+                        mk_op(Some(ValueId(7)), OpKind::Const(ConstTree::Scalar { bits: 10, bytes: 1 })),
+                        mk_op(None, OpKind::StoreThrough { ptr: ValueId(6), v: ValueId(7) }),
+                    ],
+                    term: RTerm::Goto(RBlockId(1), vec![]),
+                },
+                RBlock {
+                    id: RBlockId(1),
+                    params: vec![],
+                    plain_ops: vec![
+                        mk_op(Some(ValueId(8)), OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 })),
+                        mk_op(None, OpKind::Intrinsic { name: assume_sym, types: vec![], args: vec![ValueId(8)], fallback: None, track_caller: CallerLocation::None }),
+                        mk_op(None, OpKind::Drop { root: Root::Value(ValueId(8)), path: vec![], glue: DropGlue::None }),
+                        mk_op(Some(ValueId(9)), OpKind::RawView { root: Root::Value(ValueId(4)), path: vec![Proj::Deref], mutable: true }),
+                        mk_op(Some(ValueId(10)), OpKind::Cast { kind: CastKind::PtrToPtr, v: ValueId(9), from: raw_mut_slice_ty, to: raw_mut_u8_ty }),
+                        mk_op(Some(ValueId(11)), OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 })),
+                        mk_op(Some(ValueId(12)), OpKind::SliceView { ptr: ValueId(10), len: ValueId(11) }),
+                        mk_op(Some(ValueId(13)), OpKind::Cast { kind: CastKind::Transmute, v: ValueId(12), from: raw_mut_slice_ty, to: mut_str_ty }),
+                        mk_op(Some(ValueId(14)), OpKind::BorrowView { root: Root::Value(ValueId(13)), path: vec![Proj::Deref], mutable: false }),
+                    ],
+                    term: RTerm::Goto(RBlockId(2), vec![ValueId(14)]),
+                },
+                RBlock {
+                    id: RBlockId(2),
+                    params: vec![ValueId(15)],
+                    plain_ops: vec![mk_op(
+                        Some(ValueId(16)),
+                        OpKind::Call {
+                            callee: Callee::Direct { item: ends_item, link_name: ends_sym },
+                            function: None,
+                            args: vec![ValueId(0), ValueId(15)],
+                            track_caller: CallerLocation::None,
+                            semantic: CallSemantic::Standard(StandardOperation::BstrEndsWith),
+                            host: None,
+                        },
+                    )],
+                    term: RTerm::Return(Some(ValueId(16))),
+                },
+            ]),
+        };
+        let js = lower_test_func(&interns, &func, &host::ItemIndex::new());
+        assert!(
+            !js.contains(".endsWith(") && !js.contains("__rt.sfp(") && js.contains("charCodeAt("),
+            "expected cross-block inlined encode_utf8 + single-pred block param to fold to charCodeAt:\n{js}"
         );
     }
 }

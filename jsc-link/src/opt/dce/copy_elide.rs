@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::jir::repr::{
-    Carrier, CellId, Dominators, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId,
+    Carrier, CellId, Dominators, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId,
 };
 use crate::jir::semantic::{CallSemantic, Callee, CastKind, DropGlue, TypeId, UnaryOp};
 use crate::jir::types::{NominalForm, PinnedBoundary, TypeKind};
@@ -117,30 +117,157 @@ fn is_fresh_owned_call_kind(kind: &OpKind, res_ty: TypeId, table: &TypeTable) ->
         && is_fresh_owned_call_result_ty(table, res_ty)
 }
 
-/// Rewrites redundant same-block chained `OpKind::Copy(v1)` into `OpKind::Move(v1)`, and forwards
-/// read-only / copy-only `Copy(src)` uses (both same-block and dominated cross-block when `src` is
-/// provably unmodified and unmoved between the `Copy` and every use).
+/// Computes reverse postorder of CFG blocks reachable from entry block `0`.
+fn reachable_rpo(succs: &[Vec<usize>]) -> Vec<usize> {
+    if succs.is_empty() {
+        return Vec::new();
+    }
+    let mut visited = vec![false; succs.len()];
+    let mut postorder = Vec::with_capacity(succs.len());
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+    visited[0] = true;
+    while let Some((b, next_i)) = stack.last_mut() {
+        let cur = *b;
+        if *next_i < succs[cur].len() {
+            let s = succs[cur][*next_i];
+            *next_i += 1;
+            if s < succs.len() && !visited[s] {
+                visited[s] = true;
+                stack.push((s, 0));
+            }
+        } else {
+            postorder.push(cur);
+            stack.pop();
+        }
+    }
+    postorder.reverse();
+    postorder
+}
+
+/// Computes which values are ONLY observed by `Discriminant` and disjoint `Field` ops (never
+/// duplicated on any cloning `(variant, field)` pair and never used in terminators/Invoke ops),
+/// allowing disjoint cloning fields of a fresh-owned aggregate to stay fresh-owned.
+fn compute_disjoint_field_ok(func: &Func, table: &TypeTable, total_uses: &[usize]) -> Vec<bool> {
+    let n_values = func.values.len();
+    let mut plain_use_count = vec![0usize; n_values];
+    let mut field_only_ok = vec![true; n_values];
+    let mut seen_cloning_fields: Vec<Vec<(Option<u32>, u32)>> = vec![Vec::new(); n_values];
+    for block in &func.blocks {
+        for op in &block.plain_ops {
+            let mut handled = false;
+            match &op.kind {
+                OpKind::Discriminant(base) => {
+                    let bi = base.0 as usize;
+                    if bi < n_values {
+                        plain_use_count[bi] += 1;
+                    }
+                    handled = true;
+                }
+                OpKind::Field {
+                    base,
+                    variant,
+                    field,
+                } => {
+                    let bi = base.0 as usize;
+                    if bi < n_values {
+                        plain_use_count[bi] += 1;
+                        let needs_clone = op
+                            .result
+                            .is_some_and(|r| table.needs_clone(func.values[r].ty));
+                        if needs_clone {
+                            let key = (*variant, *field);
+                            if seen_cloning_fields[bi].contains(&key) {
+                                field_only_ok[bi] = false;
+                            } else {
+                                seen_cloning_fields[bi].push(key);
+                            }
+                        }
+                    }
+                    handled = true;
+                }
+                _ => {}
+            }
+            if !handled {
+                op.kind.for_each_use(|v| {
+                    let vi = v.0 as usize;
+                    if vi < n_values {
+                        field_only_ok[vi] = false;
+                    }
+                });
+            }
+        }
+    }
+    (0..n_values)
+        .map(|i| {
+            if !field_only_ok[i] || plain_use_count[i] == 0 || plain_use_count[i] != total_uses[i] {
+                return false;
+            }
+            let ty = func.values[ValueId(i as u32)].ty;
+            let peeled = table.peeled(ty);
+            !table.crosses_transparent_union(ty)
+                && !matches!(
+                    table.get(peeled).map(|d| &d.kind),
+                    Some(TypeKind::Adt {
+                        form: NominalForm::Union,
+                        ..
+                    })
+                )
+        })
+        .collect()
+}
+
+/// Rewrites redundant single-use same-block `OpKind::Copy(v1)` into `OpKind::Move(v1)` when `v1`
+/// is a provably fresh, uniquely-owned value (including disjoint field projections and fresh-owned
+/// merge phis), and forwards read-only / copy-only `Copy(src)` uses (both same-block and dominated
+/// cross-block when `src` is provably unmodified and unmoved between the `Copy` and every use).
 pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool {
     let n_values = func.values.len();
     let n_blocks = func.blocks.len();
     let mut total_uses = vec![0usize; n_values];
     let mut pred_count = vec![0usize; n_blocks];
+    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(n_blocks);
     for block in &func.blocks {
         block.for_each_use(|v| {
             if let Some(slot) = total_uses.get_mut(v.0 as usize) {
                 *slot += 1;
             }
         });
+        let mut block_succs = Vec::new();
         for succ in block.term.successors() {
-            if let Some(slot) = pred_count.get_mut(succ.0 as usize) {
+            let si = succ.0 as usize;
+            if let Some(slot) = pred_count.get_mut(si) {
                 *slot += 1;
+            }
+            if si < n_blocks {
+                block_succs.push(si);
+            }
+        }
+        succs.push(block_succs);
+    }
+
+    let rpo = reachable_rpo(&succs);
+
+    // Precompute incoming `(pred_block_idx, edge_args)` for reachable blocks so fresh-owned values
+    // can propagate across non-loop block-parameter merges.
+    let mut incoming_edges: Vec<Vec<(usize, Vec<ValueId>)>> = vec![Vec::new(); n_blocks];
+    for &b_idx in &rpo {
+        let block = &func.blocks[RBlockId(b_idx as u32)];
+        for (target, args) in block.term.edges() {
+            let ti = target.0 as usize;
+            if ti < n_blocks && !args.is_empty() {
+                incoming_edges[ti].push((b_idx, args.to_vec()));
             }
         }
     }
 
+    let disjoint_field_ok = compute_disjoint_field_ok(func, table, &total_uses);
+
     let mut changed = false;
     let mut fresh_owned = vec![false; n_values];
-    let mut def_in_block: Vec<Option<usize>> = vec![None; n_values];
+    // For every `fresh_owned[v]`, `origin_block[v] = Some(b_orig)` records the CFG block where `v`
+    // is uniquely fresh-owned (same-block consumption).
+    let mut origin_block: Vec<Option<usize>> = vec![None; n_values];
+
     // Seed `RTerm::Invoke { op: Call(..), normal: (n_blk, _) }` results into `n_blk` when `n_blk`
     // is a private non-entry continuation (`pred_count == 1`), so a single-use `Copy(call_res)` in
     // the immediate normal continuation behaves identically to a same-block `Call`.
@@ -158,7 +285,7 @@ pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool
                     if res_def.carrier == Carrier::Baseline
                         && is_fresh_owned_call_kind(&op.kind, res_def.ty, table)
                     {
-                        def_in_block[res.0 as usize] = Some(nb);
+                        origin_block[res.0 as usize] = Some(nb);
                         fresh_owned[res.0 as usize] = true;
                     }
                 }
@@ -166,13 +293,50 @@ pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool
         }
     }
 
-    for (b_idx, block) in func.blocks.iter_mut().enumerate() {
+    let is_unique_fresh_in_block = |v: ValueId,
+                                    b_use: usize,
+                                    total_uses: &[usize],
+                                    fresh_owned: &[bool],
+                                    origin_block: &[Option<usize>]|
+     -> bool {
+        let vi = v.0 as usize;
+        total_uses.get(vi).copied() == Some(1)
+            && fresh_owned.get(vi).copied().unwrap_or(false)
+            && origin_block.get(vi).copied().flatten() == Some(b_use)
+    };
+
+    for &b_idx in &rpo {
+        if b_idx > 0 && !incoming_edges[b_idx].is_empty() {
+            let params: Vec<ValueId> = func.blocks[RBlockId(b_idx as u32)].params.clone();
+            for (pos, param) in params.into_iter().enumerate() {
+                if func.values[param].carrier != Carrier::Baseline {
+                    continue;
+                }
+                let all_incoming_fresh = incoming_edges[b_idx].iter().all(|(pred_idx, args)| {
+                    let Some(&arg) = args.get(pos) else {
+                        return false;
+                    };
+                    arg != param
+                        && is_unique_fresh_in_block(
+                            arg,
+                            *pred_idx,
+                            &total_uses,
+                            &fresh_owned,
+                            &origin_block,
+                        )
+                });
+                if all_incoming_fresh {
+                    fresh_owned[param.0 as usize] = true;
+                    origin_block[param.0 as usize] = Some(b_idx);
+                }
+            }
+        }
+        let block = &mut func.blocks[RBlockId(b_idx as u32)];
         for op in &mut block.plain_ops {
             let Some(res) = op.result else {
                 continue;
             };
             let res_def = func.values[res];
-            def_in_block[res.0 as usize] = Some(b_idx);
             if res_def.carrier != Carrier::Baseline {
                 continue;
             }
@@ -183,22 +347,31 @@ pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool
                     let can_elide = table.needs_clone(res_def.ty)
                         && v1_def.ty == res_def.ty
                         && v1_def.carrier == Carrier::Baseline
-                        && total_uses.get(v1_val.0 as usize).copied() == Some(1)
-                        && def_in_block.get(v1_val.0 as usize).copied().flatten() == Some(b_idx)
-                        && fresh_owned.get(v1_val.0 as usize).copied().unwrap_or(false);
+                        && is_unique_fresh_in_block(
+                            v1_val,
+                            b_idx,
+                            &total_uses,
+                            &fresh_owned,
+                            &origin_block,
+                        );
                     if can_elide {
                         op.kind = OpKind::Move(v1_val);
                         changed = true;
                     }
                     // Either as a fresh `Copy` or a `Move` of an unaliased fresh value, `res` is fresh.
                     fresh_owned[res.0 as usize] = true;
+                    origin_block[res.0 as usize] = Some(b_idx);
                 }
                 OpKind::Move(v1) => {
-                    if total_uses.get(v1.0 as usize).copied() == Some(1)
-                        && def_in_block.get(v1.0 as usize).copied().flatten() == Some(b_idx)
-                        && fresh_owned.get(v1.0 as usize).copied().unwrap_or(false)
-                    {
+                    if is_unique_fresh_in_block(
+                        *v1,
+                        b_idx,
+                        &total_uses,
+                        &fresh_owned,
+                        &origin_block,
+                    ) {
                         fresh_owned[res.0 as usize] = true;
+                        origin_block[res.0 as usize] = Some(b_idx);
                     }
                 }
                 OpKind::Cast {
@@ -206,17 +379,32 @@ pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool
                     v: v1,
                     ..
                 } => {
-                    if total_uses.get(v1.0 as usize).copied() == Some(1)
-                        && def_in_block.get(v1.0 as usize).copied().flatten() == Some(b_idx)
-                        && fresh_owned.get(v1.0 as usize).copied().unwrap_or(false)
+                    if is_unique_fresh_in_block(
+                        *v1,
+                        b_idx,
+                        &total_uses,
+                        &fresh_owned,
+                        &origin_block,
+                    ) {
+                        fresh_owned[res.0 as usize] = true;
+                        origin_block[res.0 as usize] = Some(b_idx);
+                    }
+                }
+                OpKind::Field { base, .. } => {
+                    let bi = base.0 as usize;
+                    if disjoint_field_ok.get(bi).copied().unwrap_or(false)
+                        && fresh_owned.get(bi).copied().unwrap_or(false)
+                        && origin_block.get(bi).copied().flatten() == Some(b_idx)
                     {
                         fresh_owned[res.0 as usize] = true;
+                        origin_block[res.0 as usize] = Some(b_idx);
                     }
                 }
                 OpKind::Repeat { v: elem, .. } => {
                     let elem_ty = func.values[*elem].ty;
                     if !table.needs_clone(elem_ty) || table.is_zst(elem_ty) {
                         fresh_owned[res.0 as usize] = true;
+                        origin_block[res.0 as usize] = Some(b_idx);
                     }
                 }
                 OpKind::Aggregate {
@@ -230,25 +418,41 @@ pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool
                             return true;
                         }
                         func.values[*f].carrier == Carrier::Baseline
-                            && total_uses.get(f.0 as usize).copied() == Some(1)
-                            && def_in_block.get(f.0 as usize).copied().flatten() == Some(b_idx)
-                            && fresh_owned.get(f.0 as usize).copied().unwrap_or(false)
+                            && is_unique_fresh_in_block(
+                                *f,
+                                b_idx,
+                                &total_uses,
+                                &fresh_owned,
+                                &origin_block,
+                            )
                     });
                     if all_fields_fresh {
                         fresh_owned[res.0 as usize] = true;
+                        origin_block[res.0 as usize] = Some(b_idx);
                     }
                 }
                 OpKind::Call { .. } if is_fresh_owned_call_kind(&op.kind, res_def.ty, table) => {
                     fresh_owned[res.0 as usize] = true;
+                    origin_block[res.0 as usize] = Some(b_idx);
                 }
                 _ => {}
             }
         }
     }
 
-    // Second pass: read-only & copy-forwarding non-mutated `Copy(src)` forwarding (same-block and
-    // dominated cross-block).
-    //
+    if forward_readonly_copies(func, table, &mut total_uses) {
+        changed = true;
+    }
+    changed
+}
+
+/// Second pass of [`elide_redundant_copies`]: read-only & copy-forwarding non-mutated `Copy(src)`
+/// forwarding (same-block and dominated cross-block).
+fn forward_readonly_copies(func: &mut Func, table: &TypeTable, total_uses: &mut [usize]) -> bool {
+    let n_values = func.values.len();
+    let n_blocks = func.blocks.len();
+    let mut changed = false;
+
     // Collect exact plain-op use locations per value; any use in a terminator or `Invoke::op` is
     // excluded from `plain_uses` so `plain_uses[v].len() < total_uses[v]` immediately disqualifies
     // `v`. Because Pass 2 only mutates `op.kind` in place, `(RBlockId, usize)` coordinates stay
@@ -297,7 +501,7 @@ pub(super) fn elide_redundant_copies(func: &mut Func, table: &TypeTable) -> bool
                 def_idx,
                 res,
                 src,
-                &total_uses,
+                total_uses,
                 &plain_uses,
                 &mut lazy_cfg,
             ) else {
@@ -804,12 +1008,16 @@ enum PtrProv {
         src_ref: ValueId,
         src_ty: TypeId,
         pointee: TypeId,
+        /// Number of `Proj::Field { field: 0, .. }` steps taken by the originating `RawView`
+        /// (0 when seeded from `Cast` or `RawView([Proj::Deref])`).
+        peel_depth: u8,
     },
     Wrapped {
         root_raw: ValueId,
         src_ref: ValueId,
         src_ty: TypeId,
         pointee: TypeId,
+        peel_depth: u8,
     },
 }
 
@@ -871,17 +1079,29 @@ fn is_single_field_wrapper(table: &TypeTable, ty: TypeId) -> bool {
     }
 }
 
+fn is_deref_zero_field_path(path: &[Proj]) -> bool {
+    matches!(path.first(), Some(Proj::Deref))
+        && path[1..]
+            .iter()
+            .all(|p| matches!(p, Proj::Field { field: 0, .. }))
+}
+
 fn has_ptr_roundtrip_cast(func: &Func) -> bool {
     func.blocks.iter().any(|block| {
         block.all_ops().any(|op| {
             op.result.is_some()
-                && matches!(
-                    op.kind,
+                && match &op.kind {
                     OpKind::Cast {
-                        kind: CastKind::Transmute | CastKind::PtrToPtr,
+                        kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
                         ..
-                    }
-                )
+                    } => true,
+                    OpKind::RawView {
+                        root: Root::Value(_),
+                        path,
+                        ..
+                    } => is_deref_zero_field_path(path),
+                    _ => false,
+                }
         })
     })
 }
@@ -927,7 +1147,7 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
             }
             match &op.kind {
                 OpKind::Cast {
-                    kind: CastKind::Transmute | CastKind::PtrToPtr,
+                    kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
                     v: src,
                     from,
                     to,
@@ -940,7 +1160,7 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
                     {
                         continue;
                     }
-                    let (Some((from_pt, _, false)), Some((to_pt, _, true))) =
+                    let (Some((from_pt, _, from_raw)), Some((to_pt, _, to_raw))) =
                         (table.ptr_info(*from), table.ptr_info(*to))
                     else {
                         continue;
@@ -950,11 +1170,60 @@ fn seed_roundtrip_lattice(func: &Func, table: &TypeTable, doms: &Dominators) -> 
                     {
                         continue;
                     }
+                    if from_raw && to_raw {
+                        state[res.0 as usize] = RoundtripLat::Top;
+                        continue;
+                    }
+                    if from_raw || !to_raw {
+                        continue;
+                    }
                     state[res.0 as usize] = RoundtripLat::Known(PtrProv::RawOf {
                         root_raw: res,
                         src_ref: *src,
                         src_ty: *from,
                         pointee: peeled_pt,
+                        peel_depth: 0,
+                    });
+                    seeded = true;
+                }
+                OpKind::RawView {
+                    root: Root::Value(src),
+                    path,
+                    mutable,
+                } if is_deref_zero_field_path(path) => {
+                    let src_def = func.values[*src];
+                    if src_def.carrier != Carrier::Baseline || moved.contains(src) {
+                        continue;
+                    }
+                    let (Some((from_pt, src_mut, false)), Some((to_pt, _, true))) =
+                        (table.ptr_info(src_def.ty), table.ptr_info(res_def.ty))
+                    else {
+                        continue;
+                    };
+                    if *mutable && !src_mut {
+                        continue;
+                    }
+                    let peeled_pt = table.peeled(from_pt);
+                    if peeled_pt != table.peeled(to_pt) || !is_thin_indirect_pointee(table, from_pt)
+                    {
+                        continue;
+                    }
+                    let Ok(peel_depth) = u8::try_from(path.len().saturating_sub(1)) else {
+                        continue;
+                    };
+                    if peel_depth > 8
+                        || transparent_peel_path_steps(table, from_pt, peel_depth)
+                            .as_deref()
+                            != Some(path.as_slice())
+                    {
+                        continue;
+                    }
+                    state[res.0 as usize] = RoundtripLat::Known(PtrProv::RawOf {
+                        root_raw: res,
+                        src_ref: *src,
+                        src_ty: src_def.ty,
+                        pointee: peeled_pt,
+                        peel_depth,
                     });
                     seeded = true;
                 }
@@ -1042,6 +1311,29 @@ fn solve_roundtrip_fixpoint(
                 }
                 let next = match &op.kind {
                     OpKind::Copy(u) | OpKind::Move(u) => state[u.0 as usize],
+                    OpKind::Cast {
+                        kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
+                        v: u,
+                        from,
+                        to,
+                    } if matches!(
+                        (table.ptr_info(*from), table.ptr_info(*to)),
+                        (Some((fp, _, true)), Some((tp, _, true)))
+                            if table.peeled(fp) == table.peeled(tp)
+                    ) =>
+                    {
+                        match state[u.0 as usize] {
+                            RoundtripLat::Top => RoundtripLat::Top,
+                            RoundtripLat::Known(p @ PtrProv::RawOf { pointee, .. })
+                                if table.ptr_info(*to).is_some_and(|(tp, _, is_raw)| {
+                                    is_raw && table.peeled(tp) == pointee
+                                }) =>
+                            {
+                                RoundtripLat::Known(p)
+                            }
+                            _ => RoundtripLat::Bottom,
+                        }
+                    }
                     OpKind::Aggregate {
                         ty,
                         variant: 0,
@@ -1055,11 +1347,13 @@ fn solve_roundtrip_fixpoint(
                                 src_ref,
                                 src_ty,
                                 pointee,
+                                peel_depth,
                             }) => RoundtripLat::Known(PtrProv::Wrapped {
                                 root_raw,
                                 src_ref,
                                 src_ty,
                                 pointee,
+                                peel_depth,
                             }),
                             _ => RoundtripLat::Bottom,
                         }
@@ -1079,6 +1373,7 @@ fn solve_roundtrip_fixpoint(
                                 src_ref,
                                 src_ty,
                                 pointee,
+                                peel_depth,
                             }) if table.ptr_info(func.values[res].ty).is_some_and(
                                 |(pt, _, is_raw)| is_raw && table.peeled(pt) == pointee,
                             ) =>
@@ -1088,6 +1383,7 @@ fn solve_roundtrip_fixpoint(
                                     src_ref,
                                     src_ty,
                                     pointee,
+                                    peel_depth,
                                 })
                             }
                             _ => RoundtripLat::Bottom,
@@ -1113,6 +1409,68 @@ fn solve_roundtrip_fixpoint(
             RoundtripLat::Top | RoundtripLat::Bottom => None,
         })
         .collect()
+}
+
+/// Reconstructs `[Proj::Deref, Proj::Field { field: 0, .. }, ...]` with exact `steps` field
+/// projections along `js.transparent` from `from_pt`, matching the originating `RawView` path
+/// depth so both the JIR interpreter and JS lowering preserve exact wrapper structure.
+fn transparent_peel_path_steps(
+    table: &TypeTable,
+    from_pt: TypeId,
+    steps: u8,
+) -> Option<Vec<Proj>> {
+    let mut path = Vec::with_capacity(usize::from(steps) + 1);
+    path.push(Proj::Deref);
+    let mut cur = from_pt;
+    for _ in 0..steps {
+        let tf = table.get(cur)?.js.transparent?;
+        if tf.field != 0 {
+            return None;
+        }
+        path.push(Proj::Field {
+            field: tf.field,
+            ty: tf.ty,
+        });
+        cur = tf.ty;
+    }
+    Some(path)
+}
+
+/// Rewrites a `raw -> ref` consumer (`Cast` or `BorrowView([Deref])`) back to a direct operation
+/// on `src_ref`, preserving exact `peel_depth` field steps when seeded from a `RawView`.
+fn rewrite_raw_to_ref_consumer(
+    table: &TypeTable,
+    src_ref: ValueId,
+    src_ty: TypeId,
+    pointee: TypeId,
+    peel_depth: u8,
+    res_ty: TypeId,
+) -> Option<OpKind> {
+    let (to_pt, to_mut, false) = table.ptr_info(res_ty)? else {
+        return None;
+    };
+    if table.peeled(to_pt) != pointee {
+        return None;
+    }
+    if peel_depth == 0 {
+        return Some(if src_ty == res_ty {
+            OpKind::Copy(src_ref)
+        } else {
+            OpKind::Cast {
+                kind: CastKind::Subtype,
+                v: src_ref,
+                from: src_ty,
+                to: res_ty,
+            }
+        });
+    }
+    let from_pt = table.pointee(src_ty)?;
+    let path = transparent_peel_path_steps(table, from_pt, peel_depth)?;
+    Some(OpKind::BorrowView {
+        root: Root::Value(src_ref),
+        path,
+        mutable: to_mut,
+    })
 }
 
 /// Verifies each `root_raw` family is completely non-escaping and never written/observed as a raw
@@ -1165,44 +1523,78 @@ fn collect_untainted_consumers(
                             && matches!(res_prov, Some(PtrProv::RawOf { root_raw, .. }) if root_raw == root)
                     }
                     OpKind::Cast {
-                        kind: CastKind::Transmute | CastKind::PtrToPtr,
+                        kind: CastKind::Transmute | CastKind::PtrToPtr | CastKind::PointerCoercion,
                         v: u,
                         to,
                         ..
-                    } if *u == used => match (used_prov, op.result) {
+                    } if *u == used => {
+                        if res_prov == Some(used_prov) {
+                            true
+                        } else {
+                            match (used_prov, op.result) {
+                                (
+                                    PtrProv::RawOf {
+                                        src_ref,
+                                        src_ty,
+                                        pointee,
+                                        peel_depth,
+                                        ..
+                                    },
+                                    Some(res),
+                                ) if func.values[res].carrier == Carrier::Baseline
+                                    && dominates_op(src_ref, block.id, op_idx) =>
+                                {
+                                    if let Some(new_kind) = rewrite_raw_to_ref_consumer(
+                                        table, src_ref, src_ty, pointee, peel_depth, *to,
+                                    ) {
+                                        consumers.push((b_id, op_idx, root, new_kind));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
+                                _ => false,
+                            }
+                        }
+                    }
+                    OpKind::BorrowView {
+                        root: Root::Value(u),
+                        path,
+                        ..
+                    } if *u == used && matches!(path.as_slice(), [Proj::Deref]) => {
+                        match (used_prov, op.result) {
+                            (
+                                PtrProv::RawOf {
+                                    src_ref,
+                                    src_ty,
+                                    pointee,
+                                    peel_depth,
+                                    ..
+                                },
+                                Some(res),
+                            ) if func.values[res].carrier == Carrier::Baseline
+                                && dominates_op(src_ref, block.id, op_idx) =>
+                            {
+                                let res_ty = func.values[res].ty;
+                                if let Some(new_kind) = rewrite_raw_to_ref_consumer(
+                                    table, src_ref, src_ty, pointee, peel_depth, res_ty,
+                                ) {
+                                    consumers.push((b_id, op_idx, root, new_kind));
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            _ => false,
+                        }
+                    }
+                    OpKind::Deref(u) if *u == used => match (used_prov, op.result) {
                         (
                             PtrProv::RawOf {
                                 src_ref,
                                 src_ty,
-                                pointee,
+                                peel_depth: 0,
                                 ..
-                            },
-                            Some(res),
-                        ) if func.values[res].carrier == Carrier::Baseline
-                            && table.ptr_info(*to).is_some_and(|(to_pt, _, is_raw)| {
-                                !is_raw && table.peeled(to_pt) == pointee
-                            })
-                            && dominates_op(src_ref, block.id, op_idx) =>
-                        {
-                            let new_kind = if src_ty == *to {
-                                OpKind::Copy(src_ref)
-                            } else {
-                                OpKind::Cast {
-                                    kind: CastKind::Subtype,
-                                    v: src_ref,
-                                    from: src_ty,
-                                    to: *to,
-                                }
-                            };
-                            consumers.push((b_id, op_idx, root, new_kind));
-                            true
-                        }
-                        _ => false,
-                    },
-                    OpKind::Deref(u) if *u == used => match (used_prov, op.result) {
-                        (
-                            PtrProv::RawOf {
-                                src_ref, src_ty, ..
                             },
                             Some(res),
                         ) if func.values[res].carrier == Carrier::Baseline
@@ -1214,6 +1606,31 @@ fn collect_untainted_consumers(
                         }
                         _ => false,
                     },
+                    OpKind::StoreThrough { ptr, v } if *ptr == used && *v != used => {
+                        match used_prov {
+                            PtrProv::RawOf {
+                                src_ref,
+                                src_ty,
+                                peel_depth: 0,
+                                ..
+                            } if table.ptr_info(src_ty).is_some_and(|(pt, is_mut, is_raw)| {
+                                !is_raw && is_mut && pt == func.values[*v].ty
+                            }) && dominates_op(src_ref, block.id, op_idx) =>
+                            {
+                                consumers.push((
+                                    b_id,
+                                    op_idx,
+                                    root,
+                                    OpKind::StoreThrough {
+                                        ptr: src_ref,
+                                        v: *v,
+                                    },
+                                ));
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
                     _ => false,
                 };
                 if !safe_use {
@@ -1281,4 +1698,273 @@ pub(super) fn elide_ref_raw_roundtrips(
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{elide_redundant_copies, elide_ref_raw_roundtrips, CfgCache};
+    use crate::jir::interns::StrId;
+    use crate::jir::origin::OriginId;
+    use crate::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlock, RBlockId, RTerm, Root, ValueDef, ValueId};
+    use crate::jir::semantic::{AbiSignature, CastKind, DefinitionId, ItemId, Signature};
+    use crate::jir::types::{
+        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, NominalForm,
+        TransparentField, TypeDescriptor, TypeId, TypeKind, TypeMeta, VariantDescriptor,
+    };
+    use crate::jir::TypeTable;
+    use rcgjs_object::index_vec::IndexVec;
+
+    fn mk_desc(id: TypeId, kind: TypeKind, size: u64, needs_clone: bool) -> TypeDescriptor {
+        let int = match kind {
+            TypeKind::Integer { signed, bits } => Some(IntFacts {
+                signed,
+                bits,
+                repr: if bits > 32 { IntRepr::BigInt } else { IntRepr::Number },
+            }),
+            _ => None,
+        };
+        TypeDescriptor {
+            id,
+            name: None,
+            kind,
+            layout: LayoutFacts {
+                size: Some(size),
+                align: Some(size.clamp(1, 8)),
+                sized: true,
+                zst: size == 0,
+                one_zst: size == 0,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int,
+                is_indirect: needs_clone,
+                needs_clone,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: id,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn v7_track_7a_disjoint_field_fresh_owned_and_cell_raw_roundtrip() {
+        let mut tbl = TypeTable::new();
+        let t_u32 = TypeId(1);
+        let t_inner = TypeId(2);
+        let t_outer = TypeId(3);
+        let t_cell = TypeId(4);
+        let t_ref_cell = TypeId(5);
+        let t_raw_inner = TypeId(6);
+        let t_raw_mut_inner = TypeId(7);
+        let t_mut_ref_inner = TypeId(8);
+        let t_unit = TypeId(9);
+
+        tbl.insert(mk_desc(t_u32, TypeKind::Integer { signed: false, bits: 32 }, 4, false));
+        tbl.insert(mk_desc(
+            t_inner,
+            TypeKind::Adt {
+                def: DefinitionId { crate_id: 1, local_hash: 10 },
+                args: vec![],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: StrId(1),
+                    fields: vec![FieldDescriptor { key: FieldKey::Index(0), ty: t_u32, offset: 0 }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            4,
+            true,
+        ));
+        tbl.insert(mk_desc(
+            t_outer,
+            TypeKind::Adt {
+                def: DefinitionId { crate_id: 1, local_hash: 11 },
+                args: vec![],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: StrId(2),
+                    fields: vec![
+                        FieldDescriptor { key: FieldKey::Index(0), ty: t_inner, offset: 0 },
+                        FieldDescriptor { key: FieldKey::Index(1), ty: t_u32, offset: 4 },
+                    ],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            8,
+            true,
+        ));
+        let mut cell_desc = mk_desc(
+            t_cell,
+            TypeKind::Adt {
+                def: DefinitionId { crate_id: 1, local_hash: 12 },
+                args: vec![],
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: StrId(3),
+                    fields: vec![FieldDescriptor { key: FieldKey::Transparent, ty: t_inner, offset: 0 }],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: vec![],
+                }],
+                niche: None,
+            },
+            4,
+            true,
+        );
+        cell_desc.js.transparent = Some(TransparentField { field: 0, ty: t_inner });
+        cell_desc.js.peeled = t_inner;
+        tbl.insert(cell_desc);
+        tbl.insert(mk_desc(t_ref_cell, TypeKind::Reference { pointee: t_cell, mutable: false }, 4, false));
+        tbl.insert(mk_desc(t_raw_inner, TypeKind::RawPointer { pointee: t_inner, mutable: false }, 4, false));
+        tbl.insert(mk_desc(t_raw_mut_inner, TypeKind::RawPointer { pointee: t_inner, mutable: true }, 4, false));
+        tbl.insert(mk_desc(t_mut_ref_inner, TypeKind::Reference { pointee: t_inner, mutable: true }, 4, false));
+        tbl.insert(mk_desc(t_unit, TypeKind::Tuple(vec![]), 0, false));
+
+        // 1. Positive: disjoint `OpKind::Field` of fresh-owned `Aggregate` turns `Copy(field)` -> `Move(field)`.
+        let mut f_pos = Func {
+            item: ItemId { definition: DefinitionId { crate_id: 1, local_hash: 100 }, instantiation: 0 },
+            sig: Signature { arguments: vec![t_u32], result: t_inner, abi: AbiSignature::default() },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef { ty: t_u32, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_outer, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op { result: Some(ValueId(1)), origin: OriginId(0), kind: OpKind::Aggregate { ty: t_inner, variant: 0, active_field: None, fields: vec![ValueId(0)] } },
+                    Op { result: Some(ValueId(2)), origin: OriginId(0), kind: OpKind::Aggregate { ty: t_outer, variant: 0, active_field: None, fields: vec![ValueId(1), ValueId(0)] } },
+                    Op { result: Some(ValueId(3)), origin: OriginId(0), kind: OpKind::Field { base: ValueId(2), variant: None, field: 0 } },
+                    Op { result: Some(ValueId(4)), origin: OriginId(0), kind: OpKind::Copy(ValueId(3)) },
+                ],
+                term: RTerm::Return(Some(ValueId(4))),
+            }]),
+        };
+        assert!(elide_redundant_copies(&mut f_pos, &tbl));
+        assert!(matches!(f_pos.blocks[RBlockId(0)].plain_ops[3].kind, OpKind::Move(ValueId(3))));
+
+        // 2. Negative: projecting the same cloning field twice disqualifies `disjoint_field_ok`.
+        let mut f_neg = Func {
+            item: ItemId { definition: DefinitionId { crate_id: 1, local_hash: 101 }, instantiation: 0 },
+            sig: Signature { arguments: vec![t_u32], result: t_outer, abi: AbiSignature::default() },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef { ty: t_u32, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_outer, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    Op { result: Some(ValueId(1)), origin: OriginId(0), kind: OpKind::Aggregate { ty: t_inner, variant: 0, active_field: None, fields: vec![ValueId(0)] } },
+                    Op { result: Some(ValueId(2)), origin: OriginId(0), kind: OpKind::Aggregate { ty: t_outer, variant: 0, active_field: None, fields: vec![ValueId(1), ValueId(0)] } },
+                    Op { result: Some(ValueId(3)), origin: OriginId(0), kind: OpKind::Field { base: ValueId(2), variant: None, field: 0 } },
+                    Op { result: Some(ValueId(4)), origin: OriginId(0), kind: OpKind::Field { base: ValueId(2), variant: None, field: 0 } },
+                    Op { result: Some(ValueId(5)), origin: OriginId(0), kind: OpKind::Copy(ValueId(3)) },
+                    Op { result: Some(ValueId(6)), origin: OriginId(0), kind: OpKind::Copy(ValueId(4)) },
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        };
+        assert!(!elide_redundant_copies(&mut f_neg, &tbl));
+
+        // 3. `elide_ref_raw_roundtrips`: `&Cell<Struct>` (`RawView([Deref, Field(0)]) -> Cast(PtrToPtr) -> BorrowView([Deref]) -> StoreThrough`).
+        let mut f_cell = Func {
+            item: ItemId { definition: DefinitionId { crate_id: 1, local_hash: 102 }, instantiation: 0 },
+            sig: Signature { arguments: vec![t_ref_cell, t_inner], result: t_unit, abi: AbiSignature::default() },
+            params: vec![ValueId(0), ValueId(1)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef { ty: t_ref_cell, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_raw_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_raw_mut_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+                ValueDef { ty: t_mut_ref_inner, carrier: Carrier::Baseline, origin: OriginId(0) },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0), ValueId(1)],
+                plain_ops: vec![
+                    Op {
+                        result: Some(ValueId(2)),
+                        origin: OriginId(0),
+                        kind: OpKind::RawView {
+                            root: Root::Value(ValueId(0)),
+                            path: vec![Proj::Deref, Proj::Field { field: 0, ty: t_inner }],
+                            mutable: false,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(3)),
+                        origin: OriginId(0),
+                        kind: OpKind::Cast {
+                            kind: CastKind::PtrToPtr,
+                            v: ValueId(2),
+                            from: t_raw_inner,
+                            to: t_raw_mut_inner,
+                        },
+                    },
+                    Op {
+                        result: Some(ValueId(4)),
+                        origin: OriginId(0),
+                        kind: OpKind::BorrowView {
+                            root: Root::Value(ValueId(3)),
+                            path: vec![Proj::Deref],
+                            mutable: true,
+                        },
+                    },
+                    Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::StoreThrough {
+                            ptr: ValueId(4),
+                            v: ValueId(1),
+                        },
+                    },
+                ],
+                term: RTerm::Return(None),
+            }]),
+        };
+        let mut cfg = CfgCache::new();
+        assert!(elide_ref_raw_roundtrips(&mut f_cell, &tbl, &mut cfg));
+        assert!(
+            matches!(
+                &f_cell.blocks[RBlockId(0)].plain_ops[2].kind,
+                OpKind::BorrowView {
+                    root: Root::Value(ValueId(0)),
+                    path,
+                    mutable: true,
+                } if path.as_slice() == [Proj::Deref, Proj::Field { field: 0, ty: t_inner }]
+            ),
+            "expected BorrowView(raw) to rewrite to transparent-peeled BorrowView(&Cell): {:?}",
+            f_cell.blocks[RBlockId(0)].plain_ops[2].kind
+        );
+    }
 }

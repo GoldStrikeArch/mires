@@ -4,9 +4,12 @@
 
 use rcgjs_object::jir::decline::OpClass;
 use rcgjs_object::jir::repr::{CellId, Op, OpKind, Proj, Root, ValueId};
-use rcgjs_object::jir::semantic::{BinaryOp, CastKind, DropGlue, UnaryOp};
+use rcgjs_object::jir::semantic::{
+    BinaryOp, CallSemantic, Callee, CastKind, DropGlue, StandardOperation, UnaryOp,
+};
 use rcgjs_object::jir::types::{
-    EnumRepr, FieldKey, NominalForm, RepresentationCandidate, TypeId, TypeKind, TypeTable,
+    EnumRepr, FieldKey, NominalForm, PointerForm, RepresentationCandidate, TypeId, TypeKind,
+    TypeTable,
 };
 use rcgjs_object::jsast::{self, BinOp, Expr, Stmt, UnOp};
 use rcgjs_object::ptr::{self, BUF, LEN, META, OFF, PTR};
@@ -243,6 +246,12 @@ impl<'a> JsCx<'a> {
         }
         let heap = self.heap();
         let direct_plain_store = self.can_direct_plain_store(pointee);
+        let track_boxes = heap.needs_box_tracking(self.table, pointee)
+            || (heap.any_boxed
+                && matches!(
+                    value::kind(self.table, pointee),
+                    Some(TypeKind::Array { .. })
+                ));
         let put_helper = if heap.typed_heap_enabled && !heap.non_rc_raw_alloc_reachable {
             "_put_tracked"
         } else {
@@ -253,7 +262,38 @@ impl<'a> JsCx<'a> {
                 if direct_plain_store {
                     return Ok(vec![jsast::assign_stmt(Expr::Index(base, key), value)]);
                 }
-                jsast::rt_call(put_helper, vec![*base, *key, value])
+                if self.opts.is_optimized()
+                    && !self.byte_views.raw_byte_derefs
+                    && !self.interns.contains_str("__proto__")
+                {
+                    match self.try_inline_slot_struct_put(
+                        pointee,
+                        *base,
+                        *key,
+                        value,
+                        track_boxes,
+                        put_helper,
+                    ) {
+                        Ok(stmts) => return Ok(stmts),
+                        Err(orig) => {
+                            let (base, key, value) = *orig;
+                            let mut args = vec![base, key, value];
+                            if put_helper == "_put" && !track_boxes {
+                                args.push(Expr::Bool(false));
+                            }
+                            return Ok(vec![jsast::expr_stmt(jsast::rt_call(put_helper, args))]);
+                        }
+                    }
+                }
+                let mut args = vec![*base, *key, value];
+                if self.opts.is_optimized()
+                    && !self.interns.contains_str("__proto__")
+                    && put_helper == "_put"
+                    && !track_boxes
+                {
+                    args.push(Expr::Bool(false));
+                }
+                jsast::rt_call(put_helper, args)
             }
             Expr::Member(base, name) => {
                 jsast::rt_call(put_helper, vec![*base, jsast::string(name), value])
@@ -270,6 +310,125 @@ impl<'a> JsCx<'a> {
             }
         };
         Ok(vec![jsast::expr_stmt(call)])
+    }
+
+    /// Lowers `__rt._put(base, key, { f0: v0, ... })` for fixed-shape plain structs when
+    /// `raw_byte_derefs` and `"__proto__"` are statically absent: overwrites an existing live
+    /// object in place via direct field assignments (avoiding `__rt.overwrite`'s `for..in` loops
+    /// and outer literal allocation), and on empty slots writes directly when `!track_boxes` or
+    /// delegates to `_put` / `_put_tracked` when `_boxes` registration is required.
+    fn try_inline_slot_struct_put(
+        &mut self,
+        pointee: TypeId,
+        base: Expr,
+        key: Expr,
+        value: Expr,
+        track_boxes: bool,
+        put_helper: &str,
+    ) -> Result<Vec<Stmt>, Box<(Expr, Expr, Expr)>> {
+        let table = self.table;
+        let peeled = table.peeled(pointee);
+        if table.crosses_transparent_union(pointee) {
+            return Err(Box::new((base, key, value)));
+        }
+        let Some(desc) = table.get(peeled) else {
+            return Err(Box::new((base, key, value)));
+        };
+        let TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } = &desc.kind
+        else {
+            return Err(Box::new((base, key, value)));
+        };
+        if desc.meta.candidate != RepresentationCandidate::None {
+            return Err(Box::new((base, key, value)));
+        }
+        let [variant] = variants.as_slice() else {
+            return Err(Box::new((base, key, value)));
+        };
+        if variant.fields.is_empty() || variant.fields.len() > 12 {
+            return Err(Box::new((base, key, value)));
+        }
+        let mut keys = Vec::with_capacity(variant.fields.len());
+        for field in &variant.fields {
+            let Some(k) = value::key_name(self.interns, field.key) else {
+                return Err(Box::new((base, key, value)));
+            };
+            if k == "__proto__" {
+                return Err(Box::new((base, key, value)));
+            }
+            keys.push(k);
+        }
+        let Expr::Object(ref entries) = value else {
+            return Err(Box::new((base, key, value)));
+        };
+        let mut unique = std::collections::HashSet::with_capacity(entries.len());
+        let matches_exact = entries.len() == keys.len()
+            && entries
+                .iter()
+                .all(|(k, _)| keys.contains(k) && unique.insert(k.as_str()));
+        if !matches_exact {
+            return Err(Box::new((base, key, value)));
+        }
+        let Expr::Object(entries) = value else {
+            unreachable!()
+        };
+        let mut stmts = Vec::new();
+        let b = self.bind_temp_if_needed(base, &mut stmts);
+        let k = self.bind_temp_if_needed(key, &mut stmts);
+        let mut evaluated = Vec::with_capacity(entries.len());
+        for (fk, fv) in entries {
+            let held = if matches!(
+                fv,
+                Expr::Ident(_)
+                    | Expr::Num(_)
+                    | Expr::RawNum(_)
+                    | Expr::Bool(_)
+                    | Expr::Str(_)
+                    | Expr::Null
+                    | Expr::Undefined
+            ) {
+                fv
+            } else {
+                let (bind, id) = self.temp(fv);
+                stmts.push(bind);
+                id
+            };
+            evaluated.push((fk, held));
+        }
+        let (bind_old, old) = self.temp(jsast::index(b.clone(), k.clone()));
+        stmts.push(bind_old);
+        let is_obj = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::StrictNe, old.clone(), jsast::null()),
+            jsast::binary(
+                BinOp::StrictEq,
+                jsast::unary(UnOp::TypeOf, old.clone()),
+                jsast::string("object"),
+            ),
+        );
+        let mut then_stmts = Vec::with_capacity(evaluated.len());
+        let mut obj_entries = Vec::with_capacity(evaluated.len());
+        for (fk, fv) in evaluated {
+            then_stmts.push(jsast::assign_stmt(
+                jsast::member(old.clone(), fk.clone()),
+                fv.clone(),
+            ));
+            obj_entries.push((fk, fv));
+        }
+        let fresh_obj = jsast::object(obj_entries);
+        let else_stmts = if !track_boxes {
+            vec![jsast::assign_stmt(jsast::index(b, k), fresh_obj)]
+        } else {
+            vec![jsast::expr_stmt(jsast::rt_call(
+                put_helper,
+                vec![b, k, fresh_obj],
+            ))]
+        };
+        stmts.push(jsast::if_else(is_obj, then_stmts, else_stmts));
+        Ok(stmts)
     }
 
     /// Lowers `*target = value` on a bare indirect reference (`&mut T`) to direct field/element
@@ -870,6 +1029,16 @@ impl<'a> JsCx<'a> {
             return pointer;
         }
         let size = size_of(self.table, pointee).unwrap_or(1);
+        if self.opts.is_optimized() && self.is_proven_zero_ptr_expr(&pointer) && size > 0 {
+            if size == 1 {
+                return if self.is_definitely_number_expr(&count) {
+                    count
+                } else {
+                    jsast::binary(BinOp::Mul, count, jsast::num(1))
+                };
+            }
+            return jsast::binary(BinOp::Mul, count, jsast::num(size as f64));
+        }
         if size > 0
             && matches!(
                 value::kind(self.table, self.table.peeled(pointee)),
@@ -1965,6 +2134,7 @@ impl<'a> JsCx<'a> {
             };
             if !is_slice_src && table.is_indirect(erase_ty) {
                 if let Some(chain) = self.offset0_strict_prefix_chain(erase_ty) {
+                    let chain = self.hoist_ptr_const("$np", chain);
                     return Ok(jsast::rt_call("note_prefix", vec![reference, chain]));
                 }
             }
@@ -2585,10 +2755,17 @@ impl<'a> JsCx<'a> {
                     }
                 }
             }
+            if self.opts.is_optimized()
+                && !table.crosses_transparent_union(from_pointee)
+                && self.all_scale_casts_flow_only_to_dealloc(from, to)
+            {
+                return Some(value);
+            }
             let mut arguments = vec![value, jsast::num(from_size as f64)];
             let clone_arg = self.non_scalar_clone_arg(from_pointee);
             let field_map = if !self.byte_views.elide_scale_scalar {
                 self.aggregate_field_layout(from)
+                    .map(|fm| self.hoist_ptr_const("$fm", fm))
             } else {
                 None
             };
@@ -2601,50 +2778,22 @@ impl<'a> JsCx<'a> {
             return Some(jsast::rt_call("scale", arguments));
         }
         if from_size == 1 && !table.is_indirect(from) {
-            if self.opts.is_optimized()
-                && !table.crosses_transparent_union(from_pointee)
-                && scalar_int_le_spec(table, to).is_some()
-                && matches!(
-                    value::kind(table, from),
-                    Some(TypeKind::Integer { bits: 8, .. })
-                )
-                && self.all_unscale_scalar_casts_are_intrinsic_access(from, to)
-            {
-                return Some(jsast::undefined());
-            }
-            let unscaled =
-                self.unscale_byte_ptr_to(from_pointee, to_pointee, to, to_size, value.clone());
-            // Pass `None` so `-O`-folded `(ptr as *const u8).sub(offset) as *mut Container`
-            // (where the intermediate `*const Field` cast was folded away) still recovers the
-            // enclosing container when `_extract_field_back` matches a live field-offset pointer.
-            let rev_fields = self.nonzero_offset_fields(to, None);
-            if !rev_fields.is_empty() {
-                let fallback = self.unscale_byte_ptr_to(
-                    from_pointee,
-                    to_pointee,
-                    to,
-                    to_size,
-                    jsast::id("$p"),
-                );
-                return Some(jsast::rt_call(
-                    "unproject_field_or",
-                    vec![
-                        value,
-                        self.field_offset_pairs_expr(&rev_fields),
-                        jsast::arrow(vec!["$p".to_owned()], fallback),
-                    ],
-                ));
-            }
-            return Some(unscaled);
+            return Some(self.cast_byte_ptr_to_aggregate(
+                from_pointee,
+                from,
+                to_pointee,
+                to,
+                to_size,
+                value,
+            ));
         }
         // Container-of / `Arc::from_raw` / `Rc::from_raw` / `Weak::from_raw`: casting a pointer
         // backed off by `byte_sub(offset_of!(To, field))` from `*const Field` to `*mut To`.
         let rev_fields = self.nonzero_offset_fields(to, Some(from));
         if !rev_fields.is_empty() {
-            return Some(jsast::rt_call(
-                "unproject_field",
-                vec![value, self.field_offset_pairs_expr(&rev_fields)],
-            ));
+            let pairs = self.field_offset_pairs_expr(&rev_fields);
+            let pairs = self.hoist_ptr_const("$fp", pairs);
+            return Some(jsast::rt_call("unproject_field", vec![value, pairs]));
         }
         // Distinct-size multi-byte POD re-striding inside `core::slice::align_to` / `align_to_mut`
         // (e.g. `*const U64 -> *const U64U64U32`). Scoped to `core/src/slice/mod.rs` origins so
@@ -2733,6 +2882,606 @@ impl<'a> JsCx<'a> {
         crate::analysis::byte_views::find_local_scalar_byte_copies(self.func, self.interns)
             .iter()
             .any(|copy| copy.cell == cell)
+    }
+
+    /// Hoists a pure constant metadata array (`note_prefix` chain, `unproject_field` pairs, or
+    /// `scale` field map) into a shared module-level `const` when linking a full program, avoiding
+    /// per-call array allocations and enabling reference-equality fast paths in `note_prefix`.
+    fn cast_byte_ptr_to_aggregate(
+        &mut self,
+        from_pointee: TypeId,
+        from: TypeId,
+        to_pointee: TypeId,
+        to: TypeId,
+        to_size: u64,
+        value: Expr,
+    ) -> Expr {
+        let table = self.table;
+        if self.opts.is_optimized()
+            && !table.crosses_transparent_union(from_pointee)
+            && scalar_int_le_spec(table, to).is_some()
+            && matches!(
+                value::kind(table, from),
+                Some(TypeKind::Integer { bits: 8, .. })
+            )
+            && self.all_unscale_scalar_casts_are_intrinsic_access(from, to)
+        {
+            return jsast::undefined();
+        }
+        let fresh_non_zeroed_whole_store = self.opts.is_optimized()
+            && !table.crosses_transparent_union(from_pointee)
+            && self.all_unscale_casts_fresh_non_zeroed_whole_store(from, to);
+        let unscaled = self.unscale_byte_ptr_to_inner(
+            from_pointee,
+            to_pointee,
+            to,
+            to_size,
+            value.clone(),
+            fresh_non_zeroed_whole_store,
+        );
+        if fresh_non_zeroed_whole_store
+            || (self.opts.is_optimized() && self.is_definitely_number_expr(&value))
+        {
+            return unscaled;
+        }
+        // Pass `None` so `-O`-folded `(ptr as *const u8).sub(offset) as *mut Container`
+        // (where the intermediate `*const Field` cast was folded away) still recovers the
+        // enclosing container when `_extract_field_back` matches a live field-offset pointer.
+        let rev_fields = self.nonzero_offset_fields(to, None);
+        if !rev_fields.is_empty() {
+            let fallback = self.unscale_byte_ptr_to(
+                from_pointee,
+                to_pointee,
+                to,
+                to_size,
+                jsast::id("$p"),
+            );
+            let fallback_fn =
+                self.hoist_ptr_const("$uf", jsast::arrow(vec!["$p".to_owned()], fallback));
+            let pairs = self.field_offset_pairs_expr(&rev_fields);
+            let pairs = self.hoist_ptr_const("$fp", pairs);
+            return jsast::rt_call("unproject_field_or", vec![value, pairs, fallback_fn]);
+        }
+        unscaled
+    }
+
+    fn hoist_ptr_const(&mut self, prefix: &str, expr: Expr) -> Expr {
+        if self.items.is_empty() || !self.opts.is_optimized() {
+            return expr;
+        }
+        let key = jsast::expr_to_string(&expr);
+        let name = super::constant::hoisted_name(prefix, &key);
+        self.state
+            .hoisted_consts
+            .entry(rcgjs_object::item::JsName::new(name.clone()))
+            .or_insert(expr);
+        jsast::id(name)
+    }
+
+    /// Resolves an `Expr::Ident` to its unique SSA JIR `ValueId` when it is not shared across
+    /// multiple SSA values, cell locals, or copy temps.
+    fn unique_ssa_ident_value(&self, ident: &str) -> Option<rcgjs_object::jir::repr::ValueId> {
+        let mut found: Option<rcgjs_object::jir::repr::ValueId> = None;
+        for (&val, name) in &self.plan.names {
+            if name == ident {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(val);
+            }
+        }
+        let val = found?;
+        if self.plan.cell_names.values().any(|n| n == ident)
+            || self.plan.copy_temps.iter().any(|n| n == ident)
+        {
+            return None;
+        }
+        Some(val)
+    }
+
+    fn is_proven_zero_ptr_value(&self, mut val: rcgjs_object::jir::repr::ValueId) -> bool {
+        use rcgjs_object::jir::repr::{OpKind, RBlockId};
+        use rcgjs_object::jir::semantic::{CastKind, ConstTree};
+        for _ in 0..8 {
+            let Some((blk, idx)) = self.defs.get(val).and_then(|d| *d) else {
+                return false;
+            };
+            let Some(op) = self
+                .func
+                .blocks
+                .get(RBlockId(blk))
+                .and_then(|b| b.op(idx as usize))
+            else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits: 0, .. }) => return true,
+                OpKind::Copy(inner) | OpKind::Move(inner) => val = *inner,
+                OpKind::Cast {
+                    kind:
+                        CastKind::PointerWithExposedProvenance
+                        | CastKind::PtrToPtr
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v,
+                    ..
+                } => val = *v,
+                OpKind::Aggregate {
+                    active_field: None,
+                    fields,
+                    ..
+                } if fields.len() == 1 => val = fields[0],
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn is_proven_zero_ptr_expr(&self, expr: &Expr) -> bool {
+        match expr {
+            Expr::Num(n) => *n == 0.0,
+            Expr::RawNum(s) => s == "0",
+            Expr::Ident(name) => self
+                .unique_ssa_ident_value(name)
+                .is_some_and(|v| self.is_proven_zero_ptr_value(v)),
+            _ => false,
+        }
+    }
+
+    fn is_definitely_number_value(&self, mut val: rcgjs_object::jir::repr::ValueId) -> bool {
+        use rcgjs_object::jir::repr::{OpKind, RBlockId};
+        use rcgjs_object::jir::semantic::{Callee, CastKind, ConstTree};
+        for _ in 0..8 {
+            let peeled = self.table.peeled(self.func.values[val].ty);
+            if self
+                .table
+                .int_info(peeled)
+                .is_some_and(|(_, bits)| bits <= 32)
+                || matches!(value::kind(self.table, peeled), Some(TypeKind::Float { .. }))
+            {
+                return true;
+            }
+            let Some((blk, idx)) = self.defs.get(val).and_then(|d| *d) else {
+                return false;
+            };
+            let Some(op) = self
+                .func
+                .blocks
+                .get(RBlockId(blk))
+                .and_then(|b| b.op(idx as usize))
+            else {
+                return false;
+            };
+            match &op.kind {
+                OpKind::Const(ConstTree::Scalar { bits, bytes })
+                    if *bytes <= 4 && *bits < 4096 =>
+                {
+                    return true;
+                }
+                OpKind::Copy(inner) | OpKind::Move(inner) => val = *inner,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::Transmute | CastKind::Subtype,
+                    v,
+                    ..
+                } => val = *v,
+                OpKind::Call {
+                    callee: Callee::Intrinsic { name, .. },
+                    args,
+                    ..
+                } if self.interns.str(*name) == Some("arith_offset")
+                    && args.len() == 2
+                    && self.is_proven_zero_ptr_value(args[0]) =>
+                {
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn is_definitely_number_expr(&self, expr: &Expr) -> bool {
+        if is_definitely_number_expr(expr) {
+            return true;
+        }
+        if let Expr::Ident(name) = expr {
+            return self
+                .unique_ssa_ident_value(name)
+                .is_some_and(|v| self.is_definitely_number_value(v));
+        }
+        false
+    }
+
+    fn is_dealloc_call_target(&self, callee: &Callee, semantic: &CallSemantic) -> bool {
+        if matches!(
+            semantic,
+            CallSemantic::Standard(
+                StandardOperation::TypedDealloc | StandardOperation::TypedDeallocRaw
+            )
+        ) {
+            return true;
+        }
+        match callee {
+            Callee::Runtime { member, .. } => self.interns.str(*member) == Some("dealloc"),
+            Callee::Direct { item, link_name } => {
+                if self.items.get(item).is_some_and(|e| {
+                    matches!(
+                        e.standard,
+                        Some(StandardOperation::TypedDealloc | StandardOperation::TypedDeallocRaw)
+                    )
+                }) {
+                    return true;
+                }
+                self.interns
+                    .str(*link_name)
+                    .is_some_and(|n| n.ends_with("__rust_dealloc"))
+            }
+            _ => false,
+        }
+    }
+
+    /// True iff `self.func` contains at least one `*const/mut T -> *const/mut u8|i8` cast
+    /// matching `(from_peeled, to_peeled)` and EVERY such cast flows exclusively into `dealloc` /
+    /// `TypedDealloc` / `TypedDeallocRaw` / `__rust_dealloc` (where `__rt.dealloc` unwraps the
+    /// backing heap block directly and never observes element scale or field-map metadata).
+    fn all_scale_casts_flow_only_to_dealloc(
+        &self,
+        from_peeled: TypeId,
+        to_peeled: TypeId,
+    ) -> bool {
+        let table = self.table;
+        let func = self.func;
+        let mut seeds = Vec::new();
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(res) = op.result else { continue };
+                let OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    from,
+                    to,
+                    ..
+                } = &op.kind
+                else {
+                    continue;
+                };
+                let (Some(fp), Some(tp)) = (
+                    value::pointee_of(table, table.peeled(*from)),
+                    value::pointee_of(table, table.peeled(*to)),
+                ) else {
+                    continue;
+                };
+                if table.peeled(fp) != from_peeled || table.peeled(tp) != to_peeled {
+                    continue;
+                }
+                let from_form = table.get(table.peeled(*from)).and_then(|d| d.js.pointer_form);
+                let to_form = table.get(table.peeled(*to)).and_then(|d| d.js.pointer_form);
+                if !matches!(from_form, Some(PointerForm::Slot | PointerForm::FatSlice))
+                    || !matches!(to_form, Some(PointerForm::Slot | PointerForm::FatSlice))
+                {
+                    return false;
+                }
+                seeds.push(res);
+            }
+        }
+        if seeds.is_empty() {
+            return false;
+        }
+        let uses = collect_ptr_value_uses(func);
+        let mut seen = std::collections::BTreeSet::new();
+        let mut queue = seeds;
+        let mut saw_dealloc = false;
+        while let Some(cur) = queue.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            for site in &uses[cur.0 as usize] {
+                match site {
+                    PtrUseSite::EdgeArg(param) => queue.push(*param),
+                    PtrUseSite::Escape => return false,
+                    PtrUseSite::Op(op) => match &op.kind {
+                        OpKind::Copy(_) | OpKind::Move(_) => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::Transmute
+                                | CastKind::Subtype,
+                            from,
+                            to,
+                            ..
+                        } => {
+                            let from_form = table
+                                .get(table.peeled(*from))
+                                .and_then(|d| d.js.pointer_form);
+                            let to_form =
+                                table.get(table.peeled(*to)).and_then(|d| d.js.pointer_form);
+                            if !matches!(
+                                from_form,
+                                Some(PointerForm::Slot | PointerForm::FatSlice)
+                            ) || !matches!(
+                                to_form,
+                                Some(PointerForm::Slot | PointerForm::FatSlice)
+                            ) {
+                                return false;
+                            }
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Aggregate { fields, .. } => {
+                            let non_zst_count = fields
+                                .iter()
+                                .filter(|&&f| !table.is_zst(func.values[f].ty))
+                                .count();
+                            if non_zst_count != 1 {
+                                return false;
+                            }
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Field { base, .. } if *base == cur => {
+                            let Some(r) = op.result else { return false };
+                            queue.push(r);
+                        }
+                        OpKind::Discriminant(v) if *v == cur => {}
+                        OpKind::Call {
+                            callee,
+                            args,
+                            semantic,
+                            ..
+                        } if self.is_dealloc_call_target(callee, semantic)
+                            && args.first() == Some(&cur)
+                            && !args[1..].contains(&cur) =>
+                        {
+                            saw_dealloc = true;
+                        }
+                        OpKind::Drop {
+                            glue: DropGlue::None,
+                            ..
+                        } => {}
+                        _ => return false,
+                    },
+                }
+            }
+        }
+        saw_dealloc
+    }
+
+    fn const_scalar_zero(&self, mut v: ValueId) -> bool {
+        for _ in 0..6 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src) | OpKind::Move(src) => v = *src,
+                OpKind::Const(rcgjs_object::jir::semantic::ConstTree::Scalar { bits: 0, .. }) => {
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// True iff `v` traces directly back to a proven fresh, non-zeroed heap allocation (such as
+    /// `alloc_impl_runtime(size, align, false)` or `__rust_alloc`) with zero pointer inputs, so
+    /// the returned pointer is never a field-offset sub-pointer and never a zeroed block.
+    fn is_proven_fresh_non_zeroed_alloc(&self, mut v: ValueId) -> bool {
+        let table = self.table;
+        for _ in 0..16 {
+            let Some(def) = self.def_of(v) else {
+                return false;
+            };
+            match &def.kind {
+                OpKind::Copy(src)
+                | OpKind::Move(src)
+                | OpKind::Cast {
+                    kind:
+                        CastKind::PtrToPtr
+                        | CastKind::PointerCoercion
+                        | CastKind::Transmute
+                        | CastKind::Subtype,
+                    v: src,
+                    ..
+                }
+                | OpKind::Field { base: src, .. }
+                | OpKind::SliceView { ptr: src, .. } => v = *src,
+                OpKind::Aggregate { fields, .. } => {
+                    let mut non_zst = fields
+                        .iter()
+                        .copied()
+                        .filter(|&f| !table.is_zst(self.func.values[f].ty));
+                    let Some(only) = non_zst.next() else {
+                        return false;
+                    };
+                    if non_zst.next().is_some() {
+                        return false;
+                    }
+                    v = only;
+                }
+                OpKind::Call {
+                    callee,
+                    args,
+                    host: None,
+                    ..
+                } => match callee {
+                    Callee::Runtime { member, .. } => {
+                        return self.interns.str(*member) == Some("alloc");
+                    }
+                    Callee::Direct { link_name, .. } => {
+                        let Some(name) = self.interns.str(*link_name) else {
+                            return false;
+                        };
+                        if name.ends_with("__rust_alloc")
+                            && !name.ends_with("__rust_alloc_zeroed")
+                            && !name.contains("error_handler")
+                        {
+                            return true;
+                        }
+                        if is_alloc_impl_link_name(name) {
+                            // Every arg must be scalar/layout/ZST (no pointers) and any `bool`
+                            // `zeroed` flag must be constant `false` (0).
+                            let mut saw_zeroed_false = false;
+                            for &arg in args {
+                                let arg_ty = table.peeled(self.func.values[arg].ty);
+                                match value::kind(table, arg_ty) {
+                                    Some(TypeKind::Bool) => {
+                                        if !self.const_scalar_zero(arg) {
+                                            return false;
+                                        }
+                                        saw_zeroed_false = true;
+                                    }
+                                    Some(TypeKind::Integer { .. }) => {}
+                                    _ if table.is_zst(arg_ty) => {}
+                                    Some(TypeKind::Adt {
+                                        form: NominalForm::Enum,
+                                        variants,
+                                        ..
+                                    }) if variants.iter().all(|v| v.fields.is_empty()) => {}
+                                    Some(TypeKind::Adt {
+                                        form: NominalForm::Struct,
+                                        variants,
+                                        ..
+                                    }) if variants.len() == 1
+                                        && variants[0].fields.iter().all(|f| {
+                                            let ft = table.peeled(f.ty);
+                                            matches!(
+                                                value::kind(table, ft),
+                                                Some(TypeKind::Integer { .. })
+                                            ) || table.is_zst(ft)
+                                        }) => {}
+                                    _ => return false,
+                                }
+                            }
+                            return saw_zeroed_false;
+                        }
+                        return false;
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// True iff `self.func` contains at least one `*mut u8 -> *mut T` cast matching
+    /// `(from_peeled, to_peeled)` and EVERY such cast:
+    /// 1. Consumes a proven fresh, non-zeroed allocation (so it can never be a field-offset
+    ///    sub-pointer or a zeroed block); and
+    /// 2. Is immediately overwritten in the same block by a whole-value `StoreThrough` of `to_peeled`
+    ///    before any read, projection, call, or escape of the cast result.
+    ///
+    /// When true, `unproject_field_or` and the uninitialized dummy shell `mk` in `unscale` are
+    /// both provably unnecessary, eliminating double `_put` + `overwrite` on `Box::new`.
+    fn all_unscale_casts_fresh_non_zeroed_whole_store(
+        &self,
+        from_peeled: TypeId,
+        to_peeled: TypeId,
+    ) -> bool {
+        let table = self.table;
+        let func = self.func;
+        let mut saw_cast = false;
+        for block in &func.blocks {
+            for (op_idx, op) in block.plain_ops.iter().enumerate() {
+                let Some(res) = op.result else { continue };
+                let OpKind::Cast {
+                    kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                    v,
+                    from,
+                    to,
+                } = &op.kind
+                else {
+                    continue;
+                };
+                let (Some(fp), Some(tp)) = (
+                    value::pointee_of(table, table.peeled(*from)),
+                    value::pointee_of(table, table.peeled(*to)),
+                ) else {
+                    continue;
+                };
+                if table.peeled(fp) != from_peeled || table.peeled(tp) != to_peeled {
+                    continue;
+                }
+                saw_cast = true;
+                if !self.is_proven_fresh_non_zeroed_alloc(*v) {
+                    return false;
+                }
+                let mut aliases = std::collections::BTreeSet::new();
+                aliases.insert(res);
+                let mut found_whole_store = false;
+                for next_op in &block.plain_ops[op_idx + 1..] {
+                    match &next_op.kind {
+                        OpKind::Copy(src)
+                        | OpKind::Move(src)
+                        | OpKind::Cast {
+                            kind:
+                                CastKind::PtrToPtr
+                                | CastKind::PointerCoercion
+                                | CastKind::Transmute
+                                | CastKind::Subtype,
+                            v: src,
+                            ..
+                        } if aliases.contains(src) => {
+                            if let Some(r) = next_op.result {
+                                aliases.insert(r);
+                            }
+                        }
+                        OpKind::Aggregate { fields, .. }
+                            if fields.iter().any(|f| aliases.contains(f)) =>
+                        {
+                            let non_zst_count = fields
+                                .iter()
+                                .filter(|&&f| !table.is_zst(func.values[f].ty))
+                                .count();
+                            if non_zst_count != 1 {
+                                return false;
+                            }
+                            if let Some(r) = next_op.result {
+                                aliases.insert(r);
+                            }
+                        }
+                        OpKind::Field { base, .. } if aliases.contains(base) => {
+                            if let Some(r) = next_op.result {
+                                aliases.insert(r);
+                            }
+                        }
+                        OpKind::BorrowView {
+                            root: Root::Value(src),
+                            path,
+                            mutable: true,
+                        } if aliases.contains(src)
+                            && (path.is_empty() || matches!(path.as_slice(), [Proj::Deref])) =>
+                        {
+                            if let Some(r) = next_op.result {
+                                aliases.insert(r);
+                            }
+                        }
+                        OpKind::StoreThrough { ptr, v: val } if aliases.contains(ptr) => {
+                            if table.peeled(func.values[*val].ty) == to_peeled
+                                && !aliases.contains(val)
+                            {
+                                found_whole_store = true;
+                                break;
+                            }
+                            return false;
+                        }
+                        _ => {
+                            // Any other op that observes an alias before the whole store fails closed.
+                            if next_op.kind.uses().iter().any(|u| aliases.contains(u)) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if !found_whole_store {
+                    return false;
+                }
+            }
+        }
+        saw_cast
     }
 
     /// True iff `self.func` contains at least one `*const/mut u8|i8 -> *const/mut Int` cast
@@ -3989,6 +4738,60 @@ fn step_chunk_agg_ref_use(
     }
 }
 
+fn is_definitely_number_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Num(_) | Expr::RawNum(_) => true,
+        Expr::Unary(UnOp::Neg | UnOp::BitNot, _) => true,
+        Expr::Binary(
+            BinOp::Sub
+            | BinOp::Mul
+            | BinOp::BitOr
+            | BinOp::BitAnd
+            | BinOp::BitXor
+            | BinOp::Shl
+            | BinOp::Shr
+            | BinOp::UShr,
+            _,
+            _,
+        ) => true,
+        Expr::Seq(items) => items.last().is_some_and(is_definitely_number_expr),
+        _ => false,
+    }
+}
+
+fn is_alloc_impl_link_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("alloc$alloc$") else {
+        return false;
+    };
+    let head = match rest.rsplit_once("$h") {
+        Some((h, tail)) => {
+            let hash = tail.split_once("$n").map_or(tail, |(hex, suffix)| {
+                if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    hex
+                } else {
+                    ""
+                }
+            });
+            if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                h
+            } else {
+                return false;
+            }
+        }
+        None => rest,
+    };
+    let Some(mid) = head.strip_prefix("impl_") else {
+        return false;
+    };
+    let Some(digits) = mid
+        .strip_suffix("_alloc_impl_runtime")
+        .or_else(|| mid.strip_suffix("_alloc_impl"))
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_core_zip_new_link_name(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("core$iter$adapters$zip$") else {
         return false;
@@ -4340,12 +5143,24 @@ impl<'a> JsCx<'a> {
     /// Lowers a 1-byte pointer cast (`*const/mut u8|i8 -> *const/mut To`) to `pod_unbyte_view`,
     /// `unscale_pod_scalar`, `unscale_uninit`, `unscale_scalar`, or `unscale`.
     pub(super) fn unscale_byte_ptr_to(
-        &self,
+        &mut self,
         from_pointee: TypeId,
         to_pointee: TypeId,
         to: TypeId,
         to_size: u64,
         value: Expr,
+    ) -> Expr {
+        self.unscale_byte_ptr_to_inner(from_pointee, to_pointee, to, to_size, value, false)
+    }
+
+    fn unscale_byte_ptr_to_inner(
+        &mut self,
+        from_pointee: TypeId,
+        to_pointee: TypeId,
+        to: TypeId,
+        to_size: u64,
+        value: Expr,
+        skip_zero_factory: bool,
     ) -> Expr {
         let table = self.table;
         if !table.crosses_transparent_union(from_pointee)
@@ -4379,11 +5194,12 @@ impl<'a> JsCx<'a> {
                 }
             }
         }
-        let mut arguments = vec![
-            value,
-            jsast::num(to_size as f64),
-            self.zero_factory(to_pointee),
-        ];
+        let mk = if skip_zero_factory {
+            jsast::null()
+        } else {
+            self.zero_factory(to_pointee)
+        };
+        let mut arguments = vec![value, jsast::num(to_size as f64), mk];
         let member = if table.crosses_transparent_union(from_pointee) {
             if let Some(clone) = self.non_scalar_clone_arg(to_pointee) {
                 arguments.push(clone);
@@ -4649,9 +5465,9 @@ impl<'a> JsCx<'a> {
 
     /// The optional clone argument handed to `__rt.scale` / `__rt.unscale` / `__rt.unscale_uninit`
     /// for non-scalar element types (`ptr.rs::non_scalar_clone_arg`).
-    fn non_scalar_clone_arg(&self, pointee: TypeId) -> Option<Expr> {
+    fn non_scalar_clone_arg(&mut self, pointee: TypeId) -> Option<Expr> {
         if self.table.needs_clone(pointee) {
-            Some(jsast::arrow(
+            let arrow = jsast::arrow(
                 vec![CLONE_PARAM.to_string()],
                 value::clone_expr_with(
                     self.table,
@@ -4660,7 +5476,8 @@ impl<'a> JsCx<'a> {
                     jsast::id(CLONE_PARAM),
                     self.nested_clone,
                 ),
-            ))
+            );
+            Some(self.hoist_ptr_const("$cl", arrow))
         } else if self.table.is_indirect(pointee) {
             Some(Expr::Bool(true))
         } else {
@@ -7463,6 +8280,280 @@ mod tests {
              const dArr = new Array(16).fill(0);\n\
              copy16(dArr, s16);\n\
              if (dArr[0] !== 1 || dArr[15] !== 16) throw new Error('copy16 arr');\n\
+             console.log('OK');\n",
+            shim = crate::runtime_shim::SHIM,
+        );
+        let out = test_node::run(test_node::Node::Stdin(&script)).expect("node failed");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end JIR fixture plus Node verification script for ptr.rs fast paths"
+    )]
+    fn v7_track_7a_zero_ptr_wrapping_add_alloc_impl_name_and_slot_struct_put() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::analysis::heap::HeapPlan;
+        use crate::lower::js::JsCx;
+        use crate::lower::plan::Plan;
+        use crate::opts::{OptimizerMode, Opts, Profile};
+        use rcgjs_object::index_vec::IndexVec;
+        use rcgjs_object::jir::origin::OriginId;
+        use rcgjs_object::jir::repr::{Carrier, Func, Op, OpKind, RBlock, RBlockId, RTerm, ValueDef, ValueId};
+        use rcgjs_object::jir::semantic::{AbiSignature, ConstTree, ItemId, Signature};
+        use rcgjs_object::jir::types::FieldKey;
+
+        // 1. Strict authentication of `is_alloc_impl_link_name`.
+        assert!(is_alloc_impl_link_name(
+            "alloc$alloc$impl_1_alloc_impl$h0123456789abcdef"
+        ));
+        assert!(is_alloc_impl_link_name(
+            "alloc$alloc$impl_2_alloc_impl_runtime$h0123456789abcdef$n1"
+        ));
+        assert!(!is_alloc_impl_link_name(
+            "user$alloc$impl_1_alloc_impl$h0123456789abcdef"
+        ));
+        assert!(!is_alloc_impl_link_name(
+            "alloc$alloc$impl_1_dealloc$h0123456789abcdef"
+        ));
+        assert!(!is_alloc_impl_link_name(
+            "alloc$alloc$impl_abc_alloc_impl$h0123456789abcdef"
+        ));
+
+        // 2. Build types: u8, u32, unit, and plain 2-field struct `Pair { a: u32, b: u32 }`.
+        let mut interns = Interns::new();
+        let pair_name = interns.intern_str("Pair");
+        let fa = interns.intern_str("a");
+        let fb = interns.intern_str("b");
+        let t_u8 = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_unit = TypeId(3);
+        let t_pair = TypeId(4);
+        let t_ptr_u8 = TypeId(5);
+        let mut u8_desc = make_usize_desc(1);
+        u8_desc.kind = TypeKind::Integer {
+            signed: false,
+            bits: 8,
+        };
+        u8_desc.layout.size = Some(1);
+        u8_desc.layout.align = Some(1);
+        u8_desc.js.int = Some(rcgjs_object::jir::types::IntFacts {
+            signed: false,
+            bits: 8,
+            repr: rcgjs_object::jir::types::IntRepr::Number,
+        });
+        u8_desc.js.byte_element = true;
+        interns.types.insert(u8_desc);
+        let mut u32_desc = make_usize_desc(2);
+        u32_desc.js.int = Some(rcgjs_object::jir::types::IntFacts {
+            signed: false,
+            bits: 32,
+            repr: rcgjs_object::jir::types::IntRepr::Number,
+        });
+        interns.types.insert(u32_desc);
+        interns.types.insert(TypeDescriptor {
+            id: t_unit,
+            name: None,
+            kind: TypeKind::Tuple(vec![]),
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                sized: true,
+                zst: true,
+                one_zst: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_unit,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        interns.types.insert(make_struct_desc(
+            4,
+            8,
+            vec![
+                FieldDescriptor {
+                    key: FieldKey::Name(fa),
+                    ty: t_u32,
+                    offset: 0,
+                },
+                FieldDescriptor {
+                    key: FieldKey::Name(fb),
+                    ty: t_u32,
+                    offset: 4,
+                },
+            ],
+            pair_name,
+        ));
+        interns.types.insert(TypeDescriptor {
+            id: t_ptr_u8,
+            name: None,
+            kind: TypeKind::RawPointer {
+                pointee: t_u8,
+                mutable: true,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: t_ptr_u8,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+
+        // v0: u32 count param, v1: Const(0) null ptr
+        let func = Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 88,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_u32],
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![
+                ValueDef {
+                    ty: t_u32,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+                ValueDef {
+                    ty: t_ptr_u8,
+                    carrier: Carrier::Baseline,
+                    origin: OriginId(0),
+                },
+            ]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![Op {
+                    result: Some(ValueId(1)),
+                    origin: OriginId(0),
+                    kind: OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                }],
+                term: RTerm::Return(None),
+            }]),
+        };
+        let mut plan = Plan::default();
+        plan.names.insert(ValueId(0), "cnt".to_owned());
+        plan.names.insert(ValueId(1), "nullp".to_owned());
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+        let summary = mk_test_summary("ptr_7a");
+        let mut raw_field_projected_defs = std::collections::BTreeSet::new();
+        raw_field_projected_defs.insert(DefinitionId {
+            crate_id: 1,
+            local_hash: 4,
+        });
+        let heap = HeapPlan {
+            non_rc_raw_alloc_reachable: true,
+            all_adts_boxed: false,
+            raw_field_projected_defs,
+            ..HeapPlan::default()
+        };
+        let mut cx = JsCx::new(&func, &plan, &interns.types, &interns, &opts, &summary, None)
+            .with_heap(Some(&heap));
+        cx.env.byte_views = ByteViewPlan {
+            raw_byte_derefs: false,
+            elide_scale_scalar: true,
+        };
+
+        // 3. `ptr_wrapping_add` folds both literal 0 and proven-zero SSA Ident for u8 (size 1) and u32 (size 4).
+        let fold_u8_lit = cx.ptr_wrapping_add(t_u8, jsast::num(0), jsast::id("cnt"));
+        assert_eq!(jsast::expr_to_string(&fold_u8_lit), "cnt");
+        let fold_u8_ssa = cx.ptr_wrapping_add(t_u8, jsast::id("nullp"), jsast::id("cnt"));
+        assert_eq!(jsast::expr_to_string(&fold_u8_ssa), "cnt");
+        let fold_u32_ssa = cx.ptr_wrapping_add(t_u32, jsast::id("nullp"), jsast::id("cnt"));
+        assert_eq!(jsast::expr_to_string(&fold_u32_ssa), "cnt * 4");
+        let non_zero = cx.ptr_wrapping_add(t_u8, jsast::id("live_ptr"), jsast::id("cnt"));
+        assert!(jsast::expr_to_string(&non_zero).contains("__rt.offset("));
+
+        // 4. `write_indirect` inlines slot struct store for fixed-shape plain struct without calling `_put`.
+        let slot_stmts = cx
+            .write_indirect(
+                t_pair,
+                jsast::index(jsast::id("buf"), jsast::id("off")),
+                jsast::object_of(vec![("a", jsast::id("va")), ("b", jsast::id("vb"))]),
+            )
+            .expect("inline slot struct put");
+        let slot_js = jsast::stmt_to_string(&Stmt::Block(slot_stmts));
+        assert!(
+            !slot_js.contains("__rt._put") && !slot_js.contains("__rt.overwrite"),
+            "fixed-shape plain struct slot put should inline:\n{slot_js}"
+        );
+
+        // 5. Execute inlined slot store + shim fast paths (`_put`, `resolve_addr`, `slice_from_parts`, `byte_slice_ref`, `_retype`) in Node.
+        let temps = cx.temps().join(", ");
+        let temps_decl = if temps.is_empty() {
+            String::new()
+        } else {
+            format!("let {temps};\n")
+        };
+        let script = format!(
+            "{shim}\n\
+             {temps_decl}\
+             const storePair = (buf, off, va, vb) => {slot_js};\n\
+             const arr = [undefined];\n\
+             storePair(arr, 0, 10, 20);\n\
+             const firstRef = arr[0];\n\
+             if (firstRef.a !== 10 || firstRef.b !== 20) throw new Error('empty slot store');\n\
+             storePair(arr, 0, 30, 40);\n\
+             if (arr[0] !== firstRef || firstRef.a !== 30 || firstRef.b !== 40) throw new Error('in-place overwrite failed');\n\
+             // _put fast paths: primitive & heap === false.\n\
+             const b = [{{ x: 1 }}];\n\
+             const orig = b[0];\n\
+             __rt._put(b, 0, {{ x: 9 }}, false);\n\
+             if (b[0] !== orig || orig.x !== 9) throw new Error('_put heap=false overwrite');\n\
+             __rt._put(b, 1, 77);\n\
+             if (b[1] !== 77) throw new Error('_put primitive');\n\
+             // resolve_addr empty-table fast return.\n\
+             if (__rt.resolve_addr(8192, 4) !== 8192) throw new Error('resolve_addr empty');\n\
+             // slice_from_parts / byte_slice_ref fast path when _bv === null.\n\
+             const raw = new Uint8Array([5, 6, 7]);\n\
+             const sp = __rt.slice_from_parts({{ $b: raw, $o: 1 }}, 2);\n\
+             if (sp.$b !== raw || sp.$o !== 1 || sp.$l !== 2) throw new Error('sfp');\n\
+             const bs = __rt.byte_slice_ref({{ $b: raw, $o: 0, $l: 3 }});\n\
+             if (bs.$b !== raw || bs.$l !== 3) throw new Error('bsr');\n\
              console.log('OK');\n",
             shim = crate::runtime_shim::SHIM,
         );

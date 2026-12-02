@@ -6219,3 +6219,140 @@ fn boundary_checks_guards_structs_and_enums_in_node() {
     );
     run_node_script(&script);
 }
+
+#[test]
+fn v7_track_7a_export_boundary_loop_marshaling_and_iife_free_box_option_in_node() {
+    let mut tt = TestTypes::new();
+    let unit = tt.unit();
+    let u8_ty = tt.int(false, 8);
+    let i32_ty = tt.int(true, 32);
+    let usize_ty = tt.int(false, 32);
+    let string_ty = tt.string(u8_ty, usize_ty, unit);
+    let vec_str_ty = tt.vec(string_ty, usize_ty, unit);
+    let set_i32_ty = tt.set_entries("SetI32", i32_ty, usize_ty, unit);
+    let set_str_ty = tt.set_entries("SetStr", string_ty, usize_ty, unit);
+    let map_str_i32_ty = tt.map_entries("MapStrI32", string_ty, i32_ty, usize_ty, unit);
+    let map_i32_str_ty = tt.map_entries("MapI32Str", i32_ty, string_ty, usize_ty, unit);
+    let box_str_ty = tt.box_ty(string_ty);
+    let opt_box_str_ty = tt.option(box_str_ty, EnumRepr::Tag { fieldless: false });
+    let node_ty = tt.plain_struct(
+        "BoxHolder",
+        &[("boxed", box_str_ty), ("optBox", opt_box_str_ty)],
+    );
+
+    let heap = HeapPlan {
+        native_vec_enabled: true,
+        native_string_enabled: true,
+        typed_heap_enabled: true,
+        ..HeapPlan::default()
+    };
+    let cx = BoundaryCx {
+        table: &tt.interns.types,
+        interns: &tt.interns,
+        heap: &heap,
+        bstr: true,
+        fat_str: false,
+    };
+    let mk_sig = |args: Vec<TypeId>, result: TypeId| Signature {
+        abi: AbiSignature {
+            parameters: args.len() as u16,
+            ..AbiSignature::default()
+        },
+        arguments: args,
+        result,
+    };
+
+    let mut pool = MarshalPool::new();
+    let cases = [
+        ("rt_vec_str", mk_sig(vec![vec_str_ty], vec_str_ty)),
+        ("rt_set_i32", mk_sig(vec![set_i32_ty], set_i32_ty)),
+        ("rt_set_str", mk_sig(vec![set_str_ty], set_str_ty)),
+        ("rt_map_str_i32", mk_sig(vec![map_str_i32_ty], map_str_i32_ty)),
+        ("rt_map_i32_str", mk_sig(vec![map_i32_str_ty], map_i32_str_ty)),
+        ("rt_node", mk_sig(vec![node_ty], node_ty)),
+    ];
+    for (_, sig) in &cases {
+        pool.record_signature(&cx, sig);
+    }
+
+    let mut stmts = Vec::new();
+    let mut wrappers = Vec::new();
+    for (name, sig) in &cases {
+        let inner = format!("__inner_{name}");
+        stmts.push(jsast::function(
+            inner.clone(),
+            vec!["a".to_owned()],
+            vec![jsast::ret(jsast::id("a"))],
+        ));
+        let wrapper = build_js_export_wrapper_with_pool(&cx, name, &inner, sig, None, &mut pool)
+            .expect("wrapper stmt");
+        wrappers.push(wrapper);
+    }
+    let helpers: Vec<Stmt> = pool.take_helpers().into_iter().map(|(_, s)| s).collect();
+    let helpers_js: String = helpers.iter().map(jsast::stmt_to_string).collect();
+    let wrappers_js: String = wrappers.iter().map(jsast::stmt_to_string).collect();
+    let all_js = format!("{helpers_js}\n{wrappers_js}");
+
+    // Structural assertions: zero `.map(` / `Object.entries` on native Vec/Set/Map inputs,
+    // and zero per-field IIFE wrappers on `Box`/`Option<Box>` Rust→JS outputs.
+    assert!(
+        !all_js.contains(".map(") && !all_js.contains("Object.entries("),
+        "native Vec/Set/Map JS→Rust must use direct loops without .map/Object.entries:\n{all_js}"
+    );
+    assert!(
+        all_js.contains("Set.prototype.isPrototypeOf(")
+            && all_js.contains("Map.prototype.isPrototypeOf("),
+        "expected Set/Map fast paths:\n{all_js}"
+    );
+    assert!(
+        !all_js.contains("=> __rt.bstr_out("),
+        "expected IIFE-free Box/Option Rust→JS unwrapping:\n{all_js}"
+    );
+
+    let mut program = Vec::new();
+    program.extend(helpers);
+    program.extend(stmts);
+    program.extend(wrappers);
+    let program_src: String = program.iter().map(jsast::stmt_to_string).collect();
+
+    let script = format!(
+        r#"
+        {program_src}
+
+        // Vec<String> empty & non-empty roundtrip.
+        assert.deepStrictEqual(rt_vec_str([]), []);
+        assert.deepStrictEqual(rt_vec_str(["alpha", "βeta"]), ["alpha", "βeta"]);
+
+        // Set<i32> & Set<String>: Set, Array, generator iterable, empty, null/undefined.
+        assert.deepStrictEqual([...rt_set_i32(new Set([3, 1, 4]))], [3, 1, 4]);
+        assert.deepStrictEqual([...rt_set_i32([9, 8])], [9, 8]);
+        assert.deepStrictEqual([...rt_set_i32((function*() {{ yield 7; yield 6; }})())], [7, 6]);
+        assert.deepStrictEqual([...rt_set_i32(new Set())], []);
+        assert.deepStrictEqual([...rt_set_i32(null)], []);
+        assert.deepStrictEqual([...rt_set_str(new Set(["rust", "js"]))], ["rust", "js"]);
+        assert.deepStrictEqual([...rt_set_str(undefined)], []);
+
+        // String-keyed Map: plain object (including own "__proto__"), Map, empty, null.
+        const protoObj = Object.defineProperty({{ a: 1 }}, "__proto__", {{
+          value: 42, enumerable: true, writable: true, configurable: true
+        }});
+        const outProto = rt_map_str_i32(protoObj);
+        assert.strictEqual(outProto.a, 1);
+        assert.strictEqual(Object.getOwnPropertyDescriptor(outProto, "__proto__").value, 42);
+        assert.deepStrictEqual(rt_map_str_i32(new Map([["k", 7]])), {{ k: 7 }});
+        assert.deepStrictEqual(rt_map_str_i32({{}}), {{}});
+        assert.deepStrictEqual(rt_map_str_i32(null), {{}});
+
+        // Non-string-keyed Map: Map, array of pairs, empty, undefined.
+        assert.deepStrictEqual([...rt_map_i32_str(new Map([[1, "one"], [2, "two"]]))], [[1, "one"], [2, "two"]]);
+        assert.deepStrictEqual([...rt_map_i32_str([[5, "five"]])], [[5, "five"]]);
+        assert.deepStrictEqual([...rt_map_i32_str(new Map())], []);
+        assert.deepStrictEqual([...rt_map_i32_str(undefined)], []);
+
+        // Box<String> & Option<Box<String>> IIFE-free Rust→JS roundtrip.
+        assert.deepStrictEqual(rt_node({{ boxed: "hi", optBox: "there" }}), {{ boxed: "hi", optBox: "there" }});
+        assert.deepStrictEqual(rt_node({{ boxed: "only" }}), {{ boxed: "only", optBox: undefined }});
+        "#
+    );
+    run_node_script(&script);
+}

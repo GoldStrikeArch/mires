@@ -124,6 +124,23 @@ impl MarshalPool {
                 if is_nominal_adt(cx.table, cyc_ty) {
                     self.cyclic.insert((cyc_ty, cyc_dir, cyc_style));
                     marked_nominal = true;
+                } else {
+                    let cyc_mode = ConvertMode {
+                        dir: cyc_dir,
+                        convert_str_refs: mode.convert_str_refs,
+                        style: cyc_style,
+                    };
+                    let (_, cyc_plan) = classify(cx, cyc_ty, cyc_mode);
+                    if matches!(
+                        cyc_plan,
+                        MarshalPlan::Vec { .. }
+                            | MarshalPlan::MapEntries(_)
+                            | MarshalPlan::SetEntries(_)
+                            | MarshalPlan::StdHashMap(_)
+                            | MarshalPlan::StdHashSet(_)
+                    ) {
+                        self.cyclic.insert((cyc_ty, cyc_dir, cyc_style));
+                    }
                 }
             }
             if !marked_nominal {
@@ -174,6 +191,16 @@ impl MarshalPool {
     /// Drains all synthesized helper declarations `(name, function_stmt)` in deterministic order.
     pub fn take_helpers(&mut self) -> Vec<(String, Stmt)> {
         std::mem::take(&mut self.defs)
+    }
+}
+
+/// Whether `expr` is a shallow, getter-free property chain rooted at an identifier (`a`, `a._0`,
+/// `a.next._0`) on a Mires-owned Rust value.
+fn is_cheap_pure_rust_read(expr: &Expr, max_depth: usize) -> bool {
+    match expr {
+        Expr::Ident(_) => true,
+        Expr::Member(base, _) if max_depth > 0 => is_cheap_pure_rust_read(base, max_depth - 1),
+        _ => false,
     }
 }
 
@@ -333,6 +360,21 @@ impl<'a, 'p> MarshalEmitter<'a, 'p> {
         let name = self.fresh(prefix);
         let body = f(self, jsast::id(name.clone()));
         jsast::call(jsast::arrow(vec![name], body), vec![expr])
+    }
+
+    /// Rust→JS variant of [`Self::bind_once`]: Mires-owned Rust structs/enums/slots have no JS
+    /// getters, so shallow member chains rooted at an identifier (`a._0`, `a.next`) can be read
+    /// directly without introducing a per-node IIFE closure.
+    pub(super) fn bind_once_rust(
+        &mut self,
+        expr: Expr,
+        prefix: &str,
+        f: impl FnOnce(&mut Self, Expr) -> Expr,
+    ) -> Expr {
+        if is_cheap_pure_rust_read(&expr, 2) {
+            return f(self, expr);
+        }
+        self.bind_once(expr, prefix, f)
     }
 
     pub(super) fn js_to_rust(&mut self, expr: Expr, ty: TypeId) -> Expr {

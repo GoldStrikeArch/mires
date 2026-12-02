@@ -91,7 +91,7 @@ impl MarshalEmitter<'_, '_> {
             let raw = jsast::rt_call("read_array", vec![expr, jsast::num(len as f64)]);
             return self.rust_to_js(raw, info.inner_ty);
         }
-        self.bind_once(expr, "bx", |this, p| {
+        self.bind_once_rust(expr, "bx", |this, p| {
             let raw = jsast::index(
                 jsast::member(p.clone(), rcgjs_object::ptr::BUF),
                 jsast::member(p, rcgjs_object::ptr::OFF),
@@ -102,7 +102,7 @@ impl MarshalEmitter<'_, '_> {
 
     fn option_rust_to_js(&mut self, expr: Expr, opt: &OptionInfo) -> Expr {
         let json_codec = self.is_json_codec();
-        self.bind_once(expr, "o", |this, v| {
+        self.bind_once_rust(expr, "o", |this, v| {
             let Some(is_none) = this.enum_variant_test(opt.ty, opt.repr, opt.none_idx, v.clone())
             else {
                 return v;
@@ -758,47 +758,26 @@ impl MarshalEmitter<'_, '_> {
         let m_id = jsast::id(m_name.clone());
         let out_name = self.fresh("out");
         let out_id = jsast::id(out_name.clone());
-        let es_name = self.fresh("es");
-        let es_id = jsast::id(es_name.clone());
-        let i_name = self.fresh("i");
-        let i_id = jsast::id(i_name.clone());
-        let p_name = self.fresh("p");
-        let p_id = jsast::id(p_name.clone());
+        let rk_name = self.fresh("rk");
+        let rk_id = jsast::id(rk_name.clone());
+        let re_name = self.fresh("re");
+        let re_id = jsast::id(re_name.clone());
 
         let init_out = if string_key {
             jsast::object(Vec::new())
         } else {
             jsast::new(jsast::id("Map"), Vec::new())
         };
-        let mut stmts = vec![
-            jsast::const_(out_name, init_out),
-            jsast::const_(
-                es_name,
-                jsast::method_call(
-                    jsast::id("Array"),
-                    "from",
-                    vec![jsast::method_call(m_id, "entries", Vec::new())],
-                ),
-            ),
-            jsast::let_(i_name, jsast::num(0)),
-        ];
 
-        let raw_key = jsast::index(p_id.clone(), jsast::num(0));
         let js_key = if string_key && self.cx.bstr {
-            jsast::rt_call("bstr_out", vec![raw_key])
+            jsast::rt_call("bstr_out", vec![rk_id])
         } else {
-            raw_key
+            rk_id
         };
-
-        let raw_entry = jsast::index(p_id, jsast::num(1));
-        let mut loop_body = vec![jsast::const_(
-            p_name,
-            jsast::index(es_id.clone(), i_id.clone()),
-        )];
 
         let opt_name = self.fresh("ev");
         let opt_id = jsast::id(opt_name.clone());
-        loop_body.push(jsast::const_(opt_name, jsast::member(raw_entry, "value")));
+        let mut cb_body = vec![jsast::const_(opt_name, jsast::member(re_id, "value"))];
 
         let store_stmts = |this: &mut Self, raw_val: Expr| -> Vec<Stmt> {
             let js_val = if val_is_zst {
@@ -833,27 +812,26 @@ impl MarshalEmitter<'_, '_> {
                     opt_id,
                 );
                 let body_stmts = store_stmts(self, payload);
-                loop_body.push(jsast::if_(jsast::not(is_none), body_stmts));
+                cb_body.push(jsast::if_(jsast::not(is_none), body_stmts));
             } else {
                 let body_stmts = store_stmts(self, opt_id);
-                loop_body.extend(body_stmts);
+                cb_body.extend(body_stmts);
             }
         } else {
             let (is_none, unwrapped) = self.dynamic_map_entry_unwrap(opt_id, info.val_ty);
             let body_stmts = store_stmts(self, unwrapped);
-            loop_body.push(jsast::if_(jsast::not(is_none), body_stmts));
+            cb_body.push(jsast::if_(jsast::not(is_none), body_stmts));
         }
 
-        loop_body.push(jsast::expr_stmt(jsast::compound_assign(
-            jsast::CompoundOp::Add,
-            i_id.clone(),
-            jsast::num(1),
-        )));
-        stmts.push(jsast::while_(
-            jsast::binary(BinOp::Lt, i_id, jsast::member(es_id, "length")),
-            loop_body,
-        ));
-        stmts.push(jsast::ret(out_id));
+        let stmts = vec![
+            jsast::const_(out_name, init_out),
+            jsast::expr_stmt(jsast::method_call(
+                m_id,
+                "forEach",
+                vec![jsast::arrow_block(vec![re_name, rk_name], cb_body)],
+            )),
+            jsast::ret(out_id),
+        ];
         jsast::call(jsast::arrow_block(vec![m_name], stmts), vec![expr])
     }
 
@@ -864,43 +842,23 @@ impl MarshalEmitter<'_, '_> {
             let hs_id = jsast::id(hs_name.clone());
             let out_name = self.fresh("out");
             let out_id = jsast::id(out_name.clone());
-            let ks_name = self.fresh("ks");
-            let ks_id = jsast::id(ks_name.clone());
-            let i_name = self.fresh("i");
-            let i_id = jsast::id(i_name.clone());
+            let k_name = self.fresh("k");
+            let k_id = jsast::id(k_name.clone());
+            let v_name = self.fresh("_v");
             let stmts = vec![
                 jsast::const_(out_name, jsast::new(jsast::id("Set"), Vec::new())),
-                jsast::const_(
-                    ks_name,
-                    jsast::method_call(
-                        jsast::id("Array"),
-                        "from",
-                        vec![jsast::method_call(hs_id, "keys", Vec::new())],
-                    ),
-                ),
-                jsast::let_(i_name, jsast::num(0)),
-                jsast::while_(
-                    jsast::binary(
-                        BinOp::Lt,
-                        i_id.clone(),
-                        jsast::member(ks_id.clone(), "length"),
-                    ),
-                    vec![
-                        jsast::expr_stmt(jsast::method_call(
+                jsast::expr_stmt(jsast::method_call(
+                    hs_id,
+                    "forEach",
+                    vec![jsast::arrow_block(
+                        vec![v_name, k_name],
+                        vec![jsast::expr_stmt(jsast::method_call(
                             out_id.clone(),
                             "add",
-                            vec![jsast::rt_call(
-                                "bstr_out",
-                                vec![jsast::index(ks_id, i_id.clone())],
-                            )],
-                        )),
-                        jsast::expr_stmt(jsast::compound_assign(
-                            jsast::CompoundOp::Add,
-                            i_id,
-                            jsast::num(1),
-                        )),
-                    ],
-                ),
+                            vec![jsast::rt_call("bstr_out", vec![k_id])],
+                        ))],
+                    )],
+                )),
                 jsast::ret(out_id),
             ];
             return jsast::call(jsast::arrow_block(vec![hs_name], stmts), vec![expr]);

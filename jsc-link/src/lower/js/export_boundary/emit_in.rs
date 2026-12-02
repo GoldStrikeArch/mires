@@ -343,14 +343,21 @@ impl MarshalEmitter<'_, '_> {
 
     fn string_js_to_rust_unchecked(&mut self, expr: Expr, str_ty: TypeId) -> Expr {
         if self.cx.heap.native_string_enabled {
+            let v_name = self.fresh("v");
             let s_name = self.fresh("s");
             let s_id = jsast::id(s_name.clone());
-            let encoded = jsast::rt_call("bstr_in", vec![expr]);
+            let encoded = jsast::rt_call("bstr_in", vec![jsast::id(v_name.clone())]);
             let obj = jsast::object_of(vec![
                 ("s", s_id.clone()),
                 ("cap", jsast::member(s_id, "length")),
             ]);
-            return jsast::call(jsast::arrow(vec![s_name], obj), vec![encoded]);
+            return jsast::call(
+                jsast::arrow_block(
+                    vec![v_name],
+                    vec![jsast::const_(s_name, encoded), jsast::ret(obj)],
+                ),
+                vec![expr],
+            );
         }
 
         let (vec_key, vec_ty_opt, str_extras) =
@@ -942,8 +949,90 @@ impl MarshalEmitter<'_, '_> {
         init_stmts
     }
 
+    fn native_vec_elem_info(&self, elem_ty: TypeId) -> NativeVecElem {
+        let elem_desc = self.cx.table.get(elem_ty);
+        let is_zst = elem_desc.is_some_and(|d| d.layout.zst);
+        let elem_needs = !is_zst && self.needs_js_to_rust_value(elem_ty);
+        let ta_kind = if is_zst {
+            None
+        } else {
+            crate::analysis::heap::native_vec_ta_kind(self.cx.table, elem_ty)
+        };
+        let peeled_elem = self.cx.table.peeled(elem_ty);
+        let tracked = !is_zst
+            && ta_kind.is_none()
+            && self.cx.heap.needs_box_tracking(self.cx.table, elem_ty)
+            && self.cx.table.is_indirect(peeled_elem)
+            && value::is_slot_pointee(self.cx.table, peeled_elem);
+        NativeVecElem {
+            elem_ty,
+            is_zst,
+            elem_needs,
+            ta_kind,
+            tracked,
+        }
+    }
+
+    fn native_vec_empty_buf(ta_kind: Option<u8>) -> Expr {
+        match ta_kind {
+            Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![jsast::num(0)]),
+            None => jsast::array(Vec::new()),
+        }
+    }
+
+    fn native_vec_alloc_buf(ta_kind: Option<u8>, len: Expr) -> Expr {
+        match ta_kind {
+            Some(k) => jsast::new(jsast::id(TA_CTORS[k as usize]), vec![len]),
+            None => jsast::new(jsast::id("Array"), vec![len]),
+        }
+    }
+
     fn native_vec_js_to_rust(&mut self, expr: Expr, info: NativeVecElem) -> Expr {
-        self.bind_once(expr, "a", |this, a| {
+        if info.elem_needs && !info.is_zst {
+            let a_name = self.fresh("a");
+            let a_id = jsast::id(a_name.clone());
+            let n_name = self.fresh("n");
+            let n_id = jsast::id(n_name.clone());
+            let out_name = self.fresh("out");
+            let out_id = jsast::id(out_name.clone());
+            let i_name = self.fresh("i");
+            let i_id = jsast::id(i_name.clone());
+            let converted = self.js_to_rust(jsast::index(a_id.clone(), i_id.clone()), info.elem_ty);
+            let buf = if info.tracked {
+                jsast::rt_call("nv_box_track_arr", vec![out_id.clone()])
+            } else {
+                out_id.clone()
+            };
+            let stmts = vec![
+                jsast::const_(n_name, jsast::member(a_id, "length")),
+                jsast::if_(
+                    jsast::binary(BinOp::StrictEq, n_id.clone(), jsast::num(0)),
+                    vec![jsast::ret(jsast::object_of(vec![
+                        ("buf", Self::native_vec_empty_buf(info.ta_kind)),
+                        ("len", jsast::num(0)),
+                    ]))],
+                ),
+                jsast::const_(
+                    out_name,
+                    Self::native_vec_alloc_buf(info.ta_kind, n_id.clone()),
+                ),
+                jsast::let_(i_name, jsast::num(0)),
+                jsast::while_(
+                    jsast::binary(BinOp::Lt, i_id.clone(), n_id.clone()),
+                    vec![
+                        jsast::assign_stmt(jsast::index(out_id, i_id.clone()), converted),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            jsast::CompoundOp::Add,
+                            i_id,
+                            jsast::num(1),
+                        )),
+                    ],
+                ),
+                jsast::ret(jsast::object_of(vec![("buf", buf), ("len", n_id)])),
+            ];
+            return jsast::call(jsast::arrow_block(vec![a_name], stmts), vec![expr]);
+        }
+        self.bind_once(expr, "a", |_this, a| {
             if info.is_zst {
                 return jsast::object_of(vec![
                     ("buf", jsast::undefined()),
@@ -951,11 +1040,7 @@ impl MarshalEmitter<'_, '_> {
                 ]);
             }
             let len = jsast::member(a.clone(), "length");
-            let mapped = if info.elem_needs {
-                let e_name = this.fresh("e");
-                let converted = this.js_to_rust(jsast::id(e_name.clone()), info.elem_ty);
-                jsast::method_call(a, "map", vec![jsast::arrow(vec![e_name], converted)])
-            } else if info.ta_kind.is_some() {
+            let mapped = if info.ta_kind.is_some() {
                 a
             } else {
                 jsast::method_call(a, "slice", Vec::new())
@@ -976,6 +1061,30 @@ impl MarshalEmitter<'_, '_> {
         let key_is_bstr_str = self.cx.converts_str_refs()
             && !self.convert_str_refs
             && is_str_ref_ty(self.cx.table, info.key_ty);
+        let pair_is_plain_tuple = !self.cx.table.is_zst(info.pair_ty)
+            && !self.cx.table.is_zst(info.key_ty)
+            && !self.cx.table.is_zst(info.val_ty)
+            && self
+                .cx
+                .table
+                .get(info.pair_ty)
+                .and_then(|d| d.js.transparent)
+                .is_none()
+            && matches!(
+                self.cx
+                    .table
+                    .get(self.cx.table.peeled(info.pair_ty))
+                    .map(|d| &d.kind),
+                Some(TypeKind::Tuple(elems)) if elems.len() == 2
+            );
+        if !self.is_export_checked()
+            && !self.is_json_codec()
+            && self.cx.heap.native_vec_enabled
+            && info.is_global
+            && pair_is_plain_tuple
+        {
+            return self.native_map_entries_js_to_rust(expr, info, string_key, key_is_bstr_str);
+        }
         let entries_expr = if self.is_export_checked() {
             let m_name = self.fresh("m");
             let m_id = jsast::id(m_name.clone());
@@ -1004,10 +1113,215 @@ impl MarshalEmitter<'_, '_> {
         self.vec_js_to_rust(entries_expr, info.vec_ty, info.pair_ty, info.is_global)
     }
 
+    fn native_map_entries_js_to_rust(
+        &mut self,
+        expr: Expr,
+        info: &MapEntriesInfo,
+        string_key: bool,
+        key_is_bstr_str: bool,
+    ) -> Expr {
+        let pair_info = self.native_vec_elem_info(info.pair_ty);
+        let wrap_buf = |out: Expr| -> Expr {
+            if pair_info.tracked {
+                jsast::rt_call("nv_box_track_arr", vec![out])
+            } else {
+                out
+            }
+        };
+        let empty_ret = || {
+            jsast::ret(jsast::object_of(vec![
+                ("buf", jsast::array(Vec::new())),
+                ("len", jsast::num(0)),
+            ]))
+        };
+        let convert_pair = |this: &mut Self, k_raw: Expr, v_raw: Expr| -> Expr {
+            let k_in = if key_is_bstr_str {
+                this.cx.str_ref_in(k_raw)
+            } else {
+                k_raw
+            };
+            let k_conv = this.js_to_rust(k_in, info.key_ty);
+            let v_conv = this.js_to_rust(v_raw, info.val_ty);
+            jsast::array(vec![k_conv, v_conv])
+        };
+
+        let m_name = self.fresh("m");
+        let m_id = jsast::id(m_name.clone());
+        let is_map = jsast::method_call(
+            jsast::member(jsast::id("Map"), "prototype"),
+            "isPrototypeOf",
+            vec![m_id.clone()],
+        );
+
+        let mn_name = self.fresh("n");
+        let mn_id = jsast::id(mn_name.clone());
+        let mout_name = self.fresh("out");
+        let mout_id = jsast::id(mout_name.clone());
+        let mi_name = self.fresh("i");
+        let mi_id = jsast::id(mi_name.clone());
+        let mk_name = self.fresh("k");
+        let mv_name = self.fresh("v");
+        let map_pair = convert_pair(
+            self,
+            jsast::id(mk_name.clone()),
+            jsast::id(mv_name.clone()),
+        );
+        let map_branch = vec![
+            jsast::const_(mn_name, jsast::member(m_id.clone(), "size")),
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, mn_id.clone(), jsast::num(0)),
+                vec![empty_ret()],
+            ),
+            jsast::const_(
+                mout_name,
+                jsast::new(jsast::id("Array"), vec![mn_id.clone()]),
+            ),
+            jsast::let_(mi_name, jsast::num(0)),
+            jsast::expr_stmt(jsast::method_call(
+                m_id.clone(),
+                "forEach",
+                vec![jsast::arrow_block(
+                    vec![mv_name, mk_name],
+                    vec![
+                        jsast::assign_stmt(jsast::index(mout_id.clone(), mi_id.clone()), map_pair),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            jsast::CompoundOp::Add,
+                            mi_id,
+                            jsast::num(1),
+                        )),
+                    ],
+                )],
+            )),
+            jsast::ret(jsast::object_of(vec![
+                ("buf", wrap_buf(mout_id)),
+                ("len", mn_id),
+            ])),
+        ];
+
+        let mut stmts = vec![
+            jsast::if_(
+                jsast::binary(BinOp::Eq, m_id.clone(), jsast::null()),
+                vec![empty_ret()],
+            ),
+            jsast::if_(is_map, map_branch),
+        ];
+
+        if string_key {
+            let ks_name = self.fresh("ks");
+            let ks_id = jsast::id(ks_name.clone());
+            let kn_name = self.fresh("n");
+            let kn_id = jsast::id(kn_name.clone());
+            let kout_name = self.fresh("out");
+            let kout_id = jsast::id(kout_name.clone());
+            let ki_name = self.fresh("i");
+            let ki_id = jsast::id(ki_name.clone());
+            let k_name = self.fresh("k");
+            let k_id = jsast::id(k_name.clone());
+            let obj_pair = convert_pair(
+                self,
+                k_id.clone(),
+                jsast::index(m_id.clone(), k_id),
+            );
+            stmts.push(jsast::const_(
+                ks_name,
+                jsast::method_call(jsast::id("Object"), "keys", vec![m_id]),
+            ));
+            stmts.push(jsast::const_(kn_name, jsast::member(ks_id.clone(), "length")));
+            stmts.push(jsast::if_(
+                jsast::binary(BinOp::StrictEq, kn_id.clone(), jsast::num(0)),
+                vec![empty_ret()],
+            ));
+            stmts.push(jsast::const_(
+                kout_name,
+                jsast::new(jsast::id("Array"), vec![kn_id.clone()]),
+            ));
+            stmts.push(jsast::let_(ki_name, jsast::num(0)));
+            stmts.push(jsast::while_(
+                jsast::binary(BinOp::Lt, ki_id.clone(), kn_id.clone()),
+                vec![
+                    jsast::const_(k_name, jsast::index(ks_id, ki_id.clone())),
+                    jsast::assign_stmt(jsast::index(kout_id.clone(), ki_id.clone()), obj_pair),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        ki_id,
+                        jsast::num(1),
+                    )),
+                ],
+            ));
+            stmts.push(jsast::ret(jsast::object_of(vec![
+                ("buf", wrap_buf(kout_id)),
+                ("len", kn_id),
+            ])));
+        } else {
+            let arr_name = self.fresh("arr");
+            let arr_id = jsast::id(arr_name.clone());
+            let an_name = self.fresh("n");
+            let an_id = jsast::id(an_name.clone());
+            let aout_name = self.fresh("out");
+            let aout_id = jsast::id(aout_name.clone());
+            let ai_name = self.fresh("i");
+            let ai_id = jsast::id(ai_name.clone());
+            let p_name = self.fresh("p");
+            let p_id = jsast::id(p_name.clone());
+            let arr_pair = convert_pair(
+                self,
+                jsast::index(p_id.clone(), jsast::num(0)),
+                jsast::index(p_id, jsast::num(1)),
+            );
+            stmts.push(jsast::const_(
+                arr_name,
+                jsast::cond(
+                    jsast::method_call(jsast::id("Array"), "isArray", vec![m_id.clone()]),
+                    m_id.clone(),
+                    jsast::method_call(jsast::id("Array"), "from", vec![m_id]),
+                ),
+            ));
+            stmts.push(jsast::const_(
+                an_name,
+                jsast::member(arr_id.clone(), "length"),
+            ));
+            stmts.push(jsast::if_(
+                jsast::binary(BinOp::StrictEq, an_id.clone(), jsast::num(0)),
+                vec![empty_ret()],
+            ));
+            stmts.push(jsast::const_(
+                aout_name,
+                jsast::new(jsast::id("Array"), vec![an_id.clone()]),
+            ));
+            stmts.push(jsast::let_(ai_name, jsast::num(0)));
+            stmts.push(jsast::while_(
+                jsast::binary(BinOp::Lt, ai_id.clone(), an_id.clone()),
+                vec![
+                    jsast::const_(p_name, jsast::index(arr_id, ai_id.clone())),
+                    jsast::assign_stmt(jsast::index(aout_id.clone(), ai_id.clone()), arr_pair),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        ai_id,
+                        jsast::num(1),
+                    )),
+                ],
+            ));
+            stmts.push(jsast::ret(jsast::object_of(vec![
+                ("buf", wrap_buf(aout_id)),
+                ("len", an_id),
+            ])));
+        }
+
+        jsast::call(jsast::arrow_block(vec![m_name], stmts), vec![expr])
+    }
+
     fn set_entries_js_to_rust(&mut self, expr: Expr, info: &SetEntriesInfo) -> Expr {
         let elem_is_bstr_str = self.cx.converts_str_refs()
             && !self.convert_str_refs
             && is_str_ref_ty(self.cx.table, info.elem_ty);
+        if !self.is_export_checked()
+            && !self.is_json_codec()
+            && self.cx.heap.native_vec_enabled
+            && info.is_global
+            && !self.cx.table.is_zst(info.elem_ty)
+        {
+            return self.native_set_entries_js_to_rust(expr, info, elem_is_bstr_str);
+        }
         let items_expr = if self.is_export_checked() {
             let s_name = self.fresh("s");
             let s_id = jsast::id(s_name.clone());
@@ -1044,6 +1358,140 @@ impl MarshalEmitter<'_, '_> {
             items_expr
         };
         self.vec_js_to_rust(items_expr, info.vec_ty, info.elem_ty, info.is_global)
+    }
+
+    fn native_set_entries_js_to_rust(
+        &mut self,
+        expr: Expr,
+        info: &SetEntriesInfo,
+        elem_is_bstr_str: bool,
+    ) -> Expr {
+        let elem_info = self.native_vec_elem_info(info.elem_ty);
+        let wrap_buf = |out: Expr| -> Expr {
+            if elem_info.tracked {
+                jsast::rt_call("nv_box_track_arr", vec![out])
+            } else {
+                out
+            }
+        };
+        let empty_ret = || {
+            jsast::ret(jsast::object_of(vec![
+                ("buf", Self::native_vec_empty_buf(elem_info.ta_kind)),
+                ("len", jsast::num(0)),
+            ]))
+        };
+        let convert_elem = |this: &mut Self, raw: Expr| -> Expr {
+            let in_e = if elem_is_bstr_str {
+                this.cx.str_ref_in(raw)
+            } else {
+                raw
+            };
+            if elem_info.elem_needs {
+                this.js_to_rust(in_e, info.elem_ty)
+            } else {
+                in_e
+            }
+        };
+
+        let s_name = self.fresh("s");
+        let s_id = jsast::id(s_name.clone());
+        let is_set = jsast::method_call(
+            jsast::member(jsast::id("Set"), "prototype"),
+            "isPrototypeOf",
+            vec![s_id.clone()],
+        );
+
+        let sn_name = self.fresh("n");
+        let sn_id = jsast::id(sn_name.clone());
+        let sout_name = self.fresh("out");
+        let sout_id = jsast::id(sout_name.clone());
+        let si_name = self.fresh("i");
+        let si_id = jsast::id(si_name.clone());
+        let se_name = self.fresh("e");
+        let set_elem = convert_elem(self, jsast::id(se_name.clone()));
+        let set_branch = vec![
+            jsast::const_(sn_name, jsast::member(s_id.clone(), "size")),
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, sn_id.clone(), jsast::num(0)),
+                vec![empty_ret()],
+            ),
+            jsast::const_(
+                sout_name,
+                Self::native_vec_alloc_buf(elem_info.ta_kind, sn_id.clone()),
+            ),
+            jsast::let_(si_name, jsast::num(0)),
+            jsast::expr_stmt(jsast::method_call(
+                s_id.clone(),
+                "forEach",
+                vec![jsast::arrow_block(
+                    vec![se_name],
+                    vec![
+                        jsast::assign_stmt(jsast::index(sout_id.clone(), si_id.clone()), set_elem),
+                        jsast::expr_stmt(jsast::compound_assign(
+                            jsast::CompoundOp::Add,
+                            si_id,
+                            jsast::num(1),
+                        )),
+                    ],
+                )],
+            )),
+            jsast::ret(jsast::object_of(vec![
+                ("buf", wrap_buf(sout_id)),
+                ("len", sn_id),
+            ])),
+        ];
+
+        let arr_name = self.fresh("arr");
+        let arr_id = jsast::id(arr_name.clone());
+        let an_name = self.fresh("n");
+        let an_id = jsast::id(an_name.clone());
+        let aout_name = self.fresh("out");
+        let aout_id = jsast::id(aout_name.clone());
+        let ai_name = self.fresh("i");
+        let ai_id = jsast::id(ai_name.clone());
+        let arr_elem = convert_elem(self, jsast::index(arr_id.clone(), ai_id.clone()));
+
+        let stmts = vec![
+            jsast::if_(
+                jsast::binary(BinOp::Eq, s_id.clone(), jsast::null()),
+                vec![empty_ret()],
+            ),
+            jsast::if_(is_set, set_branch),
+            jsast::const_(
+                arr_name,
+                jsast::cond(
+                    jsast::method_call(jsast::id("Array"), "isArray", vec![s_id.clone()]),
+                    s_id.clone(),
+                    jsast::method_call(jsast::id("Array"), "from", vec![s_id]),
+                ),
+            ),
+            jsast::const_(an_name, jsast::member(arr_id, "length")),
+            jsast::if_(
+                jsast::binary(BinOp::StrictEq, an_id.clone(), jsast::num(0)),
+                vec![empty_ret()],
+            ),
+            jsast::const_(
+                aout_name,
+                Self::native_vec_alloc_buf(elem_info.ta_kind, an_id.clone()),
+            ),
+            jsast::let_(ai_name, jsast::num(0)),
+            jsast::while_(
+                jsast::binary(BinOp::Lt, ai_id.clone(), an_id.clone()),
+                vec![
+                    jsast::assign_stmt(jsast::index(aout_id.clone(), ai_id.clone()), arr_elem),
+                    jsast::expr_stmt(jsast::compound_assign(
+                        jsast::CompoundOp::Add,
+                        ai_id,
+                        jsast::num(1),
+                    )),
+                ],
+            ),
+            jsast::ret(jsast::object_of(vec![
+                ("buf", wrap_buf(aout_id)),
+                ("len", an_id),
+            ])),
+        ];
+        jsast::call(jsast::arrow_block(vec![s_name], stmts), vec![expr])
     }
 
     pub(super) fn mires_js_hashmap_export_js_to_rust(

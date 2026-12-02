@@ -296,18 +296,20 @@ globalThis.__rt._bv = null;
 // Raw slice metadata can describe an allocator's uninitialized byte block, or a
 // byte slice over wider storage (`byte` is 1 for u8, -1 for i8).
 globalThis.__rt.slice_from_parts = (p, len, byte) => {
-  if (p === undefined && len === 0) {
+  if (p !== null && typeof p === "object") {
+    const b = p.$b;
+    if (b !== null && typeof b === "object") {
+      if (p.$s !== undefined) {
+        if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
+        return { $b: b, $o: p.$o, $l: 0, $s: p.$s };
+      }
+      if (globalThis.__rt._bv !== null && byte !== undefined && (p.$es !== undefined || b[globalThis.__rt._view_sym] !== undefined)) {
+        return globalThis.__rt._bv.slice(p, len, byte);
+      }
+      return { $b: b, $o: p.$o, $l: len };
+    }
+  } else if (p === undefined && len === 0) {
     return { $b: Object.freeze([]), $o: 0, $l: 0 };
-  }
-  if (typeof p === "object" && p !== null && typeof p.$b === "object" && p.$b !== null) {
-    if (p.$s !== undefined) {
-      if (len > 0) throw __rt.abort_error(new Error("rustc_codegen_js: cannot view " + p.$s + "-byte non-scalar elements as a byte slice"));
-      return { $b: p.$b, $o: p.$o, $l: 0, $s: p.$s };
-    }
-    if (byte !== undefined && globalThis.__rt._bv !== null && (p.$es !== undefined || p.$b[globalThis.__rt._view_sym] !== undefined)) {
-      return globalThis.__rt._bv.slice(p, len, byte);
-    }
-    return { $b: p.$b, $o: p.$o, $l: len };
   }
   if (typeof p === "number") {
     if (p > 0 && p < 4096) {
@@ -356,23 +358,28 @@ globalThis.__rt.sfp = (p, len) =>
 // A u8/i8 slice reference establishes initialized byte storage. Word reads must
 // alias these bytes. Raw slices and MaybeUninit slices do not establish this fact.
 globalThis.__rt.byte_slice_ref = (p, signed) => {
+  const b = p.$b;
+  if (globalThis.__rt._bv === null) {
+    if (b !== null && typeof b === "object") {
+      const block = globalThis.__rt._blk_get(b);
+      if (block !== undefined && block.es === 1 && block.fresh) block.fresh = false;
+    }
+    return p;
+  }
   if (
     p.$s === undefined &&
-    typeof p.$b === "object" && p.$b !== null &&
-    p.$b[globalThis.__rt._view_sym] === undefined &&
-    p.$b[globalThis.__rt._freed] !== true
+    typeof b === "object" && b !== null &&
+    b[globalThis.__rt._view_sym] === undefined &&
+    b[globalThis.__rt._freed] !== true
   ) {
-    const block = globalThis.__rt._blk_get(p.$b);
+    const block = globalThis.__rt._blk_get(b);
     if (block === undefined) return p;
-    if (block.typed === undefined || block.typed === p.$b) {
+    if (block.typed === undefined || block.typed === b) {
       if (block.es === 1 && block.fresh) block.fresh = false;
       return p;
     }
   }
-  if (globalThis.__rt._bv !== null) return globalThis.__rt._bv.byte_slice_ref(p, !!signed);
-  const block = globalThis.__rt._heap_block(p.$b);
-  if (block !== undefined && block.es === 1) block.fresh = false;
-  return p;
+  return globalThis.__rt._bv.byte_slice_ref(p, !!signed);
 };
 
 // `p as usize`: the synthetic address of a pointer, where `size` is the size of
@@ -827,6 +834,7 @@ globalThis.__rt.resolve_addr = (() => {
     }
     const live = globalThis.__rt._live_addrs;
     const byBase = live.byBase;
+    if (byBase.size === 0 && live.large.size === 0) return addr;
     let entry = byBase.get(addr);
     if (entry === undefined) {
       for (let sz = 16; sz <= 4096; sz *= 2) {
@@ -1973,6 +1981,15 @@ globalThis.__rt._put = (buf, off, value, heap) => {
     buf[off] = value;
     return;
   }
+  if (typeof off === "number" && heap === false) {
+    const old = buf[off];
+    if (old !== null && typeof old === "object") {
+      if (old !== value) globalThis.__rt.overwrite(old, value);
+    } else {
+      buf[off] = value;
+    }
+    return;
+  }
   if (off === "__proto__") {
     value = _put_proto(buf, value);
   } else {
@@ -2929,8 +2946,12 @@ globalThis.__rt.chunk_slice = (p, len, width) => {
 globalThis.__rt._offset0_of = null;
 globalThis.__rt.note_prefix = (obj, chain) => {
   if (obj !== null && typeof obj === "object") {
-    if (globalThis.__rt._offset0_of === null) globalThis.__rt._offset0_of = new WeakMap();
-    globalThis.__rt._offset0_of.set(obj, chain);
+    let m = globalThis.__rt._offset0_of;
+    if (m === null) {
+      m = new WeakMap();
+      globalThis.__rt._offset0_of = m;
+    }
+    m.set(obj, chain);
   }
   return obj;
 };
@@ -7415,15 +7436,17 @@ globalThis.__rt._bstr_memo_clear = () => {
   if (_bsub_clear !== undefined) _bsub_clear();
 };
 
-// _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 4-entry long and short
-// subslice/short-string ring caches outside `_bstr_memo` so bundles using only
-// `bstr_utf8_bytes` (without `bstr_of` or `bstr_bytes`) tree-shake them.
+// _bstr_sub_reset / _bsub_* / _bshort_*: isolate the 5-entry long (pinned root +
+// 4-slot child ring) and 8-entry short subslice/short-string ring caches outside
+// `_bstr_memo` so bundles using only `bstr_utf8_bytes` tree-shake them.
 globalThis.__rt._bstr_sub_reset = () => {
-  _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = "";
-  _bsub_v0 = _bsub_v1 = _bsub_v2 = _bsub_v3 = undefined;
+  _bsub_k0 = _bsub_k1 = _bsub_k2 = _bsub_k3 = _bsub_k4 = "";
+  _bsub_v0 = _bsub_v1 = _bsub_v2 = _bsub_v3 = _bsub_v4 = undefined;
   _bsub_i = 0;
   _bshort_k0 = _bshort_k1 = _bshort_k2 = _bshort_k3 = "";
+  _bshort_k4 = _bshort_k5 = _bshort_k6 = _bshort_k7 = "";
   _bshort_v0 = _bshort_v1 = _bshort_v2 = _bshort_v3 = undefined;
+  _bshort_v4 = _bshort_v5 = _bshort_v6 = _bshort_v7 = undefined;
   _bshort_i = 0;
   if (globalThis.__rt._bstr_memo.map.size === 0) globalThis.__rt._bsub_prop = null;
 };
@@ -7435,6 +7458,8 @@ let _bsub_k2 = "";
 let _bsub_v2;
 let _bsub_k3 = "";
 let _bsub_v3;
+let _bsub_k4 = "";
+let _bsub_v4;
 let _bsub_i = 0;
 let _bshort_k0 = "";
 let _bshort_v0;
@@ -7444,27 +7469,54 @@ let _bshort_k2 = "";
 let _bshort_v2;
 let _bshort_k3 = "";
 let _bshort_v3;
+let _bshort_k4 = "";
+let _bshort_v4;
+let _bshort_k5 = "";
+let _bshort_v5;
+let _bshort_k6 = "";
+let _bshort_v6;
+let _bshort_k7 = "";
+let _bshort_v7;
 let _bshort_i = 0;
 function _bshort_put(k, v) {
   if (k === _bshort_k0) { _bshort_v0 = v; return; }
   if (k === _bshort_k1) { _bshort_v1 = v; return; }
   if (k === _bshort_k2) { _bshort_v2 = v; return; }
   if (k === _bshort_k3) { _bshort_v3 = v; return; }
+  if (k === _bshort_k4) { _bshort_v4 = v; return; }
+  if (k === _bshort_k5) { _bshort_v5 = v; return; }
+  if (k === _bshort_k6) { _bshort_v6 = v; return; }
+  if (k === _bshort_k7) { _bshort_v7 = v; return; }
   if (_bshort_i === 0) { _bshort_k0 = k; _bshort_v0 = v; }
   else if (_bshort_i === 1) { _bshort_k1 = k; _bshort_v1 = v; }
   else if (_bshort_i === 2) { _bshort_k2 = k; _bshort_v2 = v; }
-  else { _bshort_k3 = k; _bshort_v3 = v; }
-  _bshort_i = (_bshort_i + 1) & 3;
+  else if (_bshort_i === 3) { _bshort_k3 = k; _bshort_v3 = v; }
+  else if (_bshort_i === 4) { _bshort_k4 = k; _bshort_v4 = v; }
+  else if (_bshort_i === 5) { _bshort_k5 = k; _bshort_v5 = v; }
+  else if (_bshort_i === 6) { _bshort_k6 = k; _bshort_v6 = v; }
+  else { _bshort_k7 = k; _bshort_v7 = v; }
+  _bshort_i = (_bshort_i + 1) & 7;
 }
-function _bsub_put(k, v) {
+function _bsub_put(k, v, child) {
   if (k === _bsub_k0) { _bsub_v0 = v; return; }
   if (k === _bsub_k1) { _bsub_v1 = v; return; }
   if (k === _bsub_k2) { _bsub_v2 = v; return; }
   if (k === _bsub_k3) { _bsub_v3 = v; return; }
-  if (_bsub_i === 0) { _bsub_k0 = k; _bsub_v0 = v; }
-  else if (_bsub_i === 1) { _bsub_k1 = k; _bsub_v1 = v; }
-  else if (_bsub_i === 2) { _bsub_k2 = k; _bsub_v2 = v; }
-  else { _bsub_k3 = k; _bsub_v3 = v; }
+  if (k === _bsub_k4) { _bsub_v4 = v; return; }
+  if (_bsub_k0 === "" || k.length > _bsub_k0.length || (!child && k.length === _bsub_k0.length)) {
+    if (_bsub_k0 !== "") {
+      _bsub_k4 = _bsub_k3; _bsub_v4 = _bsub_v3;
+      _bsub_k3 = _bsub_k2; _bsub_v3 = _bsub_v2;
+      _bsub_k2 = _bsub_k1; _bsub_v2 = _bsub_v1;
+      _bsub_k1 = _bsub_k0; _bsub_v1 = _bsub_v0;
+    }
+    _bsub_k0 = k; _bsub_v0 = v;
+    return;
+  }
+  if (_bsub_i === 0) { _bsub_k1 = k; _bsub_v1 = v; }
+  else if (_bsub_i === 1) { _bsub_k2 = k; _bsub_v2 = v; }
+  else if (_bsub_i === 2) { _bsub_k3 = k; _bsub_v3 = v; }
+  else { _bsub_k4 = k; _bsub_v4 = v; }
   _bsub_i = (_bsub_i + 1) & 3;
 }
 
@@ -7472,7 +7524,7 @@ function _bsub_put(k, v) {
 // `Uint8Array` of its code units, memoized for the operation like `str_bytes`.
 //
 // Empty strings share `_bstr_empty`; short strings (`1..=64` bytes) hit the
-// dedicated 4-entry `_bshort_*` ring (populated by `bstr_bytes`, `bstr_of`, and
+// dedicated 8-entry `_bshort_*` ring (populated by `bstr_bytes`, `bstr_of`, and
 // `_bstr_sub_propagate`) without evicting longer parent slices in `_bsub_*`.
 globalThis.__rt.bstr_bytes = (s) => {
   const n = s.length;
@@ -7483,6 +7535,18 @@ globalThis.__rt.bstr_bytes = (s) => {
       if (s === _bshort_k1) return _bshort_v1;
       if (s === _bshort_k2) return _bshort_v2;
       if (s === _bshort_k3) return _bshort_v3;
+      if (s === _bshort_k4) return _bshort_v4;
+      if (s === _bshort_k5) return _bshort_v5;
+      if (s === _bshort_k6) return _bshort_v6;
+      if (s === _bshort_k7) return _bshort_v7;
+    }
+    const memo = globalThis.__rt._bstr_memo;
+    let record = memo.map.get(s);
+    if (record !== undefined) {
+      if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
+      _bshort_put(s, record);
+      if (globalThis.__rt._bsub_prop === null) globalThis.__rt._bsub_prop = _bstr_sub_propagate;
+      return record;
     }
     let bytes;
     if (n >= 48 && _bstr_buf_from !== null) {
@@ -7492,9 +7556,8 @@ globalThis.__rt.bstr_bytes = (s) => {
       for (let i = 0; i < n; i++) bytes[i] = s.charCodeAt(i);
     }
     bytes[globalThis.__rt._str_memo_tag] = true;
-    const record = { $b: bytes, $o: 0, $l: n };
-    if (_bsub_arm === undefined) _bsub_arm = _arm_bstr_memo;
-    _bsub_arm();
+    record = { $b: bytes, $o: 0, $l: n };
+    _bstr_memo_put(memo.map, s, record, n);
     if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
     _bshort_put(s, record);
     if (globalThis.__rt._bsub_prop === null) globalThis.__rt._bsub_prop = _bstr_sub_propagate;
@@ -7505,12 +7568,13 @@ globalThis.__rt.bstr_bytes = (s) => {
     if (s === _bsub_k1) return _bsub_v1;
     if (s === _bsub_k2) return _bsub_v2;
     if (s === _bsub_k3) return _bsub_v3;
+    if (s === _bsub_k4) return _bsub_v4;
   }
   const memo = globalThis.__rt._bstr_memo;
   let record = memo.map.get(s);
   if (record !== undefined) {
     if (_bsub_clear === undefined) _bsub_clear = globalThis.__rt._bstr_sub_reset;
-    _bsub_put(s, record);
+    _bsub_put(s, record, true);
     if (globalThis.__rt._bsub_prop === null) globalThis.__rt._bsub_prop = _bstr_sub_propagate;
     return record;
   }
@@ -7547,6 +7611,10 @@ function _bstr_sub_propagate(s, start, sub) {
     else if (s === _bshort_k1) parent = _bshort_v1;
     else if (s === _bshort_k2) parent = _bshort_v2;
     else if (s === _bshort_k3) parent = _bshort_v3;
+    else if (s === _bshort_k4) parent = _bshort_v4;
+    else if (s === _bshort_k5) parent = _bshort_v5;
+    else if (s === _bshort_k6) parent = _bshort_v6;
+    else if (s === _bshort_k7) parent = _bshort_v7;
     else return;
   } else {
     if (_bsub_k0 !== "") {
@@ -7554,6 +7622,7 @@ function _bstr_sub_propagate(s, start, sub) {
       else if (s === _bsub_k1) parent = _bsub_v1;
       else if (s === _bsub_k2) parent = _bsub_v2;
       else if (s === _bsub_k3) parent = _bsub_v3;
+      else if (s === _bsub_k4) parent = _bsub_v4;
     }
     if (parent === undefined) {
       const map = globalThis.__rt._bstr_memo.map;
@@ -7568,7 +7637,7 @@ function _bstr_sub_propagate(s, start, sub) {
   if (sub.length <= 64) {
     _bshort_put(sub, slot);
   } else {
-    _bsub_put(sub, slot);
+    _bsub_put(sub, slot, true);
   }
 }
 
@@ -7671,7 +7740,7 @@ globalThis.__rt.bstr_of = (buf, off, len) => {
       if (len <= 64) {
         _bshort_put(sub, slot);
       } else {
-        _bsub_put(sub, slot);
+        _bsub_put(sub, slot, true);
       }
       return sub;
     }
@@ -7736,6 +7805,12 @@ globalThis.__rt.bstr_get_to = (s, end) => {
 // thunk when `loc === undefined`.
 globalThis.__rt.bstr_sub = (s, start, end, fail, loc) => {
   const len = s.length;
+  if (fail === undefined) {
+    if (start === 0 && end === len) return s;
+    const sub = s.slice(start, end);
+    if (globalThis.__rt._bsub_prop !== null && sub.length > 0) globalThis.__rt._bsub_prop(s, start, sub);
+    return sub;
+  }
   if (
     start >= 0 &&
     start <= end &&
@@ -9240,7 +9315,10 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
       }
     } else if (block.bytes === size && typeof mk === "function") {
       const shell = mk();
-      if (shell !== null && typeof shell === "object") globalThis.__rt._put(typed, 0, shell);
+      if (shell !== null && typeof shell === "object") {
+        typed[0] = shell;
+        if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: typed, $o: 0 });
+      }
     }
     return { $b: typed, $o: byte_off / size };
   }
@@ -9254,7 +9332,10 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
       target = raw;
       if (!block.zeroed && block.bytes === size && typeof mk === "function") {
         const shell = mk();
-        if (shell !== null && typeof shell === "object") globalThis.__rt._put(raw, 0, shell);
+        if (shell !== null && typeof shell === "object") {
+          raw[0] = shell;
+          if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: raw, $o: 0 });
+        }
       }
     } else {
       const typed = new Array(length);
@@ -9278,7 +9359,10 @@ globalThis.__rt._retype = (p, block, size, mk, kind, cl) => {
       target = typed;
       if (!block.zeroed && block.bytes === size && typeof mk === "function") {
         const shell = mk();
-        if (shell !== null && typeof shell === "object") globalThis.__rt._put(typed, 0, shell);
+        if (shell !== null && typeof shell === "object") {
+          typed[0] = shell;
+          if (!block.uninit && globalThis.__rt._boxes !== null) globalThis.__rt._boxes.set(shell, { $b: typed, $o: 0 });
+        }
       }
     }
   } else if (cl !== undefined && block.cl === undefined) block.cl = cl;
