@@ -1493,14 +1493,19 @@ impl<'a> JsCx<'a> {
                             Some(TypeKind::Array { .. })
                         )
                     {
-                        if let Some((buf, off)) = extract_window_slot(&data, *length) {
+                        if let Some((mut prefix, buf, off)) = extract_window_slot(&data, *length) {
                             if self.all_chunk_slices_stay_windowed(pointee, *element) {
-                                return Ok(jsast::object_of(vec![
+                                let obj = jsast::object_of(vec![
                                     (BUF, buf),
                                     (OFF, off),
                                     (LEN, meta),
                                     (ptr::WINDOW, jsast::num(*length as f64)),
-                                ]));
+                                ]);
+                                if prefix.is_empty() {
+                                    return Ok(obj);
+                                }
+                                prefix.push(obj);
+                                return Ok(Expr::Seq(prefix));
                             }
                         }
                     }
@@ -3778,8 +3783,7 @@ impl<'a> JsCx<'a> {
             return fallback_args(raw);
         }
         let and = |a: Expr, b: Expr| jsast::binary(BinOp::And, a, b);
-        if let Some((buf_raw, off_raw)) = extract_window_slot(&raw, length) {
-            let mut seq = Vec::new();
+        if let Some((mut seq, buf_raw, off_raw)) = extract_window_slot(&raw, length) {
             let buf = if matches!(buf_raw, Expr::Ident(_)) {
                 buf_raw
             } else {
@@ -4865,8 +4869,15 @@ fn collect_ptr_value_uses<'a>(func: &'a rcgjs_object::jir::repr::Func) -> Vec<Ve
 }
 
 /// Extracts `(buf, off)` from a syntactic window slot `{ $b: buf, $o: off, $w: expected_width }`.
-fn extract_window_slot(expr: &Expr, expected_width: u64) -> Option<(Expr, Expr)> {
-    let Expr::Object(fields) = expr else {
+fn extract_window_slot(expr: &Expr, expected_width: u64) -> Option<(Vec<Expr>, Expr, Expr)> {
+    let (prefix, tail) = match expr {
+        Expr::Seq(parts) => {
+            let (last, init) = parts.split_last()?;
+            (init.to_vec(), last)
+        }
+        other => (Vec::new(), other),
+    };
+    let Expr::Object(fields) = tail else {
         return None;
     };
     if fields.len() != 3 {
@@ -4881,7 +4892,7 @@ fn extract_window_slot(expr: &Expr, expected_width: u64) -> Option<(Expr, Expr)>
     if *win != jsast::num(expected_width as f64) {
         return None;
     }
-    Some((buf.clone(), off.clone()))
+    Some((prefix, buf.clone(), off.clone()))
 }
 
 impl<'a> JsCx<'a> {
@@ -7936,6 +7947,26 @@ mod tests {
         assert_eq!(
             fat_ok_js, "{ $b: buf, $o: off, $l: n, $w: 16 }",
             "non-escaping chunk slice must avoid __rt.chunk_slice Proxy: {fat_ok_js}"
+        );
+        // 1b. Sequence-wrapped window slot `(tmp = x, { $b, $o, $w })` (e.g. from inlined `sfp`)
+        //     must also stay windowed rather than falling back to `__rt.chunk_slice`.
+        let seq_win_data = Expr::Seq(vec![
+            jsast::assign(jsast::id("tmp"), jsast::id("x")),
+            win_data.clone(),
+        ]);
+        let fat_seq = cx_ok
+            .build_fat(
+                t_slice_arr16,
+                false,
+                Some(t_raw_arr16),
+                seq_win_data,
+                jsast::id("n"),
+            )
+            .expect("build_fat seq");
+        let fat_seq_js = jsast::expr_to_string(&fat_seq);
+        assert!(
+            !fat_seq_js.contains("__rt.chunk_slice(") && fat_seq_js.contains("$w: 16"),
+            "sequence-wrapped non-escaping chunk slice must stay windowed: {fat_seq_js}"
         );
 
         // 2. Fail-closed: returning the chunk slice MUST keep `__rt.chunk_slice`.
