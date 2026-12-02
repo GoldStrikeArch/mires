@@ -103,6 +103,7 @@ pub(in super::super) fn demote_bitexact_u32_wraps(body: &mut [Stmt], params: &[S
     }
 
     let mut demoted_guarded: HashSet<String> = HashSet::new();
+    let mut demoted_var_ushr = false;
     DemoteRewriter {
         var_cands: &cands.var_cands,
         arr_cands: &cands.arr_cands,
@@ -111,8 +112,22 @@ pub(in super::super) fn demote_bitexact_u32_wraps(body: &mut [Stmt], params: &[S
         guarded_u32_cands: &cands.guarded_u32_cands,
         u32_to_i32_ta_cands: &cands.u32_to_i32_ta_cands,
         demoted_guarded: &mut demoted_guarded,
+        demoted_var_ushr: &mut demoted_var_ushr,
     }
     .visit_stmts_mut(body);
+
+    // When a bit32-only local had `>>> 0` demoted to signed `| 0`, any `Uint32Array` load
+    // assigned into a bit32-only local (e.g. loop state initialized from `a[0]`) would otherwise
+    // merge unsigned `Uint32` on loop entry with signed `Int32` on the back-edge, forcing V8
+    // TurboFan to widen the loop Phi to Float64. Coerce such loads with `| 0` (free on ARM64/x64
+    // and sound since every consumer of `var_cands` is strictly bit32-only).
+    if demoted_var_ushr && !cands.u32_read_bufs.is_empty() {
+        CoerceU32LoadsToI32 {
+            var_cands: &cands.var_cands,
+            u32_read_bufs: &cands.u32_read_bufs,
+        }
+        .visit_stmts_mut(body);
+    }
 
     if !demoted_guarded.is_empty() {
         let mut guarded_sorted: Vec<String> = demoted_guarded.into_iter().collect();
@@ -128,6 +143,7 @@ struct DemoteCandidates {
     ta_vec_params: HashSet<String>,
     guarded_u32_cands: HashSet<String>,
     u32_to_i32_ta_cands: HashSet<String>,
+    u32_read_bufs: HashSet<String>,
     all_idents: HashSet<String>,
 }
 
@@ -340,32 +356,36 @@ fn collect_demote_candidates(body: &[Stmt], params: &[String]) -> Option<DemoteC
     // MIR-known `&mut [u32; N]` / `&mut [u32]` params (and their local `.$b` extractions), which
     // may be backed by either `Uint32Array` or plain JS `Array` and therefore require both
     // bit32-only read verification and a cold `!ArrayBuffer.isView(p)` exit guard if demoted.
-    // Skip when the function has many `return`/`throw` exits (e.g. bounds-checked `sha256` blocks)
-    // to avoid duplicating exit normalization loops across dozens of cold `throw` sites.
-    let mut guarded_u32_cands: HashSet<String> = HashSet::new();
-    if !shadowed_globals.contains("ArrayBuffer") && count_fn_exits(body) <= 4 {
-        for p in u32_slice_params {
-            if param_set.contains(p.as_str()) && !forbidden.contains(&p) && !writes.contains_key(&p)
+    // Skip guarded-write demotion when the function has many `return`/`throw` exits to avoid
+    // duplicating exit normalization loops across dozens of cold `throw` sites, while always
+    // recording `u32_read_bufs` so `Uint32Array` loads into demoted `var_cands` stay Int32.
+    let mut u32_read_bufs: HashSet<String> = HashSet::new();
+    for p in &u32_slice_params {
+        if param_set.contains(p.as_str()) && !forbidden.contains(p) && !writes.contains_key(p) {
+            u32_read_bufs.insert(p.clone());
+        }
+    }
+    let u32_fat_params: HashSet<String> = u32_fat_slice_params
+        .into_iter()
+        .filter(|p| {
+            param_set.contains(p.as_str()) && !forbidden.contains(p) && !writes.contains_key(p)
+        })
+        .collect();
+    for name in &eligible {
+        if let Some(shapes) = writes.get(name) {
+            if shapes.len() == 1
+                && matches!(&shapes[0], InitShape::FatBufOf(f) if u32_fat_params.contains(f))
             {
-                guarded_u32_cands.insert(p);
+                u32_read_bufs.insert(name.clone());
             }
         }
-        let u32_fat_params: HashSet<String> = u32_fat_slice_params
-            .into_iter()
-            .filter(|p| {
-                param_set.contains(p.as_str()) && !forbidden.contains(p) && !writes.contains_key(p)
-            })
-            .collect();
-        for name in &eligible {
-            if ta_cands.contains(name) {
-                continue;
-            }
-            if let Some(shapes) = writes.get(name) {
-                if shapes.len() == 1
-                    && matches!(&shapes[0], InitShape::FatBufOf(f) if u32_fat_params.contains(f))
-                {
-                    guarded_u32_cands.insert(name.clone());
-                }
+    }
+
+    let mut guarded_u32_cands: HashSet<String> = HashSet::new();
+    if !shadowed_globals.contains("ArrayBuffer") && count_fn_exits(body) <= 4 {
+        for p in &u32_read_bufs {
+            if !ta_cands.contains(p) {
+                guarded_u32_cands.insert(p.clone());
             }
         }
     }
@@ -425,6 +445,7 @@ fn collect_demote_candidates(body: &[Stmt], params: &[String]) -> Option<DemoteC
         ta_vec_params,
         guarded_u32_cands,
         u32_to_i32_ta_cands,
+        u32_read_bufs,
         all_idents,
     })
 }
@@ -893,6 +914,7 @@ struct DemoteRewriter<'a> {
     guarded_u32_cands: &'a HashSet<String>,
     u32_to_i32_ta_cands: &'a HashSet<String>,
     demoted_guarded: &'a mut HashSet<String>,
+    demoted_var_ushr: &'a mut bool,
 }
 
 impl DemoteRewriter<'_> {
@@ -921,7 +943,9 @@ impl DemoteRewriter<'_> {
             return;
         }
         if self.var_cands.contains(name) {
-            demote_rhs(rhs);
+            if demote_rhs(rhs) {
+                *self.demoted_var_ushr = true;
+            }
         } else if self.arr_cands.contains(name) {
             if let Expr::Array(items) = rhs {
                 for it in items {
@@ -1014,6 +1038,60 @@ impl VisitMut for DemoteRewriter<'_> {
                 for (n, init) in decls {
                     if let Some(rhs) = init {
                         self.demote_target(n, rhs);
+                    }
+                }
+            }
+            Stmt::FunctionDecl { .. } => {}
+            _ => jsast::walk_stmt_mut(self, stmt),
+        }
+    }
+
+    fn visit_expr_mut(&mut self, _: &mut Expr) {}
+}
+
+struct CoerceU32LoadsToI32<'a> {
+    var_cands: &'a HashSet<String>,
+    u32_read_bufs: &'a HashSet<String>,
+}
+
+impl CoerceU32LoadsToI32<'_> {
+    fn coerce_target(&self, name: &str, rhs: &mut Expr) {
+        if !self.var_cands.contains(name) {
+            return;
+        }
+        let is_u32_load = matches!(
+            rhs,
+            Expr::Index(obj, _) if matches!(obj.as_ref(), Expr::Ident(arr) if self.u32_read_bufs.contains(arr))
+        );
+        if is_u32_load {
+            let orig = std::mem::replace(rhs, Expr::Num(0.0));
+            *rhs = Expr::Binary(BinOp::BitOr, Box::new(orig), Box::new(Expr::Num(0.0)));
+        }
+    }
+}
+
+impl VisitMut for CoerceU32LoadsToI32<'_> {
+    fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+        match stmt {
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                if let Expr::Ident(dst) = lhs.as_ref() {
+                    self.coerce_target(dst, rhs);
+                }
+            }
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                for item in items {
+                    if let Expr::Assign(lhs, rhs) = item {
+                        if let Expr::Ident(dst) = lhs.as_ref() {
+                            self.coerce_target(dst, rhs);
+                        }
+                    }
+                }
+            }
+            Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => self.coerce_target(n, rhs),
+            Stmt::Lets(decls) => {
+                for (n, init) in decls {
+                    if let Some(rhs) = init {
+                        self.coerce_target(n, rhs);
                     }
                 }
             }
@@ -1258,6 +1336,45 @@ mod v6_2d_tests {
             "Node check failed:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn u32_slice_loads_into_demoted_var_cands_are_coerced_to_i32_to_prevent_phi_widening() {
+        let mut body = vec![
+            jsast::lets(vec![("h".into(), None), ("t".into(), None)]),
+            jsast::assign_stmt(
+                jsast::id("h"),
+                Expr::Index(Box::new(jsast::id("a")), Box::new(jsast::num(0.0))),
+            ),
+            jsast::assign_stmt(
+                jsast::id("t"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(BinOp::Add, jsast::id("h"), jsast::num(1.0)),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::assign_stmt(jsast::id("h"), jsast::id("t")),
+            Stmt::Return(Some(jsast::binary(
+                BinOp::UShr,
+                jsast::id("h"),
+                jsast::num(0.0),
+            ))),
+        ];
+        let mut facts = LoweringFacts::default();
+        facts.u32_slice_params.insert("a".into());
+        with_lowering_facts(facts, || {
+            demote_bitexact_u32_wraps(&mut body, &["a".into()]);
+        });
+        let js = jsast::stmt_to_string(&jsast::function("f", vec!["a".into()], body));
+        assert!(
+            js.contains("h = a[0] | 0;"),
+            "u32 slice load feeding demoted bit32 local must be coerced to Int32:\n{js}"
+        );
+        assert!(
+            js.contains("t = h + 1 | 0;"),
+            "bit32 add wrap should be demoted to | 0:\n{js}"
         );
     }
 }
