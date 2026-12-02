@@ -44,6 +44,10 @@ pub use convert::{
     unused_imports,
     reason = "re-exported for driver.rs integration with hoisted ASCII statics"
 )]
+pub use opt::fat_str::{
+    rewrite_bytes_str_to_bstr_of, rewrite_decl as rewrite_fat_str_decl, rewrite_plain_boxes,
+    FatStrOptCtx,
+};
 pub use opt::rewrite_with_ascii_statics;
 pub use opt::{leftover_helper, rewrite};
 

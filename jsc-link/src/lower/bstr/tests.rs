@@ -1609,3 +1609,179 @@ fn fold_bstr_const_expr_folds_char_empty_const_array_and_u32_slice_offset() {
         "return s.slice(d, d + n);"
     );
 }
+
+#[test]
+fn fat_str_rewrites_str_bytes_sfp_addr_diff_encode_utf8_and_vtable_remaps() {
+    let mut ctx = FatStrOptCtx {
+        fast_direct_bytes: true,
+        ..FatStrOptCtx::default()
+    };
+    ctx.str_starts_with.insert("str_sw".to_owned());
+    ctx.encode_utf8.insert("enc_utf8".to_owned());
+    ctx.vtable_remaps
+        .insert("vt_orig".to_owned(), "vt_orig$fstr".to_owned());
+
+    let mut decl = Stmt::FunctionDecl {
+        name: "fat_fn".to_owned(),
+        params: vec!["s".to_owned(), "an".to_owned(), "vt_shadow".to_owned()],
+        body: vec![
+            // 1. `str_bytes("hi")` -> `bstr_bytes("hi")`
+            Stmt::Let("k".to_owned(), Some(rt("str_bytes", vec![jsast::string("hi")]))),
+            // 2. `parse_f64(bytes_str(b, o, l))` -> `parse_f64(bstr_of(b, o, l))`
+            Stmt::Let(
+                "f".to_owned(),
+                Some(rt(
+                    "parse_f64",
+                    vec![rt(
+                        "bytes_str",
+                        vec![
+                            jsast::member(jsast::id("s"), "$b"),
+                            jsast::member(jsast::id("s"), "$o"),
+                            jsast::member(jsast::id("s"), "$l"),
+                        ],
+                    )],
+                )),
+            ),
+            // 3. 3-key positive-len `sfp` conditional fold (zero runtime call!)
+            Stmt::Let(
+                "sl".to_owned(),
+                Some(rt(
+                    "sfp",
+                    vec![
+                        jsast::cond(
+                            jsast::binary(jsast::BinOp::StrictEq, jsast::id("an"), jsast::num(0)),
+                            jsast::object_of(vec![
+                                ("$b", jsast::id("k")),
+                                ("$o", jsast::num(0)),
+                                ("$l", jsast::num(11)),
+                            ]),
+                            jsast::object_of(vec![("$b", jsast::id("k")), ("$o", jsast::id("an"))]),
+                        ),
+                        jsast::num(4),
+                    ],
+                )),
+            ),
+            // 4. Inline literal `addr_diff` fold
+            Stmt::Let(
+                "diff".to_owned(),
+                Some(rt(
+                    "addr_diff",
+                    vec![
+                        jsast::object_of(vec![
+                            ("$b", jsast::member(jsast::id("s"), "$b")),
+                            ("$o", jsast::id("an")),
+                        ]),
+                        jsast::object_of(vec![
+                            ("$b", jsast::member(jsast::id("s"), "$b")),
+                            ("$o", jsast::member(jsast::id("s"), "$o")),
+                        ]),
+                    ],
+                )),
+            ),
+            // 5. `encode_utf8('"', new Array(4).fill(0))` + `starts_with` fold
+            Stmt::Let(
+                "buf".to_owned(),
+                Some(jsast::method_call(
+                    Expr::New(Box::new(jsast::id("Array")), vec![jsast::num(4)]),
+                    "fill",
+                    vec![jsast::num(0)],
+                )),
+            ),
+            Stmt::Let(
+                "needle".to_owned(),
+                Some(jsast::call(
+                    jsast::id("enc_utf8"),
+                    vec![
+                        jsast::num(34),
+                        jsast::object_of(vec![
+                            ("$b", jsast::id("buf")),
+                            ("$o", jsast::num(0)),
+                            ("$l", jsast::num(4)),
+                        ]),
+                    ],
+                )),
+            ),
+            Stmt::Let(
+                "sw".to_owned(),
+                Some(jsast::call(
+                    jsast::id("str_sw"),
+                    vec![jsast::id("s"), jsast::id("needle")],
+                )),
+            ),
+            // 6. Vtable remapping
+            jsast::ret(jsast::array(vec![
+                jsast::id("f"),
+                jsast::id("sl"),
+                jsast::id("diff"),
+                jsast::id("sw"),
+                jsast::id("vt_orig"),
+            ])),
+        ],
+    };
+
+    rewrite_fat_str_decl(&mut decl, &ctx);
+    let printed = jsast::stmt_to_string(&decl);
+    assert!(printed.contains("__rt.bstr_bytes(\"hi\")"), "{printed}");
+    assert!(!printed.contains("__rt.str_bytes("), "{printed}");
+    assert!(printed.contains("__rt.parse_f64(__rt.bstr_of("), "{printed}");
+    assert!(
+        printed.contains("{ $b: k, $o: an, $l: 4 }") && !printed.contains("__rt.sfp("),
+        "positive-len conditional sfp must fold unconditionally: {printed}"
+    );
+    assert!(
+        !printed.contains("new Array(4).fill(0)") && !printed.contains("enc_utf8("),
+        "constant-char encode_utf8 + starts_with must eliminate scratch array: {printed}"
+    );
+    assert!(printed.contains("s.$l >= 1 && s.$b[s.$o] === 34"), "{printed}");
+    assert!(printed.contains("vt_orig$fstr"), "{printed}");
+}
+
+#[test]
+fn fat_str_nstr_temp_fold_across_loc_bytes_str_and_plain_box_rewrite() {
+    let mut ctx = FatStrOptCtx::default();
+    ctx.nstr_as_str.insert("as_str".to_owned());
+    ctx.nstr_push_str.insert("push_str".to_owned());
+
+    let mut decl = Stmt::FunctionDecl {
+        name: "append".to_owned(),
+        params: vec!["dst".to_owned(), "src".to_owned(), "obj".to_owned()],
+        body: vec![
+            Stmt::Let(
+                "tmp".to_owned(),
+                Some(jsast::call(jsast::id("as_str"), vec![jsast::id("src")])),
+            ),
+            Stmt::Loc(jsast::Loc {
+                file: "test.rs".to_owned(),
+                line: 1,
+                col: 0,
+            }),
+            jsast::expr_stmt(jsast::call(
+                jsast::id("push_str"),
+                vec![jsast::id("dst"), jsast::id("tmp")],
+            )),
+            Stmt::Let("boxed".to_owned(), Some(rt("box", vec![jsast::id("obj")]))),
+            jsast::ret(jsast::id("boxed")),
+        ],
+    };
+    rewrite_fat_str_decl(&mut decl, &ctx);
+    rewrite_plain_boxes(&mut decl);
+    let printed = jsast::stmt_to_string(&decl);
+    assert!(
+        printed.contains("dst.s += src.s") && !printed.contains("as_str("),
+        "nstr_as_str temp must fold into push_str across Stmt::Loc: {printed}"
+    );
+    assert!(
+        printed.contains("{ $b: [obj], $o: 0 }") && !printed.contains("__rt.box("),
+        "rewrite_plain_boxes must replace __rt.box(obj) with plain 1-slot object: {printed}"
+    );
+
+    let mut map_stmts = vec![jsast::ret(rt(
+        "bytes_str",
+        vec![jsast::id("b"), jsast::id("o"), jsast::id("l")],
+    ))];
+    rewrite_bytes_str_to_bstr_of(&mut map_stmts);
+    assert_eq!(
+        jsast::stmt_to_string(&map_stmts[0]).trim(),
+        "return __rt.bstr_of(b, o, l);"
+    );
+}

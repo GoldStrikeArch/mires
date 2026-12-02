@@ -4,6 +4,7 @@ mod elide_ascii_in;
 mod elide_ascii_out;
 mod elide_bytes;
 mod elide_sub;
+pub mod fat_str;
 mod fold_slice;
 
 use std::collections::BTreeSet;
@@ -125,6 +126,12 @@ impl VisitMut for Rewriter<'_> {
         if let Some(folded) = fold_slice::try_fold_bstr_const_expr(expr) {
             *expr = folded;
             return;
+        }
+        if self.is_optimized {
+            if let Some(folded) = fat_str::try_fold_positive_len_sfp(expr) {
+                *expr = folded;
+                return;
+            }
         }
         if unwrap_inline_ascii_bstr_in(expr, self.ascii_statics, &self.shadowed) {
             return;

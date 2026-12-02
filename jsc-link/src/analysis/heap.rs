@@ -131,7 +131,8 @@ pub struct HeapPlan {
     /// `from_raw_parts`, `grow_one`, direct `.len` mutation, or `Const`/`Static` frozen `_nv_ea`).
     pub packed_arr_vec_types: BTreeSet<TypeId>,
     /// Whether whole-program `&str` provenance analysis promoted `&str` to `{ $b, $o, $l }` fat
-    /// slices (forcing `native_string_enabled = false` and keeping `fast_str_op` bodies live).
+    /// slices (when `string_provenance_observed` is false, `native_string_enabled` and fast
+    /// fat-slice `str` hooks remain decoupled and active).
     pub fat_str: bool,
     /// Per-function bitmask (bits `0..64`) of parameters proven never to observe pointer identity
     /// (`===`, `ptr_eq`, `addr`, `offset_from`, `unwindow`, `dealloc`, `transmute`, or escape via
@@ -269,6 +270,7 @@ struct FilterReprPolicy<'a> {
     funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
     live: &'a BTreeSet<JsName>,
     heap: &'a HeapPlan,
+    skip_fast_str_hooks: bool,
 }
 
 impl ReachPolicy<JsName> for FilterReprPolicy<'_> {
@@ -276,13 +278,17 @@ impl ReachPolicy<JsName> for FilterReprPolicy<'_> {
         let Some(item) = self.table.get(name) else {
             return;
         };
-        if self.heap.skips_hook(Some(item)) || reach::is_host_delegated_body(item, false) {
+        if self.heap.skips_hook(Some(item))
+            || (self.skip_fast_str_hooks && is_fast_str_hook_item(Some(item)))
+            || reach::is_host_delegated_body(item, false)
+        {
             return;
         }
         let mode = ReachMode {
             typed_heap_enabled: self.heap.typed_heap_enabled,
             skip_native_string: self.heap.native_string_enabled,
             skip_native_vec: self.heap.native_vec_enabled,
+            skip_fast_str_hooks: self.skip_fast_str_hooks,
             fat_str: self.heap.fat_str,
         };
         let func_opt = self.funcs.get(name).and_then(|r| r.as_ref().ok());
@@ -367,11 +373,14 @@ pub fn filter_live_for_repr(
             .collect();
     }
 
+    let skip_fast_str_hooks = heap.typed_heap_enabled
+        && (!heap.fat_str || (opts.is_optimized() && crate::lower::bstr::enabled_for(opts)));
     let mut policy = FilterReprPolicy {
         table,
         funcs,
         live,
         heap,
+        skip_fast_str_hooks,
     };
     reach::walk_reachable(seeds, &mut policy)
 }
@@ -385,11 +394,14 @@ pub fn analyze_reachable(
     opts: &Opts,
     byte_views: ByteViewPlan,
 ) -> HeapPlan {
-    analyze_reachable_with_fat_str(table, funcs, native_bodies, opts, byte_views, false)
+    analyze_reachable_with_str_prov(table, funcs, native_bodies, opts, byte_views, false, false)
 }
 
 /// Computes the conservative whole-program [`HeapPlan`] over items reachable from program roots,
-/// respecting selective fat-slice `&str` promotion (`fat_str`).
+/// respecting selective fat-slice `&str` promotion (`fat_str`, assuming conservative `String`
+/// provenance observation whenever `fat_str` is set).
+#[cfg(test)]
+#[allow(dead_code, reason = "convenience wrapper for unit tests")]
 pub fn analyze_reachable_with_fat_str(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
@@ -398,21 +410,82 @@ pub fn analyze_reachable_with_fat_str(
     byte_views: ByteViewPlan,
     fat_str: bool,
 ) -> HeapPlan {
+    analyze_reachable_with_str_prov(
+        table,
+        funcs,
+        native_bodies,
+        opts,
+        byte_views,
+        fat_str,
+        fat_str,
+    )
+}
+
+/// Result of whole-program heap analysis: the [`HeapPlan`] consumed by JIR lowering plus
+/// `plain_box_only`, which holds when every remaining `__rt.box(x)` site is proven never to
+/// observe `_boxes` WeakMap tracking and can lower directly to `{ $b: [x], $o: 0 }`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeapAnalysis {
+    pub plan: HeapPlan,
+    pub plain_box_only: bool,
+}
+
+/// Computes the conservative whole-program [`HeapPlan`] over items reachable from program roots,
+/// decoupling universal native `{ s, cap }` `String` and fast `core::str` hooks from `fat_str`
+/// whenever `&str` provenance analysis proves owned `String` pointer identity is unobserved
+/// (`!string_provenance_observed`).
+#[cfg(test)]
+pub fn analyze_reachable_with_str_prov(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    opts: &Opts,
+    byte_views: ByteViewPlan,
+    fat_str: bool,
+    string_provenance_observed: bool,
+) -> HeapPlan {
+    analyze_reachable_with_str_prov_ex(
+        table,
+        funcs,
+        native_bodies,
+        opts,
+        byte_views,
+        fat_str,
+        string_provenance_observed,
+    )
+    .plan
+}
+
+/// Extended variant of [`analyze_reachable_with_str_prov`] that also reports whether every
+/// remaining `__rt.box(x)` call in the reachable program can safely lower to `{ $b: [x], $o: 0 }`.
+pub fn analyze_reachable_with_str_prov_ex(
+    table: &BTreeMap<JsName, LinkItem>,
+    funcs: &BTreeMap<JsName, Result<Func, Decline>>,
+    native_bodies: &BTreeMap<JsName, NativeBody>,
+    opts: &Opts,
+    byte_views: ByteViewPlan,
+    fat_str: bool,
+    string_provenance_observed: bool,
+) -> HeapAnalysis {
     let allocator_provider = table
         .values()
         .fold(AllocatorProvider::Unknown, |acc, item| {
             acc.merge(item.allocator_provider)
         });
     let default_opt = opts.is_optimized() && allocator_provider == AllocatorProvider::Default;
+    let bstr_enabled = crate::lower::bstr::enabled_for(opts);
     let mut typed_heap_enabled = default_opt;
-    let mut skip_native_string = default_opt && !fat_str && crate::lower::bstr::enabled_for(opts);
+    let mut skip_native_string =
+        default_opt && (!fat_str || !string_provenance_observed) && bstr_enabled;
     let mut skip_native_vec = typed_heap_enabled;
 
     loop {
+        let skip_fast_str_hooks = typed_heap_enabled && (!fat_str || bstr_enabled);
         let mode = ReachMode {
             typed_heap_enabled,
             skip_native_string,
             skip_native_vec,
+            skip_fast_str_hooks,
             fat_str,
         };
         let reach = run_reachability(table, funcs, native_bodies, opts, byte_views, mode);
@@ -452,7 +525,7 @@ pub fn analyze_reachable_with_fat_str(
         {
             if debug_enabled() {
                 eprintln!(
-                    "[heap] typed={} nvec={} nstr={} raw_alloc={} non_rc_raw={} raw_non_rc_pre_iso={} retype_block={} str_int={} vec_int={} str_into_bytes={} str_from_vec={} vec_from_raw={} bv_raw={} bv_elide_scalar={} fat_str={} reason={:?}",
+                    "[heap] typed={} nvec={} nstr={} raw_alloc={} non_rc_raw={} raw_non_rc_pre_iso={} retype_block={} str_int={} vec_int={} str_into_bytes={} str_from_vec={} vec_from_raw={} bv_raw={} bv_elide_scalar={} fat_str={} str_prov_obs={} reason={:?}",
                     typed_heap_enabled,
                     next_vec,
                     next_string,
@@ -468,6 +541,7 @@ pub fn analyze_reachable_with_fat_str(
                     byte_views.raw_byte_derefs,
                     byte_views.elide_scale_scalar,
                     fat_str,
+                    string_provenance_observed,
                     isolation.debug_reason,
                 );
             }
@@ -476,9 +550,9 @@ pub fn analyze_reachable_with_fat_str(
             } else {
                 BTreeMap::new()
             };
-            let mut plan = reach.finalize_plan(eff_non_rc_raw_alloc, next_string, next_vec);
-            plan.identity_free_array_params = identity_free_array_params;
-            return plan;
+            let mut analysis = reach.finalize_plan(eff_non_rc_raw_alloc, next_string, next_vec);
+            analysis.plan.identity_free_array_params = identity_free_array_params;
+            return analysis;
         }
         if debug_enabled()
             && (next_typed != typed_heap_enabled
@@ -552,14 +626,12 @@ struct HeapReachState<'a> {
     typed_heap_enabled: bool,
     skip_native_string: bool,
     skip_native_vec: bool,
+    skip_fast_str_hooks: bool,
     fat_str: bool,
     bfs: TwoColorBfs,
     raw_alloc_reachable: bool,
     non_rc_raw_alloc_reachable: bool,
-    boxed: BoxedSet,
-    copy_one_boxed: BoxedSet,
-    tail_adts: BoxedSet,
-    raw_field_projected: BoxedSet,
+    box_acc: BoxScanAcc,
     string_internally_accessed: bool,
     vec_internally_accessed: bool,
     native_vec_from_raw_parts_reachable: bool,
@@ -583,10 +655,7 @@ struct ReachOutcome {
     fat_str: bool,
     raw_alloc_reachable: bool,
     raw_non_rc_raw_alloc_reachable: bool,
-    boxed: BoxedSet,
-    copy_one_boxed: BoxedSet,
-    tail_adts: BoxedSet,
-    raw_field_projected: BoxedSet,
+    box_acc: BoxScanAcc,
     string_internally_accessed: bool,
     vec_internally_accessed: bool,
     native_vec_from_raw_parts_reachable: bool,
@@ -609,7 +678,7 @@ impl ReachOutcome {
         eff_non_rc_raw_alloc: bool,
         native_string_enabled: bool,
         native_vec_enabled: bool,
-    ) -> HeapPlan {
+    ) -> HeapAnalysis {
         // Lockstep with `lower/js/mod.rs::is_direct_ref_copy_cast`: whenever direct ref-copy
         // elision is inactive, merge `copy_one_boxed` back into `boxed` so `__rt.box(...)` stays
         // tracked for those types.
@@ -618,12 +687,92 @@ impl ReachOutcome {
             || self.byte_views.raw_byte_derefs
             || !self.byte_views.elide_scale_scalar
         {
-            self.boxed.merge(self.copy_one_boxed);
+            self.box_acc
+                .needs_weakmap_box
+                .extend(self.box_acc.copy_one_boxed.boxed_defs.iter().copied());
+            self.box_acc.boxed.merge(self.box_acc.copy_one_boxed);
         }
         if self.raw_alloc_reachable {
-            self.boxed.merge(self.tail_adts);
+            self.box_acc.boxed.merge(self.box_acc.tail_adts);
         }
-        let any_boxed = self.boxed.any_boxed();
+        if self.box_acc.any_dyn_unref {
+            self.box_acc.boxed.merge(self.box_acc.dyn_unsized);
+        }
+        // Close observed ZST pointer types backward along `*const Z1 -> *const Z2` casts.
+        loop {
+            let mut changed = false;
+            for &(from_z, to_z) in &self.box_acc.zst_ptr_edges {
+                if self.box_acc.observed_zst_ptrs.contains(&to_z)
+                    && self.box_acc.observed_zst_ptrs.insert(from_z)
+                {
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if debug_enabled() && std::env::var("RCGJS_HEAP_DEBUG").is_ok_and(|v| v == "2") {
+            eprintln!(
+                "[heap.zst.dump] erased_keys={:?} obs_keys={:?} edges={:?}",
+                self.box_acc
+                    .zst_erased_refs
+                    .iter()
+                    .map(|(k, v)| (*k, v.boxed_defs.len()))
+                    .collect::<Vec<_>>(),
+                self.box_acc.observed_zst_ptrs,
+                self.box_acc.zst_ptr_edges,
+            );
+        }
+        let mut any_observed_zst_erasure = false;
+        for (zkey, set) in std::mem::take(&mut self.box_acc.zst_erased_refs) {
+            if self.box_acc.observed_zst_ptrs.contains(&zkey) {
+                any_observed_zst_erasure = true;
+                self.box_acc
+                    .needs_weakmap_box
+                    .extend(set.boxed_defs.iter().copied());
+                self.box_acc.boxed.merge(set);
+            }
+        }
+        self.box_acc
+            .needs_weakmap_box
+            .extend(self.box_acc.raw_field_projected.boxed_defs.iter().copied());
+
+        let can_prune_identity_free_boxes = self.typed_heap_enabled
+            && !eff_non_rc_raw_alloc
+            && !self.raw_alloc_reachable
+            && !self.byte_views.raw_byte_derefs
+            && self.byte_views.elide_scale_scalar
+            && !self.has_fallback_fn
+            && !self.box_acc.any_dyn_unref
+            && !any_observed_zst_erasure
+            && !self.box_acc.boxed.all_adts_boxed
+            && !self.box_acc.boxed.all_non_adt_boxed
+            && self.box_acc.boxed.boxed_non_adt_keys.is_empty();
+        let mut plain_box_only = false;
+        if can_prune_identity_free_boxes {
+            self.box_acc
+                .boxed
+                .boxed_defs
+                .retain(|def| self.box_acc.needs_weakmap_box.contains(def));
+            if self.box_acc.boxed.boxed_defs.is_empty() {
+                plain_box_only = true;
+            }
+        }
+        let any_boxed = self.box_acc.boxed.any_boxed();
+        if debug_enabled() {
+            eprintln!(
+                "[heap.box] any_boxed={} plain_box_only={} all_adts={} all_non_adt={} boxed_defs={} dyn_unref={} zst_obs={} weakmap_defs={}",
+                any_boxed,
+                plain_box_only,
+                self.box_acc.boxed.all_adts_boxed,
+                self.box_acc.boxed.all_non_adt_boxed,
+                self.box_acc.boxed.boxed_defs.len(),
+                self.box_acc.any_dyn_unref,
+                any_observed_zst_erasure,
+                self.box_acc.needs_weakmap_box.len(),
+            );
+        }
         let packed_arr_vec_types = if native_vec_enabled && !self.all_packed_arr_disqualified {
             self.packed_arr_candidates
                 .into_iter()
@@ -632,23 +781,29 @@ impl ReachOutcome {
         } else {
             BTreeSet::new()
         };
-        HeapPlan {
-            typed_heap_enabled: self.typed_heap_enabled,
-            native_string_enabled,
-            native_vec_enabled,
-            raw_alloc_reachable: self.raw_alloc_reachable,
-            non_rc_raw_alloc_reachable: eff_non_rc_raw_alloc,
-            any_boxed,
-            boxed_defs: self.boxed.boxed_defs,
-            boxed_non_adt_keys: self.boxed.boxed_non_adt_keys,
-            all_non_adt_boxed: self.boxed.all_non_adt_boxed,
-            all_adts_boxed: self.boxed.all_adts_boxed,
-            raw_field_projected_defs: self.raw_field_projected.boxed_defs,
-            raw_field_projected_non_adt_keys: self.raw_field_projected.boxed_non_adt_keys,
-            smi_u32_fields: BTreeSet::new(),
-            packed_arr_vec_types,
-            fat_str: self.fat_str,
-            identity_free_array_params: BTreeMap::new(),
+        HeapAnalysis {
+            plan: HeapPlan {
+                typed_heap_enabled: self.typed_heap_enabled,
+                native_string_enabled,
+                native_vec_enabled,
+                raw_alloc_reachable: self.raw_alloc_reachable,
+                non_rc_raw_alloc_reachable: eff_non_rc_raw_alloc,
+                any_boxed,
+                boxed_defs: self.box_acc.boxed.boxed_defs,
+                boxed_non_adt_keys: self.box_acc.boxed.boxed_non_adt_keys,
+                all_non_adt_boxed: self.box_acc.boxed.all_non_adt_boxed,
+                all_adts_boxed: self.box_acc.boxed.all_adts_boxed,
+                raw_field_projected_defs: self.box_acc.raw_field_projected.boxed_defs,
+                raw_field_projected_non_adt_keys: self
+                    .box_acc
+                    .raw_field_projected
+                    .boxed_non_adt_keys,
+                smi_u32_fields: BTreeSet::new(),
+                packed_arr_vec_types,
+                fat_str: self.fat_str,
+                identity_free_array_params: BTreeMap::new(),
+            },
+            plain_box_only,
         }
     }
 }
@@ -1064,10 +1219,7 @@ impl<'a> HeapReachState<'a> {
                 &interns.types,
                 interns,
                 is_drop_glue,
-                &mut self.boxed,
-                &mut self.copy_one_boxed,
-                &mut self.tail_adts,
-                &mut self.raw_field_projected,
+                &mut self.box_acc,
             );
             scan_func_for_conversion_hooks_and_addr_taken(
                 func,
@@ -1102,6 +1254,7 @@ impl<'a> HeapReachState<'a> {
             typed_heap_enabled: self.typed_heap_enabled,
             skip_native_string: self.skip_native_string,
             skip_native_vec: self.skip_native_vec,
+            skip_fast_str_hooks: self.skip_fast_str_hooks,
             fat_str: self.fat_str,
         };
         for callee in jir_callees(func, interns, mode) {
@@ -1229,8 +1382,8 @@ impl<'a> HeapReachState<'a> {
                 || item.js.contains("__rt.tail_ref(")
                 || item.js.contains("__rt.tail_slice(")
             {
-                self.boxed.all_adts_boxed = true;
-                self.boxed.all_non_adt_boxed = true;
+                self.box_acc.boxed.all_adts_boxed = true;
+                self.box_acc.boxed.all_non_adt_boxed = true;
             }
             if self.skip_native_string
                 && item.kind == ItemKind::Fn
@@ -1296,10 +1449,7 @@ impl<'a> HeapReachState<'a> {
             fat_str: self.fat_str,
             raw_alloc_reachable: self.raw_alloc_reachable,
             raw_non_rc_raw_alloc_reachable: self.non_rc_raw_alloc_reachable,
-            boxed: self.boxed,
-            copy_one_boxed: self.copy_one_boxed,
-            tail_adts: self.tail_adts,
-            raw_field_projected: self.raw_field_projected,
+            box_acc: self.box_acc,
             string_internally_accessed: self.string_internally_accessed,
             vec_internally_accessed: self.vec_internally_accessed,
             native_vec_from_raw_parts_reachable: self.native_vec_from_raw_parts_reachable,
@@ -1323,6 +1473,7 @@ struct ReachMode {
     typed_heap_enabled: bool,
     skip_native_string: bool,
     skip_native_vec: bool,
+    skip_fast_str_hooks: bool,
     fat_str: bool,
 }
 
@@ -1342,14 +1493,12 @@ fn run_reachability(
         typed_heap_enabled: mode.typed_heap_enabled,
         skip_native_string: mode.skip_native_string,
         skip_native_vec: mode.skip_native_vec,
+        skip_fast_str_hooks: mode.skip_fast_str_hooks,
         fat_str: mode.fat_str,
         bfs: TwoColorBfs::new(reach::root_seeds(table, &opts.roots, false)),
         raw_alloc_reachable: false,
         non_rc_raw_alloc_reachable: false,
-        boxed: BoxedSet::default(),
-        copy_one_boxed: BoxedSet::default(),
-        tail_adts: BoxedSet::default(),
-        raw_field_projected: BoxedSet::default(),
+        box_acc: BoxScanAcc::default(),
         string_internally_accessed: false,
         vec_internally_accessed: false,
         native_vec_from_raw_parts_reachable: false,
@@ -1378,6 +1527,9 @@ fn run_reachability(
         if state.skip_native_string
             && (is_native_string_hook_item(Some(item)) || is_string_drop_glue(Some(item)))
         {
+            continue;
+        }
+        if state.skip_fast_str_hooks && is_fast_str_hook_item(Some(item)) {
             continue;
         }
         if state.skip_native_vec
@@ -3571,6 +3723,16 @@ fn is_typed_heap_hook_item(item: Option<&LinkItem>) -> bool {
         || dp.contains("rcgjs_box_new")
 }
 
+fn is_fast_str_hook_item(item: Option<&LinkItem>) -> bool {
+    let Some(item) = item else {
+        return false;
+    };
+    matches!(
+        item.jir.body.as_ref().map(|b| b.semantic),
+        Some(BodySemantic::Standard(op)) if op.is_fast_str_op()
+    )
+}
+
 fn is_native_string_hook_item(item: Option<&LinkItem>) -> bool {
     let Some(item) = item else {
         return false;
@@ -4348,7 +4510,7 @@ fn vec_resize_is_ta(func: &Func, table: &TypeTable, args: &[ValueId]) -> bool {
 
 fn jir_callees<'a>(func: &Func, interns: &'a Interns, mode: ReachMode) -> Vec<&'a str> {
     let skip_typed_heap_hooks = mode.typed_heap_enabled;
-    let skip_fast_str_hooks = mode.typed_heap_enabled && !mode.fat_str;
+    let skip_fast_str_hooks = mode.skip_fast_str_hooks;
     let skip_native_string = mode.skip_native_string;
     let skip_native_vec = mode.skip_native_vec;
     let mut out = Vec::new();
@@ -4893,25 +5055,321 @@ fn mark_raw_view_containers(
     }
 }
 
+/// Lifetime-independent key for a ZST pointer pointee (e.g. `core::fmt::rt::Opaque` vs `()`),
+/// allowing type-erased reference casts (`&T as *const Opaque`) to remain isolated from unrelated
+/// ZST pointer operations (`*const () as usize` in `Arc::drop`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum ZstKey {
+    Adt(DefinitionId),
+    Type(TypeId),
+}
+
+fn zst_key_of(table: &TypeTable, ty: TypeId) -> ZstKey {
+    let peeled = table.peeled(ty);
+    if let Some(TypeKind::Adt { def, .. }) = table.get(peeled).map(|d| &d.kind) {
+        ZstKey::Adt(*def)
+    } else {
+        ZstKey::Type(peeled)
+    }
+}
+
+#[derive(Default)]
+struct BoxScanAcc {
+    boxed: BoxedSet,
+    copy_one_boxed: BoxedSet,
+    tail_adts: BoxedSet,
+    dyn_unsized: BoxedSet,
+    any_dyn_unref: bool,
+    zst_erased_refs: BTreeMap<ZstKey, BoxedSet>,
+    zst_ptr_edges: BTreeSet<(ZstKey, ZstKey)>,
+    observed_zst_ptrs: BTreeSet<ZstKey>,
+    needs_weakmap_box: BTreeSet<DefinitionId>,
+    raw_field_projected: BoxedSet,
+}
+
+#[derive(Default)]
+struct DirectRefZstErasure {
+    /// `&T -> *const/mut T` casts/RawViews whose single use feeds a `*const/mut ZST` erasure,
+    /// mapped to the target ZST key.
+    ref_casts: BTreeMap<ValueId, ZstKey>,
+    /// Inputs to `*const/mut T -> *const/mut ZST` casts proven to come exclusively from a local `&T`.
+    erased_inputs: BTreeSet<ValueId>,
+}
+
+/// Identifies 2-step `&T -> *const/mut T -> *const/mut ZST` chains (e.g.
+/// `NonNull::from(&x).cast::<Opaque>()` in `core::fmt::rt::Argument::new_display`) where the
+/// intermediate raw pointer has a single use consumed exclusively by ZST type-erasure.
+fn direct_ref_zst_erasure_casts(func: &Func, table: &TypeTable) -> DirectRefZstErasure {
+    let n = func.values.len();
+    let mut use_counts = vec![0u32; n];
+    let mut single_consumer: Vec<Option<(usize, usize)>> = vec![None; n];
+    let mut term_used = vec![false; n];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        for (oi, op) in block.all_ops().enumerate() {
+            for u in op.kind.uses() {
+                let idx = u.0 as usize;
+                if idx < n {
+                    use_counts[idx] = use_counts[idx].saturating_add(1);
+                    single_consumer[idx] = if use_counts[idx] == 1 {
+                        Some((bi, oi))
+                    } else {
+                        None
+                    };
+                }
+            }
+        }
+        for u in block.term.uses() {
+            let idx = u.0 as usize;
+            if idx < n {
+                use_counts[idx] = use_counts[idx].saturating_add(1);
+                term_used[idx] = true;
+                single_consumer[idx] = None;
+            }
+        }
+    }
+
+    let is_ref_to_same_raw = |op: &rcgjs_object::jir::repr::Op| -> Option<(ValueId, TypeId)> {
+        let res = op.result?;
+        let (from_ty, to_ty) = match &op.kind {
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                from,
+                to,
+                ..
+            } => (*from, *to),
+            OpKind::RawView {
+                root: Root::Value(v),
+                path,
+                ..
+            } if matches!(path.as_slice(), [Proj::Deref]) => (func.ty(*v)?, func.ty(res)?),
+            _ => return None,
+        };
+        if value::is_raw(table, from_ty) || !value::is_raw(table, to_ty) {
+            return None;
+        }
+        let from_pt = value::pointee_of(table, from_ty)?;
+        let to_pt = value::pointee_of(table, to_ty)?;
+        let peeled = table.peeled(from_pt);
+        if peeled != table.peeled(to_pt)
+            || !table.is_indirect(peeled)
+            || !value::is_slot_pointee(table, peeled)
+            || table.unsized_tail(peeled).is_some()
+        {
+            return None;
+        }
+        Some((res, peeled))
+    };
+
+    let mut out = DirectRefZstErasure::default();
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            let Some((start, peeled)) = is_ref_to_same_raw(op) else {
+                continue;
+            };
+            let mut cur = start;
+            for _ in 0..6 {
+                let idx = cur.0 as usize;
+                if use_counts[idx] != 1 || term_used[idx] {
+                    break;
+                }
+                let Some((bi, oi)) = single_consumer[idx] else {
+                    break;
+                };
+                let Some(consumer) = func.blocks[RBlockId(bi as u32)].all_ops().nth(oi) else {
+                    break;
+                };
+                match &consumer.kind {
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                        v,
+                        from,
+                        to,
+                    } if *v == cur => {
+                        let Some(to_pt) = value::pointee_of(table, *to) else {
+                            break;
+                        };
+                        if value::is_raw(table, *to) && table.is_zst(to_pt) {
+                            out.ref_casts.insert(start, zst_key_of(table, to_pt));
+                            out.erased_inputs.insert(cur);
+                            break;
+                        }
+                        if value::is_raw(table, *from)
+                            && value::is_raw(table, *to)
+                            && value::pointee_of(table, *from)
+                                .is_some_and(|fp| table.peeled(fp) == peeled)
+                            && table.peeled(to_pt) == peeled
+                        {
+                            if let Some(next) = consumer.result {
+                                cur = next;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    OpKind::Copy(v) | OpKind::Move(v) if *v == cur => {
+                        if let Some(next) = consumer.result {
+                            cur = next;
+                            continue;
+                        }
+                        break;
+                    }
+                    OpKind::Aggregate { fields, .. } if fields.as_slice() == [cur] => {
+                        if let Some(next) = consumer.result {
+                            if func
+                                .ty(next)
+                                .and_then(|t| value::pointee_of(table, t))
+                                .is_some_and(|pt| table.peeled(pt) == peeled)
+                            {
+                                cur = next;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    OpKind::Field { base, field: 0, .. } if *base == cur => {
+                        if let Some(next) = consumer.result {
+                            if func
+                                .ty(next)
+                                .and_then(|t| value::pointee_of(table, t))
+                                .is_some_and(|pt| table.peeled(pt) == peeled)
+                            {
+                                cur = next;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+fn mark_weakmap_adt(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<DefinitionId>) {
+    let peeled = table.peeled(ty);
+    if let Some(TypeKind::Adt { def, .. }) = table.get(peeled).map(|d| &d.kind) {
+        out.insert(*def);
+    }
+}
+
+fn mark_if_non_plain_struct(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<DefinitionId>) {
+    let peeled = table.peeled(ty);
+    if let Some(TypeKind::Adt {
+        def,
+        form,
+        variants,
+        ..
+    }) = table.get(peeled).map(|d| &d.kind)
+    {
+        if *form != NominalForm::Struct
+            || variants.len() != 1
+            || table.unsized_tail(peeled).is_some()
+        {
+            out.insert(*def);
+        }
+    }
+}
+
+fn mark_adt_ptr_fields_for_transmute(
+    table: &TypeTable,
+    ty: TypeId,
+    needs_weakmap_box: &mut BTreeSet<DefinitionId>,
+    observed_zst_ptrs: &mut BTreeSet<ZstKey>,
+) {
+    if let Some(TypeKind::Adt { variants, .. }) = table.get(table.peeled(ty)).map(|d| &d.kind) {
+        for variant in variants {
+            for field in &variant.fields {
+                if let Some(pt) = value::pointee_of(table, field.ty) {
+                    mark_weakmap_adt(table, pt, needs_weakmap_box);
+                    if table.is_zst(pt) {
+                        observed_zst_ptrs.insert(zst_key_of(table, pt));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// If a raw ZST pointer `v` is defined locally within `func` by casting a concrete non-ZST,
+/// non-`dyn` pointer/reference (e.g. `*const ArcInner<str> as *const ()` inside `Arc::drop`),
+/// returns that concrete pointee type `T`. Such a pointer cannot hold an unrelated erased
+/// `&S as *const ()` from another function unless `*const () -> *const T` exists (which itself
+/// marks `()` as observed).
+fn local_non_zst_ptr_origin(
+    table: &TypeTable,
+    defs: &[Option<&OpKind>],
+    mut v: ValueId,
+) -> Option<TypeId> {
+    let mut seen = BTreeSet::new();
+    for _ in 0..8 {
+        if !seen.insert(v) {
+            return None;
+        }
+        let op = defs.get(v.0 as usize).copied().flatten()?;
+        match op {
+            OpKind::Copy(u) | OpKind::Move(u) => v = *u,
+            OpKind::Aggregate { fields, .. } if fields.len() == 1 => v = fields[0],
+            OpKind::Field { base, field: 0, .. } => v = *base,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr | CastKind::PointerCoercion | CastKind::Transmute,
+                v: src,
+                from,
+                ..
+            } => {
+                let fp = value::pointee_of(table, *from)?;
+                if table.is_zst(fp) {
+                    v = *src;
+                } else if matches!(
+                    table.get(table.peeled(fp)).map(|d| &d.kind),
+                    Some(TypeKind::Dynamic { .. })
+                ) {
+                    return None;
+                } else {
+                    return Some(fp);
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 #[allow(
-    clippy::too_many_arguments,
-    reason = "internal box/overwrite set accumulator helper"
+    clippy::too_many_lines,
+    reason = "single-pass scan tracking boxed sets, ZST erasures, and WeakMap observers"
 )]
 fn scan_func_for_boxes(
     func: &Func,
     table: &TypeTable,
     interns: &Interns,
     is_drop_glue: bool,
-    boxed: &mut BoxedSet,
-    copy_one_boxed: &mut BoxedSet,
-    tail_adts: &mut BoxedSet,
-    raw_field_projected: &mut BoxedSet,
+    acc: &mut BoxScanAcc,
 ) {
     let direct_copy_casts = direct_ref_copy_one_casts(func, table, interns);
+    let zst_erasure = direct_ref_zst_erasure_casts(func, table);
+    let mut val_defs: Vec<Option<&OpKind>> = vec![None; func.values.len()];
+    for block in &func.blocks {
+        for op in block.all_ops() {
+            if let Some(res) = op.result {
+                if let Some(slot) = val_defs.get_mut(res.0 as usize) {
+                    *slot = Some(&op.kind);
+                }
+            }
+        }
+    }
+    let is_dyn_ty = |ty: TypeId| {
+        matches!(
+            table.get(table.peeled(ty)).map(|d| &d.kind),
+            Some(TypeKind::Dynamic { .. })
+        )
+    };
     macro_rules! mark {
-        ($ty:expr) => {
-            boxed.record(table, $ty)
-        };
+        ($ty:expr) => {{
+            acc.boxed.record(table, $ty);
+            mark_if_non_plain_struct(table, $ty, &mut acc.needs_weakmap_box);
+        }};
     }
 
     // Unsized-tail ADTs (e.g. `RcInner<[T]>`, custom slice-tail DST) only need `_boxes` when
@@ -4920,7 +5378,8 @@ fn scan_func_for_boxes(
     for v in &func.values {
         if let Some(pt) = value::pointee_of(table, v.ty) {
             if table.unsized_tail(pt).is_some() {
-                tail_adts.record(table, pt);
+                acc.tail_adts.record(table, pt);
+                mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
             }
         }
     }
@@ -4928,30 +5387,104 @@ fn scan_func_for_boxes(
     for block in &func.blocks {
         for op in block.all_ops() {
             match &op.kind {
-                OpKind::Cast { kind, from, to, .. } => match kind {
+                OpKind::StoreThrough { ptr, .. } => {
+                    if let Some(ptr_ty) = func.ty(*ptr) {
+                        if value::is_raw(table, ptr_ty) {
+                            if let Some(pt) = value::pointee_of(table, ptr_ty) {
+                                mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                            }
+                        }
+                    }
+                }
+                OpKind::Cast { kind, v, from, to } => match kind {
                     CastKind::PointerCoercion => {
-                        if target_is_dynamic(table, *to) {
+                        let to_is_dyn = target_is_dynamic(table, *to);
+                        if to_is_dyn {
+                            // Unsizing `&T -> &dyn Trait` does not call `__rt.box` unless some
+                            // reachable site invokes `__rt.unref` on a `dyn` fat pointer.
                             if let Some(src_pt) = peel_unsize_pointee(table, *from) {
-                                mark!(src_pt);
+                                acc.dyn_unsized.record(table, src_pt);
                             } else {
-                                boxed.all_adts_boxed = true;
-                                boxed.all_non_adt_boxed = true;
+                                acc.dyn_unsized.all_adts_boxed = true;
+                                acc.dyn_unsized.all_non_adt_boxed = true;
                             }
                         }
                         if let Some(from_pt) = value::pointee_of(table, *from) {
                             let from_is_ref = !value::is_raw(table, *from);
-                            let to_is_ref = value::pointee_of(table, *to).is_some()
-                                && !value::is_raw(table, *to);
-                            if from_is_ref
-                                && !to_is_ref
-                                && ((table.is_indirect(from_pt)
-                                    && value::is_slot_pointee(table, from_pt))
-                                    || table.unsized_tail(from_pt).is_some())
+                            let to_pt = value::pointee_of(table, *to);
+                            let to_is_ref = to_pt.is_some() && !value::is_raw(table, *to);
+                            if is_dyn_ty(from_pt)
+                                && (!to_pt.is_some_and(is_dyn_ty) || (from_is_ref && !to_is_ref))
                             {
-                                if op.result.is_some_and(|r| direct_copy_casts.contains(&r)) {
-                                    copy_one_boxed.record(table, from_pt);
-                                } else {
-                                    mark!(from_pt);
+                                acc.any_dyn_unref = true;
+                            }
+                            let zst_target_key = if from_is_ref
+                                && !to_is_ref
+                                && table.unsized_tail(from_pt).is_none()
+                                && table.is_indirect(from_pt)
+                                && value::is_slot_pointee(table, from_pt)
+                            {
+                                to_pt
+                                    .filter(|tp| table.is_zst(*tp))
+                                    .map(|tp| zst_key_of(table, tp))
+                            } else {
+                                None
+                            }
+                            .or_else(|| {
+                                op.result
+                                    .and_then(|r| zst_erasure.ref_casts.get(&r).copied())
+                            })
+                            .or_else(|| {
+                                zst_erasure
+                                    .erased_inputs
+                                    .contains(v)
+                                    .then(|| to_pt.map(|tp| zst_key_of(table, tp)))
+                                    .flatten()
+                            });
+                            if let Some(zkey) = zst_target_key {
+                                acc.zst_erased_refs
+                                    .entry(zkey)
+                                    .or_default()
+                                    .record(table, from_pt);
+                            } else {
+                                if from_is_ref
+                                    && !to_is_ref
+                                    && ((table.is_indirect(from_pt)
+                                        && value::is_slot_pointee(table, from_pt))
+                                        || table.unsized_tail(from_pt).is_some())
+                                {
+                                    if op.result.is_some_and(|r| direct_copy_casts.contains(&r)) {
+                                        acc.copy_one_boxed.record(table, from_pt);
+                                    } else {
+                                        mark!(from_pt);
+                                    }
+                                }
+                                if !to_is_dyn {
+                                    if let Some(tp) = to_pt {
+                                        if table.peeled(from_pt) != table.peeled(tp) {
+                                            mark_weakmap_adt(
+                                                table,
+                                                from_pt,
+                                                &mut acc.needs_weakmap_box,
+                                            );
+                                            mark_weakmap_adt(
+                                                table,
+                                                tp,
+                                                &mut acc.needs_weakmap_box,
+                                            );
+                                        }
+                                    }
+                                }
+                                if !from_is_ref && !to_is_dyn && table.is_zst(from_pt) {
+                                    let fz = zst_key_of(table, from_pt);
+                                    if let Some(tp) = to_pt.filter(|tp| table.is_zst(*tp)) {
+                                        let tz = zst_key_of(table, tp);
+                                        if fz != tz {
+                                            acc.zst_ptr_edges.insert((fz, tz));
+                                        }
+                                    } else {
+                                        acc.observed_zst_ptrs.insert(fz);
+                                    }
                                 }
                             }
                         }
@@ -4963,33 +5496,107 @@ fn scan_func_for_boxes(
                             let from_is_ref = !value::is_raw(table, *from);
                             let to_pt = value::pointee_of(table, *to);
                             let to_is_ref = to_pt.is_some() && !value::is_raw(table, *to);
-                            if from_is_ref
-                                && !to_is_ref
-                                && ((table.is_indirect(from_pt)
-                                    && value::is_slot_pointee(table, from_pt))
-                                    || table.unsized_tail(from_pt).is_some())
+                            if is_dyn_ty(from_pt)
+                                && (!to_pt.is_some_and(is_dyn_ty) || (from_is_ref && !to_is_ref))
                             {
-                                if op.result.is_some_and(|r| direct_copy_casts.contains(&r)) {
-                                    copy_one_boxed.record(table, from_pt);
+                                acc.any_dyn_unref = true;
+                            }
+                            let zst_target_key = if *kind != CastKind::PointerExposeProvenance {
+                                if from_is_ref
+                                    && !to_is_ref
+                                    && table.unsized_tail(from_pt).is_none()
+                                    && table.is_indirect(from_pt)
+                                    && value::is_slot_pointee(table, from_pt)
+                                {
+                                    to_pt
+                                        .filter(|tp| table.is_zst(*tp))
+                                        .map(|tp| zst_key_of(table, tp))
                                 } else {
+                                    None
+                                }
+                                .or_else(|| {
+                                    op.result
+                                        .and_then(|r| zst_erasure.ref_casts.get(&r).copied())
+                                })
+                                .or_else(|| {
+                                    zst_erasure
+                                        .erased_inputs
+                                        .contains(v)
+                                        .then(|| to_pt.map(|tp| zst_key_of(table, tp)))
+                                        .flatten()
+                                })
+                            } else {
+                                None
+                            };
+                            if let Some(zkey) = zst_target_key {
+                                acc.zst_erased_refs
+                                    .entry(zkey)
+                                    .or_default()
+                                    .record(table, from_pt);
+                            } else {
+                                if from_is_ref
+                                    && !to_is_ref
+                                    && ((table.is_indirect(from_pt)
+                                        && value::is_slot_pointee(table, from_pt))
+                                        || table.unsized_tail(from_pt).is_some())
+                                {
+                                    if op.result.is_some_and(|r| direct_copy_casts.contains(&r)) {
+                                        acc.copy_one_boxed.record(table, from_pt);
+                                    } else {
+                                        mark!(from_pt);
+                                    }
+                                }
+                                // Type-erased `*const ()` cast back to `*const T` calls
+                                // `ref_to_raw(to, value)` (`ptr.rs:2001`); `*const ()` -> `&T` does not.
+                                if table.is_zst(from_pt) && !to_is_ref {
+                                    if let Some(tp) = to_pt {
+                                        mark!(tp);
+                                    }
+                                }
+                                // Type-erasing `*const/mut T` to `*const/mut ()` (`ptr.rs:1807`) calls
+                                // `raw_to_ref(from, value)`, unwrapping the slot to the bare JS object
+                                // whose identity depends on `_boxes` registration during element stores.
+                                if to_pt.is_some_and(|tp| table.is_zst(tp))
+                                    && table.is_indirect(from_pt)
+                                    && value::is_slot_pointee(table, from_pt)
+                                {
                                     mark!(from_pt);
                                 }
-                            }
-                            // Type-erased `&T as *const ()` cast back to `*const T` calls
-                            // `ref_to_raw(to, value)` (`ptr.rs:896`).
-                            if table.is_zst(from_pt) {
-                                if let Some(tp) = to_pt {
-                                    mark!(tp);
+                                // WeakMap / ZST-pointer observation checks.
+                                let same_non_zst_pt = to_pt.is_some_and(|tp| {
+                                    table.peeled(from_pt) == table.peeled(tp)
+                                        && !table.is_zst(from_pt)
+                                });
+                                if *kind == CastKind::PointerExposeProvenance || !same_non_zst_pt {
+                                    mark_weakmap_adt(table, from_pt, &mut acc.needs_weakmap_box);
+                                    if let Some(tp) = to_pt {
+                                        mark_weakmap_adt(table, tp, &mut acc.needs_weakmap_box);
+                                    }
                                 }
-                            }
-                            // Type-erasing `*const/mut T` to `*const/mut ()` (`ptr.rs:1807`) calls
-                            // `raw_to_ref(from, value)`, unwrapping the slot to the bare JS object
-                            // whose identity depends on `_boxes` registration during element stores.
-                            if to_pt.is_some_and(|tp| table.is_zst(tp))
-                                && table.is_indirect(from_pt)
-                                && value::is_slot_pointee(table, from_pt)
-                            {
-                                mark!(from_pt);
+                                if !from_is_ref && table.is_zst(from_pt) {
+                                    let fz = zst_key_of(table, from_pt);
+                                    if *kind != CastKind::PointerExposeProvenance
+                                        && to_pt.is_some_and(|tp| table.is_zst(tp))
+                                    {
+                                        if let Some(tp) = to_pt {
+                                            let tz = zst_key_of(table, tp);
+                                            if fz != tz {
+                                                acc.zst_ptr_edges.insert((fz, tz));
+                                            }
+                                        }
+                                    } else if let Some(orig_pt) =
+                                        local_non_zst_ptr_origin(table, &val_defs, *v)
+                                    {
+                                        mark!(orig_pt);
+                                        mark_weakmap_adt(
+                                            table,
+                                            orig_pt,
+                                            &mut acc.needs_weakmap_box,
+                                        );
+                                    } else {
+                                        acc.observed_zst_ptrs.insert(fz);
+                                    }
+                                }
                             }
                         } else if *kind == CastKind::Transmute {
                             // `niche_to_scalar` can unwrap `Option<&T>` and recurse into
@@ -5001,11 +5608,29 @@ fn scan_func_for_boxes(
                                     for field in &variant.fields {
                                         if !value::is_raw(table, field.ty) {
                                             if let Some(pt) = value::pointee_of(table, field.ty) {
+                                                if is_dyn_ty(pt) {
+                                                    acc.any_dyn_unref = true;
+                                                }
                                                 mark!(pt);
                                             }
                                         }
                                     }
                                 }
+                            }
+                            mark_adt_ptr_fields_for_transmute(
+                                table,
+                                *from,
+                                &mut acc.needs_weakmap_box,
+                                &mut acc.observed_zst_ptrs,
+                            );
+                            mark_adt_ptr_fields_for_transmute(
+                                table,
+                                *to,
+                                &mut acc.needs_weakmap_box,
+                                &mut acc.observed_zst_ptrs,
+                            );
+                            if let Some(tp) = value::pointee_of(table, *to) {
+                                mark_weakmap_adt(table, tp, &mut acc.needs_weakmap_box);
                             }
                         }
                     }
@@ -5022,21 +5647,45 @@ fn scan_func_for_boxes(
                             if let Some(pt) = value::pointee_of(table, res_ty) {
                                 if table.is_indirect(pt) && value::is_slot_pointee(table, pt) {
                                     mark!(pt);
+                                    mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
                                 }
                             }
                         }
                     }
                 }
                 OpKind::RawView { root, path, .. } => {
+                    let root_ty = match root {
+                        Root::Cell(c) => func.cells.get(*c).map(|cell| cell.ty),
+                        Root::Value(v) => func.ty(*v),
+                    };
+                    if root_ty.is_some_and(|rt| {
+                        is_dyn_ty(rt) || value::pointee_of(table, rt).is_some_and(is_dyn_ty)
+                    }) {
+                        acc.any_dyn_unref = true;
+                    }
                     if !is_drop_glue {
-                        mark_raw_view_containers(func, table, root, path, raw_field_projected);
+                        mark_raw_view_containers(
+                            func,
+                            table,
+                            root,
+                            path,
+                            &mut acc.raw_field_projected,
+                        );
                     }
                     if let Some(res) = op.result {
                         if raw_view_may_box(func, table, root, path) {
                             if let Some(pt) = func.ty(res).and_then(|t| value::pointee_of(table, t))
                             {
-                                if direct_copy_casts.contains(&res) {
-                                    copy_one_boxed.record(table, pt);
+                                if is_dyn_ty(pt) {
+                                    acc.any_dyn_unref = true;
+                                }
+                                if let Some(&zkey) = zst_erasure.ref_casts.get(&res) {
+                                    acc.zst_erased_refs
+                                        .entry(zkey)
+                                        .or_default()
+                                        .record(table, pt);
+                                } else if direct_copy_casts.contains(&res) {
+                                    acc.copy_one_boxed.record(table, pt);
                                 } else {
                                     mark!(pt);
                                 }
@@ -5048,8 +5697,9 @@ fn scan_func_for_boxes(
                     // `ptr.rs:386` calls `ref_to_raw` when `ptr` is a reference to an indirect
                     // non-array/slice/str pointee.
                     if let Some(dt) = func.ty(*ptr) {
-                        if matches!(value::kind(table, dt), Some(TypeKind::Reference { .. })) {
-                            if let Some(pt) = value::pointee_of(table, dt) {
+                        if let Some(pt) = value::pointee_of(table, dt) {
+                            mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                            if matches!(value::kind(table, dt), Some(TypeKind::Reference { .. })) {
                                 mark!(pt);
                             }
                         }
@@ -5067,27 +5717,118 @@ fn scan_func_for_boxes(
                     ty,
                     ..
                 } => {
-                    if let Some(TypeKind::Reference { pointee, .. }) =
-                        table.get(table.peeled(*ty)).map(|d| &d.kind)
-                    {
-                        mark!(*pointee);
+                    if let Some(pt) = value::pointee_of(table, *ty) {
+                        mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                        if value::is_raw(table, *ty) && table.is_zst(pt) {
+                            acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
+                        }
+                        if matches!(
+                            table.get(table.peeled(*ty)).map(|d| &d.kind),
+                            Some(TypeKind::Reference { .. })
+                        ) {
+                            if is_dyn_ty(pt) {
+                                acc.any_dyn_unref = true;
+                            }
+                            mark!(pt);
+                        }
                     }
                 }
                 OpKind::Intrinsic { name, args, .. } => {
-                    if let Some(n) = interns.str(*name) {
-                        if matches!(
-                            n,
+                    let iname = interns.str(*name);
+                    if matches!(
+                        iname,
+                        Some(
                             "transmute"
                                 | "transmute_unchecked"
                                 | "ptr_guaranteed_cmp"
                                 | "offset_from"
                                 | "sub_ptr"
-                        ) {
-                            for &arg in args {
-                                if let Some(dt) = func.ty(arg) {
+                        )
+                    ) {
+                        for &arg in args {
+                            if let Some(dt) = func.ty(arg) {
+                                if let Some(pt) = value::pointee_of(table, dt) {
+                                    if is_dyn_ty(pt) {
+                                        acc.any_dyn_unref = true;
+                                    }
                                     if !value::is_raw(table, dt) {
-                                        if let Some(pt) = value::pointee_of(table, dt) {
-                                            mark!(pt);
+                                        mark!(pt);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let weakmap_benign = matches!(
+                        iname,
+                        Some(
+                            "read_via_copy"
+                                | "volatile_load"
+                                | "unaligned_volatile_load"
+                                | "ptr_metadata"
+                                | "size_of_val"
+                                | "align_of_val"
+                                | "discriminant_value"
+                                | "black_box"
+                                | "likely"
+                                | "unlikely"
+                                | "forget"
+                                | "select_unpredictable"
+                                | "is_val_statically_known"
+                                | "ub_checks"
+                                | "contract_checks"
+                                | "assume"
+                        )
+                    );
+                    if !weakmap_benign {
+                        for &arg in args {
+                            if let Some(dt) = func.ty(arg) {
+                                if let Some(pt) = value::pointee_of(table, dt) {
+                                    mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                                } else if matches!(iname, Some("transmute" | "transmute_unchecked"))
+                                {
+                                    mark_adt_ptr_fields_for_transmute(
+                                        table,
+                                        dt,
+                                        &mut acc.needs_weakmap_box,
+                                        &mut acc.observed_zst_ptrs,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(res_ty) = op.result.and_then(|r| func.ty(r)) {
+                            if let Some(pt) = value::pointee_of(table, res_ty) {
+                                mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                            } else if matches!(iname, Some("transmute" | "transmute_unchecked")) {
+                                mark_adt_ptr_fields_for_transmute(
+                                    table,
+                                    res_ty,
+                                    &mut acc.needs_weakmap_box,
+                                    &mut acc.observed_zst_ptrs,
+                                );
+                            }
+                        }
+                    }
+                    let zst_benign = matches!(
+                        iname,
+                        Some(
+                            "black_box"
+                                | "likely"
+                                | "unlikely"
+                                | "forget"
+                                | "select_unpredictable"
+                                | "is_val_statically_known"
+                                | "ub_checks"
+                                | "contract_checks"
+                                | "assume"
+                        )
+                    );
+                    if !zst_benign {
+                        for &arg in args {
+                            if let Some(dt) = func.ty(arg) {
+                                if value::is_raw(table, dt) {
+                                    if let Some(pt) = value::pointee_of(table, dt) {
+                                        if table.is_zst(pt) {
+                                            acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
                                         }
                                     }
                                 }
@@ -5096,7 +5837,22 @@ fn scan_func_for_boxes(
                     }
                 }
                 OpKind::Call {
+                    callee: Callee::Virtual { .. },
+                    args,
+                    ..
+                } => {
+                    // `call/mod.rs:644` emits `__rt.unref` only for owned by-value `dyn` receivers.
+                    if args
+                        .first()
+                        .and_then(|a| func.ty(*a))
+                        .is_some_and(is_dyn_ty)
+                    {
+                        acc.any_dyn_unref = true;
+                    }
+                }
+                OpKind::Call {
                     callee: Callee::Runtime { member, .. },
+                    args,
                     ..
                 } => {
                     if matches!(
@@ -5112,8 +5868,49 @@ fn scan_func_for_boxes(
                                 | "offset_from"
                         )
                     ) {
-                        boxed.all_adts_boxed = true;
-                        boxed.all_non_adt_boxed = true;
+                        acc.boxed.all_adts_boxed = true;
+                        acc.boxed.all_non_adt_boxed = true;
+                    }
+                    for &arg in args {
+                        if let Some(dt) = func.ty(arg) {
+                            if let Some(pt) = value::pointee_of(table, dt) {
+                                if value::is_raw(table, dt) {
+                                    mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                                    if table.is_zst(pt) {
+                                        acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                OpKind::Call {
+                    callee: Callee::Foreign { .. },
+                    args,
+                    ..
+                } => {
+                    for &arg in args {
+                        if let Some(dt) = func.ty(arg) {
+                            if let Some(pt) = value::pointee_of(table, dt) {
+                                if value::is_raw(table, dt) {
+                                    mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                                    if table.is_zst(pt) {
+                                        acc.observed_zst_ptrs.insert(zst_key_of(table, pt));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                OpKind::Call {
+                    semantic: CallSemantic::Standard(StandardOperation::TypedDeallocRaw),
+                    args,
+                    ..
+                } => {
+                    if let Some(dt) = args.first().and_then(|a| func.ty(*a)) {
+                        if let Some(pt) = value::pointee_of(table, dt) {
+                            mark_weakmap_adt(table, pt, &mut acc.needs_weakmap_box);
+                        }
                     }
                 }
                 _ => {}
@@ -5641,36 +6438,21 @@ mod tests {
             ],
         );
 
-        let mut boxed = BoxedSet::default();
-        let mut copy_one_boxed = BoxedSet::default();
-        let mut tail_adts = BoxedSet::default();
-        let mut raw_field_projected = BoxedSet::default();
-        scan_func_for_boxes(
-            &func,
-            &interns.types,
-            &interns,
-            false,
-            &mut boxed,
-            &mut copy_one_boxed,
-            &mut tail_adts,
-            &mut raw_field_projected,
-        );
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
         let plan = HeapPlan {
             typed_heap_enabled: true,
             native_string_enabled: false,
             native_vec_enabled: false,
             raw_alloc_reachable: false,
             non_rc_raw_alloc_reachable: false,
-            any_boxed: boxed.all_adts_boxed
-                || boxed.all_non_adt_boxed
-                || !boxed.boxed_defs.is_empty()
-                || !boxed.boxed_non_adt_keys.is_empty(),
-            boxed_defs: boxed.boxed_defs,
-            boxed_non_adt_keys: boxed.boxed_non_adt_keys,
-            all_non_adt_boxed: boxed.all_non_adt_boxed,
-            all_adts_boxed: boxed.all_adts_boxed,
-            raw_field_projected_defs: raw_field_projected.boxed_defs,
-            raw_field_projected_non_adt_keys: raw_field_projected.boxed_non_adt_keys,
+            any_boxed: acc.boxed.any_boxed(),
+            boxed_defs: acc.boxed.boxed_defs,
+            boxed_non_adt_keys: acc.boxed.boxed_non_adt_keys,
+            all_non_adt_boxed: acc.boxed.all_non_adt_boxed,
+            all_adts_boxed: acc.boxed.all_adts_boxed,
+            raw_field_projected_defs: acc.raw_field_projected.boxed_defs,
+            raw_field_projected_non_adt_keys: acc.raw_field_projected.boxed_non_adt_keys,
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
@@ -5838,20 +6620,8 @@ mod tests {
             origin: OriginId(0),
         });
 
-        let mut boxed = BoxedSet::default();
-        let mut copy_one_boxed = BoxedSet::default();
-        let mut tail_adts = BoxedSet::default();
-        let mut raw_field_projected = BoxedSet::default();
-        scan_func_for_boxes(
-            &func,
-            &interns.types,
-            &interns,
-            false,
-            &mut boxed,
-            &mut copy_one_boxed,
-            &mut tail_adts,
-            &mut raw_field_projected,
-        );
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
         let plan = HeapPlan {
             typed_heap_enabled: true,
             native_string_enabled: false,
@@ -5859,12 +6629,12 @@ mod tests {
             raw_alloc_reachable: false,
             non_rc_raw_alloc_reachable: false,
             any_boxed: true,
-            boxed_defs: boxed.boxed_defs,
-            boxed_non_adt_keys: boxed.boxed_non_adt_keys,
-            all_non_adt_boxed: boxed.all_non_adt_boxed,
-            all_adts_boxed: boxed.all_adts_boxed,
-            raw_field_projected_defs: raw_field_projected.boxed_defs,
-            raw_field_projected_non_adt_keys: raw_field_projected.boxed_non_adt_keys,
+            boxed_defs: acc.boxed.boxed_defs,
+            boxed_non_adt_keys: acc.boxed.boxed_non_adt_keys,
+            all_non_adt_boxed: acc.boxed.all_non_adt_boxed,
+            all_adts_boxed: acc.boxed.all_adts_boxed,
+            raw_field_projected_defs: acc.raw_field_projected.boxed_defs,
+            raw_field_projected_non_adt_keys: acc.raw_field_projected.boxed_non_adt_keys,
             smi_u32_fields: BTreeSet::new(),
             packed_arr_vec_types: BTreeSet::new(),
             fat_str: false,
@@ -6551,52 +7321,28 @@ mod tests {
         ];
         let func = empty_func(99, ops, values.into_iter().collect());
 
-        let mut boxed = BoxedSet::default();
-        let mut copy_one = BoxedSet::default();
-        let mut tail = BoxedSet::default();
-        let mut raw_field_projected = BoxedSet::default();
-        scan_func_for_boxes(
-            &func,
-            &interns.types,
-            &interns,
-            false,
-            &mut boxed,
-            &mut copy_one,
-            &mut tail,
-            &mut raw_field_projected,
-        );
+        let mut acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, false, &mut acc);
 
         assert!(
-            raw_field_projected.boxed_defs.contains(&outer_def)
-                && !boxed.boxed_defs.contains(&outer_def),
+            acc.raw_field_projected.boxed_defs.contains(&outer_def)
+                && !acc.boxed.boxed_defs.contains(&outer_def),
             "RawView projecting non-transparent field must mark container Outer for in-place overwrite without _boxes tracking"
         );
         assert!(
-            boxed.boxed_defs.contains(&erased_def),
+            acc.boxed.boxed_defs.contains(&erased_def),
             "PtrToPtr from *mut Erased to *mut () must mark Erased as boxed"
         );
         assert!(
-            !boxed.boxed_defs.contains(&transparent_def)
-                && !raw_field_projected.boxed_defs.contains(&transparent_def),
+            !acc.boxed.boxed_defs.contains(&transparent_def)
+                && !acc.raw_field_projected.boxed_defs.contains(&transparent_def),
             "RawView projecting transparent wrapper field must not mark Transparent"
         );
 
-        let mut drop_boxed = BoxedSet::default();
-        let mut drop_copy_one = BoxedSet::default();
-        let mut drop_tail = BoxedSet::default();
-        let mut drop_projected = BoxedSet::default();
-        scan_func_for_boxes(
-            &func,
-            &interns.types,
-            &interns,
-            true,
-            &mut drop_boxed,
-            &mut drop_copy_one,
-            &mut drop_tail,
-            &mut drop_projected,
-        );
+        let mut drop_acc = BoxScanAcc::default();
+        scan_func_for_boxes(&func, &interns.types, &interns, true, &mut drop_acc);
         assert!(
-            !drop_projected.boxed_defs.contains(&outer_def),
+            !drop_acc.raw_field_projected.boxed_defs.contains(&outer_def),
             "DropGlue field RawViews must not force in-place overwrite on ordinary structs"
         );
     }
@@ -7799,6 +8545,384 @@ mod tests {
         assert!(
             !ty_effectively_needs_drop(table, vec_manually_drop_ty, true, true),
             "Vec<ManuallyDrop<Box<dyn Trait>>> needs no drop"
+        );
+    }
+
+    #[test]
+    fn decoupled_fat_str_preserves_native_string_only_when_string_prov_unobserved() {
+        let mut interns = Interns::new();
+        interns
+            .types
+            .insert(make_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+        let root_func = empty_func(1, Vec::new(), Vec::new());
+        let root_item = make_item(
+            "root",
+            "user::root",
+            ItemKind::Fn,
+            true,
+            AllocatorProvider::Default,
+            Some(interns),
+            BodySemantic::Ordinary,
+        );
+        let mut table = BTreeMap::new();
+        let mut funcs = BTreeMap::new();
+        table.insert(JsName::new("root".into()), root_item);
+        funcs.insert(JsName::new("root".into()), Ok(root_func));
+
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            str_repr: crate::opts::StrRepr::Bytes,
+            ..Opts::default()
+        };
+        let bv = ByteViewPlan::default();
+
+        let decoupled = analyze_reachable_with_str_prov(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            bv,
+            true,
+            false,
+        );
+        assert!(decoupled.fat_str);
+        assert!(
+            decoupled.native_string_enabled,
+            "fat_str=true with unobserved String provenance must keep native_string enabled"
+        );
+
+        let observed = analyze_reachable_with_str_prov(
+            &table,
+            &funcs,
+            &BTreeMap::new(),
+            &opts,
+            bv,
+            true,
+            true,
+        );
+        assert!(observed.fat_str);
+        assert!(
+            !observed.native_string_enabled,
+            "observed String provenance must fail closed and disable native_string"
+        );
+    }
+
+    #[test]
+    fn dyn_unsized_zst_erasure_and_plain_box_only_soundness_and_fail_closed() {
+        let build_analysis = |mode: &str| -> HeapAnalysis {
+            let mut interns = Interns::new();
+            let unit_ty = TypeId(1);
+            let usize_ty = TypeId(2);
+            let s_def = DefinitionId {
+                crate_id: 9,
+                local_hash: 101,
+            };
+            let map_def = DefinitionId {
+                crate_id: 9,
+                local_hash: 102,
+            };
+            let s_ty = TypeId(10);
+            let ref_s_ty = TypeId(11);
+            let ptr_s_ty = TypeId(12);
+            let ptr_unit_ty = TypeId(13);
+            let map_ty = TypeId(20);
+            let ref_map_ty = TypeId(21);
+            let ptr_map_ty = TypeId(22);
+            let dyn_ty = TypeId(30);
+            let ref_dyn_ty = TypeId(31);
+            let ptr_dyn_ty = TypeId(32);
+
+            interns
+                .types
+                .insert(make_desc(1, TypeKind::Tuple(Vec::new()), 0, false));
+            interns.types.insert(make_desc(
+                2,
+                TypeKind::Integer {
+                    signed: false,
+                    bits: 32,
+                },
+                4,
+                false,
+            ));
+            let s_vname = interns.intern_str("StrObj");
+            interns.types.insert(make_desc(
+                10,
+                TypeKind::Adt {
+                    def: s_def,
+                    form: NominalForm::Struct,
+                    args: Vec::new(),
+                    variants: vec![VariantDescriptor {
+                        name: s_vname,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    }],
+                    niche: None,
+                },
+                12,
+                true,
+            ));
+            interns.types.insert(make_ptr_desc(11, s_ty, false, false));
+            interns.types.insert(make_ptr_desc(12, s_ty, true, false));
+            interns
+                .types
+                .insert(make_ptr_desc(13, unit_ty, true, false));
+
+            let map_variants = if mode == "enum_boxed" {
+                vec![
+                    VariantDescriptor {
+                        name: interns.intern_str("A"),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: interns.intern_str("B"),
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ]
+            } else {
+                vec![VariantDescriptor {
+                    name: interns.intern_str("Map"),
+                    fields: Vec::new(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }]
+            };
+            interns.types.insert(make_desc(
+                20,
+                TypeKind::Adt {
+                    def: map_def,
+                    form: if mode == "enum_boxed" {
+                        NominalForm::Enum
+                    } else {
+                        NominalForm::Struct
+                    },
+                    args: Vec::new(),
+                    variants: map_variants,
+                    niche: None,
+                },
+                16,
+                true,
+            ));
+            interns.types.insert(make_ptr_desc(21, map_ty, false, true));
+            interns.types.insert(make_ptr_desc(22, map_ty, true, true));
+
+            let mut dyn_desc = make_desc(
+                30,
+                TypeKind::Dynamic {
+                    principal: None,
+                    auto: Vec::new(),
+                },
+                0,
+                false,
+            );
+            dyn_desc.layout.sized = false;
+            dyn_desc.layout.zst = false;
+            interns.types.insert(dyn_desc);
+            let mut ref_dyn = make_ptr_desc(31, dyn_ty, false, false);
+            ref_dyn.js.pointer_form = Some(PointerForm::FatDyn);
+            interns.types.insert(ref_dyn);
+            let mut ptr_dyn = make_ptr_desc(32, dyn_ty, true, false);
+            ptr_dyn.js.pointer_form = Some(PointerForm::FatDyn);
+            interns.types.insert(ptr_dyn);
+
+            let mk_op = |res: Option<u32>, kind: OpKind| Op {
+                result: res.map(ValueId),
+                origin: OriginId(0),
+                kind,
+            };
+            let vdef = |ty: TypeId| ValueDef {
+                ty,
+                origin: OriginId(0),
+                carrier: Carrier::Baseline,
+            };
+
+            let values = vec![
+                vdef(ref_s_ty),    // 0: &StrObj
+                vdef(ref_map_ty),  // 1: &mut Map
+                vdef(ptr_unit_ty), // 2: external *const ()
+                vdef(ptr_s_ty),    // 3: *const StrObj (2-step ZST erasure)
+                vdef(ptr_unit_ty), // 4: *const () erased from &StrObj
+                vdef(ptr_map_ty),  // 5: *mut Map (DormantMutRef)
+                vdef(ref_dyn_ty),  // 6: &dyn Trait
+                vdef(ptr_dyn_ty),  // 7: *const dyn Trait
+                vdef(map_ty),      // 8: Map deref
+                vdef(usize_ty),    // 9: bool/usize result
+            ];
+            let mut ops = vec![
+                // 2-step `&StrObj -> *const StrObj -> *const ()` (`Argument::new_display` pattern)
+                mk_op(
+                    Some(3),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(0),
+                        from: ref_s_ty,
+                        to: ptr_s_ty,
+                    },
+                ),
+                mk_op(
+                    Some(4),
+                    OpKind::Cast {
+                        kind: CastKind::PtrToPtr,
+                        v: ValueId(3),
+                        from: ptr_s_ty,
+                        to: ptr_unit_ty,
+                    },
+                ),
+                // `&mut Map -> *mut Map` + read-only deref (`DormantMutRef` pattern)
+                mk_op(
+                    Some(5),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(1),
+                        from: ref_map_ty,
+                        to: ptr_map_ty,
+                    },
+                ),
+                mk_op(Some(8), OpKind::Deref(ValueId(5))),
+                // `&StrObj -> &dyn Trait` (no unref unless `mode == "dyn_unref"`)
+                mk_op(
+                    Some(6),
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: ValueId(0),
+                        from: ref_s_ty,
+                        to: ref_dyn_ty,
+                    },
+                ),
+            ];
+            match mode {
+                "clean" | "enum_boxed" => {}
+                "zst_cmp" => {
+                    ops.push(mk_op(
+                        Some(9),
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: ValueId(2),
+                            r: ValueId(4),
+                            ty: ptr_unit_ty,
+                        },
+                    ));
+                }
+                "dyn_unref" => {
+                    ops.push(mk_op(
+                        Some(7),
+                        OpKind::Cast {
+                            kind: CastKind::PointerCoercion,
+                            v: ValueId(6),
+                            from: ref_dyn_ty,
+                            to: ptr_dyn_ty,
+                        },
+                    ));
+                }
+                "store_through" => {
+                    ops.push(mk_op(
+                        None,
+                        OpKind::StoreThrough {
+                            ptr: ValueId(5),
+                            v: ValueId(8),
+                        },
+                    ));
+                }
+                "ptr_eq" => {
+                    ops.push(mk_op(
+                        Some(9),
+                        OpKind::Binary {
+                            op: BinaryOp::Eq,
+                            l: ValueId(5),
+                            r: ValueId(5),
+                            ty: ptr_map_ty,
+                        },
+                    ));
+                }
+                _ => unreachable!(),
+            }
+            let mut root_func = empty_func(1, ops, values);
+            root_func.params = vec![ValueId(0), ValueId(1), ValueId(2)];
+            root_func.sig.arguments = vec![ref_s_ty, ref_map_ty, ptr_unit_ty];
+            root_func.sig.result = ptr_map_ty;
+            root_func.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(5)));
+
+            let root_item = make_item(
+                "root",
+                "user::root",
+                ItemKind::Fn,
+                true,
+                AllocatorProvider::Default,
+                Some(interns),
+                BodySemantic::Ordinary,
+            );
+            let mut table = BTreeMap::new();
+            let mut funcs = BTreeMap::new();
+            table.insert(JsName::new("root".into()), root_item);
+            funcs.insert(JsName::new("root".into()), Ok(root_func));
+
+            let opts = Opts {
+                optimizer: OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                str_repr: crate::opts::StrRepr::Bytes,
+                ..Opts::default()
+            };
+            analyze_reachable_with_str_prov_ex(
+                &table,
+                &funcs,
+                &BTreeMap::new(),
+                &opts,
+                ByteViewPlan {
+                    raw_byte_derefs: false,
+                    elide_scale_scalar: true,
+                },
+                false,
+                false,
+            )
+        };
+
+        let clean = build_analysis("clean");
+        assert!(
+            clean.plain_box_only && !clean.plan.any_boxed && clean.plan.boxed_defs.is_empty(),
+            "clean ZST ref-erasure + read-only DormantMutRef struct + unref-free dyn must enable plain_box_only"
+        );
+
+        let zst_cmp = build_analysis("zst_cmp");
+        assert!(
+            !zst_cmp.plain_box_only && zst_cmp.plan.any_boxed,
+            "comparing *const () must fail closed and retain ZST-erased refs in boxed_defs"
+        );
+
+        let dyn_unref = build_analysis("dyn_unref");
+        assert!(
+            !dyn_unref.plain_box_only && dyn_unref.plan.any_boxed,
+            "coercing &dyn Trait -> *const dyn Trait (unref) must fail closed"
+        );
+
+        let store = build_analysis("store_through");
+        assert!(
+            !store.plain_box_only && store.plan.any_boxed,
+            "StoreThrough on *mut Map must require WeakMap box tracking"
+        );
+
+        let ptr_eq = build_analysis("ptr_eq");
+        assert!(
+            !ptr_eq.plain_box_only && ptr_eq.plan.any_boxed,
+            "pointer equality on *mut Map must require WeakMap box tracking"
+        );
+
+        let enum_boxed = build_analysis("enum_boxed");
+        assert!(
+            !enum_boxed.plain_box_only && enum_boxed.plan.any_boxed,
+            "multi-variant enum raw box must fail closed and keep WeakMap tracking"
         );
     }
 }

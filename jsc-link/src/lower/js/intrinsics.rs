@@ -1771,10 +1771,7 @@ impl Intrinsic<'_, '_> {
                     Outcome::Done(self.write_bytes(pointee, dst, byte, count))
                 }
             },
-            "compare_bytes" => Outcome::Value(jsast::rt_call(
-                "compare_bytes",
-                vec![self.arg(0)?, self.arg(1)?, self.arg(2)?],
-            )),
+            "compare_bytes" => self.compare_bytes()?,
             "raw_eq" => self.raw_eq()?,
             "ptr_mask" => self.unsupported(
                 "`ptr_mask` is not supported by rustc_codegen_js: masking the bits of a pointer \
@@ -2119,6 +2116,145 @@ impl Intrinsic<'_, '_> {
                 body,
             )]))
         }
+    }
+
+    /// `compare_bytes(a, b, count)`: lexicographic byte comparison with a Tier-A `Uint8Array`
+    /// inline fast path when raw byte views and non-Rc raw allocations are absent.
+    fn compare_bytes(&mut self) -> Res<Outcome> {
+        let a = self.arg(0)?;
+        let b = self.arg(1)?;
+        let n = self.arg(2)?;
+        if self.constant_u32(2) == Some(0) {
+            return Ok(Outcome::Value(jsast::num(0)));
+        }
+        let heap = self.cx.heap();
+        if !(self.cx.opts.is_optimized()
+            && heap.typed_heap_enabled
+            && !heap.non_rc_raw_alloc_reachable
+            && !self.cx.byte_views.raw_byte_derefs)
+        {
+            return Ok(Outcome::Value(jsast::rt_call("compare_bytes", vec![a, b, n])));
+        }
+        let a = if matches!(a, Expr::Ident(_)) {
+            a
+        } else {
+            self.temp(a)
+        };
+        let b = if matches!(b, Expr::Ident(_)) {
+            b
+        } else {
+            self.temp(b)
+        };
+        let n = if matches!(n, Expr::Ident(_) | Expr::Num(_) | Expr::RawNum(_)) {
+            n
+        } else {
+            self.temp(n)
+        };
+        let res = self.temp(jsast::num(0));
+        let fallback = vec![jsast::assign_stmt(
+            res.clone(),
+            jsast::rt_call("compare_bytes", vec![a.clone(), b.clone(), n.clone()]),
+        )];
+        let (bind_ab, ab) = self.cx.temp(jsast::member(a.clone(), ptr::BUF));
+        let (bind_bb, bb) = self.cx.temp(jsast::member(b.clone(), ptr::BUF));
+        let (bind_ao, ao) = self.cx.temp(jsast::member(a.clone(), ptr::OFF));
+        let (bind_bo, bo) = self.cx.temp(jsast::member(b.clone(), ptr::OFF));
+        let (bind_i, idx) = self.cx.temp(jsast::num(0));
+        let (bind_d, d) = self.cx.temp(jsast::binary(
+            BinOp::Sub,
+            jsast::index(ab.clone(), jsast::binary(BinOp::Add, ao.clone(), idx.clone())),
+            jsast::index(bb.clone(), jsast::binary(BinOp::Add, bo.clone(), idx.clone())),
+        ));
+        let loop_body = vec![
+            bind_d,
+            jsast::if_(
+                jsast::binary(BinOp::StrictNe, d.clone(), jsast::num(0)),
+                vec![jsast::assign_stmt(res.clone(), d), Stmt::Break(None)],
+            ),
+            jsast::expr_stmt(jsast::compound_assign(
+                jsast::CompoundOp::Add,
+                idx.clone(),
+                jsast::num(1),
+            )),
+        ];
+        let cmp_loop = jsast::if_(
+            jsast::binary(
+                BinOp::Or,
+                jsast::binary(BinOp::StrictNe, ab.clone(), bb.clone()),
+                jsast::binary(BinOp::StrictNe, ao.clone(), bo.clone()),
+            ),
+            vec![
+                bind_i,
+                jsast::while_(jsast::binary(BinOp::Lt, idx, n.clone()), loop_body),
+            ],
+        );
+        let is_u8 = |buf: Expr| {
+            jsast::binary(
+                BinOp::And,
+                jsast::method_call(jsast::id("ArrayBuffer"), "isView", vec![buf.clone()]),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(buf, "constructor"),
+                    jsast::id("Uint8Array"),
+                ),
+            )
+        };
+        let bounds_ok = jsast::binary(
+            BinOp::And,
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::Ge, ao.clone(), jsast::num(0)),
+                jsast::binary(BinOp::Ge, bo.clone(), jsast::num(0)),
+            ),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::Le,
+                    jsast::binary(BinOp::Add, ao, n.clone()),
+                    jsast::member(ab.clone(), "length"),
+                ),
+                jsast::binary(
+                    BinOp::Le,
+                    jsast::binary(BinOp::Add, bo, n.clone()),
+                    jsast::member(bb.clone(), "length"),
+                ),
+            ),
+        );
+        let fast_u8 = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::And, is_u8(ab), is_u8(bb)),
+            bounds_ok,
+        );
+        let inner = vec![
+            bind_ab,
+            bind_bb,
+            bind_ao,
+            bind_bo,
+            jsast::if_else(fast_u8, vec![cmp_loop], fallback.clone()),
+        ];
+        let ptrs_ok = jsast::binary(
+            BinOp::And,
+            jsast::binary(BinOp::And, a.clone(), b.clone()),
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(a, ptr::SCALE),
+                    jsast::undefined(),
+                ),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(b, ptr::SCALE),
+                    jsast::undefined(),
+                ),
+            ),
+        );
+        let check = jsast::if_else(ptrs_ok, inner, fallback);
+        self.prelude.push(jsast::if_(
+            jsast::binary(BinOp::StrictNe, n, jsast::num(0)),
+            vec![check],
+        ));
+        Ok(Outcome::Value(res))
     }
 
     /// `write_bytes` (`ptr.rs::write_bytes`).
