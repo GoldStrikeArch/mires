@@ -33,9 +33,24 @@ pub(super) fn count_stmts(stmts: &[Stmt]) -> usize {
     counter.0
 }
 
+/// Returns `true` if `expr` is a pure error construction (e.g. `new TypeError("...")` or a
+/// pure identifier/literal) that cannot mutate any outer local variable or heap object.
+fn is_pure_throw_arg(expr: &Expr) -> bool {
+    match expr {
+        Expr::New(callee, args) => {
+            matches!(
+                callee.as_ref(),
+                Expr::Ident(c) if matches!(c.as_str(), "Error" | "TypeError" | "RangeError")
+            ) && args.iter().all(|a| !expr_has_side_effect(a))
+        }
+        other => !expr_has_side_effect(other),
+    }
+}
+
 /// Returns `true` if `stmts` contains a nested arrow/function that may mutate outer state or
 /// execute arbitrary side effects. Pure expression-bodied arrows (like `m => ({ hi: m.hi, lo: m.lo })`
-/// emitted for array clones in `compress512`) are read-only and do not block outer loop passes.
+/// emitted for array clones in `compress512`) and pure throw-only arrows (like `() => { throw new TypeError(...); }`
+/// emitted by `JsValue::read` / `throw_value`) cannot mutate outer state and do not block outer loop passes.
 pub(super) fn stmts_have_mutating_nested_fn(stmts: &[Stmt]) -> bool {
     struct Finder;
     impl TryVisit for Finder {
@@ -48,7 +63,14 @@ pub(super) fn stmts_have_mutating_nested_fn(stmts: &[Stmt]) -> bool {
         }
         fn visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
             match expr {
-                Expr::Arrow(_, ArrowBody::Block(_)) => ControlFlow::Break(()),
+                Expr::Arrow(_, ArrowBody::Block(body)) => {
+                    if let [Stmt::Throw(arg)] = body.as_slice() {
+                        if is_pure_throw_arg(arg) {
+                            return ControlFlow::Continue(());
+                        }
+                    }
+                    ControlFlow::Break(())
+                }
                 Expr::Arrow(_, ArrowBody::Expr(body)) => {
                     if expr_has_side_effect(body) {
                         ControlFlow::Break(())
@@ -61,6 +83,17 @@ pub(super) fn stmts_have_mutating_nested_fn(stmts: &[Stmt]) -> bool {
         }
     }
     Finder.visit_stmts(stmts).is_break()
+}
+
+fn is_pure_char_callee(callee: &Expr) -> bool {
+    match callee {
+        Expr::Member(obj, prop) => match obj.as_ref() {
+            Expr::Ident(base) if base == "String" && prop == "fromCharCode" => true,
+            Expr::Ident(base) if base == "__rt" && prop == "bstr_char" => true,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 struct NonPanicCallFinder;
@@ -80,7 +113,7 @@ impl TryVisit for NonPanicCallFinder {
                 if is_panic_callee(callee) {
                     return ControlFlow::Continue(());
                 }
-                if !is_pure_math_callee(callee) {
+                if !is_pure_math_callee(callee) && !is_pure_char_callee(callee) {
                     return ControlFlow::Break(());
                 }
                 for a in args {

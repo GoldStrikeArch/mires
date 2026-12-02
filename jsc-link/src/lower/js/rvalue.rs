@@ -1368,6 +1368,16 @@ impl<'a> JsCx<'a> {
                                 jsast::num(f64::from(c.trailing_zeros())),
                             ));
                         }
+                        if bits == 8 && (3..=255).contains(&c) {
+                            // Exact Granlund-Montgomery reciprocal for all x in 0..=255, c in 3..=255:
+                            // m = ceil(65536 / c); (x * m) >>> 16 === floor(x / c) in pure Smi.
+                            let m = 65_536u32.div_ceil(c);
+                            return Ok(jsast::binary(
+                                JsBinOp::UShr,
+                                jsast::binary(JsBinOp::Mul, lhs, jsast::num(f64::from(m))),
+                                jsast::num(16.0),
+                            ));
+                        }
                     }
                 }
                 mask(jsast::binary(JsBinOp::Div, lhs, rhs))
@@ -1388,6 +1398,19 @@ impl<'a> JsCx<'a> {
                                 JsBinOp::BitAnd,
                                 strip32(lhs),
                                 jsast::num(f64::from(c - 1)),
+                            ));
+                        }
+                        if bits == 8 && (3..=255).contains(&c) && matches!(lhs, Expr::Ident(_)) {
+                            let m = 65_536u32.div_ceil(c);
+                            let q = jsast::binary(
+                                JsBinOp::UShr,
+                                jsast::binary(JsBinOp::Mul, lhs.clone(), jsast::num(f64::from(m))),
+                                jsast::num(16.0),
+                            );
+                            return Ok(jsast::binary(
+                                JsBinOp::Sub,
+                                lhs,
+                                jsast::binary(JsBinOp::Mul, q, jsast::num(f64::from(c))),
                             ));
                         }
                     }
@@ -3917,5 +3940,175 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn u8_const_div_rem_uses_exact_multiply_shift() {
+        use crate::analysis::byte_views::ByteViewPlan;
+        use crate::lower::js::{host, unsize, ItemSummary};
+        use crate::lower::{LowerInput, NestedClone};
+        use crate::opts::{Opts, Profile};
+        use rcgjs_object::item::{Availability, ItemKind, JsName, Linkage, SemanticKey};
+        use rcgjs_object::jir::origin::OriginId;
+        use rcgjs_object::jir::repr::{Carrier, Func, Op, RBlock, RBlockId, RTerm, ValueDef};
+        use rcgjs_object::jir::semantic::{
+            AbiSignature, Body, BodyKind, BodySemantic, ConstTree, ItemId, Signature,
+        };
+        use rcgjs_object::jir::ItemClass;
+        use rcgjs_object::object::BlobRef;
+
+        let mut interns = Interns::default();
+        let t_u8 = TypeId(1);
+        interns.types.insert(scalar_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            1,
+            Some((false, 8)),
+        ));
+
+        let lower_fn = |name: &str, func: &Func| -> String {
+            let body = Body {
+                item: func.item,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            };
+            let summary = ItemSummary {
+                key: SemanticKey {
+                    link_name: name.to_owned(),
+                    item: None,
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: Availability::Available,
+                deps: Vec::new(),
+                abi: None,
+                physical: None,
+                kind: ItemKind::Fn,
+                linkage: Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: ItemClass::default(),
+            };
+            let js_name = JsName::new(name.to_owned());
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                ..Opts::default()
+            };
+            let items = host::ItemIndex::new();
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: false,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                bigints: None,
+                byte_views: ByteViewPlan {
+                    raw_byte_derefs: false,
+                    elide_scale_scalar: true,
+                },
+                heap: None,
+                nested_clone: NestedClone::default(),
+                fat_str: false,
+            };
+            jsast::stmt_to_string(&crate::lower::lower_func(&input, func).expect("lower").decl)
+        };
+        let vdef = |ty: TypeId| ValueDef {
+            ty,
+            carrier: Carrier::Baseline,
+            origin: OriginId(0),
+        };
+        let mk_op = |result: Option<u32>, kind: OpKind| Op {
+            result: result.map(ValueId),
+            origin: OriginId(0),
+            kind,
+        };
+        let make_fn = |hash: u64, op: BinaryOp, divisor: u8| Func {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: hash,
+                },
+                instantiation: 1,
+            },
+            sig: Signature {
+                arguments: vec![t_u8],
+                result: t_u8,
+                abi: AbiSignature::default(),
+            },
+            params: vec![ValueId(0)],
+            cells: IndexVec::new(),
+            values: IndexVec::from(vec![vdef(t_u8), vdef(t_u8), vdef(t_u8)]),
+            blocks: IndexVec::from(vec![RBlock {
+                id: RBlockId(0),
+                params: vec![ValueId(0)],
+                plain_ops: vec![
+                    mk_op(
+                        Some(1),
+                        OpKind::Const(ConstTree::Scalar {
+                            bits: u128::from(divisor),
+                            bytes: 1,
+                        }),
+                    ),
+                    mk_op(
+                        Some(2),
+                        OpKind::Binary {
+                            op,
+                            l: ValueId(0),
+                            r: ValueId(1),
+                            ty: t_u8,
+                        },
+                    ),
+                ],
+                term: RTerm::Return(Some(ValueId(2))),
+            }]),
+        };
+
+        let js_div = lower_fn("div10", &make_fn(101, BinaryOp::Div, 10));
+        let js_rem = lower_fn("rem10", &make_fn(102, BinaryOp::Rem, 10));
+        assert!(
+            js_div.contains("6554") && js_div.contains(">>> 16") && !js_div.contains(" / "),
+            "expected u8 / 10 to lower via multiply-shift (x * 6554 >>> 16):\n{js_div}"
+        );
+        assert!(
+            js_rem.contains("6554") && js_rem.contains(">>> 16") && !js_rem.contains(" % "),
+            "expected u8 % 10 to lower via multiply-shift:\n{js_rem}"
+        );
+
+        // Exhaustive verification of the Granlund-Montgomery formula across all u8 x and c in 3..=255.
+        for c in 3u32..=255 {
+            let m = 65536u32.div_ceil(c);
+            for x in 0u32..=255 {
+                let q = (x * m) >> 16;
+                let r = x - q * c;
+                assert_eq!(q, x / c, "div mismatch for {x} / {c}");
+                assert_eq!(r, x % c, "rem mismatch for {x} % {c}");
+            }
+        }
     }
 }

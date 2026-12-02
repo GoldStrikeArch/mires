@@ -32,6 +32,13 @@ pub(super) struct CounterInfo {
     pub(super) iv: String,
     pub(super) bound: Expr, // Ident or exact_u32 Num
     pub(super) iv_min: Option<u32>,
+    /// True for reverse countdown loops (`0 < end; [start = end;] tmp = end - 1 >>> 0; end = tmp;
+    /// [k = end;]`), where inside the body after the decrement `0 <= iv < entry_end`.
+    pub(super) is_countdown: bool,
+    /// Optional loop-local alias of the post-decrement index (e.g. `k = _48$end`).
+    pub(super) iv_alias: Option<String>,
+    /// Constant lookahead offset in header `(iv + cond_offset >>> 0) < bound` (0 for `iv < bound`).
+    pub(super) cond_offset: u32,
 }
 
 fn find_const_init_in_expr(expr: &Expr, iv: &str) -> Result<Option<u32>, ()> {
@@ -100,6 +107,41 @@ fn is_iv_plus_one(expr: &Expr, iv: &str) -> bool {
     )
 }
 
+fn match_iv_plus_opt_offset(expr: &Expr) -> Option<(String, u32)> {
+    match expr {
+        Expr::Ident(iv) => Some((iv.clone(), 0)),
+        Expr::Binary(BinOp::UShr | BinOp::BitOr, l, r) if exact_u32(r) == Some(0) => {
+            if let Expr::Binary(BinOp::Add, al, ar) = l.as_ref() {
+                if let (Expr::Ident(iv), Some(c)) = (al.as_ref(), exact_u32(ar)) {
+                    if (1..=8).contains(&c) {
+                        return Some((iv.clone(), c));
+                    }
+                }
+                if let (Some(c), Expr::Ident(iv)) = (exact_u32(al), ar.as_ref()) {
+                    if (1..=8).contains(&c) {
+                        return Some((iv.clone(), c));
+                    }
+                }
+            }
+            None
+        }
+        Expr::Binary(BinOp::Add, al, ar) => {
+            if let (Expr::Ident(iv), Some(c)) = (al.as_ref(), exact_u32(ar)) {
+                if (1..=8).contains(&c) {
+                    return Some((iv.clone(), c));
+                }
+            }
+            if let (Some(c), Expr::Ident(iv)) = (exact_u32(al), ar.as_ref()) {
+                if (1..=8).contains(&c) {
+                    return Some((iv.clone(), c));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn detect_loop_counter(
     enclosing: &[Stmt],
     loop_idx: usize,
@@ -107,23 +149,22 @@ pub(super) fn detect_loop_counter(
     pre_loop_consts: Option<&HashMap<String, u32>>,
 ) -> Option<CounterInfo> {
     let lp = enclosing[loop_idx].as_loop()?;
-    let (iv, bound, body): (String, Expr, &[Stmt]) = if let Some(cond) = lp.cond {
+    if let Some(cd) = detect_countdown_loop_counter(lp.cond, lp.body, lp.label) {
+        return Some(cd);
+    }
+    let (iv, cond_offset, bound, body): (String, u32, Expr, &[Stmt]) = if let Some(cond) = lp.cond {
         let Expr::Binary(BinOp::Lt, l, r) = cond else {
             return None;
         };
-        let Expr::Ident(iv) = l.as_ref() else {
-            return None;
-        };
-        (iv.clone(), r.as_ref().clone(), lp.body)
+        let (iv, off) = match_iv_plus_opt_offset(l)?;
+        (iv, off, r.as_ref().clone(), lp.body)
     } else {
         match lp.body {
             [Stmt::If(Expr::Binary(BinOp::Lt, l, r), then_b, Some(else_b))]
                 if stmts_definitely_exit_loop(else_b, lp.label) =>
             {
-                let Expr::Ident(iv) = l.as_ref() else {
-                    return None;
-                };
-                (iv.clone(), r.as_ref().clone(), then_b.as_slice())
+                let (iv, off) = match_iv_plus_opt_offset(l)?;
+                (iv, off, r.as_ref().clone(), then_b.as_slice())
             }
             [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(else_b))]
                 if matches!(fl.as_ref(), Expr::Ident(fn_) if fn_ == fu)
@@ -132,10 +173,8 @@ pub(super) fn detect_loop_counter(
                 let Expr::Binary(BinOp::Lt, l, r) = fr.as_ref() else {
                     return None;
                 };
-                let Expr::Ident(iv) = l.as_ref() else {
-                    return None;
-                };
-                (iv.clone(), r.as_ref().clone(), then_b.as_slice())
+                let (iv, off) = match_iv_plus_opt_offset(l)?;
+                (iv, off, r.as_ref().clone(), then_b.as_slice())
             }
             _ => return None,
         }
@@ -175,7 +214,105 @@ pub(super) fn detect_loop_counter(
     }
     let iv_min = find_prior_const_init(enclosing, loop_idx, &iv)
         .or_else(|| pre_loop_consts.and_then(|m| m.get(&iv).copied()));
-    Some(CounterInfo { iv, bound, iv_min })
+    Some(CounterInfo {
+        iv,
+        bound,
+        iv_min,
+        is_countdown: false,
+        iv_alias: None,
+        cond_offset,
+    })
+}
+
+/// Detects a reverse countdown loop (`for i in (0..n).rev()`):
+/// `while (0 < end)` or `for (;;) { [flag = 0 < end;] if (0 < end) { [start = end;] tmp = (end|start) - 1 [>>> 0 | | 0]; end = tmp; [k = end;] rest... } else { exit } }`
+/// where `end` (and optional `k`) are NEVER modified in `rest...`.
+fn detect_countdown_loop_counter(
+    cond: Option<&Expr>,
+    body: &[Stmt],
+    label: Option<&str>,
+) -> Option<CounterInfo> {
+    let (end_var, then_b): (String, &[Stmt]) = if let Some(c) = cond {
+        (match_zero_lt_ident(c)?, body)
+    } else {
+        match body {
+            [Stmt::If(c, tb, Some(eb))] if stmts_definitely_exit_loop(eb, label) => {
+                (match_zero_lt_ident(c)?, tb.as_slice())
+            }
+            [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), tb, Some(eb))]
+                if matches!(fl.as_ref(), Expr::Ident(fn_) if fn_ == fu)
+                    && stmts_definitely_exit_loop(eb, label) =>
+            {
+                (match_zero_lt_ident(fr)?, tb.as_slice())
+            }
+            _ => return None,
+        }
+    };
+    let (rest_start, iv_alias) = match_countdown_step_prefix(then_b, &end_var)?;
+    let mut rest_written = HashSet::new();
+    collect_written_idents_stmts_with(&then_b[rest_start..], &mut rest_written, WriteScanMode::ALL);
+    if rest_written.contains(&end_var) {
+        return None;
+    }
+    let valid_alias = iv_alias.filter(|k| !rest_written.contains(k));
+    Some(CounterInfo {
+        iv: end_var.clone(),
+        bound: Expr::Ident(end_var),
+        iv_min: Some(0),
+        is_countdown: true,
+        iv_alias: valid_alias,
+        cond_offset: 0,
+    })
+}
+
+/// Matches the top-of-body decrement prefix of a reverse countdown loop:
+/// `[start = end;] dec = (end|start) - 1 [>>> 0 | | 0]; [end = dec;] [k = end|dec;]`
+/// Returns `(first_stmt_after_prefix, optional_alias_k)`.
+fn match_countdown_step_prefix(stmts: &[Stmt], end_var: &str) -> Option<(usize, Option<String>)> {
+    let mut pos = 0usize;
+    let mut alias_of_end = end_var.to_owned();
+    if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = stmts.get(pos) {
+        if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
+            if src == end_var && dst != end_var {
+                alias_of_end = dst.clone();
+                pos += 1;
+            }
+        }
+    }
+    let Stmt::ExprStmt(Expr::Assign(dlhs, drhs)) = stmts.get(pos)? else {
+        return None;
+    };
+    let Expr::Ident(dec_dst) = dlhs.as_ref() else {
+        return None;
+    };
+    let dec_src = match_sub_one_expr(drhs)?;
+    if dec_src != end_var && dec_src != alias_of_end {
+        return None;
+    }
+    pos += 1;
+    let mut dec_val_var = dec_dst.clone();
+    if dec_dst != end_var {
+        let Stmt::ExprStmt(Expr::Assign(elhs, erhs)) = stmts.get(pos)? else {
+            return None;
+        };
+        if !matches!(elhs.as_ref(), Expr::Ident(id) if id == end_var)
+            || !matches!(erhs.as_ref(), Expr::Ident(id) if id == dec_dst)
+        {
+            return None;
+        }
+        dec_val_var = end_var.to_owned();
+        pos += 1;
+    }
+    let mut iv_alias = None;
+    if let Some(Stmt::ExprStmt(Expr::Assign(ilhs, irhs))) = stmts.get(pos) {
+        if let (Expr::Ident(dst), Expr::Ident(src)) = (ilhs.as_ref(), irhs.as_ref()) {
+            if (src == end_var || src == &dec_val_var) && dst != end_var {
+                iv_alias = Some(dst.clone());
+                pos += 1;
+            }
+        }
+    }
+    Some((pos, iv_alias))
 }
 
 fn all_iv_writes_are_plus_one(stmts: &[Stmt], iv: &str) -> bool {
@@ -1739,133 +1876,322 @@ fn match_sfp_slice(
 enum ContFrame<'a> {
     Seq(&'a [Stmt]),
     Label(Option<&'a str>),
-    Loop(&'a [Stmt]),
-    /// Marks the exit boundary of a `Loop` frame currently being analyzed so `break;` jumps out
-    /// of the loop into the enclosing frames without re-entering the loop body.
-    LoopExit,
+    /// Enclosing loop: `(optional while-condition, loop body)`.
+    Loop(Option<&'a Expr>, &'a [Stmt]),
+}
+
+#[derive(Default)]
+struct FlowReachSummary {
+    may_read: bool,
+    fallthrough: bool,
+    break_unlabeled: bool,
+    live_continue: bool,
+    break_labels: Vec<String>,
+}
+
+impl FlowReachSummary {
+    fn may_read_res() -> Self {
+        Self {
+            may_read: true,
+            ..Self::default()
+        }
+    }
+
+    fn merge_exits(&mut self, other: &Self) {
+        self.break_unlabeled |= other.break_unlabeled;
+        self.live_continue |= other.live_continue;
+        for lbl in &other.break_labels {
+            if !self.break_labels.contains(lbl) {
+                self.break_labels.push(lbl.clone());
+            }
+        }
+    }
+}
+
+/// Linear-time single-pass reachability summary starting with `ident` live on entry to `stmts`.
+/// Sound over-approximation: returns `may_read = true` whenever any path may read `ident` before
+/// unconditionally overwriting it; otherwise reports which control exits may still carry `ident` live.
+fn analyze_stmts_ident_reach(stmts: &[Stmt], ident: &str) -> FlowReachSummary {
+    let mut res = FlowReachSummary::default();
+    let mut live = true;
+    for stmt in stmts {
+        if !live {
+            break;
+        }
+        match stmt {
+            Stmt::Return(opt) => {
+                if opt.as_ref().is_some_and(|e| expr_reads_ident(e, ident)) {
+                    return FlowReachSummary::may_read_res();
+                }
+                live = false;
+            }
+            Stmt::Throw(e) => {
+                if expr_reads_ident(e, ident) {
+                    return FlowReachSummary::may_read_res();
+                }
+                live = false;
+            }
+            Stmt::Break(None) => {
+                res.break_unlabeled = true;
+                live = false;
+            }
+            Stmt::Break(Some(lbl)) => {
+                if !res.break_labels.contains(lbl) {
+                    res.break_labels.push(lbl.clone());
+                }
+                live = false;
+            }
+            Stmt::Continue(None) => {
+                res.live_continue = true;
+                live = false;
+            }
+            Stmt::Continue(Some(_)) => {
+                return FlowReachSummary::may_read_res();
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                if expr_reads_ident(rhs, ident) {
+                    return FlowReachSummary::may_read_res();
+                }
+                if matches!(lhs.as_ref(), Expr::Ident(id) if id == ident) {
+                    live = false;
+                } else if expr_reads_ident(lhs, ident) {
+                    return FlowReachSummary::may_read_res();
+                }
+            }
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                for item in items {
+                    if !live {
+                        break;
+                    }
+                    if let Expr::Assign(lhs, rhs) = item {
+                        if expr_reads_ident(rhs, ident) {
+                            return FlowReachSummary::may_read_res();
+                        }
+                        if matches!(lhs.as_ref(), Expr::Ident(id) if id == ident) {
+                            live = false;
+                        } else if expr_reads_ident(lhs, ident) {
+                            return FlowReachSummary::may_read_res();
+                        }
+                    } else if expr_reads_ident(item, ident) {
+                        return FlowReachSummary::may_read_res();
+                    }
+                }
+            }
+            Stmt::Const(id, rhs) | Stmt::Let(id, Some(rhs)) => {
+                if expr_reads_ident(rhs, ident) {
+                    return FlowReachSummary::may_read_res();
+                }
+                if id == ident {
+                    live = false;
+                }
+            }
+            Stmt::Let(id, None) => {
+                if id == ident {
+                    live = false;
+                }
+            }
+            Stmt::Lets(decls) => {
+                for (id, init) in decls {
+                    if !live {
+                        break;
+                    }
+                    if init.as_ref().is_some_and(|e| expr_reads_ident(e, ident)) {
+                        return FlowReachSummary::may_read_res();
+                    }
+                    if id == ident {
+                        live = false;
+                    }
+                }
+            }
+            Stmt::If(c, then_b, else_b) => {
+                if expr_reads_ident(c, ident) {
+                    return FlowReachSummary::may_read_res();
+                }
+                let t = analyze_stmts_ident_reach(then_b, ident);
+                if t.may_read {
+                    return FlowReachSummary::may_read_res();
+                }
+                res.merge_exits(&t);
+                if let Some(eb) = else_b {
+                    let e = analyze_stmts_ident_reach(eb, ident);
+                    if e.may_read {
+                        return FlowReachSummary::may_read_res();
+                    }
+                    res.merge_exits(&e);
+                    live = t.fallthrough || e.fallthrough;
+                } else {
+                    live = true;
+                }
+            }
+            Stmt::Block(b) => {
+                let sub = analyze_stmts_ident_reach(b, ident);
+                if sub.may_read {
+                    return FlowReachSummary::may_read_res();
+                }
+                res.merge_exits(&sub);
+                live = sub.fallthrough;
+            }
+            Stmt::Labeled(lbl, inner) => {
+                let sub = analyze_stmts_ident_reach(std::slice::from_ref(inner.as_ref()), ident);
+                if sub.may_read {
+                    return FlowReachSummary::may_read_res();
+                }
+                let mut broke_here = false;
+                res.break_unlabeled |= sub.break_unlabeled;
+                res.live_continue |= sub.live_continue;
+                for bl in &sub.break_labels {
+                    if bl == lbl {
+                        broke_here = true;
+                    } else if !res.break_labels.contains(bl) {
+                        res.break_labels.push(bl.clone());
+                    }
+                }
+                live = sub.fallthrough || broke_here;
+            }
+            Stmt::LoopForever(lbl, b) => {
+                // Single pass with `ident` live at loop entry is a fixed point: if any path reaches
+                // the back-edge with `ident` still live, re-entering `b` starts in the exact same
+                // `live = true` state already explored here.
+                let sub = analyze_stmts_ident_reach(b, ident);
+                if sub.may_read {
+                    return FlowReachSummary::may_read_res();
+                }
+                let mut broke_here = sub.break_unlabeled;
+                for bl in &sub.break_labels {
+                    if lbl.as_ref().is_some_and(|l| l == bl) {
+                        broke_here = true;
+                    } else if !res.break_labels.contains(bl) {
+                        res.break_labels.push(bl.clone());
+                    }
+                }
+                live = broke_here;
+            }
+            Stmt::While(cond, b) => {
+                if expr_reads_ident(cond, ident) {
+                    return FlowReachSummary::may_read_res();
+                }
+                let sub = analyze_stmts_ident_reach(b, ident);
+                if sub.may_read {
+                    return FlowReachSummary::may_read_res();
+                }
+                for bl in &sub.break_labels {
+                    if !res.break_labels.contains(bl) {
+                        res.break_labels.push(bl.clone());
+                    }
+                }
+                // 0 iterations is always possible when `cond` is false on entry.
+                live = true;
+            }
+            Stmt::Switch(disc, cases) => {
+                if expr_reads_ident(disc, ident) {
+                    return FlowReachSummary::may_read_res();
+                }
+                for c in cases {
+                    if c.tests.iter().any(|e| expr_reads_ident(e, ident)) {
+                        return FlowReachSummary::may_read_res();
+                    }
+                    let sub = analyze_stmts_ident_reach(&c.body, ident);
+                    if sub.may_read {
+                        return FlowReachSummary::may_read_res();
+                    }
+                    res.live_continue |= sub.live_continue;
+                    for bl in &sub.break_labels {
+                        if !res.break_labels.contains(bl) {
+                            res.break_labels.push(bl.clone());
+                        }
+                    }
+                }
+                // Conservative: any `break;` or unmatched case exits the switch with `ident` live.
+                live = true;
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                let b = analyze_stmts_ident_reach(body, ident);
+                if b.may_read {
+                    return FlowReachSummary::may_read_res();
+                }
+                let h = analyze_stmts_ident_reach(handler, ident);
+                if h.may_read {
+                    return FlowReachSummary::may_read_res();
+                }
+                res.merge_exits(&b);
+                res.merge_exits(&h);
+                live = b.fallthrough || h.fallthrough;
+            }
+            other => {
+                if stmts_read_ident(std::slice::from_ref(other), ident) {
+                    return FlowReachSummary::may_read_res();
+                }
+            }
+        }
+    }
+    res.fallthrough = live;
+    res
 }
 
 /// Conservatively checks whether `ident` may be read on any execution path starting from `tail`
 /// and continuing through `stack`. Returns `false` ONLY when every reachable path either kills
 /// `ident`, returns/throws, or exits the function without reading `ident`.
 fn may_read_ident_reachable(tail: &[Stmt], stack: &[ContFrame<'_>], ident: &str) -> bool {
-    for (idx, stmt) in tail.iter().enumerate() {
-        let rest = &tail[idx + 1..];
-        match stmt {
-            Stmt::Return(opt) => {
-                return opt.as_ref().is_some_and(|e| expr_reads_ident(e, ident));
-            }
-            Stmt::Throw(e) => return expr_reads_ident(e, ident),
-            Stmt::Break(target) => {
-                let mut pos = stack.len();
-                while pos > 0 {
-                    pos -= 1;
-                    match (&stack[pos], target) {
-                        (ContFrame::Label(Some(lbl)), Some(t)) if *lbl == t.as_str() => {
-                            return may_read_ident_reachable(&[], &stack[..pos], ident);
-                        }
-                        (ContFrame::Loop(_) | ContFrame::LoopExit, None) => {
-                            return may_read_ident_reachable(&[], &stack[..pos], ident);
-                        }
-                        _ => {}
+    let init = analyze_stmts_ident_reach(tail, ident);
+    if init.may_read {
+        return true;
+    }
+    let mut live_fallthrough = init.fallthrough;
+    let mut live_break_unlabeled = init.break_unlabeled;
+    let mut live_continue = init.live_continue;
+    let mut live_break_labels: HashSet<String> = init.break_labels.into_iter().collect();
+
+    for frame in stack.iter().rev() {
+        if !live_fallthrough
+            && !live_break_unlabeled
+            && !live_continue
+            && live_break_labels.is_empty()
+        {
+            return false;
+        }
+        match frame {
+            ContFrame::Seq(next_tail) => {
+                if live_fallthrough {
+                    let sub = analyze_stmts_ident_reach(next_tail, ident);
+                    if sub.may_read {
+                        return true;
                     }
-                }
-                return true;
-            }
-            Stmt::Continue(_) => return true,
-            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
-                if expr_reads_ident(rhs, ident) {
-                    return true;
-                }
-                if matches!(lhs.as_ref(), Expr::Ident(id) if id == ident) {
-                    return false;
-                }
-                if expr_reads_ident(lhs, ident) {
-                    return true;
+                    live_fallthrough = sub.fallthrough;
+                    live_break_unlabeled |= sub.break_unlabeled;
+                    live_continue |= sub.live_continue;
+                    live_break_labels.extend(sub.break_labels);
                 }
             }
-            Stmt::Const(id, rhs) | Stmt::Let(id, Some(rhs)) => {
-                if expr_reads_ident(rhs, ident) {
-                    return true;
-                }
-                if id == ident {
-                    return false;
+            ContFrame::Label(Some(lbl)) => {
+                if live_break_labels.remove(*lbl) {
+                    live_fallthrough = true;
                 }
             }
-            Stmt::Let(id, None) if id == ident => return false,
-            Stmt::If(c, then_b, else_b) => {
-                if expr_reads_ident(c, ident) {
-                    return true;
+            ContFrame::Label(None) => {}
+            ContFrame::Loop(while_cond, loop_body) => {
+                let mut can_exit = live_break_unlabeled;
+                if live_fallthrough || live_continue {
+                    if let Some(cond) = while_cond {
+                        if expr_reads_ident(cond, ident) {
+                            return true;
+                        }
+                        // A `while` loop can exit when its condition evaluates false.
+                        can_exit = true;
+                    }
+                    let sub = analyze_stmts_ident_reach(loop_body, ident);
+                    if sub.may_read {
+                        return true;
+                    }
+                    can_exit |= sub.break_unlabeled;
+                    live_break_labels.extend(sub.break_labels);
                 }
-                let mut sub_stack: Vec<ContFrame<'_>> = stack.to_vec();
-                if !rest.is_empty() {
-                    sub_stack.push(ContFrame::Seq(rest));
-                }
-                if may_read_ident_reachable(then_b, &sub_stack, ident) {
-                    return true;
-                }
-                let else_slice = else_b.as_deref().unwrap_or(&[]);
-                return may_read_ident_reachable(else_slice, &sub_stack, ident);
-            }
-            Stmt::Block(b) => {
-                let mut sub_stack: Vec<ContFrame<'_>> = Vec::with_capacity(stack.len() + 1);
-                sub_stack.extend(stack.iter().map(|f| match f {
-                    ContFrame::Seq(s) => ContFrame::Seq(s),
-                    ContFrame::Label(l) => ContFrame::Label(*l),
-                    ContFrame::Loop(lb) => ContFrame::Loop(lb),
-                    ContFrame::LoopExit => ContFrame::LoopExit,
-                }));
-                if !rest.is_empty() {
-                    sub_stack.push(ContFrame::Seq(rest));
-                }
-                return may_read_ident_reachable(b, &sub_stack, ident);
-            }
-            Stmt::Labeled(lbl, inner) => {
-                let mut sub_stack: Vec<ContFrame<'_>> = Vec::with_capacity(stack.len() + 2);
-                sub_stack.extend(stack.iter().map(|f| match f {
-                    ContFrame::Seq(s) => ContFrame::Seq(s),
-                    ContFrame::Label(l) => ContFrame::Label(*l),
-                    ContFrame::Loop(lb) => ContFrame::Loop(lb),
-                    ContFrame::LoopExit => ContFrame::LoopExit,
-                }));
-                if !rest.is_empty() {
-                    sub_stack.push(ContFrame::Seq(rest));
-                }
-                sub_stack.push(ContFrame::Label(Some(lbl.as_str())));
-                return may_read_ident_reachable(
-                    std::slice::from_ref(inner.as_ref()),
-                    &sub_stack,
-                    ident,
-                );
-            }
-            other => {
-                if stmts_read_ident(std::slice::from_ref(other), ident) {
-                    return true;
-                }
+                live_fallthrough = can_exit;
+                live_break_unlabeled = false;
+                live_continue = false;
             }
         }
     }
-    if let Some((last, prefix)) = stack.split_last() {
-        match last {
-            ContFrame::Seq(next_tail) => may_read_ident_reachable(next_tail, prefix, ident),
-            ContFrame::Label(_) | ContFrame::LoopExit => {
-                may_read_ident_reachable(&[], prefix, ident)
-            }
-            ContFrame::Loop(loop_body) => {
-                let mut loop_stack: Vec<ContFrame<'_>> = Vec::with_capacity(prefix.len() + 1);
-                loop_stack.extend(prefix.iter().map(|f| match f {
-                    ContFrame::Seq(s) => ContFrame::Seq(s),
-                    ContFrame::Label(l) => ContFrame::Label(*l),
-                    ContFrame::Loop(lb) => ContFrame::Loop(lb),
-                    ContFrame::LoopExit => ContFrame::LoopExit,
-                }));
-                loop_stack.push(ContFrame::LoopExit);
-                may_read_ident_reachable(loop_body, &loop_stack, ident)
-            }
-        }
-    } else {
-        false
-    }
+    false
 }
 
 struct SelfSliceCtx<'a> {
@@ -1999,6 +2325,14 @@ fn elide_dead_vec_self_slice_clones(stmts: &mut Vec<Stmt>, local_names: &HashSet
                 Expr::Member(obj, prop)
                     if matches!(prop.as_str(), "buf" | "len")
                         && matches!(obj.as_ref(), Expr::Ident(_)) => {}
+                Expr::Call(_, args)
+                    if rt_call(expr)
+                        .is_some_and(|(m, _)| m.starts_with("nv_grow_") || m.starts_with("nv_reserve_")) =>
+                {
+                    for a in args.iter().skip(1) {
+                        self.visit_expr(a);
+                    }
+                }
                 Expr::Assign(lhs, rhs) if matches!(lhs.as_ref(), Expr::Ident(_)) => {
                     self.visit_expr(rhs);
                 }
@@ -2193,7 +2527,7 @@ fn elide_self_slice_in_block(
                             let mut inner_env = env.clone();
                             elide_self_slice_in_block(b, &mut inner_env, ctx, &child_stack);
                         }
-                        Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                        Stmt::LoopForever(inner_lbl, b) => {
                             let mut inner_env = env.clone();
                             if has_call {
                                 inner_env.invalidate_calls();
@@ -2204,8 +2538,28 @@ fn elide_self_slice_in_block(
                             for p in &preserve_nonneg {
                                 inner_env.nonneg.insert(p.clone());
                             }
+                            let inner_lbl_owned = inner_lbl.clone();
+                            if let Some(ref l) = inner_lbl_owned {
+                                child_stack.push(ContFrame::Label(Some(l.as_str())));
+                            }
                             let loop_snapshot = b.clone();
-                            child_stack.push(ContFrame::Loop(&loop_snapshot));
+                            child_stack.push(ContFrame::Loop(None, &loop_snapshot));
+                            elide_self_slice_in_block(b, &mut inner_env, ctx, &child_stack);
+                        }
+                        Stmt::While(cond, b) => {
+                            let mut inner_env = env.clone();
+                            if has_call {
+                                inner_env.invalidate_calls();
+                            }
+                            for w in &written_here {
+                                inner_env.invalidate_ident(w);
+                            }
+                            for p in &preserve_nonneg {
+                                inner_env.nonneg.insert(p.clone());
+                            }
+                            let cond_snapshot = cond.clone();
+                            let loop_snapshot = b.clone();
+                            child_stack.push(ContFrame::Loop(Some(&cond_snapshot), &loop_snapshot));
                             elide_self_slice_in_block(b, &mut inner_env, ctx, &child_stack);
                         }
                         _ => {}
@@ -2217,7 +2571,7 @@ fn elide_self_slice_in_block(
                         env.invalidate_ident(w);
                     }
                 }
-                Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                Stmt::LoopForever(lbl, b) => {
                     let mut inner_env = env.clone();
                     if has_call {
                         inner_env.invalidate_calls();
@@ -2228,8 +2582,37 @@ fn elide_self_slice_in_block(
                     for p in &preserve_nonneg {
                         inner_env.nonneg.insert(p.clone());
                     }
+                    let lbl_owned = lbl.clone();
+                    if let Some(ref l) = lbl_owned {
+                        child_stack.push(ContFrame::Label(Some(l.as_str())));
+                    }
                     let loop_snapshot = b.clone();
-                    child_stack.push(ContFrame::Loop(&loop_snapshot));
+                    child_stack.push(ContFrame::Loop(None, &loop_snapshot));
+                    elide_self_slice_in_block(b, &mut inner_env, ctx, &child_stack);
+                    if has_call {
+                        env.invalidate_calls();
+                    }
+                    for w in &written_here {
+                        env.invalidate_ident(w);
+                    }
+                    for p in preserve_nonneg {
+                        env.nonneg.insert(p);
+                    }
+                }
+                Stmt::While(cond, b) => {
+                    let mut inner_env = env.clone();
+                    if has_call {
+                        inner_env.invalidate_calls();
+                    }
+                    for w in &written_here {
+                        inner_env.invalidate_ident(w);
+                    }
+                    for p in &preserve_nonneg {
+                        inner_env.nonneg.insert(p.clone());
+                    }
+                    let cond_snapshot = cond.clone();
+                    let loop_snapshot = b.clone();
+                    child_stack.push(ContFrame::Loop(Some(&cond_snapshot), &loop_snapshot));
                     elide_self_slice_in_block(b, &mut inner_env, ctx, &child_stack);
                     if has_call {
                         env.invalidate_calls();
@@ -2721,26 +3104,622 @@ fn try_match_dead_vec_self_slice(
 // =================================================================================================
 
 pub(in super::super) fn unroll_small_const_loops(stmts: &mut Vec<Stmt>) -> bool {
-    let mut changed = false;
+    let mut changed = elide_noop_pod_init_slots(stmts);
     // Bottom-up: unroll inner loops first so outer small loops (like `sha3::permute` `m=0..5`
-    // containing `n=0..5`) can also unroll cleanly.
-    visit_local_blocks_mut(stmts, false, |block| {
-        let mut i = 0;
-        while i < block.len() {
-            let Some(unrolled) = try_unroll_loop_at(block, i) else {
-                i += 1;
-                continue;
-            };
-            let new_len = unrolled.len();
-            block.splice(i..=i, unrolled);
-            i += new_len;
-            changed = true;
-        }
-    });
+    // containing `n=0..5`) can also unroll cleanly, while passing enclosing constant tables down.
+    let outer_tables: HashMap<String, Vec<f64>> = HashMap::new();
+    unroll_in_block(stmts, &outer_tables, &mut changed);
     if fold_linear_counting_loops(stmts) {
         changed = true;
     }
     changed
+}
+
+fn unroll_in_block(
+    block: &mut Vec<Stmt>,
+    outer_tables: &HashMap<String, Vec<f64>>,
+    changed: &mut bool,
+) {
+    // 1. Collect constant tables in this block that are never mutated inside the block so nested
+    //    loops (e.g. `sha3$permute`'s 24-iter rho/pi inside the 24-round outer loop) can see them.
+    let mut all_written = HashSet::new();
+    collect_written_idents_stmts_with(block, &mut all_written, WriteScanMode::ALL);
+    let mut merged = outer_tables.clone();
+    merged.retain(|k, _| !all_written.contains(k));
+    // Track per-block constant tables assigned once at top level before a loop.
+    let mut top_counts: HashMap<String, usize> = HashMap::new();
+    for s in block.iter() {
+        match s {
+            Stmt::ExprStmt(Expr::Assign(lhs, _)) => {
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    *top_counts.entry(id.clone()).or_insert(0) += 1;
+                }
+            }
+            Stmt::Let(id, Some(_)) | Stmt::Const(id, _) => {
+                *top_counts.entry(id.clone()).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut inner_written = HashSet::new();
+    for s in block.iter() {
+        if !matches!(
+            s,
+            Stmt::ExprStmt(Expr::Assign(..)) | Stmt::Let(..) | Stmt::Const(..)
+        ) {
+            collect_written_idents_stmts_with(
+                std::slice::from_ref(s),
+                &mut inner_written,
+                WriteScanMode::ALL,
+            );
+        }
+    }
+    for s in block.iter() {
+        let binding = match s {
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => match lhs.as_ref() {
+                Expr::Ident(id) => Some((id, rhs.as_ref())),
+                _ => None,
+            },
+            Stmt::Let(id, Some(rhs)) | Stmt::Const(id, rhs) => Some((id, rhs)),
+            _ => None,
+        };
+        if let Some((id, rhs)) = binding {
+            if top_counts.get(id) == Some(&1) && !inner_written.contains(id) {
+                if let Some(vals) = extract_const_table_values(rhs) {
+                    merged.insert(id.clone(), vals);
+                }
+            }
+        }
+    }
+
+    // 2. Recurse into child blocks first (bottom-up).
+    for s in block.iter_mut() {
+        match s {
+            Stmt::If(_, then_b, else_b) => {
+                unroll_in_block(then_b, &merged, changed);
+                if let Some(eb) = else_b {
+                    unroll_in_block(eb, &merged, changed);
+                }
+            }
+            Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                unroll_in_block(b, &merged, changed);
+            }
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                    unroll_in_block(b, &merged, changed);
+                }
+                _ => {}
+            },
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    unroll_in_block(&mut c.body, &merged, changed);
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                unroll_in_block(body, &merged, changed);
+                unroll_in_block(handler, &merged, changed);
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Unroll eligible small constant-trip loops in this block.
+    let mut i = 0;
+    let mut block_unrolled = false;
+    while i < block.len() {
+        let Some(unrolled) = try_unroll_loop_at(block, i, &merged) else {
+            i += 1;
+            continue;
+        };
+        let new_len = unrolled.len();
+        block.splice(i..=i, unrolled);
+        i += new_len;
+        *changed = true;
+        block_unrolled = true;
+    }
+    if block_unrolled {
+        fold_straight_line_const_counters(block);
+    }
+}
+
+/// Eliminates provably redundant `__rt.pod_init_slot(p, dag)` calls inside small constant-trip
+/// loops iterating over a freshly allocated array literal of guaranteed non-undefined elements
+/// (e.g. `compress512`'s `self = [{ hi: a, lo: a$1 }, ...]; for (i in 0..8) { slot = { $b: data, $o: i }; elem = ($t0 = __rt.pod_init_slot(slot, ...), $t0.$b[$t0.$o]); }`).
+#[allow(
+    clippy::too_many_lines,
+    reason = "elides dead no-op POD array init slots with single-pass read/write/escape verification"
+)]
+fn elide_noop_pod_init_slots(stmts: &mut Vec<Stmt>) -> bool {
+    if stmts_have_mutating_nested_fn(stmts) {
+        return false;
+    }
+    let mut has_pod = false;
+    struct HasPod<'a>(&'a mut bool);
+    impl Visit for HasPod<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if !*self.0 && !matches!(s, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, s);
+            }
+        }
+        fn visit_expr(&mut self, e: &Expr) {
+            if *self.0 || matches!(e, Expr::Arrow(..)) {
+                return;
+            }
+            if rt_call(e).is_some_and(|(name, _)| name == "pod_init_slot") {
+                *self.0 = true;
+                return;
+            }
+            jsast::walk_expr(self, e);
+        }
+    }
+    HasPod(&mut has_pod).visit_stmts(stmts);
+    if !has_pod {
+        return false;
+    }
+
+    fn is_non_undef_elem(e: &Expr) -> bool {
+        matches!(
+            e,
+            Expr::Object(_)
+                | Expr::Array(_)
+                | Expr::Num(_)
+                | Expr::RawNum(_)
+                | Expr::Bool(_)
+                | Expr::Str(_)
+                | Expr::Null
+                | Expr::BigInt(_)
+        )
+    }
+
+    fn collect_seq_assigns<'a>(expr: &'a Expr, out: &mut Vec<(&'a str, &'a Expr)>) {
+        match expr {
+            Expr::Seq(items) => {
+                for item in items {
+                    collect_seq_assigns(item, out);
+                }
+            }
+            Expr::Assign(lhs, rhs) => {
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    out.push((id.as_str(), rhs.as_ref()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut changed = false;
+    visit_local_blocks_mut(stmts, false, |block| {
+        // Track guaranteed fully-initialized array lengths (`ident -> len`).
+        let mut init_lens: HashMap<String, usize> = HashMap::new();
+        for idx in 0..block.len() {
+            match &block[idx] {
+                Stmt::ExprStmt(e) => {
+                    let mut assigns = Vec::new();
+                    collect_seq_assigns(e, &mut assigns);
+                    if assigns.is_empty() {
+                        let mut w = HashSet::new();
+                        collect_written_idents_expr(e, &mut w);
+                        for id in w {
+                            init_lens.remove(&id);
+                        }
+                    } else {
+                        for (dst, rhs) in assigns {
+                            if let Expr::Array(items) = rhs {
+                                if !items.is_empty() && items.iter().all(is_non_undef_elem) {
+                                    init_lens.insert(dst.to_owned(), items.len());
+                                } else {
+                                    init_lens.remove(dst);
+                                }
+                            } else if let Expr::Ident(src) = rhs {
+                                if let Some(&len) = init_lens.get(src) {
+                                    init_lens.insert(dst.to_owned(), len);
+                                } else {
+                                    init_lens.remove(dst);
+                                }
+                            } else {
+                                init_lens.remove(dst);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Stmt::Let(id, Some(rhs)) | Stmt::Const(id, rhs) => {
+                    if let Expr::Array(items) = rhs {
+                        if !items.is_empty() && items.iter().all(is_non_undef_elem) {
+                            init_lens.insert(id.clone(), items.len());
+                        } else {
+                            init_lens.remove(id);
+                        }
+                    } else if let Expr::Ident(src) = rhs {
+                        if let Some(&len) = init_lens.get(src) {
+                            init_lens.insert(id.clone(), len);
+                        } else {
+                            init_lens.remove(id);
+                        }
+                    } else {
+                        init_lens.remove(id);
+                    }
+                    continue;
+                }
+                Stmt::LoopForever(None, _) | Stmt::While(..) => {}
+                other => {
+                    let mut w = HashSet::new();
+                    collect_written_idents_stmts_with(
+                        std::slice::from_ref(other),
+                        &mut w,
+                        WriteScanMode::ALL,
+                    );
+                    for id in w {
+                        init_lens.remove(&id);
+                    }
+                    continue;
+                }
+            }
+
+            // Check if `block[idx]` is a `0..c_end` loop whose body contains `pod_init_slot`
+            // on a tracked array alias with `c_end <= len`.
+            if init_lens.is_empty() {
+                continue;
+            }
+            let (iv, c_end) = match &block[idx] {
+                Stmt::While(cond, _) => match match_const_upper_bound(cond) {
+                    Some(x) => x,
+                    None => continue,
+                },
+                Stmt::LoopForever(None, lb) => match lb.as_slice() {
+                    [Stmt::If(cond, _, Some(_))] => match match_const_upper_bound(cond) {
+                        Some(x) => x,
+                        None => continue,
+                    },
+                    [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), _, Some(_))]
+                        if matches!(fl.as_ref(), Expr::Ident(fnm) if fnm == fu) =>
+                    {
+                        match match_const_upper_bound(fr) {
+                            Some(x) => x,
+                            None => continue,
+                        }
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let Some(c_start) = find_prior_const_init(block, idx, &iv) else {
+                continue;
+            };
+            if c_start >= c_end {
+                continue;
+            }
+            let mut loop_written = HashSet::new();
+            collect_written_idents_stmts_with(
+                std::slice::from_ref(&block[idx]),
+                &mut loop_written,
+                WriteScanMode::ALL,
+            );
+            let mut loop_index_written = false;
+            if let Some(lp) = block[idx].as_loop() {
+                // Only reject index writes into the tracked arrays themselves.
+                struct IdxW<'a>(&'a HashMap<String, usize>, &'a mut bool);
+                impl Visit for IdxW<'_> {
+                    fn visit_expr(&mut self, e: &Expr) {
+                        if *self.1 {
+                            return;
+                        }
+                        if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = e {
+                            if let Expr::Index(base, _) = lhs.as_ref() {
+                                if let Expr::Ident(id) = base.as_ref() {
+                                    if self.0.contains_key(id) {
+                                        *self.1 = true;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        jsast::walk_expr(self, e);
+                    }
+                }
+                IdxW(&init_lens, &mut loop_index_written).visit_stmts(lp.body);
+            }
+            if loop_index_written {
+                continue;
+            }
+
+            let Some(then_b) = (match &mut block[idx] {
+                Stmt::While(_, b) => Some(b),
+                Stmt::LoopForever(None, lb) => match lb.as_mut_slice() {
+                    [Stmt::If(_, tb, Some(_))] => Some(tb),
+                    [Stmt::ExprStmt(_), Stmt::If(_, tb, Some(_))] => Some(tb),
+                    _ => None,
+                },
+                _ => None,
+            }) else {
+                continue;
+            };
+
+            // Determine alias of `iv` (`old = iv; iv = old + 1 >>> 0;` or `iv` itself).
+            let mut iv_aliases: HashSet<String> = HashSet::new();
+            iv_aliases.insert(iv.clone());
+            if then_b.len() >= 2 {
+                if let (
+                    Stmt::ExprStmt(Expr::Assign(l0, r0)),
+                    Stmt::ExprStmt(Expr::Assign(l1, r1)),
+                ) = (&then_b[0], &then_b[1])
+                {
+                    if let (Expr::Ident(old), Expr::Ident(src), Expr::Ident(iv_l)) =
+                        (l0.as_ref(), r0.as_ref(), l1.as_ref())
+                    {
+                        if src == &iv
+                            && iv_l == &iv
+                            && (is_iv_plus_one(r1, old) || is_iv_plus_one(r1, &iv))
+                        {
+                            iv_aliases.insert(old.clone());
+                        }
+                    }
+                }
+            }
+
+            // Rewrite consecutive:
+            //   slot = { $b: arr, $o: idx_var };
+            //   dst = ($t = __rt.pod_init_slot(slot, _dag), $t.$b[$t.$o]);
+            // -> dst = arr[idx_var];
+            let mut j = 0usize;
+            while j + 1 < then_b.len() {
+                let matched = match (&then_b[j], &then_b[j + 1]) {
+                    (
+                        Stmt::ExprStmt(Expr::Assign(sl_lhs, sl_rhs)),
+                        Stmt::ExprStmt(Expr::Assign(dst_lhs, dst_rhs)),
+                    ) => {
+                        let slot_info = if let (Expr::Ident(slot_id), Expr::Object(fields)) =
+                            (sl_lhs.as_ref(), sl_rhs.as_ref())
+                        {
+                            if fields.len() == 2
+                                && fields[0].0 == rcgjs_object::ptr::BUF
+                                && fields[1].0 == rcgjs_object::ptr::OFF
+                            {
+                                if let (Expr::Ident(arr_id), Expr::Ident(idx_id)) =
+                                    (&fields[0].1, &fields[1].1)
+                                {
+                                    let len_ok = init_lens
+                                        .get(arr_id)
+                                        .is_some_and(|&len| (c_end as usize) <= len);
+                                    if len_ok
+                                        && !loop_written.contains(arr_id)
+                                        && iv_aliases.contains(idx_id)
+                                    {
+                                        Some((slot_id.clone(), arr_id.clone(), idx_id.clone()))
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((slot_id, arr_id, idx_id)) = slot_info {
+                            // Check `dst = ($t = __rt.pod_init_slot(slot_id, _), $t.$b[$t.$o])`.
+                            let is_pod_seq = if let Expr::Seq(seq) = dst_rhs.as_ref() {
+                                if seq.len() == 2 {
+                                    let call_ok = if let Expr::Assign(tl, tr) = &seq[0] {
+                                        if let (Expr::Ident(tid), Some((rname, rargs))) =
+                                            (tl.as_ref(), rt_call(tr))
+                                        {
+                                            if rname == "pod_init_slot"
+                                                && rargs.len() == 2
+                                                && matches!(&rargs[0], Expr::Ident(s) if s == &slot_id)
+                                            {
+                                                Some(tid.as_str())
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(tid) = call_ok {
+                                        if let Expr::Index(mb, mo) = &seq[1] {
+                                            ident_member(mb, rcgjs_object::ptr::BUF) == Some(tid)
+                                                && ident_member(mo, rcgjs_object::ptr::OFF)
+                                                    == Some(tid)
+                                        } else {
+                                            false
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if is_pod_seq
+                                && !stmts_read_ident(&then_b[j + 2..], &slot_id)
+                                && !stmts_read_ident(&then_b[..j], &slot_id)
+                            {
+                                Some((dst_lhs.as_ref().clone(), arr_id, idx_id))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((dst_lhs, arr_id, idx_id)) = matched {
+                    then_b[j + 1] = jsast::assign_stmt(
+                        dst_lhs,
+                        jsast::index(jsast::id(arr_id), jsast::id(idx_id)),
+                    );
+                    then_b.remove(j);
+                    changed = true;
+                } else {
+                    j += 1;
+                }
+            }
+            // Invalidate any tracked idents written in the loop.
+            for id in loop_written {
+                init_lens.remove(&id);
+            }
+        }
+    });
+    changed
+}
+
+/// Straight-line constant counter folding run on blocks after unrolling so `count = 0; x = count;
+/// count = count + 1 >>> 0; idx = Math.imul(2, x) >>> 0;` folds to literal constants (`0, 1, 2, ...`)
+/// before `eliminate_dominated_guards` checks bounds against prologue-established slice lengths.
+fn fold_straight_line_const_counters(block: &mut [Stmt]) {
+    let mut env: HashMap<String, f64> = HashMap::new();
+    for stmt in block.iter_mut() {
+        match stmt {
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                for item in items.iter_mut() {
+                    if let Expr::Assign(lhs, rhs) = item {
+                        eval_and_fold_const_expr(rhs, &env);
+                        if let Expr::Ident(dst) = lhs.as_ref() {
+                            if let Expr::Num(v) = rhs.as_ref() {
+                                if v.is_finite() {
+                                    env.insert(dst.clone(), *v);
+                                    continue;
+                                }
+                            }
+                            env.remove(dst);
+                        }
+                    } else {
+                        let mut w = HashSet::new();
+                        collect_written_idents_expr(item, &mut w);
+                        for id in w {
+                            env.remove(&id);
+                        }
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                eval_and_fold_const_expr(rhs, &env);
+                if let Expr::Ident(dst) = lhs.as_ref() {
+                    if let Expr::Num(v) = rhs.as_ref() {
+                        if v.is_finite() {
+                            env.insert(dst.clone(), *v);
+                        } else {
+                            env.remove(dst);
+                        }
+                    } else {
+                        env.remove(dst);
+                    }
+                } else {
+                    eval_and_fold_const_expr(lhs, &env);
+                }
+            }
+            Stmt::If(cond, then_b, else_b) => {
+                eval_and_fold_const_expr(cond, &env);
+                let mut w = HashSet::new();
+                collect_written_idents_expr(cond, &mut w);
+                collect_written_idents_stmts_with(then_b, &mut w, WriteScanMode::NON_DIVERGING);
+                if let Some(eb) = else_b {
+                    collect_written_idents_stmts_with(eb, &mut w, WriteScanMode::NON_DIVERGING);
+                }
+                for id in w {
+                    env.remove(&id);
+                }
+            }
+            other => {
+                let mut w = HashSet::new();
+                collect_written_idents_stmts_with(
+                    std::slice::from_ref(other),
+                    &mut w,
+                    WriteScanMode::ALL,
+                );
+                for id in w {
+                    env.remove(&id);
+                }
+            }
+        }
+    }
+}
+
+fn eval_const_binop(op: BinOp, a: f64, b: f64) -> Option<Expr> {
+    let ai = a as i64;
+    let bi = b as i64;
+    let exact_ints =
+        a.is_finite() && b.is_finite() && a.fract() == 0.0 && b.fract() == 0.0 && a.abs() <= 4_294_967_296.0 && b.abs() <= 4_294_967_296.0;
+    match op {
+        BinOp::Add if exact_ints => Some(Expr::Num(a + b)),
+        BinOp::Sub if exact_ints => Some(Expr::Num(a - b)),
+        BinOp::Mul if exact_ints && (a * b).abs() <= 9_007_199_254_740_991.0 => {
+            Some(Expr::Num(a * b))
+        }
+        BinOp::Rem if exact_ints && bi != 0 => Some(Expr::Num((ai % bi) as f64)),
+        BinOp::BitAnd if exact_ints => Some(Expr::Num(f64::from((ai as i32) & (bi as i32)))),
+        BinOp::BitOr if exact_ints => Some(Expr::Num(f64::from((ai as i32) | (bi as i32)))),
+        BinOp::BitXor if exact_ints => Some(Expr::Num(f64::from((ai as i32) ^ (bi as i32)))),
+        BinOp::Shl if exact_ints => Some(Expr::Num(f64::from((ai as i32) << ((bi as u32) & 31)))),
+        BinOp::Shr if exact_ints => Some(Expr::Num(f64::from((ai as i32) >> ((bi as u32) & 31)))),
+        BinOp::UShr if exact_ints => {
+            Some(Expr::Num(f64::from((ai as u32) >> ((bi as u32) & 31))))
+        }
+        BinOp::Lt => Some(Expr::Bool(a < b)),
+        BinOp::Le => Some(Expr::Bool(a <= b)),
+        BinOp::Gt => Some(Expr::Bool(a > b)),
+        BinOp::Ge => Some(Expr::Bool(a >= b)),
+        BinOp::StrictEq => Some(Expr::Bool(a == b)),
+        BinOp::StrictNe => Some(Expr::Bool(a != b)),
+        _ => None,
+    }
+}
+
+fn eval_and_fold_const_expr(expr: &mut Expr, env: &HashMap<String, f64>) {
+    match expr {
+        Expr::Ident(id) => {
+            if let Some(&v) = env.get(id) {
+                *expr = Expr::Num(v);
+            }
+        }
+        Expr::Binary(op, l, r) => {
+            eval_and_fold_const_expr(l, env);
+            eval_and_fold_const_expr(r, env);
+            if let (Expr::Num(a), Expr::Num(b)) = (l.as_ref(), r.as_ref()) {
+                if let Some(folded) = eval_const_binop(*op, *a, *b) {
+                    *expr = folded;
+                }
+            }
+        }
+        Expr::Unary(UnOp::Not, inner) => {
+            eval_and_fold_const_expr(inner, env);
+            if let Expr::Bool(b) = inner.as_ref() {
+                *expr = Expr::Bool(!*b);
+            }
+        }
+        Expr::Call(callee, args) if args.len() == 2 && math_member(callee) == Some("imul") => {
+            eval_and_fold_const_expr(&mut args[0], env);
+            eval_and_fold_const_expr(&mut args[1], env);
+            if let (Some(a), Some(b)) = (exact_i32(&args[0]), exact_i32(&args[1])) {
+                *expr = Expr::Num(f64::from(a.wrapping_mul(b)));
+            }
+        }
+        Expr::Index(_, idx) => {
+            // Only fold inside the index expression (keep base ident intact).
+            eval_and_fold_const_expr(idx, env);
+        }
+        Expr::Cond(c, t, e) => {
+            eval_and_fold_const_expr(c, env);
+            eval_and_fold_const_expr(t, env);
+            eval_and_fold_const_expr(e, env);
+            if let Expr::Bool(b) = c.as_ref() {
+                *expr = if *b {
+                    t.as_ref().clone()
+                } else {
+                    e.as_ref().clone()
+                };
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Folds pure linear counting loops (`for (;;) { z = o < e; if (z) { A = o + 1 >>> 0; p = p - 1; o = A } else break }`)
@@ -3243,36 +4222,76 @@ fn is_const_table_expr(expr: &Expr) -> bool {
     }
 }
 
+fn extract_const_table_values(expr: &Expr) -> Option<Vec<f64>> {
+    match expr {
+        Expr::Array(elems) if elems.len() >= 2 => {
+            let mut vals = Vec::with_capacity(elems.len());
+            for e in elems {
+                if let Some(v) = exact_u32(e) {
+                    vals.push(f64::from(v));
+                } else {
+                    let v = exact_i32(e)?;
+                    vals.push(f64::from(v));
+                }
+            }
+            Some(vals)
+        }
+        Expr::New(callee, args) if args.len() == 1 => {
+            if matches!(
+                callee.as_ref(),
+                Expr::Ident(ctor) if TA_CTORS.contains(&ctor.as_str())
+            ) {
+                extract_const_table_values(&args[0])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
 fn collect_prior_const_tables(
     stmts: &[Stmt],
     loop_idx: usize,
     written_in_loop: &HashSet<String>,
-) -> HashSet<String> {
-    let mut tables = HashSet::new();
+    outer_tables: &HashMap<String, Vec<f64>>,
+) -> HashMap<String, Vec<f64>> {
+    let mut tables: HashMap<String, Vec<f64>> = outer_tables
+        .iter()
+        .filter(|(k, _)| !written_in_loop.contains(k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
     for s in &stmts[..loop_idx] {
         match s {
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
                 if let Expr::Ident(id) = lhs.as_ref() {
-                    if is_const_table_expr(rhs) && !written_in_loop.contains(id) {
-                        tables.insert(id.clone());
+                    if let Some(vals) = (!written_in_loop.contains(id))
+                        .then(|| extract_const_table_values(rhs))
+                        .flatten()
+                    {
+                        tables.insert(id.clone(), vals);
                     } else {
                         tables.remove(id);
                     }
                 }
             }
             Stmt::Let(id, Some(rhs)) | Stmt::Const(id, rhs) => {
-                if is_const_table_expr(rhs) && !written_in_loop.contains(id) {
-                    tables.insert(id.clone());
+                if let Some(vals) = (!written_in_loop.contains(id))
+                    .then(|| extract_const_table_values(rhs))
+                    .flatten()
+                {
+                    tables.insert(id.clone(), vals);
                 } else {
                     tables.remove(id);
                 }
             }
             Stmt::Lets(decls) => {
                 for (id, init) in decls {
-                    if init.as_ref().is_some_and(is_const_table_expr)
-                        && !written_in_loop.contains(id)
+                    if let Some(vals) = (!written_in_loop.contains(id))
+                        .then(|| init.as_ref().and_then(extract_const_table_values))
+                        .flatten()
                     {
-                        tables.insert(id.clone());
+                        tables.insert(id.clone(), vals);
                     } else {
                         tables.remove(id);
                     }
@@ -3282,6 +4301,259 @@ fn collect_prior_const_tables(
         }
     }
     tables
+}
+
+fn fold_const_tables_and_expr(
+    expr: &mut Expr,
+    env: &HashMap<String, f64>,
+    tables: &HashMap<String, Vec<f64>>,
+    folded_any_table: &mut bool,
+) {
+    match expr {
+        Expr::Ident(id) => {
+            if let Some(&v) = env.get(id) {
+                *expr = Expr::Num(v);
+            }
+        }
+        Expr::Index(base, idx) => {
+            fold_const_tables_and_expr(idx, env, tables, folded_any_table);
+            if let Some(k) = exact_u32(idx).map(|u| u as usize) {
+                if let Some(vals) = extract_const_table_values(base) {
+                    if let Some(&v) = vals.get(k) {
+                        *expr = Expr::Num(v);
+                        *folded_any_table = true;
+                        return;
+                    }
+                }
+                if let Expr::Ident(id) = base.as_ref() {
+                    if let Some(vals) = tables.get(id) {
+                        if let Some(&v) = vals.get(k) {
+                            *expr = Expr::Num(v);
+                            *folded_any_table = true;
+                        }
+                    }
+                }
+            }
+        }
+        Expr::Binary(op, l, r) => {
+            fold_const_tables_and_expr(l, env, tables, folded_any_table);
+            fold_const_tables_and_expr(r, env, tables, folded_any_table);
+            if let (Expr::Num(a), Expr::Num(b)) = (l.as_ref(), r.as_ref()) {
+                if let Some(folded) = eval_const_binop(*op, *a, *b) {
+                    *expr = folded;
+                }
+            }
+        }
+        Expr::Unary(UnOp::Not, inner) => {
+            fold_const_tables_and_expr(inner, env, tables, folded_any_table);
+            if let Expr::Bool(b) = inner.as_ref() {
+                *expr = Expr::Bool(!*b);
+            }
+        }
+        Expr::Unary(_, inner) => {
+            fold_const_tables_and_expr(inner, env, tables, folded_any_table);
+        }
+        Expr::Call(callee, args) => {
+            for a in args.iter_mut() {
+                fold_const_tables_and_expr(a, env, tables, folded_any_table);
+            }
+            if args.len() == 2 && math_member(callee) == Some("imul") {
+                if let (Some(a), Some(b)) = (exact_i32(&args[0]), exact_i32(&args[1])) {
+                    *expr = Expr::Num(f64::from(a.wrapping_mul(b)));
+                }
+            }
+        }
+        Expr::Cond(c, t, e) => {
+            fold_const_tables_and_expr(c, env, tables, folded_any_table);
+            fold_const_tables_and_expr(t, env, tables, folded_any_table);
+            fold_const_tables_and_expr(e, env, tables, folded_any_table);
+            if let Expr::Bool(b) = c.as_ref() {
+                *expr = if *b {
+                    t.as_ref().clone()
+                } else {
+                    e.as_ref().clone()
+                };
+            }
+        }
+        Expr::Assign(lhs, rhs) => {
+            fold_const_tables_and_expr(rhs, env, tables, folded_any_table);
+            if let Expr::Index(_, idx) = lhs.as_mut() {
+                fold_const_tables_and_expr(idx, env, tables, folded_any_table);
+            }
+        }
+        Expr::CompoundAssign(_, lhs, rhs) => {
+            fold_const_tables_and_expr(rhs, env, tables, folded_any_table);
+            if let Expr::Index(_, idx) = lhs.as_mut() {
+                fold_const_tables_and_expr(idx, env, tables, folded_any_table);
+            }
+        }
+        Expr::Seq(items) => {
+            for it in items {
+                fold_const_tables_and_expr(it, env, tables, folded_any_table);
+            }
+        }
+        Expr::Member(obj, _) => {
+            fold_const_tables_and_expr(obj, env, tables, folded_any_table);
+        }
+        _ => {}
+    }
+}
+
+/// Folds a single unrolled iteration `k` of a constant-table loop, substituting `iv -> k`,
+/// evaluating constant-table lookups `tbl[k]` to numeric literals, propagating straight-line
+/// constants, and flattening constant-condition `if` branches and dead panic guards.
+fn fold_unrolled_const_iter(
+    iter_body: &[Stmt],
+    iv: &str,
+    k: u32,
+    tables: &HashMap<String, Vec<f64>>,
+) -> (Vec<Stmt>, bool, bool, usize) {
+    let mut env: HashMap<String, f64> = HashMap::new();
+    let mut local_tables: HashMap<String, Vec<f64>> = tables.clone();
+    let mut out: Vec<Stmt> = Vec::with_capacity(iter_body.len());
+    let mut folded_table = false;
+    let mut folded_branch = false;
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "recursive const-table and branch folder for unrolled constant-table iteration"
+    )]
+    fn process_list(
+        stmts: &[Stmt],
+        iv: &str,
+        k: u32,
+        env: &mut HashMap<String, f64>,
+        tables: &mut HashMap<String, Vec<f64>>,
+        out: &mut Vec<Stmt>,
+        folded_table: &mut bool,
+        folded_branch: &mut bool,
+    ) {
+        for s in stmts {
+            let mut cloned = s.clone();
+            subst_ident_stmt(&mut cloned, iv, &Expr::Num(f64::from(k)));
+            match cloned {
+                Stmt::ExprStmt(Expr::Assign(mut lhs, mut rhs)) => {
+                    fold_const_tables_and_expr(&mut rhs, env, tables, folded_table);
+                    if let Expr::Ident(ref dst) = *lhs {
+                        if let Some(vals) = extract_const_table_values(&rhs) {
+                            tables.insert(dst.clone(), vals);
+                            env.remove(dst);
+                            // Keep assignment in `out` only if something fails to fold; DCE drops dead copies.
+                        } else if let Expr::Num(v) = *rhs {
+                            tables.remove(dst);
+                            if v.is_finite() {
+                                env.insert(dst.clone(), v);
+                            } else {
+                                env.remove(dst);
+                            }
+                        } else {
+                            tables.remove(dst);
+                            env.remove(dst);
+                        }
+                    } else if let Expr::Index(_, ref mut idx) = *lhs {
+                        fold_const_tables_and_expr(idx, env, tables, folded_table);
+                    }
+                    out.push(Stmt::ExprStmt(Expr::Assign(lhs, rhs)));
+                }
+                Stmt::If(mut cond, then_b, else_b) => {
+                    fold_const_tables_and_expr(&mut cond, env, tables, folded_table);
+                    match cond {
+                        Expr::Bool(true) => {
+                            *folded_branch = true;
+                            process_list(
+                                &then_b,
+                                iv,
+                                k,
+                                env,
+                                tables,
+                                out,
+                                folded_table,
+                                folded_branch,
+                            );
+                        }
+                        Expr::Bool(false) => {
+                            if else_b.is_some() {
+                                *folded_branch = true;
+                            }
+                            if let Some(eb) = else_b {
+                                process_list(
+                                    &eb,
+                                    iv,
+                                    k,
+                                    env,
+                                    tables,
+                                    out,
+                                    folded_table,
+                                    folded_branch,
+                                );
+                            }
+                        }
+                        other_cond => {
+                            let mut w = HashSet::new();
+                            collect_written_idents_expr(&other_cond, &mut w);
+                            collect_written_idents_stmts_with(
+                                &then_b,
+                                &mut w,
+                                WriteScanMode::NON_DIVERGING,
+                            );
+                            if let Some(ref eb) = else_b {
+                                collect_written_idents_stmts_with(
+                                    eb,
+                                    &mut w,
+                                    WriteScanMode::NON_DIVERGING,
+                                );
+                            }
+                            for id in w {
+                                env.remove(&id);
+                                tables.remove(&id);
+                            }
+                            out.push(Stmt::If(other_cond, then_b, else_b));
+                        }
+                    }
+                }
+                other => {
+                    let mut w = HashSet::new();
+                    collect_written_idents_stmts_with(
+                        std::slice::from_ref(&other),
+                        &mut w,
+                        WriteScanMode::ALL,
+                    );
+                    for id in w {
+                        env.remove(&id);
+                        tables.remove(&id);
+                    }
+                    out.push(other);
+                }
+            }
+        }
+    }
+
+    process_list(
+        iter_body,
+        iv,
+        k,
+        &mut env,
+        &mut local_tables,
+        &mut out,
+        &mut folded_table,
+        &mut folded_branch,
+    );
+
+    // Effective non-guard statement count: exclude dead-on-propagation pure constant assignments
+    // `tmp = <Num>`, in-body constant table bindings `tbl = [...]`, and diverging panic guards.
+    let mut eff = 0usize;
+    for s in &out {
+        match s {
+            Stmt::If(_, tb, None) if stmts_definitely_diverge(tb) => {}
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs))
+                if matches!(lhs.as_ref(), Expr::Ident(_))
+                    && (matches!(rhs.as_ref(), Expr::Num(_))
+                        || extract_const_table_values(rhs).is_some()) =>
+            {}
+            other => eff += count_non_guard_stmts(std::slice::from_ref(other)),
+        }
+    }
+    (out, folded_table, folded_branch, eff)
 }
 
 fn count_non_guard_stmts(stmts: &[Stmt]) -> usize {
@@ -3303,10 +4575,24 @@ fn count_non_guard_stmts(stmts: &[Stmt]) -> usize {
     c.0
 }
 
-fn stmts_index_const_table_by_iv(stmts: &[Stmt], iv: &str, prior_tables: &HashSet<String>) -> bool {
+fn stmts_index_const_table_by_iv(
+    stmts: &[Stmt],
+    iv: &str,
+    prior_tables: &HashMap<String, Vec<f64>>,
+) -> bool {
+    let mut known: HashSet<String> = prior_tables.keys().cloned().collect();
+    for s in stmts {
+        if let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = s {
+            if let Expr::Ident(id) = lhs.as_ref() {
+                if is_const_table_expr(rhs) {
+                    known.insert(id.clone());
+                }
+            }
+        }
+    }
     struct Finder<'a> {
         iv: &'a str,
-        prior_tables: &'a HashSet<String>,
+        known_tables: &'a HashSet<String>,
         found: bool,
     }
     impl Visit for Finder<'_> {
@@ -3322,7 +4608,7 @@ fn stmts_index_const_table_by_iv(stmts: &[Stmt], iv: &str, prior_tables: &HashSe
             if let Expr::Index(base, idx) = expr {
                 if expr_reads_ident(idx, self.iv) {
                     let base_is_const_tbl = is_const_table_expr(base)
-                        || matches!(base.as_ref(), Expr::Ident(id) if self.prior_tables.contains(id));
+                        || matches!(base.as_ref(), Expr::Ident(id) if self.known_tables.contains(id));
                     if base_is_const_tbl {
                         self.found = true;
                         return;
@@ -3334,14 +4620,18 @@ fn stmts_index_const_table_by_iv(stmts: &[Stmt], iv: &str, prior_tables: &HashSe
     }
     let mut f = Finder {
         iv,
-        prior_tables,
+        known_tables: &known,
         found: false,
     };
     f.visit_stmts(stmts);
     f.found
 }
 
-fn try_unroll_loop_at(stmts: &[Stmt], loop_idx: usize) -> Option<Vec<Stmt>> {
+fn try_unroll_loop_at(
+    stmts: &[Stmt],
+    loop_idx: usize,
+    outer_tables: &HashMap<String, Vec<f64>>,
+) -> Option<Vec<Stmt>> {
     let parsed = parse_small_const_loop(stmts, loop_idx)?;
     let trip = parsed.c_end - parsed.c_start;
     if !(2..=24).contains(&trip) {
@@ -3351,35 +4641,59 @@ fn try_unroll_loop_at(stmts: &[Stmt], loop_idx: usize) -> Option<Vec<Stmt>> {
     if body_cost == 0 {
         return None;
     }
+
+    let mut use_const_table_fold = false;
+    let mut prior_tables: HashMap<String, Vec<f64>> = HashMap::new();
     if trip <= 10 {
-        if (trip as usize) * body_cost > 160 {
+        if (trip as usize) * body_cost > 200 {
             return None;
         }
     } else {
-        // Constant-table loops up to trip 24 (e.g. `sha3_256` 24-iter rho/pi loop): require a
-        // tiny body (`<= 6` non-guard statements) that indexes a constant table by `iv`.
-        let non_guard = count_non_guard_stmts(&parsed.iter_body);
-        if non_guard == 0 || non_guard > 6 || body_cost > 14 {
-            return None;
-        }
+        // Constant-table loops up to trip 24 (e.g. `sha3_256` 24-iter rho/pi loop): require either
+        // a tiny body (`<= 6` non-guard statements, `body_cost <= 14`) OR a table-driven body whose
+        // constant-table lookup folds away a branch (`if (rot > 32)`) leaving `<= 10` effective
+        // straight-line statements per iteration.
         let mut written_in_loop = HashSet::new();
         collect_written_idents_stmts_with(
             &parsed.iter_body,
             &mut written_in_loop,
             WriteScanMode::ALL,
         );
-        let prior_tables = collect_prior_const_tables(stmts, loop_idx, &written_in_loop);
+        prior_tables =
+            collect_prior_const_tables(stmts, loop_idx, &written_in_loop, outer_tables);
         if !stmts_index_const_table_by_iv(&parsed.iter_body, &parsed.iv, &prior_tables) {
+            return None;
+        }
+        let non_guard = count_non_guard_stmts(&parsed.iter_body);
+        let small_direct = non_guard > 0 && non_guard <= 6 && body_cost <= 14;
+        if small_direct {
+            use_const_table_fold = true;
+        } else if body_cost <= 56 {
+            let (_, folded_tbl, folded_branch, eff) =
+                fold_unrolled_const_iter(&parsed.iter_body, &parsed.iv, parsed.c_start, &prior_tables);
+            if !folded_tbl || !folded_branch || eff == 0 || eff > 10 {
+                return None;
+            }
+            use_const_table_fold = true;
+        } else {
             return None;
         }
     }
 
     let mut out = Vec::with_capacity((trip as usize) * parsed.iter_body.len() + 3);
-    for k in parsed.c_start..parsed.c_end {
-        for s in &parsed.iter_body {
-            let mut cloned = s.clone();
-            subst_ident_stmt(&mut cloned, &parsed.iv, &Expr::Num(f64::from(k)));
-            out.push(cloned);
+    if use_const_table_fold {
+        for k in parsed.c_start..parsed.c_end {
+            let (folded_stmts, _, _, _) =
+                fold_unrolled_const_iter(&parsed.iter_body, &parsed.iv, k, &prior_tables);
+            out.extend(folded_stmts);
+        }
+    } else {
+        for k in parsed.c_start..parsed.c_end {
+            for s in &parsed.iter_body {
+                let mut cloned = s.clone();
+                subst_ident_stmt(&mut cloned, &parsed.iv, &Expr::Num(f64::from(k)));
+                out.push(cloned);
+            }
         }
     }
     out.push(jsast::assign_stmt(
@@ -3658,11 +4972,13 @@ pub(in super::super) fn smi_ize_counted_loop_steps(stmts: &mut [Stmt]) {
         return;
     }
     rewrite_memchr_loops(stmts);
+    batch_ascii_string_push_loops(stmts);
     if !stmts_have_loop(stmts) {
         return;
     }
     let mut env = SmiEnv::default();
     smi_ize_in_block(stmts, &mut env);
+    narrow_proven_nonneg_smi_in_loops(stmts);
 }
 
 fn classify_smi_bound_expr(expr: &Expr, env: &SmiEnv) -> Option<SmiBoundKind> {
@@ -3853,7 +5169,11 @@ fn extract_smi_loop_guard(
     if expr_mentions_any_local_ident(rhs, assigned_in_loop) {
         return None;
     }
-    match lhs {
+    let lhs_unwrapped = match lhs {
+        Expr::Binary(BinOp::UShr | BinOp::BitOr, l, r) if exact_u32(r) == Some(0) => l.as_ref(),
+        other => other,
+    };
+    match lhs_unwrapped {
         Expr::Ident(iv) => {
             if expr_reads_ident(rhs, iv) {
                 return None;
@@ -3920,7 +5240,7 @@ fn match_iv_add_step(expr: &Expr, iv: &str, max_step: u32) -> Option<(u32, bool)
 /// Checks that every write to `iv` in `stmts` is a monotonic `+ step` (`1 <= step <= max_step`)
 /// and returns the maximum number of writes to `iv` along any single path through `stmts`.
 /// Returns `None` if any non-step write to `iv` exists or if `iv` is written inside an inner loop.
-fn max_step_writes_per_iter(stmts: &[Stmt], iv: &str, max_step: u32) -> Option<usize> {
+pub(super) fn max_step_writes_per_iter(stmts: &[Stmt], iv: &str, max_step: u32) -> Option<usize> {
     fn check(
         stmts: &[Stmt],
         iv: &str,
@@ -4145,8 +5465,66 @@ fn try_smi_ize_eq_exit_loop(stmts: &mut [Stmt], idx: usize) -> bool {
     true
 }
 
+fn try_smi_ize_countdown_loop(stmts: &mut [Stmt], idx: usize, env: &SmiEnv) -> bool {
+    let Some(lp) = stmts[idx].as_loop() else {
+        return false;
+    };
+    let Some(cd) = detect_countdown_loop_counter(lp.cond, lp.body, lp.label) else {
+        return false;
+    };
+    let bound_kind = if env.proven_smi_bounds.contains(&cd.iv) {
+        Some(SmiBoundKind::Proven)
+    } else if env.member_len_bounds.contains(&cd.iv) {
+        Some(SmiBoundKind::MemberLen)
+    } else {
+        None
+    };
+    let Some(bound_kind) = bound_kind else {
+        return false;
+    };
+    let Some(body_mut) = extract_iter0_then_body_mut(&mut stmts[idx]) else {
+        return false;
+    };
+    if bound_kind == SmiBoundKind::MemberLen {
+        let indexed = stmts_unconditionally_index_iv(body_mut, &cd.iv)
+            || cd
+                .iv_alias
+                .as_deref()
+                .is_some_and(|k| stmts_unconditionally_index_iv(body_mut, k));
+        if !indexed {
+            return false;
+        }
+    }
+    // Rewrite `(end|start) - 1 >>> 0` -> `(end|start) - 1 | 0` in the top-of-body decrement.
+    let mut pos = 0usize;
+    let mut alias_of_end = cd.iv.clone();
+    if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = body_mut.get(pos) {
+        if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
+            if src == &cd.iv && dst != &cd.iv {
+                alias_of_end = dst.clone();
+                pos += 1;
+            }
+        }
+    }
+    if let Some(Stmt::ExprStmt(Expr::Assign(_, rhs))) = body_mut.get_mut(pos) {
+        if let Expr::Binary(op @ BinOp::UShr, l, r) = rhs.as_mut() {
+            if is_zero_num(r) {
+                if let Expr::Binary(BinOp::Sub, sl, sr) = l.as_ref() {
+                    if exact_u32(sr) == Some(1)
+                        && matches!(sl.as_ref(), Expr::Ident(id) if id == &cd.iv || id == &alias_of_end)
+                    {
+                        *op = BinOp::BitOr;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn try_smi_ize_loop(stmts: &mut [Stmt], idx: usize, env: &SmiEnv) {
-    if try_smi_ize_eq_exit_loop(stmts, idx) {
+    if try_smi_ize_eq_exit_loop(stmts, idx) || try_smi_ize_countdown_loop(stmts, idx, env) {
         return;
     }
     let Some(lp) = stmts[idx].as_loop() else {
@@ -4199,6 +5577,105 @@ fn try_smi_ize_loop(stmts: &mut [Stmt], idx: usize, env: &SmiEnv) {
     }
     let mut updated = false;
     rewrite_iv_steps_in_body(body_mut, &iv, max_step, &mut updated);
+}
+
+fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary(BinOp::And, l, r) = expr {
+        collect_and_conjuncts(l, out);
+        collect_and_conjuncts(r, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn match_i32_self_eq(expr: &Expr) -> Option<&str> {
+    fn is_wrap_of<'a>(a: &Expr, b: &'a Expr) -> Option<&'a str> {
+        let Expr::Ident(id) = b else { return None };
+        match a {
+            Expr::Binary(BinOp::BitOr, wl, wr)
+                if exact_u32(wr) == Some(0) && matches!(wl.as_ref(), Expr::Ident(w) if w == id) =>
+            {
+                Some(id.as_str())
+            }
+            _ => None,
+        }
+    }
+    let Expr::Binary(BinOp::StrictEq, l, r) = expr else {
+        return None;
+    };
+    is_wrap_of(l, r).or_else(|| is_wrap_of(r, l))
+}
+
+fn record_cond_smi_facts(cond: &Expr, env: &mut SmiEnv) {
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(cond, &mut conjuncts);
+    let mut cond_nonneg: HashSet<&str> = HashSet::new();
+    for c in &conjuncts {
+        match c {
+            Expr::Binary(BinOp::Le, l, r) if exact_u32(l) == Some(0) => {
+                if let Expr::Ident(id) = r.as_ref() {
+                    cond_nonneg.insert(id.as_str());
+                }
+            }
+            Expr::Binary(BinOp::Ge, l, r) if exact_u32(r) == Some(0) => {
+                if let Expr::Ident(id) = l.as_ref() {
+                    cond_nonneg.insert(id.as_str());
+                }
+            }
+            _ => {}
+        }
+    }
+    for c in &conjuncts {
+        if let Some(id) = match_i32_self_eq(c) {
+            env.proven_smi_bounds.insert(id.to_owned());
+            if cond_nonneg.contains(id) {
+                env.nonneg_i31.insert(id.to_owned());
+            }
+            continue;
+        }
+        match c {
+            Expr::Binary(BinOp::Le, l, r) => {
+                if let Some(bound_c) = exact_u32(r) {
+                    if bound_c <= 0x7fff_ffff {
+                        if let Expr::Ident(id) = l.as_ref() {
+                            env.proven_smi_bounds.insert(id.clone());
+                        } else if let Expr::Binary(BinOp::Add, al, ar) = l.as_ref() {
+                            if let (Expr::Ident(a), Expr::Ident(b)) = (al.as_ref(), ar.as_ref()) {
+                                if cond_nonneg.contains(a.as_str()) {
+                                    env.proven_smi_bounds.insert(b.clone());
+                                }
+                                if cond_nonneg.contains(b.as_str()) {
+                                    env.proven_smi_bounds.insert(a.clone());
+                                }
+                            }
+                        }
+                    }
+                } else if let (Expr::Ident(id), Expr::Ident(rhs)) = (l.as_ref(), r.as_ref()) {
+                    if env.proven_smi_bounds.contains(rhs) {
+                        env.proven_smi_bounds.insert(id.clone());
+                    } else if env.member_len_bounds.contains(rhs) {
+                        env.member_len_bounds.insert(id.clone());
+                    }
+                }
+            }
+            Expr::Binary(BinOp::Lt, l, r) => {
+                if let Some(bound_c) = exact_u32(r) {
+                    if bound_c <= 0x8000_0000 {
+                        if let Expr::Ident(id) = l.as_ref() {
+                            env.proven_smi_bounds.insert(id.clone());
+                        }
+                    }
+                } else if let (Expr::Ident(id), Expr::Ident(rhs)) = (l.as_ref(), r.as_ref()) {
+                    if env.proven_smi_bounds.contains(rhs) {
+                        env.proven_smi_bounds.insert(id.clone());
+                    } else if env.member_len_bounds.contains(rhs) {
+                        env.member_len_bounds.insert(id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
@@ -4259,6 +5736,7 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
                 env.invalidate_all(&w);
                 if stmts_have_loop(a) {
                     let mut a_env = env.clone();
+                    record_cond_smi_facts(c, &mut a_env);
                     smi_ize_in_block(a, &mut a_env);
                 }
                 collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
@@ -4269,7 +5747,14 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
                     }
                     collect_written_idents_stmts_with(b, &mut w, WriteScanMode::NON_DIVERGING);
                 }
+                let min_join = extract_if_min_join_vars(c, a, b.as_deref(), env);
                 env.invalidate_all(&w);
+                for (v, is_nonneg) in min_join {
+                    env.proven_smi_bounds.insert(v.clone());
+                    if is_nonneg {
+                        env.nonneg_i31.insert(v);
+                    }
+                }
             }
             Stmt::Switch(d, cases) => {
                 let mut w = HashSet::new();
@@ -4339,6 +5824,985 @@ fn smi_ize_in_block(stmts: &mut [Stmt], env: &mut SmiEnv) {
             }
         }
     }
+}
+
+/// Extracts final straight-line assignments `dst = rhs` from a simple branch (no nested control flow).
+fn collect_branch_final_assigns(stmts: &[Stmt]) -> Option<HashMap<String, Expr>> {
+    let mut map = HashMap::new();
+    for s in stmts {
+        match s {
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                let Expr::Ident(id) = lhs.as_ref() else {
+                    return None;
+                };
+                if expr_has_side_effect(rhs) {
+                    return None;
+                }
+                map.insert(id.clone(), rhs.as_ref().clone());
+            }
+            _ => return None,
+        }
+    }
+    Some(map)
+}
+
+/// Detects `min`-join branches `if (a < b) { ... v = a; } else { ... v = b; }` (or `a <= b` /
+/// `b > a`), returning variables `v` proven bounded by `min(a, b)` when at least one side is a
+/// proven Smi bound (e.g. `if (258 < $v197) { ml = 258 } else { ml = $v197 }` -> `ml <= 258`).
+fn extract_if_min_join_vars(
+    cond: &Expr,
+    then_b: &[Stmt],
+    else_b: Option<&[Stmt]>,
+    env: &SmiEnv,
+) -> Vec<(String, bool)> {
+    let Some(else_b) = else_b else {
+        return Vec::new();
+    };
+    let (lo_then, hi_else) = match cond {
+        Expr::Binary(BinOp::Lt | BinOp::Le, l, r) => (l.as_ref(), r.as_ref()),
+        Expr::Binary(BinOp::Gt | BinOp::Ge, l, r) => (r.as_ref(), l.as_ref()),
+        _ => return Vec::new(),
+    };
+    let lo_smi = classify_smi_bound_expr(lo_then, env) == Some(SmiBoundKind::Proven);
+    let hi_smi = classify_smi_bound_expr(hi_else, env) == Some(SmiBoundKind::Proven);
+    if !lo_smi && !hi_smi {
+        return Vec::new();
+    }
+    let both_nonneg = (exact_u32(lo_then).is_some()
+        || is_known_nonneg_i31_expr(lo_then, &env.nonneg_i31))
+        && (exact_u32(hi_else).is_some() || is_known_nonneg_i31_expr(hi_else, &env.nonneg_i31));
+    let (Some(tm), Some(em)) = (
+        collect_branch_final_assigns(then_b),
+        collect_branch_final_assigns(else_b),
+    ) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (v, tv) in &tm {
+        if let Some(ev) = em.get(v) {
+            if tv == lo_then && ev == hi_else {
+                out.push((v.clone(), both_nonneg));
+            }
+        }
+    }
+    out
+}
+
+/// Flow-sensitive narrowing of provably non-negative Smi (`0..=2^31-1`) `>>> 0` expressions inside
+/// loops:
+/// - `(e & mask) >>> 0` -> `e & mask` when `mask` is proven in `0..=2^31-1` (sign bit is 0).
+/// - `(a + k) >>> 0` / `(a + b) >>> 0` -> `| 0` when proven `0 <= sum <= 2^31-1`.
+/// - `(a - b) >>> 0` -> `| 0` when `a, b` are non-negative Smis with `b <= a`.
+/// - `while ((iv + C >>> 0) < bound)` -> `while ((iv + C | 0) < bound)` when `bound <= 2^31-1-C`.
+#[derive(Clone, Default)]
+struct NonnegSmiEnv {
+    nonneg_smi: HashSet<String>,
+    nonneg_u32: HashSet<String>,
+    i32_vars: HashSet<String>,
+    len_vars: HashSet<String>,
+    exact_consts: HashMap<String, u32>,
+    upper: HashMap<String, u32>,
+    le_vars: Vec<(String, String)>,
+    sum_bounded: Vec<(String, String, u32)>,
+    offset_lt: Vec<(String, u32, String)>,
+}
+
+impl NonnegSmiEnv {
+    fn set_upper(&mut self, id: String, u: u32) {
+        if u <= 0x7fff_ffff {
+            self.nonneg_smi.insert(id.clone());
+            self.nonneg_u32.insert(id.clone());
+            self.upper
+                .entry(id)
+                .and_modify(|prev| *prev = (*prev).min(u))
+                .or_insert(u);
+        }
+    }
+
+    fn record_le(&mut self, a: String, b: String) {
+        if a != b && !self.le_vars.iter().any(|(x, y)| x == &a && y == &b) {
+            self.le_vars.push((a, b));
+        }
+    }
+
+    fn proves_le(&self, a: &str, b: &str) -> bool {
+        if a == b {
+            return true;
+        }
+        if self.le_vars.iter().any(|(x, y)| x == a && y == b) {
+            return true;
+        }
+        self.le_vars
+            .iter()
+            .any(|(x, mid)| x == a && self.le_vars.iter().any(|(m2, y)| m2 == mid && y == b))
+    }
+
+    fn invalidate(&mut self, id: &str) {
+        self.nonneg_smi.remove(id);
+        self.nonneg_u32.remove(id);
+        self.i32_vars.remove(id);
+        self.len_vars.remove(id);
+        self.exact_consts.remove(id);
+        self.upper.remove(id);
+        self.le_vars.retain(|(a, b)| a != id && b != id);
+        self.sum_bounded.retain(|(a, b, _)| a != id && b != id);
+        self.offset_lt.retain(|(iv, _, b)| iv != id && b != id);
+    }
+
+    fn invalidate_all(&mut self, ids: &HashSet<String>) {
+        for id in ids {
+            self.invalidate(id);
+        }
+    }
+
+    fn expr_upper(&self, expr: &Expr) -> Option<u32> {
+        if let Some(c) = exact_u32(expr) {
+            return (c <= 0x7fff_ffff).then_some(c);
+        }
+        match expr {
+            Expr::Ident(id) => self.upper.get(id).copied(),
+            Expr::Binary(BinOp::BitAnd, l, r) => {
+                if let Some(m) = exact_u32(r).or_else(|| exact_u32(l)) {
+                    (m <= 0x7fff_ffff).then_some(m)
+                } else {
+                    None
+                }
+            }
+            Expr::Binary(BinOp::UShr, l, r) => {
+                if let Some(sh) = exact_u32(r) {
+                    if sh == 0 {
+                        self.expr_upper(l)
+                    } else if sh <= 31 {
+                        Some(u32::MAX >> sh)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            Expr::Binary(BinOp::BitOr, l, r) if exact_i32(r) == Some(0) => self.expr_upper(l),
+            _ => None,
+        }
+    }
+
+    fn is_expr_nonneg_smi(&self, expr: &Expr) -> bool {
+        if self.expr_upper(expr).is_some() {
+            return true;
+        }
+        match expr {
+            Expr::Ident(id) => self.nonneg_smi.contains(id),
+            Expr::Binary(BinOp::BitAnd, l, r) => {
+                self.is_expr_nonneg_smi(l) || self.is_expr_nonneg_smi(r)
+            }
+            Expr::Binary(BinOp::UShr | BinOp::BitOr, l, r) if exact_u32(r) == Some(0) => {
+                self.is_expr_nonneg_smi(l)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_expr_nonneg_u32(&self, expr: &Expr) -> bool {
+        if self.is_expr_nonneg_smi(expr) {
+            return true;
+        }
+        match expr {
+            Expr::Ident(id) => self.nonneg_u32.contains(id),
+            Expr::Binary(BinOp::UShr, _, _) => true,
+            _ => exact_u32(expr).is_some(),
+        }
+    }
+
+    fn can_add_ident_const_smi(&self, id: &str, k: u32) -> bool {
+        if !self.nonneg_smi.contains(id) {
+            return false;
+        }
+        if let Some(&u) = self.upper.get(id) {
+            if u.checked_add(k).is_some_and(|s| s <= 0x7fff_ffff) {
+                return true;
+            }
+        }
+        for (iv, off, bound) in &self.offset_lt {
+            if k <= *off && self.nonneg_smi.contains(bound) && self.proves_le(id, iv) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn can_add_exprs_smi(&self, a: &Expr, b: &Expr) -> bool {
+        if let (Some(ua), Some(ub)) = (self.expr_upper(a), self.expr_upper(b)) {
+            if ua.checked_add(ub).is_some_and(|s| s <= 0x7fff_ffff) {
+                return true;
+            }
+        }
+        if let (Expr::Ident(id), Some(k)) = (a, exact_u32(b)) {
+            if self.can_add_ident_const_smi(id, k) {
+                return true;
+            }
+        }
+        if let (Some(k), Expr::Ident(id)) = (exact_u32(a), b) {
+            if self.can_add_ident_const_smi(id, k) {
+                return true;
+            }
+        }
+        if let (Expr::Ident(ia), Expr::Ident(ib)) = (a, b) {
+            if self.nonneg_smi.contains(ia) && self.nonneg_smi.contains(ib) {
+                for (sa, sb, cap) in &self.sum_bounded {
+                    if *cap <= 0x7fff_ffff
+                        && ((self.proves_le(ia, sa) && self.proves_le(ib, sb))
+                            || (self.proves_le(ia, sb) && self.proves_le(ib, sa)))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn can_sub_exprs_smi(&self, a: &Expr, b: &Expr) -> bool {
+        if let (Expr::Ident(ia), Expr::Ident(ib)) = (a, b) {
+            if self.nonneg_smi.contains(ia)
+                && self.nonneg_smi.contains(ib)
+                && self.proves_le(ib, ia)
+            {
+                return true;
+            }
+        }
+        // `(a + x | 0) - d` when `0 <= a + x <= 2^31-1`, `0 <= x`, and `d <= a`.
+        let a_inner = match a {
+            Expr::Binary(BinOp::BitOr | BinOp::UShr, l, r) if exact_u32(r) == Some(0) => l.as_ref(),
+            other => other,
+        };
+        if let (Expr::Binary(BinOp::Add, al, ar), Expr::Ident(d)) = (a_inner, b) {
+            if self.nonneg_smi.contains(d) && self.can_add_exprs_smi(al, ar) {
+                if let Expr::Ident(ia) = al.as_ref() {
+                    if self.is_expr_nonneg_smi(ar) && self.proves_le(d, ia) {
+                        return true;
+                    }
+                }
+                if let Expr::Ident(ia) = ar.as_ref() {
+                    if self.is_expr_nonneg_smi(al) && self.proves_le(d, ia) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn record_cond(&mut self, cond: &Expr) {
+        let mut conjuncts = Vec::new();
+        collect_and_conjuncts(cond, &mut conjuncts);
+        let mut cond_nonneg: HashSet<&str> = HashSet::new();
+        let mut cond_i32: HashSet<&str> = HashSet::new();
+        for c in &conjuncts {
+            if let Some(id) = match_i32_self_eq(c) {
+                cond_i32.insert(id);
+            }
+            match c {
+                Expr::Binary(BinOp::Le, l, r) if exact_u32(l) == Some(0) => {
+                    if let Expr::Ident(id) = r.as_ref() {
+                        cond_nonneg.insert(id.as_str());
+                    }
+                }
+                Expr::Binary(BinOp::Ge, l, r) if exact_u32(r) == Some(0) => {
+                    if let Expr::Ident(id) = l.as_ref() {
+                        cond_nonneg.insert(id.as_str());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &id in &cond_nonneg {
+            self.nonneg_u32.insert(id.to_owned());
+            if cond_i32.contains(id) {
+                self.nonneg_smi.insert(id.to_owned());
+            }
+        }
+        for &id in &cond_i32 {
+            if self.nonneg_u32.contains(id) {
+                self.nonneg_smi.insert(id.to_owned());
+            }
+        }
+        // Two passes so `x <= y` can propagate bounds established by `y <= C` in the same `&&`.
+        for _ in 0..2 {
+            for c in &conjuncts {
+                match c {
+                    Expr::Binary(BinOp::Le, l, r) => {
+                        if let Some(bound_c) = exact_u32(r) {
+                            if bound_c <= 0x7fff_ffff {
+                                match l.as_ref() {
+                                    Expr::Ident(id) if self.nonneg_u32.contains(id) => {
+                                        self.set_upper(id.clone(), bound_c);
+                                    }
+                                    Expr::Binary(BinOp::Add, al, ar) => {
+                                        if let (Expr::Ident(a), Expr::Ident(b)) =
+                                            (al.as_ref(), ar.as_ref())
+                                        {
+                                            if self.nonneg_u32.contains(a)
+                                                && self.nonneg_u32.contains(b)
+                                            {
+                                                self.nonneg_smi.insert(a.clone());
+                                                self.nonneg_smi.insert(b.clone());
+                                                self.sum_bounded.push((
+                                                    a.clone(),
+                                                    b.clone(),
+                                                    bound_c,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if let (Expr::Ident(a), Expr::Ident(b)) = (l.as_ref(), r.as_ref()) {
+                            if self.nonneg_u32.contains(a) && self.nonneg_smi.contains(b) {
+                                self.nonneg_smi.insert(a.clone());
+                                if let Some(&ub) = self.upper.get(b) {
+                                    self.set_upper(a.clone(), ub);
+                                }
+                                self.record_le(a.clone(), b.clone());
+                            }
+                        }
+                    }
+                    Expr::Binary(BinOp::Lt, l, r) => {
+                        if let Some(bound_c) = exact_u32(r) {
+                            if (1..=0x8000_0000).contains(&bound_c) {
+                                if let Expr::Ident(id) = l.as_ref() {
+                                    if self.nonneg_u32.contains(id) {
+                                        self.set_upper(id.clone(), bound_c - 1);
+                                    }
+                                }
+                            }
+                        } else if let (Expr::Ident(a), Expr::Ident(b)) = (l.as_ref(), r.as_ref()) {
+                            if self.nonneg_u32.contains(a) && self.nonneg_smi.contains(b) {
+                                self.nonneg_smi.insert(a.clone());
+                                if let Some(&ub) = self.upper.get(b) {
+                                    if ub > 0 {
+                                        self.set_upper(a.clone(), ub - 1);
+                                    }
+                                }
+                                self.record_le(a.clone(), b.clone());
+                            }
+                        } else if let (
+                            Expr::Binary(BinOp::UShr, ul, ur),
+                            Expr::Ident(b),
+                        ) = (l.as_ref(), r.as_ref())
+                        {
+                            // `(m >>> 0) < len` where `m` is an `i32` (`| 0`) and `len` is a `.len`
+                            // (`<= 2^31 - 1`): `m` cannot be negative (otherwise `m >>> 0 >= 2^31`).
+                            if exact_u32(ur) == Some(0) && self.len_vars.contains(b) {
+                                if let Expr::Ident(mid) = ul.as_ref() {
+                                    if self.i32_vars.contains(mid) {
+                                        self.nonneg_smi.insert(mid.clone());
+                                        self.nonneg_u32.insert(mid.clone());
+                                    }
+                                }
+                            }
+                        } else if let (Expr::Binary(BinOp::Add, al, ar), Expr::Ident(b)) =
+                            (l.as_ref(), r.as_ref())
+                        {
+                            if self.nonneg_smi.contains(b) {
+                                if let (Expr::Ident(a1), Expr::Ident(a2)) =
+                                    (al.as_ref(), ar.as_ref())
+                                {
+                                    if self.nonneg_u32.contains(a1) && self.nonneg_u32.contains(a2)
+                                    {
+                                        self.nonneg_smi.insert(a1.clone());
+                                        self.nonneg_smi.insert(a2.clone());
+                                        let cap = self.upper.get(b).copied().unwrap_or(0x7fff_ffff);
+                                        self.sum_bounded.push((a1.clone(), a2.clone(), cap));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Expr::Binary(BinOp::Ge, l, r) => {
+                        if let (Expr::Ident(a), Expr::Ident(b)) = (l.as_ref(), r.as_ref()) {
+                            if self.nonneg_u32.contains(b) && self.nonneg_smi.contains(a) {
+                                self.nonneg_smi.insert(b.clone());
+                                if let Some(&ua) = self.upper.get(a) {
+                                    self.set_upper(b.clone(), ua);
+                                }
+                                self.record_le(b.clone(), a.clone());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn record_assign(&mut self, dst: &str, rhs: &Expr) {
+        let up = self.expr_upper(rhs);
+        let is_smi = self.is_expr_nonneg_smi(rhs)
+            || match rhs {
+                Expr::Binary(BinOp::BitOr | BinOp::UShr, l, r) if exact_u32(r) == Some(0) => {
+                    match l.as_ref() {
+                        Expr::Binary(BinOp::Add, a, b) => self.can_add_exprs_smi(a, b),
+                        Expr::Binary(BinOp::Sub, a, b) => self.can_sub_exprs_smi(a, b),
+                        _ => false,
+                    }
+                }
+                _ => false,
+            };
+        let is_u32 = is_smi || self.is_expr_nonneg_u32(rhs);
+        let le_of: Option<String> = match rhs {
+            Expr::Ident(src) if src != dst && self.nonneg_smi.contains(src) => Some(src.clone()),
+            Expr::Binary(BinOp::BitOr | BinOp::UShr, l, r) if exact_u32(r) == Some(0) => {
+                match l.as_ref() {
+                    Expr::Binary(BinOp::Sub, a, b) => match a.as_ref() {
+                        Expr::Ident(ia)
+                            if ia != dst
+                                && self.nonneg_smi.contains(ia)
+                                && self.is_expr_nonneg_smi(b)
+                                && is_smi =>
+                        {
+                            Some(ia.clone())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let exact_c = exact_u32(rhs);
+        let sub_sum_bound: Option<(String, u32)> = match rhs {
+            Expr::Binary(BinOp::BitOr | BinOp::UShr, l, r) if exact_u32(r) == Some(0) => {
+                match l.as_ref() {
+                    Expr::Binary(BinOp::Sub, b, a) => match (b.as_ref(), a.as_ref()) {
+                        (Expr::Ident(ib), Expr::Ident(ia))
+                            if ib != dst
+                                && ia != dst
+                                && self.nonneg_smi.contains(ib)
+                                && self.nonneg_smi.contains(ia)
+                                && self.proves_le(ia, ib) =>
+                        {
+                            let cap = self.upper.get(ib).copied().unwrap_or(0x7fff_ffff);
+                            Some((ia.clone(), cap))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let is_i32 = matches!(
+            rhs,
+            Expr::Binary(BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Shl | BinOp::Shr, _, _)
+        ) || matches!(rhs, Expr::Ident(src) if self.i32_vars.contains(src));
+        let is_len = matches!(
+            rhs,
+            Expr::Member(_, prop) if prop == "len" || prop == "length" || prop == rcgjs_object::ptr::LEN
+        ) || matches!(rhs, Expr::Ident(src) if self.len_vars.contains(src));
+        self.invalidate(dst);
+        if let Some(c) = exact_c {
+            self.exact_consts.insert(dst.to_owned(), c);
+        }
+        if is_i32 {
+            self.i32_vars.insert(dst.to_owned());
+        }
+        if is_len {
+            self.len_vars.insert(dst.to_owned());
+        }
+        if let Some(u) = up {
+            self.set_upper(dst.to_owned(), u);
+        } else if is_smi {
+            self.nonneg_smi.insert(dst.to_owned());
+            self.nonneg_u32.insert(dst.to_owned());
+        } else if is_u32 {
+            self.nonneg_u32.insert(dst.to_owned());
+        }
+        if let Some(parent) = le_of {
+            self.record_le(dst.to_owned(), parent);
+        }
+        if let Some((ia, cap)) = sub_sum_bound {
+            self.sum_bounded.push((ia, dst.to_owned(), cap));
+        }
+    }
+
+    fn rewrite_expr(&self, expr: &mut Expr) {
+        match expr {
+            Expr::Arrow(..) => return,
+            Expr::Binary(BinOp::UShr, l, r) if exact_u32(r) == Some(0) => {
+                self.rewrite_expr(l);
+                // 1. `(e & mask) >>> 0` -> `e & mask` when `mask` is a proven non-negative Smi.
+                if let Expr::Binary(BinOp::BitAnd, al, ar) = l.as_ref() {
+                    if self.is_expr_nonneg_smi(al) || self.is_expr_nonneg_smi(ar) {
+                        *expr = (**l).clone();
+                        return;
+                    }
+                }
+                // 2. `(a + b) >>> 0` or `(a - b) >>> 0` -> `| 0` when proven in `0..=2^31-1`.
+                let narrow_to_i32 = match l.as_ref() {
+                    Expr::Binary(BinOp::Add, a, b) => self.can_add_exprs_smi(a, b),
+                    Expr::Binary(BinOp::Sub, a, b) => self.can_sub_exprs_smi(a, b),
+                    _ => false,
+                };
+                if narrow_to_i32 {
+                    if let Expr::Binary(op, _, _) = expr {
+                        *op = BinOp::BitOr;
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+        struct W<'a>(&'a NonnegSmiEnv);
+        impl VisitMut for W<'_> {
+            fn visit_expr_mut(&mut self, e: &mut Expr) {
+                self.0.rewrite_expr(e);
+            }
+        }
+        jsast::walk_expr_mut(&mut W(self), expr);
+    }
+}
+
+fn all_writes_to_var_are_nonneg_u32(stmts: &[Stmt], var: &str) -> bool {
+    let mut saw = false;
+    let mut ok = true;
+    struct S<'a>(&'a str, &'a mut bool, &'a mut bool);
+    impl Visit for S<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if *self.2 && !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, stmt);
+            }
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if !*self.2 || matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            match expr {
+                Expr::Assign(lhs, rhs) if matches!(lhs.as_ref(), Expr::Ident(id) if id == self.0) =>
+                {
+                    *self.1 = true;
+                    let nonneg = exact_u32(rhs).is_some()
+                        || matches!(rhs.as_ref(), Expr::Binary(BinOp::UShr, _, _))
+                        || matches!(
+                            rhs.as_ref(),
+                            Expr::Binary(BinOp::BitAnd, l, r)
+                                if exact_u32(l).is_some_and(|c| c <= 0x7fff_ffff)
+                                    || exact_u32(r).is_some_and(|c| c <= 0x7fff_ffff)
+                        );
+                    if !nonneg {
+                        *self.2 = false;
+                        return;
+                    }
+                }
+                Expr::CompoundAssign(_, lhs, _)
+                    if matches!(lhs.as_ref(), Expr::Ident(id) if id == self.0) =>
+                {
+                    *self.2 = false;
+                    return;
+                }
+                _ => {}
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    S(var, &mut saw, &mut ok).visit_stmts(stmts);
+    saw && ok
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "propagates NonnegSmiEnv across loops, min-joins, branches, switches, and try/catch blocks"
+)]
+fn narrow_nonneg_smi_in_block(stmts: &mut [Stmt], env: &mut NonnegSmiEnv, in_loop: bool) {
+    for i in 0..stmts.len() {
+        if stmts[i].as_loop().is_some() {
+            let mut written = HashSet::new();
+            if let Some(lp) = stmts[i].as_loop() {
+                if let Some(c) = lp.cond {
+                    collect_written_idents_expr(c, &mut written);
+                }
+                collect_written_idents_stmts_with(lp.body, &mut written, WriteScanMode::ALL);
+            }
+            let counter = detect_loop_counter(stmts, i, &written, None);
+            let mut loop_env = env.clone();
+            // Preserve `nonneg_u32` for variables whose every write inside the loop is u32/masked.
+            let preserved_u32: Vec<String> = written
+                .iter()
+                .filter(|v| {
+                    env.nonneg_u32.contains(*v)
+                        && stmts[i]
+                            .as_loop()
+                            .is_some_and(|lp| all_writes_to_var_are_nonneg_u32(lp.body, v))
+                })
+                .cloned()
+                .collect();
+            // Preserve `inv <= iv` for monotonic `+1` ascending counter `iv`.
+            let preserved_inv_le_iv: Vec<String> = if let Some(ref c) = counter {
+                if !c.is_countdown && env.nonneg_smi.contains(&c.iv) {
+                    env.le_vars
+                        .iter()
+                        .filter(|(a, b)| {
+                            b == &c.iv && !written.contains(a) && env.nonneg_smi.contains(a)
+                        })
+                        .map(|(a, _)| a.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let loop_upper_bounds = stmts[i]
+                .as_loop()
+                .map(|lp| {
+                    super::guards::detect_loop_upper_bounds(
+                        stmts,
+                        i,
+                        lp.body,
+                        &written,
+                        &env.exact_consts,
+                    )
+                })
+                .unwrap_or_default();
+            loop_env.invalidate_all(&written);
+            for v in preserved_u32 {
+                loop_env.nonneg_u32.insert(v);
+            }
+            for (var, (init_c, cap_expr)) in loop_upper_bounds {
+                if let Expr::Ident(cap_id) = &cap_expr {
+                    if env.nonneg_smi.contains(cap_id) && !written.contains(cap_id) {
+                        loop_env.nonneg_smi.insert(var.clone());
+                        loop_env.nonneg_u32.insert(var.clone());
+                        if let Some(&cu) = env.upper.get(cap_id) {
+                            loop_env.set_upper(var.clone(), init_c.max(cu));
+                        }
+                        for (sa, sb, sum_cap) in &env.sum_bounded {
+                            if *sum_cap <= 0x7fff_ffff {
+                                if sb == cap_id
+                                    && !written.contains(sa)
+                                    && env.can_add_ident_const_smi(sa, init_c)
+                                {
+                                    loop_env.sum_bounded.push((
+                                        sa.clone(),
+                                        var.clone(),
+                                        0x7fff_ffff,
+                                    ));
+                                } else if sa == cap_id
+                                    && !written.contains(sb)
+                                    && env.can_add_ident_const_smi(sb, init_c)
+                                {
+                                    loop_env.sum_bounded.push((
+                                        sb.clone(),
+                                        var.clone(),
+                                        0x7fff_ffff,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ref c) = counter {
+                if c.is_countdown && env.nonneg_smi.contains(&c.iv) {
+                    loop_env.nonneg_smi.insert(c.iv.clone());
+                    loop_env.nonneg_u32.insert(c.iv.clone());
+                    if let Some(&u) = env.upper.get(&c.iv) {
+                        loop_env.set_upper(c.iv.clone(), u);
+                    }
+                    if let Some(ref alias) = c.iv_alias {
+                        loop_env.nonneg_smi.insert(alias.clone());
+                        loop_env.nonneg_u32.insert(alias.clone());
+                    }
+                } else if !c.is_countdown {
+                    let single_step = stmts[i]
+                        .as_loop()
+                        .is_some_and(|lp| max_step_writes_per_iter(lp.body, &c.iv, 1) == Some(1));
+                    let iv_start_ok = env.nonneg_smi.contains(&c.iv)
+                        || c.iv_min.is_some_and(|m| m <= 0x7fff_ffff);
+                    let bound_ok = match &c.bound {
+                        Expr::Ident(bid) => {
+                            env.nonneg_smi.contains(bid)
+                                && (c.cond_offset == 0
+                                    || env
+                                        .upper
+                                        .get(bid)
+                                        .is_some_and(|&u| u <= 0x7fff_ffff - c.cond_offset))
+                        }
+                        other => exact_u32(other)
+                            .is_some_and(|b| b <= 0x7fff_ffff - c.cond_offset),
+                    };
+                    if single_step && iv_start_ok && bound_ok {
+                        loop_env.nonneg_smi.insert(c.iv.clone());
+                        loop_env.nonneg_u32.insert(c.iv.clone());
+                        for inv in preserved_inv_le_iv {
+                            loop_env.record_le(inv, c.iv.clone());
+                        }
+                        if let Expr::Ident(bid) = &c.bound {
+                            loop_env.record_le(c.iv.clone(), bid.clone());
+                            if let Some(&ub) = env.upper.get(bid) {
+                                if ub > c.cond_offset {
+                                    loop_env.set_upper(c.iv.clone(), ub - c.cond_offset - 1);
+                                }
+                            }
+                            if c.cond_offset > 0 {
+                                loop_env
+                                    .offset_lt
+                                    .push((c.iv.clone(), c.cond_offset, bid.clone()));
+                            }
+                        } else if let Some(bc) = exact_u32(&c.bound) {
+                            if bc > c.cond_offset {
+                                loop_env.set_upper(c.iv.clone(), bc - c.cond_offset - 1);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(lp) = stmts[i].as_loop_mut() {
+                if let Some(cond) = lp.cond {
+                    loop_env.rewrite_expr(cond);
+                }
+                narrow_nonneg_smi_in_block(lp.body, &mut loop_env, true);
+            }
+            env.invalidate_all(&written);
+            continue;
+        }
+        match &mut stmts[i] {
+            Stmt::FunctionDecl { .. } => {}
+            Stmt::ExprStmt(Expr::Seq(items)) => {
+                for item in items.iter_mut() {
+                    if let Expr::Assign(lhs, rhs) = item {
+                        if in_loop {
+                            env.rewrite_expr(rhs);
+                        }
+                        let mut w = HashSet::new();
+                        collect_written_idents_expr(rhs, &mut w);
+                        env.invalidate_all(&w);
+                        if let Expr::Ident(dst) = lhs.as_ref() {
+                            let dst = dst.clone();
+                            env.record_assign(&dst, rhs);
+                        } else {
+                            if in_loop {
+                                env.rewrite_expr(lhs);
+                            }
+                            let mut lw = HashSet::new();
+                            collect_written_idents_expr(lhs, &mut lw);
+                            env.invalidate_all(&lw);
+                        }
+                    } else {
+                        if in_loop {
+                            env.rewrite_expr(item);
+                        }
+                        let mut w = HashSet::new();
+                        collect_written_idents_expr(item, &mut w);
+                        env.invalidate_all(&w);
+                    }
+                }
+            }
+            Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
+                if in_loop {
+                    env.rewrite_expr(rhs);
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(rhs, &mut w);
+                env.invalidate_all(&w);
+                if let Expr::Ident(dst) = lhs.as_ref() {
+                    let dst = dst.clone();
+                    env.record_assign(&dst, rhs);
+                } else {
+                    if in_loop {
+                        env.rewrite_expr(lhs);
+                    }
+                    let mut lw = HashSet::new();
+                    collect_written_idents_expr(lhs, &mut lw);
+                    env.invalidate_all(&lw);
+                }
+            }
+            Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => {
+                if in_loop {
+                    env.rewrite_expr(rhs);
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(rhs, &mut w);
+                env.invalidate_all(&w);
+                let n = n.clone();
+                env.record_assign(&n, rhs);
+            }
+            Stmt::If(c, a, b) => {
+                if in_loop {
+                    env.rewrite_expr(c);
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(c, &mut w);
+                env.invalidate_all(&w);
+
+                // Check `min`-join `if (lo < hi) { v = lo } else { v = hi }` before recursing.
+                type MinJoinFact = (String, Option<u32>, Option<String>, Option<String>);
+                let min_facts: Vec<MinJoinFact> =
+                    if let Some(eb) = b.as_deref() {
+                        let pair = match &*c {
+                            Expr::Binary(BinOp::Lt | BinOp::Le, l, r) => {
+                                Some((l.as_ref(), r.as_ref()))
+                            }
+                            Expr::Binary(BinOp::Gt | BinOp::Ge, l, r) => {
+                                Some((r.as_ref(), l.as_ref()))
+                            }
+                            _ => None,
+                        };
+                        if let Some((lo_e, hi_e)) = pair {
+                            if let (Some(tm), Some(em)) = (
+                                collect_branch_final_assigns(a),
+                                collect_branch_final_assigns(eb),
+                            ) {
+                                let lo_u = env.expr_upper(lo_e);
+                                let hi_u = env.expr_upper(hi_e);
+                                let lo_ok = env.is_expr_nonneg_u32(lo_e);
+                                let hi_ok = env.is_expr_nonneg_u32(hi_e);
+                                let min_u = match (lo_u, hi_u) {
+                                    (Some(x), Some(y)) => Some(x.min(y)),
+                                    (Some(x), None) if hi_ok => Some(x),
+                                    (None, Some(y)) if lo_ok => Some(y),
+                                    _ => None,
+                                };
+                                let lo_id = match lo_e {
+                                    Expr::Ident(id) if env.nonneg_smi.contains(id) => {
+                                        Some(id.clone())
+                                    }
+                                    _ => None,
+                                };
+                                let hi_id = match hi_e {
+                                    Expr::Ident(id) if env.nonneg_smi.contains(id) => {
+                                        Some(id.clone())
+                                    }
+                                    _ => None,
+                                };
+                                tm.iter()
+                                    .filter_map(|(v, tv)| {
+                                        if em.get(v) == Some(hi_e)
+                                            && tv == lo_e
+                                            && (min_u.is_some()
+                                                || (lo_id.is_some() && hi_id.is_some()))
+                                        {
+                                            Some((v.clone(), min_u, lo_id.clone(), hi_id.clone()))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+
+                let a_exits = stmts_definitely_exit_loop(a, None) || stmts_definitely_diverge(a);
+                let mut a_env = env.clone();
+                a_env.record_cond(c);
+                narrow_nonneg_smi_in_block(a, &mut a_env, in_loop);
+                collect_written_idents_stmts_with(a, &mut w, WriteScanMode::NON_DIVERGING);
+                if let Some(eb) = b {
+                    let b_exits =
+                        stmts_definitely_exit_loop(eb, None) || stmts_definitely_diverge(eb);
+                    let mut b_env = env.clone();
+                    narrow_nonneg_smi_in_block(eb, &mut b_env, in_loop);
+                    collect_written_idents_stmts_with(eb, &mut w, WriteScanMode::NON_DIVERGING);
+                    if a_exits && !b_exits {
+                        *env = b_env;
+                        continue;
+                    }
+                    if b_exits && !a_exits {
+                        *env = a_env;
+                        continue;
+                    }
+                    env.invalidate_all(&w);
+                    for v in &w {
+                        if a_env.nonneg_u32.contains(v) && b_env.nonneg_u32.contains(v) {
+                            env.nonneg_u32.insert(v.clone());
+                        }
+                        if a_env.nonneg_smi.contains(v) && b_env.nonneg_smi.contains(v) {
+                            env.nonneg_smi.insert(v.clone());
+                        }
+                        if let (Some(&ua), Some(&ub)) = (a_env.upper.get(v), b_env.upper.get(v)) {
+                            env.set_upper(v.clone(), ua.max(ub));
+                        }
+                        if let (Some(&ca), Some(&cb)) =
+                            (a_env.exact_consts.get(v), b_env.exact_consts.get(v))
+                        {
+                            if ca == cb {
+                                env.exact_consts.insert(v.clone(), ca);
+                            }
+                        }
+                    }
+                } else {
+                    env.invalidate_all(&w);
+                }
+                for (v, min_u, lo_id, hi_id) in min_facts {
+                    if let Some(u) = min_u {
+                        env.set_upper(v.clone(), u);
+                    } else {
+                        env.nonneg_smi.insert(v.clone());
+                        env.nonneg_u32.insert(v.clone());
+                    }
+                    if let Some(li) = lo_id {
+                        env.record_le(v.clone(), li);
+                    }
+                    if let Some(hi) = hi_id {
+                        env.record_le(v.clone(), hi);
+                    }
+                }
+            }
+            Stmt::Block(b) => narrow_nonneg_smi_in_block(b, env, in_loop),
+            Stmt::Labeled(_, inner) => {
+                narrow_nonneg_smi_in_block(std::slice::from_mut(inner.as_mut()), env, in_loop);
+            }
+            Stmt::Switch(d, cases) => {
+                if in_loop {
+                    env.rewrite_expr(d);
+                }
+                let mut w = HashSet::new();
+                collect_written_idents_expr(d, &mut w);
+                env.invalidate_all(&w);
+                for c in cases {
+                    let mut ce = env.clone();
+                    narrow_nonneg_smi_in_block(&mut c.body, &mut ce, in_loop);
+                    collect_written_idents_stmts_with(
+                        &c.body,
+                        &mut w,
+                        WriteScanMode::NON_DIVERGING,
+                    );
+                }
+                env.invalidate_all(&w);
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                let mut w = HashSet::new();
+                let mut be = env.clone();
+                narrow_nonneg_smi_in_block(body, &mut be, in_loop);
+                collect_written_idents_stmts_with(body, &mut w, WriteScanMode::ALL);
+                env.invalidate_all(&w);
+                let mut he = env.clone();
+                narrow_nonneg_smi_in_block(handler, &mut he, in_loop);
+                collect_written_idents_stmts_with(handler, &mut w, WriteScanMode::ALL);
+                env.invalidate_all(&w);
+            }
+            other => {
+                let mut w = HashSet::new();
+                collect_written_idents_stmts_with(
+                    std::slice::from_ref(other),
+                    &mut w,
+                    WriteScanMode::NON_DIVERGING,
+                );
+                env.invalidate_all(&w);
+            }
+        }
+    }
+}
+
+fn narrow_proven_nonneg_smi_in_loops(stmts: &mut [Stmt]) {
+    let mut env = NonnegSmiEnv::default();
+    narrow_nonneg_smi_in_block(stmts, &mut env, false);
 }
 
 // =================================================================================================
@@ -4634,6 +7098,826 @@ fn collect_all_idents_and_shadowing(
         shadowed_u8_array,
     }
     .visit_stmts(stmts);
+}
+
+/// Matches a reverse countdown byte-to-String push loop:
+/// `for (;;) { [flag = 0 < end;] if (0 < end) { [start = end;] tmp = end - 1 >>> 0; end = tmp; [idx = end;] [if (!(idx < B)) throw ...;] ch = arr[[off +] idx]; out.s += ch < 128 ? String.fromCharCode(ch) : __rt.bstr_char(ch); } else { exit...; break; } }`
+/// (or `while (0 < end) { ... }`) and rewrites it with a 16-wide + 4-wide guarded
+/// `String.fromCharCode(...)` fast path for ASCII runs, falling back to the scalar loop on any
+/// non-ASCII byte (`>= 128`) or out-of-bounds initial `end`.
+struct AsciiRevPushLoop {
+    end_var: String,
+    arr_var: String,
+    off_var: Option<String>,
+    out_var: String,
+    bound: Option<Expr>,
+    exit_stmts: Vec<Stmt>,
+    dead_tmps: Vec<String>,
+}
+
+fn match_zero_lt_ident(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Binary(BinOp::Lt, l, r) if is_zero_num(l) => match r.as_ref() {
+            Expr::Ident(id) => Some(id.clone()),
+            _ => None,
+        },
+        Expr::Binary(BinOp::Gt, l, r) if is_zero_num(r) => match l.as_ref() {
+            Expr::Ident(id) => Some(id.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn match_sub_one_expr(expr: &Expr) -> Option<String> {
+    let inner = match expr {
+        Expr::Binary(BinOp::UShr | BinOp::BitOr, l, r) if is_zero_num(r) => l.as_ref(),
+        other => other,
+    };
+    match inner {
+        Expr::Binary(BinOp::Sub, l, r) if exact_u32(r) == Some(1) => match l.as_ref() {
+            Expr::Ident(id) => Some(id.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn match_bounds_guard_lt(stmt: &Stmt, idx_var: &str) -> Option<Expr> {
+    let Stmt::If(cond, then_b, None) = stmt else {
+        return None;
+    };
+    if !stmts_definitely_diverge(then_b) {
+        return None;
+    }
+    let Expr::Unary(UnOp::Not, inner) = cond else {
+        return None;
+    };
+    let Expr::Binary(BinOp::Lt, l, r) = inner.as_ref() else {
+        return None;
+    };
+    if !matches!(l.as_ref(), Expr::Ident(id) if id == idx_var) {
+        return None;
+    }
+    if matches!(r.as_ref(), Expr::Ident(_)) || exact_u32(r).is_some_and(|c| c <= 0x7fff_ffff) {
+        Some(r.as_ref().clone())
+    } else {
+        None
+    }
+}
+
+fn match_arr_byte_load(stmt: &Stmt, idx_var: &str) -> Option<(String, String, Option<String>)> {
+    let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = stmt else {
+        return None;
+    };
+    let Expr::Ident(ch_var) = lhs.as_ref() else {
+        return None;
+    };
+    let Expr::Index(arr, idx_expr) = rhs.as_ref() else {
+        return None;
+    };
+    let Expr::Ident(arr_var) = arr.as_ref() else {
+        return None;
+    };
+    let off_var = match idx_expr.as_ref() {
+        Expr::Ident(id) if id == idx_var => None,
+        Expr::Binary(BinOp::Add, l, r) => match (l.as_ref(), r.as_ref()) {
+            (Expr::Ident(o), Expr::Ident(i)) if i == idx_var => Some(o.clone()),
+            (Expr::Ident(i), Expr::Ident(o)) if i == idx_var => Some(o.clone()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((ch_var.clone(), arr_var.clone(), off_var))
+}
+
+fn match_string_push_char_stmt(stmt: &Stmt, ch_var: &str) -> Option<String> {
+    // Matches `out.s += ch < 128 ? String.fromCharCode(ch) : __rt.bstr_char(ch);`
+    let Stmt::ExprStmt(Expr::CompoundAssign(CompoundOp::Add, lhs, rhs)) = stmt else {
+        return None;
+    };
+    let out_var = ident_member(lhs, "s")?;
+    let Expr::Cond(cond, then_e, else_e) = rhs.as_ref() else {
+        return None;
+    };
+    let is_ascii_cond = match cond.as_ref() {
+        Expr::Binary(BinOp::Lt, l, r) => {
+            matches!(l.as_ref(), Expr::Ident(id) if id == ch_var) && exact_u32(r) == Some(128)
+        }
+        Expr::Binary(BinOp::Le, l, r) => {
+            matches!(l.as_ref(), Expr::Ident(id) if id == ch_var) && exact_u32(r) == Some(127)
+        }
+        _ => false,
+    };
+    if !is_ascii_cond {
+        return None;
+    }
+    let Expr::Call(then_callee, then_args) = then_e.as_ref() else {
+        return None;
+    };
+    if ident_member(then_callee, "fromCharCode") != Some("String")
+        || then_args.len() != 1
+        || !matches!(&then_args[0], Expr::Ident(id) if id == ch_var)
+    {
+        return None;
+    }
+    let (rt_name, else_args) = rt_call(else_e)?;
+    if rt_name != "bstr_char"
+        || else_args.len() != 1
+        || !matches!(&else_args[0], Expr::Ident(id) if id == ch_var)
+    {
+        return None;
+    }
+    Some(out_var.to_owned())
+}
+
+fn is_tmp_dead_outside_loop(
+    stmt: &Stmt,
+    tmp: &str,
+    sibling: Option<&[Stmt]>,
+    usage: &HashMap<String, LocalRwUsage>,
+) -> bool {
+    let Some(u) = usage.get(tmp) else {
+        return false;
+    };
+    if u.in_closure || u.shadowed {
+        return false;
+    }
+    let self_reads = count_ident_reads_stmts(std::slice::from_ref(stmt), tmp);
+    if self_reads == u.reads {
+        return true;
+    }
+    if let Some(sib) = sibling {
+        let sib_reads = count_ident_reads_stmts(sib, tmp);
+        if self_reads + sib_reads == u.reads
+            && super::guards::is_assigned_before_read_in_stmts(sib, tmp, false)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_ascii_rev_push_loop(
+    stmt: &Stmt,
+    sibling: Option<&[Stmt]>,
+    usage: &HashMap<String, LocalRwUsage>,
+) -> Option<AsciiRevPushLoop> {
+    let (end_var, then_b, exit_stmts, mut dead_tmps) = match stmt {
+        Stmt::While(cond, body) => {
+            let end_var = match_zero_lt_ident(cond)?;
+            (end_var, body.as_slice(), Vec::new(), Vec::new())
+        }
+        Stmt::LoopForever(None, body) => match body.as_slice() {
+            [Stmt::ExprStmt(Expr::Assign(flhs, frhs)), Stmt::If(Expr::Ident(flag_id), then_b, Some(else_b))] =>
+            {
+                let Expr::Ident(lhs_id) = flhs.as_ref() else {
+                    return None;
+                };
+                if lhs_id != flag_id {
+                    return None;
+                }
+                let end_var = match_zero_lt_ident(frhs)?;
+                let Some(Stmt::Break(None)) = else_b.last() else {
+                    return None;
+                };
+                let exit = else_b[..else_b.len() - 1].to_vec();
+                if stmts_have_control_flow(&exit) {
+                    return None;
+                }
+                (end_var, then_b.as_slice(), exit, vec![flag_id.clone()])
+            }
+            [Stmt::If(cond, then_b, Some(else_b))] => {
+                let end_var = match_zero_lt_ident(cond)?;
+                let Some(Stmt::Break(None)) = else_b.last() else {
+                    return None;
+                };
+                let exit = else_b[..else_b.len() - 1].to_vec();
+                if stmts_have_control_flow(&exit) {
+                    return None;
+                }
+                (end_var, then_b.as_slice(), exit, Vec::new())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    // Walk `then_b` matching:
+    //   [start = end;]
+    //   dec_tmp = (end|start) - 1 [>>> 0 | | 0];
+    //   [end = dec_tmp;]
+    //   [idx = end|dec_tmp;]
+    //   [if (!(idx < B)) throw ...;]
+    //   ch = arr[[off +] idx];
+    //   out.s += ch < 128 ? String.fromCharCode(ch) : __rt.bstr_char(ch);
+    let mut pos = 0usize;
+    let mut alias_of_end = end_var.clone();
+    if let Some(Stmt::ExprStmt(Expr::Assign(lhs, rhs))) = then_b.get(pos) {
+        if let (Expr::Ident(dst), Expr::Ident(src)) = (lhs.as_ref(), rhs.as_ref()) {
+            if src == &end_var && dst != &end_var {
+                alias_of_end = dst.clone();
+                dead_tmps.push(dst.clone());
+                pos += 1;
+            }
+        }
+    }
+    let Some(Stmt::ExprStmt(Expr::Assign(dlhs, drhs))) = then_b.get(pos) else {
+        return None;
+    };
+    let Expr::Ident(dec_dst) = dlhs.as_ref() else {
+        return None;
+    };
+    let dec_src = match_sub_one_expr(drhs)?;
+    if dec_src != end_var && dec_src != alias_of_end {
+        return None;
+    }
+    pos += 1;
+    let mut dec_val_var = dec_dst.clone();
+    if dec_dst != &end_var {
+        dead_tmps.push(dec_dst.clone());
+        let Some(Stmt::ExprStmt(Expr::Assign(elhs, erhs))) = then_b.get(pos) else {
+            return None;
+        };
+        if !matches!(elhs.as_ref(), Expr::Ident(id) if id == &end_var)
+            || !matches!(erhs.as_ref(), Expr::Ident(id) if id == dec_dst)
+        {
+            return None;
+        }
+        dec_val_var = end_var.clone();
+        pos += 1;
+    }
+    let mut idx_var = dec_val_var.clone();
+    if let Some(Stmt::ExprStmt(Expr::Assign(ilhs, irhs))) = then_b.get(pos) {
+        if let (Expr::Ident(dst), Expr::Ident(src)) = (ilhs.as_ref(), irhs.as_ref()) {
+            if (src == &end_var || src == &dec_val_var) && dst != &end_var {
+                idx_var = dst.clone();
+                dead_tmps.push(dst.clone());
+                pos += 1;
+            }
+        }
+    }
+    let mut bound = None;
+    if let Some(s) = then_b.get(pos) {
+        if let Some(b) = match_bounds_guard_lt(s, &idx_var) {
+            bound = Some(b);
+            pos += 1;
+        }
+    }
+    let (ch_var, arr_var, off_var) = match_arr_byte_load(then_b.get(pos)?, &idx_var)?;
+    pos += 1;
+    let out_var = match_string_push_char_stmt(then_b.get(pos)?, &ch_var)?;
+    pos += 1;
+    if pos != then_b.len() {
+        return None;
+    }
+    if ch_var != end_var {
+        dead_tmps.push(ch_var.clone());
+    }
+
+    // Disjointness & no-escape checks.
+    if arr_var == end_var
+        || out_var == end_var
+        || arr_var == out_var
+        || arr_var == ch_var
+        || out_var == ch_var
+        || off_var
+            .as_deref()
+            .is_some_and(|o| o == end_var || o == ch_var || o == out_var || o == arr_var)
+    {
+        return None;
+    }
+    if let Some(ref b) = bound {
+        if expr_reads_ident(b, &end_var) || expr_reads_ident(b, &ch_var) {
+            return None;
+        }
+    }
+    for tmp in &dead_tmps {
+        if tmp == &arr_var || tmp == &out_var || off_var.as_deref() == Some(tmp.as_str()) {
+            return None;
+        }
+        if !is_tmp_dead_outside_loop(stmt, tmp, sibling, usage) {
+            return None;
+        }
+    }
+
+    Some(AsciiRevPushLoop {
+        end_var,
+        arr_var,
+        off_var,
+        out_var,
+        bound,
+        exit_stmts,
+        dead_tmps,
+    })
+}
+
+fn build_ascii_rev_batch_while(
+    info: &AsciiRevPushLoop,
+    width: usize,
+    fresh: &mut impl FnMut(&str) -> String,
+) -> Stmt {
+    let cond = jsast::binary(BinOp::Ge, jsast::id(&info.end_var), jsast::num(width as f64));
+    let mut body = Vec::with_capacity(width + 2);
+    let mut vars = Vec::with_capacity(width);
+    for k in 1..=width {
+        let cname = fresh("$ac");
+        let pos_expr = jsast::binary(BinOp::Sub, jsast::id(&info.end_var), jsast::num(k as f64));
+        let idx_expr = match &info.off_var {
+            Some(off) => jsast::binary(BinOp::Add, jsast::id(off), pos_expr),
+            None => pos_expr,
+        };
+        body.push(Stmt::Const(
+            cname.clone(),
+            jsast::index(jsast::id(&info.arr_var), idx_expr),
+        ));
+        vars.push(cname);
+    }
+    let mut or_all = jsast::id(&vars[0]);
+    for v in &vars[1..] {
+        or_all = jsast::binary(BinOp::BitOr, or_all, jsast::id(v));
+    }
+    // `((c0 | ... | c{w-1}) & -128) === 0` verifies every loaded integer is in `0..=127` in pure i32.
+    let ascii_ok = jsast::binary(
+        BinOp::StrictEq,
+        jsast::binary(BinOp::BitAnd, or_all, jsast::num(-128.0)),
+        jsast::num(0.0),
+    );
+    let call = jsast::method_call(
+        jsast::id("String"),
+        "fromCharCode",
+        vars.iter().map(jsast::id).collect(),
+    );
+    let append = Stmt::ExprStmt(Expr::CompoundAssign(
+        CompoundOp::Add,
+        Box::new(jsast::member(jsast::id(&info.out_var), "s")),
+        Box::new(call),
+    ));
+    let step = jsast::assign_stmt(
+        jsast::id(&info.end_var),
+        jsast::i32_wrap(jsast::binary(
+            BinOp::Sub,
+            jsast::id(&info.end_var),
+            jsast::num(width as f64),
+        )),
+    );
+    body.push(Stmt::If(
+        ascii_ok,
+        vec![append, step],
+        Some(vec![Stmt::Break(None)]),
+    ));
+    Stmt::While(cond, body)
+}
+
+struct AsciiFwdPushLoop {
+    iv_var: String,
+    end_var: String,
+    arr_var: String,
+    off_var: Option<String>,
+    out_var: String,
+    add_const: Option<u32>,
+    exit_stmts: Vec<Stmt>,
+}
+
+fn match_arr_byte_load_opt_add(
+    stmt: &Stmt,
+    idx_var: &str,
+) -> Option<(String, String, Option<String>, Option<u32>)> {
+    let Stmt::ExprStmt(Expr::Assign(lhs, rhs)) = stmt else {
+        return None;
+    };
+    let Expr::Ident(ch_var) = lhs.as_ref() else {
+        return None;
+    };
+    let (idx_target, add_const) = match rhs.as_ref() {
+        Expr::Index(..) => (rhs.as_ref(), None),
+        Expr::Binary(BinOp::BitAnd, l, r) if exact_u32(r) == Some(255) => match l.as_ref() {
+            Expr::Binary(BinOp::Add, al, ar) => {
+                if let Some(c) = exact_u32(al) {
+                    (ar.as_ref(), Some(c))
+                } else {
+                    let c = exact_u32(ar)?;
+                    (al.as_ref(), Some(c))
+                }
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Expr::Index(arr, idx_expr) = idx_target else {
+        return None;
+    };
+    let Expr::Ident(arr_var) = arr.as_ref() else {
+        return None;
+    };
+    let off_var = match idx_expr.as_ref() {
+        Expr::Ident(id) if id == idx_var => None,
+        Expr::Binary(BinOp::Add, l, r) => match (l.as_ref(), r.as_ref()) {
+            (Expr::Ident(o), Expr::Ident(i)) if i == idx_var => Some(o.clone()),
+            (Expr::Ident(i), Expr::Ident(o)) if i == idx_var => Some(o.clone()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((ch_var.clone(), arr_var.clone(), off_var, add_const))
+}
+
+fn parse_ascii_fwd_push_loop(
+    stmt: &Stmt,
+    sibling: Option<&[Stmt]>,
+    usage: &HashMap<String, LocalRwUsage>,
+) -> Option<AsciiFwdPushLoop> {
+    let (iv_var, end_var, body_stmts, exit_stmts) = match stmt {
+        Stmt::While(Expr::Binary(BinOp::Lt, l, r), body) => {
+            let (Expr::Ident(iv), Expr::Ident(end)) = (l.as_ref(), r.as_ref()) else {
+                return None;
+            };
+            (iv.clone(), end.clone(), body.as_slice(), Vec::new())
+        }
+        Stmt::LoopForever(None, body) => match body.as_slice() {
+            [Stmt::If(Expr::Binary(BinOp::StrictEq, l, r), exit_b, Some(else_b))]
+                if exit_b.last().is_some_and(|s| matches!(s, Stmt::Break(None))) =>
+            {
+                let (Expr::Ident(iv), Expr::Ident(end)) = (l.as_ref(), r.as_ref()) else {
+                    return None;
+                };
+                let exit = exit_b[..exit_b.len() - 1].to_vec();
+                if exit.iter().any(|s| {
+                    matches!(
+                        s,
+                        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) | Stmt::Throw(_)
+                    )
+                }) {
+                    return None;
+                }
+                (iv.clone(), end.clone(), else_b.as_slice(), exit)
+            }
+            [Stmt::If(Expr::Binary(BinOp::Lt, l, r), then_b, Some(exit_b))]
+                if exit_b.last().is_some_and(|s| matches!(s, Stmt::Break(None))) =>
+            {
+                let (Expr::Ident(iv), Expr::Ident(end)) = (l.as_ref(), r.as_ref()) else {
+                    return None;
+                };
+                let exit = exit_b[..exit_b.len() - 1].to_vec();
+                if exit.iter().any(|s| {
+                    matches!(
+                        s,
+                        Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_) | Stmt::Throw(_)
+                    )
+                }) {
+                    return None;
+                }
+                (iv.clone(), end.clone(), then_b.as_slice(), exit)
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    if body_stmts.len() != 3 {
+        return None;
+    }
+    let (ch_var, arr_var, off_var, add_const) =
+        match_arr_byte_load_opt_add(&body_stmts[0], &iv_var)?;
+    let out_var = match_string_push_char_stmt(&body_stmts[1], &ch_var)?;
+    let Stmt::ExprStmt(Expr::Assign(slhs, srhs)) = &body_stmts[2] else {
+        return None;
+    };
+    if !matches!(slhs.as_ref(), Expr::Ident(id) if id == &iv_var) {
+        return None;
+    }
+    if !is_iv_plus_one(srhs, &iv_var) {
+        return None;
+    }
+
+    if iv_var == end_var
+        || arr_var == iv_var
+        || arr_var == end_var
+        || out_var == iv_var
+        || out_var == end_var
+        || arr_var == out_var
+        || arr_var == ch_var
+        || out_var == ch_var
+        || ch_var == iv_var
+        || ch_var == end_var
+        || off_var.as_deref().is_some_and(|o| {
+            o == iv_var || o == end_var || o == ch_var || o == out_var || o == arr_var
+        })
+    {
+        return None;
+    }
+    if !is_tmp_dead_outside_loop(stmt, &ch_var, sibling, usage) {
+        return None;
+    }
+
+    Some(AsciiFwdPushLoop {
+        iv_var,
+        end_var,
+        arr_var,
+        off_var,
+        out_var,
+        add_const,
+        exit_stmts,
+    })
+}
+
+fn build_ascii_fwd_batch_while(
+    info: &AsciiFwdPushLoop,
+    width: usize,
+    fresh: &mut impl FnMut(&str) -> String,
+) -> Stmt {
+    let cond = jsast::binary(
+        BinOp::Le,
+        jsast::binary(BinOp::Add, jsast::id(&info.iv_var), jsast::num(width as f64)),
+        jsast::id(&info.end_var),
+    );
+    let mut body = Vec::with_capacity(width + 2);
+    let mut vars = Vec::with_capacity(width);
+    for k in 0..width {
+        let cname = fresh("$ac");
+        let pos_expr = if k == 0 {
+            jsast::id(&info.iv_var)
+        } else {
+            jsast::binary(BinOp::Add, jsast::id(&info.iv_var), jsast::num(k as f64))
+        };
+        let idx_expr = match &info.off_var {
+            Some(off) => jsast::binary(BinOp::Add, jsast::id(off), pos_expr),
+            None => pos_expr,
+        };
+        let load = jsast::index(jsast::id(&info.arr_var), idx_expr);
+        let val = match info.add_const {
+            Some(c) => jsast::binary(
+                BinOp::BitAnd,
+                jsast::binary(BinOp::Add, jsast::num(f64::from(c)), load),
+                jsast::num(255.0),
+            ),
+            None => load,
+        };
+        body.push(Stmt::Const(cname.clone(), val));
+        vars.push(cname);
+    }
+    let mut or_all = jsast::id(&vars[0]);
+    for v in &vars[1..] {
+        or_all = jsast::binary(BinOp::BitOr, or_all, jsast::id(v));
+    }
+    let ascii_ok = jsast::binary(
+        BinOp::StrictEq,
+        jsast::binary(BinOp::BitAnd, or_all, jsast::num(-128.0)),
+        jsast::num(0.0),
+    );
+    let call = jsast::method_call(
+        jsast::id("String"),
+        "fromCharCode",
+        vars.iter().map(jsast::id).collect(),
+    );
+    let append = Stmt::ExprStmt(Expr::CompoundAssign(
+        CompoundOp::Add,
+        Box::new(jsast::member(jsast::id(&info.out_var), "s")),
+        Box::new(call),
+    ));
+    let step = jsast::assign_stmt(
+        jsast::id(&info.iv_var),
+        jsast::i32_wrap(jsast::binary(
+            BinOp::Add,
+            jsast::id(&info.iv_var),
+            jsast::num(width as f64),
+        )),
+    );
+    body.push(Stmt::If(
+        ascii_ok,
+        vec![append, step],
+        Some(vec![Stmt::Break(None)]),
+    ));
+    Stmt::While(cond, body)
+}
+
+fn batch_ascii_string_push_in_block(
+    stmts: &mut [Stmt],
+    sibling: Option<&[Stmt]>,
+    usage: &HashMap<String, LocalRwUsage>,
+    fresh: &mut impl FnMut(&str) -> String,
+) {
+    for stmt in stmts.iter_mut() {
+        if let Some(info) = parse_ascii_fwd_push_loop(stmt, sibling, usage) {
+            let orig_loop = stmt.clone();
+            let ch_v = fresh("$ac");
+            let idx_expr = match &info.off_var {
+                Some(off) => jsast::binary(BinOp::Add, jsast::id(off), jsast::id(&info.iv_var)),
+                None => jsast::id(&info.iv_var),
+            };
+            let load = jsast::index(jsast::id(&info.arr_var), idx_expr);
+            let ch_init = match info.add_const {
+                Some(c) => jsast::binary(
+                    BinOp::BitAnd,
+                    jsast::binary(BinOp::Add, jsast::num(f64::from(c)), load),
+                    jsast::num(255.0),
+                ),
+                None => load,
+            };
+            let rem_loop = Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::id(&info.iv_var), jsast::id(&info.end_var)),
+                vec![
+                    Stmt::Const(ch_v.clone(), ch_init),
+                    Stmt::ExprStmt(Expr::CompoundAssign(
+                        CompoundOp::Add,
+                        Box::new(jsast::member(jsast::id(&info.out_var), "s")),
+                        Box::new(jsast::cond(
+                            jsast::binary(BinOp::Lt, jsast::id(&ch_v), jsast::num(128.0)),
+                            jsast::method_call(
+                                jsast::id("String"),
+                                "fromCharCode",
+                                vec![jsast::id(&ch_v)],
+                            ),
+                            jsast::method_call(
+                                jsast::id("__rt"),
+                                "bstr_char",
+                                vec![jsast::id(&ch_v)],
+                            ),
+                        )),
+                    )),
+                    jsast::assign_stmt(
+                        jsast::id(&info.iv_var),
+                        jsast::i32_wrap(jsast::binary(
+                            BinOp::Add,
+                            jsast::id(&info.iv_var),
+                            jsast::num(1.0),
+                        )),
+                    ),
+                ],
+            );
+            let mut fast_body = vec![
+                build_ascii_fwd_batch_while(&info, 16, fresh),
+                build_ascii_fwd_batch_while(&info, 4, fresh),
+                rem_loop,
+            ];
+            fast_body.extend(info.exit_stmts.clone());
+
+            let iv_nonneg = jsast::binary(BinOp::Le, jsast::num(0.0), jsast::id(&info.iv_var));
+            let iv_smi = jsast::binary(
+                BinOp::StrictEq,
+                jsast::i32_wrap(jsast::id(&info.iv_var)),
+                jsast::id(&info.iv_var),
+            );
+            let iv_le_end =
+                jsast::binary(BinOp::Le, jsast::id(&info.iv_var), jsast::id(&info.end_var));
+            let end_smi = jsast::binary(
+                BinOp::StrictEq,
+                jsast::i32_wrap(jsast::id(&info.end_var)),
+                jsast::id(&info.end_var),
+            );
+            let mut fast_guard = jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::And, iv_nonneg, iv_smi),
+                jsast::binary(BinOp::And, iv_le_end, end_smi),
+            );
+            if info.add_const.is_none() {
+                let end_pos = match &info.off_var {
+                    Some(off) => jsast::binary(BinOp::Add, jsast::id(off), jsast::id(&info.end_var)),
+                    None => jsast::id(&info.end_var),
+                };
+                let in_len = jsast::binary(
+                    BinOp::Le,
+                    end_pos,
+                    jsast::member(jsast::id(&info.arr_var), "length"),
+                );
+                fast_guard = jsast::binary(BinOp::And, fast_guard, in_len);
+            }
+            *stmt = Stmt::If(fast_guard, fast_body, Some(vec![orig_loop]));
+            continue;
+        }
+        if let Some(info) = parse_ascii_rev_push_loop(stmt, sibling, usage) {
+            let orig_loop = stmt.clone();
+            let ch_v = fresh("$ac");
+            let idx_expr = match &info.off_var {
+                Some(off) => jsast::binary(BinOp::Add, jsast::id(off), jsast::id(&info.end_var)),
+                None => jsast::id(&info.end_var),
+            };
+            let rem_loop = Stmt::While(
+                jsast::binary(BinOp::Lt, jsast::num(0.0), jsast::id(&info.end_var)),
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id(&info.end_var),
+                        jsast::i32_wrap(jsast::binary(
+                            BinOp::Sub,
+                            jsast::id(&info.end_var),
+                            jsast::num(1.0),
+                        )),
+                    ),
+                    Stmt::Const(ch_v.clone(), jsast::index(jsast::id(&info.arr_var), idx_expr)),
+                    Stmt::ExprStmt(Expr::CompoundAssign(
+                        CompoundOp::Add,
+                        Box::new(jsast::member(jsast::id(&info.out_var), "s")),
+                        Box::new(jsast::cond(
+                            jsast::binary(BinOp::Lt, jsast::id(&ch_v), jsast::num(128.0)),
+                            jsast::method_call(
+                                jsast::id("String"),
+                                "fromCharCode",
+                                vec![jsast::id(&ch_v)],
+                            ),
+                            jsast::method_call(
+                                jsast::id("__rt"),
+                                "bstr_char",
+                                vec![jsast::id(&ch_v)],
+                            ),
+                        )),
+                    )),
+                ],
+            );
+
+            let mut fast_body = vec![
+                build_ascii_rev_batch_while(&info, 16, fresh),
+                build_ascii_rev_batch_while(&info, 4, fresh),
+                rem_loop,
+            ];
+            fast_body.extend(info.exit_stmts.clone());
+
+            let end_is_smi = jsast::binary(
+                BinOp::StrictEq,
+                jsast::i32_wrap(jsast::id(&info.end_var)),
+                jsast::id(&info.end_var),
+            );
+            let fast_guard = match &info.bound {
+                Some(b) => {
+                    let le_b = jsast::binary(BinOp::Le, jsast::id(&info.end_var), b.clone());
+                    if exact_u32(b).is_some_and(|c| c <= 0x7fff_ffff) {
+                        jsast::binary(BinOp::And, end_is_smi, le_b)
+                    } else {
+                        let b_nonneg = jsast::binary(BinOp::Le, jsast::num(0.0), b.clone());
+                        let b_smi = jsast::binary(BinOp::StrictEq, jsast::i32_wrap(b.clone()), b.clone());
+                        jsast::binary(
+                            BinOp::And,
+                            jsast::binary(BinOp::And, end_is_smi, le_b),
+                            jsast::binary(BinOp::And, b_nonneg, b_smi),
+                        )
+                    }
+                }
+                None => end_is_smi,
+            };
+            let _ = &info.dead_tmps;
+            *stmt = Stmt::If(fast_guard, fast_body, Some(vec![orig_loop]));
+            continue;
+        }
+        match stmt {
+            Stmt::If(_, then_b, else_b) => {
+                let sib = else_b.as_deref();
+                batch_ascii_string_push_in_block(then_b, sib, usage, fresh);
+                if let Some(eb) = else_b {
+                    batch_ascii_string_push_in_block(eb, None, usage, fresh);
+                }
+            }
+            Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                batch_ascii_string_push_in_block(b, None, usage, fresh);
+            }
+            Stmt::Labeled(_, inner) => match inner.as_mut() {
+                Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                    batch_ascii_string_push_in_block(b, None, usage, fresh);
+                }
+                _ => {}
+            },
+            Stmt::Switch(_, cases) => {
+                for c in cases {
+                    batch_ascii_string_push_in_block(&mut c.body, None, usage, fresh);
+                }
+            }
+            Stmt::TryCatch { body, handler, .. } => {
+                batch_ascii_string_push_in_block(body, None, usage, fresh);
+                batch_ascii_string_push_in_block(handler, None, usage, fresh);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn batch_ascii_string_push_loops(stmts: &mut [Stmt]) {
+    let mut all_idents = HashSet::new();
+    let mut declared_locals = HashSet::new();
+    let mut shadowed_string = false;
+    let mut shadowed_u8_array = false;
+    collect_all_idents_and_shadowing(
+        stmts,
+        &mut all_idents,
+        &mut declared_locals,
+        &mut shadowed_string,
+        &mut shadowed_u8_array,
+    );
+    if shadowed_string || !all_idents.contains("String") {
+        return;
+    }
+    let rw = scan_local_rw_usage(stmts, Some(&declared_locals));
+    if rw.has_raw {
+        return;
+    }
+    let mut counter = 0usize;
+    let mut fresh = |prefix: &str| -> String {
+        loop {
+            let name = format!("{prefix}{counter}");
+            counter += 1;
+            if all_idents.insert(name.clone()) {
+                return name;
+            }
+        }
+    };
+    batch_ascii_string_push_in_block(stmts, None, &rw.usage, &mut fresh);
 }
 
 fn rewrite_memchr_loops(stmts: &mut [Stmt]) {

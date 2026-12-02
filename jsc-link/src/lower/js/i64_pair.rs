@@ -2196,8 +2196,14 @@ fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
                const m = ah >> 31;\n    \
                const sal = ((al ^ m) - m) | 0;\n    \
                const sah = ((ah ^ m) + ((sal === 0 ? 1 : 0) & m)) >>> 0;\n    \
-               const qh = (sah / bl) >>> 0;\n    \
-               const ql = (((sah - qh * bl) * 4294967296 + (sal >>> 0)) / bl) | 0;\n    \
+               const inv = 1 / bl;\n    \
+               let qh = (sah * inv) | 0;\n    \
+               let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
+               if (rh < 0) {{ qh = (qh - 1) | 0; rh = (rh + bl) | 0; }} else if (rh >= bl) {{ qh = (qh + 1) | 0; rh = (rh - bl) | 0; }}\n    \
+               const mid = rh * 4294967296 + (sal >>> 0);\n    \
+               let ql = (mid * inv) | 0;\n    \
+               const rl = (sal - Math.imul(ql, bl)) | 0;\n    \
+               if (rl < 0) ql = (ql - 1) | 0; else if (rl >= bl) ql = (ql + 1) | 0;\n    \
                const lo = ((ql ^ m) - m) | 0;\n    \
                {HELPER_HI} = ((qh ^ m) + ((lo === 0 ? 1 : 0) & m)) | 0;\n    \
                return lo;\n  \
@@ -2214,10 +2220,17 @@ fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
                const v = bl >>> 0;\n    \
                if (ah === 0) {{ {HELPER_HI} = 0; return ((al >>> 0) / v) | 0; }}\n    \
                if (v <= 2097152) {{\n      \
+                 const inv = 1 / v;\n      \
                  const uh = ah >>> 0;\n      \
-                 const qh = (uh / v) >>> 0;\n      \
-                 {HELPER_HI} = qh | 0;\n      \
-                 return (((uh - qh * v) * 4294967296 + (al >>> 0)) / v) | 0;\n    \
+                 let qh = (uh * inv) | 0;\n      \
+                 let rh = (uh - Math.imul(qh, v)) | 0;\n      \
+                 if (rh < 0) {{ qh = (qh - 1) | 0; rh = (rh + v) | 0; }} else if (rh >= v) {{ qh = (qh + 1) | 0; rh = (rh - v) | 0; }}\n      \
+                 const mid = rh * 4294967296 + (al >>> 0);\n      \
+                 let ql = (mid * inv) | 0;\n      \
+                 const rl = (al - Math.imul(ql, v)) | 0;\n      \
+                 if (rl < 0) ql = (ql - 1) | 0; else if (rl >= v) ql = (ql + 1) | 0;\n      \
+                 {HELPER_HI} = qh;\n      \
+                 return ql;\n    \
                }}\n  \
              }}\n  \
              return {HELPER_DIV}(al, ah, bl, bh, false, false);\n"
@@ -2227,9 +2240,14 @@ fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
                const m = ah >> 31;\n    \
                const sal = ((al ^ m) - m) | 0;\n    \
                const sah = ((ah ^ m) + ((sal === 0 ? 1 : 0) & m)) >>> 0;\n    \
-               const qh = (sah / bl) >>> 0;\n    \
-               const mid = (sah - qh * bl) * 4294967296 + (sal >>> 0);\n    \
-               const r = (mid - ((mid / bl) >>> 0) * bl) | 0;\n    \
+               const inv = 1 / bl;\n    \
+               let qh = (sah * inv) | 0;\n    \
+               let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
+               if (rh < 0) {{ rh = (rh + bl) | 0; }} else if (rh >= bl) {{ rh = (rh - bl) | 0; }}\n    \
+               const mid = rh * 4294967296 + (sal >>> 0);\n    \
+               const ql = (mid * inv) | 0;\n    \
+               let r = (sal - Math.imul(ql, bl)) | 0;\n    \
+               if (r < 0) r = (r + bl) | 0; else if (r >= bl) r = (r - bl) | 0;\n    \
                const lo = ((r ^ m) - m) | 0;\n    \
                {HELPER_HI} = lo >> 31;\n    \
                return lo;\n  \
@@ -2246,11 +2264,17 @@ fn div_specialized_helpers(name: &'static str) -> Option<LinkItem> {
                const v = bl >>> 0;\n    \
                if (ah === 0) {{ {HELPER_HI} = 0; return ((al >>> 0) % v) | 0; }}\n    \
                if (v <= 2097152) {{\n      \
+                 const inv = 1 / v;\n      \
                  const uh = ah >>> 0;\n      \
-                 const qh = (uh / v) >>> 0;\n      \
-                 const mid = (uh - qh * v) * 4294967296 + (al >>> 0);\n      \
+                 let qh = (uh * inv) | 0;\n      \
+                 let rh = (uh - Math.imul(qh, v)) | 0;\n      \
+                 if (rh < 0) rh = (rh + v) | 0; else if (rh >= v) rh = (rh - v) | 0;\n      \
+                 const mid = rh * 4294967296 + (al >>> 0);\n      \
+                 const ql = (mid * inv) | 0;\n      \
+                 let r = (al - Math.imul(ql, v)) | 0;\n      \
+                 if (r < 0) r = (r + v) | 0; else if (r >= v) r = (r - v) | 0;\n      \
                  {HELPER_HI} = 0;\n      \
-                 return (mid - ((mid / v) >>> 0) * v) | 0;\n    \
+                 return r;\n    \
                }}\n  \
              }}\n  \
              return {HELPER_DIV}(al, ah, bl, bh, false, true);\n"
@@ -2272,10 +2296,14 @@ fn divrem_specialized_helpers(name: &'static str) -> Option<LinkItem> {
                const m = ah >> 31;\n    \
                const sal = ((al ^ m) - m) | 0;\n    \
                const sah = ((ah ^ m) + ((sal === 0 ? 1 : 0) & m)) >>> 0;\n    \
-               const qh = (sah / bl) >>> 0;\n    \
-               const mid = (sah - qh * bl) * 4294967296 + (sal >>> 0);\n    \
-               const ql = (mid / bl) >>> 0;\n    \
-               const r = (mid - ql * bl) | 0;\n    \
+               const inv = 1 / bl;\n    \
+               let qh = (sah * inv) | 0;\n    \
+               let rh = (sah - Math.imul(qh, bl)) | 0;\n    \
+               if (rh < 0) {{ qh = (qh - 1) | 0; rh = (rh + bl) | 0; }} else if (rh >= bl) {{ qh = (qh + 1) | 0; rh = (rh - bl) | 0; }}\n    \
+               const mid = rh * 4294967296 + (sal >>> 0);\n    \
+               let ql = (mid * inv) | 0;\n    \
+               let r = (sal - Math.imul(ql, bl)) | 0;\n    \
+               if (r < 0) {{ ql = (ql - 1) | 0; r = (r + bl) | 0; }} else if (r >= bl) {{ ql = (ql + 1) | 0; r = (r - bl) | 0; }}\n    \
                const rlo = ((r ^ m) - m) | 0;\n    \
                const qlo = ((ql ^ m) - m) | 0;\n    \
                {HELPER_HI} = ((qh ^ m) + ((qlo === 0 ? 1 : 0) & m)) | 0;\n    \
@@ -2312,14 +2340,19 @@ fn divrem_specialized_helpers(name: &'static str) -> Option<LinkItem> {
                  return q | 0;\n    \
                }}\n    \
                if (v <= 2097152) {{\n      \
+                 const inv = 1 / v;\n      \
                  const uh = ah >>> 0;\n      \
-                 const qh = (uh / v) >>> 0;\n      \
-                 const mid = (uh - qh * v) * 4294967296 + (al >>> 0);\n      \
-                 const ql = (mid / v) >>> 0;\n      \
-                 {HELPER_HI} = qh | 0;\n      \
-                 {HELPER_RL} = (mid - ql * v) | 0;\n      \
+                 let qh = (uh * inv) | 0;\n      \
+                 let rh = (uh - Math.imul(qh, v)) | 0;\n      \
+                 if (rh < 0) {{ qh = (qh - 1) | 0; rh = (rh + v) | 0; }} else if (rh >= v) {{ qh = (qh + 1) | 0; rh = (rh - v) | 0; }}\n      \
+                 const mid = rh * 4294967296 + (al >>> 0);\n      \
+                 let ql = (mid * inv) | 0;\n      \
+                 let r = (al - Math.imul(ql, v)) | 0;\n      \
+                 if (r < 0) {{ ql = (ql - 1) | 0; r = (r + v) | 0; }} else if (r >= v) {{ ql = (ql + 1) | 0; r = (r - v) | 0; }}\n      \
+                 {HELPER_HI} = qh;\n      \
+                 {HELPER_RL} = r;\n      \
                  {HELPER_RH} = 0;\n      \
-                 return ql | 0;\n    \
+                 return ql;\n    \
                }}\n  \
              }}\n  \
              return {HELPER_DIVREM}(al, ah, bl, bh, false);\n"
@@ -2482,10 +2515,358 @@ fn match_helper_read_assign(stmt: &Stmt, helper_ident: &str) -> Option<String> {
     (src == helper_ident).then(|| dst.clone())
 }
 
+/// Returns `true` if `Math` is declared or written as a local binding inside `body` (as opposed
+/// to normal free property accesses like `Math.imul` / `Math.clz32`).
+fn math_is_locally_shadowed(body: &[Stmt]) -> bool {
+    struct Scan(bool);
+    impl Visit for Scan {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if self.0 {
+                return;
+            }
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) if n == "Math" => {
+                    self.0 = true;
+                    return;
+                }
+                Stmt::Lets(decls) if decls.iter().any(|(n, _)| n == "Math") => {
+                    self.0 = true;
+                    return;
+                }
+                Stmt::FunctionDecl { name, params, .. }
+                    if name == "Math" || params.iter().any(|p| p == "Math") =>
+                {
+                    self.0 = true;
+                    return;
+                }
+                Stmt::TryCatch { binding, .. } if binding == "Math" => {
+                    self.0 = true;
+                    return;
+                }
+                _ => {}
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.0 {
+                return;
+            }
+            match expr {
+                Expr::Arrow(params, _) if params.iter().any(|p| p == "Math") => {
+                    self.0 = true;
+                    return;
+                }
+                Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _)
+                    if matches!(lhs.as_ref(), Expr::Ident(id) if id == "Math") =>
+                {
+                    self.0 = true;
+                    return;
+                }
+                _ => {}
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan(false);
+    scan.visit_stmts(body);
+    scan.0
+}
+
+struct LoopDivHoist {
+    written_in_loop: HashSet<String>,
+    /// Maps `(bl_key, bh_key)` to the hoisted `const $dinvN = bh === 0 && bl > 0 && bl <= 2097152 ? 1 / bl : 0;` ident.
+    hoisted_invs: HashMap<(String, String), String>,
+    pre_loop_stmts: Vec<Stmt>,
+}
+
+fn collect_written_or_declared_idents(stmts: &[Stmt], out: &mut HashSet<String>) {
+    struct Scan<'a>(&'a mut HashSet<String>);
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            match stmt {
+                Stmt::Let(n, _) | Stmt::Const(n, _) => {
+                    self.0.insert(n.clone());
+                }
+                Stmt::Lets(decls) => {
+                    for (n, _) in decls {
+                        self.0.insert(n.clone());
+                    }
+                }
+                Stmt::FunctionDecl { name, .. } => {
+                    self.0.insert(name.clone());
+                }
+                Stmt::TryCatch { binding, .. } => {
+                    self.0.insert(binding.clone());
+                }
+                _ => {}
+            }
+            jsast::walk_stmt(self, stmt);
+        }
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
+                if let Expr::Ident(id) = lhs.as_ref() {
+                    self.0.insert(id.clone());
+                }
+            }
+            jsast::walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan(out);
+    scan.visit_stmts(stmts);
+}
+
+fn loop_inv_key(expr: &Expr, written: &HashSet<String>) -> Option<String> {
+    match expr {
+        Expr::Ident(id) if !written.contains(id) => Some(format!("id:{id}")),
+        _ => const_i32(expr).map(|c| format!("c:{c}")),
+    }
+}
+
+fn emit_imul(a: Expr, b: Expr) -> Expr {
+    jsast::method_call(jsast::id("Math"), "imul", vec![a, b])
+}
+
+/// Emits exact 1-fdiv small-divisor unsigned division/remainder steps given `inv_expr = 1 / bl`
+/// (proven bit-exact for all 64-bit `(al, ah)` and `1 <= bl <= 2^21`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "emits inline small-divisor unsigned div/rem/divrem fast path across all output slots"
+)]
+fn emit_small_unsigned_div_body(
+    kind: DivKind,
+    al: &Expr,
+    ah: &Expr,
+    bl: &Expr,
+    inv_expr: Expr,
+    qlo: &str,
+    qhi: Option<&str>,
+    rlo: Option<&str>,
+    rhi: Option<&str>,
+    fresh: &mut impl FnMut(&str) -> String,
+) -> Vec<Stmt> {
+    let mut st = Vec::with_capacity(14);
+    let uh_v = fresh("$uh");
+    let qh_v = fresh("$qh");
+    let rh_v = fresh("$rh");
+    let mid_v = fresh("$m");
+    let ql_v = fresh("$ql");
+    let rl_v = fresh("$rl");
+
+    st.push(Stmt::Const(uh_v.clone(), jsast::u32_wrap(ah.clone())));
+    st.push(Stmt::Let(
+        qh_v.clone(),
+        Some(jsast::i32_wrap(jsast::binary(
+            JsBinOp::Mul,
+            jsast::id(&uh_v),
+            inv_expr.clone(),
+        ))),
+    ));
+    st.push(Stmt::Let(
+        rh_v.clone(),
+        Some(jsast::i32_wrap(jsast::binary(
+            JsBinOp::Sub,
+            jsast::id(&uh_v),
+            emit_imul(jsast::id(&qh_v), bl.clone()),
+        ))),
+    ));
+    let need_qh = !matches!(kind, DivKind::Urem | DivKind::Srem);
+    let mut rh_neg = Vec::with_capacity(2);
+    if need_qh {
+        rh_neg.push(jsast::assign_stmt(
+            jsast::id(&qh_v),
+            jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&qh_v), jsast::num(1.0))),
+        ));
+    }
+    rh_neg.push(jsast::assign_stmt(
+        jsast::id(&rh_v),
+        jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&rh_v), bl.clone())),
+    ));
+    let mut rh_ge = Vec::with_capacity(2);
+    if need_qh {
+        rh_ge.push(jsast::assign_stmt(
+            jsast::id(&qh_v),
+            jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&qh_v), jsast::num(1.0))),
+        ));
+    }
+    rh_ge.push(jsast::assign_stmt(
+        jsast::id(&rh_v),
+        jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&rh_v), bl.clone())),
+    ));
+    st.push(Stmt::If(
+        jsast::binary(JsBinOp::Lt, jsast::id(&rh_v), jsast::num(0.0)),
+        rh_neg,
+        Some(vec![Stmt::If(
+            jsast::binary(JsBinOp::Ge, jsast::id(&rh_v), bl.clone()),
+            rh_ge,
+            None,
+        )]),
+    ));
+
+    st.push(Stmt::Const(
+        mid_v.clone(),
+        jsast::binary(
+            JsBinOp::Add,
+            jsast::binary(JsBinOp::Mul, jsast::id(&rh_v), jsast::num(4_294_967_296.0)),
+            jsast::u32_wrap(al.clone()),
+        ),
+    ));
+    let ql_init = jsast::i32_wrap(jsast::binary(JsBinOp::Mul, jsast::id(&mid_v), inv_expr));
+    if matches!(kind, DivKind::Urem) {
+        st.push(Stmt::Const(ql_v.clone(), ql_init));
+    } else {
+        st.push(Stmt::Let(ql_v.clone(), Some(ql_init)));
+    }
+    let rl_init = jsast::i32_wrap(jsast::binary(
+        JsBinOp::Sub,
+        al.clone(),
+        emit_imul(jsast::id(&ql_v), bl.clone()),
+    ));
+    if matches!(kind, DivKind::Udiv) {
+        st.push(Stmt::Const(rl_v.clone(), rl_init));
+    } else {
+        st.push(Stmt::Let(rl_v.clone(), Some(rl_init)));
+    }
+
+    let mut rl_neg = Vec::with_capacity(2);
+    let mut rl_ge = Vec::with_capacity(2);
+    if !matches!(kind, DivKind::Urem) {
+        rl_neg.push(jsast::assign_stmt(
+            jsast::id(&ql_v),
+            jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&ql_v), jsast::num(1.0))),
+        ));
+        rl_ge.push(jsast::assign_stmt(
+            jsast::id(&ql_v),
+            jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&ql_v), jsast::num(1.0))),
+        ));
+    }
+    if !matches!(kind, DivKind::Udiv) {
+        rl_neg.push(jsast::assign_stmt(
+            jsast::id(&rl_v),
+            jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&rl_v), bl.clone())),
+        ));
+        rl_ge.push(jsast::assign_stmt(
+            jsast::id(&rl_v),
+            jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&rl_v), bl.clone())),
+        ));
+    }
+    st.push(Stmt::If(
+        jsast::binary(JsBinOp::Lt, jsast::id(&rl_v), jsast::num(0.0)),
+        rl_neg,
+        Some(vec![Stmt::If(
+            jsast::binary(JsBinOp::Ge, jsast::id(&rl_v), bl.clone()),
+            rl_ge,
+            None,
+        )]),
+    ));
+
+    match kind {
+        DivKind::Udiv => {
+            st.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&ql_v)));
+            if let Some(qh_dst) = qhi {
+                st.push(jsast::assign_stmt(jsast::id(qh_dst), jsast::id(&qh_v)));
+            }
+        }
+        DivKind::Urem => {
+            st.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&rl_v)));
+            if let Some(qh_dst) = qhi {
+                st.push(jsast::assign_stmt(jsast::id(qh_dst), jsast::num(0.0)));
+            }
+        }
+        DivKind::Udivrem => {
+            st.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&ql_v)));
+            if let Some(qh_dst) = qhi {
+                st.push(jsast::assign_stmt(jsast::id(qh_dst), jsast::id(&qh_v)));
+            }
+            if let Some(rl_dst) = rlo {
+                st.push(jsast::assign_stmt(jsast::id(rl_dst), jsast::id(&rl_v)));
+            }
+            if let Some(rh_dst) = rhi {
+                st.push(jsast::assign_stmt(jsast::id(rh_dst), jsast::num(0.0)));
+            }
+        }
+        _ => unreachable!(),
+    }
+    st
+}
+
+/// Emits exact 1-fdiv small-divisor unsigned 32-bit `ah === 0` `Udivrem` using `inv_expr = 1 / bl`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "emits inline 32-bit unsigned fast path across quotient and remainder slots"
+)]
+fn emit_small_u32_divrem_body(
+    al: &Expr,
+    bl: &Expr,
+    inv_expr: Expr,
+    qlo: &str,
+    qhi: Option<&str>,
+    rlo: Option<&str>,
+    rhi: Option<&str>,
+    fresh: &mut impl FnMut(&str) -> String,
+) -> Vec<Stmt> {
+    let ql_v = fresh("$ql");
+    let rl_v = fresh("$rl");
+    let mut st = Vec::with_capacity(8);
+    st.push(Stmt::Let(
+        ql_v.clone(),
+        Some(jsast::i32_wrap(jsast::binary(
+            JsBinOp::Mul,
+            jsast::u32_wrap(al.clone()),
+            inv_expr,
+        ))),
+    ));
+    st.push(Stmt::Let(
+        rl_v.clone(),
+        Some(jsast::i32_wrap(jsast::binary(
+            JsBinOp::Sub,
+            al.clone(),
+            emit_imul(jsast::id(&ql_v), bl.clone()),
+        ))),
+    ));
+    st.push(Stmt::If(
+        jsast::binary(JsBinOp::Lt, jsast::id(&rl_v), jsast::num(0.0)),
+        vec![
+            jsast::assign_stmt(
+                jsast::id(&ql_v),
+                jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&ql_v), jsast::num(1.0))),
+            ),
+            jsast::assign_stmt(
+                jsast::id(&rl_v),
+                jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&rl_v), bl.clone())),
+            ),
+        ],
+        Some(vec![Stmt::If(
+            jsast::binary(JsBinOp::Ge, jsast::id(&rl_v), bl.clone()),
+            vec![
+                jsast::assign_stmt(
+                    jsast::id(&ql_v),
+                    jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&ql_v), jsast::num(1.0))),
+                ),
+                jsast::assign_stmt(
+                    jsast::id(&rl_v),
+                    jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&rl_v), bl.clone())),
+                ),
+            ],
+            None,
+        )]),
+    ));
+    st.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&ql_v)));
+    if let Some(qh_dst) = qhi {
+        st.push(jsast::assign_stmt(jsast::id(qh_dst), jsast::num(0.0)));
+    }
+    if let Some(rl_dst) = rlo {
+        st.push(jsast::assign_stmt(jsast::id(rl_dst), jsast::id(&rl_v)));
+    }
+    if let Some(rh_dst) = rhi {
+        st.push(jsast::assign_stmt(jsast::id(rh_dst), jsast::num(0.0)));
+    }
+    st
+}
+
 /// Wraps standalone `$__mires_i64_{udiv,urem,sdiv,srem}` and post-fusion
-/// `$__mires_i64_{udivrem,sdivrem}` calls with an inline 32-bit fast path when both operands fit
-/// in `u32` (`(ah | bh) === 0`) or signed `i32` (`ah === (al >> 31) && bh === (bl >> 31)`),
-/// eliminating the helper call and `$__mires_i64_{hi,rl,rh}` global spills on the hot path.
+/// `$__mires_i64_{udivrem,sdivrem}` calls with compact 32-bit fast paths everywhere and, inside
+/// loops, 1-fdiv small-divisor (`bh === 0 && 0 < bl <= 2^21`) fast paths (hoisting `1 / bl` before
+/// the loop when `(bl, bh)` are loop-invariant).
 ///
 /// Runs AFTER `post_opt::shape::fuse_i64_div_rem` so consecutive `div`+`rem` pairs fuse first.
 pub(super) fn specialize_i64_div_fast_paths(body: &mut Vec<Stmt>) {
@@ -2504,9 +2885,7 @@ pub(super) fn specialize_i64_div_fast_paths(body: &mut Vec<Stmt>) {
     {
         return;
     }
-    if all_idents.contains("Math") {
-        return;
-    }
+    let allow_math = !math_is_locally_shadowed(body);
     let mut tmp_counter = 0usize;
     let mut fresh = |prefix: &str| -> String {
         loop {
@@ -2521,10 +2900,19 @@ pub(super) fn specialize_i64_div_fast_paths(body: &mut Vec<Stmt>) {
             }
         }
     };
-    specialize_div_in_block(body, &mut fresh);
+    specialize_div_in_block(body, allow_math, None, &mut fresh);
 }
 
-fn specialize_div_in_block(block: &mut Vec<Stmt>, fresh: &mut impl FnMut(&str) -> String) {
+#[allow(
+    clippy::too_many_lines,
+    reason = "emits bit-exact inline small-divisor and 32-bit fast paths for all 6 i64 div/rem kinds"
+)]
+fn specialize_div_in_block(
+    block: &mut Vec<Stmt>,
+    allow_math: bool,
+    mut loop_ctx: Option<&mut LoopDivHoist>,
+    fresh: &mut impl FnMut(&str) -> String,
+) {
     let mut i = 0usize;
     while i < block.len() {
         if let Some((qlo, kind, [al, ah, bl, bh])) = match_div_helper_assign(&block[i]) {
@@ -2555,7 +2943,9 @@ fn specialize_div_in_block(block: &mut Vec<Stmt>, fresh: &mut impl FnMut(&str) -
 
             let slow_stmts = block[i..=end_idx].to_vec();
             let bl_nonzero = jsast::binary(JsBinOp::StrictNe, bl.clone(), jsast::num(0.0));
-            let fast_cond = match kind {
+
+            // 1. Compact 32-bit fast path (emitted both inside and outside loops).
+            let fast32_cond = match kind {
                 DivKind::Udiv | DivKind::Urem | DivKind::Udivrem => {
                     let hi_zero = jsast::binary(
                         JsBinOp::StrictEq,
@@ -2598,77 +2988,86 @@ fn specialize_div_in_block(block: &mut Vec<Stmt>, fresh: &mut impl FnMut(&str) -
             };
 
             let q_tmp = fresh("$q");
-            let mut fast_stmts = Vec::with_capacity(6);
+            let mut fast32_stmts = Vec::with_capacity(6);
             match kind {
                 DivKind::Udiv => {
                     let q_expr = jsast::i32_wrap(jsast::binary(
                         JsBinOp::Div,
-                        jsast::u32_wrap(al),
-                        jsast::u32_wrap(bl),
+                        jsast::u32_wrap(al.clone()),
+                        jsast::u32_wrap(bl.clone()),
                     ));
-                    fast_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
-                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(q_tmp)));
-                    if let Some(qh) = qhi {
-                        fast_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
+                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
+                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
+                    if let Some(ref qh) = qhi {
+                        fast32_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
                     }
                 }
                 DivKind::Urem => {
                     let r_expr = jsast::i32_wrap(jsast::binary(
                         JsBinOp::Rem,
-                        jsast::u32_wrap(al),
-                        jsast::u32_wrap(bl),
+                        jsast::u32_wrap(al.clone()),
+                        jsast::u32_wrap(bl.clone()),
                     ));
-                    fast_stmts.push(Stmt::Const(q_tmp.clone(), r_expr));
-                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(q_tmp)));
-                    if let Some(qh) = qhi {
-                        fast_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
+                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), r_expr));
+                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
+                    if let Some(ref qh) = qhi {
+                        fast32_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
                     }
                 }
                 DivKind::Sdiv => {
-                    let q_expr = jsast::i32_wrap(jsast::binary(JsBinOp::Div, al, bl));
-                    fast_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
-                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&q_tmp)));
-                    if let Some(qh) = qhi {
-                        fast_stmts.push(jsast::assign_stmt(
+                    let q_expr =
+                        jsast::i32_wrap(jsast::binary(JsBinOp::Div, al.clone(), bl.clone()));
+                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
+                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
+                    if let Some(ref qh) = qhi {
+                        fast32_stmts.push(jsast::assign_stmt(
                             jsast::id(qh),
                             jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
                         ));
                     }
                 }
                 DivKind::Srem => {
-                    let r_expr = jsast::i32_wrap(jsast::binary(JsBinOp::Rem, al, bl));
-                    fast_stmts.push(Stmt::Const(q_tmp.clone(), r_expr));
-                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&q_tmp)));
-                    if let Some(qh) = qhi {
-                        fast_stmts.push(jsast::assign_stmt(
+                    let r_expr =
+                        jsast::i32_wrap(jsast::binary(JsBinOp::Rem, al.clone(), bl.clone()));
+                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), r_expr));
+                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
+                    if let Some(ref qh) = qhi {
+                        fast32_stmts.push(jsast::assign_stmt(
                             jsast::id(qh),
                             jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
                         ));
                     }
                 }
                 DivKind::Udivrem => {
+                    let u_tmp = fresh("$u");
+                    let v_tmp = fresh("$v");
                     let r_tmp = fresh("$r");
-                    let q_expr = jsast::i32_wrap(jsast::binary(
+                    fast32_stmts.push(Stmt::Const(u_tmp.clone(), jsast::u32_wrap(al.clone())));
+                    fast32_stmts.push(Stmt::Const(v_tmp.clone(), jsast::u32_wrap(bl.clone())));
+                    let q_expr = jsast::u32_wrap(jsast::binary(
                         JsBinOp::Div,
-                        jsast::u32_wrap(al.clone()),
-                        jsast::u32_wrap(bl.clone()),
+                        jsast::id(&u_tmp),
+                        jsast::id(&v_tmp),
                     ));
                     let r_expr = jsast::i32_wrap(jsast::binary(
                         JsBinOp::Sub,
-                        al,
-                        jsast::imul(jsast::id(&q_tmp), bl),
+                        jsast::id(&u_tmp),
+                        jsast::binary(JsBinOp::Mul, jsast::id(&q_tmp), jsast::id(&v_tmp)),
                     ));
-                    fast_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
-                    fast_stmts.push(Stmt::Const(r_tmp.clone(), r_expr));
-                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&q_tmp)));
-                    if let Some(qh) = qhi {
-                        fast_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
+                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
+                    fast32_stmts.push(Stmt::Const(r_tmp.clone(), r_expr));
+                    fast32_stmts.push(jsast::assign_stmt(
+                        jsast::id(&qlo),
+                        jsast::i32_wrap(jsast::id(&q_tmp)),
+                    ));
+                    if let Some(ref qh) = qhi {
+                        fast32_stmts.push(jsast::assign_stmt(jsast::id(qh), jsast::num(0.0)));
                     }
-                    if let Some(rl) = rlo {
-                        fast_stmts.push(jsast::assign_stmt(jsast::id(rl), jsast::id(&r_tmp)));
+                    if let Some(ref rl) = rlo {
+                        fast32_stmts.push(jsast::assign_stmt(jsast::id(rl), jsast::id(&r_tmp)));
                     }
-                    if let Some(rh) = rhi {
-                        fast_stmts.push(jsast::assign_stmt(jsast::id(rh), jsast::num(0.0)));
+                    if let Some(ref rh) = rhi {
+                        fast32_stmts.push(jsast::assign_stmt(jsast::id(rh), jsast::num(0.0)));
                     }
                 }
                 DivKind::Sdivrem => {
@@ -2677,23 +3076,23 @@ fn specialize_div_in_block(block: &mut Vec<Stmt>, fresh: &mut impl FnMut(&str) -
                         jsast::i32_wrap(jsast::binary(JsBinOp::Div, al.clone(), bl.clone()));
                     let r_expr = jsast::i32_wrap(jsast::binary(
                         JsBinOp::Sub,
-                        al,
-                        jsast::imul(jsast::id(&q_tmp), bl),
+                        al.clone(),
+                        jsast::binary(JsBinOp::Mul, jsast::id(&q_tmp), bl.clone()),
                     ));
-                    fast_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
-                    fast_stmts.push(Stmt::Const(r_tmp.clone(), r_expr));
-                    fast_stmts.push(jsast::assign_stmt(jsast::id(qlo), jsast::id(&q_tmp)));
-                    if let Some(qh) = qhi {
-                        fast_stmts.push(jsast::assign_stmt(
+                    fast32_stmts.push(Stmt::Const(q_tmp.clone(), q_expr));
+                    fast32_stmts.push(Stmt::Const(r_tmp.clone(), r_expr));
+                    fast32_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&q_tmp)));
+                    if let Some(ref qh) = qhi {
+                        fast32_stmts.push(jsast::assign_stmt(
                             jsast::id(qh),
                             jsast::binary(JsBinOp::Shr, jsast::id(&q_tmp), jsast::num(31.0)),
                         ));
                     }
-                    if let Some(rl) = rlo {
-                        fast_stmts.push(jsast::assign_stmt(jsast::id(rl), jsast::id(&r_tmp)));
+                    if let Some(ref rl) = rlo {
+                        fast32_stmts.push(jsast::assign_stmt(jsast::id(rl), jsast::id(&r_tmp)));
                     }
-                    if let Some(rh) = rhi {
-                        fast_stmts.push(jsast::assign_stmt(
+                    if let Some(ref rh) = rhi {
+                        fast32_stmts.push(jsast::assign_stmt(
                             jsast::id(rh),
                             jsast::binary(JsBinOp::Shr, jsast::id(&r_tmp), jsast::num(31.0)),
                         ));
@@ -2701,40 +3100,550 @@ fn specialize_div_in_block(block: &mut Vec<Stmt>, fresh: &mut impl FnMut(&str) -
                 }
             }
 
-            let guarded = Stmt::If(fast_cond, fast_stmts, Some(slow_stmts));
+            let fallback_if = Stmt::If(fast32_cond, fast32_stmts, Some(slow_stmts));
+
+            // 2. Inside loops (when `Math` is unshadowed): wrap with the 1-fdiv small-divisor
+            //    fast path (`bh === 0 && 0 < bl <= 2^21`), hoisting `1 / bl` before the enclosing
+            //    loop when `(bl, bh)` are loop-invariant.
+            let guarded = if allow_math && loop_ctx.is_some() {
+                let small_div_cond_raw = jsast::binary(
+                    JsBinOp::And,
+                    jsast::binary(
+                        JsBinOp::And,
+                        jsast::binary(JsBinOp::StrictEq, bh.clone(), jsast::num(0.0)),
+                        jsast::binary(JsBinOp::Gt, bl.clone(), jsast::num(0.0)),
+                    ),
+                    jsast::binary(JsBinOp::Le, bl.clone(), jsast::num(2_097_152.0)),
+                );
+                let hoisted_inv: Option<String> = loop_ctx.as_deref_mut().and_then(|ctx| {
+                    let k_bl = loop_inv_key(&bl, &ctx.written_in_loop)?;
+                    let k_bh = loop_inv_key(&bh, &ctx.written_in_loop)?;
+                    let key = (k_bl, k_bh);
+                    if let Some(existing) = ctx.hoisted_invs.get(&key) {
+                        return Some(existing.clone());
+                    }
+                    let inv_name = fresh("$dinv");
+                    ctx.pre_loop_stmts.push(Stmt::Const(
+                        inv_name.clone(),
+                        jsast::cond(
+                            small_div_cond_raw.clone(),
+                            jsast::binary(JsBinOp::Div, jsast::num(1.0), bl.clone()),
+                            jsast::num(0.0),
+                        ),
+                    ));
+                    ctx.hoisted_invs.insert(key, inv_name.clone());
+                    Some(inv_name)
+                });
+
+                let (small_cond, pre_inv_stmt, inv_expr) = if let Some(ref inv_id) = hoisted_inv {
+                    (
+                        jsast::binary(JsBinOp::StrictNe, jsast::id(inv_id), jsast::num(0.0)),
+                        None,
+                        jsast::id(inv_id),
+                    )
+                } else {
+                    let inv_local = fresh("$inv");
+                    (
+                        small_div_cond_raw,
+                        Some(Stmt::Const(
+                            inv_local.clone(),
+                            jsast::binary(JsBinOp::Div, jsast::num(1.0), bl.clone()),
+                        )),
+                        jsast::id(&inv_local),
+                    )
+                };
+
+                let mut small_stmts: Vec<Stmt> = Vec::with_capacity(18);
+                match kind {
+                    DivKind::Udiv | DivKind::Urem => {
+                        if let Some(s) = pre_inv_stmt {
+                            small_stmts.push(s);
+                        }
+                        small_stmts.extend(emit_small_unsigned_div_body(
+                            kind,
+                            &al,
+                            &ah,
+                            &bl,
+                            inv_expr,
+                            &qlo,
+                            qhi.as_deref(),
+                            rlo.as_deref(),
+                            rhi.as_deref(),
+                            fresh,
+                        ));
+                    }
+                    DivKind::Udivrem => {
+                        let pow2_cond = jsast::binary(
+                            JsBinOp::StrictEq,
+                            jsast::binary(
+                                JsBinOp::BitAnd,
+                                bl.clone(),
+                                jsast::binary(JsBinOp::Sub, bl.clone(), jsast::num(1.0)),
+                            ),
+                            jsast::num(0.0),
+                        );
+                        let s_v = fresh("$s");
+                        let ql_v = fresh("$ql");
+                        let qh_v = fresh("$qh");
+                        let rl_v = fresh("$rl");
+                        let mut pow2_stmts = Vec::with_capacity(8);
+                        pow2_stmts.push(Stmt::Const(
+                            s_v.clone(),
+                            jsast::binary(
+                                JsBinOp::Sub,
+                                jsast::num(31.0),
+                                jsast::method_call(jsast::id("Math"), "clz32", vec![bl.clone()]),
+                            ),
+                        ));
+                        let shifted_lo = jsast::binary(
+                            JsBinOp::BitOr,
+                            jsast::binary(JsBinOp::UShr, al.clone(), jsast::id(&s_v)),
+                            jsast::binary(
+                                JsBinOp::Shl,
+                                ah.clone(),
+                                jsast::binary(JsBinOp::Sub, jsast::num(32.0), jsast::id(&s_v)),
+                            ),
+                        );
+                        pow2_stmts.push(Stmt::Const(
+                            ql_v.clone(),
+                            jsast::cond(
+                                jsast::binary(JsBinOp::StrictEq, jsast::id(&s_v), jsast::num(0.0)),
+                                jsast::i32_wrap(al.clone()),
+                                shifted_lo,
+                            ),
+                        ));
+                        pow2_stmts.push(Stmt::Const(
+                            qh_v.clone(),
+                            jsast::i32_wrap(jsast::binary(
+                                JsBinOp::UShr,
+                                ah.clone(),
+                                jsast::id(&s_v),
+                            )),
+                        ));
+                        pow2_stmts.push(Stmt::Const(
+                            rl_v.clone(),
+                            jsast::binary(
+                                JsBinOp::BitAnd,
+                                al.clone(),
+                                jsast::binary(JsBinOp::Sub, bl.clone(), jsast::num(1.0)),
+                            ),
+                        ));
+                        pow2_stmts.push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&ql_v)));
+                        if let Some(ref qh_dst) = qhi {
+                            pow2_stmts
+                                .push(jsast::assign_stmt(jsast::id(qh_dst), jsast::id(&qh_v)));
+                        }
+                        if let Some(ref rl_dst) = rlo {
+                            pow2_stmts
+                                .push(jsast::assign_stmt(jsast::id(rl_dst), jsast::id(&rl_v)));
+                        }
+                        if let Some(ref rh_dst) = rhi {
+                            pow2_stmts.push(jsast::assign_stmt(jsast::id(rh_dst), jsast::num(0.0)));
+                        }
+
+                        let mut non_pow2 = Vec::with_capacity(2);
+                        if let Some(s) = pre_inv_stmt {
+                            non_pow2.push(s);
+                        }
+                        let ah0_stmts = emit_small_u32_divrem_body(
+                            &al,
+                            &bl,
+                            inv_expr.clone(),
+                            &qlo,
+                            qhi.as_deref(),
+                            rlo.as_deref(),
+                            rhi.as_deref(),
+                            fresh,
+                        );
+                        let full64_stmts = emit_small_unsigned_div_body(
+                            DivKind::Udivrem,
+                            &al,
+                            &ah,
+                            &bl,
+                            inv_expr,
+                            &qlo,
+                            qhi.as_deref(),
+                            rlo.as_deref(),
+                            rhi.as_deref(),
+                            fresh,
+                        );
+                        non_pow2.push(Stmt::If(
+                            jsast::binary(JsBinOp::StrictEq, ah.clone(), jsast::num(0.0)),
+                            ah0_stmts,
+                            Some(full64_stmts),
+                        ));
+                        small_stmts.push(Stmt::If(pow2_cond, pow2_stmts, Some(non_pow2)));
+                    }
+                    DivKind::Sdiv | DivKind::Srem | DivKind::Sdivrem => {
+                        if let Some(s) = pre_inv_stmt {
+                            small_stmts.push(s);
+                        }
+                        let m_v = fresh("$sm");
+                        let sl_v = fresh("$sl");
+                        let sh_v = fresh("$sh");
+                        let qh_v = fresh("$qh");
+                        let rh_v = fresh("$rh");
+                        let mid_v = fresh("$m");
+                        let ql_v = fresh("$ql");
+                        let r_v = fresh("$r");
+                        small_stmts.push(Stmt::Const(
+                            m_v.clone(),
+                            jsast::binary(JsBinOp::Shr, ah.clone(), jsast::num(31.0)),
+                        ));
+                        small_stmts.push(Stmt::Const(
+                            sl_v.clone(),
+                            jsast::i32_wrap(jsast::binary(
+                                JsBinOp::Sub,
+                                jsast::binary(JsBinOp::BitXor, al.clone(), jsast::id(&m_v)),
+                                jsast::id(&m_v),
+                            )),
+                        ));
+                        let sl_carry = jsast::binary(
+                            JsBinOp::BitAnd,
+                            jsast::cond(
+                                jsast::binary(JsBinOp::StrictEq, jsast::id(&sl_v), jsast::num(0.0)),
+                                jsast::num(1.0),
+                                jsast::num(0.0),
+                            ),
+                            jsast::id(&m_v),
+                        );
+                        small_stmts.push(Stmt::Const(
+                            sh_v.clone(),
+                            jsast::u32_wrap(jsast::binary(
+                                JsBinOp::Add,
+                                jsast::binary(JsBinOp::BitXor, ah.clone(), jsast::id(&m_v)),
+                                sl_carry,
+                            )),
+                        ));
+                        small_stmts.push(Stmt::Let(
+                            qh_v.clone(),
+                            Some(jsast::i32_wrap(jsast::binary(
+                                JsBinOp::Mul,
+                                jsast::id(&sh_v),
+                                inv_expr.clone(),
+                            ))),
+                        ));
+                        small_stmts.push(Stmt::Let(
+                            rh_v.clone(),
+                            Some(jsast::i32_wrap(jsast::binary(
+                                JsBinOp::Sub,
+                                jsast::id(&sh_v),
+                                emit_imul(jsast::id(&qh_v), bl.clone()),
+                            ))),
+                        ));
+                        let need_qh = !matches!(kind, DivKind::Srem);
+                        let mut rh_neg = Vec::with_capacity(2);
+                        let mut rh_ge = Vec::with_capacity(2);
+                        if need_qh {
+                            rh_neg.push(jsast::assign_stmt(
+                                jsast::id(&qh_v),
+                                jsast::i32_wrap(jsast::binary(
+                                    JsBinOp::Sub,
+                                    jsast::id(&qh_v),
+                                    jsast::num(1.0),
+                                )),
+                            ));
+                            rh_ge.push(jsast::assign_stmt(
+                                jsast::id(&qh_v),
+                                jsast::i32_wrap(jsast::binary(
+                                    JsBinOp::Add,
+                                    jsast::id(&qh_v),
+                                    jsast::num(1.0),
+                                )),
+                            ));
+                        }
+                        rh_neg.push(jsast::assign_stmt(
+                            jsast::id(&rh_v),
+                            jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&rh_v), bl.clone())),
+                        ));
+                        rh_ge.push(jsast::assign_stmt(
+                            jsast::id(&rh_v),
+                            jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&rh_v), bl.clone())),
+                        ));
+                        small_stmts.push(Stmt::If(
+                            jsast::binary(JsBinOp::Lt, jsast::id(&rh_v), jsast::num(0.0)),
+                            rh_neg,
+                            Some(vec![Stmt::If(
+                                jsast::binary(JsBinOp::Ge, jsast::id(&rh_v), bl.clone()),
+                                rh_ge,
+                                None,
+                            )]),
+                        ));
+                        small_stmts.push(Stmt::Const(
+                            mid_v.clone(),
+                            jsast::binary(
+                                JsBinOp::Add,
+                                jsast::binary(
+                                    JsBinOp::Mul,
+                                    jsast::id(&rh_v),
+                                    jsast::num(4_294_967_296.0),
+                                ),
+                                jsast::u32_wrap(jsast::id(&sl_v)),
+                            ),
+                        ));
+                        let ql_init =
+                            jsast::i32_wrap(jsast::binary(JsBinOp::Mul, jsast::id(&mid_v), inv_expr));
+                        if matches!(kind, DivKind::Srem) {
+                            small_stmts.push(Stmt::Const(ql_v.clone(), ql_init));
+                        } else {
+                            small_stmts.push(Stmt::Let(ql_v.clone(), Some(ql_init)));
+                        }
+                        let r_init = jsast::i32_wrap(jsast::binary(
+                            JsBinOp::Sub,
+                            jsast::id(&sl_v),
+                            emit_imul(jsast::id(&ql_v), bl.clone()),
+                        ));
+                        if matches!(kind, DivKind::Sdiv) {
+                            small_stmts.push(Stmt::Const(r_v.clone(), r_init));
+                        } else {
+                            small_stmts.push(Stmt::Let(r_v.clone(), Some(r_init)));
+                        }
+                        let mut r_neg = Vec::with_capacity(2);
+                        let mut r_ge = Vec::with_capacity(2);
+                        if !matches!(kind, DivKind::Srem) {
+                            r_neg.push(jsast::assign_stmt(
+                                jsast::id(&ql_v),
+                                jsast::i32_wrap(jsast::binary(
+                                    JsBinOp::Sub,
+                                    jsast::id(&ql_v),
+                                    jsast::num(1.0),
+                                )),
+                            ));
+                            r_ge.push(jsast::assign_stmt(
+                                jsast::id(&ql_v),
+                                jsast::i32_wrap(jsast::binary(
+                                    JsBinOp::Add,
+                                    jsast::id(&ql_v),
+                                    jsast::num(1.0),
+                                )),
+                            ));
+                        }
+                        if !matches!(kind, DivKind::Sdiv) {
+                            r_neg.push(jsast::assign_stmt(
+                                jsast::id(&r_v),
+                                jsast::i32_wrap(jsast::binary(JsBinOp::Add, jsast::id(&r_v), bl.clone())),
+                            ));
+                            r_ge.push(jsast::assign_stmt(
+                                jsast::id(&r_v),
+                                jsast::i32_wrap(jsast::binary(JsBinOp::Sub, jsast::id(&r_v), bl.clone())),
+                            ));
+                        }
+                        small_stmts.push(Stmt::If(
+                            jsast::binary(JsBinOp::Lt, jsast::id(&r_v), jsast::num(0.0)),
+                            r_neg,
+                            Some(vec![Stmt::If(
+                                jsast::binary(JsBinOp::Ge, jsast::id(&r_v), bl.clone()),
+                                r_ge,
+                                None,
+                            )]),
+                        ));
+
+                        match kind {
+                            DivKind::Sdiv => {
+                                let lo_v = fresh("$lo");
+                                small_stmts.push(Stmt::Const(
+                                    lo_v.clone(),
+                                    jsast::i32_wrap(jsast::binary(
+                                        JsBinOp::Sub,
+                                        jsast::binary(JsBinOp::BitXor, jsast::id(&ql_v), jsast::id(&m_v)),
+                                        jsast::id(&m_v),
+                                    )),
+                                ));
+                                if let Some(ref qh_dst) = qhi {
+                                    let hi_v = fresh("$hi");
+                                    let lo_carry = jsast::binary(
+                                        JsBinOp::BitAnd,
+                                        jsast::cond(
+                                            jsast::binary(
+                                                JsBinOp::StrictEq,
+                                                jsast::id(&lo_v),
+                                                jsast::num(0.0),
+                                            ),
+                                            jsast::num(1.0),
+                                            jsast::num(0.0),
+                                        ),
+                                        jsast::id(&m_v),
+                                    );
+                                    small_stmts.push(Stmt::Const(
+                                        hi_v.clone(),
+                                        jsast::i32_wrap(jsast::binary(
+                                            JsBinOp::Add,
+                                            jsast::binary(
+                                                JsBinOp::BitXor,
+                                                jsast::id(&qh_v),
+                                                jsast::id(&m_v),
+                                            ),
+                                            lo_carry,
+                                        )),
+                                    ));
+                                    small_stmts
+                                        .push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&lo_v)));
+                                    small_stmts
+                                        .push(jsast::assign_stmt(jsast::id(qh_dst), jsast::id(&hi_v)));
+                                } else {
+                                    small_stmts
+                                        .push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&lo_v)));
+                                }
+                            }
+                            DivKind::Srem => {
+                                let lo_v = fresh("$lo");
+                                small_stmts.push(Stmt::Const(
+                                    lo_v.clone(),
+                                    jsast::i32_wrap(jsast::binary(
+                                        JsBinOp::Sub,
+                                        jsast::binary(JsBinOp::BitXor, jsast::id(&r_v), jsast::id(&m_v)),
+                                        jsast::id(&m_v),
+                                    )),
+                                ));
+                                small_stmts
+                                    .push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&lo_v)));
+                                if let Some(ref qh_dst) = qhi {
+                                    small_stmts.push(jsast::assign_stmt(
+                                        jsast::id(qh_dst),
+                                        jsast::binary(
+                                            JsBinOp::Shr,
+                                            jsast::id(&lo_v),
+                                            jsast::num(31.0),
+                                        ),
+                                    ));
+                                }
+                            }
+                            DivKind::Sdivrem => {
+                                let rlo_v = fresh("$rl");
+                                let qlo_v = fresh("$lo");
+                                small_stmts.push(Stmt::Const(
+                                    rlo_v.clone(),
+                                    jsast::i32_wrap(jsast::binary(
+                                        JsBinOp::Sub,
+                                        jsast::binary(JsBinOp::BitXor, jsast::id(&r_v), jsast::id(&m_v)),
+                                        jsast::id(&m_v),
+                                    )),
+                                ));
+                                small_stmts.push(Stmt::Const(
+                                    qlo_v.clone(),
+                                    jsast::i32_wrap(jsast::binary(
+                                        JsBinOp::Sub,
+                                        jsast::binary(JsBinOp::BitXor, jsast::id(&ql_v), jsast::id(&m_v)),
+                                        jsast::id(&m_v),
+                                    )),
+                                ));
+                                small_stmts
+                                    .push(jsast::assign_stmt(jsast::id(&qlo), jsast::id(&qlo_v)));
+                                if let Some(ref qh_dst) = qhi {
+                                    let lo_carry = jsast::binary(
+                                        JsBinOp::BitAnd,
+                                        jsast::cond(
+                                            jsast::binary(
+                                                JsBinOp::StrictEq,
+                                                jsast::id(&qlo_v),
+                                                jsast::num(0.0),
+                                            ),
+                                            jsast::num(1.0),
+                                            jsast::num(0.0),
+                                        ),
+                                        jsast::id(&m_v),
+                                    );
+                                    small_stmts.push(jsast::assign_stmt(
+                                        jsast::id(qh_dst),
+                                        jsast::i32_wrap(jsast::binary(
+                                            JsBinOp::Add,
+                                            jsast::binary(
+                                                JsBinOp::BitXor,
+                                                jsast::id(&qh_v),
+                                                jsast::id(&m_v),
+                                            ),
+                                            lo_carry,
+                                        )),
+                                    ));
+                                }
+                                if let Some(ref rl_dst) = rlo {
+                                    small_stmts.push(jsast::assign_stmt(
+                                        jsast::id(rl_dst),
+                                        jsast::id(&rlo_v),
+                                    ));
+                                }
+                                if let Some(ref rh_dst) = rhi {
+                                    small_stmts.push(jsast::assign_stmt(
+                                        jsast::id(rh_dst),
+                                        jsast::binary(
+                                            JsBinOp::Shr,
+                                            jsast::id(&rlo_v),
+                                            jsast::num(31.0),
+                                        ),
+                                    ));
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                Stmt::If(small_cond, small_stmts, Some(vec![fallback_if]))
+            } else {
+                fallback_if
+            };
+
             block.splice(i..=end_idx, std::iter::once(guarded));
             i += 1;
             continue;
         }
 
+        let mut pre_loop: Vec<Stmt> = Vec::new();
         match &mut block[i] {
             Stmt::If(_, then_b, else_b) => {
-                specialize_div_in_block(then_b, fresh);
+                specialize_div_in_block(then_b, allow_math, loop_ctx.as_deref_mut(), fresh);
                 if let Some(eb) = else_b {
-                    specialize_div_in_block(eb, fresh);
+                    specialize_div_in_block(eb, allow_math, loop_ctx.as_deref_mut(), fresh);
                 }
             }
-            Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
-                specialize_div_in_block(b, fresh);
+            Stmt::Block(b) => {
+                specialize_div_in_block(b, allow_math, loop_ctx.as_deref_mut(), fresh);
+            }
+            Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                let mut written = HashSet::new();
+                collect_written_or_declared_idents(b, &mut written);
+                let mut child_ctx = LoopDivHoist {
+                    written_in_loop: written,
+                    hoisted_invs: HashMap::new(),
+                    pre_loop_stmts: Vec::new(),
+                };
+                specialize_div_in_block(b, allow_math, Some(&mut child_ctx), fresh);
+                pre_loop = child_ctx.pre_loop_stmts;
             }
             Stmt::Labeled(_, inner) => match inner.as_mut() {
-                Stmt::Block(b) | Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
-                    specialize_div_in_block(b, fresh);
+                Stmt::Block(b) => {
+                    specialize_div_in_block(b, allow_math, loop_ctx.as_deref_mut(), fresh);
+                }
+                Stmt::LoopForever(_, b) | Stmt::While(_, b) => {
+                    let mut written = HashSet::new();
+                    collect_written_or_declared_idents(b, &mut written);
+                    let mut child_ctx = LoopDivHoist {
+                        written_in_loop: written,
+                        hoisted_invs: HashMap::new(),
+                        pre_loop_stmts: Vec::new(),
+                    };
+                    specialize_div_in_block(b, allow_math, Some(&mut child_ctx), fresh);
+                    pre_loop = child_ctx.pre_loop_stmts;
                 }
                 _ => {}
             },
             Stmt::Switch(_, cases) => {
                 for c in cases {
-                    specialize_div_in_block(&mut c.body, fresh);
+                    specialize_div_in_block(&mut c.body, allow_math, loop_ctx.as_deref_mut(), fresh);
                 }
             }
             Stmt::TryCatch { body, handler, .. } => {
-                specialize_div_in_block(body, fresh);
-                specialize_div_in_block(handler, fresh);
+                specialize_div_in_block(body, allow_math, loop_ctx.as_deref_mut(), fresh);
+                specialize_div_in_block(handler, allow_math, loop_ctx.as_deref_mut(), fresh);
             }
             _ => {}
         }
-        i += 1;
+        if !pre_loop.is_empty() {
+            let n = pre_loop.len();
+            block.splice(i..i, pre_loop);
+            i += n + 1;
+        } else {
+            i += 1;
+        }
     }
 }
 
@@ -4589,6 +5498,122 @@ for (const a of sEdges) {{
         assert!(
             cell_nz_js.contains("(lo | hi) === 0 ? null : 1"),
             "NonZeroU64 niche should lower to (lo | hi) === 0 ? null : 1:\n{cell_nz_js}"
+        );
+    }
+
+    #[test]
+    fn specializes_loop_i64_divrem_with_hoisted_reciprocal_and_guards_shadowed_math() {
+        let make_loop_body = || -> Vec<Stmt> {
+            vec![
+                jsast::lets(vec![
+                    ("acc".into(), Some(jsast::num(0.0))),
+                    ("qlo".into(), None),
+                    ("qhi".into(), None),
+                    ("rlo".into(), None),
+                    ("rhi".into(), None),
+                ]),
+                Stmt::While(
+                    jsast::binary(
+                        JsBinOp::StrictNe,
+                        jsast::binary(JsBinOp::BitOr, jsast::id("al"), jsast::id("ah")),
+                        jsast::num(0.0),
+                    ),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::id("qlo"),
+                            jsast::call(
+                                jsast::id(HELPER_UDIVREM),
+                                vec![
+                                    jsast::id("al"),
+                                    jsast::id("ah"),
+                                    jsast::id("bl"),
+                                    jsast::id("bh"),
+                                ],
+                            ),
+                        ),
+                        jsast::assign_stmt(jsast::id("qhi"), jsast::id(HELPER_HI)),
+                        jsast::assign_stmt(jsast::id("rlo"), jsast::id(HELPER_RL)),
+                        jsast::assign_stmt(jsast::id("rhi"), jsast::id(HELPER_RH)),
+                        jsast::assign_stmt(
+                            jsast::id("acc"),
+                            jsast::binary(
+                                JsBinOp::BitOr,
+                                jsast::binary(JsBinOp::Add, jsast::id("acc"), jsast::id("rlo")),
+                                jsast::num(0.0),
+                            ),
+                        ),
+                        jsast::assign_stmt(jsast::id("al"), jsast::id("qlo")),
+                        jsast::assign_stmt(jsast::id("ah"), jsast::id("qhi")),
+                    ],
+                ),
+                Stmt::Return(Some(jsast::id("acc"))),
+            ]
+        };
+
+        // Positive: unshadowed Math hoists `1 / bl` before the loop and emits Math.imul fast path.
+        let mut body = make_loop_body();
+        specialize_i64_div_fast_paths(&mut body);
+        let js = jsast::stmt_to_string(&jsast::function(
+            "sum_digits",
+            vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
+            body,
+        ));
+        assert!(
+            js.contains("1 / bl") && js.contains("Math.imul") && js.contains("ah === 0"),
+            "expected loop-invariant 1/bl reciprocal hoist and inline Math.imul fast path:\n{js}"
+        );
+
+        // Negative: locally shadowed `Math` must NOT emit `Math.imul`.
+        let mut shadowed_body = vec![Stmt::Let("Math".into(), Some(jsast::object_of(Vec::new())))];
+        shadowed_body.extend(make_loop_body());
+        specialize_i64_div_fast_paths(&mut shadowed_body);
+        let shadowed_js = jsast::stmt_to_string(&jsast::function(
+            "shadowed_sum",
+            vec!["al".into(), "ah".into(), "bl".into(), "bh".into()],
+            shadowed_body,
+        ));
+        assert!(
+            !shadowed_js.contains("Math.imul"),
+            "shadowed local `Math` must suppress `Math.imul` emission:\n{shadowed_js}"
+        );
+
+        // Execute the specialized loop in Node against BigInt reference across edge cases.
+        let referenced: BTreeSet<JsName> = [HELPER_UDIVREM]
+            .into_iter()
+            .map(|n| JsName::new(n.to_owned()))
+            .collect();
+        let helpers: String = needed_helper_items(&referenced, &BTreeSet::new())
+            .into_iter()
+            .map(|it| it.js)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let script = format!(
+            "{helpers}\n{js}\n\
+             function refSum(a, b) {{\n\
+               let acc = 0;\n\
+               while (a !== 0n) {{ acc = (acc + Number(a % b)) | 0; a = a / b; }}\n\
+               return acc;\n\
+             }}\n\
+             for (const a of [0n, 1n, 999999n, 0xffffffffn, 0x100000000n, 0x123456789abcdef0n, 0xffffffffffffffffn]) {{\n\
+               for (const b of [2n, 3n, 7n, 10n, 16n, 36n, 2097151n, 2097152n, 0x100000001n]) {{\n\
+                 const al = Number(a & 0xffffffffn) | 0, ah = Number((a >> 32n) & 0xffffffffn) | 0;\n\
+                 const bl = Number(b & 0xffffffffn) | 0, bh = Number((b >> 32n) & 0xffffffffn) | 0;\n\
+                 const got = sum_digits(al, ah, bl, bh);\n\
+                 const exp = refSum(a, b);\n\
+                 if (got !== exp) throw new Error(`mismatch a=${{a}} b=${{b}} got=${{got}} exp=${{exp}}`);\n\
+               }}\n\
+             }}\n"
+        );
+        let out = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&script)
+            .output()
+            .expect("node must run");
+        assert!(
+            out.status.success(),
+            "loop i64 divrem Node test failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

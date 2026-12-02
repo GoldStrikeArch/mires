@@ -527,11 +527,16 @@ fn hoist_loop_field_props(
     if analysis.has_non_panic {
         return;
     }
+    let has_nested_loop = loop_stmt
+        .as_loop()
+        .is_some_and(|lp| stmts_have_loop(lp.body));
     let mut field_cands: Vec<(String, String)> = analysis
         .field_prop_reads
         .drain()
         .filter_map(|((obj, prop), count)| {
-            if count < 2
+            let allow_single =
+                has_nested_loop || state.non_null_props.contains(&(obj.clone(), prop.clone()));
+            if (count < 2 && !allow_single)
                 || matches!(
                     obj.as_str(),
                     "__rt"

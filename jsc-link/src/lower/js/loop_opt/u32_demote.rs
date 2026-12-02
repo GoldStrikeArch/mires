@@ -945,6 +945,10 @@ impl DemoteRewriter<'_> {
         if self.var_cands.contains(name) {
             if demote_rhs(rhs) {
                 *self.demoted_var_ushr = true;
+            } else if let Some(u) = exact_u32(rhs) {
+                if u >= 0x8000_0000 {
+                    *rhs = Expr::Num(f64::from(u as i32));
+                }
             }
         } else if self.arr_cands.contains(name) {
             if let Expr::Array(items) = rhs {
@@ -1061,7 +1065,12 @@ impl CoerceU32LoadsToI32<'_> {
         }
         let is_u32_load = matches!(
             rhs,
-            Expr::Index(obj, _) if matches!(obj.as_ref(), Expr::Ident(arr) if self.u32_read_bufs.contains(arr))
+            Expr::Index(obj, _)
+                if matches!(obj.as_ref(), Expr::Ident(arr) if self.u32_read_bufs.contains(arr))
+                    || matches!(
+                        obj.as_ref(),
+                        Expr::New(ctor, _) if matches!(ctor.as_ref(), Expr::Ident(c) if c == "Uint32Array")
+                    )
         );
         if is_u32_load {
             let orig = std::mem::replace(rhs, Expr::Num(0.0));
