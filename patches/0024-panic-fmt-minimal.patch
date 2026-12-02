@@ -1,0 +1,197 @@
+--- a/library/core/Cargo.toml
++++ b/library/core/Cargo.toml
+@@ -43,5 +43,6 @@
+     # Prevents use of a static variable for providing platform specific RawOsError
+     # functionality
+     'cfg(no_io_statics)',
++    'cfg(mires_panic_fmt_minimal)',
+ 
+ ]
+--- a/library/core/src/option.rs
++++ b/library/core/src/option.rs
+@@ -2243,7 +2243,7 @@
+ #[cfg_attr(not(panic = "immediate-abort"), inline(never))]
+ #[cfg_attr(panic = "immediate-abort", inline)]
+ #[cold]
+-#[track_caller]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ const fn unwrap_failed() -> ! {
+     panic("called `Option::unwrap()` on a `None` value")
+ }
+@@ -2252,7 +2252,7 @@
+ #[cfg_attr(not(panic = "immediate-abort"), inline(never))]
+ #[cfg_attr(panic = "immediate-abort", inline)]
+ #[cold]
+-#[track_caller]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ const fn expect_failed(msg: &str) -> ! {
+     panic_display(&msg)
+ }
+--- a/library/core/src/result.rs
++++ b/library/core/src/result.rs
+@@ -1862,13 +1862,29 @@
+ }
+ 
+ // This is a separate function to reduce the code size of the methods
+-#[cfg(not(panic = "immediate-abort"))]
++#[cfg(not(any(panic = "immediate-abort", mires_panic_fmt_minimal)))]
+ #[inline(never)]
+ #[cold]
+ #[track_caller]
+ fn unwrap_failed(msg: &str, error: &dyn fmt::Debug) -> ! {
+     panic!("{msg}: {error:?}");
+ }
++
++// mires: in minimal panic formatting mode, avoid coercing `error` to `&dyn fmt::Debug`
++// (whose vtable keeps `<E as Debug>::fmt` and `core::fmt::Formatter` alive).
++#[cfg(all(not(panic = "immediate-abort"), mires_panic_fmt_minimal))]
++#[inline(never)]
++#[cold]
++const fn unwrap_failed_minimal() -> ! {
++    crate::panicking::panic("Result unwrap/expect failed")
++}
++
++#[cfg(all(not(panic = "immediate-abort"), mires_panic_fmt_minimal))]
++#[inline]
++#[cold]
++const fn unwrap_failed<T>(_msg: &str, _error: &T) -> ! {
++    unwrap_failed_minimal()
++}
+ 
+ // This is a separate function to avoid constructing a `dyn Debug`
+ // that gets immediately thrown away, since vtables don't get cleaned up
+--- a/library/core/src/panicking.rs
++++ b/library/core/src/panicking.rs
+@@ -127,15 +127,50 @@
+ // Next we define a bunch of higher-level wrappers that all bottom out in the two core functions
+ // above.
+ 
++#[cfg(all(mires_panic_fmt_minimal, panic = "abort"))]
++#[inline(always)]
++fn panic_str_minimal(expr: &'static str) -> ! {
++    #[allow(improper_ctypes)]
++    unsafe extern "C-unwind" {
++        fn js_abort(msg: &str) -> !;
++    }
++    // SAFETY: `__rt.js_abort` accepts a Rust `&str` and throws a non-catchable abort error.
++    unsafe { js_abort(expr) }
++}
++
++#[cfg(all(mires_panic_fmt_minimal, not(panic = "abort")))]
++#[inline(never)]
++#[cold]
++fn panic_str_minimal(expr: &'static str) -> ! {
++    unsafe extern "Rust" {
++        fn __mires_panic_str(msg: &'static str) -> !;
++    }
++    // SAFETY: provided by `mires-std` (`__mires_panic_str`) in unwind builds.
++    unsafe { __mires_panic_str(expr) }
++}
++
+ /// The underlying implementation of core's `panic!` macro when no formatting is used.
+ // Never inline unless panic=immediate-abort to avoid code
+ // bloat at the call sites as much as possible.
+-#[cfg_attr(not(panic = "immediate-abort"), inline(never), cold)]
+-#[cfg_attr(panic = "immediate-abort", inline)]
+-#[track_caller]
++#[cfg_attr(not(any(panic = "immediate-abort", all(mires_panic_fmt_minimal, panic = "abort"))), inline(never), cold)]
++#[cfg_attr(any(panic = "immediate-abort", all(mires_panic_fmt_minimal, panic = "abort")), inline(always))]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ #[rustc_const_stable_indirect] // must follow stable const rules since it is exposed to stable
++#[rustc_allow_const_fn_unstable(const_eval_select)]
+ #[lang = "panic"] // used by lints and miri for panics
+ pub const fn panic(expr: &'static str) -> ! {
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        const_eval_select!(
++            @capture { expr: &'static str } -> !:
++            if const {
++                panic_fmt(fmt::Arguments::from_str(expr))
++            } else {
++                panic_str_minimal(expr)
++            }
++        )
++    }
++    #[cfg(not(mires_panic_fmt_minimal))]
+     // Use Arguments::from_str instead of format_args!("{expr}") to potentially
+     // reduce size overhead. The format_args! macro uses str's Display trait to
+     // write expr, which calls Formatter::pad, which must accommodate string
+@@ -167,10 +202,15 @@
+             // bloat at the call sites as much as possible
+             #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold)]
+             #[cfg_attr(panic = "immediate-abort", inline)]
+-            #[track_caller]
++            #[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+             #[rustc_const_stable_indirect] // must follow stable const rules since it is exposed to stable
+             #[lang = stringify!($lang)]
+             pub const fn $lang() -> ! {
++                #[cfg(mires_panic_fmt_minimal)]
++                {
++                    panic($message)
++                }
++                #[cfg(not(mires_panic_fmt_minimal))]
+                 // See the comment in `panic(&'static str)` for why we use `Arguments::from_str` here.
+                 panic_fmt(fmt::Arguments::from_str($message));
+             }
+@@ -266,16 +306,21 @@
+ 
+ #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
+ #[cfg_attr(panic = "immediate-abort", inline)]
+-#[track_caller]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ #[lang = "panic_bounds_check"] // needed by codegen for panic on OOB array/slice access
+ fn panic_bounds_check(index: usize, len: usize) -> ! {
+     if cfg!(panic = "immediate-abort") {
+         super::intrinsics::abort()
+     }
+ 
+     // rustc_codegen_js: the formatted message would pull `Display for usize` — and with it the
+     // whole `core::fmt` machinery, which needs raw pointer arithmetic — into every program that
+     // indexes a slice. The numbers are dropped; the abort is not.
+     let _ = (index, len);
+-    panic!("index out of bounds")
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        panic("index out of bounds")
++    }
++    #[cfg(not(mires_panic_fmt_minimal))]
++    panic!("index out of bounds")
+ }
+@@ -417,6 +462,12 @@
+     // unreachable from plain `assert_eq!(a, b)` while preserving both the operator (`==`/`!=`)
+     // and custom message when the caller passes one.
+     let _ = (left, right);
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        let _ = args;
++        assert_failed_no_msg(kind)
++    }
++    #[cfg(not(mires_panic_fmt_minimal))]
+     match args {
+         None => assert_failed_no_msg(kind),
+         Some(args) => assert_failed_with_msg(kind, args),
+@@ -425,7 +476,7 @@
+ 
+ #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
+ #[cfg_attr(panic = "immediate-abort", inline)]
+-#[track_caller]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ fn assert_failed_no_msg(kind: AssertKind) -> ! {
+     match kind {
+         AssertKind::Eq => panic("assertion `left == right` failed"),
+@@ -436,8 +487,14 @@
+ 
+ #[cfg_attr(not(panic = "immediate-abort"), inline(never), cold, optimize(size))]
+ #[cfg_attr(panic = "immediate-abort", inline)]
+-#[track_caller]
++#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
+ fn assert_failed_with_msg(kind: AssertKind, args: fmt::Arguments<'_>) -> ! {
++    #[cfg(mires_panic_fmt_minimal)]
++    {
++        let _ = args;
++        assert_failed_no_msg(kind)
++    }
++    #[cfg(not(mires_panic_fmt_minimal))]
+     match kind {
+         AssertKind::Eq => panic_fmt(format_args!("assertion `left == right` failed: {args}")),
+         AssertKind::Ne => panic_fmt(format_args!("assertion `left != right` failed: {args}")),

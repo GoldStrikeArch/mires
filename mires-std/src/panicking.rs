@@ -101,8 +101,12 @@ fn take_payload() -> Option<PanicPayload> {
 ///
 /// Allocates nothing and avoids `core::fmt` and `dyn Any` so ordinary programs
 /// stay small and free of `TypeId` dependencies.
-#[inline(never)]
-#[cold]
+#[cfg_attr(all(mires_panic_fmt_minimal, panic = "abort"), inline(always))]
+#[cfg_attr(
+    not(all(mires_panic_fmt_minimal, panic = "abort")),
+    inline(never),
+    cold
+)]
 pub(crate) fn panic_with_static_str(msg: &'static str) -> ! {
     if cfg!(panic = "unwind") {
         let depth = PANIC_STATE.depth.get();
@@ -116,7 +120,26 @@ pub(crate) fn panic_with_static_str(msg: &'static str) -> ! {
 
 /// Raises a panic with a formatted message `fmt::Arguments`.
 ///
+/// Under `cfg(mires_panic_fmt_minimal)`, preserves static literal messages
+/// (`panic!("day must be non-zero")`, `assert!(cond, "msg")`) via `args.as_str()`
+/// while falling back to `"panicked"` for dynamic format strings (`panic!("{x}")`).
+/// `jsc-link`'s aligned-pointer `BitAnd` fold evaluates `args.as_str()` to `None`
+/// at compile time for runtime `Arguments::new(...)`, so `<T as Display>::fmt` and
+/// `core::fmt::Formatter` are completely eliminated by DCE.
+#[cfg(mires_panic_fmt_minimal)]
+#[inline(always)]
+pub(crate) fn panic_with_fmt(args: crate::fmt::Arguments<'_>) -> ! {
+    if let Some(s) = args.as_str() {
+        panic_with_static_str(s)
+    } else {
+        panic_with_static_str("panicked")
+    }
+}
+
+/// Raises a panic with a formatted message `fmt::Arguments`.
+///
 /// Uses the static-string fast path when no runtime formatting is needed.
+#[cfg(not(mires_panic_fmt_minimal))]
 #[inline(never)]
 #[cold]
 pub(crate) fn panic_with_fmt(args: crate::fmt::Arguments<'_>) -> ! {
@@ -137,6 +160,18 @@ pub(crate) fn panic_with_fmt(args: crate::fmt::Arguments<'_>) -> ! {
 }
 
 /// Raises a panic with a `Display`-formatted value (single `"{}"` argument).
+///
+/// Under `cfg(mires_panic_fmt_minimal)`, ignores the value and panics with a
+/// static string so `<T as Display>::fmt` and `core::fmt::Formatter` are never
+/// instantiated.
+#[cfg(mires_panic_fmt_minimal)]
+#[inline(always)]
+pub(crate) fn panic_with_display<T: core_crate::fmt::Display>(_x: &T) -> ! {
+    panic_with_static_str("panicked")
+}
+
+/// Raises a panic with a `Display`-formatted value (single `"{}"` argument).
+#[cfg(not(mires_panic_fmt_minimal))]
 #[inline(never)]
 #[cold]
 pub(crate) fn panic_with_display<T: core_crate::fmt::Display>(x: &T) -> ! {

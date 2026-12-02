@@ -13,8 +13,8 @@ use serde::Serialize;
 
 use crate::build;
 use crate::cli::{
-    check_cfg_expr, CompileCliOptions, Edition, MessageFormat, OutputFormat, PanicMode, Profile,
-    RuntimeMode,
+    check_cfg_expr, CompileCliOptions, Edition, MessageFormat, OutputFormat, PanicFmt, PanicMode,
+    Profile, RuntimeMode,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
@@ -34,6 +34,7 @@ pub struct ResolvedCompileConfig {
     pub source_map: bool,
     pub debug_names: bool,
     pub panic: PanicMode,
+    pub panic_fmt: PanicFmt,
     pub edition: Edition,
     pub externs: Vec<String>,
     pub search_dirs: Vec<PathBuf>,
@@ -86,6 +87,7 @@ pub fn run_compile(opts: &CompileCliOptions) -> Result<()> {
         mires_root_override: opts.mires_root.as_deref(),
         profile: cfg.profile,
         panic: cfg.panic,
+        panic_fmt: cfg.panic_fmt,
         clean: false,
         verbose: cfg.verbose,
     })?;
@@ -226,6 +228,9 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
     let dts = opts.dts.unwrap_or(format == OutputFormat::Esm);
     let source_map = opts.source_map.unwrap_or(true);
     let panic = opts.panic.unwrap_or(PanicMode::Abort);
+    let panic_fmt = opts
+        .panic_fmt
+        .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
     let edition = opts.edition.unwrap_or(Edition::E2021);
     let message_format = opts.message_format.unwrap_or(MessageFormat::Human);
 
@@ -275,6 +280,7 @@ pub fn resolve_compile_config(opts: &CompileCliOptions) -> Result<ResolvedCompil
         source_map,
         debug_names: opts.debug_names,
         panic,
+        panic_fmt,
         edition,
         externs: opts.externs.clone(),
         search_dirs: opts.search_dirs.clone(),
@@ -519,6 +525,7 @@ mod tests {
         assert!(cfg.dts);
         assert!(cfg.source_map);
         assert_eq!(cfg.panic, PanicMode::Abort);
+        assert_eq!(cfg.panic_fmt, PanicFmt::Full);
         assert_eq!(cfg.edition, Edition::E2021);
         assert_eq!(cfg.shim_module, "./shim.mjs");
 
@@ -533,8 +540,19 @@ mod tests {
         assert_eq!(script_cfg.crate_name, "_01_counter");
         assert_eq!(script_cfg.profile, Profile::ReleaseSpeed);
         assert_eq!(script_cfg.panic, PanicMode::Abort);
+        assert_eq!(script_cfg.panic_fmt, PanicFmt::Minimal);
         assert!(!script_cfg.dts);
         assert_eq!(script_cfg.shim_module, "./shim.js");
+
+        let override_opts = CompileCliOptions {
+            input: PathBuf::from("02_full.rs"),
+            release: true,
+            panic_fmt: Some(PanicFmt::Full),
+            ..Default::default()
+        };
+        let override_cfg = resolve_compile_config(&override_opts).unwrap();
+        assert_eq!(override_cfg.profile, Profile::ReleaseSpeed);
+        assert_eq!(override_cfg.panic_fmt, PanicFmt::Full);
     }
 
     #[test]

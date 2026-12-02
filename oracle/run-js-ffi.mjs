@@ -629,7 +629,7 @@ function main() {
       pkg: "ffi_core",
       profile,
       outDir: coreDir,
-      extraArgs: [],
+      extraArgs: ["--panic-fmt", "full"],
       witness: opts.witness,
       verbose: opts.verbose,
     });

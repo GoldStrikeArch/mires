@@ -6,7 +6,7 @@ pub use core_crate::panicking::{panic_display, panic_fmt};
 /// Unwind-capable static-message panic entry point (const-eval safe).
 #[doc(hidden)]
 #[inline(always)]
-#[track_caller]
+#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
 pub const fn panic_static(msg: &'static str) -> ! {
     core_crate::intrinsics::const_eval_select(
         (msg,),
@@ -18,7 +18,7 @@ pub const fn panic_static(msg: &'static str) -> ! {
 /// Unwind-capable formatted panic entry point (const-eval safe).
 #[doc(hidden)]
 #[inline(always)]
-#[track_caller]
+#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
 pub const fn panic_fmt_rt(args: core_crate::fmt::Arguments<'_>) -> ! {
     core_crate::intrinsics::const_eval_select(
         (args,),
@@ -30,7 +30,7 @@ pub const fn panic_fmt_rt(args: core_crate::fmt::Arguments<'_>) -> ! {
 /// Unwind-capable display panic entry point (const-eval safe).
 #[doc(hidden)]
 #[inline(always)]
-#[track_caller]
+#[cfg_attr(not(mires_panic_fmt_minimal), track_caller)]
 pub const fn panic_display_rt<T: core_crate::fmt::Display>(x: &T) -> ! {
     core_crate::intrinsics::const_eval_select(
         (x,),

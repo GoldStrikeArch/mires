@@ -136,6 +136,20 @@ jsc_panic() {
 	esac
 }
 
+# The panic message formatting mode `JSC_PANIC_FMT` selects: `full` (unset, the default for
+# backwards compatibility with legacy keys) or `minimal` (strips `core::fmt::Formatter` from
+# panic paths via `--cfg mires_panic_fmt_minimal`).
+jsc_panic_fmt() {
+	case "${JSC_PANIC_FMT:-}" in
+	"" | full) printf 'full' ;;
+	minimal) printf 'minimal' ;;
+	*)
+		echo "sysroot-cache.sh: invalid JSC_PANIC_FMT: $JSC_PANIC_FMT (expected unset, full or minimal)" >&2
+		return 1
+		;;
+	esac
+}
+
 # The target spec the unwind mode compiles for.
 jsc_unwind_target_spec() {
 	printf '%s/targets/mires32-unwind.json' "$1"
@@ -301,6 +315,7 @@ jsc_sysroot_key() {
 	local rustc_identity
 	local rust_opt=${JSC_RUST_OPT_LEVEL:-default}
 	local panic
+	local panic_fmt
 	local spec
 
 	if [ ! -f "$dylib" ]; then
@@ -308,6 +323,7 @@ jsc_sysroot_key() {
 		return 1
 	fi
 	panic=$(jsc_panic) || return 1
+	panic_fmt=$(jsc_panic_fmt) || return 1
 	spec=$(jsc_unwind_target_spec "$root")
 	if [ "$panic" = unwind ] && [ ! -f "$spec" ]; then
 		echo "sysroot-cache.sh: JSC_PANIC=unwind needs the target spec $spec" >&2
@@ -338,6 +354,11 @@ jsc_sysroot_key() {
 			printf 'target-spec=%s\n' "$(jsc_sha256_file "$spec")"
 			printf 'unwind-patches=%s\n' "$(jsc_patches_digest "$root" "$root/patches/unwind")"
 		fi
+		# Minimal panic formatting omits `core::fmt::Formatter` from stdlib panic paths. Kept
+		# absent for `full` so existing sysroot cache keys remain byte-for-byte unchanged.
+		if [ "$panic_fmt" = minimal ]; then
+			printf 'panic-fmt=minimal\n'
+		fi
 	} | jsc_sha256
 }
 
@@ -360,6 +381,7 @@ jsc_resolve_sysroot() {
 	selected=$(jsc_sysroot_path "$root" "$target" "$dylib") || return
 	if [ ! -d "$selected/lib/rustlib/$target/lib" ] && \
 		[ -z "$(jsc_sysroot_args)" ] && [ -z "${JSC_RUST_OPT_LEVEL:-}" ] && \
+		[ "$(jsc_panic_fmt)" = full ] && \
 		[ ! -L "$root/build/sysroot" ] && \
 		[ -d "$root/build/sysroot/lib/rustlib/$target/lib" ]; then
 		selected="$root/build/sysroot"

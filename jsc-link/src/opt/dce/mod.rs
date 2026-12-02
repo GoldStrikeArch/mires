@@ -125,6 +125,7 @@ pub fn run_with(
             round |= const_fold::fold_constant_discriminants(func, table);
             round |= copy_elide::forward_single_store_cells(func, table, &mut cfg);
             round |= copy_elide::elide_ref_raw_roundtrips(func, table, &mut cfg);
+            round |= const_fold::fold_bitand_and_aligned_ptrs(func, table);
         }
         round |= const_fold::fold_constant_comparisons(func, table, witnesses);
         if !options.no_deletions {

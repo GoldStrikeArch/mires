@@ -2,7 +2,7 @@ use std::{
     collections::BTreeSet,
     env,
     ffi::{OsStr, OsString},
-    fmt::Write as _,
+    fmt::{self, Write as _},
     fs,
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -75,6 +75,45 @@ fn profile_from_env(profile: Option<&str>) -> Profile {
     match profile {
         Some("release") => Profile::ReleaseSpeed,
         _ => Profile::Dev,
+    }
+}
+
+/// Panic message formatting mode forwarded via `--panic-fmt <minimal|full>`.
+///
+/// Release profiles default to [`PanicFmt::Minimal`] to eliminate `core::fmt::Formatter`
+/// from stdlib panic paths, while `dev` builds default to [`PanicFmt::Full`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PanicFmt {
+    /// Strip `core::fmt::Formatter` from stdlib panic paths for minimal bundle sizes.
+    Minimal,
+    /// Preserve full formatted panic messages (e.g. `panic!("{x}")` and `Result::unwrap` payloads).
+    Full,
+}
+
+impl PanicFmt {
+    /// Canonical CLI spelling (`"minimal"` or `"full"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Full => "full",
+        }
+    }
+
+    /// Parse a panic formatting mode from its CLI spelling.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "minimal" => Some(Self::Minimal),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PanicFmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -165,6 +204,7 @@ pub struct Crate {
     source_map: bool,
     npm: Option<bool>,
     panic_mode: Option<PanicMode>,
+    panic_fmt: Option<PanicFmt>,
     out_dir: Option<PathBuf>,
     target_dir: Option<PathBuf>,
     toolchain_root: Option<PathBuf>,
@@ -204,6 +244,7 @@ impl Crate {
             source_map: true,
             npm: None,
             panic_mode: None,
+            panic_fmt: None,
             out_dir: None,
             target_dir: None,
             toolchain_root: None,
@@ -337,6 +378,16 @@ impl Crate {
     #[must_use]
     pub fn panic_unwind(mut self) -> Self {
         self.panic_mode = Some(PanicMode::Unwind);
+        self
+    }
+
+    /// Select the panic message formatting mode (`--panic-fmt minimal|full`).
+    ///
+    /// Release profiles default to [`PanicFmt::Minimal`] so `core::fmt::Formatter` is omitted
+    /// from panic paths; pass [`PanicFmt::Full`] to keep formatted panic messages in release.
+    #[must_use]
+    pub fn panic_fmt(mut self, mode: PanicFmt) -> Self {
+        self.panic_fmt = Some(mode);
         self
     }
 
@@ -824,6 +875,11 @@ impl Crate {
         if let Some(panic) = self.panic_mode {
             args.push(OsString::from("--panic"));
             args.push(OsString::from(panic.as_str()));
+        }
+
+        if let Some(panic_fmt) = self.panic_fmt {
+            args.push(OsString::from("--panic-fmt"));
+            args.push(OsString::from(panic_fmt.as_str()));
         }
 
         for cfg in &self.cfgs {
@@ -1844,6 +1900,7 @@ pub struct SingleFile {
     source_map: bool,
     debug_names: bool,
     panic_mode: Option<PanicMode>,
+    panic_fmt: Option<PanicFmt>,
     edition: Option<String>,
     cfgs: Vec<String>,
     externs: Vec<(String, PathBuf)>,
@@ -1868,6 +1925,7 @@ impl SingleFile {
             source_map: true,
             debug_names: false,
             panic_mode: None,
+            panic_fmt: None,
             edition: None,
             cfgs: Vec::new(),
             externs: Vec::new(),
@@ -1987,6 +2045,16 @@ impl SingleFile {
     #[must_use]
     pub fn panic_unwind(mut self) -> Self {
         self.panic_mode = Some(PanicMode::Unwind);
+        self
+    }
+
+    /// Select the panic message formatting mode (`--panic-fmt minimal|full`).
+    ///
+    /// Release profiles default to [`PanicFmt::Minimal`] so `core::fmt::Formatter` is omitted
+    /// from panic paths; pass [`PanicFmt::Full`] to keep formatted panic messages in release.
+    #[must_use]
+    pub fn panic_fmt(mut self, mode: PanicFmt) -> Self {
+        self.panic_fmt = Some(mode);
         self
     }
 
@@ -2222,6 +2290,11 @@ impl SingleFile {
         if let Some(panic) = self.panic_mode {
             args.push(OsString::from("--panic"));
             args.push(OsString::from(panic.as_str()));
+        }
+
+        if let Some(panic_fmt) = self.panic_fmt {
+            args.push(OsString::from("--panic-fmt"));
+            args.push(OsString::from(panic_fmt.as_str()));
         }
 
         if let Some(edition) = &self.edition {
@@ -3651,5 +3724,53 @@ mod tests {
         assert!(recorded
             .windows(2)
             .any(|w| w == ["--message-format", "json"]));
+    }
+
+    #[test]
+    fn crate_and_single_file_forward_panic_fmt_flag() {
+        assert_eq!(crate::PanicFmt::Minimal.as_str(), "minimal");
+        assert_eq!(crate::PanicFmt::Full.as_str(), "full");
+        assert_eq!(crate::PanicFmt::parse("minimal"), Some(PanicFmt::Minimal));
+        assert_eq!(crate::PanicFmt::parse("full"), Some(PanicFmt::Full));
+        assert_eq!(crate::PanicFmt::parse("invalid"), None);
+        assert_eq!(PanicFmt::Minimal.to_string(), "minimal");
+        assert_eq!(PanicFmt::Full.to_string(), "full");
+
+        let default_crate_args: Vec<String> = Crate::new("client")
+            .build_args(
+                Path::new("/out"),
+                Path::new("/target"),
+                Profile::ReleaseSpeed,
+                None,
+            )
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!default_crate_args.contains(&"--panic-fmt".to_owned()));
+
+        let full_crate_args: Vec<String> = Crate::new("client")
+            .panic_fmt(PanicFmt::Full)
+            .build_args(
+                Path::new("/out"),
+                Path::new("/target"),
+                Profile::ReleaseSpeed,
+                None,
+            )
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(full_crate_args
+            .windows(2)
+            .any(|w| w == ["--panic-fmt", "full"]));
+
+        let minimal_single_args: Vec<String> = SingleFile::new("app.rs")
+            .panic_fmt(PanicFmt::Minimal)
+            .build_args(Path::new("/out/app.mjs"), Profile::Dev, None)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(minimal_single_args
+            .windows(2)
+            .any(|w| w == ["--panic-fmt", "minimal"]));
     }
 }

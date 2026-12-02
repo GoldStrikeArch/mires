@@ -103,6 +103,7 @@ pub fn run_build(opts: &BuildCliOptions) -> Result<()> {
         mires_root_override: opts.mires_root.as_deref(),
         profile: ctx.config.profile,
         panic: ctx.config.panic,
+        panic_fmt: ctx.config.panic_fmt,
         clean: false,
         verbose: opts.verbose,
     })?;
@@ -171,6 +172,7 @@ pub fn run_check(opts: &BuildCliOptions) -> Result<()> {
         mires_root_override: opts.mires_root.as_deref(),
         profile: ctx.config.profile,
         panic: ctx.config.panic,
+        panic_fmt: ctx.config.panic_fmt,
         clean: false,
         verbose: opts.verbose,
     })?;
@@ -1612,6 +1614,7 @@ export function add(a, b) { return a + b; }
                 npm: false,
                 npm_config: metadata::ResolvedNpmConfig::default(),
                 panic: PanicMode::Unwind,
+                panic_fmt: crate::cli::PanicFmt::Full,
                 out_dir,
                 shim_module: "./shim.mjs".to_owned(),
                 chunks: Vec::new(),

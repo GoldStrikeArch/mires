@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::cli::{
     normalize_reexport_crate, BuildCliOptions, DiscoverChunks, MessageFormat, OutputFormat,
-    PanicMode, Profile, RuntimeMode, TargetSelection,
+    PanicFmt, PanicMode, Profile, RuntimeMode, TargetSelection,
 };
 use crate::error::{command_failed, io_err, MiresError, Result};
 
@@ -73,6 +73,7 @@ pub struct ResolvedConfig {
     pub npm: bool,
     pub npm_config: ResolvedNpmConfig,
     pub panic: PanicMode,
+    pub panic_fmt: PanicFmt,
     pub out_dir: PathBuf,
     pub shim_module: String,
     pub chunks: Vec<ChunkRequest>,
@@ -106,6 +107,8 @@ pub struct MiresMetadata {
     pub npm: Option<NpmMetadata>,
     pub shim_module: Option<String>,
     pub panic: Option<String>,
+    #[serde(alias = "panic_fmt")]
+    pub panic_fmt: Option<String>,
     pub chunks: Option<ChunksMetadata>,
     pub islands: Option<Vec<String>>,
     pub shared_chunk: Option<String>,
@@ -464,6 +467,12 @@ pub fn merge_config(
         PanicMode::parse,
         "unwind` or `abort",
     )?;
+    let meta_panic_fmt = parse_opt_field(
+        "panic-fmt",
+        meta.panic_fmt.as_deref(),
+        PanicFmt::parse,
+        "minimal` or `full",
+    )?;
     let meta_discover_chunks = parse_opt_field(
         "discover-chunks",
         meta.discover_chunks.as_deref(),
@@ -502,6 +511,10 @@ pub fn merge_config(
     };
 
     let cargo_release = cli.release || profile.is_release();
+    let panic_fmt = cli
+        .panic_fmt
+        .or(meta_panic_fmt)
+        .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
 
     let out_dir = if let Some(dir) = &cli.out_dir {
         dir.clone()
@@ -541,6 +554,7 @@ pub fn merge_config(
         npm,
         npm_config,
         panic,
+        panic_fmt,
         out_dir,
         shim_module,
         chunks,
@@ -953,6 +967,7 @@ mod tests {
         assert!(!cfg.npm);
         assert_eq!(cfg.npm_config, ResolvedNpmConfig::default());
         assert_eq!(cfg.panic, PanicMode::Abort);
+        assert_eq!(cfg.panic_fmt, PanicFmt::Full);
         assert_eq!(cfg.out_dir, PathBuf::from("/ws/target/mires"));
         assert_eq!(cfg.shim_module, "./shim.mjs");
         assert!(cfg.reexport.is_empty());
@@ -970,6 +985,7 @@ mod tests {
             npm: Some(NpmMetadata::Enabled(true)),
             shim_module: Some("./runtime/rt.mjs".to_owned()),
             panic: Some("unwind".to_owned()),
+            panic_fmt: Some("full".to_owned()),
             chunks: None,
             islands: None,
             shared_chunk: None,
@@ -996,6 +1012,7 @@ mod tests {
         assert!(cfg.npm);
         assert_eq!(cfg.shim_module, "./runtime/rt.mjs");
         assert_eq!(cfg.panic, PanicMode::Unwind);
+        assert_eq!(cfg.panic_fmt, PanicFmt::Full);
         assert_eq!(cfg.discover_chunks, DiscoverChunks::Off);
         assert_eq!(
             cfg.reexport,
@@ -1013,6 +1030,7 @@ mod tests {
             out_dir: Some(PathBuf::from("override-out")),
             npm: Some(false),
             panic: Some(PanicMode::Abort),
+            panic_fmt: Some(PanicFmt::Minimal),
             discover_chunks: Some(DiscoverChunks::On),
             shim_module: Some("topcoat-dom".to_owned()),
             shared_chunk: Some("common".to_owned()),
@@ -1042,6 +1060,7 @@ mod tests {
         assert_eq!(cfg2.out_dir, PathBuf::from("override-out"));
         assert!(!cfg2.npm);
         assert_eq!(cfg2.panic, PanicMode::Abort);
+        assert_eq!(cfg2.panic_fmt, PanicFmt::Minimal);
         assert_eq!(cfg2.discover_chunks, DiscoverChunks::On);
         assert_eq!(cfg2.shim_module, "topcoat-dom");
         assert_eq!(cfg2.shared_chunk.as_deref(), Some("common"));
@@ -1073,6 +1092,7 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.profile, Profile::ReleaseSpeed);
         assert!(cfg.cargo_release);
+        assert_eq!(cfg.panic_fmt, PanicFmt::Minimal);
 
         // --release respects release-size from metadata
         let meta_size = MiresMetadata {
@@ -1474,6 +1494,62 @@ mod tests {
             Path::new("/ws/target"),
         )
         .is_err());
+
+        let bad_panic_fmt = MiresMetadata {
+            panic_fmt: Some("compact".to_owned()),
+            ..Default::default()
+        };
+        assert!(merge_config(
+            &BuildCliOptions::default(),
+            &bad_panic_fmt,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn parses_panic_fmt_metadata_kebab_and_snake_case_with_precedence() {
+        let meta_kebab = parse_mires_metadata(&serde_json::json!({
+            "mires": { "panic-fmt": "full" }
+        }))
+        .unwrap();
+        assert_eq!(meta_kebab.panic_fmt.as_deref(), Some("full"));
+
+        let meta_snake = parse_mires_metadata(&serde_json::json!({
+            "mires": { "panic_fmt": "full" }
+        }))
+        .unwrap();
+        assert_eq!(meta_snake.panic_fmt.as_deref(), Some("full"));
+
+        // Release profile defaults to Minimal, metadata overrides to Full, CLI overrides metadata.
+        let cli_release = BuildCliOptions {
+            release: true,
+            ..Default::default()
+        };
+        let cfg_meta = merge_config(
+            &cli_release,
+            &meta_snake,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert_eq!(cfg_meta.profile, Profile::ReleaseSpeed);
+        assert_eq!(cfg_meta.panic_fmt, PanicFmt::Full);
+
+        let cli_override = BuildCliOptions {
+            release: true,
+            panic_fmt: Some(PanicFmt::Minimal),
+            ..Default::default()
+        };
+        let cfg_cli = merge_config(
+            &cli_override,
+            &meta_snake,
+            Path::new("/ws"),
+            Path::new("/ws/target"),
+        )
+        .unwrap();
+        assert_eq!(cfg_cli.panic_fmt, PanicFmt::Minimal);
     }
 
     #[test]

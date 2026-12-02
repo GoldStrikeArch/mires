@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::cli::PanicMode;
+use crate::cli::{PanicFmt, PanicMode, Profile};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::patch;
 use crate::sysroot::{scrub_cargo_env, sha256_file};
@@ -24,6 +24,7 @@ pub struct SysrootKeyInput<'a> {
     pub dylib_path: &'a Path,
     pub channel: &'a str,
     pub panic: PanicMode,
+    pub panic_fmt: PanicFmt,
     pub target_spec: Option<&'a Path>,
     pub emit_args_raw: &'a str,
     pub rust_opt_level: Option<&'a str>,
@@ -115,6 +116,10 @@ pub fn compute_sysroot_key(input: &SysrootKeyInput<'_>) -> Result<String> {
         let _ = writeln!(material, "unwind-patches={unwind_patches_hash}");
     }
 
+    if input.panic_fmt == PanicFmt::Minimal {
+        let _ = writeln!(material, "panic-fmt=minimal");
+    }
+
     Ok(mires_config::sha256_bytes(material.as_bytes()))
 }
 
@@ -166,6 +171,7 @@ pub fn keyed_sysroot_is_ready(
     expected_key: &str,
     expected_args: &str,
     expected_opt: &str,
+    expected_panic_fmt: PanicFmt,
 ) -> bool {
     if !sysroot_has_core_libs(sysroot, target_name) {
         return false;
@@ -189,11 +195,39 @@ pub fn keyed_sysroot_is_ready(
             return false;
         }
     }
+    if let Ok(recorded_panic_fmt) = fs::read_to_string(sysroot.join(".panic-fmt")) {
+        if !recorded_panic_fmt.trim().is_empty()
+            && recorded_panic_fmt.trim() != expected_panic_fmt.as_str()
+        {
+            return false;
+        }
+    }
     true
 }
 
-/// Build (or reuse) a keyed Mires sysroot in 100% pure Rust.
+fn infer_default_panic_fmt(emit_args_raw: &str) -> PanicFmt {
+    let mut profile: Option<Profile> = None;
+    for token in emit_args_raw.split_whitespace() {
+        if let Some(raw) = token.strip_prefix("js-profile=") {
+            if let Some(parsed) = Profile::parse(raw) {
+                profile = Some(parsed);
+            }
+        }
+    }
+    profile.map_or(PanicFmt::Full, PanicFmt::default_for_profile)
+}
+
+/// Build (or reuse) a keyed Mires sysroot in 100% pure Rust using the profile's default
+/// panic formatting mode (`full` for `dev`, `minimal` for release profiles).
 pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
+    build_sysroot_native_with_panic_fmt(req, infer_default_panic_fmt(req.emit_args_raw))
+}
+
+/// Build (or reuse) a keyed Mires sysroot in 100% pure Rust with an explicit [`PanicFmt`] mode.
+pub fn build_sysroot_native_with_panic_fmt(
+    req: &SysrootBuildRequest<'_>,
+    panic_fmt: PanicFmt,
+) -> Result<PathBuf> {
     if let Some(opt) = req.rust_opt_level {
         if !matches!(opt, "" | "0" | "1" | "2" | "3" | "s" | "z") {
             return Err(MiresError::Config(format!(
@@ -212,6 +246,7 @@ pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
         dylib_path: req.dylib_path,
         channel: req.channel,
         panic: req.panic,
+        panic_fmt,
         target_spec: req.target_spec,
         emit_args_raw: req.emit_args_raw,
         rust_opt_level: req.rust_opt_level,
@@ -228,6 +263,7 @@ pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
             &key,
             &normalized_args,
             rust_opt_str,
+            panic_fmt,
         )
     {
         if req.verbose {
@@ -258,13 +294,14 @@ pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
             &key,
             &normalized_args,
             rust_opt_str,
+            panic_fmt,
         )
     {
         return Ok(sysroot_dir);
     }
 
     eprintln!(
-        "cargo-mires: building sysroot (target={target_name}, key={}...)",
+        "cargo-mires: building sysroot (target={target_name}, panic-fmt={panic_fmt}, key={}...)",
         &key[..12]
     );
     let started = Instant::now();
@@ -282,6 +319,7 @@ pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
         &target_arg,
         target_name,
         &normalized_args,
+        panic_fmt,
         &key,
     )?;
 
@@ -292,6 +330,7 @@ pub fn build_sysroot_native(req: &SysrootBuildRequest<'_>) -> Result<PathBuf> {
         &target_arg,
         target_name,
         &normalized_args,
+        panic_fmt,
         &key,
     )?;
 
@@ -311,6 +350,7 @@ fn compile_stdlib_crates(
     target_arg: &str,
     target_name: &str,
     normalized_args: &str,
+    panic_fmt: PanicFmt,
     key: &str,
 ) -> Result<()> {
     let core_manifest = stdlib_dir.join("library/core/Cargo.toml");
@@ -348,7 +388,7 @@ fn compile_stdlib_crates(
         remove_if_exists(&stdlib_dir.join("library/target"))?;
     }
 
-    let rustflags_vec = build_sysroot_rustflags(req, normalized_args);
+    let rustflags_vec = build_sysroot_rustflags(req, normalized_args, panic_fmt);
     let target_env_var = format!(
         "CARGO_TARGET_{}_RUSTFLAGS",
         target_name
@@ -422,7 +462,11 @@ fn compile_stdlib_crates(
     Ok(())
 }
 
-fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str) -> Vec<String> {
+fn build_sysroot_rustflags(
+    req: &SysrootBuildRequest<'_>,
+    normalized_args: &str,
+    panic_fmt: PanicFmt,
+) -> Vec<String> {
     let mut flags = Vec::new();
     if req.panic == PanicMode::Unwind {
         flags.push("-Zunstable-options".to_owned());
@@ -435,6 +479,11 @@ fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str)
     flags.push("-Coverflow-checks=off".to_owned());
     flags.push("-Cdebug-assertions=off".to_owned());
     flags.push("-Cdebuginfo=0".to_owned());
+    flags.push("--check-cfg=cfg(mires_panic_fmt_minimal)".to_owned());
+    if panic_fmt == PanicFmt::Minimal {
+        flags.push("--cfg".to_owned());
+        flags.push("mires_panic_fmt_minimal".to_owned());
+    }
     flags.push(format!("-Cllvm-args=js-producer={}", req.dylib_sha256));
     for arg in normalized_args.split_whitespace() {
         flags.push(format!("-Cllvm-args={arg}"));
@@ -445,6 +494,10 @@ fn build_sysroot_rustflags(req: &SysrootBuildRequest<'_>, normalized_args: &str)
     flags
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal sysroot staging helper passes explicit paths and mode parameters"
+)]
 fn stage_and_install_sysroot(
     req: &SysrootBuildRequest<'_>,
     stdlib_dir: &Path,
@@ -452,6 +505,7 @@ fn stage_and_install_sysroot(
     target_arg: &str,
     target_name: &str,
     normalized_args: &str,
+    panic_fmt: PanicFmt,
     key: &str,
 ) -> Result<PathBuf> {
     fs::create_dir_all(req.sysroots_dir).map_err(|err| {
@@ -509,6 +563,7 @@ fn stage_and_install_sysroot(
             &install_lib,
             target_arg,
             normalized_args,
+            panic_fmt,
             key,
         )?;
     }
@@ -524,6 +579,7 @@ fn stage_and_install_sysroot(
             &install_lib,
             target_arg,
             normalized_args,
+            panic_fmt,
             key,
         )?;
     }
@@ -537,6 +593,11 @@ fn stage_and_install_sysroot(
         .map_err(|err| io_err("failed to write `.cache-key`", err))?;
     fs::write(install_dir.join(".target"), target_name.as_bytes())
         .map_err(|err| io_err("failed to write `.target`", err))?;
+    fs::write(
+        install_dir.join(".panic-fmt"),
+        panic_fmt.as_str().as_bytes(),
+    )
+    .map_err(|err| io_err("failed to write `.panic-fmt`", err))?;
 
     remove_if_exists(sysroot_dir)?;
     fs::rename(&install_dir, sysroot_dir).map_err(|err| {
@@ -566,6 +627,7 @@ fn compile_mires_sysroot_crate(
     install_lib: &Path,
     target_arg: &str,
     normalized_args: &str,
+    panic_fmt: PanicFmt,
     key: &str,
 ) -> Result<()> {
     if req.verbose {
@@ -601,7 +663,11 @@ fn compile_mires_sysroot_crate(
         .arg("-Cdebug-assertions=off")
         .arg("-Cdebuginfo=0")
         .arg(format!("-Copt-level={opt_level}"))
-        .arg(format!("-Cmetadata=mires_{crate_name}_{hash}"))
+        .arg("--check-cfg=cfg(mires_panic_fmt_minimal)");
+    if panic_fmt == PanicFmt::Minimal {
+        cmd.arg("--cfg").arg("mires_panic_fmt_minimal");
+    }
+    cmd.arg(format!("-Cmetadata=mires_{crate_name}_{hash}"))
         .arg(format!("-Cextra-filename=-{hash}"))
         .arg("--remap-path-prefix")
         .arg(format!("{remap}="))
@@ -1006,29 +1072,77 @@ mod tests {
         let spec = repo_root.join("targets/mires32-unwind.json");
 
         let cases = [
-            ("js-profile=dev", PanicMode::Unwind),
-            ("js-profile=dev", PanicMode::Abort),
-            ("js-profile=release-speed", PanicMode::Unwind),
-            ("js-profile=release-size", PanicMode::Unwind),
-            ("js-profile=release-balanced", PanicMode::Abort),
-            ("js-names=mangled", PanicMode::Unwind),
+            ("js-profile=dev", PanicMode::Unwind, PanicFmt::Full, None),
+            (
+                "js-profile=dev",
+                PanicMode::Abort,
+                PanicFmt::Full,
+                Some("full"),
+            ),
+            (
+                "js-profile=release-speed",
+                PanicMode::Unwind,
+                PanicFmt::Full,
+                None,
+            ),
+            (
+                "js-profile=release-size",
+                PanicMode::Unwind,
+                PanicFmt::Full,
+                None,
+            ),
+            (
+                "js-profile=release-balanced",
+                PanicMode::Abort,
+                PanicFmt::Full,
+                None,
+            ),
+            ("js-names=mangled", PanicMode::Unwind, PanicFmt::Full, None),
+            (
+                "js-profile=release-speed",
+                PanicMode::Abort,
+                PanicFmt::Minimal,
+                Some("minimal"),
+            ),
+            (
+                "js-profile=release-size",
+                PanicMode::Unwind,
+                PanicFmt::Minimal,
+                Some("minimal"),
+            ),
         ];
 
-        let mut unwind_profile_keys = Vec::new();
-        for (raw_args, panic) in cases {
+        let mut unwind_full_profile_keys = Vec::new();
+        let mut abort_full_key = None;
+        let mut abort_minimal_key = None;
+        let mut unwind_minimal_key = None;
+        for (raw_args, panic, panic_fmt, shell_panic_fmt) in cases {
             let rust_key = compute_sysroot_key(&SysrootKeyInput {
                 sources_root: repo_root,
                 dylib_path: &dylib,
                 channel: &channel,
                 panic,
+                panic_fmt,
                 target_spec: (panic == PanicMode::Unwind).then_some(spec.as_path()),
                 emit_args_raw: raw_args,
                 rust_opt_level: None,
             })
             .unwrap();
 
-            if panic == PanicMode::Unwind && raw_args.starts_with("js-profile=") {
-                unwind_profile_keys.push(rust_key.clone());
+            if panic == PanicMode::Unwind
+                && panic_fmt == PanicFmt::Full
+                && raw_args.starts_with("js-profile=")
+            {
+                unwind_full_profile_keys.push(rust_key.clone());
+            }
+            if panic == PanicMode::Abort && panic_fmt == PanicFmt::Full {
+                abort_full_key = Some(rust_key.clone());
+            }
+            if panic == PanicMode::Abort && panic_fmt == PanicFmt::Minimal {
+                abort_minimal_key = Some(rust_key.clone());
+            }
+            if panic == PanicMode::Unwind && panic_fmt == PanicFmt::Minimal {
+                unwind_minimal_key = Some(rust_key.clone());
             }
 
             let mut cmd = Command::new("bash");
@@ -1037,11 +1151,15 @@ mod tests {
                 .current_dir(repo_root)
                 .env("JS_EXTRA_ARGS", raw_args)
                 .env("JSC_PANIC", panic.as_str())
+                .env_remove("JSC_PANIC_FMT")
                 .env_remove("JSC_SYSROOT_ARGS")
                 .env_remove("JSC_RUST_OPT_LEVEL")
                 .env_remove("JSC_TARGET")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
+            if let Some(env_fmt) = shell_panic_fmt {
+                cmd.env("JSC_PANIC_FMT", env_fmt);
+            }
             scrub_cargo_env(&mut cmd);
 
             let output = cmd.output().unwrap();
@@ -1055,12 +1173,56 @@ mod tests {
 
             assert_eq!(
                 rust_key, shell_key,
-                "key mismatch for args=`{raw_args}` panic={panic}"
+                "key mismatch for args=`{raw_args}` panic={panic} panic_fmt={panic_fmt}"
             );
         }
 
-        // All valid profiles share a single sysroot per panic mode.
-        assert_eq!(unwind_profile_keys.len(), 3);
-        assert!(unwind_profile_keys.windows(2).all(|w| w[0] == w[1]));
+        // All valid profiles share a single sysroot per (panic mode, panic_fmt).
+        assert_eq!(unwind_full_profile_keys.len(), 3);
+        assert!(unwind_full_profile_keys.windows(2).all(|w| w[0] == w[1]));
+        // Minimal and Full panic formatting produce distinct cache keys in both abort and unwind.
+        assert_ne!(abort_full_key, abort_minimal_key);
+        assert_ne!(
+            unwind_full_profile_keys.first(),
+            unwind_minimal_key.as_ref()
+        );
+    }
+
+    #[test]
+    fn sysroot_rustflags_always_check_cfg_and_gate_minimal_cfg() {
+        let req = SysrootBuildRequest {
+            sources_root: Path::new("/mires"),
+            cache_root: Path::new("/mires/build"),
+            sysroots_dir: Path::new("/mires/build/sysroots"),
+            dylib_path: Path::new("/mires/target/release/librustc_codegen_mires.dylib"),
+            dylib_sha256: "deadbeef",
+            channel: "nightly",
+            target_spec: None,
+            panic: PanicMode::Abort,
+            emit_args_raw: "js-profile=release-speed",
+            rust_opt_level: None,
+            clean: false,
+            verbose: false,
+        };
+        let full_flags = build_sysroot_rustflags(&req, "", PanicFmt::Full);
+        assert!(full_flags.contains(&"--check-cfg=cfg(mires_panic_fmt_minimal)".to_owned()));
+        assert!(!full_flags.contains(&"mires_panic_fmt_minimal".to_owned()));
+
+        let min_flags = build_sysroot_rustflags(&req, "", PanicFmt::Minimal);
+        assert!(min_flags.contains(&"--check-cfg=cfg(mires_panic_fmt_minimal)".to_owned()));
+        assert!(min_flags
+            .windows(2)
+            .any(|w| w == ["--cfg", "mires_panic_fmt_minimal"]));
+
+        assert_eq!(infer_default_panic_fmt("js-profile=dev"), PanicFmt::Full);
+        assert_eq!(
+            infer_default_panic_fmt("js-profile=release-speed"),
+            PanicFmt::Minimal
+        );
+        assert_eq!(
+            infer_default_panic_fmt("js-profile=release-size"),
+            PanicFmt::Minimal
+        );
+        assert_eq!(infer_default_panic_fmt(""), PanicFmt::Full);
     }
 }

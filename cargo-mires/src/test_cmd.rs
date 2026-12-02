@@ -12,7 +12,7 @@ use std::time::Instant;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::cli::{PanicMode, Profile, TestCliOptions};
+use crate::cli::{PanicFmt, PanicMode, Profile, TestCliOptions};
 use crate::error::{command_failed, io_err, MiresError, Result};
 use crate::metadata;
 use crate::sysroot::{self, SysrootRequest, ToolchainInfo};
@@ -99,11 +99,12 @@ pub struct ParsedTestRun {
 /// Execute `cargo mires test`.
 pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     let started = Instant::now();
-    let (profile, panic) = resolve_test_profile_and_panic(opts);
+    let (profile, panic, panic_fmt) = resolve_test_settings(opts);
     let toolchain = sysroot::ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
         profile,
         panic,
+        panic_fmt,
         clean: false,
         verbose: opts.verbose,
     })?;
@@ -148,7 +149,7 @@ pub fn run_test(opts: &TestCliOptions) -> Result<()> {
     Ok(())
 }
 
-fn resolve_test_profile_and_panic(opts: &TestCliOptions) -> (Profile, PanicMode) {
+fn resolve_test_settings(opts: &TestCliOptions) -> (Profile, PanicMode, PanicFmt) {
     let meta = if opts.profile.is_none() || opts.panic.is_none() {
         metadata::try_load_sysroot_metadata(opts.manifest_path.as_deref(), opts.package.as_deref())
     } else {
@@ -176,7 +177,11 @@ fn resolve_test_profile_and_panic(opts: &TestCliOptions) -> (Profile, PanicMode)
     };
 
     let panic = opts.panic.or(meta_panic).unwrap_or(PanicMode::Unwind);
-    (profile, panic)
+    // Test runs always default to `full` panic formatting (even with `--release`) so
+    // `#[should_panic(expected = "...")]` assertions work unless `--panic-fmt minimal`
+    // is explicitly requested on the CLI.
+    let panic_fmt = opts.panic_fmt.unwrap_or(PanicFmt::Full);
+    (profile, panic, panic_fmt)
 }
 
 fn compute_test_build_fp(
@@ -957,5 +962,41 @@ test result: \x1b[32mok\x1b[0m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 fil
         assert_ne!(base, with_str_prov);
         assert_ne!(base, with_witness);
         assert_ne!(with_str_prov, with_witness);
+    }
+
+    #[test]
+    fn test_settings_default_to_full_panic_fmt_even_in_release() {
+        let dev = TestCliOptions {
+            profile: Some(Profile::Dev),
+            panic: Some(PanicMode::Unwind),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_test_settings(&dev),
+            (Profile::Dev, PanicMode::Unwind, PanicFmt::Full)
+        );
+
+        let release = TestCliOptions {
+            release: true,
+            profile: Some(Profile::ReleaseSpeed),
+            panic: Some(PanicMode::Unwind),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_test_settings(&release),
+            (Profile::ReleaseSpeed, PanicMode::Unwind, PanicFmt::Full)
+        );
+
+        let explicit_minimal = TestCliOptions {
+            release: true,
+            profile: Some(Profile::ReleaseSize),
+            panic: Some(PanicMode::Unwind),
+            panic_fmt: Some(PanicFmt::Minimal),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_test_settings(&explicit_minimal),
+            (Profile::ReleaseSize, PanicMode::Unwind, PanicFmt::Minimal)
+        );
     }
 }

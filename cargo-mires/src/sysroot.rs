@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::cli::{PanicMode, Profile, SysrootCliOptions};
+use crate::cli::{PanicFmt, PanicMode, Profile, SysrootCliOptions};
 use crate::error::{MiresError, Result};
 use crate::metadata;
 use crate::sysroot_build::{self, SysrootBuildRequest};
@@ -34,13 +34,14 @@ pub struct SysrootRequest<'a> {
     pub mires_root_override: Option<&'a Path>,
     pub profile: Profile,
     pub panic: PanicMode,
+    pub panic_fmt: PanicFmt,
     pub clean: bool,
     pub verbose: bool,
 }
 
 /// Execute `cargo mires sysroot [--clean]`.
 pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
-    let meta = if opts.profile.is_none() || opts.panic.is_none() {
+    let meta = if opts.profile.is_none() || opts.panic.is_none() || opts.panic_fmt.is_none() {
         metadata::try_load_sysroot_metadata(opts.manifest_path.as_deref(), opts.package.as_deref())
     } else {
         None
@@ -54,6 +55,10 @@ pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
         .as_ref()
         .and_then(|m| m.panic.as_deref())
         .and_then(PanicMode::parse);
+    let meta_panic_fmt = meta
+        .as_ref()
+        .and_then(|m| m.panic_fmt.as_deref())
+        .and_then(PanicFmt::parse);
 
     let profile = if let Some(explicit) = opts.profile {
         explicit
@@ -66,11 +71,16 @@ pub fn run_sysroot_cmd(opts: &SysrootCliOptions) -> Result<()> {
         meta_profile.unwrap_or(Profile::Dev)
     };
     let panic = opts.panic.or(meta_panic).unwrap_or(PanicMode::Abort);
+    let panic_fmt = opts
+        .panic_fmt
+        .or(meta_panic_fmt)
+        .unwrap_or_else(|| PanicFmt::default_for_profile(profile));
 
     let info = ensure_sysroot(&SysrootRequest {
         mires_root_override: opts.mires_root.as_deref(),
         profile,
         panic,
+        panic_fmt,
         clean: opts.clean,
         verbose: opts.verbose,
     })?;
@@ -106,20 +116,23 @@ fn ensure_from_source_checkout(
     let (target_arg, target_name, is_json_target) = resolve_target(&spec_path, req.panic)?;
 
     let emit_args = format!("js-profile={}", req.profile.as_str());
-    let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
-        sources_root: checkout_root,
-        cache_root: &checkout_root.join("build"),
-        sysroots_dir: &checkout_root.join("build/sysroots"),
-        dylib_path: &dylib_path,
-        dylib_sha256: &dylib_sha256,
-        channel: &channel,
-        target_spec: is_json_target.then_some(spec_path.as_path()),
-        panic: req.panic,
-        emit_args_raw: &emit_args,
-        rust_opt_level: None,
-        clean: req.clean,
-        verbose: req.verbose,
-    })?;
+    let sysroot_dir = sysroot_build::build_sysroot_native_with_panic_fmt(
+        &SysrootBuildRequest {
+            sources_root: checkout_root,
+            cache_root: &checkout_root.join("build"),
+            sysroots_dir: &checkout_root.join("build/sysroots"),
+            dylib_path: &dylib_path,
+            dylib_sha256: &dylib_sha256,
+            channel: &channel,
+            target_spec: is_json_target.then_some(spec_path.as_path()),
+            panic: req.panic,
+            emit_args_raw: &emit_args,
+            rust_opt_level: None,
+            clean: req.clean,
+            verbose: req.verbose,
+        },
+        req.panic_fmt,
+    )?;
 
     if !sysroot_build::sysroot_has_core_libs(&sysroot_dir, &target_name) {
         return Err(MiresError::Toolchain(format!(
@@ -174,33 +187,56 @@ fn ensure_from_installed_bundle(
     let (target_arg, target_name, is_json_target) = resolve_target(&spec_path, req.panic)?;
 
     // Fast path: reuse a prebuilt sysroot from `manifest.json` instantaneously (no `rust-src` needed!).
+    let explicit_key = format!(
+        "{}:{}:{}",
+        req.profile.as_str(),
+        req.panic.as_str(),
+        req.panic_fmt.as_str()
+    );
     let profile_key = format!("{}:{}", req.profile.as_str(), req.panic.as_str());
-    if !req.clean {
-        if let Some(rel) = manifest.prebuilt_sysroots.get(&profile_key) {
-            let candidate = bundle_root.join(rel);
-            if sysroot_build::sysroot_has_core_libs(&candidate, &target_name) {
-                if req.verbose {
-                    eprintln!(
-                        "cargo-mires: using prebuilt sysroot `{profile_key}` at {}",
-                        candidate.display()
-                    );
-                }
-                return Ok(ToolchainInfo {
-                    channel: manifest.channel.clone(),
-                    dylib_path,
-                    dylib_sha256,
-                    jsc_link_path,
-                    jsc_link_sha256,
-                    sysroot_dir: candidate,
-                    target_arg,
-                    target_name,
-                    is_json_target,
-                });
+    let lookup_entry = if !req.clean {
+        manifest
+            .prebuilt_sysroots
+            .get(&explicit_key)
+            .map(|rel| (explicit_key.as_str(), rel))
+            .or_else(|| {
+                (req.panic_fmt == PanicFmt::default_for_profile(req.profile))
+                    .then(|| manifest.prebuilt_sysroots.get(&profile_key))
+                    .flatten()
+                    .map(|rel| (profile_key.as_str(), rel))
+            })
+    } else {
+        None
+    };
+    if let Some((matched_key, rel)) = lookup_entry {
+        let candidate = bundle_root.join(rel);
+        let stamp_ok = fs::read_to_string(candidate.join(".panic-fmt"))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .is_none_or(|recorded| recorded == req.panic_fmt.as_str());
+        if stamp_ok && sysroot_build::sysroot_has_core_libs(&candidate, &target_name) {
+            if req.verbose {
+                eprintln!(
+                    "cargo-mires: using prebuilt sysroot `{matched_key}` at {}",
+                    candidate.display()
+                );
             }
+            return Ok(ToolchainInfo {
+                channel: manifest.channel.clone(),
+                dylib_path,
+                dylib_sha256,
+                jsc_link_path,
+                jsc_link_sha256,
+                sysroot_dir: candidate,
+                target_arg,
+                target_name,
+                is_json_target,
+            });
         }
     }
 
-    // Custom profile/panic fallback: build on-demand using bundled `patches/` and `mires-std/`.
+    // Custom profile/panic/panic-fmt fallback: build on-demand using bundled `patches/` and `mires-std/`.
     if !manifest.has_sysroot_sources
         || !bundle_root.join("patches").is_dir()
         || !bundle_root.join("mires-std").is_dir()
@@ -211,7 +247,7 @@ fn ensure_from_installed_bundle(
             .map(String::as_str)
             .collect();
         return Err(MiresError::Toolchain(format!(
-            "installed toolchain at `{}` has no prebuilt sysroot for `{profile_key}` \
+            "installed toolchain at `{}` has no prebuilt sysroot for `{explicit_key}` \
              (bundled: [{}]) and does not include sysroot sources for on-demand rebuilds",
             bundle_root.display(),
             available.join(", ")
@@ -219,20 +255,23 @@ fn ensure_from_installed_bundle(
     }
 
     let emit_args = format!("js-profile={}", req.profile.as_str());
-    let sysroot_dir = sysroot_build::build_sysroot_native(&SysrootBuildRequest {
-        sources_root: bundle_root,
-        cache_root: bundle_root,
-        sysroots_dir: &bundle_root.join("sysroots"),
-        dylib_path: &dylib_path,
-        dylib_sha256: &dylib_sha256,
-        channel: &manifest.channel,
-        target_spec: is_json_target.then_some(spec_path.as_path()),
-        panic: req.panic,
-        emit_args_raw: &emit_args,
-        rust_opt_level: None,
-        clean: req.clean,
-        verbose: req.verbose,
-    })?;
+    let sysroot_dir = sysroot_build::build_sysroot_native_with_panic_fmt(
+        &SysrootBuildRequest {
+            sources_root: bundle_root,
+            cache_root: bundle_root,
+            sysroots_dir: &bundle_root.join("sysroots"),
+            dylib_path: &dylib_path,
+            dylib_sha256: &dylib_sha256,
+            channel: &manifest.channel,
+            target_spec: is_json_target.then_some(spec_path.as_path()),
+            panic: req.panic,
+            emit_args_raw: &emit_args,
+            rust_opt_level: None,
+            clean: req.clean,
+            verbose: req.verbose,
+        },
+        req.panic_fmt,
+    )?;
 
     Ok(ToolchainInfo {
         channel: manifest.channel.clone(),
@@ -393,6 +432,7 @@ profile = \"minimal\"
             mires_root_override: Some(&root),
             profile: Profile::Dev,
             panic: PanicMode::Unwind,
+            panic_fmt: PanicFmt::Full,
             clean: false,
             verbose: false,
         };
@@ -400,6 +440,13 @@ profile = \"minimal\"
         let first = ensure_from_installed_bundle(&root, &manifest, &req).unwrap();
         assert_eq!(first.dylib_sha256, sha256_file(&dylib_path).unwrap());
         assert_eq!(first.jsc_link_sha256, sha256_file(&jsc_link_path).unwrap());
+
+        // Requesting non-default `Minimal` for `dev:unwind` must not silently reuse the `Full` prebuilt entry.
+        let minimal_req = SysrootRequest {
+            panic_fmt: PanicFmt::Minimal,
+            ..req.clone()
+        };
+        assert!(ensure_from_installed_bundle(&root, &manifest, &minimal_req).is_err());
 
         // Simulate rebuilding `jsc-link` / `runtime/shim.js` without changing backend dylib.
         fs::write(&jsc_link_path, b"fake-jsc-link-v2-with-shim-b").unwrap();

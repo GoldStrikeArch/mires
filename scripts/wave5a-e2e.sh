@@ -262,7 +262,8 @@ for (const [label, mod] of [["dev", devMod], ["release", relMod]]) {
   // 3. const fn panic! works at compile time (VALID_DAY) and runtime
   assert.equal(mod.exerciseConstPanic(10), 25, `${label}: const fn valid path`);
   assert.throws(() => mod.exerciseConstPanic(0), /day must be non-zero/, `${label}: const fn literal panic`);
-  assert.throws(() => mod.exerciseConstPanic(99), /day out of range/, `${label}: const fn display panic`);
+  const expectedDisplayPanic = label === "dev" ? /day out of range/ : /panicked/;
+  assert.throws(() => mod.exerciseConstPanic(99), expectedDisplayPanic, `${label}: const fn display panic`);
 
   // 4. Dependency crate #[js_export] preserved via [package.metadata.mires] reexport
   assert.equal(typeof mod.depBadge, "function", `${label}: reexported depBadge missing`);

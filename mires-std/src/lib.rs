@@ -293,14 +293,34 @@ pub use core_crate::{
 
 /// Default panic handler for `std` crates compiled by `mires`.
 ///
-/// Uses the static-string fast path when available and formats dynamic panic
-/// messages (such as `assert_eq!` or bounds checks) so `catch_unwind` and
-/// `#[should_panic(expected = "...")]` observe the exact message.
+/// Uses the static-string fast path when available. Under
+/// `cfg(mires_panic_fmt_minimal)` (default in release profiles), dynamic panic
+/// messages fall back to `"panicked"` so `core::fmt::Formatter` is never
+/// pulled into programs that do not otherwise format. Otherwise, dynamic panic
+/// messages (such as `assert_eq!` or `panic!("{x}")`) are formatted so
+/// `catch_unwind` and `#[should_panic(expected = "...")]` observe the exact
+/// message.
 #[panic_handler]
 fn panic_handler(info: &core_crate::panic::PanicInfo<'_>) -> ! {
     if let Some(msg) = info.message().as_str() {
         panicking::panic_with_static_str(msg)
     } else {
-        panicking::panic_with_fmt(format_args!("{}", info.message()))
+        #[cfg(mires_panic_fmt_minimal)]
+        {
+            panicking::panic_with_static_str("panicked")
+        }
+        #[cfg(not(mires_panic_fmt_minimal))]
+        {
+            panicking::panic_with_fmt(format_args!("{}", info.message()))
+        }
     }
+}
+
+/// Direct static-string panic hook called by `core::panicking::panic` under
+/// `cfg(all(mires_panic_fmt_minimal, panic = "unwind"))` to avoid packing and
+/// unpacking `&'static str` through `fmt::Arguments::from_str`.
+#[cfg(all(mires_panic_fmt_minimal, panic = "unwind"))]
+#[unsafe(no_mangle)]
+fn __mires_panic_str(msg: &'static str) -> ! {
+    panicking::panic_with_static_str(msg)
 }

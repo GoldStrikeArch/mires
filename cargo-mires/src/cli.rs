@@ -11,6 +11,46 @@ pub use mires_config::{
 
 use crate::error::{MiresError, Result};
 
+/// Panic message formatting mode (`--panic-fmt minimal|full`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PanicFmt {
+    /// Strip `core::fmt::Formatter` from stdlib panic paths (`--cfg mires_panic_fmt_minimal`).
+    Minimal,
+    /// Format dynamic panic messages (e.g. `panic!("{x}")`, `Result::unwrap` Debug payloads).
+    Full,
+}
+
+impl PanicFmt {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Minimal => "minimal",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "minimal" => Some(Self::Minimal),
+            "full" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    /// Profile default: `Full` in `dev`, `Minimal` in release profiles.
+    pub const fn default_for_profile(profile: Profile) -> Self {
+        match profile {
+            Profile::Dev => Self::Full,
+            Profile::ReleaseSpeed | Profile::ReleaseSize => Self::Minimal,
+        }
+    }
+}
+
+impl fmt::Display for PanicFmt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Output message format for `cargo mires build`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum MessageFormat {
@@ -175,6 +215,7 @@ pub struct BuildCliOptions {
     pub source_map: Option<bool>,
     pub npm: Option<bool>,
     pub panic: Option<PanicMode>,
+    pub panic_fmt: Option<PanicFmt>,
     pub mires_root: Option<PathBuf>,
     pub features: Vec<String>,
     pub all_features: bool,
@@ -211,6 +252,7 @@ pub struct TestCliOptions {
     pub release: bool,
     pub profile: Option<Profile>,
     pub panic: Option<PanicMode>,
+    pub panic_fmt: Option<PanicFmt>,
     pub mires_root: Option<PathBuf>,
     pub features: Vec<String>,
     pub all_features: bool,
@@ -231,6 +273,7 @@ pub struct SysrootCliOptions {
     pub release: bool,
     pub profile: Option<Profile>,
     pub panic: Option<PanicMode>,
+    pub panic_fmt: Option<PanicFmt>,
     pub mires_root: Option<PathBuf>,
     pub manifest_path: Option<PathBuf>,
     pub package: Option<String>,
@@ -297,6 +340,7 @@ pub struct CompileCliOptions {
     pub source_map: Option<bool>,
     pub debug_names: bool,
     pub panic: Option<PanicMode>,
+    pub panic_fmt: Option<PanicFmt>,
     pub externs: Vec<String>,
     pub search_dirs: Vec<PathBuf>,
     pub edition: Option<Edition>,
@@ -517,6 +561,15 @@ fn parse_build_like(args: &[String]) -> Result<ParsedSubcommand<BuildCliOptions>
                 })?;
                 opts.panic = Some(panic);
             }
+            "--panic-fmt" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let panic_fmt = PanicFmt::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--panic-fmt` (expected `minimal` or `full`)"
+                    ))
+                })?;
+                opts.panic_fmt = Some(panic_fmt);
+            }
             "--mires-root" => {
                 opts.mires_root = Some(PathBuf::from(take_value(
                     args,
@@ -726,6 +779,15 @@ fn parse_compile(args: &[String]) -> Result<ParsedSubcommand<CompileCliOptions>>
                     ))
                 })?;
                 opts.panic = Some(panic);
+            }
+            "--panic-fmt" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let panic_fmt = PanicFmt::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--panic-fmt` (expected `minimal` or `full`)"
+                    ))
+                })?;
+                opts.panic_fmt = Some(panic_fmt);
             }
             "--extern" => {
                 let raw = take_value(args, &mut index, flag, inline_value)?;
@@ -1077,6 +1139,15 @@ fn parse_test(args: &[String]) -> Result<ParsedSubcommand<TestCliOptions>> {
                 })?;
                 opts.panic = Some(panic);
             }
+            "--panic-fmt" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let panic_fmt = PanicFmt::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--panic-fmt` (expected `minimal` or `full`)"
+                    ))
+                })?;
+                opts.panic_fmt = Some(panic_fmt);
+            }
             "--mires-root" => {
                 opts.mires_root = Some(PathBuf::from(take_value(
                     args,
@@ -1196,6 +1267,15 @@ fn parse_sysroot(args: &[String]) -> Result<ParsedSubcommand<SysrootCliOptions>>
                     ))
                 })?;
                 opts.panic = Some(panic);
+            }
+            "--panic-fmt" => {
+                let raw = take_value(args, &mut index, flag, inline_value)?;
+                let panic_fmt = PanicFmt::parse(&raw).ok_or_else(|| {
+                    MiresError::Cli(format!(
+                        "invalid value `{raw}` for `--panic-fmt` (expected `minimal` or `full`)"
+                    ))
+                })?;
+                opts.panic_fmt = Some(panic_fmt);
             }
             "--mires-root" => {
                 opts.mires_root = Some(PathBuf::from(take_value(
@@ -1546,6 +1626,7 @@ Options:
       --release             Target the `release-speed` profile
       --profile <PROFILE>   Profile: dev|release|release-speed|release-size
       --panic <MODE>        Panic strategy: abort|unwind (default: abort)
+      --panic-fmt <MODE>    Panic message formatting: minimal|full (default: full in dev, minimal in release)
       --mires-root <PATH>   Path to the Mires toolchain checkout or installed bundle
       --manifest-path <P>   Path to Cargo.toml
   -p, --package <NAME>      Package whose `[package.metadata.mires]` to read
@@ -1571,6 +1652,7 @@ Options:
       --release               Compile tests with release optimizations (release-speed)
       --profile <PROFILE>     Profile: dev|release|release-speed|release-size
       --panic <MODE>          Panic strategy: unwind|abort (default: unwind)
+      --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full)
       --mires-root <PATH>     Path to the Mires toolchain checkout or installed bundle
   -F, --features <LIST>       Space or comma separated Cargo features
       --all-features          Activate all available features
@@ -1629,6 +1711,7 @@ Options:
                               Emit source map .map file (default: on)
       --debug-names           Keep readable top-level item names in release builds (js-minify=locals)
       --panic <MODE>          Panic strategy: abort|unwind (default: abort)
+      --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full in dev, minimal in release)
       --extern <NAME=PATH>    Link an external crate rlib (repeatable)
       --search <DIR>          Add a dependency library search directory (repeatable; -L dependency=<DIR>)
       --edition <YEAR>        Rust edition: 2021|2024 (default: 2021)
@@ -1661,6 +1744,7 @@ Options:
                               Emit source map .map files (default: on)
       --npm / --no-npm        Emit package.json in --out-dir
       --panic <MODE>          Panic strategy: abort|unwind (default: abort)
+      --panic-fmt <MODE>      Panic message formatting: minimal|full (default: full in dev, minimal in release)
       --cfg <SPEC>            Add target `--cfg <SPEC>` (repeatable; e.g. `client_mode`)
       --reexport <CRATE>      Re-export `#[js_export]` items from a dependency crate (repeatable)
       --chunk <NAME:ENTRY>    Emit a named code-split chunk (repeatable; role=main)
@@ -2313,6 +2397,105 @@ mod tests {
             parse_args(["cargo-mires", "link", "--help"]).unwrap(),
             Command::Help(Some("link".to_owned()))
         );
+    }
+
+    #[test]
+    fn parses_panic_fmt_flag_and_profile_defaults() {
+        assert_eq!(PanicFmt::parse("minimal"), Some(PanicFmt::Minimal));
+        assert_eq!(PanicFmt::parse("full"), Some(PanicFmt::Full));
+        assert_eq!(PanicFmt::parse("other"), None);
+        assert_eq!(PanicFmt::Minimal.as_str(), "minimal");
+        assert_eq!(PanicFmt::Full.as_str(), "full");
+        assert_eq!(PanicFmt::default_for_profile(Profile::Dev), PanicFmt::Full);
+        assert_eq!(
+            PanicFmt::default_for_profile(Profile::ReleaseSpeed),
+            PanicFmt::Minimal
+        );
+        assert_eq!(
+            PanicFmt::default_for_profile(Profile::ReleaseSize),
+            PanicFmt::Minimal
+        );
+
+        let Command::Build(b) =
+            parse_args(["cargo-mires", "build", "--panic-fmt", "full"]).unwrap()
+        else {
+            panic!("expected Build");
+        };
+        assert_eq!(b.panic_fmt, Some(PanicFmt::Full));
+
+        let Command::Compile(c) =
+            parse_args(["cargo-mires", "compile", "a.rs", "--panic-fmt=minimal"]).unwrap()
+        else {
+            panic!("expected Compile");
+        };
+        assert_eq!(c.panic_fmt, Some(PanicFmt::Minimal));
+
+        let Command::Test(t) =
+            parse_args(["cargo-mires", "test", "--panic-fmt", "minimal"]).unwrap()
+        else {
+            panic!("expected Test");
+        };
+        assert_eq!(t.panic_fmt, Some(PanicFmt::Minimal));
+
+        let Command::Sysroot(s) =
+            parse_args(["cargo-mires", "sysroot", "--panic-fmt=minimal"]).unwrap()
+        else {
+            panic!("expected Sysroot");
+        };
+        assert_eq!(s.panic_fmt, Some(PanicFmt::Minimal));
+
+        assert!(parse_args(["cargo-mires", "build", "--panic-fmt", "bogus"]).is_err());
+        assert!(parse_args(["cargo-mires", "compile", "a.rs", "--panic-fmt", "bogus"]).is_err());
+        assert!(parse_args(["cargo-mires", "test", "--panic-fmt", "bogus"]).is_err());
+        assert!(parse_args(["cargo-mires", "sysroot", "--panic-fmt", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_bindgen_subcommand_and_validates_flags() {
+        let Command::Bindgen(opts) = parse_args([
+            "cargo-mires",
+            "bindgen",
+            "node_modules/chart.js/dist/index.d.ts",
+            "--module",
+            "chart.js",
+            "-o",
+            "src/chart.rs",
+            "--include",
+            "Chart,ChartOptions",
+            "--include=Plugin",
+            "--use-mires-web",
+            "--no-header",
+        ])
+        .unwrap() else {
+            panic!("expected Bindgen command");
+        };
+        assert_eq!(
+            opts.input,
+            PathBuf::from("node_modules/chart.js/dist/index.d.ts")
+        );
+        assert_eq!(opts.module.as_deref(), Some("chart.js"));
+        assert_eq!(opts.output, Some(PathBuf::from("src/chart.rs")));
+        assert_eq!(opts.include, vec!["Chart", "ChartOptions", "Plugin"]);
+        assert!(opts.use_mires_web);
+        assert!(opts.no_header);
+        assert!(!opts.global);
+
+        assert_eq!(
+            parse_args(["cargo-mires", "bindgen", "--help"]).unwrap(),
+            Command::Help(Some("bindgen".to_owned()))
+        );
+        assert!(parse_args(["cargo-mires", "bindgen"]).is_err());
+        assert!(parse_args(["cargo-mires", "bindgen", "a.d.ts", "b.d.ts"]).is_err());
+        assert!(parse_args([
+            "cargo-mires",
+            "bindgen",
+            "a.d.ts",
+            "--global",
+            "--module",
+            "x"
+        ])
+        .is_err());
+        assert!(parse_args(["cargo-mires", "bindgen", "a.d.ts", "--bogus"]).is_err());
     }
 
     #[test]

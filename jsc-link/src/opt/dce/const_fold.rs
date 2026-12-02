@@ -368,6 +368,175 @@ pub(super) fn fold_constant_comparisons(
     changed
 }
 
+struct BitAndFacts {
+    constants: BTreeMap<ValueId, (u128, u8)>,
+    aligned_ptrs: BTreeMap<ValueId, u64>,
+}
+
+fn collect_bitand_facts(func: &Func, table: &TypeTable) -> BitAndFacts {
+    let mut constants: BTreeMap<ValueId, (u128, u8)> = BTreeMap::new();
+    let mut aligned_ptrs: BTreeMap<ValueId, u64> = BTreeMap::new();
+    let mut agg_fields: BTreeMap<(ValueId, u32, u32), ValueId> = BTreeMap::new();
+    let pinned = super::pinned_values(func);
+
+    for _ in 0..4 {
+        let before = constants.len() + aligned_ptrs.len() + agg_fields.len();
+        for block in &func.blocks {
+            for op in block.all_ops() {
+                let Some(result) = op.result else {
+                    continue;
+                };
+                match &op.kind {
+                    OpKind::Const(ConstTree::Scalar { bits, bytes }) => {
+                        constants.entry(result).or_insert((*bits, *bytes));
+                    }
+                    OpKind::Copy(src) | OpKind::Move(src) => {
+                        if let Some(&c) = constants.get(src) {
+                            constants.entry(result).or_insert(c);
+                        }
+                        if let Some(&align) = aligned_ptrs.get(src) {
+                            aligned_ptrs.entry(result).or_insert(align);
+                        }
+                    }
+                    OpKind::BorrowView { root, path, .. } | OpKind::RawView { root, path, .. }
+                        if path.is_empty() =>
+                    {
+                        let pointee_ty = match *root {
+                            Root::Cell(cell) => func.cells[cell].ty,
+                            Root::Value(v) => func.values[v].ty,
+                        };
+                        if let Some(align) = table
+                            .get(pointee_ty)
+                            .and_then(|d| d.layout.align)
+                            .map(|a| a.min(4096))
+                            .filter(|&a| a >= 2 && a.is_power_of_two())
+                        {
+                            aligned_ptrs.entry(result).or_insert(align);
+                        }
+                    }
+                    OpKind::Aggregate {
+                        variant, fields, ..
+                    } if !pinned[result.0 as usize] => {
+                        for (idx, &fv) in fields.iter().enumerate() {
+                            agg_fields
+                                .entry((result, *variant, idx as u32))
+                                .or_insert(fv);
+                        }
+                    }
+                    OpKind::Field {
+                        base,
+                        variant,
+                        field,
+                    } => {
+                        if let Some(&fv) = agg_fields.get(&(*base, variant.unwrap_or(0), *field)) {
+                            if let Some(&c) = constants.get(&fv) {
+                                constants.entry(result).or_insert(c);
+                            }
+                            if let Some(&align) = aligned_ptrs.get(&fv) {
+                                aligned_ptrs.entry(result).or_insert(align);
+                            }
+                        }
+                    }
+                    OpKind::Cast {
+                        kind:
+                            CastKind::Transmute
+                            | CastKind::PtrToPtr
+                            | CastKind::PointerCoercion
+                            | CastKind::PointerExposeProvenance
+                            | CastKind::IntToInt,
+                        v,
+                        from,
+                        to,
+                    } => {
+                        let same_size = table
+                            .get(*from)
+                            .and_then(|d| d.layout.size)
+                            .zip(table.get(*to).and_then(|d| d.layout.size))
+                            .is_some_and(|(a, b)| a == b);
+                        if same_size {
+                            if let Some(&c) = constants.get(v) {
+                                constants.entry(result).or_insert(c);
+                            }
+                            if let Some(&align) = aligned_ptrs.get(v) {
+                                aligned_ptrs.entry(result).or_insert(align);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if constants.len() + aligned_ptrs.len() + agg_fields.len() == before {
+            break;
+        }
+    }
+    BitAndFacts {
+        constants,
+        aligned_ptrs,
+    }
+}
+
+/// Folds `BitAnd` when either:
+/// - both operands are scalar constants (`c1 & c2`), or
+/// - one operand is an aligned storage pointer (cast via `Transmute` / `PointerExposeProvenance`
+///   from a zero-offset `BorrowView` / `RawView` whose pointee has power-of-two alignment `A >= 2`)
+///   and the other is a constant mask whose bits all lie below `A` (e.g. `bits & 1` on
+///   `&[core::fmt::rt::Argument; N]` inside `Arguments::as_str()`), which is statically `0`.
+pub(super) fn fold_bitand_and_aligned_ptrs(func: &mut Func, table: &TypeTable) -> bool {
+    let BitAndFacts {
+        constants,
+        aligned_ptrs,
+    } = collect_bitand_facts(func, table);
+
+    let mut changed = false;
+    for block in &mut func.blocks {
+        for op in &mut block.plain_ops {
+            let OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l,
+                r,
+                ty,
+            } = &op.kind
+            else {
+                continue;
+            };
+            let Some((_, bits_width)) = table.int_info(*ty) else {
+                continue;
+            };
+            let width_bytes = (bits_width / 8) as u8;
+            if let (Some(&(lb, lbytes)), Some(&(rb, rbytes))) = (constants.get(l), constants.get(r))
+            {
+                let folded = mask(lb, lbytes) & mask(rb, rbytes);
+                op.kind = OpKind::Const(ConstTree::Scalar {
+                    bits: mask(folded, width_bytes),
+                    bytes: width_bytes,
+                });
+                changed = true;
+                continue;
+            }
+            let aligned_zero = match (aligned_ptrs.get(l), constants.get(r)) {
+                (Some(&align), Some(&(cb, cbytes))) => {
+                    (mask(cb, cbytes) & !(u128::from(align) - 1)) == 0
+                }
+                _ => match (constants.get(l), aligned_ptrs.get(r)) {
+                    (Some(&(cb, cbytes)), Some(&align)) => {
+                        (mask(cb, cbytes) & !(u128::from(align) - 1)) == 0
+                    }
+                    _ => false,
+                },
+            };
+            if aligned_zero {
+                op.kind = OpKind::Const(ConstTree::Scalar {
+                    bits: 0,
+                    bytes: width_bytes,
+                });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 /// An `Assert` whose condition is a constant that equals `expected` can never fire: deleted.
 ///
 /// This is the JIR spelling of the two `if (false) __rt.js_abort(..)` residues row 25 of

@@ -4001,3 +4001,160 @@ mod corpus {
         }
     }
 }
+
+#[test]
+fn aligned_ptr_bitand_folds_only_below_alignment() {
+    use crate::jir::types::PointerForm;
+
+    const U32: TypeId = TypeId(10);
+    const PTR_U32: TypeId = TypeId(11);
+
+    let mut types = TypeTable::new();
+    types.insert(TypeDescriptor {
+        id: U32,
+        name: None,
+        kind: TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: Some(IntFacts {
+                signed: false,
+                bits: 32,
+                repr: IntRepr::Number,
+            }),
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: U32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+    types.insert(TypeDescriptor {
+        id: PTR_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: PTR_U32,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: Some(PointerForm::Thin),
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let cell = b.cell(U32, false, NO_ORIGIN);
+    let ptr = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            mutable: false,
+        },
+        PTR_U32,
+        NO_ORIGIN,
+    );
+    let bits = b.op(
+        entry,
+        OpKind::Cast {
+            kind: CastKind::Transmute,
+            v: ptr,
+            from: PTR_U32,
+            to: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let mask_low = b.op(entry, constant(3), U32, NO_ORIGIN);
+    let mask_high = b.op(entry, constant(4), U32, NO_ORIGIN);
+    let folded_low = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: bits,
+            r: mask_low,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let kept_high = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            l: bits,
+            r: mask_high,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let sum = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::BitOr,
+            l: folded_low,
+            r: kept_high,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    b.terminate(entry, RTerm::Return(Some(sum)));
+    let mut func = b.finish();
+
+    assert!(const_fold::fold_bitand_and_aligned_ptrs(&mut func, &types));
+    let low_op = func.blocks[entry]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(folded_low))
+        .expect("low op exists");
+    assert!(matches!(
+        low_op.kind,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 })
+    ));
+    let high_op = func.blocks[entry]
+        .plain_ops
+        .iter()
+        .find(|op| op.result == Some(kept_high))
+        .expect("high op exists");
+    assert!(matches!(
+        high_op.kind,
+        OpKind::Binary {
+            op: BinaryOp::BitAnd,
+            ..
+        }
+    ));
+}
