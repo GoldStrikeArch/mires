@@ -24,6 +24,11 @@ impl SimpleLit {
     pub(super) fn from_expr(expr: &Expr) -> Option<Self> {
         match expr {
             Expr::Num(n) if n.is_finite() => Some(Self::Num(*n)),
+            Expr::RawNum(s) => s
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && !(*n == 0.0 && n.is_sign_negative()))
+                .map(Self::Num),
             Expr::Unary(UnOp::Neg, inner) => match inner.as_ref() {
                 Expr::Num(n) if n.is_finite() => Some(Self::Num(-*n)),
                 _ => None,

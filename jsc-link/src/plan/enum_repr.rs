@@ -499,8 +499,11 @@ impl<'a> EnumBoundaryScanner<'a> {
         }
 
         // Protect any struct that appears as a field of a compiler-recognized container,
-        // boundary kind, or iterator (e.g. `RawVec`, `RawVecInner`, `MapEntry`) so hardcoded
-        // lowering paths never lose expected field names.
+        // boundary kind, or iterator struct (e.g. `RawVec`, `RawVecInner`, `MapEntry`) so
+        // hardcoded lowering paths never lose expected field names. Do NOT walk variant payload
+        // fields of generic boundary enums (`BoundaryKind::Option` / `Result`), whose payloads
+        // are arbitrary user/stdlib types (such as `Rc<T>`, `Arc<T>`, user newtypes) that
+        // lowering never opens by hardcoded struct field names.
         let mut newtype_excluded = BTreeSet::new();
         for desc in global_types.values() {
             if desc.meta.candidate != RepresentationCandidate::None
@@ -508,15 +511,23 @@ impl<'a> EnumBoundaryScanner<'a> {
                 || desc.meta.iterator != IteratorIdentity::None
             {
                 newtype_excluded.insert(desc.id);
-                for field in &desc.js.fields {
-                    newtype_excluded.insert(field.ty);
-                    newtype_excluded.insert(peel_global(field.ty, global_types));
-                }
-                if let TypeKind::Adt { variants, .. } = &desc.kind {
-                    for v in variants {
-                        for f in &v.fields {
-                            newtype_excluded.insert(f.ty);
-                            newtype_excluded.insert(peel_global(f.ty, global_types));
+                if matches!(
+                    desc.kind,
+                    TypeKind::Adt {
+                        form: NominalForm::Struct,
+                        ..
+                    }
+                ) {
+                    for field in &desc.js.fields {
+                        newtype_excluded.insert(field.ty);
+                        newtype_excluded.insert(peel_global(field.ty, global_types));
+                    }
+                    if let TypeKind::Adt { variants, .. } = &desc.kind {
+                        for v in variants {
+                            for f in &v.fields {
+                                newtype_excluded.insert(f.ty);
+                                newtype_excluded.insert(peel_global(f.ty, global_types));
+                            }
                         }
                     }
                 }
@@ -1771,6 +1782,11 @@ struct NicheCandidate {
     some_field: u32,
     single_field: bool,
     payload_ty: TypeId,
+    /// True when the `none_variant` is uninhabited (e.g. `ControlFlow<Ordering, Infallible>`,
+    /// `Result<T, Infallible>`). If niche selection fails (e.g. chunked build with null-inhabiting
+    /// payload), such untagged `Variants::Single` enums must stay `EnumRepr::Tag` rather than
+    /// falling back to `IntTag`.
+    single_inhabited_untagged: bool,
 }
 
 /// Computes canonical bottom-up enum representation decisions over `global_types`.
@@ -1787,6 +1803,7 @@ fn select_enum_reprs(
 
     // Collect eligible internal `EnumRepr::Tag` enums.
     let mut candidates: Vec<TypeId> = Vec::new();
+    let mut niche_candidates: Vec<NicheCandidate> = Vec::new();
     for (&id, desc) in global_types {
         if excluded_enums.contains(&id)
             || desc.meta.abi == NominalAbi::C
@@ -1795,7 +1812,7 @@ fn select_enum_reprs(
         {
             continue;
         }
-        let Some(EnumRepr::Tag { .. }) = desc.js.enum_repr else {
+        let Some(EnumRepr::Tag { fieldless }) = desc.js.enum_repr else {
             continue;
         };
         let TypeKind::Adt {
@@ -1807,19 +1824,49 @@ fn select_enum_reprs(
         else {
             continue;
         };
-        let untagged = niche.is_none() && variants.iter().all(|v| v.physical_tag.is_none());
-        if untagged || variants.len() < 2 {
+        if variants.len() < 2 {
             continue;
         }
-        let inhabited_count = variants
+        let untagged = niche.is_none() && variants.iter().all(|v| v.physical_tag.is_none());
+        let inhabited_indices: Vec<usize> = variants
             .iter()
-            .filter(|v| {
-                !v.fields
+            .enumerate()
+            .filter_map(|(idx, v)| {
+                (!v.fields
                     .iter()
-                    .any(|f| is_uninhabited_global(f.ty, global_types))
+                    .any(|f| is_uninhabited_global(f.ty, global_types)))
+                .then_some(idx)
             })
-            .count();
-        if inhabited_count < 2 {
+            .collect();
+        if inhabited_indices.len() == 1 {
+            // Single-inhabited-variant 2-variant enum (e.g. `ControlFlow<Ordering, Infallible>`,
+            // `Result<T, Infallible>`): unbox the sole inhabited single-non-ZST payload via
+            // `NullNiche` / `SentinelNiche` so values never allocate `{ TAG, _0 }` wrappers.
+            if !fieldless && variants.len() == 2 {
+                let some_idx = inhabited_indices[0];
+                let none_idx = 1 - some_idx;
+                if let Some((some_field, payload_ty)) =
+                    single_non_zst_field(&variants[some_idx].fields, global_types)
+                {
+                    if !is_zst_global(payload_ty, global_types)
+                        && !is_uninhabited_global(payload_ty, global_types)
+                    {
+                        niche_candidates.push(NicheCandidate {
+                            depth: transparent_enum_depth(payload_ty, global_types),
+                            id,
+                            none_variant: none_idx as u32,
+                            some_variant: some_idx as u32,
+                            some_field,
+                            single_field: variants[some_idx].fields.len() == 1,
+                            payload_ty,
+                            single_inhabited_untagged: untagged,
+                        });
+                    }
+                }
+            }
+            continue;
+        }
+        if untagged || inhabited_indices.len() < 2 {
             continue;
         }
         candidates.push(id);
@@ -1827,7 +1874,6 @@ fn select_enum_reprs(
 
     // Pass A: All-ZST-field enums -> `IntTag { fieldless: true }`; 2-variant option-like enums ->
     // Pass B; everything else -> Pass C.
-    let mut niche_candidates: Vec<NicheCandidate> = Vec::new();
     let mut remaining_tag_enums: Vec<(TypeId, bool)> = Vec::new();
     for id in candidates {
         let desc = &global_types[&id];
@@ -1866,6 +1912,7 @@ fn select_enum_reprs(
                         some_field,
                         single_field: variants[1].fields.len() == 1,
                         payload_ty,
+                        single_inhabited_untagged: false,
                     },
                 )
             } else if v1_zst {
@@ -1878,6 +1925,7 @@ fn select_enum_reprs(
                         some_field,
                         single_field: variants[0].fields.len() == 1,
                         payload_ty,
+                        single_inhabited_untagged: false,
                     },
                 )
             } else {
@@ -1931,7 +1979,7 @@ fn select_enum_reprs(
                 },
             );
             plan.sentinel_niche_count += 1;
-        } else {
+        } else if !cand.single_inhabited_untagged {
             remaining_tag_enums.push((cand.id, false));
         }
     }
@@ -2064,13 +2112,7 @@ fn collect_immutable_int_tag_enums(
         else {
             continue;
         };
-        if variants.len() <= 4 {
-            continue;
-        }
-        let has_fieldless = variants
-            .iter()
-            .any(|v| v.fields.iter().all(|f| is_zst_global(f.ty, global_types)));
-        if !has_fieldless {
+        if variants.len() < 2 {
             continue;
         }
         let all_payloads_immutable = variants.iter().all(|v| {
@@ -5534,5 +5576,375 @@ mod tests {
         assert!(!updated.needs_clone(t_immut_enum));
         assert!(updated.is_indirect(t_immut_enum));
         assert!(updated.needs_clone(t_mut_enum));
+    }
+
+    #[test]
+    fn option_wrapping_newtype_allows_erasure_and_single_inhabited_variant_unboxes() {
+        let mut interns = Interns::default();
+        let s_ptr = interns.intern_str("ptr");
+        let s_zst = interns.intern_str("phantom");
+        let s_some = interns.intern_str("Some");
+        let s_none = interns.intern_str("None");
+        let s_cont = interns.intern_str("Continue");
+        let s_brk = interns.intern_str("Break");
+        let s_v0 = interns.intern_str("A");
+        let s_v1 = interns.intern_str("B");
+        let s_f0 = interns.intern_str("v");
+
+        let t_unit = TypeId(1);
+        let t_u32 = TypeId(2);
+        let t_never = TypeId(3);
+        let t_rc = TypeId(4);
+        let t_opt_rc = TypeId(5);
+        let t_cf = TypeId(6);
+        let t_small_immut = TypeId(7);
+        let t_small_mut = TypeId(8);
+        let t_ref_mut_small = TypeId(9);
+
+        interns.intern_type(unit_desc(t_unit));
+        interns.intern_type(u32_desc(t_u32));
+        interns.intern_type(TypeDescriptor {
+            id: t_never,
+            name: None,
+            kind: TypeKind::Never,
+            layout: LayoutFacts {
+                sized: true,
+                size: Some(0),
+                align: Some(1),
+                zst: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: base_facts(t_never),
+        });
+
+        // Single-non-ZST-field struct `RcLike { ptr: u32, phantom: () }` wrapped inside
+        // `BoundaryKind::Option` — the Option boundary must NOT poison `RcLike` newtype erasure.
+        let mut rc_js = base_facts(t_rc);
+        rc_js.is_indirect = true;
+        rc_js.needs_clone = true;
+        interns.intern_type(TypeDescriptor {
+            id: t_rc,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 400,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: s_ptr,
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_ptr),
+                            ty: t_u32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Name(s_zst),
+                            ty: t_unit,
+                            offset: 4,
+                        },
+                    ],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: rc_js,
+        });
+
+        let mut opt_js = base_facts(t_opt_rc);
+        opt_js.is_indirect = true;
+        opt_js.needs_clone = true;
+        opt_js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: t_opt_rc,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 401,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_none,
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_some,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_rc,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta {
+                boundary_kind: BoundaryKind::Option,
+                ..Default::default()
+            },
+            js: opt_js,
+        });
+
+        // 2-variant `ControlFlow<u32, !>` with 1 uninhabited variant + 1 single-field variant:
+        // must upgrade from `EnumRepr::Tag` to `NullNiche`/`SentinelNiche`.
+        let mut cf_js = base_facts(t_cf);
+        cf_js.is_indirect = true;
+        cf_js.needs_clone = true;
+        cf_js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+        interns.intern_type(TypeDescriptor {
+            id: t_cf,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 402,
+                },
+                args: Vec::new(),
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: s_cont,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_never,
+                            offset: 0,
+                        }],
+                        logical_discr: 0,
+                        physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: s_brk,
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: t_u32,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..Default::default()
+            },
+            meta: TypeMeta::default(),
+            js: cf_js,
+        });
+
+        // 2-variant `IntTag` enums: immutable gets `needs_clone = false`, mutated keeps `true`.
+        let mk_2_enum = |id: TypeId, def_hash: u64| {
+            let mut js = base_facts(id);
+            js.is_indirect = true;
+            js.needs_clone = true;
+            js.enum_repr = Some(EnumRepr::Tag { fieldless: false });
+            TypeDescriptor {
+                id,
+                name: None,
+                kind: TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: def_hash,
+                    },
+                    args: Vec::new(),
+                    form: NominalForm::Enum,
+                    variants: vec![
+                        VariantDescriptor {
+                            name: s_v0,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            }],
+                            logical_discr: 0,
+                            physical_tag: Some(NominalDiscriminant { bits: 0, bytes: 1 }),
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        },
+                        VariantDescriptor {
+                            name: s_v1,
+                            fields: vec![FieldDescriptor {
+                                key: FieldKey::Name(s_f0),
+                                ty: t_u32,
+                                offset: 4,
+                            }],
+                            logical_discr: 1,
+                            physical_tag: Some(NominalDiscriminant { bits: 1, bytes: 1 }),
+                            result_ok: false,
+                            saved_local_keys: Vec::new(),
+                        },
+                    ],
+                    niche: None,
+                },
+                layout: LayoutFacts {
+                    size: Some(8),
+                    align: Some(4),
+                    sized: true,
+                    ..Default::default()
+                },
+                meta: TypeMeta::default(),
+                js,
+            }
+        };
+        interns.intern_type(mk_2_enum(t_small_immut, 403));
+        interns.intern_type(mk_2_enum(t_small_mut, 404));
+        let mut ref_mut = ref_desc(t_ref_mut_small, t_small_mut, PointerForm::Thin);
+        ref_mut.kind = TypeKind::Reference {
+            pointee: t_small_mut,
+            mutable: true,
+        };
+        interns.intern_type(ref_mut);
+
+        let shared = Arc::new(interns);
+        let body = Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 405,
+                },
+                instantiation: 0,
+            },
+            kind: BodyKind::Function {
+                locals: rcgjs_object::index_vec::IndexVec::from(vec![
+                    crate::jir::semantic::Local {
+                        id: LocalId(0),
+                        ty: t_unit,
+                        role: crate::jir::semantic::LocalRole::Return,
+                    },
+                    crate::jir::semantic::Local {
+                        id: LocalId(1),
+                        ty: t_small_mut,
+                        role: crate::jir::semantic::LocalRole::Temporary,
+                    },
+                    crate::jir::semantic::Local {
+                        id: LocalId(2),
+                        ty: t_ref_mut_small,
+                        role: crate::jir::semantic::LocalRole::Temporary,
+                    },
+                ]),
+                blocks: rcgjs_object::index_vec::IndexVec::from(vec![BasicBlock {
+                    id: BlockId(0),
+                    cleanup: false,
+                    statements: vec![Statement {
+                        kind: StatementKind::Assign {
+                            destination: Place {
+                                local: LocalId(2),
+                                projection: Vec::new(),
+                                ty: t_ref_mut_small,
+                            },
+                            value: Rvalue::Reference {
+                                place: Place {
+                                    local: LocalId(1),
+                                    projection: Vec::new(),
+                                    ty: t_small_mut,
+                                },
+                                kind: BorrowKind::Mutable,
+                            },
+                        },
+                    }],
+                    terminator: Terminator::Return,
+                }]),
+            },
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                arguments: Vec::new(),
+                result: t_unit,
+                abi: AbiSignature::default(),
+            },
+        };
+        let mut table = BTreeMap::new();
+        let fn_name = JsName::new("v7_enum_repr_test".to_owned());
+        let mut jir = LinkJir::default();
+        jir.body = Some(body);
+        jir.use_shared_interns(shared);
+        table.insert(
+            fn_name.clone(),
+            LinkItem {
+                js: String::new(),
+                name: fn_name.clone(),
+                kind: ItemKind::Fn,
+                refs: BTreeSet::new(),
+                zombies: Vec::new(),
+                linkage: Linkage::internal(),
+                debug_path: String::new(),
+                crate_name: "test".to_owned(),
+                order: None,
+                map: ItemMap::default(),
+                dts: None,
+                optimization: Default::default(),
+                allocator_provider: Default::default(),
+                jir,
+            },
+        );
+        let reachable = vec![fn_name.clone()];
+        let offered = vec![fn_name.clone()];
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            profile: Some(Profile::ReleaseSpeed),
+            ..Opts::default()
+        };
+
+        let plan = specialize_table(&mut table, &reachable, &offered, &BTreeSet::new(), &opts);
+        let updated = &table[&fn_name].jir.interns().unwrap().types;
+
+        // A1: `RcLike` wrapped in `Option` is erased to transparent `u32`.
+        assert!(
+            plan.newtype_erasures.contains_key(&t_rc),
+            "BoundaryKind::Option must not poison inner newtype erasure"
+        );
+        assert_eq!(updated.peeled(t_rc), t_u32);
+
+        // A2: 2-variant enum with 1 uninhabited + 1 single-field variant unboxes via niche.
+        assert!(
+            matches!(
+                updated.get(t_cf).and_then(|d| d.js.enum_repr),
+                Some(EnumRepr::NullNiche { .. } | EnumRepr::SentinelNiche { .. })
+            ),
+            "single-inhabited-variant enum must unbox to niche repr, got {:?}",
+            updated.get(t_cf).and_then(|d| d.js.enum_repr)
+        );
+
+        // A3: Deeply immutable 2-variant IntTag enum skips clone; mutated keeps needs_clone.
+        assert!(plan.immutable_int_tag_enums.contains(&t_small_immut));
+        assert!(!plan.immutable_int_tag_enums.contains(&t_small_mut));
+        assert!(!updated.needs_clone(t_small_immut));
+        assert!(updated.needs_clone(t_small_mut));
     }
 }

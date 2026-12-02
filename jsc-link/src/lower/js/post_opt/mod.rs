@@ -10,6 +10,7 @@ mod dce_copy;
 mod float_opt;
 mod fold;
 mod guards;
+mod outline;
 mod shape;
 mod switch_lut;
 #[cfg(test)]
@@ -23,6 +24,7 @@ use super::ast_util::collect_fn_locals;
 use super::loop_opt;
 
 pub(crate) use coalesce::{coalesce_disjoint_locals_decl, recursive_function_names};
+pub(crate) use outline::outline_large_switch_arms;
 pub(super) use fold::{is_already_i32_expr, is_proven_nonneg_i31};
 
 /// Entry point called from unit tests (runs all speed post-opts including code-duplicating
@@ -91,6 +93,23 @@ pub(super) fn run_speed_post_opts_with_mode(
         loop_opt::fold_guarded_f2i(body);
     });
 
+    // 2b. Scalarize single-block non-escaping `{ $b, $o, $l }` slice literals (`d3-hierarchy`
+    //     `enclose` / `prepare`), elide redundant field-by-field clones on Copy-struct swaps
+    //     (`slice::swap`), CSE dominated `Map.get` lookups, and elide dead fresh-object
+    //     shallow-clone + IIFE wrappers.
+    crate::profile::time("post_opt.slice_sroa", || {
+        dce_copy::sroa_straight_line_slice_lits(body, &local_names);
+    });
+    crate::profile::time("post_opt.swap_clones", || {
+        dce_copy::elide_copy_struct_swap_clones(body, &local_names);
+    });
+    crate::profile::time("post_opt.map_get_cse", || {
+        dce_copy::cse_dominating_map_get(body);
+    });
+    crate::profile::time("post_opt.fresh_clones", || {
+        dce_copy::elide_dead_fresh_shallow_clones(body, &local_names);
+    });
+
     // 4. Unroll small pure constant-trip loops (`2..=10` iters, `sha3::permute`), then re-fold
     //    exposed constant arithmetic (`Math.imul`, `% 10`, `+ 1`) and dead bounds guards.
     if crate::profile::time("post_opt.unroll", || {
@@ -106,12 +125,24 @@ pub(super) fn run_speed_post_opts_with_mode(
         loop_opt::eliminate_dominated_guards(body);
     });
 
-    // 6. Hoist loop-invariant `.buf`/`.off`/`.len` property loads across cold diverging panic
-    //    calls (LICM), CSE repeated dominating `s.charCodeAt(idx)` loads, then version hot
-    //    checked loops with a single exact pre-loop guard.
+    // 6. Hoist loop-invariant `.buf`/`.off`/`.len` and SoA `.f<N>` property loads across cold
+    //    diverging panic calls (LICM), CSE repeated dominating `s.charCodeAt(idx)` and
+    //    `__rt.tail_ref(x).$p` loads, sink pure index loads past short-circuit guards, then
+    //    version hot checked loops with a single exact pre-loop guard.
     let mut extra_decls: Vec<(String, Option<Expr>)> = Vec::new();
     crate::profile::time("post_opt.cse_charcode", || {
         dce_copy::cse_dominating_char_code_at(body, &mut local_names, &mut extra_decls);
+    });
+    crate::profile::time("post_opt.cse_tail_ref", || {
+        dce_copy::cse_tail_ref_props(body, &mut local_names, &mut extra_decls);
+    });
+    crate::profile::time("post_opt.hoist_soa", || {
+        dce_copy::hoist_immutable_soa_props(
+            body,
+            immutable_slices,
+            &mut local_names,
+            &mut extra_decls,
+        );
     });
     crate::profile::time("post_opt.hoist_props", || {
         loop_opt::hoist_loop_invariant_props(
@@ -121,8 +152,23 @@ pub(super) fn run_speed_post_opts_with_mode(
             immutable_slices,
         );
     });
+    crate::profile::time("post_opt.sink_index_load", || {
+        dce_copy::sink_pure_index_load_past_guard(body, &local_names);
+    });
     crate::profile::time("post_opt.version_loops", || {
         loop_opt::version_checked_loops(body);
+    });
+    crate::profile::time("post_opt.cleanup_loop_copies", || {
+        dce_copy::cleanup_dead_local_assigns_and_loop_copies(body, &local_names);
+    });
+    crate::profile::time("post_opt.cse_env_slice", || {
+        dce_copy::cse_straight_line_env_slice_loads(body, &mut local_names, &mut extra_decls);
+    });
+    crate::profile::time("post_opt.counted_vec_push", || {
+        dce_copy::hoist_counted_vec_push_loops(body, &mut local_names, &mut extra_decls);
+    });
+    crate::profile::time("post_opt.ta_cmp_eq", || {
+        dce_copy::inline_typed_array_compare_bytes_eq(body, &mut local_names, &mut extra_decls);
     });
 
     // 6b. Fold proven-integer two-sided range checks `(c >= A && c <= B)` -> `(c - A >>> 0) <= (B - A)`
@@ -179,14 +225,29 @@ pub(super) fn run_speed_post_opts_with_mode(
 
     // 9. Rewrite single-assignment `__rt.addr(p, size)` locals whose reads only observe low
     //    alignment bits (`align_offset(2|4|8|16)`, `is_aligned`, `& mask`) to zero-mint
-    //    `__rt.ptr_align_mask(p, size, mask)`.
+    //    `__rt.ptr_align_mask(p, size, mask)`, and guard non-16-aligned constant comparisons
+    //    (`__rt.addr(p, 1) >>> 0 !== 4294967295` in `Weak::drop`) with `ptr_align_mask(..., 15)`.
     crate::profile::time("post_opt.addr_align_mask", || {
         shape::lower_addr_align_mask_locals(body, params, &local_names);
+        shape::lower_addr_nonaligned_const_eq(body, &mut local_names, &mut extra_decls);
+    });
+    // 9b. Reuse `_ap = __rt.tail_ref(a.ptr).$p` exposed by `lower_addr_nonaligned_const_eq` inside
+    //     `Weak::drop` and fold/scalarize `{ weak: { $b: _ap, $o: "weak" }, ... }.weak`.
+    crate::profile::time("post_opt.cse_tail_ref_post", || {
+        dce_copy::cse_tail_ref_props(body, &mut local_names, &mut extra_decls);
     });
 
     if !extra_decls.is_empty() {
         prepend_decls(body, extra_decls);
     }
+}
+
+/// Re-runs dead fresh-object / move-out-overwrite shallow-clone elision after
+/// `fn_opt::run_post_speed_cleanup` has exposed copy-propagated clones (e.g. `HostHashMap::insert`
+/// and `HostHashMap::remove` in `minisearch`). Returns `true` if any clone was elided.
+pub(crate) fn elide_post_cleanup_shallow_clones(params: &[String], body: &mut Vec<Stmt>) -> bool {
+    let (local_names, _) = collect_fn_locals(params, body);
+    dce_copy::elide_dead_fresh_shallow_clones(body, &local_names)
 }
 
 fn prepend_decls(body: &mut Vec<Stmt>, extra: Vec<(String, Option<Expr>)>) {

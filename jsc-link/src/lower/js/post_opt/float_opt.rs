@@ -736,10 +736,33 @@ fn match_ieee_max_min_at(
     let Stmt::Block(block) = inner_box.as_ref() else {
         return None;
     };
-    let [Stmt::If(outer_cond, outer_then, None), Stmt::ExprStmt(Expr::Assign(dst_lhs, nan_rhs))] =
-        block.as_slice()
-    else {
-        return None;
+    let (inner_nan_tmp, outer_cond, outer_then, dst_lhs, nan_rhs) = match block.as_slice() {
+        [Stmt::If(outer_cond, outer_then, None), Stmt::ExprStmt(Expr::Assign(dst_lhs, nan_rhs))] => {
+            (None, outer_cond, outer_then, dst_lhs, nan_rhs)
+        }
+        // Also match when the NaN test `tmp = a !== a;` sits as the first statement INSIDE the
+        // labeled block (`a: { tmp = a !== a; if (!tmp) { ... } dst = NaN; }`, emitted e.g. for
+        // `js_max(0., x)` inside `d3-hierarchy/siblings`).
+        [Stmt::ExprStmt(Expr::Assign(t_lhs, t_rhs)), Stmt::If(outer_cond, outer_then, None), Stmt::ExprStmt(Expr::Assign(dst_lhs, nan_rhs))]
+            if prev_nan_tmp.is_none() =>
+        {
+            let (Expr::Ident(tmp), Some((var, is_nan))) =
+                (t_lhs.as_ref(), match_nan_test_expr(t_rhs))
+            else {
+                return None;
+            };
+            if tmp == &var || read_counts.get(tmp).copied().unwrap_or(0) != 1 {
+                return None;
+            }
+            (
+                Some((tmp.as_str(), var, is_nan)),
+                outer_cond,
+                outer_then,
+                dst_lhs,
+                nan_rhs,
+            )
+        }
+        _ => return None,
     };
     let Expr::Ident(dst) = dst_lhs.as_ref() else {
         return None;
@@ -763,6 +786,7 @@ fn match_ieee_max_min_at(
     };
     let prev_ref = prev_nan_tmp
         .as_ref()
+        .or(inner_nan_tmp.as_ref())
         .map(|(tmp, var, is_nan)| (*tmp, var.as_str(), *is_nan));
 
     // Either `outer_cond` checks `!is_nan(a)` alone, or collapsed `!is_nan(a) && !is_nan(b)`.

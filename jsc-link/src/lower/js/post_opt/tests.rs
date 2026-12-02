@@ -2884,3 +2884,584 @@ fn post_opt_strips_redundant_slice_on_window_read_array_and_folds_seq_iife() {
         "seq-wrapped fresh array IIFE must strip .slice() and fold element reads:\n{printed}"
     );
 }
+
+#[test]
+fn post_opt_v7_addr_nonaligned_guard_and_tail_ref_reuse() {
+    // 1. Weak::drop pattern: `if (__rt.addr(__rt.tail_ref(a.ptr).$p, 1) >>> 0 !== 4294967295) { d = a.ptr; e = { weak: { $b: __rt.tail_ref(d).$p, $o: "weak" }, strong: 0 }.weak; e.$b[e.$o] = e.$b[e.$o] - 1 >>> 0; }`
+    // Must guard with `ptr_align_mask(..., 15) !== 15`, reuse `_ap` so only ONE `tail_ref` remains,
+    // and scalarize `{ $b: _ap, $o: "weak" }` to `_ap.weak`.
+    let weak_slot = jsast::member(
+        jsast::object_of(vec![
+            (
+                "weak",
+                jsast::object_of(vec![
+                    (
+                        rcgjs_object::ptr::BUF,
+                        jsast::member(
+                            jsast::rt_call("tail_ref", vec![jsast::id("d")]),
+                            rcgjs_object::ptr::PTR,
+                        ),
+                    ),
+                    (rcgjs_object::ptr::OFF, Expr::Str("weak".to_owned())),
+                ]),
+            ),
+            ("strong", jsast::num(0.0)),
+        ]),
+        "weak",
+    );
+    let mut weak_drop = Stmt::FunctionDecl {
+        name: "weak_drop".to_owned(),
+        params: vec!["a".to_owned()],
+        body: vec![
+            jsast::lets(vec![("d".to_owned(), None), ("e".to_owned(), None)]),
+            Stmt::If(
+                jsast::binary(
+                    BinOp::StrictNe,
+                    jsast::binary(
+                        BinOp::UShr,
+                        jsast::rt_call(
+                            "addr",
+                            vec![
+                                jsast::member(
+                                    jsast::rt_call("tail_ref", vec![jsast::member(jsast::id("a"), "ptr")]),
+                                    rcgjs_object::ptr::PTR,
+                                ),
+                                jsast::num(1.0),
+                            ],
+                        ),
+                        jsast::num(0.0),
+                    ),
+                    jsast::num(4_294_967_295.0),
+                ),
+                vec![
+                    jsast::assign_stmt(jsast::id("d"), jsast::member(jsast::id("a"), "ptr")),
+                    jsast::assign_stmt(jsast::id("e"), weak_slot),
+                    jsast::assign_stmt(
+                        jsast::index(
+                            jsast::member(jsast::id("e"), rcgjs_object::ptr::BUF),
+                            jsast::member(jsast::id("e"), rcgjs_object::ptr::OFF),
+                        ),
+                        jsast::binary(
+                            BinOp::UShr,
+                            jsast::binary(
+                                BinOp::Sub,
+                                jsast::index(
+                                    jsast::member(jsast::id("e"), rcgjs_object::ptr::BUF),
+                                    jsast::member(jsast::id("e"), rcgjs_object::ptr::OFF),
+                                ),
+                                jsast::num(1.0),
+                            ),
+                            jsast::num(0.0),
+                        ),
+                    ),
+                ],
+                None,
+            ),
+        ],
+    };
+    run_speed_post_opts(&mut weak_drop);
+    let wd = jsast::stmt_to_string(&weak_drop);
+    assert!(
+        wd.contains("__rt.ptr_align_mask(") && wd.matches("__rt.tail_ref(").count() == 1 && !wd.contains("$b:"),
+        "expected Weak::drop guarded ptr_align_mask, single tail_ref, and scalarized slot:\n{wd}"
+    );
+
+    // 2. Rc::drop pattern: `c = a.$b[a.$o]; b = __rt.tail_ref(c).$p; b.strong = b.strong - 1 >>> 0; if (__rt.tail_ref(a.$b[a.$o]).$p.strong === 0) drop_slow(a);`
+    let slot_a = jsast::index(
+        jsast::member(jsast::id("a"), rcgjs_object::ptr::BUF),
+        jsast::member(jsast::id("a"), rcgjs_object::ptr::OFF),
+    );
+    let mut rc_drop = Stmt::FunctionDecl {
+        name: "rc_drop".to_owned(),
+        params: vec!["a".to_owned()],
+        body: vec![
+            jsast::lets(vec![("c".to_owned(), None), ("b".to_owned(), None)]),
+            jsast::assign_stmt(jsast::id("c"), slot_a.clone()),
+            jsast::assign_stmt(
+                jsast::id("b"),
+                jsast::member(
+                    jsast::rt_call("tail_ref", vec![jsast::id("c")]),
+                    rcgjs_object::ptr::PTR,
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::member(jsast::id("b"), "strong"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::binary(
+                        BinOp::Sub,
+                        jsast::member(jsast::id("b"), "strong"),
+                        jsast::num(1.0),
+                    ),
+                    jsast::num(0.0),
+                ),
+            ),
+            Stmt::If(
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::member(
+                        jsast::member(
+                            jsast::rt_call("tail_ref", vec![slot_a]),
+                            rcgjs_object::ptr::PTR,
+                        ),
+                        "strong",
+                    ),
+                    jsast::num(0.0),
+                ),
+                vec![Stmt::ExprStmt(jsast::call(
+                    jsast::id("drop_slow"),
+                    vec![jsast::id("a")],
+                ))],
+                None,
+            ),
+        ],
+    };
+    run_speed_post_opts(&mut rc_drop);
+    let rd = jsast::stmt_to_string(&rc_drop);
+    assert!(
+        rd.matches("__rt.tail_ref(").count() == 1 && rd.contains("if (b.strong === 0)"),
+        "expected Rc::drop to reuse `b` and leave only 1 tail_ref:\n{rd}"
+    );
+
+    // 3. Negative: 16-aligned constant comparison (`!== 0`) must NOT emit `ptr_align_mask`.
+    let mut aligned = Stmt::FunctionDecl {
+        name: "aligned_cmp".to_owned(),
+        params: vec!["p".to_owned()],
+        body: vec![Stmt::Return(Some(jsast::binary(
+            BinOp::StrictNe,
+            jsast::binary(
+                BinOp::UShr,
+                jsast::rt_call("addr", vec![jsast::id("p"), jsast::num(1.0)]),
+                jsast::num(0.0),
+            ),
+            jsast::num(0.0),
+        )))],
+    };
+    run_speed_post_opts(&mut aligned);
+    let al = jsast::stmt_to_string(&aligned);
+    assert!(
+        !al.contains("ptr_align_mask"),
+        "16-aligned constant comparison must stay __rt.addr:\n{al}"
+    );
+}
+
+#[test]
+fn post_opt_v7_shallow_clone_elision_fresh_and_move_out_overwrite() {
+    let clone_vec_iife = |arg: Expr| {
+        jsast::call(
+            Expr::Arrow(
+                vec!["p".to_owned()],
+                jsast::ArrowBody::Expr(Box::new(jsast::object_of(vec![
+                    ("buf", jsast::member(jsast::id("p"), "buf")),
+                    ("len", jsast::member(jsast::id("p"), "len")),
+                ]))),
+            ),
+            vec![arg],
+        )
+    };
+    let clone_result = |var: &str, guarded: bool| {
+        let obj = jsast::object_of(vec![
+            ("score", jsast::member(jsast::id(var), "score")),
+            ("terms", clone_vec_iife(jsast::member(jsast::id(var), "terms"))),
+        ]);
+        if guarded {
+            jsast::cond(
+                jsast::binary(BinOp::StrictNe, jsast::id(var), Expr::Null),
+                obj,
+                Expr::Null,
+            )
+        } else {
+            obj
+        }
+    };
+
+    // Part 1 + Part 2 combined: fresh object `q` inserted into labeled `if/else`, plus
+    // occupied-arm `Q = entry["value"]; old = clone(Q); entry["value"] = clone(q);`.
+    let mut body = vec![
+        jsast::lets(vec![
+            ("t".to_owned(), None),
+            ("q".to_owned(), None),
+            ("v".to_owned(), None),
+            ("Q".to_owned(), None),
+            ("old".to_owned(), None),
+            ("out".to_owned(), None),
+        ]),
+        jsast::assign_stmt(
+            jsast::id("t"),
+            jsast::object_of(vec![
+                ("buf", jsast::rt_call("_nv_ea", vec![jsast::num(4.0)])),
+                ("len", jsast::num(0.0)),
+            ]),
+        ),
+        jsast::assign_stmt(
+            jsast::id("q"),
+            jsast::object_of(vec![
+                ("score", jsast::num(1.0)),
+                ("terms", jsast::id("t")),
+            ]),
+        ),
+        Stmt::Labeled(
+            "h".to_owned(),
+            Box::new(Stmt::Block(vec![Stmt::If(
+                jsast::binary(BinOp::StrictEq, jsast::id("entry"), Expr::Null),
+                vec![
+                    jsast::assign_stmt(jsast::id("v"), clone_result("q", true)),
+                    Stmt::ExprStmt(jsast::method_call(
+                        jsast::id("map"),
+                        "set",
+                        vec![jsast::id("k"), jsast::id("v")],
+                    )),
+                    jsast::assign_stmt(jsast::id("out"), Expr::Null),
+                    Stmt::Break(Some("h".to_owned())),
+                ],
+                Some(vec![
+                    jsast::assign_stmt(
+                        jsast::id("Q"),
+                        jsast::index(jsast::id("entry"), Expr::Str("value".to_owned())),
+                    ),
+                    jsast::assign_stmt(jsast::id("old"), clone_result("Q", true)),
+                    jsast::assign_stmt(
+                        jsast::index(jsast::id("entry"), Expr::Str("value".to_owned())),
+                        clone_result("q", false),
+                    ),
+                    jsast::assign_stmt(jsast::id("out"), jsast::id("old")),
+                    Stmt::Break(Some("h".to_owned())),
+                ]),
+            )])),
+        ),
+        Stmt::Return(Some(jsast::id("out"))),
+    ];
+    let params = vec!["map".to_owned(), "k".to_owned(), "entry".to_owned()];
+    assert!(elide_post_cleanup_shallow_clones(&params, &mut body));
+    let printed = jsast::stmt_to_string(&Stmt::FunctionDecl {
+        name: "insert_clone".to_owned(),
+        params: params.clone(),
+        body,
+    });
+    assert!(
+        !printed.contains("=>") && printed.contains("v = q;") && printed.contains("old = Q;"),
+        "expected both fresh-object and move-out-overwrite shallow clones elided:\n{printed}"
+    );
+
+    // Negative: when `Q` has a second read outside the clone, Part 2 must NOT elide.
+    let mut neg_body = vec![
+        jsast::lets(vec![("Q".to_owned(), None), ("old".to_owned(), None)]),
+        jsast::assign_stmt(
+            jsast::id("Q"),
+            jsast::index(jsast::id("entry"), Expr::Str("value".to_owned())),
+        ),
+        jsast::assign_stmt(jsast::id("old"), clone_result("Q", true)),
+        jsast::assign_stmt(
+            jsast::index(jsast::id("entry"), Expr::Str("value".to_owned())),
+            Expr::Null,
+        ),
+        Stmt::Return(Some(jsast::array(vec![jsast::id("old"), jsast::id("Q")]))),
+    ];
+    assert!(
+        !elide_post_cleanup_shallow_clones(&params, &mut neg_body),
+        "must not elide move-out clone when source temp is read again"
+    );
+}
+
+#[test]
+fn post_opt_v7_copy_swap_soa_hoist_map_get_cse_and_ta_cmp_eq() {
+    // 1. Copy-struct swap clone elision (`slice::swap` / `ptr::swap` field-extract + clone):
+    //    `a = buf[i]; fx = a.x; fy = a.y; b = buf[j]; buf[i] = { x: b.x, y: b.y }; buf[j] = { x: fx, y: fy };`
+    let mut swap_fn = Stmt::FunctionDecl {
+        name: "copy_swap".to_owned(),
+        params: vec!["buf".to_owned(), "i".to_owned(), "j".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("a".to_owned(), None),
+                ("b".to_owned(), None),
+                ("fx".to_owned(), None),
+                ("fy".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("a"), jsast::index(jsast::id("buf"), jsast::id("i"))),
+            jsast::assign_stmt(jsast::id("fx"), jsast::member(jsast::id("a"), "x")),
+            jsast::assign_stmt(jsast::id("fy"), jsast::member(jsast::id("a"), "y")),
+            jsast::assign_stmt(jsast::id("b"), jsast::index(jsast::id("buf"), jsast::id("j"))),
+            jsast::assign_stmt(
+                jsast::index(jsast::id("buf"), jsast::id("i")),
+                jsast::object_of(vec![
+                    ("x", jsast::member(jsast::id("b"), "x")),
+                    ("y", jsast::member(jsast::id("b"), "y")),
+                ]),
+            ),
+            jsast::assign_stmt(
+                jsast::index(jsast::id("buf"), jsast::id("j")),
+                jsast::object_of(vec![("x", jsast::id("fx")), ("y", jsast::id("fy"))]),
+            ),
+        ],
+    };
+    run_speed_post_opts(&mut swap_fn);
+    let sw = jsast::stmt_to_string(&swap_fn);
+    assert!(
+        !sw.contains(".x") && sw.contains("buf[i] = b;") && sw.contains("buf[j] = a;"),
+        "expected Copy-struct swap field clones elided to direct ref swap:\n{sw}"
+    );
+
+    // 2. Dominated Map.get(k) CSE across diverging guard:
+    let map_get = |res: &str, tmp: &str, map: &str, k: &str| {
+        jsast::assign_stmt(
+            jsast::id(res),
+            jsast::seq(vec![
+                jsast::assign(
+                    jsast::id(tmp),
+                    jsast::method_call(jsast::id(map), "get", vec![jsast::id(k)]),
+                ),
+                jsast::cond(
+                    jsast::binary(BinOp::StrictEq, jsast::id(tmp), Expr::Undefined),
+                    Expr::Null,
+                    jsast::id(tmp),
+                ),
+            ]),
+        )
+    };
+    let slot_m = jsast::index(
+        jsast::member(jsast::id("g"), rcgjs_object::ptr::BUF),
+        jsast::member(jsast::id("g"), rcgjs_object::ptr::OFF),
+    );
+    let mut map_fn = Stmt::FunctionDecl {
+        name: "dom_map_get".to_owned(),
+        params: vec!["g".to_owned(), "k".to_owned(), "bad".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("m1".to_owned(), None),
+                ("t1".to_owned(), None),
+                ("r1".to_owned(), None),
+                ("m2".to_owned(), None),
+                ("t2".to_owned(), None),
+                ("r2".to_owned(), None),
+            ]),
+            jsast::assign_stmt(jsast::id("m1"), slot_m.clone()),
+            map_get("r1", "t1", "m1", "k"),
+            Stmt::If(
+                jsast::id("bad"),
+                vec![Stmt::Throw(jsast::num(1.0))],
+                Some(vec![
+                    jsast::assign_stmt(jsast::id("m2"), slot_m),
+                    map_get("r2", "t2", "m2", "k"),
+                    Stmt::Return(Some(jsast::id("r2"))),
+                ]),
+            ),
+        ],
+    };
+    run_speed_post_opts(&mut map_fn);
+    let mf = jsast::stmt_to_string(&map_fn);
+    assert_eq!(
+        mf.matches(".get(").count(),
+        1,
+        "expected dominated Map.get(k) to be CSEd to 1 lookup:\n{mf}"
+    );
+
+    // 3. Inline TypedArray compare_bytes equality for u16 (K=2):
+    let mut cmp_fn = Stmt::FunctionDecl {
+        name: "ta_cmp_u16".to_owned(),
+        params: vec!["a".to_owned(), "b".to_owned(), "n".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("s1".to_owned(), None),
+                ("s2".to_owned(), None),
+                ("nb".to_owned(), None),
+                ("eq".to_owned(), None),
+            ]),
+            jsast::assign_stmt(
+                jsast::id("nb"),
+                jsast::binary(
+                    BinOp::UShr,
+                    jsast::method_call(
+                        jsast::id("Math"),
+                        "imul",
+                        vec![jsast::id("n"), jsast::num(2.0)],
+                    ),
+                    jsast::num(0.0),
+                ),
+            ),
+            jsast::assign_stmt(
+                jsast::id("s1"),
+                jsast::rt_call("scale", vec![jsast::id("a"), jsast::num(2.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("s2"),
+                jsast::rt_call("scale", vec![jsast::id("b"), jsast::num(2.0)]),
+            ),
+            jsast::assign_stmt(
+                jsast::id("eq"),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::rt_call(
+                        "compare_bytes",
+                        vec![jsast::id("s1"), jsast::id("s2"), jsast::id("nb")],
+                    ),
+                    jsast::num(0.0),
+                ),
+            ),
+            Stmt::Return(Some(jsast::id("eq"))),
+        ],
+    };
+    run_speed_post_opts(&mut cmp_fn);
+    let cf = jsast::stmt_to_string(&cmp_fn);
+    assert!(
+        cf.contains("Uint16Array") && cf.contains("Int16Array"),
+        "expected inline Uint16Array/Int16Array compare_bytes equality fast path:\n{cf}"
+    );
+
+    // 4. Inside-block Math.max(x, 0) and RawNum `0 === 0 || 0 !== 0` folding:
+    let mut math_fn = Stmt::FunctionDecl {
+        name: "math_and_rawnum".to_owned(),
+        params: vec!["x".to_owned()],
+        body: vec![
+            jsast::lets(vec![
+                ("tmp".to_owned(), None),
+                ("res".to_owned(), None),
+                ("flag".to_owned(), None),
+            ]),
+            Stmt::Labeled(
+                "m".to_owned(),
+                Box::new(Stmt::Block(vec![
+                    jsast::assign_stmt(
+                        jsast::id("tmp"),
+                        jsast::binary(BinOp::StrictNe, jsast::id("x"), jsast::id("x")),
+                    ),
+                    Stmt::If(
+                        jsast::not(jsast::id("tmp")),
+                        vec![Stmt::If(
+                            jsast::binary(BinOp::Gt, jsast::id("x"), jsast::num(1.0)),
+                            vec![
+                                jsast::assign_stmt(jsast::id("res"), jsast::id("x")),
+                                Stmt::Break(Some("m".to_owned())),
+                            ],
+                            Some(vec![
+                                jsast::assign_stmt(jsast::id("res"), jsast::num(1.0)),
+                                Stmt::Break(Some("m".to_owned())),
+                            ]),
+                        )],
+                        None,
+                    ),
+                    jsast::assign_stmt(jsast::id("res"), jsast::id("NaN")),
+                ])),
+            ),
+            jsast::assign_stmt(
+                jsast::id("flag"),
+                jsast::binary(
+                    BinOp::Or,
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        Expr::RawNum("0".to_owned()),
+                        Expr::RawNum("0".to_owned()),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        Expr::RawNum("0".to_owned()),
+                        Expr::RawNum("0".to_owned()),
+                    ),
+                ),
+            ),
+            Stmt::Return(Some(jsast::cond(
+                jsast::id("flag"),
+                jsast::id("res"),
+                jsast::num(1.0),
+            ))),
+        ],
+    };
+    run_speed_post_opts(&mut math_fn);
+    let mn = jsast::stmt_to_string(&math_fn);
+    assert!(
+        mn.contains("Math.max(") && !mn.contains("0 === 0"),
+        "expected inside-block Math.max and RawNum 0 === 0 folding:\n{mn}"
+    );
+}
+
+#[test]
+fn post_opt_v7_outline_large_switch_arms_respects_min_cases_and_unwind() {
+    use rcgjs_object::item::JsName;
+    use std::collections::BTreeMap;
+
+    let build_dispatcher = |num_cases: usize| -> Stmt {
+        let mut decls: Vec<(String, Option<Expr>)> = (0..90)
+            .map(|i| (format!("v{i}"), None))
+            .collect();
+        decls.push(("ret".to_owned(), None));
+        decls.push(("k".to_owned(), None));
+
+        // Heavy case 0 with 16 exclusive locals + unwind `break;` -> `throw k;`
+        let mut heavy_body: Vec<Stmt> = (0..16)
+            .map(|i| {
+                jsast::assign_stmt(
+                    jsast::id(format!("v{i}")),
+                    jsast::binary(BinOp::Add, jsast::id("x"), jsast::num(i as f64)),
+                )
+            })
+            .collect();
+        let sum = (0..16).fold(jsast::num(0.0), |acc, i| {
+            jsast::binary(BinOp::Add, acc, jsast::id(format!("v{i}")))
+        });
+        heavy_body.push(Stmt::If(
+            jsast::binary(BinOp::Lt, sum.clone(), jsast::num(0.0)),
+            vec![
+                jsast::assign_stmt(jsast::id("k"), Expr::Str("err".to_owned())),
+                Stmt::Break(None),
+            ],
+            None,
+        ));
+        heavy_body.push(jsast::assign_stmt(jsast::id("ret"), sum));
+        heavy_body.push(Stmt::Break(Some("exit".to_owned())));
+
+        let mut cases = vec![jsast::SwitchCase {
+            tests: vec![jsast::num(0.0)],
+            body: heavy_body,
+        }];
+        for c in 1..num_cases {
+            cases.push(jsast::SwitchCase {
+                tests: vec![jsast::num(c as f64)],
+                body: vec![
+                    jsast::assign_stmt(jsast::id("ret"), jsast::num(c as f64)),
+                    Stmt::Break(Some("exit".to_owned())),
+                ],
+            });
+        }
+
+        Stmt::FunctionDecl {
+            name: "big_dispatch".to_owned(),
+            params: vec!["tag".to_owned(), "x".to_owned()],
+            body: vec![
+                jsast::lets(decls),
+                Stmt::Labeled(
+                    "exit".to_owned(),
+                    Box::new(Stmt::Block(vec![
+                        Stmt::Switch(jsast::id("tag"), cases),
+                        Stmt::Throw(jsast::id("k")),
+                    ])),
+                ),
+                Stmt::Return(Some(jsast::id("ret"))),
+            ],
+        }
+    };
+
+    // Positive: 6-case dispatcher outlines heavy case 0, strips its 16 exclusive locals from parent,
+    // and rewrites unwind `break;` to `throw k;`.
+    let mut big = build_dispatcher(6);
+    let mut hoisted: BTreeMap<JsName, Expr> = BTreeMap::new();
+    outline_large_switch_arms(&mut big, "big_dispatch", &mut hoisted);
+    assert_eq!(hoisted.len(), 1, "expected exactly 1 outlined helper");
+    let helper_js = jsast::expr_to_string(hoisted.values().next().unwrap());
+    let parent_js = jsast::stmt_to_string(&big);
+    assert!(
+        helper_js.contains("throw k;") && helper_js.contains("return ret;"),
+        "expected Mode A unwind throw + return in outlined helper:\n{helper_js}"
+    );
+    assert!(
+        !parent_js.contains("v15") && parent_js.contains("$ol_big_dispatch_0("),
+        "expected exclusive locals stripped and call emitted in parent:\n{parent_js}"
+    );
+
+    // Negative: 2-case switch (< MIN_SWITCH_CASES) must NOT be outlined.
+    let mut small_switch = build_dispatcher(2);
+    let mut hoisted_small: BTreeMap<JsName, Expr> = BTreeMap::new();
+    outline_large_switch_arms(&mut small_switch, "big_dispatch", &mut hoisted_small);
+    assert!(
+        hoisted_small.is_empty(),
+        "2-case enum switch must NOT be outlined"
+    );
+}

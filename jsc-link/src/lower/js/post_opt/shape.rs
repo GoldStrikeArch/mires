@@ -1385,6 +1385,111 @@ pub(super) fn lower_addr_align_mask_locals(
     eliminate_dead_ptr_align_mask(body, params);
 }
 
+/// Fast-paths `__rt.addr(p, size) [>>> 0] !== K` (and `=== K`) when `K` is an exact `u32`
+/// constant with `(K & 15) != 0` (such as `usize::MAX = 4294967295` in `alloc::rc::Weak::drop` /
+/// `alloc::sync::Weak::drop` `is_dangling` checks, or non-16-aligned dangling sentinels).
+///
+/// Every minted base address in `runtime/shim.js` is at least 16-byte aligned (`base & 15 === 0`),
+/// so `__rt.ptr_align_mask(p, size, 15)` computes the exact low 4 bits `(__rt.addr(p, size) >>> 0)
+/// & 15` without ever minting a synthetic address or inserting into `_addrs`/`_live_addrs`/
+/// `FinalizationRegistry`. Only when the low 4 bits match `(K & 15)` does it fall back to exact
+/// `__rt.addr(p, size)`.
+pub(super) fn lower_addr_nonaligned_const_eq(
+    body: &mut [Stmt],
+    local_names: &mut HashSet<String>,
+    extra_decls: &mut Vec<(String, Option<Expr>)>,
+) {
+    let has_addr = any_local_expr_in_stmts(
+        body,
+        |e| matches!(e, Expr::Call(c, _) if rt_member(c) == Some("addr")),
+    );
+    if !has_addr {
+        return;
+    }
+    struct Rewriter<'a> {
+        local_names: &'a mut HashSet<String>,
+        extra_decls: &'a mut Vec<(String, Option<Expr>)>,
+    }
+    impl VisitMut for Rewriter<'_> {
+        fn visit_stmt_mut(&mut self, stmt: &mut Stmt) {
+            if !matches!(stmt, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt_mut(self, stmt);
+            }
+        }
+        fn visit_expr_mut(&mut self, expr: &mut Expr) {
+            if matches!(expr, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Binary(op @ (BinOp::StrictEq | BinOp::StrictNe), l, r) = expr {
+                let is_ne = *op == BinOp::StrictNe;
+                let matched = match (match_addr_call_rhs(l), exact_u32(r)) {
+                    (Some((p, sz, has_ushr)), Some(k))
+                        if (k & 15) != 0 && matches!(&sz, Expr::Num(n) if *n >= 1.0) =>
+                    {
+                        Some((p, sz, has_ushr, k))
+                    }
+                    _ => match (exact_u32(l), match_addr_call_rhs(r)) {
+                        (Some(k), Some((p, sz, has_ushr)))
+                            if (k & 15) != 0 && matches!(&sz, Expr::Num(n) if *n >= 1.0) =>
+                        {
+                            Some((p, sz, has_ushr, k))
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some((ptr_expr, size_expr, has_ushr, k)) = matched {
+                    let low = f64::from(k & 15);
+                    let k_num = f64::from(k);
+                    let build_check = |p_ref: Expr| -> Expr {
+                        let mask_call = jsast::rt_call(
+                            "ptr_align_mask",
+                            vec![p_ref.clone(), size_expr.clone(), jsast::num(15.0)],
+                        );
+                        let addr_call = jsast::rt_call("addr", vec![p_ref, size_expr.clone()]);
+                        let addr_val = if has_ushr {
+                            jsast::u32_wrap(addr_call)
+                        } else {
+                            addr_call
+                        };
+                        if is_ne {
+                            jsast::binary(
+                                BinOp::Or,
+                                jsast::binary(BinOp::StrictNe, mask_call, jsast::num(low)),
+                                jsast::binary(BinOp::StrictNe, addr_val, jsast::num(k_num)),
+                            )
+                        } else {
+                            jsast::binary(
+                                BinOp::And,
+                                jsast::binary(BinOp::StrictEq, mask_call, jsast::num(low)),
+                                jsast::binary(BinOp::StrictEq, addr_val, jsast::num(k_num)),
+                            )
+                        }
+                    };
+                    if matches!(ptr_expr, Expr::Ident(_)) {
+                        *expr = build_check(ptr_expr);
+                    } else {
+                        let ap = alloc_fresh_local(self.local_names, self.extra_decls, "_ap");
+                        let ap_id = jsast::id(&ap);
+                        *expr = jsast::seq(vec![
+                            jsast::assign(ap_id.clone(), ptr_expr),
+                            build_check(ap_id),
+                        ]);
+                    }
+                    return;
+                }
+            }
+            jsast::walk_expr_mut(self, expr);
+        }
+    }
+    let mut rw = Rewriter {
+        local_names,
+        extra_decls,
+    };
+    for stmt in body.iter_mut() {
+        rw.visit_stmt_mut(stmt);
+    }
+}
+
 fn rewrite_addr_align_mask_locals(
     body: &mut [Stmt],
     params: &[String],
