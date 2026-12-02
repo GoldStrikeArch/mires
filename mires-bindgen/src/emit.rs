@@ -1,0 +1,3257 @@
+//! Idiomatic `mires` Rust code generator targeting type-attached `js_bindings!` and `#[js_interface]`.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
+
+use crate::ast::{
+    DtsFile, DtsItem, TsClass, TsClassMember, TsConst, TsEnum, TsEnumValue, TsFunction,
+    TsInterface, TsInterfaceMember, TsLiteral, TsNamespace, TsParam, TsPrimitive, TsType,
+    TsTypeAlias, TsTypeParam, TsTypeRef,
+};
+use crate::{BindgenOptions, BindgenOutput, BindgenStats};
+
+/// Syntactic context in which a TypeScript type is being mapped to a Rust type.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TypePos {
+    /// Function, method, or setter parameter (`&str` allowed).
+    Param,
+    /// Function, method, or getter return (`JsString`, `()` for void, `Option<T>` sets `nullable`).
+    Return,
+    /// `#[js_interface]` struct field (`JsString`, no `&str`, no `()`).
+    Field,
+    /// Type argument inside `JsArray<T>`, `TypedPromise<T>`, or user generics (`JsString`, no `&str`).
+    GenericArg,
+    /// Argument inside `JsFn<(Args...), Ret>` (must be a `HostValue`; nullable degrades to `JsValue`).
+    FnArg,
+    /// Return type inside `JsFn<(Args...), Ret>` (`()` for void; nullable degrades to `JsValue`).
+    FnReturn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SymbolKind {
+    Class,
+    Interface,
+    TypeAliasObject,
+    TypeAlias,
+    Enum,
+    Namespace,
+}
+
+#[derive(Clone, Debug)]
+struct SymbolInfo {
+    rust_name: String,
+    kind: SymbolKind,
+    generic_arity: usize,
+    /// For `TypeAlias` that resolves to a non-`HostValue` container (`JsArray<...>` /
+    /// `TypedPromise<...>`), holds the inline expansion so `#[js_interface]` fields stay valid.
+    inline_for_field: Option<String>,
+    /// True when a `TypeAlias` expands to `Option<...>` so returning it from `js_bindings!`
+    /// still attaches `#[js(nullable)]` and optional params/fields don't double-wrap `Option`.
+    is_nullable_alias: bool,
+}
+
+/// Merged declarations belonging to one Rust module scope and one JS module specifier.
+struct MergedScope {
+    module: Option<String>,
+    js_prefix: Option<String>,
+    order: Vec<OrderedItem>,
+    functions: Vec<TsFunction>,
+    consts: Vec<TsConst>,
+    classes: Vec<TsClass>,
+    interfaces: Vec<TsInterface>,
+    type_aliases: Vec<TsTypeAlias>,
+    enums: Vec<TsEnum>,
+    namespaces: Vec<TsNamespace>,
+}
+
+#[derive(Clone, Copy)]
+enum OrderedItem {
+    Function(usize),
+    Const(usize),
+    Class(usize),
+    Interface(usize),
+    TypeAlias(usize),
+    Enum(usize),
+    Namespace(usize),
+}
+
+impl MergedScope {
+    fn new(module: Option<String>, js_prefix: Option<String>) -> Self {
+        Self {
+            module,
+            js_prefix,
+            order: Vec::new(),
+            functions: Vec::new(),
+            consts: Vec::new(),
+            classes: Vec::new(),
+            interfaces: Vec::new(),
+            type_aliases: Vec::new(),
+            enums: Vec::new(),
+            namespaces: Vec::new(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+}
+
+/// Generates compile-ready `mires` Rust bindings from a parsed [`DtsFile`].
+pub fn emit_file(file: &DtsFile, options: &BindgenOptions) -> BindgenOutput {
+    let mut emitter = Emitter::new(options, file.warnings.clone());
+    emitter.generate(file)
+}
+
+struct Emitter<'a> {
+    options: &'a BindgenOptions,
+    warnings: Vec<String>,
+    stats: BindgenStats,
+    uses_uint8_array: bool,
+    symbols: HashMap<String, SymbolInfo>,
+    /// Namespace-qualified symbol table: `(ns_name, item_name) -> SymbolInfo`.
+    ns_symbols: HashMap<(String, String), SymbolInfo>,
+    /// Active namespace name when emitting inside a `pub mod <ns>` block.
+    current_ns: Option<String>,
+}
+
+impl<'a> Emitter<'a> {
+    fn new(options: &'a BindgenOptions, warnings: Vec<String>) -> Self {
+        Self {
+            options,
+            warnings,
+            stats: BindgenStats::default(),
+            uses_uint8_array: false,
+            symbols: HashMap::new(),
+            ns_symbols: HashMap::new(),
+            current_ns: None,
+        }
+    }
+
+    fn generate(&mut self, file: &DtsFile) -> BindgenOutput {
+        let scopes = self.partition_scopes(file);
+
+        // Apply transitive `--include` filtering when requested.
+        let retained_names = if self.options.include.is_empty() {
+            None
+        } else {
+            Some(self.compute_include_closure(&scopes))
+        };
+
+        let scopes: Vec<MergedScope> = scopes
+            .into_iter()
+            .map(|scope| self.filter_scope(scope, retained_names.as_ref()))
+            .filter(|scope| !scope.is_empty())
+            .collect();
+
+        // Populate symbol tables across all retained scopes before emitting any signatures.
+        for scope in &scopes {
+            self.register_scope_symbols(scope, None);
+        }
+
+        let effective_banner_module = self.infer_banner_module(&scopes);
+        let mut body = String::new();
+        let mut top_level_fns = HashSet::new();
+        for (idx, scope) in scopes.iter().enumerate() {
+            if idx > 0 && !body.ends_with("\n\n") {
+                body.push('\n');
+            }
+            self.emit_scope(&mut body, scope, 0, &mut top_level_fns);
+        }
+
+        let mut code = String::new();
+        if self.options.emit_header {
+            self.emit_header(&mut code, effective_banner_module.as_deref());
+        }
+        code.push_str(&body);
+        if !code.is_empty() && !code.ends_with('\n') {
+            code.push('\n');
+        }
+
+        BindgenOutput {
+            code,
+            warnings: std::mem::take(&mut self.warnings),
+            stats: self.stats.clone(),
+        }
+    }
+
+    /// Partitions top-level items, `declare module "..."`, and `declare global` into merged scopes.
+    fn partition_scopes(&mut self, file: &DtsFile) -> Vec<MergedScope> {
+        let mut declared_modules = BTreeSet::new();
+        for item in &file.items {
+            if let DtsItem::Module(m) = item {
+                declared_modules.insert(m.specifier.clone());
+            }
+        }
+
+        // If `options.module` is `None` and the file declares a single `declare module "pkg"`,
+        // inherit `"pkg"` automatically as the default module specifier.
+        let inherited_single_module =
+            if self.options.module.is_none() && declared_modules.len() == 1 {
+                declared_modules.iter().next().cloned()
+            } else {
+                None
+            };
+        let default_module = self.options.module.clone().or(inherited_single_module);
+
+        let mut top_items = Vec::new();
+        let mut module_groups: BTreeMap<String, Vec<DtsItem>> = BTreeMap::new();
+        let mut global_items = Vec::new();
+
+        for item in &file.items {
+            match item {
+                DtsItem::Module(m) => {
+                    let target = self
+                        .options
+                        .module
+                        .clone()
+                        .unwrap_or_else(|| m.specifier.clone());
+                    if default_module.as_deref() == Some(target.as_str()) {
+                        top_items.extend(m.items.iter().cloned());
+                    } else {
+                        module_groups
+                            .entry(target)
+                            .or_default()
+                            .extend(m.items.iter().cloned());
+                    }
+                }
+                DtsItem::Global(items) => {
+                    if default_module.is_none() {
+                        top_items.extend(items.iter().cloned());
+                    } else {
+                        global_items.extend(items.iter().cloned());
+                    }
+                }
+                other => top_items.push(other.clone()),
+            }
+        }
+
+        let mut scopes = Vec::new();
+        if !top_items.is_empty() {
+            scopes.push(self.merge_items(default_module, None, &top_items));
+        }
+        for (spec, items) in module_groups {
+            if !items.is_empty() {
+                scopes.push(self.merge_items(Some(spec), None, &items));
+            }
+        }
+        if !global_items.is_empty() {
+            scopes.push(self.merge_items(None, None, &global_items));
+        }
+        scopes
+    }
+
+    fn merge_items(
+        &mut self,
+        module: Option<String>,
+        js_prefix: Option<String>,
+        items: &[DtsItem],
+    ) -> MergedScope {
+        let mut scope = MergedScope::new(module, js_prefix);
+        let mut class_idx: HashMap<String, usize> = HashMap::new();
+        let mut iface_idx: HashMap<String, usize> = HashMap::new();
+        let mut alias_seen: HashSet<String> = HashSet::new();
+        let mut const_seen: HashSet<String> = HashSet::new();
+        let mut enum_idx: HashMap<String, usize> = HashMap::new();
+        let mut ns_idx: HashMap<String, usize> = HashMap::new();
+
+        for item in items {
+            match item {
+                DtsItem::Function(f) => {
+                    let idx = scope.functions.len();
+                    scope.functions.push(f.clone());
+                    scope.order.push(OrderedItem::Function(idx));
+                }
+                DtsItem::Const(c) => {
+                    if const_seen.insert(c.name.clone()) {
+                        let idx = scope.consts.len();
+                        scope.consts.push(c.clone());
+                        scope.order.push(OrderedItem::Const(idx));
+                    }
+                }
+                DtsItem::Class(cls) => {
+                    if let Some(&idx) = class_idx.get(&cls.name) {
+                        scope.classes[idx]
+                            .members
+                            .extend(cls.members.iter().cloned());
+                    } else {
+                        let idx = scope.classes.len();
+                        let mut merged = cls.clone();
+                        // If an interface with the same name was already parsed, merge its members
+                        // into the class so we never emit duplicate Rust type definitions.
+                        if let Some(&i_idx) = iface_idx.get(&cls.name) {
+                            let existing = &scope.interfaces[i_idx];
+                            merge_interface_into_class(&mut merged, existing);
+                        }
+                        class_idx.insert(cls.name.clone(), idx);
+                        scope.classes.push(merged);
+                        scope.order.push(OrderedItem::Class(idx));
+                    }
+                }
+                DtsItem::Interface(iface) => {
+                    if let Some(&c_idx) = class_idx.get(&iface.name) {
+                        merge_interface_into_class(&mut scope.classes[c_idx], iface);
+                    } else if let Some(&idx) = iface_idx.get(&iface.name) {
+                        merge_interface_into_interface(&mut scope.interfaces[idx], iface);
+                    } else {
+                        let idx = scope.interfaces.len();
+                        iface_idx.insert(iface.name.clone(), idx);
+                        scope.interfaces.push(iface.clone());
+                        scope.order.push(OrderedItem::Interface(idx));
+                    }
+                }
+                DtsItem::TypeAlias(alias) => {
+                    if alias_seen.insert(alias.name.clone()) {
+                        let idx = scope.type_aliases.len();
+                        scope.type_aliases.push(alias.clone());
+                        scope.order.push(OrderedItem::TypeAlias(idx));
+                    }
+                }
+                DtsItem::Enum(ts_enum) => {
+                    if let Some(&idx) = enum_idx.get(&ts_enum.name) {
+                        scope.enums[idx]
+                            .members
+                            .extend(ts_enum.members.iter().cloned());
+                    } else {
+                        let idx = scope.enums.len();
+                        enum_idx.insert(ts_enum.name.clone(), idx);
+                        scope.enums.push(ts_enum.clone());
+                        scope.order.push(OrderedItem::Enum(idx));
+                    }
+                }
+                DtsItem::Namespace(ns) => {
+                    if let Some(&idx) = ns_idx.get(&ns.name) {
+                        scope.namespaces[idx].items.extend(ns.items.iter().cloned());
+                    } else {
+                        let idx = scope.namespaces.len();
+                        ns_idx.insert(ns.name.clone(), idx);
+                        scope.namespaces.push(ns.clone());
+                        scope.order.push(OrderedItem::Namespace(idx));
+                    }
+                }
+                DtsItem::Module(m) => {
+                    for sub in &m.items {
+                        if let DtsItem::Function(f) = sub {
+                            let idx = scope.functions.len();
+                            scope.functions.push(f.clone());
+                            scope.order.push(OrderedItem::Function(idx));
+                        }
+                    }
+                }
+                DtsItem::Global(_) => {}
+            }
+        }
+
+        // Remove any interface that later merged into a class of the same name.
+        if !class_idx.is_empty() {
+            scope.order.retain(|ord| match *ord {
+                OrderedItem::Interface(i) => !class_idx.contains_key(&scope.interfaces[i].name),
+                OrderedItem::TypeAlias(t) => {
+                    let name = &scope.type_aliases[t].name;
+                    !class_idx.contains_key(name) && !iface_idx.contains_key(name)
+                }
+                _ => true,
+            });
+        } else {
+            scope.order.retain(|ord| match *ord {
+                OrderedItem::TypeAlias(t) => !iface_idx.contains_key(&scope.type_aliases[t].name),
+                _ => true,
+            });
+        }
+
+        scope
+    }
+
+    fn compute_include_closure(&mut self, scopes: &[MergedScope]) -> HashSet<String> {
+        let mut defined = HashSet::new();
+        let mut deps: HashMap<String, Vec<String>> = HashMap::new();
+
+        for scope in scopes {
+            collect_scope_dependencies(scope, &mut defined, &mut deps);
+        }
+
+        let mut retained = HashSet::new();
+        let mut queue = VecDeque::new();
+        for requested in &self.options.include {
+            if !defined.contains(requested) {
+                self.warnings.push(format!(
+                    "--include target `{requested}` was not found in the input `.d.ts`"
+                ));
+            }
+            if retained.insert(requested.clone()) {
+                queue.push_back(requested.clone());
+            }
+        }
+
+        while let Some(name) = queue.pop_front() {
+            if let Some(referenced) = deps.get(&name) {
+                for dep in referenced {
+                    if defined.contains(dep) && retained.insert(dep.clone()) {
+                        queue.push_back(dep.clone());
+                    }
+                }
+            }
+        }
+        retained
+    }
+
+    fn filter_scope(
+        &self,
+        mut scope: MergedScope,
+        retained: Option<&HashSet<String>>,
+    ) -> MergedScope {
+        let Some(keep) = retained else {
+            return scope;
+        };
+        scope.order.retain(|ord| match *ord {
+            OrderedItem::Function(i) => keep.contains(&scope.functions[i].name),
+            OrderedItem::Const(i) => keep.contains(&scope.consts[i].name),
+            OrderedItem::Class(i) => keep.contains(&scope.classes[i].name),
+            OrderedItem::Interface(i) => keep.contains(&scope.interfaces[i].name),
+            OrderedItem::TypeAlias(i) => keep.contains(&scope.type_aliases[i].name),
+            OrderedItem::Enum(i) => keep.contains(&scope.enums[i].name),
+            OrderedItem::Namespace(i) => {
+                let head = scope.namespaces[i]
+                    .name
+                    .split('.')
+                    .next()
+                    .unwrap_or(&scope.namespaces[i].name);
+                keep.contains(&scope.namespaces[i].name) || keep.contains(head)
+            }
+        });
+        scope
+    }
+
+    fn register_scope_symbols(&mut self, scope: &MergedScope, parent_ns: Option<&str>) {
+        for ord in &scope.order {
+            match *ord {
+                OrderedItem::Class(i) => {
+                    let cls = &scope.classes[i];
+                    let info = SymbolInfo {
+                        rust_name: class_rust_ident(&cls.name),
+                        kind: SymbolKind::Class,
+                        generic_arity: cls.type_params.len(),
+                        inline_for_field: None,
+                        is_nullable_alias: false,
+                    };
+                    self.insert_symbol(parent_ns, cls.name.clone(), info);
+                }
+                OrderedItem::Interface(i) => {
+                    let iface = &scope.interfaces[i];
+                    let info = SymbolInfo {
+                        rust_name: sanitize_type_ident(&iface.name),
+                        kind: SymbolKind::Interface,
+                        generic_arity: iface.type_params.len(),
+                        inline_for_field: None,
+                        is_nullable_alias: false,
+                    };
+                    self.insert_symbol(parent_ns, iface.name.clone(), info);
+                }
+                OrderedItem::TypeAlias(i) => {
+                    let alias = &scope.type_aliases[i];
+                    let is_obj = is_object_interface_alias(&alias.ty);
+                    let info = SymbolInfo {
+                        rust_name: sanitize_type_ident(&alias.name),
+                        kind: if is_obj {
+                            SymbolKind::TypeAliasObject
+                        } else {
+                            SymbolKind::TypeAlias
+                        },
+                        generic_arity: alias.type_params.len(),
+                        inline_for_field: None,
+                        is_nullable_alias: false,
+                    };
+                    self.insert_symbol(parent_ns, alias.name.clone(), info);
+                }
+                OrderedItem::Enum(i) => {
+                    let e = &scope.enums[i];
+                    let info = SymbolInfo {
+                        rust_name: sanitize_type_ident(&e.name),
+                        kind: SymbolKind::Enum,
+                        generic_arity: 0,
+                        inline_for_field: None,
+                        is_nullable_alias: false,
+                    };
+                    self.insert_symbol(parent_ns, e.name.clone(), info);
+                }
+                OrderedItem::Namespace(i) => {
+                    let ns = &scope.namespaces[i];
+                    let rust_mod = sanitize_snake_ident(&ns.name.replace('.', "_"));
+                    let info = SymbolInfo {
+                        rust_name: rust_mod.clone(),
+                        kind: SymbolKind::Namespace,
+                        generic_arity: 0,
+                        inline_for_field: None,
+                        is_nullable_alias: false,
+                    };
+                    self.insert_symbol(parent_ns, ns.name.clone(), info);
+                    let sub_scope =
+                        self.merge_items(scope.module.clone(), Some(ns.name.clone()), &ns.items);
+                    self.register_scope_symbols(&sub_scope, Some(&ns.name));
+                }
+                OrderedItem::Function(_) | OrderedItem::Const(_) => {}
+            }
+        }
+
+        // Second pass for `TypeAlias`: detect aliases to `JsArray<...>` / `TypedPromise<...>` so
+        // `#[js_interface]` fields inline them directly, and record nullable (`Option<...>`)
+        // aliases so `js_bindings!` returns attach `#[js(nullable)]`.
+        for ord in &scope.order {
+            if let OrderedItem::TypeAlias(i) = *ord {
+                let alias = &scope.type_aliases[i];
+                if !is_object_interface_alias(&alias.ty) && alias.type_params.is_empty() {
+                    let empty_params = HashSet::new();
+                    let mapped = self.map_type(&alias.ty, TypePos::Field, &empty_params, None);
+                    let inline_for_field = if mapped.starts_with("JsArray<")
+                        || mapped.starts_with("TypedPromise<")
+                        || is_option_type(&mapped)
+                    {
+                        Some(mapped.clone())
+                    } else {
+                        None
+                    };
+                    let is_nullable_alias = is_option_type(&mapped);
+                    let sym_opt = if let Some(ns) = parent_ns {
+                        self.ns_symbols
+                            .get_mut(&(ns.to_owned(), alias.name.clone()))
+                    } else {
+                        self.symbols.get_mut(&alias.name)
+                    };
+                    if let Some(sym) = sym_opt {
+                        sym.inline_for_field = inline_for_field;
+                        sym.is_nullable_alias = is_nullable_alias;
+                    }
+                }
+            }
+        }
+    }
+
+    fn insert_symbol(&mut self, parent_ns: Option<&str>, name: String, info: SymbolInfo) {
+        if let Some(ns) = parent_ns {
+            self.ns_symbols.insert((ns.to_owned(), name), info);
+        } else {
+            self.symbols.insert(name, info);
+        }
+    }
+
+    fn infer_banner_module(&self, scopes: &[MergedScope]) -> Option<String> {
+        if let Some(m) = &self.options.module {
+            return Some(m.clone());
+        }
+        let mods: BTreeSet<&str> = scopes.iter().filter_map(|s| s.module.as_deref()).collect();
+        if mods.len() == 1 {
+            mods.into_iter().next().map(str::to_owned)
+        } else {
+            None
+        }
+    }
+
+    fn emit_header(&self, out: &mut String, module: Option<&str>) {
+        let source = self
+            .options
+            .source_name
+            .as_deref()
+            .unwrap_or("TypeScript declarations");
+        let _ = writeln!(
+            out,
+            "//! Generated `mires` JavaScript bindings from `{source}`."
+        );
+        let _ = writeln!(out, "//!");
+        match module {
+            Some(spec) => {
+                let _ = writeln!(out, "//! Module specifier: `\"{spec}\"`");
+            }
+            None => {
+                let _ = writeln!(out, "//! Target scope: global (browser / host globals)");
+            }
+        }
+        let _ = writeln!(out, "//!");
+        let _ = writeln!(out, "//! Automatically generated by `mires-bindgen`.");
+        out.push('\n');
+        out.push_str(
+            "#![allow(\n    dead_code,\n    non_camel_case_types,\n    non_snake_case,\n    \
+             unused_imports,\n    clippy::all,\n    reason = \"generated TypeScript bindings \
+             preserve source API shapes\"\n)]\n\n",
+        );
+        out.push_str("use mires::prelude::*;\n");
+        if self.uses_uint8_array {
+            out.push_str("use mires::JsUint8Array;\n");
+        }
+        out.push('\n');
+    }
+
+    fn emit_scope(
+        &mut self,
+        out: &mut String,
+        scope: &MergedScope,
+        indent: usize,
+        used_free_fns: &mut HashSet<String>,
+    ) {
+        let pad = " ".repeat(indent);
+
+        // Track type-namespace names in this scope to prevent enum module collisions.
+        let mut used_type_ns = HashSet::new();
+        for ord in &scope.order {
+            match *ord {
+                OrderedItem::Class(i) => {
+                    used_type_ns.insert(class_rust_ident(&scope.classes[i].name));
+                }
+                OrderedItem::Interface(i) => {
+                    used_type_ns.insert(sanitize_type_ident(&scope.interfaces[i].name));
+                }
+                OrderedItem::TypeAlias(i) => {
+                    used_type_ns.insert(sanitize_type_ident(&scope.type_aliases[i].name));
+                }
+                OrderedItem::Enum(i) => {
+                    used_type_ns.insert(sanitize_type_ident(&scope.enums[i].name));
+                }
+                OrderedItem::Namespace(i) => {
+                    used_type_ns.insert(sanitize_snake_ident(
+                        &scope.namespaces[i].name.replace('.', "_"),
+                    ));
+                }
+                OrderedItem::Function(_) | OrderedItem::Const(_) => {}
+            }
+        }
+
+        // 1. Emit `#[js_interface]` structs, type aliases, and enums (outside `js_bindings!`).
+        let mut iface_impl_blocks: Vec<String> = Vec::new();
+        for ord in &scope.order {
+            match *ord {
+                OrderedItem::Interface(i) => {
+                    let iface = &scope.interfaces[i];
+                    let extra_impl = self.emit_interface(out, iface, indent);
+                    if let Some(impl_block) = extra_impl {
+                        iface_impl_blocks.push(impl_block);
+                    }
+                    self.stats.interfaces += 1;
+                }
+                OrderedItem::TypeAlias(i) => {
+                    let alias = &scope.type_aliases[i];
+                    if let Some(impl_block) = self.emit_type_alias(out, alias, indent) {
+                        iface_impl_blocks.push(impl_block);
+                    }
+                    self.stats.type_aliases += 1;
+                }
+                OrderedItem::Enum(i) => {
+                    let ts_enum = &scope.enums[i];
+                    self.emit_enum(out, ts_enum, indent, &mut used_type_ns);
+                    self.stats.enums += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Emit `js_bindings! { ... }` block containing free consts, free functions, classes,
+        //    class impls, and any method/indexer impls attached to `#[js_interface]` types.
+        let mut bindings_body = String::new();
+        let inner_indent = indent + 4;
+
+        for ord in &scope.order {
+            match *ord {
+                OrderedItem::Const(i) => {
+                    let c = &scope.consts[i];
+                    if self.emit_const(
+                        &mut bindings_body,
+                        c,
+                        scope.module.as_deref(),
+                        scope.js_prefix.as_deref(),
+                        inner_indent,
+                        used_free_fns,
+                    ) {
+                        self.stats.constants += 1;
+                    }
+                }
+                OrderedItem::Function(i) => {
+                    let f = &scope.functions[i];
+                    if self.emit_function(
+                        &mut bindings_body,
+                        f,
+                        scope.js_prefix.as_deref(),
+                        inner_indent,
+                        used_free_fns,
+                    ) {
+                        self.stats.functions += 1;
+                    }
+                }
+                OrderedItem::Class(i) => {
+                    let cls = &scope.classes[i];
+                    self.emit_class(
+                        &mut bindings_body,
+                        cls,
+                        scope.js_prefix.as_deref(),
+                        inner_indent,
+                    );
+                    self.stats.classes += 1;
+                }
+                _ => {}
+            }
+        }
+
+        for impl_block in iface_impl_blocks {
+            if !bindings_body.is_empty() && !bindings_body.ends_with("\n\n") {
+                bindings_body.push('\n');
+            }
+            bindings_body.push_str(&impl_block);
+        }
+
+        if !bindings_body.is_empty() {
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "{pad}js_bindings! {{");
+            if let Some(spec) = &scope.module {
+                let escaped = escape_rust_str(spec);
+                let _ = writeln!(out, "{pad}    module = \"{escaped}\";\n");
+            }
+            out.push_str(&bindings_body);
+            let _ = writeln!(out, "{pad}}}\n");
+        }
+
+        // 3. Emit nested namespaces as `pub mod <snake_name> { use super::*; ... }`.
+        for ord in &scope.order {
+            if let OrderedItem::Namespace(i) = *ord {
+                let ns = &scope.namespaces[i];
+                let full_prefix = match &scope.js_prefix {
+                    Some(prev) => format!("{prev}.{}", ns.name),
+                    None => ns.name.clone(),
+                };
+                let rust_mod = sanitize_snake_ident(&ns.name.replace('.', "_"));
+                let sub_scope =
+                    self.merge_items(scope.module.clone(), Some(full_prefix), &ns.items);
+                if sub_scope.is_empty() {
+                    continue;
+                }
+                if !out.is_empty() && !out.ends_with("\n\n") {
+                    out.push('\n');
+                }
+                emit_doc_comment(out, ns.doc.as_deref(), indent);
+                let _ = writeln!(out, "{pad}pub mod {rust_mod} {{");
+                let _ = writeln!(out, "{pad}    use super::*;\n");
+                let prev_ns = self.current_ns.replace(ns.name.clone());
+                let mut ns_fns = HashSet::new();
+                self.emit_scope(out, &sub_scope, indent + 4, &mut ns_fns);
+                self.current_ns = prev_ns;
+                let _ = writeln!(out, "{pad}}}\n");
+            }
+        }
+    }
+
+    fn emit_interface(
+        &mut self,
+        out: &mut String,
+        iface: &TsInterface,
+        indent: usize,
+    ) -> Option<String> {
+        let pad = " ".repeat(indent);
+        let struct_name = sanitize_type_ident(&iface.name);
+        let type_param_list = sanitize_type_params(&iface.type_params);
+        let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
+        let generics_decl = format_generics(&type_param_list);
+
+        // Collect valid `extends` bases.
+        let extends_paths = self.resolve_extends(&iface.extends, &struct_name, &type_param_set);
+
+        // Split interface members into struct fields vs attached `js_bindings!` impl methods/indexers.
+        let mut fields: Vec<PreparedField> = Vec::new();
+        let mut methods: Vec<&TsInterfaceMember> = Vec::new();
+        let mut indexers: Vec<&TsInterfaceMember> = Vec::new();
+        let mut seen_js_keys = HashSet::new();
+        let mut used_field_idents: HashSet<String> = [
+            "as_value",
+            "as_object",
+            "from_value_unchecked",
+            "builder",
+            "new",
+            "build",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        for member in &iface.members {
+            match member {
+                TsInterfaceMember::Property {
+                    doc,
+                    name,
+                    ty,
+                    optional,
+                    readonly,
+                } => {
+                    if !seen_js_keys.insert(name.clone()) {
+                        continue;
+                    }
+                    let rust_ident = allocate_unique_field_ident(name, &mut used_field_idents);
+                    let mut mapped_ty = self.map_type_for_interface_field(ty, &type_param_set);
+                    if *optional {
+                        mapped_ty = wrap_option(mapped_ty);
+                    }
+                    fields.push(PreparedField {
+                        doc: doc.clone(),
+                        js_key: name.clone(),
+                        rust_ident,
+                        rust_ty: mapped_ty,
+                        readonly: *readonly,
+                    });
+                }
+                TsInterfaceMember::Method {
+                    doc,
+                    name,
+                    type_params,
+                    params,
+                    return_type,
+                    optional: true,
+                } => {
+                    // Optional interface methods (e.g. `onHover?(ev: Event): void`) are callback
+                    // fields on JS options objects so builders can configure them ergonomically.
+                    if !seen_js_keys.insert(name.clone()) {
+                        continue;
+                    }
+                    let rust_ident = allocate_unique_field_ident(name, &mut used_field_idents);
+                    let fn_ty = TsType::Function {
+                        type_params: type_params.clone(),
+                        params: params.clone(),
+                        return_type: Box::new(
+                            return_type
+                                .clone()
+                                .unwrap_or(TsType::Primitive(TsPrimitive::Void)),
+                        ),
+                    };
+                    let mapped_ty =
+                        wrap_option(self.map_type(&fn_ty, TypePos::Field, &type_param_set, None));
+                    fields.push(PreparedField {
+                        doc: doc.clone(),
+                        js_key: name.clone(),
+                        rust_ident,
+                        rust_ty: mapped_ty,
+                        readonly: false,
+                    });
+                }
+                TsInterfaceMember::Method {
+                    optional: false, ..
+                } => {
+                    methods.push(member);
+                }
+                TsInterfaceMember::IndexSignature { .. } => {
+                    indexers.push(member);
+                }
+                TsInterfaceMember::CallSignature { .. }
+                | TsInterfaceMember::ConstructSignature { .. } => {}
+            }
+        }
+
+        // Determine whether `rename_all = "camelCase"` makes the interface cleaner.
+        let use_camel_case = fields.iter().any(|f| {
+            let raw = strip_raw_prefix(&f.rust_ident);
+            snake_to_camel(raw) == f.js_key && raw != f.js_key
+        });
+
+        // Build `#[js_interface(...)]` attribute arguments.
+        let mut attr_args = Vec::new();
+        if use_camel_case {
+            attr_args.push("rename_all = \"camelCase\"".to_owned());
+        }
+        if let Some(ext) = format_extends_attr(&extends_paths) {
+            attr_args.push(ext);
+        }
+
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        emit_doc_comment(out, iface.doc.as_deref(), indent);
+        if attr_args.is_empty() {
+            let _ = writeln!(out, "{pad}#[js_interface]");
+        } else {
+            let _ = writeln!(out, "{pad}#[js_interface({})]", attr_args.join(", "));
+        }
+        if fields.is_empty() {
+            let _ = writeln!(out, "{pad}pub struct {struct_name}{generics_decl} {{}}\n");
+        } else {
+            let _ = writeln!(out, "{pad}pub struct {struct_name}{generics_decl} {{");
+            // Track names taken by fields and required methods to avoid `set_<field>` collisions.
+            let mut method_names: HashSet<String> = fields
+                .iter()
+                .map(|f| strip_raw_prefix(&f.rust_ident).to_owned())
+                .collect();
+            for m in &methods {
+                if let TsInterfaceMember::Method { name, .. } = m {
+                    method_names.insert(strip_raw_prefix(&sanitize_snake_ident(name)).to_owned());
+                }
+            }
+
+            for field in &fields {
+                emit_doc_comment(out, field.doc.as_deref(), indent + 4);
+                let raw = strip_raw_prefix(&field.rust_ident);
+                let default_key = if use_camel_case {
+                    snake_to_camel(raw)
+                } else {
+                    raw.to_owned()
+                };
+                let mut field_attrs = Vec::new();
+                if default_key != field.js_key {
+                    field_attrs.push(format!("rename = \"{}\"", escape_rust_str(&field.js_key)));
+                }
+                let setter_name = format!("set_{raw}");
+                if !field.readonly && !method_names.contains(&setter_name) {
+                    field_attrs.push("mutable".to_owned());
+                    method_names.insert(setter_name);
+                }
+                if !field_attrs.is_empty() {
+                    let _ = writeln!(out, "{pad}    #[js({})]", field_attrs.join(", "));
+                }
+                let _ = writeln!(out, "{pad}    pub {}: {},", field.rust_ident, field.rust_ty);
+            }
+            let _ = writeln!(out, "{pad}}}\n");
+        }
+
+        // Emit attached `js_bindings! { impl ... }` block if the interface has required methods
+        // or index signatures.
+        if methods.is_empty() && indexers.is_empty() {
+            return None;
+        }
+        let mut used_impl_methods: HashSet<String> =
+            ["as_value", "as_object", "from_value_unchecked", "builder"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        for f in &fields {
+            let raw = strip_raw_prefix(&f.rust_ident);
+            used_impl_methods.insert(f.rust_ident.clone());
+            used_impl_methods.insert(format!("set_{raw}"));
+        }
+
+        let mut impl_methods_buf = String::new();
+        let impl_indent = indent + 4;
+        for m in methods {
+            if let TsInterfaceMember::Method {
+                doc,
+                name,
+                type_params,
+                params,
+                return_type,
+                ..
+            } = m
+            {
+                self.emit_class_method(
+                    &mut impl_methods_buf,
+                    &MethodEmitSpec {
+                        doc: doc.as_deref(),
+                        js_name: name,
+                        method_type_params: type_params,
+                        params,
+                        return_type: return_type.as_ref(),
+                        is_static: false,
+                        owner_type_params: &type_param_list,
+                        owner_name: &struct_name,
+                        indent: impl_indent + 4,
+                    },
+                    &mut used_impl_methods,
+                );
+            }
+        }
+        for idx_sig in indexers {
+            if let TsInterfaceMember::IndexSignature {
+                doc,
+                key_name,
+                key_type,
+                value_type,
+                readonly,
+            } = idx_sig
+            {
+                self.emit_index_signature(
+                    &mut impl_methods_buf,
+                    doc.as_deref(),
+                    key_name,
+                    key_type,
+                    value_type,
+                    *readonly,
+                    &type_param_set,
+                    &struct_name,
+                    impl_indent + 4,
+                    &mut used_impl_methods,
+                );
+            }
+        }
+
+        if impl_methods_buf.is_empty() {
+            return None;
+        }
+
+        let impl_pad = " ".repeat(impl_indent);
+        let mut block = String::new();
+        let _ = writeln!(
+            block,
+            "{impl_pad}impl{generics_decl} {struct_name}{generics_decl} {{"
+        );
+        block.push_str(&impl_methods_buf);
+        let _ = writeln!(block, "{impl_pad}}}\n");
+        Some(block)
+    }
+
+    fn emit_type_alias(
+        &mut self,
+        out: &mut String,
+        alias: &TsTypeAlias,
+        indent: usize,
+    ) -> Option<String> {
+        let pad = " ".repeat(indent);
+
+        // Object literal alias `type Foo = { a: string; }` or intersection `type Foo = Base & { a: string; }`
+        // becomes a zero-allocation `#[js_interface]`!
+        if let Some((extends, members)) = extract_object_interface_parts(&alias.ty) {
+            let synthetic = TsInterface {
+                doc: alias.doc.clone(),
+                name: alias.name.clone(),
+                type_params: alias.type_params.clone(),
+                extends,
+                members,
+            };
+            return self.emit_interface(out, &synthetic, indent);
+        }
+
+        let rust_name = sanitize_type_ident(&alias.name);
+        let type_param_list = sanitize_type_params(&alias.type_params);
+        let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
+        let generics_decl = format_generics(&type_param_list);
+
+        // Check for literal union documentation comment.
+        let union_doc = describe_literal_union(&alias.ty);
+        let mut rhs = self.map_type(&alias.ty, TypePos::Field, &type_param_set, None);
+        // Prevent trivial self-referential alias cycle (`pub type Foo = Foo;`).
+        if rhs == rust_name || rhs.starts_with(&format!("{rust_name}<")) {
+            rhs = "JsValue".to_owned();
+        }
+
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        emit_doc_comment(out, alias.doc.as_deref(), indent);
+        if let Some(extra_doc) = union_doc {
+            let _ = writeln!(out, "{pad}/// {extra_doc}");
+        }
+        let _ = writeln!(out, "{pad}pub type {rust_name}{generics_decl} = {rhs};\n");
+        None
+    }
+
+    fn emit_enum(
+        &mut self,
+        out: &mut String,
+        ts_enum: &TsEnum,
+        indent: usize,
+        used_type_ns: &mut HashSet<String>,
+    ) {
+        let pad = " ".repeat(indent);
+        let rust_name = sanitize_type_ident(&ts_enum.name);
+
+        let mut all_string = !ts_enum.members.is_empty();
+        let mut all_numeric = !ts_enum.members.is_empty();
+        let mut resolved_members: Vec<(Option<&str>, String, EnumConstVal)> = Vec::new();
+        let mut next_num: i64 = 0;
+
+        for member in &ts_enum.members {
+            let val = match &member.value {
+                Some(TsEnumValue::String(s)) => {
+                    all_numeric = false;
+                    EnumConstVal::Str(s.clone())
+                }
+                Some(TsEnumValue::Number(raw)) => {
+                    all_string = false;
+                    if let Ok(parsed) = parse_ts_int(raw) {
+                        next_num = parsed.saturating_add(1);
+                    }
+                    EnumConstVal::Num(format_f64_literal(raw))
+                }
+                Some(TsEnumValue::Expr(expr)) => {
+                    all_string = false;
+                    all_numeric = false;
+                    EnumConstVal::Opaque(expr.clone())
+                }
+                None => {
+                    all_string = false;
+                    let current = next_num;
+                    next_num = next_num.saturating_add(1);
+                    EnumConstVal::Num(format!("{current}.0"))
+                }
+            };
+            resolved_members.push((member.doc.as_deref(), member.name.clone(), val));
+        }
+
+        let alias_ty = if all_string {
+            "JsString"
+        } else if all_numeric {
+            "f64"
+        } else {
+            "JsValue"
+        };
+
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        emit_doc_comment(out, ts_enum.doc.as_deref(), indent);
+        let _ = writeln!(out, "{pad}/// TypeScript enum `{}`.", ts_enum.name);
+        let _ = writeln!(out, "{pad}pub type {rust_name} = {alias_ty};\n");
+
+        if resolved_members.is_empty() {
+            return;
+        }
+
+        let mut mod_name = sanitize_snake_ident(&ts_enum.name);
+        if used_type_ns.contains(&mod_name) {
+            mod_name = format!("{}_values", strip_raw_prefix(&mod_name));
+            while used_type_ns.contains(&mod_name) {
+                mod_name.push('_');
+            }
+        }
+        used_type_ns.insert(mod_name.clone());
+
+        let _ = writeln!(
+            out,
+            "{pad}/// Constants for TypeScript enum `{}`.",
+            ts_enum.name
+        );
+        let _ = writeln!(out, "{pad}pub mod {mod_name} {{");
+        let mut used_consts = HashSet::new();
+        for (doc, member_name, val) in resolved_members {
+            let const_name = allocate_unique_const_ident(&member_name, &mut used_consts);
+            match val {
+                EnumConstVal::Str(s) => {
+                    emit_doc_comment(out, doc, indent + 4);
+                    let _ = writeln!(
+                        out,
+                        "{pad}    pub const {const_name}: &str = \"{}\";",
+                        escape_rust_str(&s)
+                    );
+                }
+                EnumConstVal::Num(lit) => {
+                    emit_doc_comment(out, doc, indent + 4);
+                    let _ = writeln!(out, "{pad}    pub const {const_name}: f64 = {lit};");
+                }
+                EnumConstVal::Opaque(expr) => {
+                    let _ = writeln!(
+                        out,
+                        "{pad}    // Skipped non-literal enum member `{member_name} = {expr}`"
+                    );
+                }
+            }
+        }
+        let _ = writeln!(out, "{pad}}}\n");
+    }
+
+    fn emit_const(
+        &mut self,
+        out: &mut String,
+        c: &TsConst,
+        module: Option<&str>,
+        js_prefix: Option<&str>,
+        indent: usize,
+        used_fns: &mut HashSet<String>,
+    ) -> bool {
+        let js_path = qualify_js_name(js_prefix, &c.name);
+        if !is_js_name(&js_path) {
+            self.warnings.push(format!(
+                "skipped constant `{js_path}`: not a valid JS identifier path"
+            ));
+            return false;
+        }
+        let pad = " ".repeat(indent);
+        let empty_params = HashSet::new();
+        let ret_ty = self.map_type(&c.ty, TypePos::Return, &empty_params, None);
+        let ret_ty = if ret_ty == "()" {
+            "JsValue".to_owned()
+        } else {
+            ret_ty
+        };
+        let nullable = self.is_nullable_return(&ret_ty);
+        let rust_fn = allocate_unique_fn_ident(&c.name, used_fns);
+
+        let mut attr_parts = Vec::new();
+        if module.is_none() {
+            attr_parts.push("global".to_owned());
+        }
+        if nullable {
+            attr_parts.push("nullable".to_owned());
+        }
+        attr_parts.push(format!("get = \"{}\"", escape_rust_str(&js_path)));
+
+        emit_doc_comment(out, c.doc.as_deref(), indent);
+        let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
+        let _ = writeln!(out, "{pad}pub fn {rust_fn}() -> {ret_ty};\n");
+
+        if c.mutable {
+            let setter_fn = allocate_unique_fn_ident(&format!("set_{}", c.name), used_fns);
+            let param_ty = self.map_type(&c.ty, TypePos::Param, &empty_params, None);
+            let mut set_parts = Vec::new();
+            if module.is_none() {
+                set_parts.push("global".to_owned());
+            }
+            set_parts.push(format!("set = \"{}\"", escape_rust_str(&js_path)));
+            let _ = writeln!(out, "{pad}#[js({})]", set_parts.join(", "));
+            let _ = writeln!(out, "{pad}pub fn {setter_fn}(value: {param_ty});\n");
+        }
+        true
+    }
+
+    fn emit_function(
+        &mut self,
+        out: &mut String,
+        f: &TsFunction,
+        js_prefix: Option<&str>,
+        indent: usize,
+        used_fns: &mut HashSet<String>,
+    ) -> bool {
+        let js_path = qualify_js_name(js_prefix, &f.name);
+        if !is_js_name(&js_path) {
+            self.warnings.push(format!(
+                "skipped function `{js_path}`: not a valid JS identifier path"
+            ));
+            return false;
+        }
+        let pad = " ".repeat(indent);
+        let type_param_list = sanitize_type_params(&f.type_params);
+        let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
+        let generics_decl = format_generics(&type_param_list);
+
+        let (params_str, is_variadic) = self.format_fn_params(&f.params, &type_param_set, None);
+        let ret_ty = self.map_return_type(f.return_type.as_ref(), &type_param_set, None);
+        let nullable = ret_ty
+            .as_deref()
+            .is_some_and(|r| self.is_nullable_return(r));
+
+        let rust_fn = allocate_unique_fn_ident(&f.name, used_fns);
+        let mut attr_parts = Vec::new();
+        if nullable {
+            attr_parts.push("nullable".to_owned());
+        }
+        if is_variadic {
+            attr_parts.push("variadic".to_owned());
+        }
+        attr_parts.push(format!("call = \"{}\"", escape_rust_str(&js_path)));
+
+        emit_doc_comment(out, f.doc.as_deref(), indent);
+        let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
+        match ret_ty {
+            Some(ret) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}pub fn {rust_fn}{generics_decl}({params_str}) -> {ret};\n"
+                );
+            }
+            None => {
+                let _ = writeln!(out, "{pad}pub fn {rust_fn}{generics_decl}({params_str});\n");
+            }
+        }
+        true
+    }
+
+    fn emit_class(
+        &mut self,
+        out: &mut String,
+        cls: &TsClass,
+        js_prefix: Option<&str>,
+        indent: usize,
+    ) {
+        let pad = " ".repeat(indent);
+        let rust_name = class_rust_ident(&cls.name);
+        let full_js_name = qualify_js_name(js_prefix, &cls.name);
+        let type_param_list = sanitize_type_params(&cls.type_params);
+        let type_param_set: HashSet<String> = type_param_list.iter().cloned().collect();
+        let generics_decl = format_generics(&type_param_list);
+
+        let mut type_attrs = Vec::new();
+        if full_js_name != strip_raw_prefix(&rust_name) && is_js_name(&full_js_name) {
+            type_attrs.push(format!("js_name = \"{}\"", escape_rust_str(&full_js_name)));
+        }
+        let mut extends_refs = Vec::new();
+        if let Some(ext) = &cls.extends {
+            extends_refs.push(ext.clone());
+        }
+        let extends_paths = self.resolve_extends(&extends_refs, &rust_name, &type_param_set);
+        if let Some(ext_attr) = format_extends_attr(&extends_paths) {
+            type_attrs.push(ext_attr);
+        }
+
+        emit_doc_comment(out, cls.doc.as_deref(), indent);
+        if !type_attrs.is_empty() {
+            let _ = writeln!(out, "{pad}#[js({})]", type_attrs.join(", "));
+        }
+        let _ = writeln!(out, "{pad}pub type {rust_name}{generics_decl};\n");
+
+        // Pre-scan explicit getters and setters to avoid duplicating properties.
+        let mut explicit_getters: HashSet<(bool, String)> = HashSet::new();
+        let mut explicit_setters: HashSet<(bool, String)> = HashSet::new();
+        for member in &cls.members {
+            match member {
+                TsClassMember::Getter {
+                    name, is_static, ..
+                } => {
+                    explicit_getters.insert((*is_static, name.clone()));
+                }
+                TsClassMember::Setter {
+                    name, is_static, ..
+                } => {
+                    explicit_setters.insert((*is_static, name.clone()));
+                }
+                _ => {}
+            }
+        }
+
+        let mut used_methods: HashSet<String> = ["as_value", "from_value_unchecked"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut seen_props: HashSet<(bool, String)> = HashSet::new();
+        let mut impl_body = String::new();
+        let member_indent = indent + 4;
+
+        for member in &cls.members {
+            match member {
+                TsClassMember::Constructor { doc, params } => {
+                    if cls.is_abstract {
+                        continue;
+                    }
+                    self.emit_constructor(
+                        &mut impl_body,
+                        doc.as_deref(),
+                        params,
+                        &type_param_set,
+                        &rust_name,
+                        member_indent,
+                        &mut used_methods,
+                    );
+                }
+                TsClassMember::Getter {
+                    doc,
+                    name,
+                    ty,
+                    is_static,
+                } => {
+                    self.emit_class_getter(
+                        &mut impl_body,
+                        doc.as_deref(),
+                        name,
+                        ty,
+                        false,
+                        *is_static,
+                        &type_param_set,
+                        &rust_name,
+                        member_indent,
+                        &mut used_methods,
+                    );
+                }
+                TsClassMember::Setter {
+                    doc,
+                    name,
+                    param,
+                    is_static,
+                } => {
+                    self.emit_class_setter(
+                        &mut impl_body,
+                        doc.as_deref(),
+                        name,
+                        &param.ty,
+                        param.optional,
+                        *is_static,
+                        &type_param_set,
+                        &rust_name,
+                        member_indent,
+                        &mut used_methods,
+                    );
+                }
+                TsClassMember::Property {
+                    doc,
+                    name,
+                    ty,
+                    optional,
+                    readonly,
+                    is_static,
+                } => {
+                    let key = (*is_static, name.clone());
+                    if !seen_props.insert(key.clone()) {
+                        continue;
+                    }
+                    if !explicit_getters.contains(&key) {
+                        self.emit_class_getter(
+                            &mut impl_body,
+                            doc.as_deref(),
+                            name,
+                            ty,
+                            *optional,
+                            *is_static,
+                            &type_param_set,
+                            &rust_name,
+                            member_indent,
+                            &mut used_methods,
+                        );
+                    }
+                    if !*readonly && !explicit_setters.contains(&key) {
+                        self.emit_class_setter(
+                            &mut impl_body,
+                            None,
+                            name,
+                            ty,
+                            *optional,
+                            *is_static,
+                            &type_param_set,
+                            &rust_name,
+                            member_indent,
+                            &mut used_methods,
+                        );
+                    }
+                }
+                TsClassMember::Method {
+                    doc,
+                    name,
+                    type_params,
+                    params,
+                    return_type,
+                    is_static,
+                    ..
+                } => {
+                    self.emit_class_method(
+                        &mut impl_body,
+                        &MethodEmitSpec {
+                            doc: doc.as_deref(),
+                            js_name: name,
+                            method_type_params: type_params,
+                            params,
+                            return_type: return_type.as_ref(),
+                            is_static: *is_static,
+                            owner_type_params: &type_param_list,
+                            owner_name: &rust_name,
+                            indent: member_indent,
+                        },
+                        &mut used_methods,
+                    );
+                }
+                TsClassMember::IndexSignature {
+                    doc,
+                    key_name,
+                    key_type,
+                    value_type,
+                    readonly,
+                } => {
+                    self.emit_index_signature(
+                        &mut impl_body,
+                        doc.as_deref(),
+                        key_name,
+                        key_type,
+                        value_type,
+                        *readonly,
+                        &type_param_set,
+                        &rust_name,
+                        member_indent,
+                        &mut used_methods,
+                    );
+                }
+            }
+        }
+
+        if !impl_body.is_empty() {
+            let _ = writeln!(
+                out,
+                "{pad}impl{generics_decl} {rust_name}{generics_decl} {{"
+            );
+            out.push_str(&impl_body);
+            let _ = writeln!(out, "{pad}}}\n");
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "constructor emission requires explicit class context"
+    )]
+    fn emit_constructor(
+        &mut self,
+        out: &mut String,
+        doc: Option<&str>,
+        params: &[TsParam],
+        type_params: &HashSet<String>,
+        self_name: &str,
+        indent: usize,
+        used_methods: &mut HashSet<String>,
+    ) {
+        let pad = " ".repeat(indent);
+        let (params_str, is_variadic) = self.format_fn_params(params, type_params, Some(self_name));
+        let rust_fn = allocate_unique_fn_ident("new", used_methods);
+        let attr = if is_variadic {
+            "#[js(variadic, constructor)]"
+        } else {
+            "#[js(constructor)]"
+        };
+        emit_doc_comment(out, doc, indent);
+        let _ = writeln!(out, "{pad}{attr}");
+        let _ = writeln!(out, "{pad}pub fn {rust_fn}({params_str}) -> Self;\n");
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "getter emission requires class and nullability context"
+    )]
+    fn emit_class_getter(
+        &mut self,
+        out: &mut String,
+        doc: Option<&str>,
+        js_name: &str,
+        ty: &TsType,
+        optional: bool,
+        is_static: bool,
+        type_params: &HashSet<String>,
+        self_name: &str,
+        indent: usize,
+        used_methods: &mut HashSet<String>,
+    ) {
+        if !is_js_ident(js_name) {
+            self.warnings.push(format!(
+                "skipped property getter `{self_name}.{js_name}`: not a valid JS identifier"
+            ));
+            return;
+        }
+        let pad = " ".repeat(indent);
+        let mut ret_ty = self.map_type(ty, TypePos::Return, type_params, Some(self_name));
+        if ret_ty == "()" {
+            ret_ty = "JsValue".to_owned();
+        }
+        if optional {
+            ret_ty = wrap_option(ret_ty);
+        }
+        let nullable = self.is_nullable_return(&ret_ty);
+        let rust_fn = allocate_unique_fn_ident(js_name, used_methods);
+        let raw_rust = strip_raw_prefix(&rust_fn);
+
+        let shape_part = match (is_static, raw_rust == js_name) {
+            (false, true) => "getter".to_owned(),
+            (false, false) => format!("getter = \"{}\"", escape_rust_str(js_name)),
+            (true, true) => "static_getter".to_owned(),
+            (true, false) => format!("static_getter = \"{}\"", escape_rust_str(js_name)),
+        };
+        let attr = if nullable {
+            format!("#[js(nullable, {shape_part})]")
+        } else {
+            format!("#[js({shape_part})]")
+        };
+
+        emit_doc_comment(out, doc, indent);
+        let _ = writeln!(out, "{pad}{attr}");
+        if is_static {
+            let _ = writeln!(out, "{pad}pub fn {rust_fn}() -> {ret_ty};\n");
+        } else {
+            let _ = writeln!(out, "{pad}pub fn {rust_fn}(&self) -> {ret_ty};\n");
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "setter emission requires class and optionality context"
+    )]
+    fn emit_class_setter(
+        &mut self,
+        out: &mut String,
+        doc: Option<&str>,
+        js_name: &str,
+        ty: &TsType,
+        optional: bool,
+        is_static: bool,
+        type_params: &HashSet<String>,
+        self_name: &str,
+        indent: usize,
+        used_methods: &mut HashSet<String>,
+    ) {
+        if !is_js_ident(js_name) {
+            return;
+        }
+        let pad = " ".repeat(indent);
+        let mut param_ty = self.map_type(ty, TypePos::Param, type_params, Some(self_name));
+        if optional {
+            param_ty = wrap_option(param_ty);
+        }
+        let base_snake = strip_raw_prefix(&sanitize_snake_ident(js_name)).to_owned();
+        let rust_fn = allocate_unique_fn_ident(&format!("set_{base_snake}"), used_methods);
+        let attr = if is_static {
+            format!("#[js(static_setter = \"{}\")]", escape_rust_str(js_name))
+        } else {
+            format!("#[js(setter = \"{}\")]", escape_rust_str(js_name))
+        };
+
+        emit_doc_comment(out, doc, indent);
+        let _ = writeln!(out, "{pad}{attr}");
+        if is_static {
+            let _ = writeln!(out, "{pad}pub fn {rust_fn}(value: {param_ty});\n");
+        } else {
+            let _ = writeln!(out, "{pad}pub fn {rust_fn}(&self, value: {param_ty});\n");
+        }
+    }
+
+    fn emit_class_method(
+        &mut self,
+        out: &mut String,
+        spec: &MethodEmitSpec<'_>,
+        used_methods: &mut HashSet<String>,
+    ) {
+        if !is_js_ident(spec.js_name) {
+            self.warnings.push(format!(
+                "skipped method `{}.{}`: not a valid JS identifier",
+                spec.owner_name, spec.js_name
+            ));
+            return;
+        }
+
+        // Rename any method-level type parameter that shadows an enclosing `impl` type parameter
+        // so `js_bindings!` never generates duplicate generic names on the inner marker fn.
+        let mut owner_set: HashSet<String> = spec.owner_type_params.iter().cloned().collect();
+        let mut method_generics = Vec::new();
+        let mut renames: HashMap<String, String> = HashMap::new();
+        for tp in spec.method_type_params {
+            let mut candidate = sanitize_type_ident(&tp.name);
+            let orig = candidate.clone();
+            let mut suffix = 2usize;
+            while owner_set.contains(&candidate) {
+                candidate = format!("{orig}{suffix}");
+                suffix += 1;
+            }
+            if candidate != orig {
+                renames.insert(tp.name.clone(), candidate.clone());
+            }
+            owner_set.insert(candidate.clone());
+            method_generics.push(candidate);
+        }
+
+        let renamed_params: Vec<TsParam> = if renames.is_empty() {
+            spec.params.to_vec()
+        } else {
+            spec.params
+                .iter()
+                .map(|p| TsParam {
+                    name: p.name.clone(),
+                    ty: rename_type_params(&p.ty, &renames),
+                    optional: p.optional,
+                    rest: p.rest,
+                })
+                .collect()
+        };
+        let renamed_ret = spec.return_type.map(|ret| {
+            if renames.is_empty() {
+                ret.clone()
+            } else {
+                rename_type_params(ret, &renames)
+            }
+        });
+
+        let pad = " ".repeat(spec.indent);
+        let generics_decl = format_generics(&method_generics);
+        let (params_str, is_variadic) =
+            self.format_fn_params(&renamed_params, &owner_set, Some(spec.owner_name));
+        let ret_ty = self.map_return_type(renamed_ret.as_ref(), &owner_set, Some(spec.owner_name));
+        let nullable = ret_ty
+            .as_deref()
+            .is_some_and(|r| self.is_nullable_return(r));
+        let rust_fn = allocate_unique_fn_ident(spec.js_name, used_methods);
+
+        let mut attr_parts = Vec::new();
+        if nullable {
+            attr_parts.push("nullable".to_owned());
+        }
+        if is_variadic {
+            attr_parts.push("variadic".to_owned());
+        }
+        if spec.is_static {
+            attr_parts.push(format!(
+                "static_method = \"{}\"",
+                escape_rust_str(spec.js_name)
+            ));
+        } else {
+            attr_parts.push(format!("method = \"{}\"", escape_rust_str(spec.js_name)));
+        }
+
+        let full_params = if spec.is_static {
+            params_str
+        } else if params_str.is_empty() {
+            "&self".to_owned()
+        } else {
+            format!("&self, {params_str}")
+        };
+
+        emit_doc_comment(out, spec.doc, spec.indent);
+        let _ = writeln!(out, "{pad}#[js({})]", attr_parts.join(", "));
+        match ret_ty {
+            Some(ret) => {
+                let _ = writeln!(
+                    out,
+                    "{pad}pub fn {rust_fn}{generics_decl}({full_params}) -> {ret};\n"
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "{pad}pub fn {rust_fn}{generics_decl}({full_params});\n"
+                );
+            }
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "index signature emission requires key/value and owner context"
+    )]
+    fn emit_index_signature(
+        &mut self,
+        out: &mut String,
+        doc: Option<&str>,
+        key_name: &str,
+        key_type: &TsType,
+        value_type: &TsType,
+        readonly: bool,
+        type_params: &HashSet<String>,
+        self_name: &str,
+        indent: usize,
+        used_methods: &mut HashSet<String>,
+    ) {
+        let pad = " ".repeat(indent);
+        let key_ident = sanitize_param_ident(key_name, 0);
+        let key_ty = self.map_type(key_type, TypePos::Param, type_params, Some(self_name));
+        let mut val_ret = self.map_type(value_type, TypePos::Return, type_params, Some(self_name));
+        if val_ret == "()" {
+            val_ret = "JsValue".to_owned();
+        }
+        let nullable = self.is_nullable_return(&val_ret);
+
+        let get_fn = allocate_unique_fn_ident("get_index", used_methods);
+        let get_attr = if nullable {
+            "#[js(nullable, index)]"
+        } else {
+            "#[js(index)]"
+        };
+        emit_doc_comment(out, doc, indent);
+        let _ = writeln!(out, "{pad}{get_attr}");
+        let _ = writeln!(
+            out,
+            "{pad}pub fn {get_fn}(&self, {key_ident}: {key_ty}) -> {val_ret};\n"
+        );
+
+        if !readonly {
+            let set_fn = allocate_unique_fn_ident("set_index", used_methods);
+            let val_param = self.map_type(value_type, TypePos::Param, type_params, Some(self_name));
+            let val_ident = if key_ident == "value" { "val" } else { "value" };
+            let _ = writeln!(out, "{pad}#[js(index_set)]");
+            let _ = writeln!(
+                out,
+                "{pad}pub fn {set_fn}(&self, {key_ident}: {key_ty}, {val_ident}: {val_param});\n"
+            );
+        }
+    }
+
+    fn format_fn_params(
+        &mut self,
+        params: &[TsParam],
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+    ) -> (String, bool) {
+        let mut out = Vec::with_capacity(params.len());
+        let mut used_names = HashSet::new();
+        let mut is_variadic = false;
+
+        for (idx, param) in params.iter().enumerate() {
+            let mut rust_name = sanitize_param_ident(&param.name, idx);
+            let base = strip_raw_prefix(&rust_name).to_owned();
+            let mut n = 2usize;
+            while !used_names.insert(rust_name.clone()) {
+                rust_name = format!("{base}_{n}");
+                n += 1;
+            }
+
+            let is_last = idx + 1 == params.len();
+            let rust_ty = if param.rest && is_last {
+                is_variadic = true;
+                self.map_rest_param_type(&param.ty, type_params, self_name)
+            } else {
+                let mut ty = self.map_type(&param.ty, TypePos::Param, type_params, self_name);
+                if param.optional {
+                    ty = wrap_option(ty);
+                }
+                ty
+            };
+            out.push(format!("{rust_name}: {rust_ty}"));
+        }
+
+        (out.join(", "), is_variadic)
+    }
+
+    fn map_rest_param_type(
+        &mut self,
+        ty: &TsType,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+    ) -> String {
+        let inner = match unwrap_parens(ty) {
+            TsType::Array(elem) => Some(elem.as_ref()),
+            TsType::Reference(r)
+                if r.path.len() == 1 && matches!(r.path[0].as_str(), "Array" | "ReadonlyArray") =>
+            {
+                r.type_args.first()
+            }
+            _ => None,
+        };
+        let elem_ty = match inner {
+            Some(TsType::Primitive(TsPrimitive::String)) => "&str".to_owned(),
+            Some(elem) => self.map_type(elem, TypePos::GenericArg, type_params, self_name),
+            None => "JsValue".to_owned(),
+        };
+        format!("&[{elem_ty}]")
+    }
+
+    fn map_return_type(
+        &mut self,
+        ret: Option<&TsType>,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+    ) -> Option<String> {
+        let ret = ret?;
+        let mapped = self.map_type(ret, TypePos::Return, type_params, self_name);
+        if mapped == "()" {
+            None
+        } else {
+            Some(mapped)
+        }
+    }
+
+    fn is_nullable_return(&self, rust_ty: &str) -> bool {
+        if is_option_type(rust_ty) {
+            return true;
+        }
+        self.symbols
+            .values()
+            .any(|sym| sym.rust_name == rust_ty && sym.is_nullable_alias)
+    }
+
+    fn map_type_for_interface_field(
+        &mut self,
+        ty: &TsType,
+        type_params: &HashSet<String>,
+    ) -> String {
+        let mapped = self.map_type(ty, TypePos::Field, type_params, None);
+        if mapped == "()" {
+            "JsValue".to_owned()
+        } else {
+            mapped
+        }
+    }
+
+    fn map_type(
+        &mut self,
+        ty: &TsType,
+        pos: TypePos,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+    ) -> String {
+        match ty {
+            TsType::Parenthesized(inner) => self.map_type(inner, pos, type_params, self_name),
+            TsType::Primitive(prim) => map_primitive(*prim, pos),
+            TsType::Literal(lit) => match lit {
+                TsLiteral::String(_) => map_primitive(TsPrimitive::String, pos),
+                TsLiteral::Number(_) => "f64".to_owned(),
+                TsLiteral::Boolean(_) => "bool".to_owned(),
+            },
+            TsType::Array(elem) => {
+                let inner = self.map_type(elem, TypePos::GenericArg, type_params, self_name);
+                format!("JsArray<{inner}>")
+            }
+            TsType::Tuple(_) => "JsArray<JsValue>".to_owned(),
+            TsType::Object(_) => "JsObject".to_owned(),
+            TsType::This => match self_name {
+                Some(_) => "Self".to_owned(),
+                None => "JsValue".to_owned(),
+            },
+            TsType::TypePredicate { ty: pred_ty, .. } => {
+                if pred_ty.is_some() {
+                    "bool".to_owned()
+                } else {
+                    map_primitive(TsPrimitive::Void, pos)
+                }
+            }
+            TsType::Function {
+                params,
+                return_type,
+                ..
+            } => self.map_function_type(params, return_type, type_params, self_name),
+            TsType::Constructor { .. } => "JsValue".to_owned(),
+            TsType::Union(members) => self.map_union_type(members, pos, type_params, self_name),
+            TsType::Intersection(_) => "JsValue".to_owned(),
+            TsType::Unknown(raw) => {
+                if raw.starts_with('`') && raw.ends_with('`') {
+                    map_primitive(TsPrimitive::String, pos)
+                } else {
+                    "JsValue".to_owned()
+                }
+            }
+            TsType::Reference(type_ref) => self.map_type_ref(type_ref, pos, type_params, self_name),
+        }
+    }
+
+    fn map_function_type(
+        &mut self,
+        params: &[TsParam],
+        return_type: &TsType,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+    ) -> String {
+        if params.len() > 4 || params.iter().any(|p| p.rest) {
+            self.warnings.push(format!(
+                "function type with {} parameter(s) degraded to `JsValue` (`JsFn` supports arity 0..=4 without rest params)",
+                params.len()
+            ));
+            return "JsValue".to_owned();
+        }
+        let mut arg_tys = Vec::with_capacity(params.len());
+        for p in params {
+            if p.optional {
+                arg_tys.push("JsValue".to_owned());
+            } else {
+                arg_tys.push(self.map_type(&p.ty, TypePos::FnArg, type_params, self_name));
+            }
+        }
+        let args_tuple = match arg_tys.as_slice() {
+            [] => "()".to_owned(),
+            [single] => format!("({single},)"),
+            many => format!("({})", many.join(", ")),
+        };
+        let ret = self.map_type(return_type, TypePos::FnReturn, type_params, self_name);
+        format!("JsFn<{args_tuple}, {ret}>")
+    }
+
+    fn map_union_type(
+        &mut self,
+        members: &[TsType],
+        pos: TypePos,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+    ) -> String {
+        let mut flat = Vec::new();
+        flatten_union(members, &mut flat);
+
+        let mut has_nullish = false;
+        let mut non_null = Vec::new();
+        for m in flat {
+            match m {
+                TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined) => {
+                    has_nullish = true;
+                }
+                other => non_null.push(other),
+            }
+        }
+
+        if non_null.is_empty() {
+            return "JsValue".to_owned();
+        }
+
+        let allow_option = matches!(
+            pos,
+            TypePos::Param | TypePos::Return | TypePos::Field | TypePos::GenericArg
+        );
+
+        let base = if non_null.len() == 1 {
+            self.map_type(non_null[0], pos, type_params, self_name)
+        } else if non_null.iter().all(|t| {
+            matches!(
+                t,
+                TsType::Literal(TsLiteral::String(_)) | TsType::Primitive(TsPrimitive::String)
+            )
+        }) {
+            map_primitive(TsPrimitive::String, pos)
+        } else if non_null.iter().all(|t| {
+            matches!(
+                t,
+                TsType::Literal(TsLiteral::Number(_)) | TsType::Primitive(TsPrimitive::Number)
+            )
+        }) {
+            "f64".to_owned()
+        } else if non_null.iter().all(|t| {
+            matches!(
+                t,
+                TsType::Literal(TsLiteral::Boolean(_)) | TsType::Primitive(TsPrimitive::Boolean)
+            )
+        }) {
+            "bool".to_owned()
+        } else {
+            "JsValue".to_owned()
+        };
+
+        if has_nullish {
+            if allow_option && base != "()" {
+                wrap_option(base)
+            } else if matches!(pos, TypePos::FnArg | TypePos::FnReturn) {
+                "JsValue".to_owned()
+            } else {
+                base
+            }
+        } else {
+            base
+        }
+    }
+
+    fn map_type_ref(
+        &mut self,
+        type_ref: &TsTypeRef,
+        pos: TypePos,
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+    ) -> String {
+        if type_ref.path.len() == 1 {
+            let name = &type_ref.path[0];
+
+            // Active generic type parameter in scope.
+            let sanitized_tp = sanitize_type_ident(name);
+            if type_params.contains(&sanitized_tp) && type_ref.type_args.is_empty() {
+                return sanitized_tp;
+            }
+
+            // Built-in JS/TS generic & utility types.
+            match name.as_str() {
+                "Uint8Array" => {
+                    self.uses_uint8_array = true;
+                    return "JsUint8Array".to_owned();
+                }
+                "Array" | "ReadonlyArray" => {
+                    let elem = type_ref
+                        .type_args
+                        .first()
+                        .map(|t| self.map_type(t, TypePos::GenericArg, type_params, self_name))
+                        .unwrap_or_else(|| "JsValue".to_owned());
+                    return format!("JsArray<{elem}>");
+                }
+                "Promise" | "PromiseLike" => {
+                    return match type_ref.type_args.first().map(unwrap_parens) {
+                        None
+                        | Some(TsType::Primitive(
+                            TsPrimitive::Void
+                            | TsPrimitive::Any
+                            | TsPrimitive::Unknown
+                            | TsPrimitive::Undefined,
+                        )) => "Promise".to_owned(),
+                        Some(inner) => {
+                            let mapped =
+                                self.map_type(inner, TypePos::GenericArg, type_params, self_name);
+                            format!("TypedPromise<{mapped}>")
+                        }
+                    };
+                }
+                "Record" | "Object" => return "JsObject".to_owned(),
+                "NonNullable" => {
+                    if let Some(inner) = type_ref.type_args.first() {
+                        let non_null = strip_nullish(inner);
+                        return self.map_type(&non_null, pos, type_params, self_name);
+                    }
+                    return "JsValue".to_owned();
+                }
+                "Readonly" | "Required" => {
+                    if let Some(inner) = type_ref.type_args.first() {
+                        return self.map_type(inner, pos, type_params, self_name);
+                    }
+                    return "JsObject".to_owned();
+                }
+                "Partial" | "Pick" | "Omit" => return "JsObject".to_owned(),
+                "String" => return map_primitive(TsPrimitive::String, pos),
+                "Number" => return "f64".to_owned(),
+                "Boolean" => return "bool".to_owned(),
+                "BigInt" => return "i64".to_owned(),
+                "Function"
+                | "Date"
+                | "RegExp"
+                | "Error"
+                | "TypeError"
+                | "RangeError"
+                | "Map"
+                | "ReadonlyMap"
+                | "Set"
+                | "ReadonlySet"
+                | "WeakMap"
+                | "WeakSet"
+                | "ArrayBuffer"
+                | "SharedArrayBuffer"
+                | "ArrayBufferView"
+                | "DataView"
+                | "Int8Array"
+                | "Uint8ClampedArray"
+                | "Int16Array"
+                | "Uint16Array"
+                | "Int32Array"
+                | "Uint32Array"
+                | "Float32Array"
+                | "Float64Array"
+                | "BigInt64Array"
+                | "BigUint64Array"
+                | "Iterable"
+                | "IterableIterator"
+                | "Iterator"
+                | "AsyncIterable"
+                | "AsyncIterator"
+                | "Generator"
+                | "AsyncGenerator"
+                | "Symbol"
+                | "PropertyKey"
+                | "ThisParameterType"
+                | "OmitThisParameter"
+                | "ReturnType"
+                | "Parameters"
+                | "ConstructorParameters"
+                | "InstanceType"
+                | "Awaited"
+                | "Exclude"
+                | "Extract"
+                | "Uppercase"
+                | "Lowercase"
+                | "Capitalize"
+                | "Uncapitalize" => {
+                    return "JsValue".to_owned();
+                }
+                _ => {}
+            }
+
+            // Local declared type in the current namespace or top-level scope.
+            let local_sym = self
+                .current_ns
+                .as_ref()
+                .and_then(|ns| self.ns_symbols.get(&(ns.clone(), name.clone())))
+                .or_else(|| self.symbols.get(name))
+                .cloned();
+            if let Some(sym) = local_sym {
+                if pos == TypePos::Field {
+                    if let Some(inlined) = &sym.inline_for_field {
+                        return inlined.clone();
+                    }
+                }
+                // Inside `impl Foo<T>`, a self-reference matching `Foo` (with matching arity or
+                // empty type args when non-generic) maps ergonomically to `Self`.
+                if self_name == Some(sym.rust_name.as_str())
+                    && sym.generic_arity == 0
+                    && type_ref.type_args.is_empty()
+                {
+                    return "Self".to_owned();
+                }
+                return self.format_symbol_ref(
+                    &sym.rust_name,
+                    sym.generic_arity,
+                    &type_ref.type_args,
+                    type_params,
+                    self_name,
+                );
+            }
+
+            // Standard DOM / Web API type mapped to `mires_web::*` when enabled.
+            if self.options.use_mires_web {
+                if let Some(web_ty) = map_mires_web_type(name) {
+                    return web_ty.to_owned();
+                }
+            }
+
+            return "JsValue".to_owned();
+        }
+
+        // Namespace-qualified type reference like `Chart.ChartOptions` or `A.B.Config`.
+        for split in 1..type_ref.path.len() {
+            let ns_key = type_ref.path[..split].join(".");
+            let item_key = type_ref.path[split..].join(".");
+            if let Some(sym) = self.ns_symbols.get(&(ns_key.clone(), item_key)).cloned() {
+                let mod_name = self
+                    .symbols
+                    .get(&ns_key)
+                    .map(|s| s.rust_name.clone())
+                    .unwrap_or_else(|| sanitize_snake_ident(&ns_key.replace('.', "_")));
+                let qualified = format!("{mod_name}::{}", sym.rust_name);
+                return self.format_symbol_ref(
+                    &qualified,
+                    sym.generic_arity,
+                    &type_ref.type_args,
+                    type_params,
+                    self_name,
+                );
+            }
+        }
+
+        "JsValue".to_owned()
+    }
+
+    fn format_symbol_ref(
+        &mut self,
+        rust_path: &str,
+        expected_arity: usize,
+        raw_args: &[TsType],
+        type_params: &HashSet<String>,
+        self_name: Option<&str>,
+    ) -> String {
+        if expected_arity == 0 {
+            return rust_path.to_owned();
+        }
+        let mut rendered = Vec::with_capacity(expected_arity);
+        for arg in raw_args.iter().take(expected_arity) {
+            rendered.push(self.map_type(arg, TypePos::GenericArg, type_params, self_name));
+        }
+        while rendered.len() < expected_arity {
+            rendered.push("JsValue".to_owned());
+        }
+        format!("{rust_path}<{}>", rendered.join(", "))
+    }
+
+    /// Resolves `extends` type references to valid Rust host-handle paths (`Class`, `Interface`,
+    /// object `TypeAlias`, or `mires_web::*`). Skips self-extension, duplicates, and unresolved
+    /// types so generated `extends` clauses always compile.
+    fn resolve_extends(
+        &mut self,
+        refs: &[TsTypeRef],
+        self_rust_name: &str,
+        type_params: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+
+        for type_ref in refs {
+            let resolved = if type_ref.path.len() == 1 {
+                let name = &type_ref.path[0];
+                if let Some(sym) = self.symbols.get(name).cloned() {
+                    if matches!(
+                        sym.kind,
+                        SymbolKind::Class | SymbolKind::Interface | SymbolKind::TypeAliasObject
+                    ) && sym.rust_name != self_rust_name
+                    {
+                        Some(self.format_symbol_ref(
+                            &sym.rust_name,
+                            sym.generic_arity,
+                            &type_ref.type_args,
+                            type_params,
+                            None,
+                        ))
+                    } else {
+                        None
+                    }
+                } else if self.options.use_mires_web {
+                    map_mires_web_type(name).map(str::to_owned)
+                } else {
+                    None
+                }
+            } else {
+                let head = &type_ref.path[0];
+                let tail = type_ref.path[1..].join(".");
+                self.ns_symbols
+                    .get(&(head.clone(), tail))
+                    .cloned()
+                    .and_then(|sym| {
+                        if matches!(
+                            sym.kind,
+                            SymbolKind::Class | SymbolKind::Interface | SymbolKind::TypeAliasObject
+                        ) {
+                            let mod_name = self
+                                .symbols
+                                .get(head)
+                                .map(|s| s.rust_name.clone())
+                                .unwrap_or_else(|| sanitize_snake_ident(head));
+                            let qualified = format!("{mod_name}::{}", sym.rust_name);
+                            Some(self.format_symbol_ref(
+                                &qualified,
+                                sym.generic_arity,
+                                &type_ref.type_args,
+                                type_params,
+                                None,
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+            };
+
+            if let Some(path) = resolved {
+                if seen.insert(path.clone()) {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+}
+
+struct PreparedField {
+    doc: Option<String>,
+    js_key: String,
+    rust_ident: String,
+    rust_ty: String,
+    readonly: bool,
+}
+
+enum EnumConstVal {
+    Str(String),
+    Num(String),
+    Opaque(String),
+}
+
+struct MethodEmitSpec<'a> {
+    doc: Option<&'a str>,
+    js_name: &'a str,
+    method_type_params: &'a [TsTypeParam],
+    params: &'a [TsParam],
+    return_type: Option<&'a TsType>,
+    is_static: bool,
+    owner_type_params: &'a [String],
+    owner_name: &'a str,
+    indent: usize,
+}
+
+fn map_primitive(prim: TsPrimitive, pos: TypePos) -> String {
+    match prim {
+        TsPrimitive::String => match pos {
+            TypePos::Param => "&str".to_owned(),
+            TypePos::Return
+            | TypePos::Field
+            | TypePos::GenericArg
+            | TypePos::FnArg
+            | TypePos::FnReturn => "JsString".to_owned(),
+        },
+        TsPrimitive::Number => "f64".to_owned(),
+        TsPrimitive::Boolean => "bool".to_owned(),
+        TsPrimitive::BigInt => "i64".to_owned(),
+        TsPrimitive::Void | TsPrimitive::Undefined | TsPrimitive::Never => match pos {
+            TypePos::Return | TypePos::FnReturn => "()".to_owned(),
+            TypePos::Param | TypePos::Field | TypePos::GenericArg | TypePos::FnArg => {
+                "JsValue".to_owned()
+            }
+        },
+        TsPrimitive::Any
+        | TsPrimitive::Unknown
+        | TsPrimitive::Object
+        | TsPrimitive::Symbol
+        | TsPrimitive::Null => "JsValue".to_owned(),
+    }
+}
+
+fn map_mires_web_type(ts_name: &str) -> Option<&'static str> {
+    Some(match ts_name {
+        "Window" => "mires_web::Window",
+        "Location" => "mires_web::Location",
+        "Document" => "mires_web::Document",
+        "Node" => "mires_web::Node",
+        "Text" => "mires_web::Text",
+        "Comment" => "mires_web::Comment",
+        "Element" | "HTMLElement" | "SVGElement" => "mires_web::Element",
+        "HTMLInputElement" | "HtmlInputElement" => "mires_web::HtmlInputElement",
+        "HTMLTextAreaElement" | "HtmlTextAreaElement" => "mires_web::HtmlTextAreaElement",
+        "HTMLSelectElement" | "HtmlSelectElement" => "mires_web::HtmlSelectElement",
+        "HTMLFormElement" | "HtmlFormElement" => "mires_web::HtmlFormElement",
+        "HTMLCanvasElement" | "HtmlCanvasElement" => "mires_web::HtmlCanvasElement",
+        "CanvasRenderingContext2D" => "mires_web::CanvasRenderingContext2D",
+        "ImageData" => "mires_web::ImageData",
+        "DOMTokenList" | "DomTokenList" => "mires_web::DomTokenList",
+        "CSSStyleDeclaration" | "CssStyleDeclaration" => "mires_web::CssStyleDeclaration",
+        "DOMRect" | "DOMRectReadOnly" | "DomRect" => "mires_web::DomRect",
+        "NodeList" | "NodeListOf" => "mires_web::NodeList",
+        "HTMLCollection" | "HTMLCollectionOf" | "HtmlCollection" => "mires_web::HtmlCollection",
+        "Event" => "mires_web::Event",
+        "MouseEvent" => "mires_web::MouseEvent",
+        "PointerEvent" => "mires_web::PointerEvent",
+        "KeyboardEvent" => "mires_web::KeyboardEvent",
+        "InputEvent" => "mires_web::InputEvent",
+        "Response" => "mires_web::Response",
+        "Headers" => "mires_web::Headers",
+        "Storage" => "mires_web::Storage",
+        "History" => "mires_web::History",
+        _ => return None,
+    })
+}
+
+fn is_object_interface_alias(ty: &TsType) -> bool {
+    extract_object_interface_parts(ty).is_some()
+}
+
+/// Recognizes `type Foo = { ... }` and `type Foo = Base1 & Base2 & { ... }` so they emit as
+/// `#[js_interface]` structs rather than opaque `JsObject` / `JsValue` aliases.
+fn extract_object_interface_parts(ty: &TsType) -> Option<(Vec<TsTypeRef>, Vec<TsInterfaceMember>)> {
+    match unwrap_parens(ty) {
+        TsType::Object(members) => Some((Vec::new(), members.clone())),
+        TsType::Intersection(parts) => {
+            let mut bases = Vec::new();
+            let mut members = Vec::new();
+            let mut saw_object = false;
+            for part in parts {
+                match unwrap_parens(part) {
+                    TsType::Reference(r) => bases.push(r.clone()),
+                    TsType::Object(ms) => {
+                        saw_object = true;
+                        members.extend(ms.iter().cloned());
+                    }
+                    _ => return None,
+                }
+            }
+            if saw_object {
+                Some((bases, members))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn describe_literal_union(ty: &TsType) -> Option<String> {
+    let TsType::Union(members) = unwrap_parens(ty) else {
+        return None;
+    };
+    let mut flat = Vec::new();
+    flatten_union(members, &mut flat);
+    let mut labels = Vec::new();
+    for m in flat {
+        match m {
+            TsType::Literal(TsLiteral::String(s)) => labels.push(format!("\"{s}\"")),
+            TsType::Literal(TsLiteral::Number(n)) => labels.push(n.clone()),
+            TsType::Literal(TsLiteral::Boolean(b)) => labels.push(b.to_string()),
+            _ => return None,
+        }
+    }
+    if labels.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "TypeScript literal union: `{}`.",
+            labels.join(" | ")
+        ))
+    }
+}
+
+fn unwrap_parens(mut ty: &TsType) -> &TsType {
+    while let TsType::Parenthesized(inner) = ty {
+        ty = inner;
+    }
+    ty
+}
+
+fn flatten_union<'a>(members: &'a [TsType], out: &mut Vec<&'a TsType>) {
+    for member in members {
+        match unwrap_parens(member) {
+            TsType::Union(nested) => flatten_union(nested, out),
+            other => out.push(other),
+        }
+    }
+}
+
+fn strip_nullish(ty: &TsType) -> TsType {
+    match unwrap_parens(ty) {
+        TsType::Union(members) => {
+            let mut flat = Vec::new();
+            flatten_union(members, &mut flat);
+            let remaining: Vec<TsType> = flat
+                .into_iter()
+                .filter(|t| {
+                    !matches!(
+                        t,
+                        TsType::Primitive(TsPrimitive::Null | TsPrimitive::Undefined)
+                    )
+                })
+                .cloned()
+                .collect();
+            match remaining.len() {
+                0 => TsType::Primitive(TsPrimitive::Never),
+                1 => remaining.into_iter().next().expect("checked len == 1"),
+                _ => TsType::Union(remaining),
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn wrap_option(ty: String) -> String {
+    if is_option_type(&ty) {
+        ty
+    } else if ty == "()" {
+        "Option<JsValue>".to_owned()
+    } else {
+        format!("Option<{ty}>")
+    }
+}
+
+fn is_option_type(ty: &str) -> bool {
+    ty.starts_with("Option<") && ty.ends_with('>')
+}
+
+fn merge_interface_into_interface(target: &mut TsInterface, extra: &TsInterface) {
+    if target.doc.is_none() {
+        target.doc.clone_from(&extra.doc);
+    }
+    if extra.type_params.len() > target.type_params.len() {
+        target.type_params.clone_from(&extra.type_params);
+    }
+    target.extends.extend(extra.extends.iter().cloned());
+    target.members.extend(extra.members.iter().cloned());
+}
+
+fn merge_interface_into_class(target: &mut TsClass, iface: &TsInterface) {
+    if target.doc.is_none() {
+        target.doc.clone_from(&iface.doc);
+    }
+    for member in &iface.members {
+        match member {
+            TsInterfaceMember::Property {
+                doc,
+                name,
+                ty,
+                optional,
+                readonly,
+            } => {
+                target.members.push(TsClassMember::Property {
+                    doc: doc.clone(),
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    optional: *optional,
+                    readonly: *readonly,
+                    is_static: false,
+                });
+            }
+            TsInterfaceMember::Method {
+                doc,
+                name,
+                type_params,
+                params,
+                return_type,
+                ..
+            } => {
+                target.members.push(TsClassMember::Method {
+                    doc: doc.clone(),
+                    name: name.clone(),
+                    type_params: type_params.clone(),
+                    params: params.clone(),
+                    return_type: return_type.clone(),
+                    is_static: false,
+                });
+            }
+            TsInterfaceMember::IndexSignature {
+                doc,
+                key_name,
+                key_type,
+                value_type,
+                readonly,
+            } => {
+                target.members.push(TsClassMember::IndexSignature {
+                    doc: doc.clone(),
+                    key_name: key_name.clone(),
+                    key_type: key_type.clone(),
+                    value_type: value_type.clone(),
+                    readonly: *readonly,
+                });
+            }
+            TsInterfaceMember::CallSignature { .. }
+            | TsInterfaceMember::ConstructSignature { .. } => {}
+        }
+    }
+}
+
+fn collect_scope_dependencies(
+    scope: &MergedScope,
+    defined: &mut HashSet<String>,
+    deps: &mut HashMap<String, Vec<String>>,
+) {
+    for ord in &scope.order {
+        match *ord {
+            OrderedItem::Function(i) => {
+                let f = &scope.functions[i];
+                defined.insert(f.name.clone());
+                let entry = deps.entry(f.name.clone()).or_default();
+                collect_type_params_deps(&f.type_params, entry);
+                for p in &f.params {
+                    collect_type_deps(&p.ty, entry);
+                }
+                if let Some(ret) = &f.return_type {
+                    collect_type_deps(ret, entry);
+                }
+            }
+            OrderedItem::Const(i) => {
+                let c = &scope.consts[i];
+                defined.insert(c.name.clone());
+                let entry = deps.entry(c.name.clone()).or_default();
+                collect_type_deps(&c.ty, entry);
+            }
+            OrderedItem::Class(i) => {
+                let cls = &scope.classes[i];
+                defined.insert(cls.name.clone());
+                let entry = deps.entry(cls.name.clone()).or_default();
+                collect_type_params_deps(&cls.type_params, entry);
+                if let Some(ext) = &cls.extends {
+                    collect_type_ref_deps(ext, entry);
+                }
+                for imp in &cls.implements {
+                    collect_type_ref_deps(imp, entry);
+                }
+                for m in &cls.members {
+                    collect_class_member_deps(m, entry);
+                }
+            }
+            OrderedItem::Interface(i) => {
+                let iface = &scope.interfaces[i];
+                defined.insert(iface.name.clone());
+                let entry = deps.entry(iface.name.clone()).or_default();
+                collect_type_params_deps(&iface.type_params, entry);
+                for ext in &iface.extends {
+                    collect_type_ref_deps(ext, entry);
+                }
+                for m in &iface.members {
+                    collect_iface_member_deps(m, entry);
+                }
+            }
+            OrderedItem::TypeAlias(i) => {
+                let alias = &scope.type_aliases[i];
+                defined.insert(alias.name.clone());
+                let entry = deps.entry(alias.name.clone()).or_default();
+                collect_type_params_deps(&alias.type_params, entry);
+                collect_type_deps(&alias.ty, entry);
+            }
+            OrderedItem::Enum(i) => {
+                defined.insert(scope.enums[i].name.clone());
+            }
+            OrderedItem::Namespace(i) => {
+                let ns = &scope.namespaces[i];
+                let head = ns.name.split('.').next().unwrap_or(&ns.name).to_owned();
+                defined.insert(ns.name.clone());
+                defined.insert(head.clone());
+                let entry = deps.entry(head).or_default();
+                collect_items_deps(&ns.items, entry);
+            }
+        }
+    }
+}
+
+fn collect_items_deps(items: &[DtsItem], out: &mut Vec<String>) {
+    for item in items {
+        match item {
+            DtsItem::Function(f) => {
+                collect_type_params_deps(&f.type_params, out);
+                for p in &f.params {
+                    collect_type_deps(&p.ty, out);
+                }
+                if let Some(ret) = &f.return_type {
+                    collect_type_deps(ret, out);
+                }
+            }
+            DtsItem::Const(c) => collect_type_deps(&c.ty, out),
+            DtsItem::Class(cls) => {
+                collect_type_params_deps(&cls.type_params, out);
+                if let Some(ext) = &cls.extends {
+                    collect_type_ref_deps(ext, out);
+                }
+                for m in &cls.members {
+                    collect_class_member_deps(m, out);
+                }
+            }
+            DtsItem::Interface(iface) => {
+                collect_type_params_deps(&iface.type_params, out);
+                for ext in &iface.extends {
+                    collect_type_ref_deps(ext, out);
+                }
+                for m in &iface.members {
+                    collect_iface_member_deps(m, out);
+                }
+            }
+            DtsItem::TypeAlias(alias) => {
+                collect_type_params_deps(&alias.type_params, out);
+                collect_type_deps(&alias.ty, out);
+            }
+            DtsItem::Namespace(ns) => collect_items_deps(&ns.items, out),
+            DtsItem::Module(m) => collect_items_deps(&m.items, out),
+            DtsItem::Global(items) => collect_items_deps(items, out),
+            DtsItem::Enum(_) => {}
+        }
+    }
+}
+
+fn collect_type_params_deps(params: &[TsTypeParam], out: &mut Vec<String>) {
+    for tp in params {
+        if let Some(c) = &tp.constraint {
+            collect_type_deps(c, out);
+        }
+        if let Some(d) = &tp.default {
+            collect_type_deps(d, out);
+        }
+    }
+}
+
+fn collect_class_member_deps(member: &TsClassMember, out: &mut Vec<String>) {
+    match member {
+        TsClassMember::Constructor { params, .. } => {
+            for p in params {
+                collect_type_deps(&p.ty, out);
+            }
+        }
+        TsClassMember::Property { ty, .. } | TsClassMember::Getter { ty, .. } => {
+            collect_type_deps(ty, out);
+        }
+        TsClassMember::Setter { param, .. } => collect_type_deps(&param.ty, out),
+        TsClassMember::Method {
+            type_params,
+            params,
+            return_type,
+            ..
+        } => {
+            collect_type_params_deps(type_params, out);
+            for p in params {
+                collect_type_deps(&p.ty, out);
+            }
+            if let Some(ret) = return_type {
+                collect_type_deps(ret, out);
+            }
+        }
+        TsClassMember::IndexSignature {
+            key_type,
+            value_type,
+            ..
+        } => {
+            collect_type_deps(key_type, out);
+            collect_type_deps(value_type, out);
+        }
+    }
+}
+
+fn collect_iface_member_deps(member: &TsInterfaceMember, out: &mut Vec<String>) {
+    match member {
+        TsInterfaceMember::Property { ty, .. } => collect_type_deps(ty, out),
+        TsInterfaceMember::Method {
+            type_params,
+            params,
+            return_type,
+            ..
+        }
+        | TsInterfaceMember::CallSignature {
+            type_params,
+            params,
+            return_type,
+            ..
+        }
+        | TsInterfaceMember::ConstructSignature {
+            type_params,
+            params,
+            return_type,
+            ..
+        } => {
+            collect_type_params_deps(type_params, out);
+            for p in params {
+                collect_type_deps(&p.ty, out);
+            }
+            if let Some(ret) = return_type {
+                collect_type_deps(ret, out);
+            }
+        }
+        TsInterfaceMember::IndexSignature {
+            key_type,
+            value_type,
+            ..
+        } => {
+            collect_type_deps(key_type, out);
+            collect_type_deps(value_type, out);
+        }
+    }
+}
+
+fn collect_type_ref_deps(type_ref: &TsTypeRef, out: &mut Vec<String>) {
+    if let Some(head) = type_ref.path.first() {
+        out.push(head.clone());
+    }
+    for arg in &type_ref.type_args {
+        collect_type_deps(arg, out);
+    }
+}
+
+fn collect_type_deps(ty: &TsType, out: &mut Vec<String>) {
+    match ty {
+        TsType::Reference(r) => collect_type_ref_deps(r, out),
+        TsType::Array(inner) | TsType::Parenthesized(inner) => collect_type_deps(inner, out),
+        TsType::Tuple(elems) | TsType::Union(elems) | TsType::Intersection(elems) => {
+            for e in elems {
+                collect_type_deps(e, out);
+            }
+        }
+        TsType::Function {
+            type_params,
+            params,
+            return_type,
+        }
+        | TsType::Constructor {
+            type_params,
+            params,
+            return_type,
+        } => {
+            collect_type_params_deps(type_params, out);
+            for p in params {
+                collect_type_deps(&p.ty, out);
+            }
+            collect_type_deps(return_type, out);
+        }
+        TsType::Object(members) => {
+            for m in members {
+                collect_iface_member_deps(m, out);
+            }
+        }
+        TsType::TypePredicate {
+            ty: Some(inner), ..
+        } => collect_type_deps(inner, out),
+        TsType::Primitive(_)
+        | TsType::Literal(_)
+        | TsType::TypePredicate { ty: None, .. }
+        | TsType::This
+        | TsType::Unknown(_) => {}
+    }
+}
+
+fn rename_type_params(ty: &TsType, renames: &HashMap<String, String>) -> TsType {
+    match ty {
+        TsType::Reference(r) if r.path.len() == 1 && r.type_args.is_empty() => {
+            if let Some(replacement) = renames.get(&r.path[0]) {
+                TsType::Reference(TsTypeRef {
+                    path: vec![replacement.clone()],
+                    type_args: Vec::new(),
+                })
+            } else {
+                ty.clone()
+            }
+        }
+        TsType::Reference(r) => TsType::Reference(TsTypeRef {
+            path: r.path.clone(),
+            type_args: r
+                .type_args
+                .iter()
+                .map(|a| rename_type_params(a, renames))
+                .collect(),
+        }),
+        TsType::Array(inner) => TsType::Array(Box::new(rename_type_params(inner, renames))),
+        TsType::Parenthesized(inner) => {
+            TsType::Parenthesized(Box::new(rename_type_params(inner, renames)))
+        }
+        TsType::Tuple(elems) => TsType::Tuple(
+            elems
+                .iter()
+                .map(|e| rename_type_params(e, renames))
+                .collect(),
+        ),
+        TsType::Union(elems) => TsType::Union(
+            elems
+                .iter()
+                .map(|e| rename_type_params(e, renames))
+                .collect(),
+        ),
+        TsType::Intersection(elems) => TsType::Intersection(
+            elems
+                .iter()
+                .map(|e| rename_type_params(e, renames))
+                .collect(),
+        ),
+        TsType::Function {
+            type_params,
+            params,
+            return_type,
+        } => TsType::Function {
+            type_params: type_params.clone(),
+            params: params
+                .iter()
+                .map(|p| TsParam {
+                    name: p.name.clone(),
+                    ty: rename_type_params(&p.ty, renames),
+                    optional: p.optional,
+                    rest: p.rest,
+                })
+                .collect(),
+            return_type: Box::new(rename_type_params(return_type, renames)),
+        },
+        _ => ty.clone(),
+    }
+}
+
+fn sanitize_type_params(params: &[TsTypeParam]) -> Vec<String> {
+    let mut out = Vec::with_capacity(params.len());
+    let mut seen = HashSet::new();
+    for tp in params {
+        let mut ident = sanitize_type_ident(&tp.name);
+        let base = ident.clone();
+        let mut n = 2usize;
+        while !seen.insert(ident.clone()) {
+            ident = format!("{base}{n}");
+            n += 1;
+        }
+        out.push(ident);
+    }
+    out
+}
+
+fn format_generics(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", params.join(", "))
+    }
+}
+
+fn format_extends_attr(bases: &[String]) -> Option<String> {
+    match bases {
+        [] => None,
+        [single] => Some(format!("extends = {single}")),
+        many => Some(format!("extends({})", many.join(", "))),
+    }
+}
+
+fn qualify_js_name(prefix: Option<&str>, name: &str) -> String {
+    match prefix {
+        Some(p) if !p.is_empty() => format!("{p}.{name}"),
+        _ => name.to_owned(),
+    }
+}
+
+fn emit_doc_comment(out: &mut String, doc: Option<&str>, indent: usize) {
+    let Some(doc) = doc else {
+        return;
+    };
+    let trimmed = doc.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let pad = " ".repeat(indent);
+    let mut in_fence = false;
+    for line in trimmed.lines() {
+        let cleaned = line.trim_end();
+        if cleaned.is_empty() {
+            let _ = writeln!(out, "{pad}///");
+        } else if cleaned.trim_start().starts_with("```") {
+            if !in_fence && cleaned.trim() == "```" {
+                // Prevent `rustdoc` from treating bare JSDoc code fences as Rust doctests.
+                let _ = writeln!(out, "{pad}/// ```text");
+            } else {
+                let _ = writeln!(out, "{pad}/// {cleaned}");
+            }
+            in_fence = !in_fence;
+        } else {
+            let _ = writeln!(out, "{pad}/// {cleaned}");
+        }
+    }
+}
+
+fn is_js_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+}
+
+fn is_js_name(name: &str) -> bool {
+    !name.is_empty() && name.split('.').all(is_js_ident)
+}
+
+fn escape_rust_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn strip_raw_prefix(ident: &str) -> &str {
+    ident.strip_prefix("r#").unwrap_or(ident)
+}
+
+fn allocate_unique_fn_ident(js_name: &str, used: &mut HashSet<String>) -> String {
+    let first = sanitize_snake_ident(js_name);
+    if used.insert(first.clone()) {
+        return first;
+    }
+    let base = strip_raw_prefix(&first).to_owned();
+    let mut n = 2usize;
+    loop {
+        let candidate = escape_rust_ident(&format!("{base}_{n}"));
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn allocate_unique_field_ident(js_name: &str, used: &mut HashSet<String>) -> String {
+    let first = sanitize_snake_ident(js_name);
+    if !used.contains(&first) {
+        used.insert(first.clone());
+        return first;
+    }
+    let base = strip_raw_prefix(&first).to_owned();
+    let prop_candidate = escape_rust_ident(&format!("{base}_prop"));
+    if used.insert(prop_candidate.clone()) {
+        return prop_candidate;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = escape_rust_ident(&format!("{base}_{n}"));
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn allocate_unique_const_ident(js_name: &str, used: &mut HashSet<String>) -> String {
+    let first = to_screaming_snake(js_name);
+    if used.insert(first.clone()) {
+        return first;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{first}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn sanitize_param_ident(raw: &str, idx: usize) -> String {
+    let cleaned = sanitize_snake_ident(raw);
+    if cleaned == "_" || cleaned.is_empty() {
+        format!("arg{idx}")
+    } else {
+        cleaned
+    }
+}
+
+/// Converts a JS identifier or property key into a valid Rust `snake_case` identifier.
+pub(crate) fn sanitize_snake_ident(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cleaned.push(ch);
+        } else if ch == '$' {
+            if !cleaned.is_empty() && !cleaned.ends_with('_') {
+                cleaned.push('_');
+            }
+            cleaned.push_str("dollar");
+        } else if !cleaned.is_empty() && !cleaned.ends_with('_') {
+            cleaned.push('_');
+        }
+    }
+
+    let snake = camel_to_snake(&cleaned);
+    let trimmed = snake.trim_end_matches('_');
+    let mut ident = if trimmed.is_empty() {
+        "_item".to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+
+    if ident.as_bytes()[0].is_ascii_digit() {
+        ident.insert(0, '_');
+    }
+    if ident == "_" {
+        return "_value".to_owned();
+    }
+    escape_rust_ident(&ident)
+}
+
+fn class_rust_ident(raw: &str) -> String {
+    if raw == "default" {
+        "DefaultExport".to_owned()
+    } else {
+        sanitize_type_ident(raw)
+    }
+}
+
+/// Sanitizes a JS type / class / interface / generic name into a valid Rust type identifier.
+pub(crate) fn sanitize_type_ident(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else if ch == '$' {
+            out.push_str("Dollar");
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        return "JsType".to_owned();
+    }
+    if out.as_bytes()[0].is_ascii_digit() {
+        out.insert(0, 'T');
+    }
+    if matches!(out.as_str(), "Self" | "self" | "super" | "crate") {
+        out.push('_');
+        return out;
+    }
+    if is_rust_raw_keyword(&out) {
+        return format!("r#{out}");
+    }
+    out
+}
+
+fn to_screaming_snake(raw: &str) -> String {
+    let snake = strip_raw_prefix(&sanitize_snake_ident(raw)).to_ascii_uppercase();
+    if snake.is_empty() {
+        "VALUE".to_owned()
+    } else if is_rust_non_raw_keyword(&snake) || is_rust_raw_keyword(&snake) {
+        format!("{snake}_")
+    } else {
+        snake
+    }
+}
+
+fn camel_to_snake(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 4);
+    for (i, &b) in bytes.iter().enumerate() {
+        if b.is_ascii_uppercase() {
+            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            let next = bytes.get(i + 1).copied();
+            let boundary = match prev {
+                Some(p) if p.is_ascii_lowercase() || p.is_ascii_digit() => true,
+                Some(p)
+                    if p.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase()) =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if boundary && !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(b.to_ascii_lowercase() as char);
+        } else {
+            out.push(b as char);
+        }
+    }
+    out
+}
+
+/// Mirrors `mires_marker_abi::export::RenameRule::CamelCase` for `#[js_interface]`.
+fn snake_to_camel(ident: &str) -> String {
+    let leading = ident.bytes().take_while(|&b| b == b'_').count();
+    let rest = &ident[leading..];
+    if rest.is_empty() {
+        return ident.to_owned();
+    }
+    let trailing = rest.bytes().rev().take_while(|&b| b == b'_').count();
+    let core = &rest[..rest.len() - trailing];
+
+    let mut out = String::with_capacity(ident.len());
+    out.push_str(&ident[..leading]);
+    let mut first = true;
+    for part in core.split('_') {
+        if part.is_empty() {
+            continue;
+        }
+        if first {
+            out.push_str(part);
+            first = false;
+        } else {
+            let mut chars = part.chars();
+            if let Some(c) = chars.next() {
+                out.push(c.to_ascii_uppercase());
+                out.push_str(chars.as_str());
+            }
+        }
+    }
+    out.push_str(&rest[rest.len() - trailing..]);
+    out
+}
+
+fn escape_rust_ident(ident: &str) -> String {
+    if is_rust_non_raw_keyword(ident) {
+        format!("{ident}_")
+    } else if is_rust_raw_keyword(ident) {
+        format!("r#{ident}")
+    } else {
+        ident.to_owned()
+    }
+}
+
+fn is_rust_non_raw_keyword(ident: &str) -> bool {
+    matches!(ident, "self" | "Self" | "super" | "crate")
+}
+
+fn is_rust_raw_keyword(ident: &str) -> bool {
+    matches!(
+        ident,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "static"
+            | "struct"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "gen"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+    )
+}
+
+fn parse_ts_int(raw: &str) -> Result<i64, ()> {
+    let cleaned = raw.trim().replace('_', "");
+    let (neg, rest) = match cleaned.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, cleaned.as_str()),
+    };
+    let val = if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+        i64::from_str_radix(hex, 16).map_err(|_| ())?
+    } else if let Some(bin) = rest.strip_prefix("0b").or_else(|| rest.strip_prefix("0B")) {
+        i64::from_str_radix(bin, 2).map_err(|_| ())?
+    } else if let Some(oct) = rest.strip_prefix("0o").or_else(|| rest.strip_prefix("0O")) {
+        i64::from_str_radix(oct, 8).map_err(|_| ())?
+    } else {
+        rest.parse::<i64>().map_err(|_| ())?
+    };
+    Ok(if neg { -val } else { val })
+}
+
+fn format_f64_literal(raw: &str) -> String {
+    if let Ok(int_val) = parse_ts_int(raw) {
+        return format!("{int_val}.0");
+    }
+    let cleaned = raw.trim().replace('_', "");
+    if let Ok(f) = cleaned.parse::<f64>() {
+        if f.fract() == 0.0
+            && !cleaned.contains('.')
+            && !cleaned.contains('e')
+            && !cleaned.contains('E')
+        {
+            format!("{cleaned}.0")
+        } else {
+            cleaned
+        }
+    } else {
+        "0.0".to_owned()
+    }
+}

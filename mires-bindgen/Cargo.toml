@@ -1,0 +1,19 @@
+[package]
+name = "mires-bindgen"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust TypeScript .d.ts to mires js_bindings! / #[js_interface] generator"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/GoldStrikeArch/mires"
+homepage = "https://github.com/GoldStrikeArch/mires"
+keywords = ["typescript", "dts", "bindgen", "javascript", "mires"]
+categories = ["development-tools::ffi", "web-programming"]
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+syn = { workspace = true, features = ["full", "parsing"] }
+
+[lints]
+workspace = true

@@ -22,6 +22,7 @@ name = "cargo-mires"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "mires-bindgen",
  "mires-config",
  "serde",
  "serde_json",
@@ -207,6 +208,13 @@ version = "0.1.0"
 dependencies = [
  "js-macro",
  "mires-js",
+]
+
+[[package]]
+name = "mires-bindgen"
+version = "0.1.0"
+dependencies = [
+ "syn 2.0.119",
 ]
 
 [[package]]

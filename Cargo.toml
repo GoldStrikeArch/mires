@@ -15,6 +15,7 @@ members = [
     "mires-web",
     "mires-react-macro",
     "mires-react",
+    "mires-bindgen",
     "cargo-mires",
     "js-extern-macro",
     "js-macro",

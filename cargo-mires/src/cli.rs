@@ -373,6 +373,18 @@ pub struct LinkCliOptions {
     pub verbose: bool,
 }
 
+/// CLI options for `cargo mires bindgen` (TypeScript `.d.ts` → `js_bindings!` generator).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BindgenCliOptions {
+    pub input: PathBuf,
+    pub output: Option<PathBuf>,
+    pub module: Option<String>,
+    pub global: bool,
+    pub include: Vec<String>,
+    pub use_mires_web: bool,
+    pub no_header: bool,
+}
+
 /// Parsed top-level command.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
@@ -385,6 +397,7 @@ pub enum Command {
     Sysroot(SysrootCliOptions),
     Setup(SetupCliOptions),
     Toolchain(ToolchainCliCommand),
+    Bindgen(BindgenCliOptions),
     Help(Option<String>),
     Version,
 }
@@ -450,8 +463,12 @@ where
             ParsedSubcommand::Help => Command::Help(Some("toolchain".to_owned())),
             ParsedSubcommand::Opts(cmd) => Command::Toolchain(cmd),
         }),
+        "bindgen" => parse_bindgen(rest).map(|parsed| match parsed {
+            ParsedSubcommand::Help => Command::Help(Some("bindgen".to_owned())),
+            ParsedSubcommand::Opts(opts) => Command::Bindgen(opts),
+        }),
         other => Err(MiresError::Cli(format!(
-            "unknown subcommand `{other}` (expected `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, or `toolchain`)"
+            "unknown subcommand `{other}` (expected `build`, `check`, `compile`, `link`, `test`, `watch`, `sysroot`, `setup`, `toolchain`, or `bindgen`)"
         ))),
     }
 }
@@ -1538,6 +1555,86 @@ fn parse_toolchain_package(args: &[String]) -> Result<ParsedSubcommand<Toolchain
     )))
 }
 
+fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>> {
+    let mut input: Option<PathBuf> = None;
+    let mut opts = BindgenCliOptions::default();
+    let mut index = 0;
+
+    while index < args.len() {
+        let arg = &args[index];
+        if matches!(arg.as_str(), "-h" | "--help") {
+            return Ok(ParsedSubcommand::Help);
+        }
+        let (flag, inline_value) = split_flag(arg);
+        match flag {
+            "-o" | "--out" => {
+                opts.output = Some(PathBuf::from(take_value(
+                    args,
+                    &mut index,
+                    flag,
+                    inline_value,
+                )?));
+            }
+            "--module" => {
+                let value = take_value(args, &mut index, flag, inline_value)?;
+                if value.trim().is_empty() {
+                    return Err(MiresError::Cli(
+                        "`--module` requires a non-empty ES module specifier".to_owned(),
+                    ));
+                }
+                opts.module = Some(value);
+            }
+            "--global" => {
+                reject_value(flag, inline_value)?;
+                opts.global = true;
+            }
+            "--include" => {
+                let value = take_value(args, &mut index, flag, inline_value)?;
+                for item in value.split(',') {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        opts.include.push(trimmed.to_owned());
+                    }
+                }
+            }
+            "--use-mires-web" => {
+                reject_value(flag, inline_value)?;
+                opts.use_mires_web = true;
+            }
+            "--no-header" => {
+                reject_value(flag, inline_value)?;
+                opts.no_header = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(MiresError::Cli(format!(
+                    "unknown option `{other}` for `bindgen`"
+                )));
+            }
+            positional => {
+                if input.is_some() {
+                    return Err(MiresError::Cli(format!(
+                        "unexpected extra input `{positional}` for `bindgen` (expected one `.d.ts` file)"
+                    )));
+                }
+                input = Some(PathBuf::from(positional));
+            }
+        }
+        index += 1;
+    }
+
+    if opts.global && opts.module.is_some() {
+        return Err(MiresError::Cli(
+            "`--global` cannot be combined with `--module`".to_owned(),
+        ));
+    }
+
+    opts.input = input.ok_or_else(|| {
+        MiresError::Cli("`bindgen` requires an input `<FILE.d.ts>` path".to_owned())
+    })?;
+
+    Ok(ParsedSubcommand::Opts(opts))
+}
+
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
     if let Some((flag, value)) = arg.split_once('=') {
         if flag.starts_with('-') {
@@ -1613,6 +1710,22 @@ Subcommands:
   package   Package a Mires source checkout into a release `.tar.gz` bundle + `.sha256`
             Options: --out <ARCHIVE.tar.gz> [--mires-root <DIR>] [--version <VER>]
                      [--host <TRIPLE>] [--include-cli] [--no-sysroots] [--verbose]
+"
+        }
+        Some("bindgen") => {
+            "\
+Generate idiomatic Mires `js_bindings!` and `#[js_interface]` Rust code from a TypeScript `.d.ts` file
+
+Usage: cargo mires bindgen <INPUT.d.ts> [OPTIONS]
+
+Options:
+  -o, --out <PATH>            Write generated Rust to <PATH> (default: stdout)
+      --module <SPEC>         ES module specifier (default: inferred from node_modules/package.json)
+      --global                Emit host global bindings instead of an ES module import
+      --include <NAMES>       Comma-separated exported names to include (+ transitive deps; repeatable)
+      --use-mires-web         Map standard DOM/Web types (`HTMLElement`, `Document`, ...) to `mires_web::*`
+      --no-header             Omit top-level `#![allow(...)]` and `use mires::prelude::*;` header
+  -h, --help                  Print help
 "
         }
         Some("sysroot") => {
@@ -1779,6 +1892,7 @@ Commands:
   sysroot    Ensure or rebuild the cached Mires sysroot
   setup      Download and install a prebuilt Mires toolchain bundle
   toolchain  Inspect, clean, or package Mires toolchain bundles
+  bindgen    Generate Rust `js_bindings!` / `#[js_interface]` from a TypeScript `.d.ts` file
   help       Print this message or help for a subcommand
 
 Options:
