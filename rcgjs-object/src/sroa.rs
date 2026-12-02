@@ -1481,7 +1481,10 @@ fn pointer_eq_buffers_safe(
                 return false;
             }
             if let Some(prop) = &key.1 {
-                if summary.mutated_props.contains(&(key.0.clone(), prop.clone())) {
+                if summary
+                    .mutated_props
+                    .contains(&(key.0.clone(), prop.clone()))
+                {
                     return false;
                 }
             }
@@ -2522,7 +2525,11 @@ fn match_pod_init_slot_call(expr: &Expr) -> Option<&str> {
             zero_off = true;
         }
     }
-    if zero_off { arr_name } else { None }
+    if zero_off {
+        arr_name
+    } else {
+        None
+    }
 }
 
 /// Matches `p.$b[p.$o]` and returns `p`.
@@ -2530,8 +2537,7 @@ fn match_slot_deref(expr: &Expr) -> Option<&str> {
     let Expr::Index(obj, idx) = expr else {
         return None;
     };
-    let (Expr::Member(b_root, b_prop), Expr::Member(o_root, o_prop)) =
-        (obj.as_ref(), idx.as_ref())
+    let (Expr::Member(b_root, b_prop), Expr::Member(o_root, o_prop)) = (obj.as_ref(), idx.as_ref())
     else {
         return None;
     };
@@ -2653,11 +2659,7 @@ fn stmt_mentions_slot_family(stmt: &Stmt, arr: &str, wrappers: &BTreeMap<String,
 /// Checks whether a straight-line suffix `tail` unconditionally overwrites `arr` (`arr[0] = rhs` or
 /// `p.$b[p.$o] = rhs` with `rhs` not mentioning `arr` or its wrappers) before any read of `arr` or
 /// any control-flow statement.
-fn overwritten_before_read(
-    tail: &[Stmt],
-    arr: &str,
-    wrappers: &BTreeMap<String, String>,
-) -> bool {
+fn overwritten_before_read(tail: &[Stmt], arr: &str, wrappers: &BTreeMap<String, String>) -> bool {
     for stmt in tail {
         match stmt {
             Stmt::Comment(_) | Stmt::Loc(_) => continue,
@@ -3040,10 +3042,7 @@ impl VisitMut for PodSlotRewriter<'_> {
 
 /// (e.g. `d3-hierarchy` Fisher-Yates shuffle) and exposes the resulting scalar `bg$0` to subsequent
 /// `split_locals` rounds.
-fn scalarize_pod_init_slots_in_place(
-    decl: &mut Stmt,
-    snapshot: Option<&mut Option<Stmt>>,
-) -> bool {
+fn scalarize_pod_init_slots_in_place(decl: &mut Stmt, snapshot: Option<&mut Option<Stmt>>) -> bool {
     let Stmt::FunctionDecl { name, params, body } = decl else {
         return false;
     };
@@ -3223,7 +3222,10 @@ fn block_always_diverges(stmts: &[Stmt]) -> bool {
     false
 }
 
-type EnclosingBlockResult = ((Vec<BlockStep>, usize, bool), Option<(Vec<BlockStep>, usize)>);
+type EnclosingBlockResult = (
+    (Vec<BlockStep>, usize, bool),
+    Option<(Vec<BlockStep>, usize)>,
+);
 
 /// Finds the deepest enclosing `Vec<Stmt>` path containing every non-declaration mention of `var`.
 /// Returns `((deepest_path, first_use_idx, crossed_loop), pre_loop_fallback)`.

@@ -519,6 +519,7 @@ globalThis.__rt.root = () => globalThis.__rt.middle();
             "dealloc",
             "unscale",
             "unscale_scalar",
+            "unscale_pod_scalar",
             "unscale_uninit",
             "retype",
             "scale",

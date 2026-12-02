@@ -27,8 +27,7 @@ impl JsCx<'_> {
         let (is_reverse, is_revswap) = if let Some(ascii) = self.ascii() {
             (
                 ascii.is_slice_reverse(*item),
-                ascii.is_slice_revswap(*item)
-                    || (core_ok && is_core_slice_revswap_link_name(name)),
+                ascii.is_slice_revswap(*item) || (core_ok && is_core_slice_revswap_link_name(name)),
             )
         } else {
             (
@@ -36,8 +35,7 @@ impl JsCx<'_> {
                 core_ok && is_core_slice_revswap_link_name(name),
             )
         };
-        let is_swap_nonoverlapping =
-            core_ok && is_core_ptr_swap_nonoverlapping_link_name(name);
+        let is_swap_nonoverlapping = core_ok && is_core_ptr_swap_nonoverlapping_link_name(name);
         if !is_reverse && !is_revswap && !is_swap_nonoverlapping {
             return Ok(None);
         }
@@ -615,141 +613,140 @@ mod tests {
             },
             instantiation: 1,
         };
-        let lower_case =
-            |name: &str, ptr_ty: TypeId, is_core: bool, bv: ByteViewPlan| -> String {
-                let func = Func {
-                    item: ItemId {
-                        definition: DefinitionId {
-                            crate_id: 9,
-                            local_hash: 1,
-                        },
-                        instantiation: 1,
+        let lower_case = |name: &str, ptr_ty: TypeId, is_core: bool, bv: ByteViewPlan| -> String {
+            let func = Func {
+                item: ItemId {
+                    definition: DefinitionId {
+                        crate_id: 9,
+                        local_hash: 1,
                     },
-                    sig: Signature {
-                        arguments: vec![ptr_ty, ptr_ty, t_usize],
-                        result: t_unit,
-                        abi: AbiSignature::default(),
+                    instantiation: 1,
+                },
+                sig: Signature {
+                    arguments: vec![ptr_ty, ptr_ty, t_usize],
+                    result: t_unit,
+                    abi: AbiSignature::default(),
+                },
+                params: vec![ValueId(0), ValueId(1), ValueId(2)],
+                cells: IndexVec::new(),
+                values: IndexVec::from(vec![
+                    ValueDef {
+                        ty: ptr_ty,
+                        carrier: Carrier::Baseline,
+                        origin: OriginId(0),
                     },
+                    ValueDef {
+                        ty: ptr_ty,
+                        carrier: Carrier::Baseline,
+                        origin: OriginId(0),
+                    },
+                    ValueDef {
+                        ty: t_usize,
+                        carrier: Carrier::Baseline,
+                        origin: OriginId(0),
+                    },
+                ]),
+                blocks: IndexVec::from(vec![RBlock {
+                    id: RBlockId(0),
                     params: vec![ValueId(0), ValueId(1), ValueId(2)],
-                    cells: IndexVec::new(),
-                    values: IndexVec::from(vec![
-                        ValueDef {
-                            ty: ptr_ty,
-                            carrier: Carrier::Baseline,
-                            origin: OriginId(0),
-                        },
-                        ValueDef {
-                            ty: ptr_ty,
-                            carrier: Carrier::Baseline,
-                            origin: OriginId(0),
-                        },
-                        ValueDef {
-                            ty: t_usize,
-                            carrier: Carrier::Baseline,
-                            origin: OriginId(0),
-                        },
-                    ]),
-                    blocks: IndexVec::from(vec![RBlock {
-                        id: RBlockId(0),
-                        params: vec![ValueId(0), ValueId(1), ValueId(2)],
-                        plain_ops: vec![Op {
-                            result: None,
-                            origin: OriginId(0),
-                            kind: OpKind::Call {
-                                callee: Callee::Direct {
-                                    item: callee_item,
-                                    link_name: swap_sym,
-                                },
-                                function: None,
-                                args: vec![ValueId(0), ValueId(1), ValueId(2)],
-                                track_caller: rcgjs_object::jir::origin::CallerLocation::None,
-                                semantic: CallSemantic::Ordinary,
-                                host: None,
+                    plain_ops: vec![Op {
+                        result: None,
+                        origin: OriginId(0),
+                        kind: OpKind::Call {
+                            callee: Callee::Direct {
+                                item: callee_item,
+                                link_name: swap_sym,
                             },
-                        }],
-                        term: RTerm::Return(None),
-                    }]),
-                };
-                let body = Body {
-                    item: func.item,
-                    kind: BodyKind::Function {
-                        locals: IndexVec::new(),
-                        blocks: IndexVec::new(),
-                    },
-                    semantic: BodySemantic::Ordinary,
-                    signature: func.sig.clone(),
-                };
-                let summary = ItemSummary {
-                    key: SemanticKey {
-                        link_name: name.to_owned(),
-                        item: None,
-                    },
-                    body_hash: None,
-                    semantic_hash: None,
-                    availability: Availability::Available,
-                    deps: Vec::new(),
-                    abi: None,
-                    physical: None,
-                    kind: ItemKind::Fn,
-                    linkage: Linkage::internal(),
-                    order: None,
-                    dts: false,
-                    fallback: BlobRef {
-                        offset: 0,
-                        clen: 0,
-                        ulen: 0,
-                    },
-                    body: None,
-                    origin: None,
-                    estimated_bytes: 0,
-                    class: ItemClass::default(),
-                };
-                let mut items = host::ItemIndex::new();
-                items.insert(
-                    callee_item,
-                    host::ItemEntry {
-                        name: swap_link.to_owned(),
-                        params: 3,
-                        abi_known: true,
-                        result: Some(t_unit),
-                        arguments: vec![ptr_ty, ptr_ty, t_usize],
-                        caller_location: false,
-                        caller_location_def: None,
-                        is_core,
-                        is_zst_closure_receiver: false,
-                        standard: None,
-                    },
-                );
-                let js_name = JsName::new(name.to_owned());
-                let opts = Opts {
-                    optimizer: crate::opts::OptimizerMode::On,
-                    profile: Some(Profile::ReleaseSpeed),
-                    ..Opts::default()
-                };
-                let vtables = unsize::VtableIndex::new();
-                let input = LowerInput {
-                    name: &js_name,
-                    summary: &summary,
-                    body: &body,
-                    origins: None,
-                    interns: &interns,
-                    table: &interns.types,
-                    opts: &opts,
-                    items: &items,
-                    drop_glue: host::EMPTY_DROP_GLUE,
-                    vtables: &vtables,
-                    spills: &[],
-                    abi: None,
-                    final_lowering: false,
-                    call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
-                    bigints: None,
-                    byte_views: bv,
-                    heap: None,
-                    nested_clone: NestedClone::default(),
-                    fat_str: false,
-                };
-                jsast::stmt_to_string(&crate::lower::lower_func(&input, &func).expect("lower").decl)
+                            function: None,
+                            args: vec![ValueId(0), ValueId(1), ValueId(2)],
+                            track_caller: rcgjs_object::jir::origin::CallerLocation::None,
+                            semantic: CallSemantic::Ordinary,
+                            host: None,
+                        },
+                    }],
+                    term: RTerm::Return(None),
+                }]),
             };
+            let body = Body {
+                item: func.item,
+                kind: BodyKind::Function {
+                    locals: IndexVec::new(),
+                    blocks: IndexVec::new(),
+                },
+                semantic: BodySemantic::Ordinary,
+                signature: func.sig.clone(),
+            };
+            let summary = ItemSummary {
+                key: SemanticKey {
+                    link_name: name.to_owned(),
+                    item: None,
+                },
+                body_hash: None,
+                semantic_hash: None,
+                availability: Availability::Available,
+                deps: Vec::new(),
+                abi: None,
+                physical: None,
+                kind: ItemKind::Fn,
+                linkage: Linkage::internal(),
+                order: None,
+                dts: false,
+                fallback: BlobRef {
+                    offset: 0,
+                    clen: 0,
+                    ulen: 0,
+                },
+                body: None,
+                origin: None,
+                estimated_bytes: 0,
+                class: ItemClass::default(),
+            };
+            let mut items = host::ItemIndex::new();
+            items.insert(
+                callee_item,
+                host::ItemEntry {
+                    name: swap_link.to_owned(),
+                    params: 3,
+                    abi_known: true,
+                    result: Some(t_unit),
+                    arguments: vec![ptr_ty, ptr_ty, t_usize],
+                    caller_location: false,
+                    caller_location_def: None,
+                    is_core,
+                    is_zst_closure_receiver: false,
+                    standard: None,
+                },
+            );
+            let js_name = JsName::new(name.to_owned());
+            let opts = Opts {
+                optimizer: crate::opts::OptimizerMode::On,
+                profile: Some(Profile::ReleaseSpeed),
+                ..Opts::default()
+            };
+            let vtables = unsize::VtableIndex::new();
+            let input = LowerInput {
+                name: &js_name,
+                summary: &summary,
+                body: &body,
+                origins: None,
+                interns: &interns,
+                table: &interns.types,
+                opts: &opts,
+                items: &items,
+                drop_glue: host::EMPTY_DROP_GLUE,
+                vtables: &vtables,
+                spills: &[],
+                abi: None,
+                final_lowering: false,
+                call_retargets: crate::lower::EMPTY_CALL_RETARGETS,
+                bigints: None,
+                byte_views: bv,
+                heap: None,
+                nested_clone: NestedClone::default(),
+                fat_str: false,
+            };
+            jsast::stmt_to_string(&crate::lower::lower_func(&input, &func).expect("lower").decl)
+        };
 
         let clean_bv = ByteViewPlan {
             raw_byte_derefs: false,

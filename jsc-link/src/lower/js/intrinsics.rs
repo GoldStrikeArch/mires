@@ -2681,10 +2681,7 @@ fn try_lower_unscale_scalar_access(
     );
     let is_write = matches!(
         name,
-        "write_via_move"
-            | "volatile_store"
-            | "unaligned_volatile_store"
-            | "nontemporal_store"
+        "write_via_move" | "volatile_store" | "unaligned_volatile_store" | "nontemporal_store"
     );
     if !is_read && !is_write {
         return Ok(None);
@@ -2732,15 +2729,9 @@ fn try_lower_unscale_scalar_access(
         let guard = super::ptr::flat_byte_buf_guard(cx, &p, &buf_id, &off_id, width, from_signed);
         let (_, res) = cx.temp(jsast::undefined());
         let fast_val = match bits {
-            16 | 32 => super::ptr::le_byte_load_32(
-                &buf_id,
-                &off_id,
-                0,
-                bits,
-                signed,
-                true,
-                int32_only,
-            ),
+            16 | 32 => {
+                super::ptr::le_byte_load_32(&buf_id, &off_id, 0, bits, signed, true, int32_only)
+            }
             64 => {
                 let (lo, hi) = super::ptr::le_byte_load_64_pair(&buf_id, &off_id, true);
                 super::i64_pair::pack_bigint(signed, lo, hi)
@@ -3042,7 +3033,10 @@ fn lower_local_scalar_byte_copy_guarded(
                 let pk = if k == 0 {
                     p.clone()
                 } else {
-                    jsast::rt_call("offset", vec![p.clone(), jsast::num(k as f64), jsast::num(1)])
+                    jsast::rt_call(
+                        "offset",
+                        vec![p.clone(), jsast::num(k as f64), jsast::num(1)],
+                    )
                 };
                 jsast::rt_call("read_byte", vec![pk])
             };
@@ -3147,7 +3141,10 @@ fn lower_local_scalar_byte_copy_guarded(
                 let pk = if k == 0 {
                     p.clone()
                 } else {
-                    jsast::rt_call("offset", vec![p.clone(), jsast::num(k as f64), jsast::num(1)])
+                    jsast::rt_call(
+                        "offset",
+                        vec![p.clone(), jsast::num(k as f64), jsast::num(1)],
+                    )
                 };
                 slow.push(jsast::expr_stmt(jsast::rt_call(
                     "write_byte",

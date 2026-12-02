@@ -939,10 +939,7 @@ fn fresh_ta_nv_suffix_from_init(expr: &Expr) -> Option<&'static str> {
     }
     if let Expr::Object(entries) = expr {
         if entries.len() == 2 {
-            let buf = entries
-                .iter()
-                .find(|(k, _)| k == "buf")
-                .map(|(_, v)| v)?;
+            let buf = entries.iter().find(|(k, _)| k == "buf").map(|(_, v)| v)?;
             let has_len = entries.iter().any(|(k, _)| k == "len");
             if !has_len {
                 return None;
@@ -1210,7 +1207,8 @@ fn match_vec_slice_copy_stmt(
     let is_dst_buf = |e: &Expr| {
         ident_member(e, "buf") == Some(dst_vec)
             || matches!(e, Expr::Ident(id) if dst_buf_aliases.contains(id))
-            || ident_member(e, rcgjs_object::ptr::BUF).is_some_and(|id| dst_slot_aliases.contains(id))
+            || ident_member(e, rcgjs_object::ptr::BUF)
+                .is_some_and(|id| dst_slot_aliases.contains(id))
     };
     let resolve_src_vec = |e: &Expr| -> Option<String> {
         if let Some(v) = ident_member(e, "buf") {
@@ -1299,10 +1297,8 @@ fn match_vec_slice_copy_stmt(
                             continue;
                         }
                         if let Some(sv) = resolve_src_vec(sb) {
-                            local_slots.insert(
-                                id.to_owned(),
-                                (sv, resolve_off(soff), slen.cloned()),
-                            );
+                            local_slots
+                                .insert(id.to_owned(), (sv, resolve_off(soff), slen.cloned()));
                             continue;
                         }
                     }
@@ -1513,7 +1509,8 @@ impl SelfSliceEnv {
         self.len_aliases.remove(id);
         self.len_aliases.retain(|_, v| v != id);
         self.exact_len_aliases.remove(id);
-        self.exact_len_aliases.retain(|_, e| !expr_reads_ident(e, id));
+        self.exact_len_aliases
+            .retain(|_, e| !expr_reads_ident(e, id));
         self.sub_defs.remove(id);
         self.sub_defs
             .retain(|_, (hi, lo)| !expr_reads_ident(hi, id) && !expr_reads_ident(lo, id));
@@ -1529,8 +1526,9 @@ impl SelfSliceEnv {
         self.len_aliases.retain(|_, v| v != vec_id);
         self.exact_len_aliases
             .retain(|_, e| ident_member(e, "len") != Some(vec_id));
-        self.sub_defs
-            .retain(|_, (hi, lo)| ident_member(hi, "len") != Some(vec_id) && ident_member(lo, "len") != Some(vec_id));
+        self.sub_defs.retain(|_, (hi, lo)| {
+            ident_member(hi, "len") != Some(vec_id) && ident_member(lo, "len") != Some(vec_id)
+        });
         self.guarded_le_len.retain(|(v, _)| v != vec_id);
     }
 
@@ -1971,7 +1969,10 @@ fn elide_dead_vec_self_slice_clones(stmts: &mut Vec<Stmt>, local_names: &HashSet
 
     let (owned_ta_params, u32_int_params) =
         super::super::function::with_current_lowering_facts(|f| {
-            (f.owned_ta_native_vec_params.clone(), f.u32_int_params.clone())
+            (
+                f.owned_ta_native_vec_params.clone(),
+                f.u32_int_params.clone(),
+            )
         });
     let ctx = SelfSliceCtx {
         local_names,
@@ -2058,8 +2059,7 @@ fn elide_self_slice_in_block(
 ) {
     let mut i = 0usize;
     while i < block.len() {
-        if let Some((end_idx, repl)) =
-            try_match_dead_vec_self_slice(block, i, env, ctx, cont_stack)
+        if let Some((end_idx, repl)) = try_match_dead_vec_self_slice(block, i, env, ctx, cont_stack)
         {
             let n_repl = repl.len();
             block.splice(i..=end_idx, repl);
@@ -2531,8 +2531,7 @@ fn try_match_dead_vec_self_slice(
     if !start_nonneg {
         return None;
     }
-    let end_is_src_len =
-        expr_resolves_to_vec_prop(&end_expr, &src_vec, "len", &env.len_aliases);
+    let end_is_src_len = expr_resolves_to_vec_prop(&end_expr, &src_vec, "len", &env.len_aliases);
     let end_le_src_len = end_is_src_len
         || env
             .guarded_le_len
@@ -2731,7 +2730,13 @@ fn fold_linear_counting_loops(stmts: &mut Vec<Stmt>) -> bool {
         super::super::function::with_current_lowering_facts(|f| f.u32_int_params.clone());
     let mut nonneg: HashSet<String> = u32_int_params;
     let mut changed = false;
-    fold_linear_loops_in_block(stmts, &mut nonneg, &rw.usage, &declared_locals, &mut changed);
+    fold_linear_loops_in_block(
+        stmts,
+        &mut nonneg,
+        &rw.usage,
+        &declared_locals,
+        &mut changed,
+    );
     changed
 }
 
@@ -2753,7 +2758,11 @@ struct LinearCountLoop {
     dead_tmp: Option<String>,
 }
 
-fn match_linear_accum_update(stmt: &Stmt, iv: &str, bound: &Expr) -> Option<(String, bool, u32, LinearAccumWrap)> {
+fn match_linear_accum_update(
+    stmt: &Stmt,
+    iv: &str,
+    bound: &Expr,
+) -> Option<(String, bool, u32, LinearAccumWrap)> {
     match stmt {
         Stmt::ExprStmt(Expr::CompoundAssign(op, lhs, rhs)) => {
             let Expr::Ident(acc) = lhs.as_ref() else {
@@ -2768,7 +2777,12 @@ fn match_linear_accum_update(stmt: &Stmt, iv: &str, bound: &Expr) -> Option<(Str
                 _ => return None,
             };
             let step = exact_u32(rhs)?;
-            (1..=65536).contains(&step).then_some((acc.clone(), is_sub, step, LinearAccumWrap::None))
+            (1..=65536).contains(&step).then_some((
+                acc.clone(),
+                is_sub,
+                step,
+                LinearAccumWrap::None,
+            ))
         }
         Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
             let Expr::Ident(acc) = lhs.as_ref() else {
@@ -2787,24 +2801,20 @@ fn match_linear_accum_update(stmt: &Stmt, iv: &str, bound: &Expr) -> Option<(Str
                 other => (other, LinearAccumWrap::None),
             };
             let (is_sub, step) = match inner {
-                Expr::Binary(BinOp::Sub, l, r)
-                    if matches!(l.as_ref(), Expr::Ident(id) if id == acc) =>
-                {
+                Expr::Binary(BinOp::Sub, l, r) if matches!(l.as_ref(), Expr::Ident(id) if id == acc) => {
                     (true, exact_u32(r)?)
                 }
-                Expr::Binary(BinOp::Add, l, r)
-                    if matches!(l.as_ref(), Expr::Ident(id) if id == acc) =>
-                {
+                Expr::Binary(BinOp::Add, l, r) if matches!(l.as_ref(), Expr::Ident(id) if id == acc) => {
                     (false, exact_u32(r)?)
                 }
-                Expr::Binary(BinOp::Add, l, r)
-                    if matches!(r.as_ref(), Expr::Ident(id) if id == acc) =>
-                {
+                Expr::Binary(BinOp::Add, l, r) if matches!(r.as_ref(), Expr::Ident(id) if id == acc) => {
                     (false, exact_u32(l)?)
                 }
                 _ => return None,
             };
-            (1..=65536).contains(&step).then_some((acc.clone(), is_sub, step, wrap))
+            (1..=65536)
+                .contains(&step)
+                .then_some((acc.clone(), is_sub, step, wrap))
         }
         _ => None,
     }
@@ -2820,28 +2830,29 @@ fn parse_linear_counting_loop(
     if lp.label.is_some() {
         return None;
     }
-    let (iv, bound, flag, body): (String, Expr, Option<String>, &[Stmt]) =
-        if let Some(cond) = lp.cond {
-            let (iv, bound) = match_lt_iv_bound(cond)?;
-            (iv, bound, None, lp.body)
-        } else {
-            match lp.body {
-                [Stmt::If(cond, then_b, Some(else_b))]
-                    if matches!(else_b.as_slice(), [Stmt::Break(None)]) =>
-                {
-                    let (iv, bound) = match_lt_iv_bound(cond)?;
-                    (iv, bound, None, then_b.as_slice())
-                }
-                [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(else_b))]
-                    if matches!(fl.as_ref(), Expr::Ident(fn_) if fn_ == fu)
-                        && matches!(else_b.as_slice(), [Stmt::Break(None)]) =>
-                {
-                    let (iv, bound) = match_lt_iv_bound(fr)?;
-                    (iv, bound, Some(fu.clone()), then_b.as_slice())
-                }
-                _ => return None,
+    let (iv, bound, flag, body): (String, Expr, Option<String>, &[Stmt]) = if let Some(cond) =
+        lp.cond
+    {
+        let (iv, bound) = match_lt_iv_bound(cond)?;
+        (iv, bound, None, lp.body)
+    } else {
+        match lp.body {
+            [Stmt::If(cond, then_b, Some(else_b))]
+                if matches!(else_b.as_slice(), [Stmt::Break(None)]) =>
+            {
+                let (iv, bound) = match_lt_iv_bound(cond)?;
+                (iv, bound, None, then_b.as_slice())
             }
-        };
+            [Stmt::ExprStmt(Expr::Assign(fl, fr)), Stmt::If(Expr::Ident(fu), then_b, Some(else_b))]
+                if matches!(fl.as_ref(), Expr::Ident(fn_) if fn_ == fu)
+                    && matches!(else_b.as_slice(), [Stmt::Break(None)]) =>
+            {
+                let (iv, bound) = match_lt_iv_bound(fr)?;
+                (iv, bound, Some(fu.clone()), then_b.as_slice())
+            }
+            _ => return None,
+        }
+    };
 
     // Both `iv` and `bound` must be proven non-negative u32-bounded integers so `bound - iv` is an
     // exact integer in `1..=0xffff_ffff` whenever `iv < bound`.
@@ -2926,8 +2937,7 @@ fn fold_linear_loops_in_block(
 ) {
     let mut i = 0usize;
     while i < block.len() {
-        if let Some(parsed) =
-            parse_linear_counting_loop(&block[i], nonneg, usage, declared_locals)
+        if let Some(parsed) = parse_linear_counting_loop(&block[i], nonneg, usage, declared_locals)
         {
             let diff = Expr::Binary(
                 BinOp::Sub,
@@ -2955,7 +2965,11 @@ fn fold_linear_loops_in_block(
                     Box::new(Expr::Num(f64::from(parsed.step))),
                 )
             };
-            let op = if parsed.is_sub { BinOp::Sub } else { BinOp::Add };
+            let op = if parsed.is_sub {
+                BinOp::Sub
+            } else {
+                BinOp::Add
+            };
             let raw_new = Expr::Binary(op, Box::new(jsast::id(&parsed.accum)), Box::new(delta));
             let new_accum = match parsed.wrap {
                 LinearAccumWrap::None => raw_new,
@@ -3021,7 +3035,10 @@ fn fold_linear_loops_in_block(
                 }
             }
             Stmt::Let(id, init) => {
-                if init.as_ref().is_some_and(|e| is_nonneg_int_expr_basic(e, nonneg)) {
+                if init
+                    .as_ref()
+                    .is_some_and(|e| is_nonneg_int_expr_basic(e, nonneg))
+                {
                     nonneg.insert(id.clone());
                 } else {
                     nonneg.remove(id);
@@ -3036,7 +3053,10 @@ fn fold_linear_loops_in_block(
             }
             Stmt::Lets(decls) => {
                 for (id, init) in decls {
-                    if init.as_ref().is_some_and(|e| is_nonneg_int_expr_basic(e, nonneg)) {
+                    if init
+                        .as_ref()
+                        .is_some_and(|e| is_nonneg_int_expr_basic(e, nonneg))
+                    {
                         nonneg.insert(id.clone());
                     } else {
                         nonneg.remove(id);
@@ -3115,9 +3135,19 @@ fn fold_linear_loops_in_block(
             Stmt::Switch(_, cases) => {
                 let mut w = HashSet::new();
                 for c in cases {
-                    collect_written_idents_stmts_with(&c.body, &mut w, WriteScanMode::NON_DIVERGING);
+                    collect_written_idents_stmts_with(
+                        &c.body,
+                        &mut w,
+                        WriteScanMode::NON_DIVERGING,
+                    );
                     let mut c_nn = nonneg.clone();
-                    fold_linear_loops_in_block(&mut c.body, &mut c_nn, usage, declared_locals, changed);
+                    fold_linear_loops_in_block(
+                        &mut c.body,
+                        &mut c_nn,
+                        usage,
+                        declared_locals,
+                        changed,
+                    );
                 }
                 for id in w {
                     nonneg.remove(&id);
@@ -3446,10 +3476,7 @@ fn parse_small_const_loop(stmts: &[Stmt], loop_idx: usize) -> Option<ParsedConst
     let mut iter_body = then_body;
     let top_post_inc = if iter_body.len() >= 2 {
         match (&iter_body[0], &iter_body[1]) {
-            (
-                Stmt::ExprStmt(Expr::Assign(l0, r0)),
-                Stmt::ExprStmt(Expr::Assign(l1, r1)),
-            ) => {
+            (Stmt::ExprStmt(Expr::Assign(l0, r0)), Stmt::ExprStmt(Expr::Assign(l1, r1))) => {
                 if let (Expr::Ident(old_var), Expr::Ident(r0_id), Expr::Ident(l1_id)) =
                     (l0.as_ref(), r0.as_ref(), l1.as_ref())
                 {
@@ -5888,8 +5915,7 @@ fn try_rewrite_outer_memchr_loop(
         return None;
     }
     // For `Uint8Array`, disallow element mutations or calls in `found_body` that could mutate `recv`.
-    if !is_byte_str
-        && (stmts_have_index_write(found_body) || stmts_have_non_panic_call(found_body))
+    if !is_byte_str && (stmts_have_index_write(found_body) || stmts_have_non_panic_call(found_body))
     {
         return None;
     }
@@ -6176,7 +6202,11 @@ mod v6_2d_tests {
             Stmt::LoopForever(
                 None,
                 vec![Stmt::If(
-                    jsast::binary(BinOp::Lt, jsast::id("e"), jsast::member(jsast::id("c"), "len")),
+                    jsast::binary(
+                        BinOp::Lt,
+                        jsast::id("e"),
+                        jsast::member(jsast::id("c"), "len"),
+                    ),
                     vec![Stmt::If(
                         jsast::binary(
                             BinOp::StrictEq,

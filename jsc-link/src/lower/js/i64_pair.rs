@@ -683,11 +683,7 @@ pub fn div_rem_pair(
         discard_effect(stmts, ah);
         discard_effect(stmts, bh);
         let op = if is_rem { JsBinOp::Rem } else { JsBinOp::Div };
-        let lo = jsast::i32_wrap(jsast::binary(
-            op,
-            jsast::u32_wrap(al),
-            jsast::u32_wrap(bl),
-        ));
+        let lo = jsast::i32_wrap(jsast::binary(op, jsast::u32_wrap(al), jsast::u32_wrap(bl)));
         return (lo, jsast::num(0.0));
     }
     let helper = match (signed, is_rem) {
@@ -2677,11 +2673,8 @@ fn specialize_div_in_block(block: &mut Vec<Stmt>, fresh: &mut impl FnMut(&str) -
                 }
                 DivKind::Sdivrem => {
                     let r_tmp = fresh("$r");
-                    let q_expr = jsast::i32_wrap(jsast::binary(
-                        JsBinOp::Div,
-                        al.clone(),
-                        bl.clone(),
-                    ));
+                    let q_expr =
+                        jsast::i32_wrap(jsast::binary(JsBinOp::Div, al.clone(), bl.clone()));
                     let r_expr = jsast::i32_wrap(jsast::binary(
                         JsBinOp::Sub,
                         al,
@@ -2879,7 +2872,9 @@ fn match_nonzero_u64_pack_iife(expr: &Expr) -> Option<(bool, &Expr, &Expr)> {
         }
         _ => false,
     };
-    if !is_eq_zero || !matches!(t.as_ref(), Expr::Null) || !matches!(f.as_ref(), Expr::Ident(id) if id == p)
+    if !is_eq_zero
+        || !matches!(t.as_ref(), Expr::Null)
+        || !matches!(f.as_ref(), Expr::Ident(id) if id == p)
     {
         return None;
     }
@@ -3020,8 +3015,10 @@ impl BigIntElideEnv {
     }
 
     fn invalidate_heap(&mut self) {
-        self.unpacked_lo.retain(|_, src| matches!(src, Expr::Ident(_)));
-        self.unpacked_hi.retain(|_, src| matches!(src, Expr::Ident(_)));
+        self.unpacked_lo
+            .retain(|_, src| matches!(src, Expr::Ident(_)));
+        self.unpacked_hi
+            .retain(|_, src| matches!(src, Expr::Ident(_)));
         self.packed_cell0.clear();
     }
 }
@@ -3143,8 +3140,7 @@ fn record_bigint_binding(env: &mut BigIntElideEnv, dst: &str, rhs: &Expr) {
     let packed = match_bigint_pack(rhs).and_then(|(signed, lo, hi)| {
         let lo_s = strip_i32_u32_wrap(lo);
         let hi_s = strip_i32_u32_wrap(hi);
-        (is_pure_atom(lo_s) && is_pure_atom(hi_s))
-            .then(|| (signed, lo_s.clone(), hi_s.clone()))
+        (is_pure_atom(lo_s) && is_pure_atom(hi_s)).then(|| (signed, lo_s.clone(), hi_s.clone()))
     });
     let is_canon_u64 = matches!(
         rhs,
@@ -3210,8 +3206,7 @@ fn process_bigint_stmt_expr(expr: &mut Expr, env: &mut BigIntElideEnv, facts: &L
                         let lo_s = strip_i32_u32_wrap(lo);
                         let hi_s = strip_i32_u32_wrap(hi);
                         if is_pure_atom(lo_s) && is_pure_atom(hi_s) {
-                            env.packed_cell0
-                                .insert(c, (lo_s.clone(), hi_s.clone()));
+                            env.packed_cell0.insert(c, (lo_s.clone(), hi_s.clone()));
                         }
                     }
                     return;
@@ -4223,15 +4218,11 @@ for (const a of [0n, 1n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn])
 
     #[test]
     fn specialized_div_and_divrem_fast_paths_are_bit_exact_in_node() {
-        let referenced: BTreeSet<JsName> = [
-            HELPER_UDIV,
-            HELPER_SDIV,
-            HELPER_UDIVREM,
-            HELPER_SDIVREM,
-        ]
-        .into_iter()
-        .map(|n| JsName::new(n.to_owned()))
-        .collect();
+        let referenced: BTreeSet<JsName> =
+            [HELPER_UDIV, HELPER_SDIV, HELPER_UDIVREM, HELPER_SDIVREM]
+                .into_iter()
+                .map(|n| JsName::new(n.to_owned()))
+                .collect();
         let helpers_js: String = needed_helper_items(&referenced, &BTreeSet::new())
             .into_iter()
             .map(|it| it.js)
@@ -4330,11 +4321,7 @@ for (const a of [0n, 1n, 65535n, 65536n, 0x7fffffffn, 0x80000000n, 0xffffffffn])
                 )];
                 body.extend(std::mem::take(stmts));
                 body.push(Stmt::Return(Some(jsast::array(vec![lo, hi]))));
-                jsast::stmt_to_string(&jsast::function(
-                    name,
-                    vec!["al".into(), "ah".into()],
-                    body,
-                ))
+                jsast::stmt_to_string(&jsast::function(name, vec!["al".into(), "ah".into()], body))
             };
             div10_js = emit_const_div("udiv10", 10, false);
             rem10_js = emit_const_div("urem10", 10, true);
@@ -4416,7 +4403,11 @@ for (const a of sEdges) {{
         // 1. Canonical u64 field unpack-repack (`yaml-rust2` foldhash) folds to bare `a.seed`.
         let (lo_e, hi_e) = unpack_bigint_exprs(jsast::member(jsast::id("a"), "seed"));
         let mut canon_body = vec![
-            jsast::lets(vec![("e".into(), None), ("f".into(), None), ("out".into(), None)]),
+            jsast::lets(vec![
+                ("e".into(), None),
+                ("f".into(), None),
+                ("out".into(), None),
+            ]),
             jsast::assign_stmt(jsast::id("e"), lo_e),
             jsast::assign_stmt(jsast::id("f"), hi_e),
             jsast::assign_stmt(
@@ -4438,7 +4429,11 @@ for (const a of sEdges) {{
         //    so negative BigInt `-1n` becomes `0xffff_ffff_ffff_ffffn`, NOT `-1n`.
         let (lo_x, hi_x) = unpack_bigint_exprs(jsast::id("x"));
         let mut unproved_body = vec![
-            jsast::lets(vec![("e".into(), None), ("f".into(), None), ("out".into(), None)]),
+            jsast::lets(vec![
+                ("e".into(), None),
+                ("f".into(), None),
+                ("out".into(), None),
+            ]),
             jsast::assign_stmt(jsast::id("e"), lo_x),
             jsast::assign_stmt(jsast::id("f"), hi_x),
             jsast::assign_stmt(
@@ -4448,16 +4443,21 @@ for (const a of sEdges) {{
             Stmt::Return(Some(jsast::id("out"))),
         ];
         elide_dead_bigint_unpack_repack(&mut unproved_body, &LoweringFacts::default());
-        let unproved_js =
-            jsast::stmt_to_string(&jsast::function("cast_u64", vec!["x".into()], unproved_body));
+        let unproved_js = jsast::stmt_to_string(&jsast::function(
+            "cast_u64",
+            vec!["x".into()],
+            unproved_body,
+        ));
         assert!(
             unproved_js.contains("BigInt.asUintN(64, x)"),
             "unproved unpack-repack must fail closed to BigInt.asUintN(64, x):\n{unproved_js}"
         );
 
         // 3. Pack-then-unpack via single-slot cell `c[0]` and `NonZeroU64` niche IIFE.
-        let (cell_lo, cell_hi) =
-            unpack_bigint_exprs(Expr::Index(Box::new(jsast::id("c")), Box::new(jsast::num(0.0))));
+        let (cell_lo, cell_hi) = unpack_bigint_exprs(Expr::Index(
+            Box::new(jsast::id("c")),
+            Box::new(jsast::num(0.0)),
+        ));
         let (nz_lo, nz_hi) = unpack_bigint_exprs(jsast::id("nz"));
         let nz_iife = jsast::call(
             Expr::Arrow(

@@ -777,10 +777,31 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
             self.visit_expr(rhs);
         }
     }
+    impl UseScan<'_> {
+        fn disqualify_all_idents_in_stmts(&mut self, stmts: &[Stmt]) {
+            for stmt in stmts {
+                jsast::visit_idents(stmt, &mut |id| {
+                    self.disqualified.insert(id.to_owned());
+                });
+            }
+        }
+        fn disqualify_all_idents_in_expr(&mut self, expr: &Expr) {
+            struct DisqualifyAll<'a>(&'a mut HashSet<String>);
+            impl Visit for DisqualifyAll<'_> {
+                fn visit_expr(&mut self, expr: &Expr) {
+                    if let Expr::Ident(id) = expr {
+                        self.0.insert(id.clone());
+                    }
+                    jsast::walk_expr(self, expr);
+                }
+            }
+            DisqualifyAll(self.disqualified).visit_expr(expr);
+        }
+    }
     impl Visit for UseScan<'_> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             match stmt {
-                Stmt::FunctionDecl { .. } => {}
+                Stmt::FunctionDecl { body, .. } => self.disqualify_all_idents_in_stmts(body),
                 Stmt::Let(n, Some(rhs)) | Stmt::Const(n, rhs) => self.visit_binding(n, rhs),
                 Stmt::Lets(decls) => {
                     for (n, init) in decls {
@@ -795,7 +816,14 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
         }
         fn visit_expr(&mut self, expr: &Expr) {
             match expr {
-                Expr::Arrow(..) => {}
+                Expr::Arrow(_, body) => match body {
+                    rcgjs_object::jsast::ArrowBody::Expr(e) => {
+                        self.disqualify_all_idents_in_expr(e);
+                    }
+                    rcgjs_object::jsast::ArrowBody::Block(stmts) => {
+                        self.disqualify_all_idents_in_stmts(stmts);
+                    }
+                },
                 Expr::Index(base, idx) => {
                     if let Expr::Ident(arr) = base.as_ref() {
                         if exact_u32(idx).is_none() {
@@ -806,9 +834,9 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
                     }
                     jsast::walk_expr(self, expr);
                 }
-                Expr::Assign(lhs, rhs) => {
+                Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) => {
                     if let Expr::Ident(dst) = lhs.as_ref() {
-                        // Value of assignment is used: disqualify `dst`.
+                        // Value of assignment (or compound update) is used: disqualify `dst`.
                         self.disqualified.insert(dst.clone());
                         *self.def_counts.entry(dst.clone()).or_insert(0) += 1;
                     } else if let Expr::Index(base, _) = lhs.as_ref() {
@@ -842,6 +870,8 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
                     if let Expr::Index(base, idx) = lhs.as_ref() {
                         if let Expr::Ident(arr) = base.as_ref() {
                             self.disqualified.insert(arr.clone());
+                        } else {
+                            self.visit_expr(base);
                         }
                         self.visit_expr(idx);
                         self.visit_expr(rhs);
@@ -925,11 +955,7 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
         failed_roots: &'a mut HashSet<String>,
     }
     impl SubBlock<'_> {
-        fn process_stmts(
-            &mut self,
-            stmts: &mut [Stmt],
-            active: &mut HashMap<String, Vec<Expr>>,
-        ) {
+        fn process_stmts(&mut self, stmts: &mut [Stmt], active: &mut HashMap<String, Vec<Expr>>) {
             for stmt in stmts.iter_mut() {
                 match stmt {
                     Stmt::FunctionDecl { .. } => {}
@@ -1000,11 +1026,7 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
                                 self.sub.rewrite_expr(e, self.active);
                             }
                         }
-                        FallBackRewriter {
-                            sub: self,
-                            active,
-                        }
-                        .visit_stmt_mut(other);
+                        FallBackRewriter { sub: self, active }.visit_stmt_mut(other);
                     }
                 }
             }
@@ -1091,13 +1113,7 @@ fn fold_fresh_array_const_reads(stmts: &mut Vec<Stmt>) {
                             self.sub.rewrite_expr(e, self.active);
                         }
                     }
-                    jsast::walk_expr_mut(
-                        &mut Walk {
-                            sub: self,
-                            active,
-                        },
-                        expr,
-                    );
+                    jsast::walk_expr_mut(&mut Walk { sub: self, active }, expr);
                 }
             }
         }

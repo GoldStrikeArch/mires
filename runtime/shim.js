@@ -5951,9 +5951,11 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
     views = new Map();
     globalThis.__rt._pod_unelems.set(buf, views);
   }
-  const cacheKey = baseOff + ":" + count + ":" + dagSig;
+  const phase = baseOff >= 0 ? baseOff % count : baseOff;
+  const elemOff = baseOff >= 0 ? (baseOff - phase) / count : 0;
+  const cacheKey = phase + ":" + count + ":" + dagSig;
   let view = views.get(cacheKey);
-  if (view !== undefined) return { $b: view, $o: 0 };
+  if (view !== undefined) return { $b: view, $o: elemOff };
   const root = dag.length - 1;
   const elemCache = new Map();
   const parseIdx = globalThis.__rt._parse_idx;
@@ -5962,13 +5964,13 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
     get(target, prop, receiver) {
       if (prop === vs) return 1;
       if (typeof prop === "string") {
-        if (prop === "length") return Math.floor(Math.max(0, buf.length - baseOff) / count);
+        if (prop === "length") return Math.floor(Math.max(0, buf.length - phase) / count);
         const idx = parseIdx(prop);
         if (idx >= 0) {
           let el = elemCache.get(idx);
           if (el === undefined) {
-            el = globalThis.__rt._dag_alias_elem(dag, root, buf, baseOff + idx * count);
-            globalThis.__rt._unelem_elem_of.set(el, { buf, off: baseOff + idx * count, count });
+            el = globalThis.__rt._dag_alias_elem(dag, root, buf, phase + idx * count);
+            globalThis.__rt._unelem_elem_of.set(el, { buf, off: phase + idx * count, count });
             elemCache.set(idx, el);
           }
           return el;
@@ -5980,7 +5982,7 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
       if (typeof prop === "string") {
         const idx = parseIdx(prop);
         if (idx >= 0) {
-          globalThis.__rt._dag_write_sub_elem(dag, root, buf, baseOff + idx * count, value);
+          globalThis.__rt._dag_write_sub_elem(dag, root, buf, phase + idx * count, value);
           return true;
         }
       }
@@ -5990,15 +5992,15 @@ globalThis.__rt.pod_unelem_view = (p, count, dag) => {
       if (typeof prop === "string") {
         const idx = parseIdx(prop);
         if (idx >= 0) {
-          return baseOff + (idx + 1) * count <= buf.length;
+          return phase + (idx + 1) * count <= buf.length;
         }
       }
       return Reflect.has(target, prop);
     },
   });
   views.set(cacheKey, view);
-  globalThis.__rt._pod_unelem_of.set(view, { buf, off: baseOff, count });
-  return { $b: view, $o: 0 };
+  globalThis.__rt._pod_unelem_of.set(view, { buf, off: phase, count });
+  return { $b: view, $o: elemOff };
 };
 
 globalThis.__rt.pod_elem_array_view = (p, count, dag) => {
@@ -6300,6 +6302,36 @@ globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
     return globalThis.__rt._retype(p, block, size, mk, kind);
   }
   return globalThis.__rt.unscale(p, size, mk, undefined, tfp);
+};
+
+// Byte-pointer cast (`*const/mut u8|i8 -> *const/mut To`) where `To` is a single-scalar-field
+// zero-padding indirect aggregate (e.g. `hashbrown::control::Group(u64)` under dev-mode
+// `-Cdebug-assertions=on`, before release newtype erasure peels it). Fresh heap blocks,
+// already-retyped non-1-byte blocks, and scaled byte views delegate straight to `unscale`
+// (preserving allocation retyping and all fail-closed retype guards); non-fresh 1-byte storage
+// (such as `hashbrown` control bytes or `&[u8]`) gets an aliasing `pod_unelem_view` over
+// `_scalar_view` without enabling `_bv_enable` or touching `block.split`.
+globalThis.__rt.unscale_pod_scalar = (p, elemSize, count, kind, dag, tfp) => {
+  const size = elemSize * count;
+  if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
+    p = globalThis.__rt.resolve_addr(p, size);
+  }
+  if (p !== null && typeof p === "object") {
+    const fb = globalThis.__rt._extract_field_back(p);
+    if (fb !== undefined) return fb;
+  }
+  const root = dag.length - 1;
+  const mk = () => globalThis.__rt._dag_init(dag, root);
+  const cl = (v) => globalThis.__rt._dag_clone(dag, root, v);
+  if (p !== null && typeof p === "object" && p.$s === undefined && typeof p.$b !== "number") {
+    const rawBuf = globalThis.__rt._bv !== null ? globalThis.__rt._bv.unwrap_buf(p.$b) : p.$b;
+    const block = globalThis.__rt._heap_block(rawBuf);
+    if (block === undefined || (block.es === 1 && !block.fresh)) {
+      const sv = globalThis.__rt._scalar_view(p, elemSize, kind);
+      return globalThis.__rt.pod_unelem_view(sv, count, dag);
+    }
+  }
+  return globalThis.__rt.unscale(p, size, mk, cl, tfp);
 };
 
 // thin(p, size, signed): the pointer `from_raw_parts` answers with when the

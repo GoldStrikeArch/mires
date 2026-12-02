@@ -1058,8 +1058,14 @@ mod tests {
             abi: AbiSignature::default(),
         };
         for (semantic, expect_clear) in [
-            (BodySemantic::Standard(StandardOperation::BTreeMapClear), true),
-            (BodySemantic::Standard(StandardOperation::BTreeMapDrop), false),
+            (
+                BodySemantic::Standard(StandardOperation::BTreeMapClear),
+                true,
+            ),
+            (
+                BodySemantic::Standard(StandardOperation::BTreeMapDrop),
+                false,
+            ),
             (BodySemantic::DropGlue(TypeId(4)), false),
         ] {
             let cx = LowerCx {
@@ -1109,8 +1115,13 @@ mod tests {
             let mut helpers = BTreeSet::new();
             let mut refs = BTreeSet::new();
             let insert_js = render_stmts(
-                btree_map_insert(&insert_cx, Some(Carrier::NativeMap), &mut helpers, &mut refs)
-                    .expect("lower btree_map_insert"),
+                btree_map_insert(
+                    &insert_cx,
+                    Some(Carrier::NativeMap),
+                    &mut helpers,
+                    &mut refs,
+                )
+                .expect("lower btree_map_insert"),
             );
             assert!(
                 insert_js.contains("arguments.length > 3"),
@@ -1139,8 +1150,13 @@ mod tests {
                 fat_str: false,
             };
             let remove_js = render_stmts(
-                btree_map_remove(&remove_cx, Some(Carrier::NativeMap), &mut helpers, &mut refs)
-                    .expect("lower btree_map_remove"),
+                btree_map_remove(
+                    &remove_cx,
+                    Some(Carrier::NativeMap),
+                    &mut helpers,
+                    &mut refs,
+                )
+                .expect("lower btree_map_remove"),
             );
             assert!(
                 remove_js.contains("arguments.length > 2"),

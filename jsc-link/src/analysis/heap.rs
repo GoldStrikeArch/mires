@@ -660,10 +660,7 @@ fn is_pure_value_ty(table: &TypeTable, ty: TypeId) -> bool {
     }
     match value::kind(table, peeled) {
         Some(
-            TypeKind::Integer { .. }
-            | TypeKind::Float { .. }
-            | TypeKind::Bool
-            | TypeKind::Char,
+            TypeKind::Integer { .. } | TypeKind::Float { .. } | TypeKind::Bool | TypeKind::Char,
         ) => true,
         Some(TypeKind::Array { element, .. }) => is_pure_value_ty(table, *element),
         _ => false,
@@ -947,9 +944,7 @@ fn compute_identity_free_array_params(
                     }
                     push_edge(&mut val_uses, default.0, &default.1);
                 }
-                RTerm::Invoke {
-                    normal, unwind, ..
-                } => {
+                RTerm::Invoke { normal, unwind, .. } => {
                     // `op` is already visited via `block.all_ops()` above.
                     push_edge(&mut val_uses, normal.0, &normal.1);
                     push_edge(&mut val_uses, unwind.0, &unwind.1);
@@ -4041,14 +4036,17 @@ pub fn ty_effectively_needs_drop(
         native_vec_no_raw: bool,
         seen: &mut BTreeSet<TypeId>,
     ) -> bool {
-        let peeled = table.peeled(ty);
-        let Some(desc) = table.get(peeled) else {
+        // Inspect the unpeeled descriptor first: single-field newtype erasure (e.g. `Box<T>`,
+        // `Rc<T>`, `Arc<T>`, or user `#[repr(transparent)]` wrappers with `impl Drop` or ZST
+        // drop fields) peels to an inner pointer/scalar with `needs_drop == false`, even though
+        // dropping the wrapper itself executes real drop glue.
+        let Some(desc) = table.get(ty) else {
             return true;
         };
         if !desc.layout.needs_drop {
             return false;
         }
-        if !seen.insert(peeled) {
+        if !seen.insert(ty) {
             return true;
         }
         if native_string && desc.meta.candidate == RepresentationCandidate::String {
@@ -4065,6 +4063,9 @@ pub fn ty_effectively_needs_drop(
                 _ => true,
             };
         }
+        if desc.layout.has_own_drop {
+            return true;
+        }
         match &desc.kind {
             TypeKind::Tuple(elems) => elems
                 .iter()
@@ -4072,6 +4073,20 @@ pub fn ty_effectively_needs_drop(
             TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
                 go(table, *element, native_string, native_vec_no_raw, seen)
             }
+            // Transparent / newtype-erased structs without their own `Drop` impl only run
+            // structural drop on their fields (check ALL fields, including ZST fields that may
+            // implement `Drop`).
+            TypeKind::Adt {
+                form: NominalForm::Struct,
+                variants,
+                ..
+            } if desc.js.transparent.is_some() => match variants.as_slice() {
+                [variant] => variant
+                    .fields
+                    .iter()
+                    .any(|f| go(table, f.ty, native_string, native_vec_no_raw, seen)),
+                _ => true,
+            },
             _ => true,
         }
     }
@@ -7532,6 +7547,258 @@ mod tests {
         assert!(
             !from_vec.native_string_enabled,
             "NativeStrFromVec with unisolated non_rc_raw_alloc_reachable must fail closed"
+        );
+    }
+
+    #[test]
+    fn ty_effectively_needs_drop_preserves_erased_newtype_and_zst_field_drops() {
+        use rcgjs_object::jir::types::TransparentField;
+
+        let mut interns = Interns::default();
+        let v_name = interns.intern_str("V");
+        let table = &mut interns.types;
+        let u32_ty = TypeId(1);
+        let raw_ptr_ty = TypeId(2);
+        let str_ty = TypeId(3);
+        let box_dyn_ty = TypeId(4);
+        let vec_box_dyn_ty = TypeId(5);
+        let zst_drop_ty = TypeId(6);
+        let wrap_zst_drop_ty = TypeId(7);
+        let vec_wrap_zst_ty = TypeId(8);
+        let wrap_str_ty = TypeId(9);
+        let vec_wrap_str_ty = TypeId(10);
+        let manually_drop_box_ty = TypeId(11);
+        let vec_manually_drop_ty = TypeId(12);
+
+        let mk_variant = |fields: Vec<FieldDescriptor>| VariantDescriptor {
+            name: v_name,
+            fields,
+            logical_discr: 0,
+            physical_tag: None,
+            result_ok: false,
+            saved_local_keys: Vec::new(),
+        };
+
+        table.insert(make_desc(
+            1,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            4,
+            false,
+        ));
+        table.insert(make_ptr_desc(2, u32_ty, true, false));
+
+        let mut str_desc = make_desc(
+            3,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 10,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: Vec::new(),
+                niche: None,
+            },
+            12,
+            true,
+        );
+        str_desc.layout.needs_drop = true;
+        str_desc.meta.candidate = RepresentationCandidate::String;
+        table.insert(str_desc);
+
+        // Newtype-erased `Box<dyn Trait>`: outer `needs_drop`/`has_own_drop` are true, while
+        // `js.peeled` points to `raw_ptr_ty` (`needs_drop == false`).
+        let mut box_desc = make_desc(
+            4,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 11,
+                },
+                form: NominalForm::Struct,
+                args: vec![u32_ty],
+                variants: vec![mk_variant(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: raw_ptr_ty,
+                    offset: 0,
+                }])],
+                niche: None,
+            },
+            8,
+            false,
+        );
+        box_desc.layout.needs_drop = true;
+        box_desc.layout.has_own_drop = true;
+        box_desc.js.peeled = raw_ptr_ty;
+        box_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: raw_ptr_ty,
+        });
+        table.insert(box_desc);
+
+        // ZST with `impl Drop`.
+        let mut zst_desc = make_desc(
+            6,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 12,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: vec![mk_variant(Vec::new())],
+                niche: None,
+            },
+            0,
+            false,
+        );
+        zst_desc.layout.needs_drop = true;
+        zst_desc.layout.has_own_drop = true;
+        table.insert(zst_desc);
+
+        // Transparent wrapper `{ x: u32, _z: ZstDrop }` with no own `Drop` impl.
+        let mut wrap_zst = make_desc(
+            7,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 13,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: vec![mk_variant(vec![
+                    FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: u32_ty,
+                        offset: 0,
+                    },
+                    FieldDescriptor {
+                        key: FieldKey::Index(1),
+                        ty: zst_drop_ty,
+                        offset: 0,
+                    },
+                ])],
+                niche: None,
+            },
+            4,
+            false,
+        );
+        wrap_zst.layout.needs_drop = true;
+        wrap_zst.layout.has_own_drop = false;
+        wrap_zst.js.peeled = u32_ty;
+        wrap_zst.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: u32_ty,
+        });
+        table.insert(wrap_zst);
+
+        // Transparent wrapper `struct WrapStr(String)` with no own `Drop` impl.
+        let mut wrap_str = make_desc(
+            9,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 14,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: vec![mk_variant(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: str_ty,
+                    offset: 0,
+                }])],
+                niche: None,
+            },
+            12,
+            true,
+        );
+        wrap_str.layout.needs_drop = true;
+        wrap_str.layout.has_own_drop = false;
+        wrap_str.js.peeled = str_ty;
+        wrap_str.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: str_ty,
+        });
+        table.insert(wrap_str);
+
+        // `ManuallyDrop<Box<dyn Trait>>` has `needs_drop == false`.
+        let mut md_desc = make_desc(
+            11,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 15,
+                },
+                form: NominalForm::Struct,
+                args: vec![box_dyn_ty],
+                variants: vec![mk_variant(vec![FieldDescriptor {
+                    key: FieldKey::Index(0),
+                    ty: box_dyn_ty,
+                    offset: 0,
+                }])],
+                niche: None,
+            },
+            8,
+            false,
+        );
+        md_desc.layout.needs_drop = false;
+        md_desc.js.peeled = raw_ptr_ty;
+        md_desc.js.transparent = Some(TransparentField {
+            field: 0,
+            ty: box_dyn_ty,
+        });
+        table.insert(md_desc);
+
+        for (vec_id, elem_ty) in [
+            (vec_box_dyn_ty, box_dyn_ty),
+            (vec_wrap_zst_ty, wrap_zst_drop_ty),
+            (vec_wrap_str_ty, wrap_str_ty),
+            (vec_manually_drop_ty, manually_drop_box_ty),
+        ] {
+            let mut v = make_desc(
+                vec_id.0,
+                TypeKind::Adt {
+                    def: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 20,
+                    },
+                    form: NominalForm::Struct,
+                    args: vec![elem_ty],
+                    variants: Vec::new(),
+                    niche: None,
+                },
+                12,
+                true,
+            );
+            v.layout.needs_drop = true;
+            v.layout.has_own_drop = true;
+            v.meta.candidate = RepresentationCandidate::Vec;
+            v.meta.allocator = AllocatorIdentity::Global;
+            table.insert(v);
+        }
+
+        assert!(
+            ty_effectively_needs_drop(table, vec_box_dyn_ty, true, true),
+            "Vec<Box<dyn Trait>> must keep drop glue when Box<dyn Trait> is newtype-erased"
+        );
+        assert!(
+            ty_effectively_needs_drop(table, vec_wrap_zst_ty, true, true),
+            "Vec<WrapZstDrop> must keep drop glue when transparent wrapper has a Drop ZST field"
+        );
+        assert!(
+            !ty_effectively_needs_drop(table, vec_wrap_str_ty, true, true),
+            "Vec<WrapStr> stays a no-op under native_string when wrapper has no own/ZST Drop"
+        );
+        assert!(
+            ty_effectively_needs_drop(table, vec_wrap_str_ty, false, true),
+            "Vec<WrapStr> still needs drop when native_string is disabled"
+        );
+        assert!(
+            !ty_effectively_needs_drop(table, vec_manually_drop_ty, true, true),
+            "Vec<ManuallyDrop<Box<dyn Trait>>> needs no drop"
         );
     }
 }

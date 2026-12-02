@@ -254,16 +254,21 @@ fn collect_demote_candidates(body: &[Stmt], params: &[String]) -> Option<DemoteC
         },
     );
 
-    let (u32_slice_params, i32_slice_params, u32_fat_slice_params, i32_fat_slice_params, ta_i32_u32_vec_params) =
-        super::super::function::with_current_lowering_facts(|f| {
-            (
-                f.u32_slice_params.clone(),
-                f.i32_slice_params.clone(),
-                f.u32_fat_slice_params.clone(),
-                f.i32_fat_slice_params.clone(),
-                f.ta_i32_u32_vec_params.clone(),
-            )
-        });
+    let (
+        u32_slice_params,
+        i32_slice_params,
+        u32_fat_slice_params,
+        i32_fat_slice_params,
+        ta_i32_u32_vec_params,
+    ) = super::super::function::with_current_lowering_facts(|f| {
+        (
+            f.u32_slice_params.clone(),
+            f.i32_slice_params.clone(),
+            f.u32_fat_slice_params.clone(),
+            f.i32_fat_slice_params.clone(),
+            f.ta_i32_u32_vec_params.clone(),
+        )
+    });
 
     let eligible: Vec<String> = decl_counts
         .into_iter()
@@ -1068,11 +1073,7 @@ fn insert_plain_array_u32_exit_guards(
                         vec![jsast::id(p)],
                     )),
                 );
-                let cond = Expr::Binary(
-                    BinOp::And,
-                    Box::new(jsast::id(p)),
-                    Box::new(is_not_view),
-                );
+                let cond = Expr::Binary(BinOp::And, Box::new(jsast::id(p)), Box::new(is_not_view));
                 let elem = Expr::Index(Box::new(jsast::id(p)), Box::new(jsast::id(&idx_var)));
                 let fix_elem = Stmt::If(
                     Expr::Binary(BinOp::Lt, Box::new(elem.clone()), Box::new(Expr::Num(0.0))),
@@ -1220,11 +1221,7 @@ mod v6_2d_tests {
             demote_bitexact_u32_wraps(&mut body, &["a".into(), "k".into()]);
         });
 
-        let js = jsast::stmt_to_string(&jsast::function(
-            "kec",
-            vec!["a".into(), "k".into()],
-            body,
-        ));
+        let js = jsast::stmt_to_string(&jsast::function("kec", vec!["a".into(), "k".into()], body));
         assert!(
             js.contains("new Int32Array(10)"),
             "non-escaping bit32 local Uint32Array(10) should become Int32Array(10):\n{js}"

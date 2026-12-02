@@ -114,12 +114,25 @@ dependencies = [
 name = "mires-build"
 version = "0.1.0"
 dependencies = [
+ "mires-config",
  "rcgjs-object",
  "serde",
  "serde_json",
  "sha2",
  "thiserror",
 ]
+
+[[package]]
+name = "mires-config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "sha2",
+]
+
+[[package]]
+name = "mires-marker-abi"
+version = "0.1.0"
 
 [[package]]
 name = "mires-standalone-consumer"
@@ -163,6 +176,8 @@ name = "rcgjs-object"
 version = "0.1.0"
 dependencies = [
  "miniz_oxide",
+ "mires-config",
+ "mires-marker-abi",
  "postcard",
  "serde",
  "serde_json",

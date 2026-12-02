@@ -372,9 +372,7 @@ impl CostModel {
 
     fn caller_limit(&self, entry_bytes: u64) -> u64 {
         if self.speed {
-            entry_bytes
-                .saturating_mul(2)
-                .clamp(4_096, SPEED_CALLER_CAP)
+            entry_bytes.saturating_mul(2).clamp(4_096, SPEED_CALLER_CAP)
         } else {
             entry_bytes.saturating_mul(2)
         }
@@ -4223,12 +4221,7 @@ mod v6_2d_tests {
 
         let mut f_b = FuncBuilder::new(item_f, make_sig(1, ty));
         let fp = f_b.param(ty, OriginId(0));
-        let call_res = f_b.op(
-            FuncBuilder::ENTRY,
-            OpKind::Copy(fp),
-            ty,
-            OriginId(0),
-        );
+        let call_res = f_b.op(FuncBuilder::ENTRY, OpKind::Copy(fp), ty, OriginId(0));
         f_b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(call_res)));
         let mut f = f_b.finish();
 

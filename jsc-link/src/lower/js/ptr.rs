@@ -2817,9 +2817,7 @@ impl<'a> JsCx<'a> {
                                 | "unaligned_volatile_store"
                                 | "nontemporal_store"
                         )
-                    ) && types
-                        .first()
-                        .is_some_and(|t| table.peeled(*t) == to_peeled)
+                    ) && types.first().is_some_and(|t| table.peeled(*t) == to_peeled)
                         && args.first() == Some(&cur)
                         && args.get(1) != Some(&cur) => {}
                     OpKind::Drop {
@@ -2992,8 +2990,10 @@ impl<'a> JsCx<'a> {
         } else {
             le_byte_store_stmts(&buf_id, &off_id, &v, None, width, false)
         };
-        let (mut slow, element) =
-            peel_seq_stmts(slot_element_unwrapped(self, jsast::rt_call("unscale_scalar", fb_args)));
+        let (mut slow, element) = peel_seq_stmts(slot_element_unwrapped(
+            self,
+            jsast::rt_call("unscale_scalar", fb_args),
+        ));
         slow.push(jsast::assign_stmt(element, v));
         stmts.push(jsast::if_else(guard, fast, slow));
         Some(stmts)
@@ -3147,8 +3147,7 @@ impl<'a> JsCx<'a> {
                     continue;
                 }
                 let res_ty = func.values[res].ty;
-                if value::pointee_of(table, res_ty)
-                    .is_some_and(|p| table.peeled(p) == target_slice)
+                if value::pointee_of(table, res_ty).is_some_and(|p| table.peeled(p) == target_slice)
                 {
                     slice_seeds.push(res);
                 }
@@ -3365,8 +3364,11 @@ impl<'a> JsCx<'a> {
                     let Some(r) = op.result else { return false };
                     for (idx, &f) in fields.iter().enumerate() {
                         if f == s {
-                            wl.agg_queue
-                                .push((r, vec![(*variant, idx as u32)], ChunkTracked::Slice));
+                            wl.agg_queue.push((
+                                r,
+                                vec![(*variant, idx as u32)],
+                                ChunkTracked::Slice,
+                            ));
                         }
                     }
                     true
@@ -3538,8 +3540,11 @@ impl<'a> JsCx<'a> {
                     } else {
                         for (idx, &f) in fields.iter().enumerate() {
                             if f == p {
-                                wl.agg_queue
-                                    .push((r, vec![(*variant, idx as u32)], ChunkTracked::Elem));
+                                wl.agg_queue.push((
+                                    r,
+                                    vec![(*variant, idx as u32)],
+                                    ChunkTracked::Elem,
+                                ));
                             }
                         }
                     }
@@ -3780,9 +3785,7 @@ impl<'a> JsCx<'a> {
                                 return false;
                             };
                             for (arg_idx, arg) in args.iter().enumerate() {
-                                if *arg == v
-                                    && (arg_idx >= 64 || (mask & (1u64 << arg_idx)) == 0)
-                                {
+                                if *arg == v && (arg_idx >= 64 || (mask & (1u64 << arg_idx)) == 0) {
                                     return false;
                                 }
                             }
@@ -4335,7 +4338,7 @@ impl<'a> JsCx<'a> {
     }
 
     /// Lowers a 1-byte pointer cast (`*const/mut u8|i8 -> *const/mut To`) to `pod_unbyte_view`,
-    /// `unscale_uninit`, `unscale_scalar`, or `unscale`.
+    /// `unscale_pod_scalar`, `unscale_uninit`, `unscale_scalar`, or `unscale`.
     pub(super) fn unscale_byte_ptr_to(
         &self,
         from_pointee: TypeId,
@@ -4355,6 +4358,25 @@ impl<'a> JsCx<'a> {
                     "pod_unbyte_view",
                     vec![value, jsast::num(size as f64), dag],
                 );
+            }
+            if let Some((leaf_ty, count, dag)) =
+                super::pod_codec::classify_pod_elem_dag_auto(table, self.interns, to)
+            {
+                if count == 1 && value::size_of(table, leaf_ty) == Some(to_size) {
+                    if let Some(kind) = self.scalar_view_kind(leaf_ty) {
+                        let mut arguments = vec![
+                            value,
+                            jsast::num(to_size as f64),
+                            jsast::num(1.0),
+                            kind,
+                            dag,
+                        ];
+                        if !self.byte_views.elide_scale_scalar {
+                            arguments.push(jsast::num(type_fp(table, to) as f64));
+                        }
+                        return jsast::rt_call("unscale_pod_scalar", arguments);
+                    }
+                }
             }
         }
         let mut arguments = vec![
@@ -6034,7 +6056,11 @@ pub(super) fn le_byte_load_32(
         16 => {
             let b0 = byte_at(0, mask_bytes);
             let b1 = byte_at(1, mask_bytes && !signed);
-            let raw = jsast::binary(BinOp::BitOr, b0, jsast::binary(BinOp::Shl, b1, jsast::num(8)));
+            let raw = jsast::binary(
+                BinOp::BitOr,
+                b0,
+                jsast::binary(BinOp::Shl, b1, jsast::num(8)),
+            );
             if signed {
                 jsast::binary(
                     BinOp::Shr,
@@ -6050,8 +6076,11 @@ pub(super) fn le_byte_load_32(
             let b1 = byte_at(1, mask_bytes);
             let b2 = byte_at(2, mask_bytes);
             let b3 = byte_at(3, false);
-            let lo16 =
-                jsast::binary(BinOp::BitOr, b0, jsast::binary(BinOp::Shl, b1, jsast::num(8)));
+            let lo16 = jsast::binary(
+                BinOp::BitOr,
+                b0,
+                jsast::binary(BinOp::Shl, b1, jsast::num(8)),
+            );
             let lo24 = jsast::binary(
                 BinOp::BitOr,
                 lo16,
@@ -6251,7 +6280,10 @@ pub(super) fn flat_byte_buf_guard(
         jsast::assign(off_id.clone(), ptr::slot_off(ptr_id.clone())),
         off_bounds,
     ]);
-    let mut guard = and(and(and(is_obj, no_tags), bind_and_check_buf), bind_and_check_off);
+    let mut guard = and(
+        and(and(is_obj, no_tags), bind_and_check_buf),
+        bind_and_check_off,
+    );
     if cx.heap().raw_alloc_reachable {
         let not_freed_or_retyped = and(
             jsast::binary(
@@ -7093,15 +7125,7 @@ mod tests {
         let mut func_escape = func_ok.clone();
         func_escape.sig.result = t_ref_slice_arr16;
         func_escape.blocks[RBlockId(0)].term = RTerm::Return(Some(ValueId(2)));
-        let mut cx_esc = JsCx::new(
-            &func_escape,
-            &plan,
-            &table,
-            &interns,
-            &opts,
-            &summary,
-            None,
-        );
+        let mut cx_esc = JsCx::new(&func_escape, &plan, &table, &interns, &opts, &summary, None);
         cx_esc.env.byte_views = clean_bv;
         let fat_esc = cx_esc
             .build_fat(
@@ -7379,7 +7403,10 @@ mod tests {
             .overwrite_indirect(t_arr16, jsast::id("dst"), slice_src)
             .expect("overwrite [u8; 16]");
         let ov_js = jsast::stmt_to_string(&Stmt::Block(ov_stmts));
-        assert!(ov_js.contains("dst.set(src)"), "must strip .slice(): {ov_js}");
+        assert!(
+            ov_js.contains("dst.set(src)"),
+            "must strip .slice(): {ov_js}"
+        );
         assert!(!ov_js.contains("__rt.overwrite"), "{ov_js}");
 
         // Verify unused types still bind cleanly (`t_u16`, `t_i16`, `t_i32`, `t_i64`).

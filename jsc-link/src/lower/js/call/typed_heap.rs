@@ -259,11 +259,7 @@ impl JsCx<'_> {
             let cl = self.box_clone_arg(elem);
             if !needs_shell || self.const_scalar_u128(*cap_v).is_some_and(|n| n != 1) {
                 let cap = self.expr_of(*cap_v)?;
-                let mut call_args = vec![
-                    cap,
-                    jsast::num(size as f64),
-                    jsast::num(align as f64),
-                ];
+                let mut call_args = vec![cap, jsast::num(size as f64), jsast::num(align as f64)];
                 let sk = box_scalar_kind(table, peeled);
                 if let Some(cl_expr) = cl {
                     call_args.push(sk.map_or_else(jsast::undefined, jsast::string));

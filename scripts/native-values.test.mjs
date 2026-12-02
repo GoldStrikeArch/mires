@@ -2495,3 +2495,64 @@ test("v6 Track 2C: zero-alloc small-slice slice_sort (!isIndirect, len <= 16) pr
     assert.deepEqual(buf.slice(1, 9).sort((x, y) => x - y), expectedMultiset, `corrupted permutation at throwAt=${throwAt}`);
   }
 });
+
+test("unscale_pod_scalar views 1-byte buffers without disturbing hashbrown split blocks and stays fail-closed on wider blocks", () => {
+  const groupDag = [3, ["s", [], [0, "_0", 0, 1]]];
+
+  // 1. hashbrown-style split-region 1-byte heap block: 16 bytes of 4-byte buckets + 16 bytes of ctrl tags.
+  const raw = rt.alloc(32, 8);
+  for (let i = 16; i < 32; i++) raw.$b[i] = 0xff;
+  rt._blk_get(raw.$b).fresh = false;
+  const ctrl = { $b: raw.$b, $o: 16 };
+
+  // Casting ctrl to `*const Group(u64)` BEFORE bucket split init must NOT poison `block.split`.
+  const gPtr = rt.unscale_pod_scalar(ctrl, 8, 1, "u64", groupDag);
+  assert.equal(rt._blk_get(raw.$b).split, undefined);
+  assert.equal(gPtr.$b[gPtr.$o]._0, 0xffffffffffffffffn);
+
+  // `erase_indirect` + `addr` matches ctrl's exact byte address and 8-byte alignment.
+  const erased = rt.erase_indirect(gPtr, 8);
+  assert.equal(rt.addr(erased, 1) >>> 0, rt.addr(ctrl, 1) >>> 0);
+  assert.equal((rt.addr(erased, 1) & 7) >>> 0, 0);
+
+  // Bucket region still initializes cleanly as 4-byte split prefix, and ctrl cast still works after split.
+  const buckets = rt.unscale({ $b: raw.$b, $o: 16 }, 4, () => 0);
+  buckets.$b[buckets.$o - 1] = 42;
+  assert.equal(rt._blk_get(raw.$b).split.es, 4);
+  const gPtrAfter = rt.unscale_pod_scalar(ctrl, 8, 1, "u64", groupDag);
+  assert.equal(rt.addr(rt.erase_indirect(gPtrAfter, 8), 1) >>> 0, rt.addr(ctrl, 1) >>> 0);
+  assert.equal(gPtrAfter.$b[gPtrAfter.$o]._0, 0xffffffffffffffffn);
+  rt.dealloc(raw, 32, 8);
+
+  // 2. Fresh heap block retypes into real `{ _0: ... }` storage (no Proxy); alloc_zeroed fills via _dag_init.
+  const fresh = rt.alloc(16, 8);
+  const typed = rt.unscale_pod_scalar(fresh, 8, 1, "u64", groupDag);
+  assert.equal(rt._blk_get(typed.$b).es, 8);
+  assert.equal(typed.$b[0], undefined);
+  typed.$b[0] = { _0: 12345n };
+  assert.equal(typed.$b[0]._0, 12345n);
+  rt.dealloc(fresh, 16, 8);
+
+  const zeroed = rt.alloc_zeroed(16, 8);
+  const typedZero = rt.unscale_pod_scalar(zeroed, 8, 1, "u64", groupDag);
+  assert.equal(rt._blk_get(typedZero.$b).es, 8);
+  assert.equal(typedZero.$b[0]._0, 0n);
+  rt.dealloc(zeroed, 16, 8);
+
+  // 3. Already-retyped non-1-byte heap block stays fail-closed.
+  const wide = rt.alloc(16, 4);
+  rt.unscale_scalar(wide, 4, () => 0, "u32");
+  assert.throws(
+    () => rt.unscale_pod_scalar(wide, 8, 1, "u64", groupDag),
+    /already holds 4-byte elements/,
+  );
+  rt.dealloc(wide, 16, 4);
+
+  // 4. Scaled byte pointer round-trips cleanly back to original Group slot.
+  const gArr = [{ _0: 7n }, { _0: 9n }];
+  const gScaled = rt.scale({ $b: gArr, $o: 0 }, 8);
+  const gBack = rt.unscale_pod_scalar({ $b: gScaled.$b, $o: 8, $s: gScaled.$s }, 8, 1, "u64", groupDag);
+  assert.equal(gBack.$b, gArr);
+  assert.equal(gBack.$o, 1);
+  assert.equal(gBack.$b[gBack.$o]._0, 9n);
+});

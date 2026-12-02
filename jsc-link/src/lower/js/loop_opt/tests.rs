@@ -2636,3 +2636,100 @@ fn hoists_slice_buf_and_off_through_seq_copy_alias_and_if_else_join() {
         "expected D.$b and D.$o hoisted out of CRC32 loop: {sc}"
     );
 }
+
+#[test]
+fn fold_fresh_array_const_reads_disqualifies_complex_lhs_base_compound_assign_and_closure() {
+    // Regression for `examples/round2-open/array_rest_write.rs`:
+    // `__rt.array_ref(($t0 = __rt.unwindow(dummy), { $b: $t0.$b, $o: $t0.$o + 1, $w: 2 }), 2, 4)[1] = 99;`
+    // mutates `dummy` through a non-ident `Expr::Index` base on the LHS of a discarded assignment.
+    let mut subslice_write = vec![
+        jsast::lets(vec![("dummy".to_owned(), None), ("$t0".to_owned(), None)]),
+        jsast::assign_stmt(
+            jsast::id("dummy"),
+            Expr::Array(vec![Expr::Num(1.0), Expr::Num(2.0), Expr::Num(3.0)]),
+        ),
+        jsast::assign_stmt(
+            jsast::index(
+                jsast::rt_call(
+                    "array_ref",
+                    vec![
+                        Expr::Seq(vec![
+                            Expr::Assign(
+                                Box::new(jsast::id("$t0")),
+                                Box::new(jsast::rt_call("unwindow", vec![jsast::id("dummy")])),
+                            ),
+                            jsast::object_of(vec![
+                                ("$b", jsast::member(jsast::id("$t0"), "$b")),
+                                (
+                                    "$o",
+                                    jsast::binary(
+                                        BinOp::Add,
+                                        jsast::member(jsast::id("$t0"), "$o"),
+                                        Expr::Num(1.0),
+                                    ),
+                                ),
+                                ("$w", Expr::Num(2.0)),
+                            ]),
+                        ]),
+                        Expr::Num(2.0),
+                        Expr::Num(4.0),
+                    ],
+                ),
+                Expr::Num(1.0),
+            ),
+            Expr::Num(99.0),
+        ),
+        Stmt::Return(Some(jsast::index(jsast::id("dummy"), Expr::Num(2.0)))),
+    ];
+    super::eliminate_dominated_guards(&mut subslice_write);
+    let out: String = subslice_write.iter().map(jsast::stmt_to_string).collect();
+    assert!(
+        out.contains("dummy = [1, 2, 3];") && out.contains("return dummy[2];"),
+        "complex LHS index base referencing `dummy` must disqualify folding and deletion:\n{out}"
+    );
+
+    // Compound assignment `arr[0] += 1` mutates `arr` in place and must disqualify folding.
+    let mut compound_mut = vec![
+        jsast::lets(vec![("arr".to_owned(), None)]),
+        jsast::assign_stmt(
+            jsast::id("arr"),
+            Expr::Array(vec![Expr::Num(10.0), Expr::Num(20.0)]),
+        ),
+        Stmt::ExprStmt(Expr::CompoundAssign(
+            rcgjs_object::jsast::CompoundOp::Add,
+            Box::new(jsast::index(jsast::id("arr"), Expr::Num(0.0))),
+            Box::new(Expr::Num(1.0)),
+        )),
+        Stmt::Return(Some(jsast::index(jsast::id("arr"), Expr::Num(0.0)))),
+    ];
+    super::eliminate_dominated_guards(&mut compound_mut);
+    let compound_out: String = compound_mut.iter().map(jsast::stmt_to_string).collect();
+    assert!(
+        compound_out.contains("arr = [10, 20];") && compound_out.contains("return arr[0];"),
+        "compound assignment `arr[0] += 1` must disqualify array folding:\n{compound_out}"
+    );
+
+    // Arrow closure capturing `arr` must prevent deleting `arr = [1, 2]`.
+    let mut closure_capture = vec![
+        jsast::lets(vec![("arr".to_owned(), None), ("f".to_owned(), None)]),
+        jsast::assign_stmt(
+            jsast::id("arr"),
+            Expr::Array(vec![Expr::Num(1.0), Expr::Num(2.0)]),
+        ),
+        jsast::assign_stmt(
+            jsast::id("f"),
+            jsast::arrow(Vec::new(), jsast::index(jsast::id("arr"), Expr::Num(0.0))),
+        ),
+        Stmt::Return(Some(jsast::binary(
+            BinOp::Add,
+            jsast::index(jsast::id("arr"), Expr::Num(1.0)),
+            jsast::call(jsast::id("f"), Vec::new()),
+        ))),
+    ];
+    super::eliminate_dominated_guards(&mut closure_capture);
+    let closure_out: String = closure_capture.iter().map(jsast::stmt_to_string).collect();
+    assert!(
+        closure_out.contains("arr = [1, 2];"),
+        "arrow closure reading `arr[0]` must prevent deleting `arr` definition:\n{closure_out}"
+    );
+}

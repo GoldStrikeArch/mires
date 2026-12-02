@@ -865,9 +865,7 @@ impl LiveRangeEnv<'_> {
                     return TailOutcome::Killed;
                 }
                 Stmt::Break(lbl) => {
-                    if allow_break_label.is_some()
-                        && lbl.as_deref() == allow_break_label
-                    {
+                    if allow_break_label.is_some() && lbl.as_deref() == allow_break_label {
                         return TailOutcome::SafeLiveOut;
                     }
                     return TailOutcome::Unsafe;
@@ -957,8 +955,7 @@ impl LiveRangeEnv<'_> {
                     for c in cases {
                         collect_written_locals(&c.body, &mut written);
                     }
-                    let base_flow: BTreeSet<String> =
-                        flow.difference(&written).cloned().collect();
+                    let base_flow: BTreeSet<String> = flow.difference(&written).cloned().collect();
                     let has_default = cases.iter().any(|c| c.tests.is_empty());
                     let mut all_killed = has_default;
                     for (idx, c) in cases.iter().enumerate() {
@@ -1086,8 +1083,13 @@ fn elide_live_range_bstr_in_block(
             Stmt::ExprStmt(Expr::Assign(lhs, rhs)) => {
                 if let Expr::Ident(n) = lhs.as_ref() {
                     if ctx.locals.contains(n) && !ctx.captured.contains(n) {
-                        if is_ascii_expr(rhs, ctx.const_ascii, &flow, ctx.ascii_statics, ctx.shadowed)
-                        {
+                        if is_ascii_expr(
+                            rhs,
+                            ctx.const_ascii,
+                            &flow,
+                            ctx.ascii_statics,
+                            ctx.shadowed,
+                        ) {
                             flow.insert(n.clone());
                         } else {
                             flow.remove(n);
@@ -1241,7 +1243,10 @@ mod tests {
             jsast::if_(
                 jsast::id("e"),
                 vec![
-                    jsast::assign_stmt(jsast::id("c"), jsast::rt_call("bstr_in", vec![jsast::id("c")])),
+                    jsast::assign_stmt(
+                        jsast::id("c"),
+                        jsast::rt_call("bstr_in", vec![jsast::id("c")]),
+                    ),
                     jsast::if_else(
                         jsast::binary(BinOp::StrictEq, jsast::id("c"), jsast::string("Field")),
                         vec![
@@ -1290,7 +1295,11 @@ mod tests {
             ),
         ];
 
-        elide_ascii_only_bstr_in_with_statics(&mut body, &["a".to_owned(), "b".to_owned()], &statics);
+        elide_ascii_only_bstr_in_with_statics(
+            &mut body,
+            &["a".to_owned(), "b".to_owned()],
+            &statics,
+        );
         let js = render(&body);
         assert!(
             !js.contains("bstr_in"),
@@ -1306,12 +1315,23 @@ mod tests {
         // Case 1: `d = a.children` BEFORE `c === d`, then `d = $H[0]` AFTER.
         let mut body1 = vec![
             Stmt::Lets(vec![("c".to_owned(), None), ("d".to_owned(), None)]),
-            jsast::assign_stmt(jsast::id("c"), jsast::rt_call("bstr_in", vec![jsast::id("raw")])),
+            jsast::assign_stmt(
+                jsast::id("c"),
+                jsast::rt_call("bstr_in", vec![jsast::id("raw")]),
+            ),
             jsast::assign_stmt(jsast::id("d"), jsast::member(jsast::id("a"), "children")),
-            jsast::expr_stmt(jsast::binary(BinOp::StrictEq, jsast::id("c"), jsast::id("d"))),
+            jsast::expr_stmt(jsast::binary(
+                BinOp::StrictEq,
+                jsast::id("c"),
+                jsast::id("d"),
+            )),
             jsast::assign_stmt(jsast::id("d"), jsast::index(jsast::id("$H"), jsast::num(0))),
         ];
-        elide_ascii_only_bstr_in_with_statics(&mut body1, &["a".to_owned(), "raw".to_owned()], &statics);
+        elide_ascii_only_bstr_in_with_statics(
+            &mut body1,
+            &["a".to_owned(), "raw".to_owned()],
+            &statics,
+        );
         assert!(render(&body1).contains("bstr_in"));
 
         // Case 2: `c = __rt.bstr_in(c)` is live-out into `return c` on an untaken overwrite path.

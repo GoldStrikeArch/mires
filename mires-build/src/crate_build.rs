@@ -2498,7 +2498,8 @@ mod tests {
             .join("Cargo.toml")
             .display()
             .to_string();
-        let expected_target = Path::new("/tmp/host/target/mires-target")
+        let expected_target = Path::new("/tmp/host/target")
+            .join("mires-target")
             .display()
             .to_string();
         let args = strings(&builder.build_args(

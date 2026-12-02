@@ -534,7 +534,14 @@ fn hoist_loop_field_props(
             if count < 2
                 || matches!(
                     obj.as_str(),
-                    "__rt" | "Math" | "BigInt" | "Object" | "Array" | "String" | "Number" | "Reflect"
+                    "__rt"
+                        | "Math"
+                        | "BigInt"
+                        | "Object"
+                        | "Array"
+                        | "String"
+                        | "Number"
+                        | "Reflect"
                 )
                 || analysis.assigned_in_loop.contains(&obj)
                 || analysis.any_prop_name_written.contains(&prop)
@@ -753,6 +760,7 @@ fn is_non_null_rt_method(name: &str) -> bool {
             | "scale_scalar"
             | "unscale"
             | "unscale_scalar"
+            | "unscale_pod_scalar"
     ) || name.starts_with("nv_with_cap_")
         || name.starts_with("nv_zeroed_")
         || name.starts_with("nv_from_slice_")
@@ -1407,10 +1415,7 @@ fn match_slice_obj_fields(expr: &Expr) -> Option<(&Expr, &Expr, Option<&Expr>)> 
 }
 
 fn is_bstr_bytes_call(expr: &Expr) -> bool {
-    matches!(
-        rt_call(expr),
-        Some(("bstr_bytes" | "bstr_bytes_const", _))
-    )
+    matches!(rt_call(expr), Some(("bstr_bytes" | "bstr_bytes_const", _)))
 }
 
 /// Checks if `expr` is a clean slice expression given currently known `clean_slices` and
@@ -1612,7 +1617,8 @@ fn simplify_clean_bstr_slice_ops(stmts: &mut [Stmt], local_names: &HashSet<Strin
             })
             .cloned()
             .collect();
-        let changed = next_slices.len() != clean_slices.len() || next_bufs.len() != clean_bufs.len();
+        let changed =
+            next_slices.len() != clean_slices.len() || next_bufs.len() != clean_bufs.len();
         clean_slices = next_slices;
         clean_bufs = next_bufs;
         if !changed {
@@ -1628,9 +1634,10 @@ fn simplify_clean_bstr_slice_ops(stmts: &mut [Stmt], local_names: &HashSet<Strin
         let mut grew = false;
         for k in &clean_slices {
             if !rooted_slices.contains(k)
-                && writes
-                    .get(k)
-                    .is_some_and(|ws| ws.iter().any(|e| is_clean_slice_expr(e, &rooted_slices, &rooted_bufs)))
+                && writes.get(k).is_some_and(|ws| {
+                    ws.iter()
+                        .any(|e| is_clean_slice_expr(e, &rooted_slices, &rooted_bufs))
+                })
             {
                 rooted_slices.insert(k.clone());
                 grew = true;
@@ -1638,9 +1645,10 @@ fn simplify_clean_bstr_slice_ops(stmts: &mut [Stmt], local_names: &HashSet<Strin
         }
         for k in &clean_bufs {
             if !rooted_bufs.contains(k)
-                && writes
-                    .get(k)
-                    .is_some_and(|ws| ws.iter().any(|e| is_clean_buf_expr(e, &rooted_slices, &rooted_bufs)))
+                && writes.get(k).is_some_and(|ws| {
+                    ws.iter()
+                        .any(|e| is_clean_buf_expr(e, &rooted_slices, &rooted_bufs))
+                })
             {
                 rooted_bufs.insert(k.clone());
                 grew = true;
@@ -1751,10 +1759,7 @@ fn resolve_clean_ptr_parts(
     }
 }
 
-fn subst_slice_fields_expr(
-    expr: &mut Expr,
-    fields: &HashMap<String, (Expr, Expr, Option<Expr>)>,
-) {
+fn subst_slice_fields_expr(expr: &mut Expr, fields: &HashMap<String, (Expr, Expr, Option<Expr>)>) {
     struct Sub<'a>(&'a HashMap<String, (Expr, Expr, Option<Expr>)>);
     impl VisitMut for Sub<'_> {
         fn visit_expr_mut(&mut self, e: &mut Expr) {
@@ -2016,11 +2021,7 @@ fn expr_reads_any_in(expr: &Expr, set: &HashSet<String>) -> bool {
             jsast::walk_expr(self, e);
         }
     }
-    Check {
-        set,
-        hit: &mut hit,
-    }
-    .visit_expr(expr);
+    Check { set, hit: &mut hit }.visit_expr(expr);
     hit
 }
 
@@ -2378,7 +2379,10 @@ mod v6_2d_tests {
         // Exact `serde_json` `serialize_str` (`$B`) loop shape.
         let mut body = vec![
             jsast::assign_stmt(jsast::id("d"), jsast::num(0.0)),
-            jsast::assign_stmt(jsast::id("e"), jsast::rt_call("bstr_bytes", vec![jsast::id("b")])),
+            jsast::assign_stmt(
+                jsast::id("e"),
+                jsast::rt_call("bstr_bytes", vec![jsast::id("b")]),
+            ),
             Stmt::LoopForever(
                 None,
                 vec![

@@ -1621,7 +1621,11 @@ impl SoaNeededHelpers {
         let try_reserve = referenced.contains(&layout.try_reserve_name);
         let shrink = referenced.contains(&layout.shrink_name);
         let copy = referenced.contains(&layout.copy_name);
-        if zeroed || grow || reserve || try_reserve || (shrink && soa_packed_layout(layout).is_some())
+        if zeroed
+            || grow
+            || reserve
+            || try_reserve
+            || (shrink && soa_packed_layout(layout).is_some())
         {
             alloc = true;
         }
@@ -2157,8 +2161,12 @@ mod tests {
             .expect("shrink");
         assert!(shrink_item.refs.contains(&layout.alloc_name));
         assert!(
-            shrink_item.js.contains("const nb = $__mires_soa_alloc_0(target);")
-                && shrink_item.js.contains("nb.f2.set(old.f2.subarray(0, target));"),
+            shrink_item
+                .js
+                .contains("const nb = $__mires_soa_alloc_0(target);")
+                && shrink_item
+                    .js
+                    .contains("nb.f2.set(old.f2.subarray(0, target));"),
             "{}",
             shrink_item.js
         );

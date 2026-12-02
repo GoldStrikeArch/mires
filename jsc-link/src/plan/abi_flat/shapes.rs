@@ -1796,8 +1796,7 @@ mod v6_2d_tests {
             } if passed == &[0, 1]
         ));
         // &Closure (`Fn::call`)
-        let shared =
-            flat_param(&table, ref_closure_ty, false).expect("&Closure must flatten");
+        let shared = flat_param(&table, ref_closure_ty, false).expect("&Closure must flatten");
         assert!(matches!(
             shared.kind,
             FlatParamKind::Aggregate {

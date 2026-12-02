@@ -2818,10 +2818,7 @@ impl<'a> JsCx<'a> {
             let mut vkeys: Vec<String> = Vec::new();
             for field in &variant.fields {
                 if self.table.is_zst(field.ty)
-                    || matches!(
-                        field.key,
-                        rcgjs_object::jir::types::FieldKey::Transparent
-                    )
+                    || matches!(field.key, rcgjs_object::jir::types::FieldKey::Transparent)
                 {
                     continue;
                 }

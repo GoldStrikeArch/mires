@@ -12,7 +12,7 @@ use rcgjs_object::jir::semantic::{
     BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, DropGlue, ItemId,
     StandardOperation, UnaryOp,
 };
-use rcgjs_object::jir::types::{TypeId, TypeKind, TypeTable};
+use rcgjs_object::jir::types::{NominalForm, TypeId, TypeKind, TypeTable};
 
 use crate::analysis::heap::{
     global_vec_elem_ty, is_direct_global_vec_ty, is_global_vec_ty, is_vec_len_field,
@@ -1497,24 +1497,30 @@ pub(super) fn resolve_holder_arg(
 
 fn elem_drop_cannot_read_fields(types: &TypeTable, elem_ty: TypeId) -> bool {
     fn safe_ty(types: &TypeTable, ty: TypeId, seen: &mut BTreeSet<TypeId>) -> bool {
-        let peeled = types.peeled(ty);
-        let Some(desc) = types.get(peeled) else {
+        let Some(desc) = types.get(ty) else {
             return false;
         };
         if !desc.layout.needs_drop {
             return true;
         }
-        if !seen.insert(peeled) {
+        if !seen.insert(ty) {
             return false;
         }
         if desc.meta.candidate == rcgjs_object::jir::types::RepresentationCandidate::String {
             return true;
         }
-        if is_global_vec_ty(types, peeled) {
-            return global_vec_elem_ty(types, peeled).is_some_and(|e| safe_ty(types, e, seen));
+        if is_direct_global_vec_ty(types, ty) {
+            return global_vec_elem_ty(types, ty).is_some_and(|e| safe_ty(types, e, seen));
+        }
+        if desc.layout.has_own_drop {
+            return false;
         }
         match &desc.kind {
-            TypeKind::Adt { variants, .. } => variants
+            TypeKind::Adt {
+                form: NominalForm::Struct | NominalForm::Enum,
+                variants,
+                ..
+            } => variants
                 .iter()
                 .all(|v| v.fields.iter().all(|f| safe_ty(types, f.ty, seen))),
             TypeKind::Tuple(elems) => elems.iter().all(|&e| safe_ty(types, e, seen)),

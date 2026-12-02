@@ -103,6 +103,7 @@ pub(crate) fn is_representation_opaque_runtime(callee: &Callee, interns: &Intern
             | "unref"
             | "unscale"
             | "unscale_scalar"
+            | "unscale_pod_scalar"
             | "unscale_uninit"
             | "scale"
             | "scale_scalar"
@@ -879,8 +880,12 @@ impl<'a> EnumBoundaryScanner<'a> {
                     } => {
                         for op in operands {
                             self.scan_operand_consts(op, local, interns);
-                            self.smi
-                                .record_aggregate_operand(*result, op, local, self.global_types);
+                            self.smi.record_aggregate_operand(
+                                *result,
+                                op,
+                                local,
+                                self.global_types,
+                            );
                         }
                     }
                     Rvalue::Reference {
@@ -1946,12 +1951,7 @@ fn select_enum_reprs(
 
     // Pass D: Identify deeply immutable `>4`-variant `IntTag { fieldless: false }` enums so
     // lowering can set `needs_clone = false` and hoist fieldless variants to shared singletons.
-    collect_immutable_int_tag_enums(
-        &mut plan,
-        global_types,
-        mutated_enums,
-        unsafe_cell_types,
-    );
+    collect_immutable_int_tag_enums(&mut plan, global_types, mutated_enums, unsafe_cell_types);
 
     plan
 }
@@ -1999,7 +1999,9 @@ fn collect_immutable_int_tag_enums(
                     let TypeKind::Adt { variants, .. } = &d.kind else {
                         return false;
                     };
-                    let Some(f) = variants.get(some_variant as usize).and_then(|v| v.fields.first())
+                    let Some(f) = variants
+                        .get(some_variant as usize)
+                        .and_then(|v| v.fields.first())
                     else {
                         return false;
                     };
@@ -2072,9 +2074,9 @@ fn collect_immutable_int_tag_enums(
             continue;
         }
         let all_payloads_immutable = variants.iter().all(|v| {
-            v.fields.iter().all(|f| {
-                is_zst_global(f.ty, global_types) || effective_direct_immutable(f.ty)
-            })
+            v.fields
+                .iter()
+                .all(|f| is_zst_global(f.ty, global_types) || effective_direct_immutable(f.ty))
         });
         if all_payloads_immutable {
             plan.immutable_int_tag_enums.insert(id);
@@ -2799,8 +2801,7 @@ fn apply_decisions_to_table(
         .filter_map(|desc| {
             let peeled = desc.js.peeled;
             if peeled == desc.id
-                || (!decisions.contains_key(&peeled)
-                    && !immutable_int_tag_enums.contains(&peeled))
+                || (!decisions.contains_key(&peeled) && !immutable_int_tag_enums.contains(&peeled))
             {
                 return None;
             }

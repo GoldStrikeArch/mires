@@ -3542,8 +3542,7 @@ mod tests {
 
         // Case 3: private callee receives ASCII `OwnedString` entry parameter, appends non-ASCII
         // via `NativeStrPushStr`, and returns it as `&str` — must NOT be proven ASCII.
-        let mut callee_b =
-            FuncBuilder::new(item_id(72), sig(vec![native_str_ty], STR_REF, false));
+        let mut callee_b = FuncBuilder::new(item_id(72), sig(vec![native_str_ty], STR_REF, false));
         let p_str = callee_b.param(native_str_ty, o);
         let p_mref = callee_b.op(
             FuncBuilder::ENTRY,

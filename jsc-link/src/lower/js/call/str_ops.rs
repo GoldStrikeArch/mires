@@ -1920,7 +1920,11 @@ impl JsCx<'_> {
             | StandardOperation::StrContains
             | StandardOperation::StrStripPrefix
             | StandardOperation::StrStripSuffix => {
-                if !self.bstr_enabled() || args.len() != 2 || args[1] != needle_val || args[0] == needle_val {
+                if !self.bstr_enabled()
+                    || args.len() != 2
+                    || args[1] != needle_val
+                    || args[0] == needle_val
+                {
                     return false;
                 }
                 let Some(res) = op.result else {
@@ -2733,9 +2737,7 @@ mod tests {
     use rcgjs_object::item::{Availability, ItemSummary, JsName, SemanticKey};
     use rcgjs_object::jir::interns::Interns;
     use rcgjs_object::jir::origin::{CallerLocation, OriginId};
-    use rcgjs_object::jir::repr::{
-        Carrier, CellDef, Func, RBlock, RBlockId, RTerm, ValueDef,
-    };
+    use rcgjs_object::jir::repr::{Carrier, CellDef, Func, RBlock, RBlockId, RTerm, ValueDef};
     use rcgjs_object::jir::semantic::{
         AbiSignature, Body, BodyKind, BodySemantic, DefinitionId, Signature,
     };
@@ -3045,7 +3047,10 @@ mod tests {
                     mk_op(
                         Some(ValueId(1)),
                         OpKind::Const(ConstTree::Slice(vec![
-                            ConstTree::Scalar { bits: 0, bytes: 1 };
+                            ConstTree::Scalar {
+                                bits: 0,
+                                bytes: 1
+                            };
                             4
                         ])),
                     ),

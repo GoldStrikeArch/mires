@@ -94,7 +94,8 @@ impl Drop for LoweringFactsGuard {
 /// Executes `f` with `facts` installed as the thread-local [`LoweringFacts`], restoring the prior
 /// value even if `f` unwinds.
 pub(super) fn with_lowering_facts<R>(facts: LoweringFacts, f: impl FnOnce() -> R) -> R {
-    let prev = CURRENT_LOWERING_FACTS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), facts));
+    let prev =
+        CURRENT_LOWERING_FACTS.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), facts));
     let _guard = LoweringFactsGuard(prev);
     f()
 }

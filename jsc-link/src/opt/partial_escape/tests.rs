@@ -1400,10 +1400,7 @@ mod cell_demotion_tests {
             RTerm::Switch {
                 scrut: cond,
                 scrut_ty: I32,
-                cases: vec![
-                    (0, hot_ret, Vec::new()),
-                    (1, cold_panic_a, Vec::new()),
-                ],
+                cases: vec![(0, hot_ret, Vec::new()), (1, cold_panic_a, Vec::new())],
                 default: (cold_panic_b, Vec::new()),
             },
         );

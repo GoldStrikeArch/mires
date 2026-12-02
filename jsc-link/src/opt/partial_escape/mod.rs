@@ -450,9 +450,7 @@ fn cold_diverging_blocks(func: &Func) -> Vec<bool> {
         return cold;
     }
     for (id, block) in func.blocks.iter_enumerated() {
-        if id != FuncBuilder::ENTRY
-            && matches!(block.term, RTerm::Unreachable | RTerm::Throw(_))
-        {
+        if id != FuncBuilder::ENTRY && matches!(block.term, RTerm::Unreachable | RTerm::Throw(_)) {
             cold[id.0 as usize] = true;
         }
     }
