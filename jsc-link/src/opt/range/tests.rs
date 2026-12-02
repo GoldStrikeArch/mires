@@ -1774,6 +1774,81 @@ fn monotone_arena_eliminates_always_valid_and_requires_sentinel_guard() {
         .expect("MonotoneArena witnesses must verify");
 }
 
+#[test]
+fn downward_bound_skips_deleted_assert_witness_and_stays_checkable() {
+    let tbl = table();
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let slice = b.param(REF_SLICE, NO_ORIGIN);
+    let idx = b.param(U32, NO_ORIGIN);
+    let len = metadata(&mut b, entry, slice);
+    let guard = compare(&mut b, entry, BinaryOp::Lt, idx, len);
+
+    let guarded = b.block();
+    let header = b.block();
+    let body = b.block();
+    let exit = b.block();
+
+    // Entry switches on `idx < len` into `guarded` (establishing a live `Site::Edge`).
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: guard,
+            scrut_ty: U32,
+            cases: vec![(1, guarded, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    // `guarded` also carries a redundant `Assert(idx < len)` that `range` deletes earlier in RPO
+    // before entering `header`. `DownwardBound` must NOT cite that deleted `Site::Assert` as its
+    // witness site; it must skip it and select the live `Site::Edge` instead.
+    bounds_assert(&mut b, guarded, idx, len);
+    b.terminate(guarded, RTerm::Goto(header, vec![idx]));
+
+    let j = b.block_param(header, U32, NO_ORIGIN);
+    let zero = constant(&mut b, header, 0);
+    let j_pos = compare(&mut b, header, BinaryOp::Lt, zero, j);
+    b.terminate(
+        header,
+        RTerm::Switch {
+            scrut: j_pos,
+            scrut_ty: U32,
+            cases: vec![(1, body, Vec::new())],
+            default: (exit, Vec::new()),
+        },
+    );
+
+    let one = constant(&mut b, body, 1);
+    let j_prev = b.op(
+        body,
+        OpKind::Binary {
+            op: BinaryOp::Sub,
+            l: j,
+            r: one,
+            ty: U32,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    bounds_assert(&mut b, body, j_prev, len);
+    b.terminate(body, RTerm::Goto(header, vec![j_prev]));
+
+    let ret = constant(&mut b, exit, 0);
+    b.terminate(exit, RTerm::Return(Some(ret)));
+
+    let mut func = finished(b);
+    let mut witnesses = Vec::new();
+    let res = run(&mut func, &tbl, &mut witnesses);
+    assert_eq!(
+        res.asserts_removed, 2,
+        "both the pre-loop redundant assert and the downward-loop assert should be removed"
+    );
+    assert_eq!(asserts(&func), 0);
+    super::super::witness::check_all(&witnesses, &func, &tbl)
+        .expect("DownwardBound witnesses must skip deleted asserts and verify cleanly");
+}
+
 /// The corpus property test, exactly [`super::dce`]'s: every fixture function the pass changes
 /// still verifies and still means the same thing under the interpreter — and a wrongly removed
 /// bounds check is exactly the kind of change it sees, as a `Trap::Assert` on one side only.

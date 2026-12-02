@@ -201,31 +201,38 @@ impl Analysis {
             if !implied {
                 continue;
             }
-            // Pick a live dominating `(fact_block, fact_cond)` witness site.
-            let witness_site = if db.fact_block != db.header {
-                Some((db.fact_block, db.fact_cond))
-            } else {
-                // For `k <= len` with `k_index < 0`, find the dominating `k > 0` / `k != 0` guard!
-                active_facts
-                    .iter()
-                    .find_map(|&fi| {
-                        let f = &self.facts[fi];
-                        matches!(f.y, Bound::Value(y) if self.canon(y) == base).then_some(
-                            match f.site {
-                                Site::Edge { target, cond } => (target, cond),
-                                Site::Assert { block: b, cond, .. } => (b, cond),
-                            },
-                        )
-                    })
-                    .or_else(|| {
-                        active_ne.iter().find_map(|&ni| {
-                            let nf = &self.ne_facts[ni];
-                            (self.canon(nf.v) == base && nf.c == 0).then_some(match nf.site {
-                                Site::Edge { target, cond } => (target, cond),
-                                Site::Assert { block: b, cond, .. } => (b, cond),
+            // Pick a live dominating `(fact_block, fact_cond)` witness site, skipping any
+            // `Site::Assert` that `range` already deleted earlier in RPO order.
+            let witness_site = match db.fact_site {
+                Some(Site::Edge { target, cond }) => Some((target, cond)),
+                Some(Site::Assert {
+                    block: fb,
+                    index: fi,
+                    cond,
+                }) => (!deleted.contains(&(fb.0, fi))).then_some((fb, cond)),
+                None => {
+                    // For `k <= len` with `k_index < 0`, find the dominating `k > 0` / `k != 0` guard!
+                    active_facts
+                        .iter()
+                        .find_map(|&fi| {
+                            let f = &self.facts[fi];
+                            matches!(f.y, Bound::Value(y) if self.canon(y) == base).then_some(
+                                match f.site {
+                                    Site::Edge { target, cond } => (target, cond),
+                                    Site::Assert { block: b, cond, .. } => (b, cond),
+                                },
+                            )
+                        })
+                        .or_else(|| {
+                            active_ne.iter().find_map(|&ni| {
+                                let nf = &self.ne_facts[ni];
+                                (self.canon(nf.v) == base && nf.c == 0).then_some(match nf.site {
+                                    Site::Edge { target, cond } => (target, cond),
+                                    Site::Assert { block: b, cond, .. } => (b, cond),
+                                })
                             })
                         })
-                    })
+                }
             };
             if let Some((fb, fc)) = witness_site {
                 let shift = k_index.min(0);

@@ -1483,6 +1483,12 @@ fn match_vec_slice_copy_stmt(
                             continue;
                         }
                     }
+                    if let Some((sv, off, slen)) =
+                        match_sfp_slice(rhs, &local_src_bufs, &local_slots)
+                    {
+                        local_slots.insert(id.to_owned(), (sv, off, slen));
+                        continue;
+                    }
                     if let Some(sv) = resolve_src_vec(rhs) {
                         local_src_bufs.insert(id.to_owned(), sv);
                         continue;
@@ -2886,6 +2892,11 @@ fn try_match_dead_vec_self_slice(
                     j += 1;
                     continue;
                 }
+            }
+            if let Some((sv, off, slen)) = match_sfp_slice(rhs, &local_src_bufs, &local_slots) {
+                local_slots.insert(id.to_owned(), (sv, off, slen));
+                j += 1;
+                continue;
             }
             if let Some(sv) = ident_member(rhs, "buf") {
                 local_src_bufs.insert(id.to_owned(), sv.to_owned());

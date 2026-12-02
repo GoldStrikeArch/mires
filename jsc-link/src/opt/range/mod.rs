@@ -336,8 +336,9 @@ struct DownwardBound {
     header: RBlockId,
     len_canon: ValueId,
     strict: bool,
-    fact_block: RBlockId,
-    fact_cond: ValueId,
+    /// `Some(site)` for Candidate 1 (dominating fact on entry argument), `None` for Candidate 2
+    /// (`entry_arg == len_canon`, where prove-time attaches a live `param > 0`/`param != 0` guard).
+    fact_site: Option<Site>,
 }
 
 /// Element bound kind for a local non-escaping `Vec<u32|usize>` cell.
@@ -1908,9 +1909,9 @@ impl Analysis {
                     if self.canon(fx) != first_c {
                         continue;
                     }
-                    let (fact_block, fact_cond) = match fact.site {
-                        Site::Edge { target, cond } => (target, cond),
-                        Site::Assert { block, cond, .. } => (block, cond),
+                    let fact_block = match fact.site {
+                        Site::Edge { target, .. } => target,
+                        Site::Assert { block, .. } => block,
                     };
                     if !self.doms.dominates(fact_block, header) {
                         continue;
@@ -1934,8 +1935,7 @@ impl Analysis {
                             header,
                             len_canon: len_c,
                             strict,
-                            fact_block,
-                            fact_cond,
+                            fact_site: Some(fact.site),
                         });
                     }
                 }
@@ -1944,15 +1944,14 @@ impl Analysis {
                 // `header`, so in any `param >= 1` branch `param - 1 < L`!
                 if entry_args.iter().all(|&(_, ea)| self.canon(ea) == first_c) {
                     // Find a dominating `param > 0` / `param != 0` switch edge in a child of `header`
-                    // at prove-time; record `fact_block = header` as a sentinel marker and attach
+                    // at prove-time; record `fact_site = None` as a sentinel marker and attach
                     // the real `Switch` cond from the `param >= 1` guard at prove-time.
                     self.downward_bounds.push(DownwardBound {
                         param: param_c,
                         header,
                         len_canon: first_c,
                         strict: false,
-                        fact_block: header,
-                        fact_cond: param,
+                        fact_site: None,
                     });
                 }
             }
