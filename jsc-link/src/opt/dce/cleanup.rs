@@ -157,12 +157,16 @@ pub(super) fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bo
         let mut uses = vec![0usize; func.values.len()];
         let mut leaf = vec![false; func.values.len()];
         let mut is_view = vec![false; func.values.len()];
+        let mut moved = vec![false; func.values.len()];
         let mut constants: BTreeMap<ValueId, &ConstTree> = BTreeMap::new();
         for block in &func.blocks {
             for param in &block.params {
                 leaf[param.0 as usize] = true;
             }
             for op in block.all_ops() {
+                if let Some(m) = op.kind.moved() {
+                    moved[m.0 as usize] = true;
+                }
                 if let Some(result) = op.result {
                     match &op.kind {
                         OpKind::Const(tree) => {
@@ -266,7 +270,10 @@ pub(super) fn remove_trivial_params(func: &mut Func, constant_merge: bool) -> bo
                 let (true, Some(&first)) = (complete, passed.first()) else {
                     continue;
                 };
-                if passed.iter().all(|arg| *arg == first) {
+                if passed.iter().all(|arg| *arg == first)
+                    && !moved[first.0 as usize]
+                    && !moved[param.0 as usize]
+                {
                     if stays_named(&uses, &leaf, first, passed.len())
                         || (passed.len() == 1
                             && uses[first.0 as usize] == 1

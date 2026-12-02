@@ -426,6 +426,58 @@ fn a_loop_invariant_parameter_is_replaced_by_its_one_value() {
     ));
 }
 
+/// Substituting a trivial parameter whose sole incoming value is moved along a loop or sibling path
+/// (or whose parameter itself is moved) would introduce a `UseAfterMove`; `remove_trivial_params`
+/// must keep the parameter intact so JIR verification stays sound.
+#[test]
+fn a_moved_trivial_param_or_incoming_value_is_not_substituted() {
+    let mut b = builder();
+    let entry = FuncBuilder::ENTRY;
+    let seed = b.param(I32, NO_ORIGIN);
+    let flag = b.param(I32, NO_ORIGIN);
+    let join = b.block();
+    let param = b.block_param(join, I32, NO_ORIGIN);
+    let mover = b.block();
+    let exit = b.block();
+    let exit_moved = b.block();
+    b.terminate(entry, RTerm::Goto(join, vec![seed]));
+    b.terminate(
+        join,
+        RTerm::Switch {
+            scrut: flag,
+            scrut_ty: I32,
+            cases: vec![(0, exit, Vec::new())],
+            default: (mover, Vec::new()),
+        },
+    );
+    // Moving `seed` in `mover` is live (observed via `exit_moved`) and valid because `exit` uses
+    // `param`, not `seed`.
+    let moved = b.op(mover, OpKind::Move(seed), I32, NO_ORIGIN);
+    b.terminate(
+        mover,
+        RTerm::Switch {
+            scrut: moved,
+            scrut_ty: I32,
+            cases: vec![(0, exit, Vec::new())],
+            default: (exit_moved, Vec::new()),
+        },
+    );
+    b.terminate(exit, RTerm::Return(Some(param)));
+    b.terminate(exit_moved, RTerm::Return(Some(moved)));
+    let mut func = b.finish();
+    func.sig.abi.parameters = func.params.len() as u16;
+    func.verify(&table()).expect("initial IR must verify");
+
+    run(&mut func, &table());
+    func.verify(&table())
+        .expect("DCE must not introduce UseAfterMove on moved incoming value");
+    assert_eq!(
+        func.blocks[RBlockId(1)].params.len(),
+        1,
+        "trivial param backed by a moved incoming value must remain"
+    );
+}
+
 /// A used trivial parameter and an unused neighbor are removed in one stable positional edit.
 #[test]
 fn a_dead_parameter_and_a_trivial_neighbor_drop_together() {

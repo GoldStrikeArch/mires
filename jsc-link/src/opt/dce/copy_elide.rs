@@ -743,8 +743,12 @@ fn analyze_copy_forward(
 pub(super) fn cse_ptr_metadata(func: &mut Func, table: &TypeTable, cfg: &mut CfgCache) -> bool {
     let n = func.values.len();
     let mut copy_of: Vec<Option<ValueId>> = vec![None; n];
+    let mut moved: Vec<bool> = vec![false; n];
     for block in &func.blocks {
         for op in block.all_ops() {
+            if let Some(m) = op.kind.moved() {
+                moved[m.0 as usize] = true;
+            }
             if let Some(res) = op.result {
                 if let OpKind::Copy(src) | OpKind::Move(src) = op.kind {
                     let rdef = func.values[res];
@@ -813,12 +817,12 @@ pub(super) fn cse_ptr_metadata(func: &mut Func, table: &TypeTable, cfg: &mut Cfg
             continue;
         }
         for &(b2, idx2, v2) in list {
-            if !doms.dominates(RBlockId(0), b2) {
+            if moved[v2.0 as usize] || !doms.dominates(RBlockId(0), b2) {
                 continue;
             }
             let mut best: Option<(RBlockId, usize, ValueId)> = None;
             for &(b1, idx1, v1) in list {
-                if v1 == v2 {
+                if v1 == v2 || moved[v1.0 as usize] {
                     continue;
                 }
                 let dominates = if b1 == b2 {
