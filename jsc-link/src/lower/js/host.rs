@@ -1400,20 +1400,25 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res
     let key = map_key_argument(marker);
     let mut lowered = Vec::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
-        let value = cx.expr_of(*arg)?;
         if Some(index) != key {
-            lowered.push(value);
+            lowered.push(cx.expr_of(*arg)?);
             continue;
         }
         let ty = cx.ty_of(*arg)?;
         map_key_class(cx, ty)?;
-        lowered.push(if cx.fat_str && value::is_const_str_ptr(cx.table, ty) {
-            cx.bytes_to_str(value)
+        if cx.fat_str && value::is_const_str_ptr(cx.table, ty) {
+            let value = cx.expr_of(*arg)?;
+            lowered.push(cx.bytes_to_str(value));
         } else if value::is_slot(cx.table, ty) && cx.unboxed_map_key_cell(*arg).is_none() {
-            ptr::slot_element(value)
+            if let Some(direct) = direct_unboxed_slot_key(cx, *arg)? {
+                lowered.push(direct);
+            } else {
+                let value = cx.expr_of(*arg)?;
+                lowered.push(unbox_slot_key(cx, value));
+            }
         } else {
-            value
-        });
+            lowered.push(cx.expr_of(*arg)?);
+        }
     }
     Ok(match marker {
         "new" => jsast::new(jsast::id("Map"), Vec::new()),
@@ -1531,6 +1536,104 @@ fn map_marker(cx: &mut JsCx<'_>, op: &Op, marker: &str, args: &[ValueId]) -> Res
         }
         _ => unreachable!(),
     })
+}
+
+/// Directly unboxes a read-only `rcgjs.map.*` slot key when the slot traces to an immutable
+/// `BorrowView` of a constant or a uniquely named entry-block scalar value, avoiding both the
+/// `{ $b: [k], $o: 0 }` slot wrapper and any `slot.$b[slot.$o]` dereference.
+fn direct_unboxed_slot_key(cx: &mut JsCx<'_>, arg: ValueId) -> Res<Option<Expr>> {
+    let mut cur = arg;
+    for _ in 0..8 {
+        let Some(def) = cx.def_of(cur) else {
+            return Ok(None);
+        };
+        match &def.kind {
+            OpKind::Copy(src) | OpKind::Move(src) => cur = *src,
+            OpKind::BorrowView {
+                root: rcgjs_object::jir::repr::Root::Value(inner),
+                path,
+                mutable: false,
+            } if path.is_empty() => {
+                let inner = *inner;
+                let inner_ty = cx.table.peeled(cx.ty_of(inner)?);
+                if cx.table.is_indirect(inner_ty) {
+                    return Ok(None);
+                }
+                if !matches!(
+                    value::kind(cx.table, inner_ty),
+                    Some(TypeKind::Bool | TypeKind::Char | TypeKind::Integer { .. })
+                ) {
+                    return Ok(None);
+                }
+                if matches!(cx.def_of(inner).map(|op| &op.kind), Some(OpKind::Const(_))) {
+                    return Ok(Some(cx.expr_of(inner)?));
+                }
+                if cx.is_inline(inner) || cx.is_i64_value(inner) {
+                    return Ok(None);
+                }
+                let entry = rcgjs_object::jir::repr::RBlockId(0);
+                let Some(entry_block) = cx.func.blocks.get(entry) else {
+                    return Ok(None);
+                };
+                let defined_in_entry = entry_block.params.contains(&inner)
+                    || cx.def_loc(inner).is_some_and(|(b, _)| b == 0);
+                if !defined_in_entry {
+                    return Ok(None);
+                }
+                let entry_has_preds = cx
+                    .func
+                    .blocks
+                    .iter()
+                    .any(|b| b.term.successors().into_iter().any(|t| t == entry));
+                if entry_has_preds {
+                    return Ok(None);
+                }
+                let Some(name) = cx.name_of(inner) else {
+                    return Ok(None);
+                };
+                let unique_name = cx
+                    .plan
+                    .names
+                    .iter()
+                    .all(|(vid, mapped)| *vid == inner || mapped != name);
+                if !unique_name {
+                    return Ok(None);
+                }
+                return Ok(Some(cx.expr_of(inner)?));
+            }
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+/// Lowers a read-only `rcgjs.map.*` slot key by collapsing `__rt.box(x)` and `{ $b: [x], $o: 0 }`
+/// literals directly to `x` (and `{ $b: buf, $o: off }` to `buf[off]`) without allocating a
+/// 1-element box array or duplicating side-effecting slot expressions.
+fn unbox_slot_key(cx: &mut JsCx<'_>, value: Expr) -> Expr {
+    let elem = super::ptr::slot_element_read(cx, value);
+    if let Expr::Index(ref buf, ref off) = elem {
+        if matches!(off.as_ref(), Expr::Num(n) if *n == 0.0) {
+            match buf.as_ref() {
+                Expr::Array(items)
+                    if items.len() == 1 && !matches!(items[0], Expr::Spread(_)) =>
+                {
+                    return items[0].clone();
+                }
+                Expr::Seq(items) if !items.is_empty() => {
+                    if let Some(Expr::Array(arr)) = items.last() {
+                        if arr.len() == 1 && !matches!(arr[0], Expr::Spread(_)) {
+                            let mut out = items[..items.len() - 1].to_vec();
+                            out.push(arr[0].clone());
+                            return jsast::seq(out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    elem
 }
 
 /// Checks that a marker's key argument is a reference to a class a host `Map` compares by value
@@ -3121,6 +3224,230 @@ console.log("VARIADIC_EXTERN_NODE_OK");
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             "VARIADIC_EXTERN_NODE_OK"
+        );
+    }
+
+    #[test]
+    fn map_marker_unboxes_slot_keys_without_array_alloc_or_double_eval() {
+        use rcgjs_object::jir::repr::Root;
+        use rcgjs_object::jir::semantic::ConstTree;
+        use rcgjs_object::jir::types::{IntFacts, IntRepr, PointerForm};
+        use test_node::Node;
+
+        const MAP_HANDLE: TypeId = TypeId(70);
+        const U32_TY: TypeId = TypeId(71);
+        const REF_U32: TypeId = TypeId(72);
+        const BOOL_TY: TypeId = TypeId(73);
+        const I64_TY: TypeId = TypeId(74);
+        const REF_I64: TypeId = TypeId(75);
+
+        let mut interns = Interns::default();
+        let mk_int = |id: TypeId, signed: bool, bits: u32| {
+            let mut d = type_desc(id, TypeKind::Integer { signed, bits }, false, false);
+            d.js.int = Some(IntFacts {
+                signed,
+                bits,
+                repr: if bits > 32 {
+                    IntRepr::BigInt
+                } else {
+                    IntRepr::Number
+                },
+            });
+            d
+        };
+        interns.intern_type(mk_int(MAP_HANDLE, false, 32));
+        interns.intern_type(mk_int(U32_TY, false, 32));
+        interns.intern_type(mk_int(I64_TY, true, 64));
+        interns.intern_type(type_desc(BOOL_TY, TypeKind::Bool, false, false));
+        let mut ref_u32 = type_desc(
+            REF_U32,
+            TypeKind::Reference {
+                pointee: U32_TY,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        ref_u32.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(ref_u32);
+        let mut ref_i64 = type_desc(
+            REF_I64,
+            TypeKind::Reference {
+                pointee: I64_TY,
+                mutable: false,
+            },
+            false,
+            false,
+        );
+        ref_i64.js.pointer_form = Some(PointerForm::Slot);
+        interns.intern_type(ref_i64);
+
+        let marker = interns.intern_str("has");
+        let link = interns.intern_str("map_has_marker");
+
+        // Build a function with 3 map.has calls:
+        // (1) BorrowView of entry-block u32 param -> directly unboxed to `k`!
+        // (2) BorrowView of Const(42u32) -> directly unboxed to `42`!
+        // (3) BorrowView of entry-block i64 param -> NOT directly unboxed (BigInt safe fallback).
+        // (4) Side-effecting slot expression `getSlot()` -> evaluated once via `unbox_slot_key`.
+        let sig = Signature {
+            abi: AbiSignature {
+                parameters: 3,
+                spread: None,
+                caller_location: false,
+                inline: InlineHint::None,
+            },
+            arguments: vec![MAP_HANDLE, U32_TY, I64_TY],
+            result: BOOL_TY,
+        };
+        let mut b = FuncBuilder::new(item(700), sig);
+        let p_map = b.param(MAP_HANDLE, NO_ORIGIN);
+        let p_k = b.param(U32_TY, NO_ORIGIN);
+        let p_big = b.param(I64_TY, NO_ORIGIN);
+        let ref_param = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(p_k),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_U32,
+            NO_ORIGIN,
+        );
+        let c42 = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::Const(ConstTree::Scalar { bits: 42, bytes: 4 }),
+            U32_TY,
+            NO_ORIGIN,
+        );
+        let ref_const = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(c42),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_U32,
+            NO_ORIGIN,
+        );
+        let ref_big = b.op(
+            FuncBuilder::ENTRY,
+            OpKind::BorrowView {
+                root: Root::Value(p_big),
+                path: Vec::new(),
+                mutable: false,
+            },
+            REF_I64,
+            NO_ORIGIN,
+        );
+        let mk_has = |b: &mut FuncBuilder, key_v: ValueId| {
+            b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Direct {
+                        item: item(701),
+                        link_name: link,
+                    },
+                    function: None,
+                    args: vec![p_map, key_v],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: Some(HostPayload::Map { marker }),
+                },
+                BOOL_TY,
+                NO_ORIGIN,
+            )
+        };
+        let _c1 = mk_has(&mut b, ref_param);
+        let _c2 = mk_has(&mut b, ref_const);
+        let _c3 = mk_has(&mut b, ref_big);
+        b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let func = b.finish();
+
+        let mut plan = Plan::default();
+        plan.names.insert(p_map, "m".to_owned());
+        plan.names.insert(p_k, "k".to_owned());
+        plan.names.insert(p_big, "big".to_owned());
+        plan.names.insert(ref_big, "big_slot".to_owned());
+        plan.inline.insert(c42);
+
+        let summary = empty_summary();
+        let opts = Opts {
+            optimizer: OptimizerMode::On,
+            ..Opts::default()
+        };
+        let mut cx = JsCx::new(
+            &func,
+            &plan,
+            &interns.types,
+            &interns,
+            &opts,
+            &summary,
+            None,
+        );
+
+        let ops: Vec<&Op> = func.blocks[RBlockId(0)]
+            .plain_ops
+            .iter()
+            .filter(|op| matches!(op.kind, OpKind::Call { .. }))
+            .collect();
+        let js_param = jsast::expr_to_string(&lower_call(&mut cx, ops[0]).expect("has(param)"));
+        let js_const = jsast::expr_to_string(&lower_call(&mut cx, ops[1]).expect("has(const)"));
+        let js_big = jsast::expr_to_string(&lower_call(&mut cx, ops[2]).expect("has(i64)"));
+
+        assert_eq!(js_param, "m.has(k)");
+        assert_eq!(js_const, "m.has(42)");
+        assert!(
+            js_big.contains("big_slot.$b[big_slot.$o]"),
+            "i64 slot must fall back cleanly instead of direct unboxing: {js_big}"
+        );
+
+        // Verify `unbox_slot_key` collapses `__rt.box(x)` and `{ $b: [x], $o: 0 }` and evaluates
+        // side-effecting slot calls exactly once.
+        let unboxed_rt_box = jsast::expr_to_string(&unbox_slot_key(
+            &mut cx,
+            jsast::rt_call("box", vec![jsast::id("x")]),
+        ));
+        assert_eq!(unboxed_rt_box, "x");
+        let unboxed_lit = jsast::expr_to_string(&unbox_slot_key(
+            &mut cx,
+            jsast::object(vec![
+                ("$b".to_owned(), jsast::array(vec![jsast::id("y")])),
+                ("$o".to_owned(), jsast::num(0.0)),
+            ]),
+        ));
+        assert_eq!(unboxed_lit, "y");
+        let unboxed_call = jsast::expr_to_string(&unbox_slot_key(
+            &mut cx,
+            jsast::call(jsast::id("getSlot"), Vec::new()),
+        ));
+        assert_eq!(unboxed_call, "$t0 = getSlot(), $t0.$b[$t0.$o]");
+
+        let script = format!(
+            r#"'use strict';
+const assert = require('node:assert/strict');
+let $t0;
+let calls = 0;
+function getSlot() {{ calls += 1; return {{ $b: [10, 77, 99], $o: 1 }}; }}
+const m = new Map([[7, true], [42, true], [77, true]]);
+const k = 7;
+assert.equal({js_param}, true);
+assert.equal({js_const}, true);
+assert.equal(m.has(({unboxed_call})), true);
+assert.equal(calls, 1);
+console.log("HOST_MAP_UNBOX_OK");
+"#
+        );
+        let output = test_node::run(Node::Stdin(&script)).expect("node execution failed");
+        assert!(
+            output.status.success(),
+            "node failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "HOST_MAP_UNBOX_OK"
         );
     }
 }

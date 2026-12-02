@@ -4080,3 +4080,271 @@ fn committed_fmt_kernel_invoke_prunes_while_uncommitted_standard_op_is_preserved
         }
     }
 }
+
+#[test]
+fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
+    use crate::jir::semantic::StandardOperation;
+
+        let mut noop_interns = Interns::new();
+        let unit_noop = unit_types(&mut noop_interns);
+        let mut noop_b = FuncBuilder::new(
+            item_id(401),
+            Signature {
+                arguments: Vec::new(),
+                result: unit_noop,
+                abi: AbiSignature::default(),
+            },
+        );
+        noop_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let noop_std_fn = noop_b.finish();
+
+        // Callee 1: calls non-throwing sysroot runtime shim `__rt.nv_box_track_slot` -> must be
+        // proved non-throwing.
+        let mut nv_interns = Interns::new();
+        let unit_nv = unit_types(&mut nv_interns);
+        let nv_clear_sym = nv_interns.intern_str("nv_box_track_slot");
+        let mut nv_b = FuncBuilder::new(
+            item_id(402),
+            Signature {
+                arguments: Vec::new(),
+                result: unit_nv,
+                abi: AbiSignature::default(),
+            },
+        );
+        nv_b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Runtime {
+                    member: nv_clear_sym,
+                    sysroot: true,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            O,
+        );
+        nv_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let nv_clear_fn = nv_b.finish();
+
+        // Callee 2: calls throwing sysroot runtime shim `__rt.bstr_utf8_bytes` -> may throw!
+        let mut throw_interns = Interns::new();
+        let unit_th = unit_types(&mut throw_interns);
+        let nv_grow_sym = throw_interns.intern_str("bstr_utf8_bytes");
+        let mut th_b = FuncBuilder::new(
+            item_id(403),
+            Signature {
+                arguments: Vec::new(),
+                result: unit_th,
+                abi: AbiSignature::default(),
+            },
+        );
+        th_b.effect(
+            FuncBuilder::ENTRY,
+            OpKind::Call {
+                callee: Callee::Runtime {
+                    member: nv_grow_sym,
+                    sysroot: true,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            O,
+        );
+        th_b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+        let throwing_grow_fn = th_b.finish();
+
+        // Caller:
+        // b0: Invoke nv_clear_fn (non-throwing -> pruned with ProtectedOpCannotThrow!)
+        // b1: Invoke throwing_grow_fn whose unwind block does Deref(ref_unit) + Standard noop call
+        //     -> pruned with UnwindChainIsNoOp!
+        let mut caller_interns = Interns::new();
+        let unit_c = unit_types(&mut caller_interns);
+        const REF_UNIT: TypeId = TypeId(2);
+        caller_interns.intern_type(TypeDescriptor {
+            id: REF_UNIT,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: unit_c,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: JsFacts {
+                int: None,
+                is_indirect: false,
+                needs_clone: false,
+                crosses_transparent_union: false,
+                transparent: None,
+                peeled: REF_UNIT,
+                unsized_tail: None,
+                enum_repr: None,
+                is_primitive_enum: false,
+                pointer_form: None,
+                byte_element: false,
+                fields: Vec::new(),
+            },
+        });
+        let nv_sym = caller_interns.intern_str("nv_clear_fn");
+        let grow_sym = caller_interns.intern_str("throwing_grow_fn");
+        let noop_sym = caller_interns.intern_str("noop_std_fn");
+
+        let mut cb = FuncBuilder::new(
+            item_id(404),
+            Signature {
+                arguments: vec![REF_UNIT],
+                result: unit_c,
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+            },
+        );
+        let b0 = FuncBuilder::ENTRY;
+        let b1 = cb.block();
+        let b_done = cb.block();
+        let b_unw_real = cb.block();
+        let b_unw_noop = cb.block();
+        let p_ref = cb.param(REF_UNIT, O);
+        cb.invoke_effect(
+            b0,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(402),
+                    link_name: nv_sym,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            O,
+            (b1, Vec::new()),
+            (b_unw_real, Vec::new()),
+        );
+        cb.invoke_effect(
+            b1,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(403),
+                    link_name: grow_sym,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            O,
+            (b_done, Vec::new()),
+            (b_unw_noop, Vec::new()),
+        );
+        cb.terminate(b_done, RTerm::Return(None));
+
+        // b_unw_real has a real throwing side effect (so b0 can ONLY prune because nv_clear_fn cannot throw).
+        cb.effect(
+            b_unw_real,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(403),
+                    link_name: grow_sym,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Ordinary,
+                host: None,
+            },
+            O,
+        );
+        cb.terminate(b_unw_real, RTerm::Throw(None));
+
+        // b_unw_noop has Deref(p_ref) + CallSemantic::Standard(BTreeMapDrop) to empty noop_std_fn + Throw(None).
+        let _d = cb.op(b_unw_noop, OpKind::Deref(p_ref), unit_c, O);
+        cb.effect(
+            b_unw_noop,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: item_id(401),
+                    link_name: noop_sym,
+                },
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+                semantic: CallSemantic::Standard(StandardOperation::BTreeMapDrop),
+                host: None,
+            },
+            O,
+        );
+        cb.terminate(b_unw_noop, RTerm::Throw(None));
+
+        let caller = cb.finish();
+        let caller_item = test_item("caller", caller_interns);
+        let caller_interns_ref = caller_item.jir.interns().unwrap().clone();
+
+        let mut table = BTreeMap::new();
+        table.insert(
+            JsName::new("noop_std_fn".to_owned()),
+            test_item("noop_std_fn", noop_interns),
+        );
+        table.insert(
+            JsName::new("nv_clear_fn".to_owned()),
+            test_item("nv_clear_fn", nv_interns),
+        );
+        table.insert(
+            JsName::new("throwing_grow_fn".to_owned()),
+            test_item("throwing_grow_fn", throw_interns),
+        );
+        table.insert(JsName::new("caller".to_owned()), caller_item);
+
+        let mut funcs = BTreeMap::new();
+        funcs.insert(JsName::new("noop_std_fn".to_owned()), Ok(noop_std_fn));
+        funcs.insert(JsName::new("nv_clear_fn".to_owned()), Ok(nv_clear_fn));
+        funcs.insert(
+            JsName::new("throwing_grow_fn".to_owned()),
+            Ok(throwing_grow_fn),
+        );
+        funcs.insert(JsName::new("caller".to_owned()), Ok(caller.clone()));
+        let live: BTreeSet<JsName> = table.keys().cloned().collect();
+        let pre_funcs = funcs.clone();
+
+        let stats = run_checked(&table, &mut funcs, &live, &[]);
+        assert_eq!(stats.modified, 1);
+        assert_eq!(stats.witnesses_failed, 0);
+        assert!(
+            !funcs[&JsName::new("caller".to_owned())]
+                .as_ref()
+                .unwrap()
+                .has_invoke(),
+            "both nv_clear non-throwing invoke and Deref+Standard-noop unwind invoke must prune"
+        );
+
+        // Negative witness check: claiming throwing_grow_fn cannot throw must fail verification!
+        let forged = [InvokePrunedSite {
+            block: b1,
+            reason: InvokePruneReason::ProtectedOpCannotThrow,
+        }];
+        assert!(
+            witness::check_invoke_pruning(
+                &caller,
+                &caller_interns_ref,
+                &forged,
+                &table,
+                &pre_funcs,
+                &live,
+                &[],
+            )
+            .is_err(),
+            "witness must reject claiming nv_grow_one_arr cannot throw"
+        );
+}

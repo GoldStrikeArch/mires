@@ -3776,4 +3776,1092 @@ mod unit {
         assert_eq!(stats_sh.escaped, 2, "{stats_sh:?}");
         after_sh.verify(&tbl).expect("shared depth-2 verify");
     }
+
+    #[test]
+    fn forward_slice_views_decomposes_const_and_dynamic_u8_array_deref() {
+        use crate::jir::semantic::{BinaryOp, CastKind, ConstTree};
+
+        const U8: TypeId = TypeId(30);
+        const U32: TypeId = TypeId(31);
+        const SLICE_U8: TypeId = TypeId(32);
+        const REF_SLICE_U8: TypeId = TypeId(33);
+        const RAW_U8: TypeId = TypeId(34);
+        const REF_U8: TypeId = TypeId(35);
+        const ARR4_U8: TypeId = TypeId(36);
+        const RAW_ARR4: TypeId = TypeId(37);
+        const REF_ARR4: TypeId = TypeId(38);
+        const RAW_SLICE_U8: TypeId = TypeId(39);
+
+        let mut tbl = table();
+        let int_desc = |id: TypeId, bits: u32| {
+            let mut d = descriptor(
+                id,
+                TypeKind::Integer {
+                    signed: false,
+                    bits,
+                },
+                js(id, Vec::new(), false),
+            );
+            d.layout.size = Some(u64::from(bits / 8));
+            d.layout.align = Some(u64::from(bits / 8));
+            d.js.int = Some(crate::jir::types::IntFacts {
+                signed: false,
+                bits,
+                repr: crate::jir::types::IntRepr::Number,
+            });
+            d
+        };
+        tbl.insert(int_desc(U8, 8));
+        tbl.insert(int_desc(U32, 32));
+        tbl.insert(descriptor(
+            SLICE_U8,
+            TypeKind::Slice(U8),
+            js(SLICE_U8, Vec::new(), true),
+        ));
+        tbl.insert(descriptor(
+            REF_SLICE_U8,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            js(REF_SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_SLICE_U8,
+            TypeKind::RawPointer {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            js(RAW_SLICE_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: false,
+            },
+            js(RAW_U8, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_U8,
+            TypeKind::Reference {
+                pointee: U8,
+                mutable: false,
+            },
+            js(REF_U8, Vec::new(), false),
+        ));
+        let mut arr4_d = descriptor(
+            ARR4_U8,
+            TypeKind::Array {
+                element: U8,
+                length: 4,
+            },
+            js(ARR4_U8, Vec::new(), true),
+        );
+        arr4_d.layout.size = Some(4);
+        tbl.insert(arr4_d);
+        tbl.insert(descriptor(
+            RAW_ARR4,
+            TypeKind::RawPointer {
+                pointee: ARR4_U8,
+                mutable: false,
+            },
+            js(RAW_ARR4, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_ARR4,
+            TypeKind::Reference {
+                pointee: ARR4_U8,
+                mutable: false,
+            },
+            js(REF_ARR4, Vec::new(), false),
+        ));
+
+        for dynamic_offset in [false, true] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: if dynamic_offset { 71 } else { 70 },
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![REF_SLICE_U8, U32],
+                    result: U8,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let slice = b.param(REF_SLICE_U8, NO_ORIGIN);
+            let dyn_off = b.param(U32, NO_ORIGIN);
+            let raw_s = b.op(
+                entry,
+                OpKind::RawView {
+                    root: Root::Value(slice),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                RAW_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let base_p = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_s,
+                    from: RAW_SLICE_U8,
+                    to: RAW_U8,
+                },
+                RAW_U8,
+                NO_ORIGIN,
+            );
+            let off_val = if dynamic_offset {
+                dyn_off
+            } else {
+                b.op(
+                    entry,
+                    OpKind::Const(ConstTree::Scalar { bits: 2, bytes: 4 }),
+                    U32,
+                    NO_ORIGIN,
+                )
+            };
+            let shifted = b.op(
+                entry,
+                OpKind::Binary {
+                    op: BinaryOp::Offset,
+                    l: base_p,
+                    r: off_val,
+                    ty: RAW_U8,
+                },
+                RAW_U8,
+                NO_ORIGIN,
+            );
+            let c4 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 4, bytes: 4 }),
+                U32,
+                NO_ORIGIN,
+            );
+            let sv = b.op(
+                entry,
+                OpKind::SliceView {
+                    ptr: shifted,
+                    len: c4,
+                },
+                REF_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let sv_raw = b.op(
+                entry,
+                OpKind::RawView {
+                    root: Root::Value(sv),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                RAW_SLICE_U8,
+                NO_ORIGIN,
+            );
+            let arr_ptr = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: sv_raw,
+                    from: RAW_SLICE_U8,
+                    to: RAW_ARR4,
+                },
+                RAW_ARR4,
+                NO_ORIGIN,
+            );
+            let arr_ref = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(arr_ptr),
+                    path: vec![Proj::Deref],
+                    mutable: false,
+                },
+                REF_ARR4,
+                NO_ORIGIN,
+            );
+            let arr_val = b.op(entry, OpKind::Deref(arr_ref), ARR4_U8, NO_ORIGIN);
+            let elem_ref = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(arr_val),
+                    path: vec![Proj::ConstantIndex {
+                        offset: 3,
+                        min_length: 4,
+                        from_end: false,
+                    }],
+                    mutable: false,
+                },
+                REF_U8,
+                NO_ORIGIN,
+            );
+            let out = b.op(entry, OpKind::Deref(elem_ref), U8, NO_ORIGIN);
+            b.terminate(entry, RTerm::Return(Some(out)));
+            let mut func = b.finish();
+            func.verify(&tbl).expect("pre-func verify");
+
+            run(&mut func, &tbl);
+            func.verify(&tbl).expect("post-func verify");
+
+            // The `[u8; 4]` `Deref(arr_ref)` must be decomposed into direct byte `BorrowView`s
+            // off `slice`, with ZERO `Deref` producing `ARR4_U8` remaining.
+            let has_arr_deref = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Deref(_)) && op.result.is_some_and(|r| func.values[r].ty == ARR4_U8));
+            assert!(
+                !has_arr_deref,
+                "expected [u8; 4] Deref decomposition (dynamic={dynamic_offset})"
+            );
+            let direct_byte_borrows = func.blocks[entry]
+                .plain_ops
+                .iter()
+                .filter(|op| {
+                    matches!(
+                        &op.kind,
+                        OpKind::BorrowView {
+                            root: Root::Value(r),
+                            path,
+                            mutable: false,
+                        } if *r == slice
+                            && path.len() == 2
+                            && matches!(path[0], Proj::Deref)
+                            && if dynamic_offset {
+                                matches!(path[1], Proj::Index(_))
+                            } else {
+                                matches!(path[1], Proj::ConstantIndex { .. })
+                            }
+                    )
+                })
+                .count();
+            assert_eq!(
+                direct_byte_borrows, 4,
+                "expected 4 direct byte BorrowViews off src slice (dynamic={dynamic_offset})"
+            );
+        }
+    }
+
+    #[test]
+    fn decompose_byte_ptr_stores_splits_u32_and_array_writes_into_u8_stores() {
+        use crate::jir::semantic::CastKind;
+
+        const U8: TypeId = TypeId(40);
+        const U32: TypeId = TypeId(41);
+        const RAW_MUT_U8: TypeId = TypeId(42);
+        const RAW_MUT_ARR2: TypeId = TypeId(43);
+        const ARR2_U32: TypeId = TypeId(44);
+        const UNIT: TypeId = TypeId(45);
+
+        let mut tbl = table();
+        let mk_u = |id: TypeId, bits: u32| {
+            let mut d = descriptor(
+                id,
+                TypeKind::Integer {
+                    signed: false,
+                    bits,
+                },
+                js(id, Vec::new(), false),
+            );
+            d.layout.size = Some(u64::from(bits / 8));
+            d.js.int = Some(crate::jir::types::IntFacts {
+                signed: false,
+                bits,
+                repr: crate::jir::types::IntRepr::Number,
+            });
+            d
+        };
+        tbl.insert(mk_u(U8, 8));
+        tbl.insert(mk_u(U32, 32));
+        tbl.insert(descriptor(
+            RAW_MUT_U8,
+            TypeKind::RawPointer {
+                pointee: U8,
+                mutable: true,
+            },
+            js(RAW_MUT_U8, Vec::new(), false),
+        ));
+        let mut arr2 = descriptor(
+            ARR2_U32,
+            TypeKind::Array {
+                element: U32,
+                length: 2,
+            },
+            js(ARR2_U32, Vec::new(), true),
+        );
+        arr2.layout.size = Some(8);
+        tbl.insert(arr2);
+        tbl.insert(descriptor(
+            RAW_MUT_ARR2,
+            TypeKind::RawPointer {
+                pointee: ARR2_U32,
+                mutable: true,
+            },
+            js(RAW_MUT_ARR2, Vec::new(), false),
+        ));
+        let mut unit_d = descriptor(
+            UNIT,
+            TypeKind::Tuple(Vec::new()),
+            js(UNIT, Vec::new(), false),
+        );
+        unit_d.layout.size = Some(0);
+        unit_d.layout.zst = true;
+        tbl.insert(unit_d);
+
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 72,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 3,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![RAW_MUT_U8, U32, U32],
+                result: UNIT,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let bp = b.param(RAW_MUT_U8, NO_ORIGIN);
+        let lo = b.param(U32, NO_ORIGIN);
+        let hi = b.param(U32, NO_ORIGIN);
+        let arr = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: ARR2_U32,
+                variant: 0,
+                active_field: None,
+                fields: vec![lo, hi],
+            },
+            ARR2_U32,
+            NO_ORIGIN,
+        );
+        let dst = b.op(
+            entry,
+            OpKind::Cast {
+                kind: CastKind::PtrToPtr,
+                v: bp,
+                from: RAW_MUT_U8,
+                to: RAW_MUT_ARR2,
+            },
+            RAW_MUT_ARR2,
+            NO_ORIGIN,
+        );
+        b.effect(entry, OpKind::StoreThrough { ptr: dst, v: arr }, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(None));
+
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre verify");
+        run(&mut func, &tbl);
+        func.verify(&tbl).expect("post verify");
+
+        let byte_stores = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .filter(|op| {
+                matches!(op.kind, OpKind::StoreThrough { v, .. } if func.values[v].ty == U8)
+            })
+            .count();
+        let arr_stores = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .filter(|op| {
+                matches!(op.kind, OpKind::StoreThrough { v, .. } if func.values[v].ty == ARR2_U32)
+            })
+            .count();
+        assert_eq!(byte_stores, 8, "expected 8 LE u8 byte stores for [u32; 2]");
+        assert_eq!(arr_stores, 0, "array StoreThrough must be decomposed");
+    }
+
+    #[test]
+    fn shrink_prefix_cast_arrays_handles_wrapper_and_refuses_ptr_metadata() {
+        use crate::jir::semantic::{CastKind, ConstTree, UnaryOp};
+
+        const U8: TypeId = TypeId(50);
+        const ARR40: TypeId = TypeId(51);
+        const ARR10: TypeId = TypeId(52);
+        const BUF_WRAP: TypeId = TypeId(53);
+        const RAW_BUF: TypeId = TypeId(54);
+        const RAW_ARR10: TypeId = TypeId(55);
+        const REF_ARR10: TypeId = TypeId(56);
+        const U32: TypeId = TypeId(57);
+        const SLICE_U8: TypeId = TypeId(58);
+        const REF_SLICE_U8: TypeId = TypeId(59);
+
+        let mut tbl = table();
+        let mut d_u8 = descriptor(
+            U8,
+            TypeKind::Integer {
+                signed: false,
+                bits: 8,
+            },
+            js(U8, Vec::new(), false),
+        );
+        d_u8.js.int = Some(crate::jir::types::IntFacts {
+            signed: false,
+            bits: 8,
+            repr: crate::jir::types::IntRepr::Number,
+        });
+        tbl.insert(d_u8);
+        let mut d_u32 = descriptor(
+            U32,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            js(U32, Vec::new(), false),
+        );
+        d_u32.js.int = Some(crate::jir::types::IntFacts {
+            signed: false,
+            bits: 32,
+            repr: crate::jir::types::IntRepr::Number,
+        });
+        tbl.insert(d_u32);
+        tbl.insert(descriptor(
+            ARR40,
+            TypeKind::Array {
+                element: U8,
+                length: 40,
+            },
+            js(ARR40, Vec::new(), true),
+        ));
+        tbl.insert(descriptor(
+            ARR10,
+            TypeKind::Array {
+                element: U8,
+                length: 10,
+            },
+            js(ARR10, Vec::new(), true),
+        ));
+        let wrap_fields = vec![FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: ARR40,
+            offset: 0,
+        }];
+        tbl.insert(descriptor(
+            BUF_WRAP,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 53,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: StrId(0),
+                    fields: wrap_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            js(BUF_WRAP, wrap_fields, true),
+        ));
+        tbl.insert(descriptor(
+            RAW_BUF,
+            TypeKind::RawPointer {
+                pointee: ARR40,
+                mutable: true,
+            },
+            js(RAW_BUF, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_ARR10,
+            TypeKind::RawPointer {
+                pointee: ARR10,
+                mutable: true,
+            },
+            js(RAW_ARR10, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_ARR10,
+            TypeKind::Reference {
+                pointee: ARR10,
+                mutable: true,
+            },
+            js(REF_ARR10, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            SLICE_U8,
+            TypeKind::Slice(U8),
+            js(SLICE_U8, Vec::new(), true),
+        ));
+        tbl.insert(descriptor(
+            REF_SLICE_U8,
+            TypeKind::Reference {
+                pointee: SLICE_U8,
+                mutable: false,
+            },
+            js(REF_SLICE_U8, Vec::new(), false),
+        ));
+
+        let build = |observe_len: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: if observe_len { 74 } else { 73 },
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 0,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: Vec::new(),
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let zero = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 1 }),
+                U8,
+                NO_ORIGIN,
+            );
+            let arr = b.op(
+                entry,
+                OpKind::Repeat {
+                    v: zero,
+                    count: 40,
+                },
+                ARR40,
+                NO_ORIGIN,
+            );
+            let buf = b.op(
+                entry,
+                OpKind::Aggregate {
+                    ty: BUF_WRAP,
+                    variant: 0,
+                    active_field: None,
+                    fields: vec![arr],
+                },
+                BUF_WRAP,
+                NO_ORIGIN,
+            );
+            let raw_f = b.op(
+                entry,
+                OpKind::RawView {
+                    root: Root::Value(buf),
+                    path: vec![Proj::Field {
+                        field: 0,
+                        ty: ARR40,
+                    }],
+                    mutable: true,
+                },
+                RAW_BUF,
+                NO_ORIGIN,
+            );
+            let raw10 = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: raw_f,
+                    from: RAW_BUF,
+                    to: RAW_ARR10,
+                },
+                RAW_ARR10,
+                NO_ORIGIN,
+            );
+            let _ref10 = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(raw10),
+                    path: vec![Proj::Deref],
+                    mutable: true,
+                },
+                REF_ARR10,
+                NO_ORIGIN,
+            );
+            let out = if observe_len {
+                let sl = b.op(
+                    entry,
+                    OpKind::Cast {
+                        kind: CastKind::PointerCoercion,
+                        v: raw_f,
+                        from: RAW_BUF,
+                        to: REF_SLICE_U8,
+                    },
+                    REF_SLICE_U8,
+                    NO_ORIGIN,
+                );
+                b.op(
+                    entry,
+                    OpKind::Unary {
+                        op: UnaryOp::PtrMetadata,
+                        v: sl,
+                        ty: REF_SLICE_U8,
+                    },
+                    U32,
+                    NO_ORIGIN,
+                )
+            } else {
+                b.op(
+                    entry,
+                    OpKind::Const(ConstTree::Scalar {
+                        bits: 10,
+                        bytes: 4,
+                    }),
+                    U32,
+                    NO_ORIGIN,
+                )
+            };
+            b.terminate(entry, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        // Positive case: wrapper over `[u8; 40]` cast only to `&mut [u8; 10]` shrinks to 10
+        // and rewrites `&mut *raw10` directly to `BorrowView(buf, [])`.
+        let mut f_ok = build(false);
+        f_ok.verify(&tbl).expect("pre ok verify");
+        run(&mut f_ok, &tbl);
+        f_ok.verify(&tbl).expect("post ok verify");
+        assert!(
+            f_ok.blocks[FuncBuilder::ENTRY].plain_ops.iter().any(|op| {
+                matches!(op.kind, OpKind::Repeat { count: 10, .. })
+                    && op.result.is_some_and(|r| f_ok.values[r].ty == ARR10)
+            }),
+            "expected wrapped [u8; 40] buffer to shrink to [u8; 10]"
+        );
+        assert!(
+            f_ok.blocks[FuncBuilder::ENTRY].plain_ops.iter().any(|op| {
+                matches!(
+                    &op.kind,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: true,
+                    } if path.is_empty() && f_ok.values[*r].ty == ARR10
+                )
+            }),
+            "expected direct BorrowView(buf, []) eliminating __rt.array_ref"
+        );
+
+        // Negative case: full length observed via PointerCoercion + PtrMetadata must refuse.
+        let mut f_refuse = build(true);
+        f_refuse.verify(&tbl).expect("pre refuse verify");
+        run(&mut f_refuse, &tbl);
+        f_refuse.verify(&tbl).expect("post refuse verify");
+        assert!(
+            !f_refuse.blocks[FuncBuilder::ENTRY]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Repeat { count: 10, .. })),
+            "must refuse shrinking when full length is observed via PtrMetadata"
+        );
+    }
+
+    #[test]
+    fn upgrade_local_raw_ptrs_upgrades_deref_store_and_refuses_ptr_to_int() {
+        use crate::jir::semantic::CastKind;
+
+        const RAW_MUT_PAIR: TypeId = TypeId(60);
+        const USIZE: TypeId = TypeId(61);
+        const MUT_REF_PAIR: TypeId = TypeId(62);
+
+        let mut tbl = table();
+        tbl.insert(descriptor(
+            MUT_REF_PAIR,
+            TypeKind::Reference {
+                pointee: PAIR,
+                mutable: true,
+            },
+            js(MUT_REF_PAIR, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            RAW_MUT_PAIR,
+            TypeKind::RawPointer {
+                pointee: PAIR,
+                mutable: true,
+            },
+            js(RAW_MUT_PAIR, Vec::new(), false),
+        ));
+        let mut d_usize = descriptor(
+            USIZE,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            js(USIZE, Vec::new(), false),
+        );
+        d_usize.js.int = Some(crate::jir::types::IntFacts {
+            signed: false,
+            bits: 32,
+            repr: crate::jir::types::IntRepr::Number,
+        });
+        tbl.insert(d_usize);
+
+        let build = |expose_addr: bool| {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 0,
+                        local_hash: if expose_addr { 76 } else { 75 },
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature {
+                        parameters: 2,
+                        spread: None,
+                        caller_location: false,
+                        inline: InlineHint::None,
+                    },
+                    arguments: vec![MUT_REF_PAIR, PAIR],
+                    result: USIZE,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let r_pair = b.param(MUT_REF_PAIR, NO_ORIGIN);
+            let new_val = b.param(PAIR, NO_ORIGIN);
+            let raw = b.op(
+                entry,
+                OpKind::Cast {
+                    kind: CastKind::PtrToPtr,
+                    v: r_pair,
+                    from: MUT_REF_PAIR,
+                    to: RAW_MUT_PAIR,
+                },
+                RAW_MUT_PAIR,
+                NO_ORIGIN,
+            );
+            b.effect(
+                entry,
+                OpKind::StoreThrough {
+                    ptr: raw,
+                    v: new_val,
+                },
+                NO_ORIGIN,
+            );
+            let out = if expose_addr {
+                b.op(
+                    entry,
+                    OpKind::Cast {
+                        kind: CastKind::PointerExposeProvenance,
+                        v: raw,
+                        from: RAW_MUT_PAIR,
+                        to: USIZE,
+                    },
+                    USIZE,
+                    NO_ORIGIN,
+                )
+            } else {
+                b.op(
+                    entry,
+                    OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                    USIZE,
+                    NO_ORIGIN,
+                )
+            };
+            b.terminate(entry, RTerm::Return(Some(out)));
+            b.finish()
+        };
+
+        let mut f_ok = build(false);
+        run(&mut f_ok, &tbl);
+        f_ok.verify(&tbl).expect("upgraded raw ptr verify");
+        assert!(
+            f_ok.blocks[FuncBuilder::ENTRY].plain_ops.iter().all(|op| {
+                !matches!(op.kind, OpKind::Cast { kind: CastKind::PtrToPtr, .. })
+            }),
+            "Cast(&mut Pair -> *mut Pair) feeding only StoreThrough must upgrade to &mut Pair"
+        );
+
+        let mut f_refuse = build(true);
+        run(&mut f_refuse, &tbl);
+        f_refuse.verify(&tbl).expect("refused raw ptr verify");
+        assert!(
+            f_refuse.blocks[FuncBuilder::ENTRY]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Cast { kind: CastKind::PtrToPtr, .. })),
+            "must refuse upgrading *mut Pair when PointerExposeProvenance observes raw address"
+        );
+    }
+
+    #[test]
+    fn copy_elide_handles_option_take_fieldless_move_and_refuses_loop_hazard() {
+        const HOLDER: TypeId = TypeId(80);
+        const REF_HOLDER: TypeId = TypeId(81);
+        const OPT_PAIR: TypeId = TypeId(82);
+        const REF_OPT: TypeId = TypeId(83);
+        const MUT_OPT: TypeId = TypeId(84);
+        const BOOL_TY: TypeId = TypeId(85);
+
+        let mut tbl = table();
+        tbl.insert(descriptor(
+            BOOL_TY,
+            TypeKind::Bool,
+            js(BOOL_TY, Vec::new(), false),
+        ));
+        let mut opt_js = js(OPT_PAIR, Vec::new(), false);
+        opt_js.needs_clone = true;
+        opt_js.enum_repr = Some(EnumRepr::NullNiche {
+            none_variant: 0,
+            some_variant: 1,
+        });
+        tbl.insert(descriptor(
+            OPT_PAIR,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 82,
+                },
+                args: vec![PAIR],
+                form: NominalForm::Enum,
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: StrId(1),
+                        fields: vec![FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: PAIR,
+                            offset: 0,
+                        }],
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            opt_js,
+        ));
+        let holder_fields = vec![FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: OPT_PAIR,
+            offset: 0,
+        }];
+        tbl.insert(descriptor(
+            HOLDER,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 80,
+                },
+                args: Vec::new(),
+                form: NominalForm::Struct,
+                variants: vec![VariantDescriptor {
+                    name: StrId(0),
+                    fields: holder_fields.clone(),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            js(HOLDER, holder_fields, true),
+        ));
+        tbl.insert(descriptor(
+            REF_HOLDER,
+            TypeKind::Reference {
+                pointee: HOLDER,
+                mutable: true,
+            },
+            js(REF_HOLDER, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            REF_OPT,
+            TypeKind::Reference {
+                pointee: OPT_PAIR,
+                mutable: false,
+            },
+            js(REF_OPT, Vec::new(), false),
+        ));
+        tbl.insert(descriptor(
+            MUT_OPT,
+            TypeKind::Reference {
+                pointee: OPT_PAIR,
+                mutable: true,
+            },
+            js(MUT_OPT, Vec::new(), false),
+        ));
+
+        // Test 1: Same-block `Option::take()` with TWO distinct BorrowViews (`p1: &Opt`,
+        // `p2: &mut Opt`), a dead `Drop(old, None)`, AND a `Copy` of a moved `None` aggregate
+        // (regression check against `UseAfterMove`), plus a follow-up `Copy(Some_payload)`.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 77,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![REF_HOLDER],
+                result: PAIR,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let h = b.param(REF_HOLDER, NO_ORIGIN);
+        let none0 = b.op(
+            entry,
+            OpKind::Aggregate {
+                ty: OPT_PAIR,
+                variant: 0,
+                active_field: None,
+                fields: Vec::new(),
+            },
+            OPT_PAIR,
+            NO_ORIGIN,
+        );
+        let none_moved = b.op(entry, OpKind::Move(none0), OPT_PAIR, NO_ORIGIN);
+        let none_copy = b.op(entry, OpKind::Copy(none_moved), OPT_PAIR, NO_ORIGIN);
+        let p1 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(h),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: OPT_PAIR,
+                    },
+                ],
+                mutable: false,
+            },
+            REF_OPT,
+            NO_ORIGIN,
+        );
+        let old = b.op(entry, OpKind::Deref(p1), OPT_PAIR, NO_ORIGIN);
+        let taken = b.op(entry, OpKind::Copy(old), OPT_PAIR, NO_ORIGIN);
+        let p2 = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(h),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Field {
+                        field: 0,
+                        ty: OPT_PAIR,
+                    },
+                ],
+                mutable: true,
+            },
+            MUT_OPT,
+            NO_ORIGIN,
+        );
+        b.effect(
+            entry,
+            OpKind::StoreThrough {
+                ptr: p2,
+                v: none_copy,
+            },
+            NO_ORIGIN,
+        );
+        let payload = b.op(
+            entry,
+            OpKind::Field {
+                base: taken,
+                variant: Some(1),
+                field: 0,
+            },
+            PAIR,
+            NO_ORIGIN,
+        );
+        let out = b.op(entry, OpKind::Copy(payload), PAIR, NO_ORIGIN);
+        b.terminate(entry, RTerm::Return(Some(out)));
+        let mut func = b.finish();
+        func.verify(&tbl).expect("pre option_take verify");
+
+        run(&mut func, &tbl);
+        func.verify(&tbl)
+            .expect("post option_take verify (no UseAfterMove!)");
+        let remaining_cloning_copies = func.blocks[entry]
+            .plain_ops
+            .iter()
+            .filter(|op| {
+                matches!(op.kind, OpKind::Copy(_))
+                    && op.result.is_some_and(|r| tbl.needs_clone(func.values[r].ty))
+            })
+            .count();
+        assert_eq!(
+            remaining_cloning_copies, 0,
+            "Option::take(), fieldless None copy, and follow-up payload copy must all be elided"
+        );
+
+        // Test 2: Negative check — `Copy(entry_param)` inside a loop must NOT become `Move`.
+        let mut lb = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 78,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 2,
+                    spread: None,
+                    caller_location: false,
+                    inline: InlineHint::None,
+                },
+                arguments: vec![PAIR, BOOL_TY],
+                result: PAIR,
+            },
+        );
+        let l_entry = FuncBuilder::ENTRY;
+        let l_loop = lb.block();
+        let l_exit = lb.block();
+        let p_pair = lb.param(PAIR, NO_ORIGIN);
+        let p_cond = lb.param(BOOL_TY, NO_ORIGIN);
+        lb.terminate(l_entry, RTerm::Goto(l_loop, Vec::new()));
+        let c_in_loop = lb.op(l_loop, OpKind::Copy(p_pair), PAIR, NO_ORIGIN);
+        lb.terminate(
+            l_loop,
+            RTerm::Switch {
+                scrut: p_cond,
+                scrut_ty: BOOL_TY,
+                cases: vec![(0, l_exit, vec![c_in_loop])],
+                default: (l_loop, Vec::new()),
+            },
+        );
+        let res_p = lb.block_param(l_exit, PAIR, NO_ORIGIN);
+        lb.terminate(l_exit, RTerm::Return(Some(res_p)));
+        let mut lfunc = lb.finish();
+        lfunc.verify(&tbl).expect("pre loop verify");
+        run(&mut lfunc, &tbl);
+        lfunc.verify(&tbl).expect("post loop verify");
+        assert!(
+            lfunc.blocks[l_loop]
+                .plain_ops
+                .iter()
+                .any(|op| matches!(op.kind, OpKind::Copy(_))),
+            "Copy of loop-invariant owned param inside a loop must NOT be promoted to Move"
+        );
+    }
 }

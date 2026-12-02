@@ -224,6 +224,19 @@ pub(crate) fn is_non_throwing_sysroot_shim_member(sym: &str) -> bool {
             | "nv_zeroed_arr_fn_p"
             | "nv_zeroed_arr_fn_tracked_p"
             | "nv_resize_zero_ta"
+            | "nv_with_cap_arr"
+            | "nv_zeroed_arr"
+            | "nv_box_track_arr"
+            | "nv_box_track_slot"
+            | "nv_from_raw_ta"
+            | "nv_from_raw_arr"
+            | "nv_grow_one_arr"
+            | "nv_reserve_arr"
+            | "nv_try_reserve_ta"
+            | "nv_try_reserve_arr"
+            | "nv_shrink_ta"
+            | "nv_shrink_arr"
+            | "nstr_into_nvec"
     )
 }
 
@@ -1324,6 +1337,7 @@ where
                 | OpKind::Const(_)
                 | OpKind::Aggregate { .. }
                 | OpKind::Field { .. }
+                | OpKind::Deref(_)
                 | OpKind::CellAlloc(_)
                 | OpKind::CellLoad(_)
                 | OpKind::BorrowView { .. }
@@ -1406,7 +1420,7 @@ where
                 },
                 OpKind::Call {
                     callee: Callee::Direct { link_name, .. },
-                    semantic: CallSemantic::Ordinary,
+                    semantic: CallSemantic::Ordinary | CallSemantic::Standard(_),
                     host: None,
                     function: None,
                     ..

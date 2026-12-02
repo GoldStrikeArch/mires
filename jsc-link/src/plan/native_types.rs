@@ -1,9 +1,11 @@
 //! Whole-type native lowering for `Box<T, Global>` drop-glue elision and order-unobserved
-//! `BTreeMap<K, V, Global>` -> JS `Map` (replaces the Gen-1 B1 min-cut planner).
+//! `BTreeMap<K, V, Global>` / `std::collections::HashMap<K, V, RandomState>` /
+//! `std::collections::HashSet<T, RandomState>` / `mires_js::collections::HashMap<K, V>` -> JS
+//! `Map` / `Set` (replaces the Gen-1 B1 min-cut planner).
 //!
 //! Gen-2 universal `String` (`{ s, cap }`) and `Vec` (`{ buf, len }` / `{ buf, len, cap }`)
 //! in `analysis/heap.rs` and `lower/js/call.rs` now serve all release profiles directly.
-//! This module retains the two remaining whole-type standard-container optimizations:
+//! This module retains the whole-type standard-container optimizations:
 //!
 //! 1. **Native `Box<T, Global>` drop-glue elision (`Carrier::NativeBox`)**: when the program uses
 //!    the default allocator and no reachable code derives raw pointers or observes allocation
@@ -11,20 +13,22 @@
 //!    structural pointee glue if `T` needs drop and leaving deallocation to JS GC). Because
 //!    `Box<T>` keeps its exact baseline `{ buf, off }` shape, direct and indirect callers agree
 //!    without any private `$n1` version cloning.
-//! 2. **Order-unobserved `BTreeMap<K, V, Global>` -> JS `Map` (`Carrier::NativeMap`)**: when
-//!    every reachable use of a concrete `BTreeMap<K, V, Global>` `TypeId` only passes through the
-//!    10 supported order-free operations (`new`, `len`, `is_empty`, `clear`, `contains_key`, `get`,
-//!    `get_mut`, `insert`, `remove`, `drop`) plus plain moves/borrows/field containment, replace
-//!    all reachable `BTreeMap*` and `DropGlue` bodies for that type with JS `Map` bodies.
+//! 2. **Whole-type native JS `Map` / `Set` lowering (`Carrier::NativeMap`)**: when every reachable
+//!    use of a concrete `BTreeMap<K, V, Global>`, `std::collections::HashMap<K, V, RandomState>`,
+//!    `std::collections::HashSet<T, RandomState>`, or `mires_js::collections::HashMap<K, V>`
+//!    `TypeId` only passes through supported order-free operations plus plain moves/borrows/field
+//!    containment, replace all reachable collection methods and `DropGlue` bodies for that type
+//!    with native JS `Map` / `Set` bodies (storing direct non-`undefined` values unboxed whenever
+//!    `get_mut` is unreachable and `get` reference identity is unobserved).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rcgjs_object::item::AllocatorProvider;
 use rcgjs_object::jir::decline::Decline;
 use rcgjs_object::jir::interns::Interns;
-use rcgjs_object::jir::repr::{Carrier, Func, OpKind, Proj};
+use rcgjs_object::jir::repr::{Carrier, Func, Op, OpKind, Proj, RBlockId, RTerm, Root, ValueId};
 use rcgjs_object::jir::semantic::{
-    BodySemantic, CallSemantic, Callee, ConstTree, StandardOperation,
+    BodySemantic, CallSemantic, Callee, ConstTree, DropGlue, HostPayload, StandardOperation,
 };
 use rcgjs_object::jir::types::{
     AllocatorIdentity, NominalAbi, PinnedBoundary, RepresentationCandidate, TypeId, TypeKind,
@@ -34,6 +38,7 @@ use rcgjs_object::jsast;
 
 use crate::item::{JsName, LinkItem};
 use crate::link::lane::{ReprBlock, ReprDecision};
+use crate::lower::semantic_ops::map::{self, MapOp, MapRewriteOpts, NativeCollectionKind};
 use crate::lower::semantic_ops::{self, LowerCx, SemanticDecline};
 
 /// What one lane pass hands the whole-type native-container planner.
@@ -105,8 +110,15 @@ pub(crate) fn clone_link_item(mut source: LinkItem, name: &JsName) -> LinkItem {
     source
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SupportedMapItem {
+    kind: NativeCollectionKind,
+    map_ty: TypeId,
+    op: MapOp,
+}
+
 /// Whole-type planner entry point for `Box<T, Global>` drop elision and order-unobserved
-/// `BTreeMap<K, V, Global>` -> JS `Map`.
+/// `BTreeMap` / `StdHashMap` / `StdHashSet` / `HostHashMap` -> JS `Map` / `Set`.
 pub(crate) fn plan_and_commit(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
@@ -124,9 +136,9 @@ pub(crate) fn plan_and_commit(
     outcome.block.emits = cx.opts.is_optimized();
     outcome.block.families = 2;
 
-    // 1. Index every reachable supported `BTreeMap*` / `DropGlue(BTreeMap)` item.
-    let mut supported_map_items: BTreeMap<JsName, TypeId> = BTreeMap::new();
-    let mut all_seen_maps: BTreeSet<TypeId> = BTreeSet::new();
+    // 1. Index every reachable supported collection method / `DropGlue` item.
+    let mut supported_map_items: BTreeMap<JsName, SupportedMapItem> = BTreeMap::new();
+    let mut all_seen_maps: BTreeMap<TypeId, NativeCollectionKind> = BTreeMap::new();
     for name in live {
         let Some(item) = table.get(name) else {
             continue;
@@ -134,34 +146,69 @@ pub(crate) fn plan_and_commit(
         let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
             continue;
         };
-        if let Some(map_ty) =
-            btree_map_ty_of_semantic(&interns.types, body.semantic, &body.signature)
-        {
-            all_seen_maps.insert(map_ty);
-            supported_map_items.insert(name.clone(), map_ty);
+        if let Some(info) = classify_collection_item(item, interns, body) {
+            all_seen_maps.entry(info.map_ty).or_insert(info.kind);
+            supported_map_items.insert(name.clone(), info);
         }
     }
 
-    // 2. Fixpoint: compute the items reachable from program roots WITHOUT descending into the
-    //    bodies of still-candidate `BTreeMap*` / `DropGlue(BTreeMap)` items (whose internal
-    //    `alloc::collections::btree::*` helpers — `<BTreeMap as Drop>::drop`, `Entry`, node
-    //    pointers, etc. — become dead once those items are replaced with JS `Map` bodies).
-    //    If any candidate `BTreeMap` TypeId is disqualified by user code or fails `map.rs`
-    //    legality, demote it and re-run so its unreplaced bodies' callees are also audited.
-    let mut active_maps: BTreeSet<TypeId> = if default_allocator {
-        all_seen_maps.clone()
-    } else {
-        BTreeSet::new()
-    };
+    // 1b. Resolve required element drop glues (for `StdHashMap` / `HostHashMap` with custom `Drop`
+    //     values) and check default-allocator constraints before entering the reachability fixpoint.
+    let mut active_maps: BTreeSet<TypeId> = BTreeSet::new();
     let mut decline_reasons: BTreeMap<TypeId, String> = BTreeMap::new();
-    if !default_allocator {
-        for &map_ty in &all_seen_maps {
+    let mut collection_drop_glues: BTreeMap<TypeId, JsName> = BTreeMap::new();
+    for (&map_ty, &kind) in &all_seen_maps {
+        if !default_allocator && kind != NativeCollectionKind::HostHashMap {
             decline_reasons.insert(
                 map_ty,
                 "legality.custom-allocator non-default global allocator".to_owned(),
             );
+            continue;
+        }
+        let sample_interns = supported_map_items
+            .iter()
+            .find(|(_, info)| info.map_ty == map_ty)
+            .and_then(|(name, _)| table.get(name)?.jir.interns());
+        let Some(interns) = sample_interns else {
+            decline_reasons.insert(
+                map_ty,
+                "legality.missing-jir missing JIR interns".to_owned(),
+            );
+            continue;
+        };
+        match map::required_value_drop_ty(&interns.types, interns, kind, map_ty) {
+            Ok(None) => {
+                active_maps.insert(map_ty);
+            }
+            Ok(Some(raw_v_ty)) => {
+                let peeled_v_ty = interns.types.peeled(raw_v_ty);
+                let glue = cx
+                    .drop_glue
+                    .get(&raw_v_ty)
+                    .or_else(|| cx.drop_glue.get(&peeled_v_ty))
+                    .and_then(|g| live.get(g.as_str()).cloned());
+                if let Some(glue_name) = glue {
+                    collection_drop_glues.insert(map_ty, glue_name);
+                    active_maps.insert(map_ty);
+                } else {
+                    decline_reasons.insert(
+                        map_ty,
+                        decline_label(SemanticDecline::ElementDropRequired),
+                    );
+                }
+            }
+            Err(decline) => {
+                decline_reasons.insert(map_ty, decline_label(decline));
+            }
         }
     }
+
+    // 2. Fixpoint: compute the items reachable from program roots WITHOUT descending into the
+    //    bodies of still-candidate collection items (whose internal `btree::*` / `hash_map::*` /
+    //    `MapEntry` helpers become dead once replaced with JS `Map`/`Set` bodies), while still
+    //    enqueuing any resolved element `DropGlue(V)` that the replacement `clear`/`drop` calls.
+    //    If any candidate collection TypeId is disqualified by user code or fails `map.rs`
+    //    legality, demote it and re-run so its unreplaced bodies' callees are also audited.
     let (final_audit, final_map_items, validated_rewrites) = loop {
         let reachable = user_reachable_excluding_maps(
             table,
@@ -170,14 +217,15 @@ pub(crate) fn plan_and_commit(
             &cx.opts.roots,
             &supported_map_items,
             &active_maps,
+            &collection_drop_glues,
         );
         let audit =
             audit_reachable_items(table, funcs, &reachable, &supported_map_items, &active_maps);
 
         let mut map_items: BTreeMap<TypeId, Vec<JsName>> = BTreeMap::new();
         for name in &reachable {
-            if let Some(&map_ty) = supported_map_items.get(name) {
-                map_items.entry(map_ty).or_default().push(name.clone());
+            if let Some(info) = supported_map_items.get(name) {
+                map_items.entry(info.map_ty).or_default().push(name.clone());
             }
         }
 
@@ -185,11 +233,12 @@ pub(crate) fn plan_and_commit(
         let mut next_rewrites: BTreeMap<TypeId, Vec<(JsName, NativeBody)>> = BTreeMap::new();
         let candidates: Vec<TypeId> = active_maps.iter().copied().collect();
         for map_ty in candidates {
+            let kind = all_seen_maps[&map_ty];
             if audit.disqualified_maps.contains(&map_ty) {
                 active_maps.remove(&map_ty);
                 decline_reasons.insert(
                     map_ty,
-                    "legality.order-or-escape BTreeMap observed by unsupported operation or escape"
+                    "legality.order-or-escape collection observed by unsupported operation or escape"
                         .to_owned(),
                 );
                 demoted = true;
@@ -200,7 +249,16 @@ pub(crate) fn plan_and_commit(
                 demoted = true;
                 continue;
             };
-            match validate_btree_map_items(table, map_ty, items_for_map, cx) {
+            match validate_collection_items(
+                table,
+                kind,
+                map_ty,
+                items_for_map,
+                &supported_map_items,
+                &audit,
+                collection_drop_glues.get(&map_ty),
+                cx,
+            ) {
                 Ok(rewrites) => {
                     next_rewrites.insert(map_ty, rewrites);
                 }
@@ -227,8 +285,8 @@ pub(crate) fn plan_and_commit(
         &mut outcome,
     );
 
-    // 4. Commit surviving `BTreeMap<K, V, Global>` -> JS `Map` plans and record decisions.
-    commit_btree_maps(
+    // 4. Commit surviving collection -> JS `Map` / `Set` plans and record decisions.
+    commit_collections(
         &all_seen_maps,
         &final_map_items,
         &supported_map_items,
@@ -246,25 +304,30 @@ pub(crate) fn plan_and_commit(
 struct TypeAudit {
     /// `Box<T>` TypeIds observed through raw pointers, unsafe `Box` provenance, or host boundaries.
     disqualified_boxes: BTreeSet<TypeId>,
-    /// `BTreeMap<K, V>` TypeIds touched by any unsupported op, raw view, cast, const, deref store,
+    /// Collection TypeIds touched by any unsupported op, raw view, cast, const, unsafe store,
     /// host boundary, export signature, or unlowered/declined item.
     disqualified_maps: BTreeSet<TypeId>,
+    /// Map TypeIds whose `get_mut` operation is reachable (must keep `[v]` boxed slots for direct `V`).
+    maps_with_get_mut: BTreeSet<TypeId>,
+    /// Map TypeIds whose `get` result (`Option<&V>`) may have its reference identity observed
+    /// (must keep `[v]` boxed slots for direct `V`).
+    maps_with_get_identity: BTreeSet<TypeId>,
 }
 
-fn is_supported_btree_map_op(op: StandardOperation) -> bool {
-    matches!(
-        op,
-        StandardOperation::BTreeMapNew
-            | StandardOperation::BTreeMapLen
-            | StandardOperation::BTreeMapIsEmpty
-            | StandardOperation::BTreeMapClear
-            | StandardOperation::BTreeMapContainsKey
-            | StandardOperation::BTreeMapGet
-            | StandardOperation::BTreeMapGetMut
-            | StandardOperation::BTreeMapInsert
-            | StandardOperation::BTreeMapRemove
-            | StandardOperation::BTreeMapDrop
-    )
+fn btree_map_op_of(op: StandardOperation) -> Option<MapOp> {
+    match op {
+        StandardOperation::BTreeMapNew => Some(MapOp::New),
+        StandardOperation::BTreeMapLen => Some(MapOp::Len),
+        StandardOperation::BTreeMapIsEmpty => Some(MapOp::IsEmpty),
+        StandardOperation::BTreeMapClear => Some(MapOp::Clear),
+        StandardOperation::BTreeMapContainsKey => Some(MapOp::ContainsKey),
+        StandardOperation::BTreeMapGet => Some(MapOp::Get),
+        StandardOperation::BTreeMapGetMut => Some(MapOp::GetMut),
+        StandardOperation::BTreeMapInsert => Some(MapOp::Insert),
+        StandardOperation::BTreeMapRemove => Some(MapOp::Remove),
+        StandardOperation::BTreeMapDrop => Some(MapOp::Drop),
+        _ => None,
+    }
 }
 
 fn candidate_of(table: &TypeTable, ty: TypeId) -> Option<(RepresentationCandidate, TypeId)> {
@@ -309,6 +372,34 @@ fn collect_contained_candidates(
     );
 }
 
+fn collect_contained_collections(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+    table.visit_types(
+        ty,
+        rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
+        &mut |current| {
+            if let Some((_, id)) = map::collection_kind_of(table, current) {
+                out.insert(id);
+            }
+        },
+    );
+}
+
+fn collect_contained_std_hash(table: &TypeTable, ty: TypeId, out: &mut BTreeSet<TypeId>) {
+    table.visit_types(
+        ty,
+        rcgjs_object::jir::types::TypeWalk::WithAdtArgs,
+        &mut |current| {
+            if let Some((
+                NativeCollectionKind::StdHashMap | NativeCollectionKind::StdHashSet,
+                id,
+            )) = map::collection_kind_of(table, current)
+            {
+                out.insert(id);
+            }
+        },
+    );
+}
+
 fn is_box_raw_provenance_item(item: &LinkItem, interns: &Interns) -> bool {
     let (crate_name, path) = semantic_ops::item_origin_info(item, interns);
     if crate_name != "alloc" && !path.starts_with("alloc::") {
@@ -336,31 +427,137 @@ fn is_box_constructor_or_drop(item: &LinkItem, interns: &Interns) -> bool {
             || path.contains("boxed::Box::pin"))
 }
 
-fn btree_map_ty_of_semantic(
-    table: &TypeTable,
-    semantic: BodySemantic,
-    sig: &rcgjs_object::jir::semantic::Signature,
-) -> Option<TypeId> {
-    let raw = match semantic {
-        BodySemantic::DropGlue(dropped) => dropped,
-        BodySemantic::Standard(StandardOperation::BTreeMapNew) => sig.result,
-        BodySemantic::Standard(op) if is_supported_btree_map_op(op) => *sig.arguments.first()?,
+fn classify_collection_item(
+    item: &LinkItem,
+    interns: &Interns,
+    body: &rcgjs_object::jir::semantic::Body,
+) -> Option<SupportedMapItem> {
+    let table = &interns.types;
+    let sig = &body.signature;
+    match body.semantic {
+        BodySemantic::DropGlue(dropped) => {
+            let (kind, map_ty) = map::collection_kind_of(table, dropped)?;
+            return Some(SupportedMapItem {
+                kind,
+                map_ty,
+                op: MapOp::Drop,
+            });
+        }
+        BodySemantic::Standard(std_op) => {
+            let op = btree_map_op_of(std_op)?;
+            let raw = if op == MapOp::New {
+                sig.result
+            } else {
+                *sig.arguments.first()?
+            };
+            let (kind, map_ty) = map::deref_collection_kind(table, raw)?;
+            return (kind == NativeCollectionKind::BTreeMap).then_some(SupportedMapItem {
+                kind,
+                map_ty,
+                op,
+            });
+        }
+        BodySemantic::Ordinary => {}
+        _ => return None,
+    }
+
+    let (_, path) = semantic_ops::item_origin_info(item, interns);
+    if path.is_empty()
+        || path.contains("::Entry")
+        || path.contains("::OccupiedEntry")
+        || path.contains("::VacantEntry")
+        || path.contains("::Iter")
+        || path.contains("::IntoIter")
+        || path.contains("::Keys")
+        || path.contains("::Values")
+        || path.contains("::Drain")
+        || path.contains("::RawEntry")
+    {
+        return None;
+    }
+    let method = path.rsplit("::").next()?;
+    let args = &sig.arguments;
+    let (op, raw_ty) = match method {
+        "new" if args.is_empty() => (MapOp::New, sig.result),
+        "default" if args.is_empty() && path.contains("Default>::default") => {
+            (MapOp::New, sig.result)
+        }
+        "with_capacity" if args.len() == 1 => (MapOp::WithCapacity, sig.result),
+        "len" if args.len() == 1 => (MapOp::Len, args[0]),
+        "is_empty" if args.len() == 1 => (MapOp::IsEmpty, args[0]),
+        "clear" if args.len() == 1 => (MapOp::Clear, args[0]),
+        "contains_key" if args.len() == 2 => (MapOp::ContainsKey, args[0]),
+        "contains" if args.len() == 2 => (MapOp::ContainsKey, args[0]),
+        "get" if args.len() == 2 => (MapOp::Get, args[0]),
+        "get_mut" if args.len() == 2 => (MapOp::GetMut, args[0]),
+        "insert" if args.len() == 2 || args.len() == 3 => (MapOp::Insert, args[0]),
+        "remove" if args.len() == 2 => (MapOp::Remove, args[0]),
+        "reserve" if args.len() == 2 => (MapOp::Reserve, args[0]),
+        "shrink_to_fit" if args.len() == 1 => (MapOp::ShrinkToFit, args[0]),
+        "shrink_to" if args.len() == 2 => (MapOp::ShrinkTo, args[0]),
+        "drop" if args.len() == 1 && path.contains("Drop>::drop") => (MapOp::Drop, args[0]),
         _ => return None,
     };
-    let (cand, id) = deref_candidate(table, raw)?;
-    (cand == RepresentationCandidate::BTreeMap).then_some(id)
+
+    let (kind, map_ty) = map::deref_collection_kind(table, raw_ty)?;
+    if kind == NativeCollectionKind::BTreeMap {
+        return None;
+    }
+    // Verify the method belongs to the exact same crate that defines the collection ADT.
+    let TypeKind::Adt { def, .. } = &table.get(map_ty)?.kind else {
+        return None;
+    };
+    if def.crate_id != body.item.definition.crate_id {
+        return None;
+    }
+
+    let valid_for_kind = match kind {
+        NativeCollectionKind::StdHashMap => {
+            path.contains("HashMap")
+                && match op {
+                    MapOp::ContainsKey => method == "contains_key",
+                    MapOp::Insert => args.len() == 3,
+                    _ => true,
+                }
+        }
+        NativeCollectionKind::StdHashSet => {
+            path.contains("HashSet")
+                && !matches!(op, MapOp::Get | MapOp::GetMut)
+                && match op {
+                    MapOp::ContainsKey => method == "contains",
+                    MapOp::Insert => args.len() == 2,
+                    _ => true,
+                }
+        }
+        NativeCollectionKind::HostHashMap => {
+            path.contains("HashMap")
+                && !matches!(
+                    op,
+                    MapOp::WithCapacity | MapOp::Reserve | MapOp::ShrinkToFit | MapOp::ShrinkTo
+                )
+                && match op {
+                    MapOp::ContainsKey => method == "contains_key",
+                    MapOp::Insert => args.len() == 3,
+                    _ => true,
+                }
+        }
+        NativeCollectionKind::BTreeMap => false,
+    };
+    valid_for_kind.then_some(SupportedMapItem { kind, map_ty, op })
 }
 
 /// BFS from program roots within `live`, treating every `supported_map_items` entry whose
-/// `BTreeMap` `TypeId` is still in `active_maps` as an opaque terminal (since replacing its body
-/// with a JS `Map` operation drops its internal `alloc::collections::btree::*` callees).
+/// collection `TypeId` is still in `active_maps` as an opaque terminal (since replacing its body
+/// with a JS `Map` / `Set` operation drops its internal Rust implementation callees), while still
+/// traversing any resolved element `DropGlue(V)` that replaced `clear`/`drop` bodies call.
 fn user_reachable_excluding_maps(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     live: &BTreeSet<JsName>,
     extra_roots: &[String],
-    supported_map_items: &BTreeMap<JsName, TypeId>,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
+    collection_drop_glues: &BTreeMap<TypeId, JsName>,
 ) -> BTreeSet<JsName> {
     let mut queue: VecDeque<JsName> = live
         .iter()
@@ -378,7 +575,7 @@ fn user_reachable_excluding_maps(
                 .filter(|name| {
                     !supported_map_items
                         .get(*name)
-                        .is_some_and(|ty| active_maps.contains(ty))
+                        .is_some_and(|info| active_maps.contains(&info.map_ty))
                 })
                 .cloned(),
         );
@@ -389,12 +586,17 @@ fn user_reachable_excluding_maps(
 
     let mut seen: BTreeSet<JsName> = queue.iter().cloned().collect();
     while let Some(name) = queue.pop_front() {
-        // Replaced `BTreeMap*` / `DropGlue(BTreeMap)` bodies do not execute their Rust internals.
-        if supported_map_items
-            .get(&name)
-            .is_some_and(|ty| active_maps.contains(ty))
-        {
-            continue;
+        // Replaced collection bodies do not execute their Rust internals, but `clear`/`drop` still
+        // invoke any resolved custom element `DropGlue(V)`.
+        if let Some(info) = supported_map_items.get(&name) {
+            if active_maps.contains(&info.map_ty) {
+                if let Some(glue) = collection_drop_glues.get(&info.map_ty) {
+                    if live.contains(glue) && seen.insert(glue.clone()) {
+                        queue.push_back(glue.clone());
+                    }
+                }
+                continue;
+            }
         }
         let Some(item) = table.get(&name) else {
             continue;
@@ -414,7 +616,7 @@ fn user_reachable_excluding_maps(
                             ..
                         }
                         | OpKind::Drop {
-                            glue: rcgjs_object::jir::semantic::DropGlue::Direct { link_name, .. },
+                            glue: DropGlue::Direct { link_name, .. },
                             ..
                         } => interns.str(*link_name),
                         _ => None,
@@ -437,7 +639,7 @@ fn audit_reachable_items(
     table: &BTreeMap<JsName, LinkItem>,
     funcs: &BTreeMap<JsName, Result<Func, Decline>>,
     reachable: &BTreeSet<JsName>,
-    supported_map_items: &BTreeMap<JsName, TypeId>,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
 ) -> TypeAudit {
     let mut audit = TypeAudit::default();
@@ -451,7 +653,7 @@ fn audit_reachable_items(
         };
         let types = &interns.types;
 
-        // Exported / root functions cannot change their ABI for `BTreeMap` or escape `Box` to host.
+        // Exported / root functions cannot change their ABI for native collections or escape `Box`.
         if item.linkage.exported || item.linkage.root {
             if let Some(body) = &item.jir.body {
                 for &ty in body
@@ -460,12 +662,7 @@ fn audit_reachable_items(
                     .iter()
                     .chain(std::iter::once(&body.signature.result))
                 {
-                    collect_contained_candidates(
-                        types,
-                        ty,
-                        RepresentationCandidate::BTreeMap,
-                        &mut audit.disqualified_maps,
-                    );
+                    collect_contained_collections(types, ty, &mut audit.disqualified_maps);
                 }
             }
         }
@@ -489,15 +686,17 @@ fn audit_reachable_items(
             }
         }
 
-        // Active `BTreeMap*` and `DropGlue(BTreeMap)` bodies will be replaced wholesale.
-        if supported_map_items
-            .get(name)
-            .is_some_and(|ty| active_maps.contains(ty))
-        {
-            continue;
+        // Active collection bodies will be replaced wholesale.
+        if let Some(info) = supported_map_items.get(name) {
+            if active_maps.contains(&info.map_ty) {
+                if info.op == MapOp::GetMut {
+                    audit.maps_with_get_mut.insert(info.map_ty);
+                }
+                continue;
+            }
         }
 
-        // Unlowered/declined functions, statics, and vtables disqualify any `BTreeMap` they touch.
+        // Unlowered/declined functions, statics, and vtables disqualify any collection they touch.
         let func = match funcs.get(name) {
             Some(Ok(func)) => func,
             _ => {
@@ -509,12 +708,7 @@ fn audit_reachable_items(
                         .chain(std::iter::once(&body.signature.result))
                         .chain(body.function_locals().iter().map(|l| &l.ty))
                     {
-                        collect_contained_candidates(
-                            types,
-                            ty,
-                            RepresentationCandidate::BTreeMap,
-                            &mut audit.disqualified_maps,
-                        );
+                        collect_contained_collections(types, ty, &mut audit.disqualified_maps);
                     }
                 }
                 continue;
@@ -522,37 +716,345 @@ fn audit_reachable_items(
         };
 
         let box_internal = is_box_constructor_or_drop(item, interns);
-        audit_func(func, types, interns, box_internal, &mut audit);
+        audit_func(
+            func,
+            types,
+            interns,
+            box_internal,
+            supported_map_items,
+            active_maps,
+            &mut audit,
+        );
     }
 
     audit
 }
 
+fn rcgjs_map_marker<'a>(op: &Op, interns: &'a Interns) -> Option<&'a str> {
+    let OpKind::Call { callee, host, .. } = &op.kind else {
+        return None;
+    };
+    match host {
+        Some(HostPayload::Map { marker }) => interns.str(*marker),
+        None => match callee {
+            Callee::Direct { link_name, .. } => {
+                interns.str(*link_name)?.strip_prefix("rcgjs.map.")
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// True when `bb` can reach itself along CFG edges (lies inside a cycle/loop).
+fn block_in_cycle(func: &Func, start: RBlockId) -> bool {
+    let mut visited = vec![false; func.blocks.len()];
+    let mut stack = Vec::new();
+    for succ in func.blocks[start].term.successors() {
+        if succ == start {
+            return true;
+        }
+        if let Some(slot) = visited.get_mut(succ.0 as usize) {
+            if !*slot {
+                *slot = true;
+                stack.push(succ);
+            }
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        for succ in func.blocks[cur].term.successors() {
+            if succ == start {
+                return true;
+            }
+            if let Some(slot) = visited.get_mut(succ.0 as usize) {
+                if !*slot {
+                    *slot = true;
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Per-value use index built lazily only when a function needs fine-grained escape auditing
+/// (either a `MapOp::Get` call or an inlined `HostHashMap` field read).
+struct FuncUses<'a> {
+    op_uses: Vec<Vec<&'a Op>>,
+    term_uses: Vec<Vec<RBlockId>>,
+}
+
+impl<'a> FuncUses<'a> {
+    fn build(func: &'a Func) -> Self {
+        let n = func.values.len();
+        let mut op_uses: Vec<Vec<&'a Op>> = vec![Vec::new(); n];
+        let mut term_uses: Vec<Vec<RBlockId>> = vec![Vec::new(); n];
+        for (bi, block) in func.blocks.iter().enumerate() {
+            let b_id = RBlockId(bi as u32);
+            for op in block.all_ops() {
+                for u in op.kind.uses() {
+                    if let Some(slot) = op_uses.get_mut(u.0 as usize) {
+                        slot.push(op);
+                    }
+                }
+            }
+            for u in block.term.uses() {
+                if let Some(slot) = term_uses.get_mut(u.0 as usize) {
+                    slot.push(b_id);
+                }
+            }
+        }
+        Self { op_uses, term_uses }
+    }
+}
+
+/// True when `raw_val` (the `RawMap` extracted from a `HostHashMap`) ONLY flows into
+/// `rcgjs.map.len` or `rcgjs.map.has` (which are representation-identical on unboxed JS `Map`).
+fn raw_map_field_only_feeds_len_or_has(
+    func: &Func,
+    interns: &Interns,
+    uses: &FuncUses<'_>,
+    root_val: ValueId,
+) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![root_val];
+    visited.insert(root_val);
+    while let Some(v) = stack.pop() {
+        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
+            let term = &func.blocks[b_id].term;
+            match term {
+                RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                    if let RTerm::Switch { scrut, .. } = *term {
+                        if scrut == v {
+                            return false;
+                        }
+                    }
+                    for (target, args) in term.edges() {
+                        for (idx, &arg) in args.iter().enumerate() {
+                            if arg == v {
+                                let Some(&param) = func.blocks[target].params.get(idx) else {
+                                    return false;
+                                };
+                                if visited.insert(param) {
+                                    stack.push(param);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        for &op in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
+            match &op.kind {
+                OpKind::Copy(src) | OpKind::Move(src) if *src == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert(res) {
+                        stack.push(res);
+                    }
+                }
+                OpKind::Drop {
+                    root: Root::Value(r),
+                    glue: DropGlue::None,
+                    ..
+                } if *r == v => {}
+                OpKind::Call { args, .. } => {
+                    if !matches!(rcgjs_map_marker(op, interns), Some("len" | "has"))
+                        || args.first() != Some(&v)
+                        || args.iter().skip(1).any(|&a| a == v)
+                    {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum GetRefAuditKind {
+    /// `Option<&V>` returned by `map.get(&k)`.
+    Option,
+    /// `&&V` obtained by borrowing the payload field of `Option<&V>`.
+    Double,
+    /// `&V` extracted from `Option<&V>`.
+    Direct,
+}
+
+/// True when `opt_ref` (an `Option<&V>` returned by `map.get(&k)`) is only ever inspected for
+/// discriminant and dereferenced to read `V` by value — never escaping to a call, return, cast,
+/// pointer comparison, raw pointer, or aggregate where `&V` address identity could be observed.
+fn get_result_is_identity_free(func: &Func, uses: &FuncUses<'_>, opt_ref: ValueId) -> bool {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![(opt_ref, GetRefAuditKind::Option)];
+    visited.insert((opt_ref, GetRefAuditKind::Option));
+
+    while let Some((v, kind)) = stack.pop() {
+        for &b_id in uses.term_uses.get(v.0 as usize).into_iter().flatten() {
+            let term = &func.blocks[b_id].term;
+            match term {
+                RTerm::Goto(_, _) | RTerm::Switch { .. } | RTerm::Invoke { .. } => {
+                    if let RTerm::Switch { scrut, .. } = *term {
+                        if scrut == v {
+                            return false;
+                        }
+                    }
+                    for (target, args) in term.edges() {
+                        for (idx, &arg) in args.iter().enumerate() {
+                            if arg == v {
+                                let Some(&param) = func.blocks[target].params.get(idx) else {
+                                    return false;
+                                };
+                                if visited.insert((param, kind)) {
+                                    stack.push((param, kind));
+                                }
+                            }
+                        }
+                    }
+                }
+                RTerm::Return(_) | RTerm::Throw(_) | RTerm::Unreachable => return false,
+            }
+        }
+
+        for &op in uses.op_uses.get(v.0 as usize).into_iter().flatten() {
+            match (kind, &op.kind) {
+                (
+                    _,
+                    OpKind::Drop {
+                        root: Root::Value(r),
+                        glue: DropGlue::None,
+                        ..
+                    },
+                ) if *r == v => {}
+                (_, OpKind::Copy(src) | OpKind::Move(src)) if *src == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, kind)) {
+                        stack.push((res, kind));
+                    }
+                }
+                (GetRefAuditKind::Option, OpKind::Discriminant(src)) if *src == v => {}
+                (GetRefAuditKind::Option, OpKind::Field { base, .. }) if *base == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, GetRefAuditKind::Direct)) {
+                        stack.push((res, GetRefAuditKind::Direct));
+                    }
+                }
+                (
+                    GetRefAuditKind::Option,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    },
+                ) if *r == v => {
+                    let next_kind = match path.as_slice() {
+                        [Proj::Field { .. }]
+                        | [Proj::Downcast { .. }, Proj::Field { .. }] => {
+                            GetRefAuditKind::Double
+                        }
+                        [Proj::Field { .. }, Proj::Deref]
+                        | [Proj::Downcast { .. }, Proj::Field { .. }, Proj::Deref] => {
+                            GetRefAuditKind::Direct
+                        }
+                        _ => return false,
+                    };
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, next_kind)) {
+                        stack.push((res, next_kind));
+                    }
+                }
+                (GetRefAuditKind::Double, OpKind::Deref(src)) if *src == v => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, GetRefAuditKind::Direct)) {
+                        stack.push((res, GetRefAuditKind::Direct));
+                    }
+                }
+                (GetRefAuditKind::Direct, OpKind::Deref(src)) if *src == v => {
+                    // Reads the scalar `V` value; reference identity is not observed.
+                }
+                (
+                    GetRefAuditKind::Direct,
+                    OpKind::BorrowView {
+                        root: Root::Value(r),
+                        path,
+                        mutable: false,
+                    },
+                ) if *r == v && path.as_slice() == [Proj::Deref] => {
+                    let Some(res) = op.result else {
+                        return false;
+                    };
+                    if visited.insert((res, GetRefAuditKind::Direct)) {
+                        stack.push((res, GetRefAuditKind::Direct));
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "single whole-function audit pass checking every op/terminator use of candidate collections"
+)]
 fn audit_func(
     func: &Func,
     types: &TypeTable,
     interns: &Interns,
     box_internal: bool,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+    active_maps: &BTreeSet<TypeId>,
     audit: &mut TypeAudit,
 ) {
-    let val_ty = |v: rcgjs_object::jir::repr::ValueId| func.values.get(v).map(|d| d.ty);
+    let val_ty = |v: ValueId| func.values.get(v).map(|d| d.ty);
     let mut def_map: Vec<Option<&OpKind>> = vec![None; func.values.len()];
-    for block in &func.blocks {
+    let mut cell_store_counts: Vec<(u32, Option<RBlockId>)> = vec![(0, None); func.cells.len()];
+    for (bi, block) in func.blocks.iter().enumerate() {
+        let b_id = RBlockId(bi as u32);
         for op in block.all_ops() {
             if let Some(res) = op.result {
                 if let Some(slot) = def_map.get_mut(res.0 as usize) {
                     *slot = Some(&op.kind);
                 }
             }
+            if let OpKind::CellStore { cell, .. } = &op.kind {
+                if let Some((count, first_bb)) = cell_store_counts.get_mut(cell.0 as usize) {
+                    *count += 1;
+                    if first_bb.is_none() {
+                        *first_bb = Some(b_id);
+                    }
+                }
+            }
         }
     }
+
+    // Disqualify any `StdHashMap` / `StdHashSet` stored into a `Cell` that may be overwritten
+    // (multiple `CellStore`s or a single `CellStore` inside a CFG cycle), since `emit.rs` uses
+    // `overwrite_indirect` on identity-preserving cells without a `StdHashMap`/`StdHashSet` guard.
+    for (ci, cell_def) in func.cells.iter().enumerate() {
+        let (count, first_bb) = cell_store_counts[ci];
+        let unsafe_cell = count > 1 || (count == 1 && first_bb.is_some_and(|b| block_in_cycle(func, b)));
+        if unsafe_cell {
+            collect_contained_std_hash(types, cell_def.ty, &mut audit.disqualified_maps);
+        }
+    }
+
+    let mut lazy_uses: Option<FuncUses<'_>> = None;
     let disqualify_all_maps = |ty: TypeId, audit: &mut TypeAudit| {
-        collect_contained_candidates(
-            types,
-            ty,
-            RepresentationCandidate::BTreeMap,
-            &mut audit.disqualified_maps,
-        );
+        collect_contained_collections(types, ty, &mut audit.disqualified_maps);
     };
     let disqualify_all_boxes = |ty: TypeId, audit: &mut TypeAudit| {
         collect_contained_candidates(
@@ -571,26 +1073,77 @@ fn audit_func(
                     if let Some(ty) = res_ty {
                         disqualify_all_maps(ty, audit);
                     }
-                    // Static globals inside constants might also hold a BTreeMap.
                     if matches!(tree, ConstTree::Global { .. }) {
                         if let Some(ty) = res_ty {
                             disqualify_all_maps(ty, audit);
                         }
                     }
                 }
-                OpKind::Aggregate { ty, .. } => {
-                    // Directly constructing a `BTreeMap` struct literal (not enclosing it).
-                    if let Some((RepresentationCandidate::BTreeMap, map_ty)) =
-                        candidate_of(types, *ty)
-                    {
-                        audit.disqualified_maps.insert(map_ty);
+                OpKind::Copy(src) | OpKind::Deref(src) => {
+                    // `value::clone_expr_with` only guards `RepresentationCandidate::BTreeMap`,
+                    // not `StdHashMap` / `StdHashSet`. Fail closed on any copy/deref containing them.
+                    if let Some(ty) = val_ty(*src) {
+                        collect_contained_std_hash(types, ty, &mut audit.disqualified_maps);
+                    }
+                    if let Some(ty) = res_ty {
+                        collect_contained_std_hash(types, ty, &mut audit.disqualified_maps);
                     }
                 }
-                OpKind::Field { base, .. } | OpKind::SetField { base, .. } => {
+                OpKind::Repeat { v, .. } => {
+                    if let Some(ty) = val_ty(*v) {
+                        collect_contained_std_hash(types, ty, &mut audit.disqualified_maps);
+                    }
+                    if let Some(ty) = res_ty {
+                        collect_contained_std_hash(types, ty, &mut audit.disqualified_maps);
+                    }
+                }
+                OpKind::Aggregate { ty, fields, .. } => {
+                    if let Some((kind, map_ty)) = map::collection_kind_of(types, *ty) {
+                        let safe_inlined_host_new = kind == NativeCollectionKind::HostHashMap
+                            && fields.iter().all(|&f| {
+                                let f_ty = val_ty(f);
+                                if f_ty.is_some_and(|t| types.is_zst(t)) {
+                                    return true;
+                                }
+                                let Some(OpKind::Call { callee, host, .. }) =
+                                    def_map.get(f.0 as usize).copied().flatten()
+                                else {
+                                    return false;
+                                };
+                                match host {
+                                    Some(HostPayload::Map { marker }) => {
+                                        interns.str(*marker) == Some("new")
+                                    }
+                                    None => matches!(
+                                        callee,
+                                        Callee::Direct { link_name, .. }
+                                            if interns.str(*link_name) == Some("rcgjs.map.new")
+                                    ),
+                                    _ => false,
+                                }
+                            });
+                        if !safe_inlined_host_new {
+                            audit.disqualified_maps.insert(map_ty);
+                        }
+                    }
+                }
+                OpKind::Field { base, .. } => {
                     if let Some(ty) = val_ty(*base) {
-                        if let Some((RepresentationCandidate::BTreeMap, map_ty)) =
-                            deref_candidate(types, ty)
-                        {
+                        if let Some((kind, map_ty)) = map::deref_collection_kind(types, ty) {
+                            let safe_host_raw_read = kind == NativeCollectionKind::HostHashMap
+                                && op.result.is_some_and(|res| {
+                                    let uses = lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                                    raw_map_field_only_feeds_len_or_has(func, interns, uses, res)
+                                });
+                            if !safe_host_raw_read {
+                                audit.disqualified_maps.insert(map_ty);
+                            }
+                        }
+                    }
+                }
+                OpKind::SetField { base, .. } => {
+                    if let Some(ty) = val_ty(*base) {
+                        if let Some((_, map_ty)) = map::deref_collection_kind(types, ty) {
                             audit.disqualified_maps.insert(map_ty);
                         }
                     }
@@ -601,10 +1154,11 @@ fn audit_func(
                     }
                 }
                 OpKind::StoreThrough { ptr, v } => {
-                    // Writing through `&mut BTreeMap` (`*m = other_map`) invokes `__rt.overwrite`
-                    // which cannot copy JS `Map` entries. Storing into a struct field or array
-                    // slot (`s.map = m`, `arr[i] = m`) is safe because it assigns the property/index.
+                    // `ptr::try_inline_overwrite` / `__rt.overwrite` cannot overwrite a JS `Map`
+                    // or `Set` directly. For `StdHashMap` / `StdHashSet`, fail closed on any
+                    // `StoreThrough` containing them; for `BTreeMap`, keep the member-store path.
                     if let Some(v_ty) = val_ty(*v) {
+                        collect_contained_std_hash(types, v_ty, &mut audit.disqualified_maps);
                         if let Some((RepresentationCandidate::BTreeMap, map_ty)) =
                             candidate_of(types, v_ty)
                         {
@@ -706,24 +1260,43 @@ fn audit_func(
                     }
                     match callee {
                         Callee::Direct { link_name, .. } => {
-                            let supported = matches!(
-                                semantic,
-                                CallSemantic::Standard(op) if is_supported_btree_map_op(*op)
-                            );
-                            if !supported {
-                                // An ordinary function call is audited when we visit its own body;
-                                // only unknown/runtime/alloc internal BTreeMap methods (which are
-                                // also audited via their bodies) could touch internals. Still, if
-                                // the link name is unresolvable, conservatively disqualify.
-                                if interns.str(*link_name).is_none() {
-                                    for &arg in args {
-                                        if let Some(ty) = val_ty(arg) {
-                                            disqualify_all_maps(ty, audit);
+                            let target_info = interns
+                                .str(*link_name)
+                                .and_then(|s| supported_map_items.get(s))
+                                .copied();
+                            let call_op = target_info.map(|i| (i.map_ty, i.op)).or_else(|| {
+                                let CallSemantic::Standard(std_op) = semantic else {
+                                    return None;
+                                };
+                                let op = btree_map_op_of(*std_op)?;
+                                let raw = if op == MapOp::New {
+                                    res_ty?
+                                } else {
+                                    val_ty(*args.first()?)?
+                                };
+                                let (_, map_ty) = map::deref_collection_kind(types, raw)?;
+                                Some((map_ty, op))
+                            });
+                            if let Some((map_ty, op_kind)) = call_op {
+                                if op_kind == MapOp::GetMut {
+                                    audit.maps_with_get_mut.insert(map_ty);
+                                } else if op_kind == MapOp::Get && active_maps.contains(&map_ty) {
+                                    if let Some(res) = op.result {
+                                        let uses =
+                                            lazy_uses.get_or_insert_with(|| FuncUses::build(func));
+                                        if !get_result_is_identity_free(func, uses, res) {
+                                            audit.maps_with_get_identity.insert(map_ty);
                                         }
                                     }
-                                    if let Some(ty) = res_ty {
+                                }
+                            } else if interns.str(*link_name).is_none() {
+                                for &arg in args {
+                                    if let Some(ty) = val_ty(arg) {
                                         disqualify_all_maps(ty, audit);
                                     }
+                                }
+                                if let Some(ty) = res_ty {
+                                    disqualify_all_maps(ty, audit);
                                 }
                             }
                         }
@@ -750,7 +1323,7 @@ fn audit_func(
     }
 }
 
-/// Checks if a projection path steps `Proj::Field` directly into a `BTreeMap` struct.
+/// Checks if a projection path steps `Proj::Field` directly into a native collection struct.
 fn check_path_field_into_map(
     types: &TypeTable,
     mut ty: TypeId,
@@ -758,6 +1331,12 @@ fn check_path_field_into_map(
     disqualified: &mut BTreeSet<TypeId>,
 ) {
     for step in path {
+        if let Some((_, map_ty)) = map::collection_kind_of(types, ty) {
+            if matches!(step, Proj::Field { .. }) {
+                disqualified.insert(map_ty);
+                return;
+            }
+        }
         ty = types.peeled(ty);
         let Some(desc) = types.get(ty) else {
             return;
@@ -778,8 +1357,8 @@ fn check_path_field_into_map(
                 _ => return,
             },
             Proj::Field { ty: field_ty, .. } => {
-                if desc.meta.candidate == RepresentationCandidate::BTreeMap {
-                    disqualified.insert(ty);
+                if let Some((_, map_ty)) = map::collection_kind_of(types, ty) {
+                    disqualified.insert(map_ty);
                     return;
                 }
                 ty = *field_ty;
@@ -956,24 +1535,59 @@ fn plan_box_drops(
     }
 }
 
-fn validate_btree_map_items(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "collection validation reads linker tables, audit flags, drop glue, and repr context"
+)]
+fn validate_collection_items(
     table: &BTreeMap<JsName, LinkItem>,
+    kind: NativeCollectionKind,
     map_ty: TypeId,
     items_for_map: &[JsName],
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
+    audit: &TypeAudit,
+    element_glue: Option<&JsName>,
     cx: &ReprCx<'_>,
 ) -> Result<Vec<(JsName, NativeBody)>, String> {
+    let has_get_mut = audit.maps_with_get_mut.contains(&map_ty)
+        || items_for_map.iter().any(|name| {
+            supported_map_items
+                .get(name)
+                .is_some_and(|info| info.op == MapOp::GetMut)
+        });
+    let get_identity = audit.maps_with_get_identity.contains(&map_ty);
+    let sample_interns = items_for_map
+        .first()
+        .and_then(|name| table.get(name)?.jir.interns());
+    let unboxed_values = !has_get_mut
+        && !get_identity
+        && sample_interns.is_some_and(|interns| {
+            map::collection_value_ty(&interns.types, kind, map_ty).is_some_and(|raw_v_ty| {
+                let peeled = interns.types.peeled(raw_v_ty);
+                interns
+                    .types
+                    .get(peeled)
+                    .is_some_and(|d| !d.js.is_indirect)
+                    && map::value_is_provably_non_undefined(&interns.types, raw_v_ty, cx.heap.fat_str)
+            })
+        });
+    let opts = MapRewriteOpts { unboxed_values };
+
     let mut rewrites: Vec<(JsName, NativeBody)> = Vec::with_capacity(items_for_map.len());
     for name in items_for_map {
         let Some(item) = table.get(name) else {
-            return Err("legality.missing-item missing BTreeMap item".to_owned());
+            return Err("legality.missing-item missing collection item".to_owned());
         };
         let (Some(body), Some(interns)) = (&item.jir.body, item.jir.interns()) else {
             return Err("legality.missing-jir missing JIR body".to_owned());
         };
-        // Double-check the map descriptor itself meets canonical Global/Rust/sized constraints.
+        let Some(info) = supported_map_items.get(name) else {
+            return Err("legality.missing-item unclassified collection item".to_owned());
+        };
         if let Some(desc) = interns.types.get(map_ty) {
             if desc.meta.abi != NominalAbi::Rust
-                || desc.meta.allocator != AllocatorIdentity::Global
+                || (kind == NativeCollectionKind::BTreeMap
+                    && desc.meta.allocator != AllocatorIdentity::Global)
                 || desc.meta.boundary != PinnedBoundary::None
                 || !desc.layout.sized
                 || desc.layout.zst
@@ -988,12 +1602,12 @@ fn validate_btree_map_items(
             sig: &body.signature,
             table: &interns.types,
             interns,
-            element_glue: None,
+            element_glue,
             native_string_enabled: cx.heap.native_string_enabled,
             native_vec_enabled: cx.heap.native_vec_enabled,
             fat_str: cx.heap.fat_str,
         };
-        match semantic_ops::rewrite(&lcx, &[Carrier::NativeMap]) {
+        match map::rewrite_collection(&lcx, kind, info.op, opts) {
             Ok(rewrite) => {
                 rewrites.push((
                     name.clone(),
@@ -1009,26 +1623,32 @@ fn validate_btree_map_items(
     Ok(rewrites)
 }
 
-fn commit_btree_maps(
-    all_seen_maps: &BTreeSet<TypeId>,
+fn commit_collections(
+    all_seen_maps: &BTreeMap<TypeId, NativeCollectionKind>,
     final_map_items: &BTreeMap<TypeId, Vec<JsName>>,
-    supported_map_items: &BTreeMap<JsName, TypeId>,
+    supported_map_items: &BTreeMap<JsName, SupportedMapItem>,
     active_maps: &BTreeSet<TypeId>,
     decline_reasons: &BTreeMap<TypeId, String>,
     mut validated_rewrites: BTreeMap<TypeId, Vec<(JsName, NativeBody)>>,
     outcome: &mut ReprOutcome,
 ) {
-    for &map_ty in all_seen_maps {
+    for (&map_ty, &kind) in all_seen_maps {
         outcome.block.candidates += 1;
-        let subject = format!("btreemap:{:032x}", map_ty.0);
-        let alternatives = vec!["baseline".to_owned(), "native-map".to_owned()];
+        let (prefix, native_label) = match kind {
+            NativeCollectionKind::BTreeMap => ("btreemap", "native-map"),
+            NativeCollectionKind::StdHashMap => ("hashmap", "native-map"),
+            NativeCollectionKind::StdHashSet => ("hashset", "native-set"),
+            NativeCollectionKind::HostHashMap => ("hostmap", "native-map"),
+        };
+        let subject = format!("{prefix}:{:032x}", map_ty.0);
+        let alternatives = vec!["baseline".to_owned(), native_label.to_owned()];
         let item_set: BTreeSet<JsName> = final_map_items
             .get(&map_ty)
             .map(|items| items.iter().cloned().collect())
             .unwrap_or_else(|| {
                 supported_map_items
                     .iter()
-                    .filter(|(_, ty)| **ty == map_ty)
+                    .filter(|(_, info)| info.map_ty == map_ty)
                     .map(|(name, _)| name.clone())
                     .collect()
             });
@@ -1039,11 +1659,13 @@ fn commit_btree_maps(
                 outcome.block.planned += 1;
                 outcome.block.cost_positive += 1;
                 outcome.block.committed += 1;
-                outcome.has_native_map = true;
+                if kind == NativeCollectionKind::BTreeMap {
+                    outcome.has_native_map = true;
+                }
                 outcome.block.decisions.push(ReprDecision {
                     subject,
                     family: "map".to_owned(),
-                    chosen: "native-map".to_owned(),
+                    chosen: native_label.to_owned(),
                     alternatives,
                     decline: None,
                     items: item_set,
@@ -1059,7 +1681,7 @@ fn commit_btree_maps(
         let reason = decline_reasons
             .get(&map_ty)
             .cloned()
-            .unwrap_or_else(|| "legality.unreachable-map no reachable BTreeMap ops".to_owned());
+            .unwrap_or_else(|| "legality.unreachable-map no reachable collection ops".to_owned());
         outcome.block.decisions.push(ReprDecision {
             subject,
             family: "map".to_owned(),

@@ -68,8 +68,14 @@ pub struct PeaStats {
     pub params_added: u32,
 }
 
+mod copy_elide;
+mod slice_sink;
+
 /// Scalarizes every non-escaping aggregate of `func`, in place.
 pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
+    let mut aux_changed = slice_sink::forward_slice_views(func, table, false);
+    aux_changed |= copy_elide::elide_non_scalarizable_copies(func, table);
+
     let cfg = Cfg::of(func);
     let analysis = Analysis::of(func, table, &cfg);
     let objects = analysis.nodes.len() as u32;
@@ -80,21 +86,26 @@ pub fn run(func: &mut Func, table: &TypeTable) -> PeaStats {
         escaped,
         params_added: 0,
     };
-    if stats.scalarized == 0 {
-        return stats;
+    if stats.scalarized > 0 {
+        match rewrite(func, table, &analysis, &cfg) {
+            Some((built, params_added)) => {
+                *func = built;
+                stats.params_added = params_added;
+                unbox_cells(func, table);
+            }
+            // The rewrite found the function in a shape it does not model. Doing nothing is always
+            // correct here, so the function is left exactly as the builder made it.
+            None => {
+                stats.scalarized = 0;
+                stats.escaped = objects;
+            }
+        }
     }
-    match rewrite(func, table, &analysis, &cfg) {
-        Some((built, params_added)) => {
-            *func = built;
-            stats.params_added = params_added;
-            unbox_cells(func, table);
-        }
-        // The rewrite found the function in a shape it does not model. Doing nothing is always
-        // correct here, so the function is left exactly as the builder made it.
-        None => {
-            stats.scalarized = 0;
-            stats.escaped = objects;
-        }
+    aux_changed |= copy_elide::elide_cross_block_copies(func, table);
+    aux_changed |= slice_sink::forward_slice_views(func, table, true);
+    aux_changed |= slice_sink::sink_pure_ops(func, table);
+    if stats.scalarized == 0 && aux_changed {
+        stats.scalarized = 1;
     }
     stats
 }
