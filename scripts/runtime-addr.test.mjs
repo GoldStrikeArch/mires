@@ -366,3 +366,37 @@ test('chunk_slice accepts uninitialized POD Vec spare capacity and rejects indir
     /holds no \[E; 2\] elements/,
   )
 })
+
+test('_addrs preserves distinctness across struct clones, prototypes, and frozen buffers', () => {
+  const rt = runtime()
+  // Plain struct cloned with spread or Object.assign must NOT inherit the original address.
+  const s1 = { x: 1, y: 2 }
+  const a1 = rt.addr(s1, 8)
+  const s2 = { ...s1 }
+  const s3 = Object.assign({}, s1)
+  assert.equal(rt._addrs.has(s1), true)
+  assert.equal(rt._addrs.has(s2), false)
+  assert.equal(rt._addrs.has(s3), false)
+  assert.notEqual(rt.addr(s2, 8), a1)
+  assert.notEqual(rt.addr(s3, 8), a1)
+  assert.deepEqual(Object.keys(s1), ['x', 'y'])
+
+  // Prototype child must NOT inherit its prototype's synthetic address.
+  const child = Object.create(s1)
+  assert.equal(rt._addrs.has(child), false)
+  assert.notEqual(rt.addr(child, 8), a1)
+
+  // Frozen/non-extensible buffers fall back cleanly to WeakMap without throwing.
+  const frozenArr = Object.freeze([10, 20, 30])
+  const frozenObj = Object.freeze({ k: 7 })
+  const fa = rt.addr({ $b: frozenArr, $o: 0 }, 4)
+  const fo = rt.addr(frozenObj, 4)
+  assert.ok(fa >= 4096)
+  assert.ok(fo >= 4096)
+  assert.notEqual(fa, fo)
+  assert.equal(rt.addr({ $b: frozenArr, $o: 0 }, 4), fa)
+  assert.equal(rt.addr(frozenObj, 4), fo)
+  assert.equal(rt._addrs.has(frozenArr), true)
+  assert.equal(rt._addrs.delete(frozenArr), true)
+  assert.equal(rt._addrs.has(frozenArr), false)
+})

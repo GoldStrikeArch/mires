@@ -397,7 +397,63 @@ globalThis.__rt.byte_slice_ref = (p, signed) => {
 // is non-null and aligned and nothing more, so all of them share one address,
 // `_zst_addr`: 2^29, the largest alignment a type can ask for. No base is ever
 // given that address, so it is never mistaken for an element of a real buffer.
-globalThis.__rt._addrs = new WeakMap();
+// Symbol-backed synthetic address map with a lazy WeakMap fallback for
+// non-extensible/frozen keys. Storing the base directly on extensible arrays
+// and objects avoids V8's EphemeronHashTable old-space retention during tight
+// synchronous loops (where minor GC scavenges young keys without shrinking a
+// WeakMap's backing table until a full Mark-Compact runs), while keeping
+// `{ ...obj }` / `Object.assign({}, obj)` clones distinct via non-enumerable
+// symbol properties on non-array objects.
+globalThis.__rt._addrs = (() => {
+  const _sym = Symbol("mires.addr");
+  const _has = Object.prototype.hasOwnProperty;
+  const _desc = { value: 0, writable: true, configurable: true };
+  let _fb = null;
+  return {
+    get: (k) => {
+      if (k == null || (typeof k !== "object" && typeof k !== "function")) return undefined;
+      if (_has.call(k, _sym)) return k[_sym];
+      return _fb !== null ? _fb.get(k) : undefined;
+    },
+    has: (k) => {
+      if (k == null || (typeof k !== "object" && typeof k !== "function")) return false;
+      if (_has.call(k, _sym)) return k[_sym] !== undefined;
+      return _fb !== null && _fb.has(k);
+    },
+    set(k, v) {
+      if (_has.call(k, _sym)) {
+        k[_sym] = v;
+        return this;
+      }
+      if (Object.isExtensible(k)) {
+        try {
+          if (Array.isArray(k) || ArrayBuffer.isView(k)) {
+            k[_sym] = v;
+          } else {
+            _desc.value = v;
+            Object.defineProperty(k, _sym, _desc);
+            _desc.value = 0;
+          }
+          return this;
+        } catch (_) {
+          _desc.value = 0;
+        }
+      }
+      if (_fb === null) _fb = new WeakMap();
+      _fb.set(k, v);
+      return this;
+    },
+    delete: (k) => {
+      if (k == null || (typeof k !== "object" && typeof k !== "function")) return false;
+      if (_has.call(k, _sym)) {
+        const had = k[_sym] !== undefined;
+        k[_sym] = undefined;
+        return had;
+      }
+      return _fb !== null && _fb.delete(k);
+    },
+  };
+})();
 globalThis.__rt._addrNext = 4096;
 globalThis.__rt._zst_addr = 536870912;
 globalThis.__rt._addr_res = { k: null, o: 0, e: 1 };
@@ -1000,9 +1056,9 @@ globalThis.__rt._addr_mint = (key, es) => {
   } else if (globalThis.__rt._addrGone !== undefined) {
     // Cap per-turn and total pending FinalizationRegistry cells so tight
     // synchronous loops cannot OOM V8/JSC with millions of undrained WeakCells
-    // (FinalizationRegistry callbacks only run between event-loop turns; WeakMap
-    // alone lets GC collect temporary keys synchronously mid-loop).
-    if (_addr_turn_regs < 16384 && _addr_reg_pending < 524288) {
+    // or trip V8's allocation-site pretenuring (kPretenureMinimumCreated = 100)
+    // by pinning young keys across Scavenge in a single turn.
+    if (_addr_turn_regs < 64 && _addr_reg_pending < 524288) {
       _addr_turn_regs += 1;
       _addr_reg_pending += 1;
       globalThis.__rt._addrGone.register(key, span > 4096 ? { base, span } : base + k);
