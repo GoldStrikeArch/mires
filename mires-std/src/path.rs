@@ -182,63 +182,128 @@ impl fmt::Display for Display<'_> {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, PartialOrd, Eq, Ord, Debug)]
+enum State {
+    StartDir, // Before leading `/` or leading `.`
+    Body,     // Inside normal and `..` components
+    Done,     // Exhausted
+}
+
 /// An iterator over the [`Component`]s of a [`Path`].
 #[derive(Clone)]
 pub struct Components<'a> {
     path: &'a str,
     has_root: bool,
-    emitted_root: bool,
-    emitted_curdir_prefix: bool,
-    front_started: bool,
+    front: State,
+    back: State,
 }
 
 impl<'a> Components<'a> {
     fn new(path: &'a str) -> Self {
         let has_root = path.starts_with('/');
-        let rest = if has_root {
-            path.trim_start_matches('/')
-        } else {
-            path
-        };
-        let rest = trim_trailing_slashes(rest);
-        let leading_curdir = !has_root && (rest == "." || rest.starts_with("./"));
-        let rest = if leading_curdir {
-            rest.strip_prefix('.').unwrap_or(rest).trim_start_matches('/')
-        } else {
-            rest
-        };
         Components {
-            path: rest,
+            path,
             has_root,
-            emitted_root: !has_root,
-            emitted_curdir_prefix: !leading_curdir,
-            front_started: false,
+            front: State::StartDir,
+            back: State::Body,
         }
     }
 
-    /// Extracts a slice corresponding to the portion of the path remaining for iteration.
-    #[must_use]
-    pub fn as_path(&self) -> &'a Path {
-        if !self.emitted_root {
-            if self.path.is_empty() {
-                return Path::from_str("/");
-            }
-            return Path::from_str(self.path);
-        }
-        Path::from_str(self.path)
+    #[inline]
+    fn finished(&self) -> bool {
+        self.front == State::Done || self.back == State::Done || self.front > self.back
     }
 
-    fn parse_component(segment: &'a str) -> Option<Component<'a>> {
+    #[inline]
+    fn include_cur_dir(&self) -> bool {
+        if self.has_root {
+            return false;
+        }
+        matches!(self.path.as_bytes(), [b'.'] | [b'.', b'/', ..])
+    }
+
+    #[inline]
+    fn len_before_body(&self) -> usize {
+        if self.front == State::StartDir && (self.has_root || self.include_cur_dir()) {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    fn parse_single_component(segment: &'a str) -> Option<Component<'a>> {
         match segment {
             "" | "." => None,
             ".." => Some(Component::ParentDir),
             s => Some(Component::Normal(OsStr::new(s))),
         }
     }
+
+    fn parse_next_component(&self) -> (usize, Option<Component<'a>>) {
+        let (extra, comp) = match find_byte(self.path, b'/') {
+            None => (0, self.path),
+            Some(idx) => (1, &self.path[..idx]),
+        };
+        (comp.len() + extra, Self::parse_single_component(comp))
+    }
+
+    fn parse_next_component_back(&self) -> (usize, Option<Component<'a>>) {
+        let start = self.len_before_body();
+        let tail = &self.path[start..];
+        let (extra, comp) = match rfind_byte(tail, b'/') {
+            None => (0, tail),
+            Some(idx) => (1, &tail[idx + 1..]),
+        };
+        (comp.len() + extra, Self::parse_single_component(comp))
+    }
+
+    fn trim_left(&mut self) {
+        while !self.path.is_empty() {
+            let (size, comp) = self.parse_next_component();
+            if comp.is_some() {
+                return;
+            }
+            self.path = &self.path[size..];
+        }
+    }
+
+    fn trim_right(&mut self) {
+        while self.path.len() > self.len_before_body() {
+            let (size, comp) = self.parse_next_component_back();
+            if comp.is_some() {
+                return;
+            }
+            self.path = &self.path[..self.path.len() - size];
+        }
+    }
+
+    /// Extracts a slice corresponding to the portion of the path remaining for iteration.
+    #[must_use]
+    pub fn as_path(&self) -> &'a Path {
+        let mut comps = self.clone();
+        if comps.front == State::Body {
+            comps.trim_left();
+        }
+        if comps.back == State::Body {
+            comps.trim_right();
+        }
+        Path::from_str(comps.path)
+    }
 }
 
-fn trim_trailing_slashes(s: &str) -> &str {
-    s.trim_end_matches('/')
+impl AsRef<Path> for Components<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl AsRef<OsStr> for Components<'_> {
+    #[inline]
+    fn as_ref(&self) -> &OsStr {
+        self.as_path().as_os_str()
+    }
 }
 
 #[inline]
@@ -271,60 +336,63 @@ impl<'a> Iterator for Components<'a> {
     type Item = Component<'a>;
 
     fn next(&mut self) -> Option<Component<'a>> {
-        if !self.emitted_root {
-            self.emitted_root = true;
-            self.front_started = true;
-            return Some(Component::RootDir);
-        }
-        if !self.emitted_curdir_prefix {
-            self.emitted_curdir_prefix = true;
-            self.front_started = true;
-            return Some(Component::CurDir);
-        }
-        self.front_started = true;
-        loop {
-            let trimmed = self.path.trim_start_matches('/');
-            if trimmed.is_empty() {
-                self.path = "";
-                return None;
+        while !self.finished() {
+            match self.front {
+                State::Body if !self.path.is_empty() => {
+                    let (size, comp) = self.parse_next_component();
+                    self.path = &self.path[size..];
+                    if comp.is_some() {
+                        return comp;
+                    }
+                }
+                State::Body => {
+                    self.front = State::Done;
+                }
+                State::StartDir => {
+                    self.front = State::Body;
+                    if self.has_root {
+                        self.path = &self.path[1..];
+                        return Some(Component::RootDir);
+                    } else if self.include_cur_dir() {
+                        self.path = &self.path[1..];
+                        return Some(Component::CurDir);
+                    }
+                }
+                State::Done => unreachable!(),
             }
-            let (seg, rest) = match find_byte(trimmed, b'/') {
-                Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
-                None => (trimmed, ""),
-            };
-            self.path = rest;
-            if let Some(comp) = Self::parse_component(seg) {
-                return Some(comp);
-            }
         }
+        None
     }
 }
 
 impl<'a> DoubleEndedIterator for Components<'a> {
     fn next_back(&mut self) -> Option<Component<'a>> {
-        loop {
-            let trimmed = self.path.trim_end_matches('/');
-            if trimmed.is_empty() {
-                self.path = "";
-                if !self.emitted_curdir_prefix {
-                    self.emitted_curdir_prefix = true;
-                    return Some(Component::CurDir);
+        while !self.finished() {
+            match self.back {
+                State::Body if self.path.len() > self.len_before_body() => {
+                    let (size, comp) = self.parse_next_component_back();
+                    self.path = &self.path[..self.path.len() - size];
+                    if comp.is_some() {
+                        return comp;
+                    }
                 }
-                if !self.emitted_root {
-                    self.emitted_root = true;
-                    return Some(Component::RootDir);
+                State::Body => {
+                    self.back = State::StartDir;
                 }
-                return None;
-            }
-            let (rest, seg) = match rfind_byte(trimmed, b'/') {
-                Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
-                None => ("", trimmed),
-            };
-            self.path = rest;
-            if let Some(comp) = Self::parse_component(seg) {
-                return Some(comp);
+                State::StartDir => {
+                    self.back = State::Done;
+                    if self.has_root {
+                        self.path = &self.path[..self.path.len() - 1];
+                        return Some(Component::RootDir);
+                    } else if self.include_cur_dir() {
+                        self.path = &self.path[..self.path.len() - 1];
+                        return Some(Component::CurDir);
+                    }
+                }
+                State::Done => unreachable!(),
             }
         }
+        None
     }
 }
 
@@ -363,6 +431,29 @@ impl Ord for Components<'_> {
 #[derive(Clone, Debug)]
 pub struct Iter<'a> {
     inner: Components<'a>,
+}
+
+impl<'a> Iter<'a> {
+    /// Extracts a slice corresponding to the portion of the path remaining for iteration.
+    #[must_use]
+    #[inline]
+    pub fn as_path(&self) -> &'a Path {
+        self.inner.as_path()
+    }
+}
+
+impl AsRef<Path> for Iter<'_> {
+    #[inline]
+    fn as_ref(&self) -> &Path {
+        self.as_path()
+    }
+}
+
+impl AsRef<OsStr> for Iter<'_> {
+    #[inline]
+    fn as_ref(&self) -> &OsStr {
+        self.as_path().as_os_str()
+    }
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -487,26 +578,12 @@ impl Path {
     /// Returns the `Path` without its final component, if there is one.
     #[must_use]
     pub fn parent(&self) -> Option<&Path> {
-        let s = self.as_str();
-        if s.is_empty() {
-            return None;
-        }
-        let trimmed = s.trim_end_matches('/');
-        if trimmed.is_empty() {
-            // Path was "/" or "///" — root has no parent.
-            return None;
-        }
-        match rfind_byte(trimmed, b'/') {
-            None => Some(Path::from_str("")),
-            Some(0) => Some(Path::from_str("/")),
-            Some(idx) => {
-                let prefix = trimmed[..idx].trim_end_matches('/');
-                if prefix.is_empty() {
-                    Some(Path::from_str("/"))
-                } else {
-                    Some(Path::from_str(prefix))
-                }
+        let mut comps = self.components();
+        match comps.next_back()? {
+            Component::Normal(_) | Component::CurDir | Component::ParentDir => {
+                Some(comps.as_path())
             }
+            Component::RootDir | Component::Prefix(_) => None,
         }
     }
 
@@ -716,7 +793,7 @@ impl PathBuf {
         }
         let need_sep = match self.as_str().as_bytes().last() {
             None | Some(b'/') => false,
-            Some(_) => !other.as_str().is_empty(),
+            Some(_) => true,
         };
         if need_sep {
             self.inner.push("/");
@@ -748,18 +825,35 @@ impl PathBuf {
     }
 
     /// Updates [`Path::extension`] to `extension`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `extension` contains a path separator (`'/'`).
     pub fn set_extension<S: AsRef<OsStr>>(&mut self, extension: S) -> bool {
-        let Some(file_stem) = self.file_stem().and_then(OsStr::to_str) else {
+        let ext = extension.as_ref().to_str().unwrap_or("");
+        if ext.as_bytes().contains(&b'/') {
+            panic!("the extension cannot contain path separators");
+        }
+        let mut comps = self.components();
+        // Trim trailing separators and trailing `/.` so `comps.path` ends at `file_name`.
+        comps.trim_right();
+        let end_of_name = comps.path.len();
+        let Some(Component::Normal(file_name)) = comps.next_back() else {
             return false;
         };
-        let stem = String::from(file_stem);
-        let ext = extension.as_ref().to_str().unwrap_or("");
-        let mut new_name = stem;
+        let file_name_str = file_name.to_str().unwrap_or("");
+        let (stem, _) = split_file_at_dot(file_name_str);
+        let end_of_stem = end_of_name - file_name_str.len() + stem.len();
+
+        let mut s = crate::mem::take(&mut self.inner)
+            .into_string()
+            .unwrap_or_default();
+        s.truncate(end_of_stem);
         if !ext.is_empty() {
-            new_name.push('.');
-            new_name.push_str(ext);
+            s.push('.');
+            s.push_str(ext);
         }
-        self.set_file_name(new_name);
+        self.inner = OsString::from(s);
         true
     }
 

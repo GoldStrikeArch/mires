@@ -194,6 +194,29 @@ impl<T> OnceLock<T> {
         self.init_slow(f, reentry_msg)
     }
 
+    /// Gets the contents of the cell if already initialized; otherwise, if `init` carries a
+    /// direct value, moves that value into the cell without running `f`, else initializes with `f`.
+    #[inline]
+    pub(crate) fn get_or_init_or_insert<F>(
+        &self,
+        init: Option<&mut Option<T>>,
+        f: F,
+        reentry_msg: &'static str,
+    ) -> &T
+    where
+        F: FnOnce() -> T,
+    {
+        if let Some(val) = self.get() {
+            return val;
+        }
+        if let Some(slot) = init {
+            if let Some(val) = slot.take() {
+                return self.init_slow(|| val, reentry_msg);
+            }
+        }
+        self.init_slow(f, reentry_msg)
+    }
+
     #[cold]
     fn init_slow<F>(&self, f: F, reentry_msg: &'static str) -> &T
     where

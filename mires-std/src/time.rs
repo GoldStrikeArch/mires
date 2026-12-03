@@ -1,10 +1,31 @@
 //! Temporal quantification: `Duration`, monotonic `Instant`, and wall-clock `SystemTime`.
 
+use crate::cell::Cell;
 use crate::error::Error;
 use crate::fmt;
 use crate::ops::{Add, AddAssign, Sub, SubAssign};
 
 pub use core_crate::time::{Duration, TryFromFloatSecsError};
+
+struct MonotonicClock {
+    last: Cell<Duration>,
+}
+
+// SAFETY: `mires` targets single-threaded JS execution (`singlethread = true`).
+unsafe impl Sync for MonotonicClock {}
+
+static LAST_INSTANT: MonotonicClock = MonotonicClock {
+    last: Cell::new(Duration::ZERO),
+};
+
+#[inline]
+fn u128_nanos_to_duration(nanos: u128) -> Duration {
+    let secs = nanos / 1_000_000_000;
+    match u64::try_from(secs) {
+        Ok(s) => Duration::new(s, (nanos % 1_000_000_000) as u32),
+        Err(_) => Duration::MAX,
+    }
+}
 
 #[inline]
 fn ms_to_duration(ms: f64) -> Duration {
@@ -23,11 +44,15 @@ fn ms_to_duration(ms: f64) -> Duration {
 pub struct Instant(Duration);
 
 impl Instant {
-    /// Returns an instant corresponding to "now".
+    /// Returns an instant corresponding to "now", clamped monotonically so it never moves backwards.
     #[must_use]
     #[inline]
     pub fn now() -> Instant {
-        Instant(ms_to_duration(crate::sys::now_ms()))
+        let now = ms_to_duration(crate::sys::now_ms());
+        let prev = LAST_INSTANT.last.get();
+        let clamped = if now < prev { prev } else { now };
+        LAST_INSTANT.last.set(clamped);
+        Instant(clamped)
     }
 
     /// Returns the amount of time elapsed from another instant to this one,
@@ -166,16 +191,12 @@ impl SystemTime {
 
     /// Returns the amount of time elapsed from `earlier` to `self`, or an error if `earlier` is later.
     pub fn duration_since(&self, earlier: SystemTime) -> Result<Duration, SystemTimeError> {
-        let diff = self.nanos - earlier.nanos;
-        if diff >= 0 {
-            let secs = (diff / 1_000_000_000) as u64;
-            let subsec = (diff % 1_000_000_000) as u32;
-            Ok(Duration::new(secs, subsec))
+        if self.nanos >= earlier.nanos {
+            let diff = self.nanos.abs_diff(earlier.nanos);
+            Ok(u128_nanos_to_duration(diff))
         } else {
-            let abs = diff.unsigned_abs();
-            let secs = (abs / 1_000_000_000) as u64;
-            let subsec = (abs % 1_000_000_000) as u32;
-            Err(SystemTimeError(Duration::new(secs, subsec)))
+            let diff = earlier.nanos.abs_diff(self.nanos);
+            Err(SystemTimeError(u128_nanos_to_duration(diff)))
         }
     }
 

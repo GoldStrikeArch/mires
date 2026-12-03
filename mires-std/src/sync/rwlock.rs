@@ -23,12 +23,15 @@ unsafe impl<T: ?Sized + Send + Sync> Sync for RwLock<T> {}
 #[must_use = "if unused the RwLock will immediately unlock"]
 pub struct RwLockReadGuard<'a, T: ?Sized + 'a> {
     lock: &'a RwLock<T>,
+    _not_send: crate::marker::PhantomData<*const ()>,
 }
 
 /// RAII structure used to release the exclusive write access of a lock when dropped.
 #[must_use = "if unused the RwLock will immediately unlock"]
 pub struct RwLockWriteGuard<'a, T: ?Sized + 'a> {
     lock: &'a RwLock<T>,
+    was_panicking: bool,
+    _not_send: crate::marker::PhantomData<*const ()>,
 }
 
 // SAFETY: Matches upstream `std` trait bounds.
@@ -66,10 +69,16 @@ impl<T: ?Sized> RwLock<T> {
     pub fn read(&self) -> LockResult<RwLockReadGuard<'_, T>> {
         let s = self.state.get();
         if s < 0 {
-            panic!("cannot acquire RwLock read lock while write-locked on a single-threaded target");
+            panic!(
+                "cannot acquire RwLock read lock while write-locked on a single-threaded target"
+            );
         }
-        self.state.set(s.checked_add(1).expect("RwLock reader count overflow"));
-        let guard = RwLockReadGuard { lock: self };
+        self.state
+            .set(s.checked_add(1).expect("RwLock reader count overflow"));
+        let guard = RwLockReadGuard {
+            lock: self,
+            _not_send: crate::marker::PhantomData,
+        };
         if self.poisoned.get() {
             Err(PoisonError::new(guard))
         } else {
@@ -84,8 +93,12 @@ impl<T: ?Sized> RwLock<T> {
         if s < 0 {
             return Err(TryLockError::WouldBlock);
         }
-        self.state.set(s.checked_add(1).expect("RwLock reader count overflow"));
-        let guard = RwLockReadGuard { lock: self };
+        self.state
+            .set(s.checked_add(1).expect("RwLock reader count overflow"));
+        let guard = RwLockReadGuard {
+            lock: self,
+            _not_send: crate::marker::PhantomData,
+        };
         if self.poisoned.get() {
             Err(TryLockError::Poisoned(PoisonError::new(guard)))
         } else {
@@ -97,10 +110,16 @@ impl<T: ?Sized> RwLock<T> {
     #[inline]
     pub fn write(&self) -> LockResult<RwLockWriteGuard<'_, T>> {
         if self.state.get() != 0 {
-            panic!("cannot acquire RwLock write lock while already locked on a single-threaded target");
+            panic!(
+                "cannot acquire RwLock write lock while already locked on a single-threaded target"
+            );
         }
         self.state.set(-1);
-        let guard = RwLockWriteGuard { lock: self };
+        let guard = RwLockWriteGuard {
+            lock: self,
+            was_panicking: crate::panicking::panicking(),
+            _not_send: crate::marker::PhantomData,
+        };
         if self.poisoned.get() {
             Err(PoisonError::new(guard))
         } else {
@@ -115,7 +134,11 @@ impl<T: ?Sized> RwLock<T> {
             return Err(TryLockError::WouldBlock);
         }
         self.state.set(-1);
-        let guard = RwLockWriteGuard { lock: self };
+        let guard = RwLockWriteGuard {
+            lock: self,
+            was_panicking: crate::panicking::panicking(),
+            _not_send: crate::marker::PhantomData,
+        };
         if self.poisoned.get() {
             Err(TryLockError::Poisoned(PoisonError::new(guard)))
         } else {
@@ -232,7 +255,7 @@ impl<T: ?Sized> DerefMut for RwLockWriteGuard<'_, T> {
 impl<T: ?Sized> Drop for RwLockWriteGuard<'_, T> {
     #[inline]
     fn drop(&mut self) {
-        if crate::panicking::panicking() {
+        if !self.was_panicking && crate::panicking::panicking() {
             self.lock.poisoned.set(true);
         }
         self.lock.state.set(0);

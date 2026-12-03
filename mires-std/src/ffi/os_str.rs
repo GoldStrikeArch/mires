@@ -330,6 +330,14 @@ impl FromStr for OsString {
     }
 }
 
+impl Default for &OsStr {
+    /// Creates an empty `OsStr` slice.
+    #[inline]
+    fn default() -> Self {
+        OsStr::new("")
+    }
+}
+
 impl fmt::Debug for OsStr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Debug::fmt(&self.inner, f)
