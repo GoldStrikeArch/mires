@@ -619,10 +619,47 @@ mod tests {
             (callee_name.clone(), Ok(callee.finish())),
             (caller_name.clone(), Ok(caller.finish())),
         ]);
-        let interns_map =
-            BTreeMap::from([(callee_name, &interns), (caller_name.clone(), &interns)]);
+        let before_caller = funcs[&caller_name].as_ref().unwrap().clone();
+        let callee_func = funcs[&callee_name].as_ref().unwrap().clone();
+        let interns_map = BTreeMap::from([
+            (callee_name.clone(), &interns),
+            (caller_name.clone(), &interns),
+        ]);
 
         let stats = run(&mut funcs, &interns_map);
         assert!(stats.items.contains(&caller_name));
+        let after_caller = funcs[&caller_name].as_ref().unwrap().clone();
+
+        let callees = BTreeMap::from([(link_name, &callee_func)]);
+        let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+            Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+        };
+        let hooks = rcgjs_interp::Hooks::new(&hook);
+        let cases: Vec<rcgjs_interp::InputCase> = vec![
+            Box::new(|_| {
+                vec![
+                    rcgjs_interp::Value::int(11, 32, true),
+                    rcgjs_interp::Value::int(22, 32, true),
+                ]
+            }),
+            Box::new(|_| {
+                vec![
+                    rcgjs_interp::Value::int((-5_i32) as u32 as u128, 32, true),
+                    rcgjs_interp::Value::int(0, 32, true),
+                ]
+            }),
+        ];
+        rcgjs_interp::compare_funcs_with_callees(
+            &before_caller,
+            &after_caller,
+            &interns.types,
+            &interns,
+            &hooks,
+            Some(&callees),
+            Some(&callees),
+            false,
+            &cases,
+        )
+        .expect("projection forwarding must preserve observable JIR-R semantics");
     }
 }

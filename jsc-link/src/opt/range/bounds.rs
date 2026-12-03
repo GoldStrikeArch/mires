@@ -211,17 +211,24 @@ impl Analysis {
                     cond,
                 }) => (!deleted.contains(&(fb.0, fi))).then_some((fb, cond)),
                 None => {
-                    // For `k <= len` with `k_index < 0`, find the dominating `k > 0` / `k != 0` guard!
+                    // For `k <= len` with `k_index < 0`, find a dominating guard proving `k >= 1`!
                     active_facts
                         .iter()
                         .find_map(|&fi| {
                             let f = &self.facts[fi];
-                            matches!(f.y, Bound::Value(y) if self.canon(y) == base).then_some(
-                                match f.site {
-                                    Site::Edge { target, cond } => (target, cond),
-                                    Site::Assert { block: b, cond, .. } => (b, cond),
-                                },
-                            )
+                            let proves_pos = matches!(f.y, Bound::Value(y) if self.canon(y) == base)
+                                && match (f.x, f.rel) {
+                                    (Bound::Const(_), Rel::Lt) => true,
+                                    (Bound::Const(c), Rel::Le) => c >= 1,
+                                    (Bound::Value(x), Rel::Lt) => self.interval(x).is_some(),
+                                    (Bound::Value(x), Rel::Le) => {
+                                        self.interval(x).is_some_and(|iv| iv.lo >= 1)
+                                    }
+                                };
+                            proves_pos.then_some(match f.site {
+                                Site::Edge { target, cond } => (target, cond),
+                                Site::Assert { block: b, cond, .. } => (b, cond),
+                            })
                         })
                         .or_else(|| {
                             active_ne.iter().find_map(|&ni| {
@@ -235,14 +242,13 @@ impl Analysis {
                 }
             };
             if let Some((fb, fc)) = witness_site {
-                let shift = k_index.min(0);
-                if let (Ok(oi), Ok(of)) = (u128::try_from(k_index - shift), u128::try_from(-shift))
-                {
-                    return Some(BoundsFact::Dominating {
-                        block: fb,
-                        cond: fc,
-                        offset_index: oi,
-                        offset_fact: of,
+                if let Ok(sub_offset) = u128::try_from(-k_index) {
+                    return Some(BoundsFact::DownwardLoop {
+                        header: db.header,
+                        param: db.param,
+                        guard_block: fb,
+                        guard_cond: fc,
+                        sub_offset,
                         strict: db.strict,
                     });
                 }
@@ -472,7 +478,16 @@ impl Analysis {
             .or_else(|| {
                 active_facts.iter().find_map(|&fi| {
                     let f = &self.facts[fi];
-                    matches!(f.y, Bound::Value(y) if self.canon(y) == lc).then_some(match f.site {
+                    let proves_pos = matches!(f.y, Bound::Value(y) if self.canon(y) == lc)
+                        && match (f.x, f.rel) {
+                            (Bound::Const(_), Rel::Lt) => true,
+                            (Bound::Const(c), Rel::Le) => c >= 1,
+                            (Bound::Value(x), Rel::Lt) => self.interval(x).is_some(),
+                            (Bound::Value(x), Rel::Le) => {
+                                self.interval(x).is_some_and(|iv| iv.lo >= 1)
+                            }
+                        };
+                    proves_pos.then_some(match f.site {
                         Site::Edge { target, cond } => (target, cond),
                         Site::Assert { block: b, cond, .. } => (b, cond),
                     })

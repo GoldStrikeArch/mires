@@ -701,19 +701,21 @@ fn lower_body_regions(
 }
 
 fn apply_local_post_passes(cx: &JsCx<'_>, input: &LowerInput<'_>, lowered_body: &mut LoweredBody) {
-    fn_opt::run_local_passes(
-        &mut lowered_body.body,
-        &mut lowered_body.declarations,
-        &mut lowered_body.local_names,
-        fn_opt::LocalOptConfig {
-            ast_dce: input.opts.applies(OptimizerPass::AstDce),
-            needs_byte_slice_ref: cx.needs_byte_slice_ref(),
-            bstr_enabled: cx.bstr_enabled(),
-            cse_slice_loads: input.opts.is_optimized()
-                && !cx.byte_views.raw_byte_derefs
-                && cx.byte_views.elide_scale_scalar,
-        },
-    );
+    if !super::pass_disabled("fn_opt") {
+        fn_opt::run_local_passes(
+            &mut lowered_body.body,
+            &mut lowered_body.declarations,
+            &mut lowered_body.local_names,
+            fn_opt::LocalOptConfig {
+                ast_dce: input.opts.applies(OptimizerPass::AstDce),
+                needs_byte_slice_ref: cx.needs_byte_slice_ref(),
+                bstr_enabled: cx.bstr_enabled() && !super::pass_disabled("bstr_opt"),
+                cse_slice_loads: input.opts.is_optimized()
+                    && !cx.byte_views.raw_byte_derefs
+                    && cx.byte_views.elide_scale_scalar,
+            },
+        );
+    }
     let mentioned = mentioned_names(&lowered_body.body);
     if input.opts.queue {
         let scoped = declared_names(&lowered_body.body);
@@ -1696,7 +1698,9 @@ fn finish(
     // `JsItem::new`. JIR replacements are installed directly by the linker, so run the same
     // passes here: the semantic optimizer has already done the typed work, but final structuring
     // can expose one last object literal that is only read field by field.
-    let (decl, sroa_changed) = if input.opts.applies(OptimizerPass::Sroa) {
+    let (decl, sroa_changed) = if input.opts.applies(OptimizerPass::Sroa)
+        && !super::pass_disabled("sroa")
+    {
         let speed_priority = input.opts.profile == Some(rcgjs_object::opts::Profile::ReleaseSpeed);
         crate::profile::time("finish.sroa", || {
             if input.final_lowering {
@@ -1728,20 +1732,25 @@ fn finish(
         (decl, false)
     };
     if input.opts.applies(OptimizerPass::AstDce) {
-        if input.final_lowering || sroa_changed || ast_opt_changed {
+        let run_fn_opt = !super::pass_disabled("fn_opt");
+        let run_post_opt = !super::pass_disabled("post_opt");
+        let run_i64_pair = !super::pass_disabled("i64_pair");
+        if run_fn_opt && (input.final_lowering || sroa_changed || ast_opt_changed) {
             if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
                 fn_opt::run_post_sroa_passes(params, body);
             }
         }
-        with_lowering_facts(facts.clone(), || {
-            super::post_opt::run_speed_post_opts_with_mode(
-                &mut decl,
-                input.final_lowering,
-                immutable_slices,
-            );
-        });
+        if run_post_opt {
+            with_lowering_facts(facts.clone(), || {
+                super::post_opt::run_speed_post_opts_with_mode(
+                    &mut decl,
+                    input.final_lowering,
+                    immutable_slices,
+                );
+            });
+        }
         if let Stmt::FunctionDecl { params, body, .. } = &mut decl {
-            if input.opts.is_optimized() {
+            if run_i64_pair && input.opts.is_optimized() {
                 super::i64_pair::elide_dead_bigint_unpack_repack_with_table(
                     body,
                     facts,
@@ -1756,17 +1765,21 @@ fn finish(
                 }
             }
             if input.final_lowering {
-                fn_opt::run_post_speed_cleanup(params, body);
-                if input.opts.is_optimized()
+                if run_fn_opt {
+                    fn_opt::run_post_speed_cleanup(params, body);
+                }
+                if run_post_opt
+                    && input.opts.is_optimized()
                     && crate::profile::time("post_opt.post_cleanup_clones", || {
                         super::post_opt::elide_post_cleanup_shallow_clones(params, body)
                     })
+                    && run_fn_opt
                 {
                     fn_opt::run_post_speed_cleanup(params, body);
                 }
             }
         }
-        if input.final_lowering && input.opts.is_optimized() {
+        if run_post_opt && input.final_lowering && input.opts.is_optimized() {
             crate::profile::time("post_opt.outline_switch", || {
                 super::post_opt::outline_large_switch_arms(
                     &mut decl,
@@ -1774,6 +1787,32 @@ fn finish(
                     &mut hoisted_consts,
                 );
             });
+        }
+    }
+    if crate::opt::witness::enabled() {
+        let mut known_globals: BTreeSet<&str> = hoisted_consts.keys().map(JsName::as_str).collect();
+        for spill in input.spills {
+            known_globals.insert(spill.as_str());
+        }
+        // Synthetic unit-test probes sometimes construct a manual `Plan` without appending `$loc`
+        // to `plan.params` when testing `caller_location` forwarding; final lowering and
+        // `driver::prepare_apply` still strictly require `$loc` to be declared as a parameter.
+        if !input.final_lowering && input.body.signature.abi.caller_location {
+            known_globals.insert(super::CALLER_LOCATION_PARAM);
+        }
+        let cfg = super::verify_ast::VerifyConfig {
+            spills: input.spills,
+            known_globals,
+        };
+        if let Err(errors) = super::verify_ast::verify_decl(&decl, &cfg) {
+            return Err(decline(
+                OpClass::Other,
+                format!(
+                    "JS-AST invariant verification failed for `{}`: {}",
+                    input.name.as_str(),
+                    super::verify_ast::format_errors(&errors),
+                ),
+            ));
         }
     }
     // On the ES2018 target a BigInt constant is a call that parses its digits whenever it runs, so

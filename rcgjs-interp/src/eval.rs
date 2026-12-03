@@ -7,7 +7,7 @@ use rcgjs_object::jir::semantic::{
 use rcgjs_object::jir::types::{EnumRepr, TypeKind, TypeTable};
 
 use super::heap::{field_count, pointee_type, Heap};
-use super::value::{int_range, normalize_int, truncate_bits, Value};
+use super::value::{int_range, normalize_int, truncate_bits, IntRange, Value};
 use super::Trap;
 
 /// The `(signed, bits)` of an integer type, or of the discriminant type of a `Number` enum.
@@ -360,13 +360,27 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
         bits,
         signed,
     };
-    let (min, max) = int_range(bits, signed);
-    let overflowing = |v: i128, wide_overflow: bool| -> Value {
-        let overflow = wide_overflow || v < min || v > max;
+    let range = int_range(bits, signed);
+    let overflowing_signed = |v: i128, wide_overflow: bool| -> Value {
+        let overflow = match range {
+            IntRange::Signed(min, max) => wide_overflow || v < min || v > max,
+            IntRange::Unsigned(_, max) => wide_overflow || v < 0 || (v as u128) > max,
+        };
         Value::Aggregate {
             ty: result_ty,
             variant: 0,
             fields: vec![wrap(v), Value::Bool(overflow)],
+        }
+    };
+    let overflowing_unsigned = |v: u128, wide_overflow: bool| -> Value {
+        let overflow = match range {
+            IntRange::Unsigned(_, max) => wide_overflow || v > max,
+            IntRange::Signed(..) => true,
+        };
+        Value::Aggregate {
+            ty: result_ty,
+            variant: 0,
+            fields: vec![wrap(v as i128), Value::Bool(overflow)],
         }
     };
     let shift_amount = || {
@@ -374,32 +388,51 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
         ((r as u128) % u128::from(bits)) as u32
     };
     let bool_result = |b: bool| Ok(Value::Bool(b));
+    let cmp_ord = || {
+        if !signed {
+            truncate_bits(l as u128, bits).cmp(&truncate_bits(r as u128, bits))
+        } else {
+            l.cmp(&r)
+        }
+    };
     match op {
         BinaryOp::Add | BinaryOp::AddUnchecked => Ok(wrap(l.wrapping_add(r))),
         BinaryOp::Sub | BinaryOp::SubUnchecked => Ok(wrap(l.wrapping_sub(r))),
         BinaryOp::Mul | BinaryOp::MulUnchecked => {
-            let (v, wide) = l.overflowing_mul(r);
-            if wide && bits == 128 {
-                return Ok(wrap(v));
+            if !signed && bits == 128 {
+                return Ok(wrap((l as u128).wrapping_mul(r as u128) as i128));
             }
-            Ok(wrap(v))
+            Ok(wrap(l.wrapping_mul(r)))
         }
         BinaryOp::AddWithOverflow => {
-            let (v, wide) = l.overflowing_add(r);
-            Ok(overflowing(v, wide))
+            if !signed {
+                let (v, wide) =
+                    truncate_bits(l as u128, bits).overflowing_add(truncate_bits(r as u128, bits));
+                Ok(overflowing_unsigned(v, wide))
+            } else {
+                let (v, wide) = l.overflowing_add(r);
+                Ok(overflowing_signed(v, wide))
+            }
         }
         BinaryOp::SubWithOverflow => {
-            let (v, wide) = l.overflowing_sub(r);
-            Ok(overflowing(v, wide))
+            if !signed {
+                let (v, wide) =
+                    truncate_bits(l as u128, bits).overflowing_sub(truncate_bits(r as u128, bits));
+                Ok(overflowing_unsigned(v, wide))
+            } else {
+                let (v, wide) = l.overflowing_sub(r);
+                Ok(overflowing_signed(v, wide))
+            }
         }
         BinaryOp::MulWithOverflow => {
-            let (v, wide) = l.overflowing_mul(r);
-            if bits == 128 && !signed {
-                // Unsigned 128-bit products need more than an i128 to detect overflow exactly.
-                let (v, wide) = (l as u128).overflowing_mul(r as u128);
-                return Ok(overflowing(v as i128, wide));
+            if !signed {
+                let (v, wide) =
+                    truncate_bits(l as u128, bits).overflowing_mul(truncate_bits(r as u128, bits));
+                Ok(overflowing_unsigned(v, wide))
+            } else {
+                let (v, wide) = l.overflowing_mul(r);
+                Ok(overflowing_signed(v, wide))
             }
-            Ok(overflowing(v, wide))
         }
         BinaryOp::Div => {
             if r == 0 {
@@ -438,14 +471,14 @@ fn binary_int(input: IntBinaryInput, table: &TypeTable) -> Result<Value, Trap> {
                 Ok(wrap(((truncate_bits(l as u128, bits)) >> amount) as i128))
             }
         }
-        BinaryOp::Eq => bool_result(l == r),
-        BinaryOp::Ne => bool_result(l != r),
-        BinaryOp::Lt => bool_result(l < r),
-        BinaryOp::Le => bool_result(l <= r),
-        BinaryOp::Gt => bool_result(l > r),
-        BinaryOp::Ge => bool_result(l >= r),
+        BinaryOp::Eq => bool_result(cmp_ord().is_eq()),
+        BinaryOp::Ne => bool_result(cmp_ord().is_ne()),
+        BinaryOp::Lt => bool_result(cmp_ord().is_lt()),
+        BinaryOp::Le => bool_result(cmp_ord().is_le()),
+        BinaryOp::Gt => bool_result(cmp_ord().is_gt()),
+        BinaryOp::Ge => bool_result(cmp_ord().is_ge()),
         BinaryOp::Cmp => {
-            let ordering: i128 = match l.cmp(&r) {
+            let ordering: i128 = match cmp_ord() {
                 std::cmp::Ordering::Less => -1,
                 std::cmp::Ordering::Equal => 0,
                 std::cmp::Ordering::Greater => 1,
@@ -552,16 +585,30 @@ pub fn cast(
             let TypeKind::Integer { signed, bits } = target.kind else {
                 return Err(Trap::Unsupported("FloatToInt to a non-integer"));
             };
-            let (min, max) = int_range(bits, signed);
             let truncated = value.trunc();
             let clamped: i128 = if truncated.is_nan() {
                 0
-            } else if truncated >= max as f64 {
-                max
-            } else if truncated <= min as f64 {
-                min
             } else {
-                truncated as i128
+                match int_range(bits, signed) {
+                    IntRange::Signed(min, max) => {
+                        if truncated >= max as f64 {
+                            max
+                        } else if truncated <= min as f64 {
+                            min
+                        } else {
+                            truncated as i128
+                        }
+                    }
+                    IntRange::Unsigned(min, max) => {
+                        if truncated >= max as f64 {
+                            max as i128
+                        } else if truncated <= min as f64 {
+                            min as i128
+                        } else {
+                            (truncated as u128) as i128
+                        }
+                    }
+                }
             };
             Ok(Value::Int {
                 value: clamped,
@@ -663,6 +710,11 @@ fn unsize_or_identity(
         }
         (TypeKind::Slice(_), Value::Slice { .. }) => Ok(v.clone()),
         (TypeKind::Dynamic { .. }, _) => Err(Trap::Unsupported("unsize to dyn")),
+        // Thinning a slice pointer (`&[T]` / `*const [T]`) to `*const T` (`slice.as_ptr()`)
+        // yields a pointer to element `off` of the backing array.
+        (_, Value::Slice { buf, off, .. }) if !matches!(pointee_descriptor.kind, TypeKind::Str) => {
+            Ok(Value::Ptr(buf.child(super::value::Step::Index(*off))))
+        }
         _ => Ok(v.clone()),
     }
 }
@@ -709,4 +761,240 @@ pub fn set_discriminant(
         }
     }
     Ok(())
+}
+
+/// Evaluates a pure or memory `OpKind::Intrinsic` over `args` and `heap`.
+pub fn intrinsic(
+    name: &str,
+    types: &[TypeId],
+    args: &[Value],
+    result_ty: Option<TypeId>,
+    table: &TypeTable,
+    heap: &mut Heap,
+) -> Result<Value, Trap> {
+    let require_int = |v: &Value| -> Result<(i128, u32, bool), Trap> {
+        match *v {
+            Value::Int {
+                value,
+                bits,
+                signed,
+            } => Ok((value, bits, signed)),
+            _ => Err(Trap::Unsupported("intrinsic expects integer operand")),
+        }
+    };
+    let count_result = |count: u32| -> Value {
+        if let Some((signed, bits)) = result_ty.and_then(|ty| int_kind(ty, table)) {
+            Value::int(u128::from(count), bits, signed)
+        } else {
+            Value::int(u128::from(count), 32, false)
+        }
+    };
+
+    match name {
+        "wrapping_add" | "unchecked_add" if args.len() == 2 => {
+            let (l, bits, signed) = require_int(&args[0])?;
+            let (r, _, _) = require_int(&args[1])?;
+            Ok(Value::Int {
+                value: normalize_int(l.wrapping_add(r), bits, signed),
+                bits,
+                signed,
+            })
+        }
+        "wrapping_sub" | "unchecked_sub" if args.len() == 2 => {
+            let (l, bits, signed) = require_int(&args[0])?;
+            let (r, _, _) = require_int(&args[1])?;
+            Ok(Value::Int {
+                value: normalize_int(l.wrapping_sub(r), bits, signed),
+                bits,
+                signed,
+            })
+        }
+        "wrapping_mul" | "unchecked_mul" if args.len() == 2 => {
+            let (l, bits, signed) = require_int(&args[0])?;
+            let (r, _, _) = require_int(&args[1])?;
+            let prod = if !signed && bits == 128 {
+                (l as u128).wrapping_mul(r as u128) as i128
+            } else {
+                l.wrapping_mul(r)
+            };
+            Ok(Value::Int {
+                value: normalize_int(prod, bits, signed),
+                bits,
+                signed,
+            })
+        }
+        "saturating_add" if args.len() == 2 => {
+            let (l, bits, signed) = require_int(&args[0])?;
+            let (r, _, _) = require_int(&args[1])?;
+            let value = match int_range(bits, signed) {
+                IntRange::Signed(min, max) => l.saturating_add(r).clamp(min, max),
+                IntRange::Unsigned(_, max) => {
+                    let lu = truncate_bits(l as u128, bits);
+                    let ru = truncate_bits(r as u128, bits);
+                    lu.saturating_add(ru).min(max) as i128
+                }
+            };
+            Ok(Value::Int {
+                value: normalize_int(value, bits, signed),
+                bits,
+                signed,
+            })
+        }
+        "saturating_sub" if args.len() == 2 => {
+            let (l, bits, signed) = require_int(&args[0])?;
+            let (r, _, _) = require_int(&args[1])?;
+            let value = match int_range(bits, signed) {
+                IntRange::Signed(min, max) => l.saturating_sub(r).clamp(min, max),
+                IntRange::Unsigned(_, max) => {
+                    let lu = truncate_bits(l as u128, bits);
+                    let ru = truncate_bits(r as u128, bits);
+                    lu.saturating_sub(ru).min(max) as i128
+                }
+            };
+            Ok(Value::Int {
+                value: normalize_int(value, bits, signed),
+                bits,
+                signed,
+            })
+        }
+        "ctlz" | "ctlz_nonzero" if args.len() == 1 => {
+            let (v, bits, _) = require_int(&args[0])?;
+            let u = truncate_bits(v as u128, bits);
+            if name == "ctlz_nonzero" && u == 0 {
+                return Err(Trap::Ub("ctlz_nonzero(0)"));
+            }
+            let lz = if u == 0 {
+                bits
+            } else {
+                u.leading_zeros().saturating_sub(128 - bits)
+            };
+            Ok(count_result(lz))
+        }
+        "cttz" | "cttz_nonzero" if args.len() == 1 => {
+            let (v, bits, _) = require_int(&args[0])?;
+            let u = truncate_bits(v as u128, bits);
+            if name == "cttz_nonzero" && u == 0 {
+                return Err(Trap::Ub("cttz_nonzero(0)"));
+            }
+            let tz = if u == 0 { bits } else { u.trailing_zeros() };
+            Ok(count_result(tz))
+        }
+        "ctpop" if args.len() == 1 => {
+            let (v, bits, _) = require_int(&args[0])?;
+            let u = truncate_bits(v as u128, bits);
+            Ok(count_result(u.count_ones()))
+        }
+        "bswap" if args.len() == 1 => {
+            let (v, bits, signed) = require_int(&args[0])?;
+            let u = truncate_bits(v as u128, bits);
+            let swapped = match bits {
+                8 => u,
+                16 => u128::from((u as u16).swap_bytes()),
+                32 => u128::from((u as u32).swap_bytes()),
+                64 => u128::from((u as u64).swap_bytes()),
+                128 => u.swap_bytes(),
+                _ => return Err(Trap::Unsupported("bswap on non-standard width")),
+            };
+            Ok(Value::int(swapped, bits, signed))
+        }
+        "bitreverse" if args.len() == 1 => {
+            let (v, bits, signed) = require_int(&args[0])?;
+            let u = truncate_bits(v as u128, bits);
+            let rev = if bits >= 128 {
+                u.reverse_bits()
+            } else {
+                u.reverse_bits() >> (128 - bits)
+            };
+            Ok(Value::int(rev, bits, signed))
+        }
+        "rotate_left" | "rotate_right" if args.len() == 2 => {
+            let (v, bits, signed) = require_int(&args[0])?;
+            let (n, _, _) = require_int(&args[1])?;
+            let shift = ((n as u128) % u128::from(bits)) as u32;
+            let u = truncate_bits(v as u128, bits);
+            let rot = if shift == 0 {
+                u
+            } else if name == "rotate_left" {
+                truncate_bits((u << shift) | (u >> (bits - shift)), bits)
+            } else {
+                truncate_bits((u >> shift) | (u << (bits - shift)), bits)
+            };
+            Ok(Value::int(rot, bits, signed))
+        }
+        "black_box" | "likely" | "unlikely" if args.len() == 1 => Ok(args[0].clone()),
+        "assume" if args.len() == 1 => {
+            if args[0].as_bool() == Some(false) {
+                return Err(Trap::Ub("assume(false)"));
+            }
+            Ok(Value::Unit)
+        }
+        "forget" if args.len() == 1 => Ok(Value::Unit),
+        "size_of" if !types.is_empty() => {
+            let size = table
+                .get(types[0])
+                .and_then(|d| d.layout.size)
+                .ok_or(Trap::Unsupported("size_of unsized/unknown type"))?;
+            Ok(Value::usize(size))
+        }
+        "min_align_of" | "align_of" if !types.is_empty() => {
+            let align = table
+                .get(types[0])
+                .and_then(|d| d.layout.align)
+                .ok_or(Trap::Unsupported("align_of unsized/unknown type"))?;
+            Ok(Value::usize(align))
+        }
+        "offset" | "arith_offset" if args.len() == 2 => {
+            let res_ty = result_ty.unwrap_or(TypeId(0));
+            binary(BinaryOp::Offset, &args[0], &args[1], res_ty, res_ty, table)
+        }
+        "copy_nonoverlapping" if args.len() == 3 => {
+            let count = args[2]
+                .as_int()
+                .ok_or(Trap::Ub("copy_nonoverlapping count is not an integer"))?;
+            if count < 0 {
+                return Err(Trap::Ub("negative copy_nonoverlapping count"));
+            }
+            if count == 0 {
+                return Ok(Value::Unit);
+            }
+            let src_place = Heap::place_of(&args[0])?;
+            let dst_place = Heap::place_of(&args[1])?;
+            let (super::heap::PlaceRef::Loc(src_loc), super::heap::PlaceRef::Loc(dst_loc)) =
+                (src_place, dst_place)
+            else {
+                return Err(Trap::Unsupported("copy_nonoverlapping on unsized place"));
+            };
+            if count == 1 {
+                let val = heap.read(&src_loc)?;
+                heap.write(&dst_loc, val)?;
+                return Ok(Value::Unit);
+            }
+            let (
+                Some(super::value::Step::Index(src_base)),
+                Some(super::value::Step::Index(dst_base)),
+            ) = (src_loc.path.last().copied(), dst_loc.path.last().copied())
+            else {
+                return Err(Trap::Unsupported(
+                    "copy_nonoverlapping with count > 1 on non-indexed pointer",
+                ));
+            };
+            let mut buf = Vec::with_capacity(count as usize);
+            for i in 0..(count as u64) {
+                let mut loc = src_loc.clone();
+                if let Some(last) = loc.path.last_mut() {
+                    *last = super::value::Step::Index(src_base + i);
+                }
+                buf.push(heap.read(&loc)?);
+            }
+            for (i, val) in buf.into_iter().enumerate() {
+                let mut loc = dst_loc.clone();
+                if let Some(last) = loc.path.last_mut() {
+                    *last = super::value::Step::Index(dst_base + i as u64);
+                }
+                heap.write(&loc, val)?;
+            }
+            Ok(Value::Unit)
+        }
+        _ => Err(Trap::Unsupported("intrinsic")),
+    }
 }

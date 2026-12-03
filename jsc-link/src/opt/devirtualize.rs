@@ -563,4 +563,59 @@ mod tests {
         let stats = devirt(&interns, &mut funcs);
         assert_eq!(stats.applied, 0);
     }
+
+    #[test]
+    fn translation_validation_devirtualize_preserves_semantics() {
+        let (interns, mut funcs) = setup(true);
+        let f_before = funcs
+            .get(&JsName::new("f".to_owned()))
+            .and_then(|r| r.as_ref().ok())
+            .expect("f before")
+            .clone();
+        let g_func = funcs
+            .get(&JsName::new("g".to_owned()))
+            .and_then(|r| r.as_ref().ok())
+            .expect("g")
+            .clone();
+        let stats = devirt(&interns, &mut funcs);
+        assert_eq!(stats.applied, 1);
+        let f_after = funcs
+            .get(&JsName::new("f".to_owned()))
+            .and_then(|r| r.as_ref().ok())
+            .expect("f after")
+            .clone();
+
+        let g_str = StrId(interns.strings.iter().position(|s| s == "g").unwrap() as u32);
+        let callees = BTreeMap::from([(g_str, &g_func)]);
+        let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+            Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+        };
+        let hooks = rcgjs_interp::Hooks::new(&hook);
+        let cases: Vec<rcgjs_interp::InputCase> = vec![
+            Box::new(|_| {
+                vec![
+                    rcgjs_interp::Value::int(0, 32, true),
+                    rcgjs_interp::Value::int(7, 32, true),
+                ]
+            }),
+            Box::new(|_| {
+                vec![
+                    rcgjs_interp::Value::int((-99_i32) as u32 as u128, 32, true),
+                    rcgjs_interp::Value::int(123, 32, true),
+                ]
+            }),
+        ];
+        rcgjs_interp::compare_funcs_with_callees(
+            &f_before,
+            &f_after,
+            &interns.types,
+            &interns,
+            &hooks,
+            Some(&callees),
+            Some(&callees),
+            false,
+            &cases,
+        )
+        .expect("devirtualization must preserve observable JIR-R semantics");
+    }
 }

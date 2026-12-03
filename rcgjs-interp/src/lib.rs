@@ -26,7 +26,10 @@ pub use value::*;
 use std::collections::BTreeMap;
 use std::fmt;
 
+use rcgjs_object::jir::interns::{Interns, StrId};
+use rcgjs_object::jir::repr::Func;
 use rcgjs_object::jir::semantic::{DirectItemRef, TypeId};
+use rcgjs_object::jir::types::TypeTable;
 
 /// Why an evaluation stopped without returning.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -246,4 +249,103 @@ impl Budget {
         self.remaining -= 1;
         Ok(())
     }
+}
+
+/// Evaluates `before` and `after` over each input constructed by `cases`, comparing canonicalized
+/// return/unwind outcomes, observable call/drop traces, and final pointee heap snapshots.
+///
+/// Fails with a descriptive diff on any semantic divergence OR if either side traps with
+/// `Trap::Unsupported` (preventing silent false passes).
+pub fn compare_funcs<F>(
+    before: &Func,
+    after: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    hooks: &Hooks<'_>,
+    cases: &[F],
+) -> Result<(), String>
+where
+    F: Fn(&mut Heap) -> Vec<Value>,
+{
+    compare_funcs_with_callees(
+        before, after, table, interns, hooks, None, None, false, cases,
+    )
+}
+
+/// A boxed input-case builder allocating any heap arguments and returning call arguments.
+pub type InputCase = Box<dyn Fn(&mut Heap) -> Vec<Value>>;
+
+/// Translation-validation comparator with optional callee maps for interprocedural passes
+/// (`inline`, `devirtualize`, `projection`, `prune_drops`, `prune_invoke`).
+///
+/// When `ignore_resolved_call_events` is `true`, `Event::Call` entries whose `link_name` was
+/// resolved in the corresponding callee map are filtered out so inlining (which removes the
+/// call boundary while preserving all inner side effects, drops, heap mutations, and return/unwind
+/// outcomes) validates cleanly.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "translation validator accepts before/after funcs, optional callee tables, and comparison options"
+)]
+pub fn compare_funcs_with_callees<F>(
+    before: &Func,
+    after: &Func,
+    table: &TypeTable,
+    interns: &Interns,
+    hooks: &Hooks<'_>,
+    before_callees: Option<&BTreeMap<StrId, &Func>>,
+    after_callees: Option<&BTreeMap<StrId, &Func>>,
+    ignore_resolved_call_events: bool,
+    cases: &[F],
+) -> Result<(), String>
+where
+    F: Fn(&mut Heap) -> Vec<Value>,
+{
+    let run_one =
+        |func: &Func, callees: Option<&BTreeMap<StrId, &Func>>, make_args: &F| -> Outcome {
+            let mut heap = Heap::new();
+            let args = make_args(&mut heap);
+            let tracked: Vec<Value> = args
+                .iter()
+                .filter(|arg| matches!(arg, Value::Ptr(_) | Value::Slice { .. }))
+                .cloned()
+                .collect();
+            let (ret, mut trace) = {
+                let mut interp = ReprInterpreter::new(func, table, interns, hooks, &mut heap);
+                if let Some(map) = callees {
+                    interp = interp.with_callees(map);
+                }
+                let ret = interp.run(args);
+                (ret, interp.trace)
+            };
+            if ignore_resolved_call_events {
+                if let Some(map) = callees {
+                    trace.retain(|ev| {
+                    !matches!(ev, Event::Call { callee, .. } if map.contains_key(&callee.link_name))
+                });
+                }
+            }
+            Outcome {
+                ret,
+                trace,
+                pointees: pointee_snapshots(&tracked, &heap),
+            }
+        };
+
+    for (idx, make_args) in cases.iter().enumerate() {
+        let out_before = Canon::new().outcome(&run_one(before, before_callees, make_args));
+        let out_after = Canon::new().outcome(&run_one(after, after_callees, make_args));
+        if matches!(out_before.ret, Err(Trap::Unsupported(_)))
+            || matches!(out_after.ret, Err(Trap::Unsupported(_)))
+        {
+            return Err(format!(
+                "case #{idx} hit Trap::Unsupported:\n  before: {out_before:?}\n  after:  {out_after:?}"
+            ));
+        }
+        if out_before != out_after {
+            return Err(format!(
+                "case #{idx} diverged:\n  before: {out_before:?}\n  after:  {out_after:?}"
+            ));
+        }
+    }
+    Ok(())
 }

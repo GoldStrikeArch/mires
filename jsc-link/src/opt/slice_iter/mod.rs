@@ -16,16 +16,17 @@ use super::cfg::{Cfg, DefUse};
 pub struct SliceIteratorLoop {
     #[cfg(test)]
     pub(crate) adapter: IteratorIdentity,
-    #[cfg(test)]
+    pub(crate) preheader: RBlockId,
     pub(crate) header: RBlockId,
-    #[cfg(test)]
     pub(crate) direct: RBlockId,
-    #[cfg(test)]
     pub(crate) body: RBlockId,
-    #[cfg(test)]
+    pub(crate) exit: RBlockId,
+    pub(crate) source: ValueId,
+    pub(crate) len: ValueId,
+    pub(crate) bound_len: ValueId,
     pub(crate) cursor: ValueId,
-    #[cfg(test)]
     pub(crate) body_cursor: ValueId,
+    pub(crate) next: ValueId,
     #[cfg(test)]
     pub(crate) enumerate_index: ValueId,
     #[cfg(test)]
@@ -34,6 +35,24 @@ pub struct SliceIteratorLoop {
     pub(crate) byte_ty: TypeId,
     #[cfg(test)]
     pub(crate) cursor_ty: TypeId,
+}
+
+impl SliceIteratorLoop {
+    pub(crate) fn to_witness(&self) -> super::witness::Witness {
+        super::witness::Witness::SliceCursorLoop {
+            preheader: self.preheader,
+            header: self.header,
+            direct: self.direct,
+            body: self.body,
+            exit: self.exit,
+            source: self.source,
+            len: self.len,
+            bound_len: self.bound_len,
+            cursor: self.cursor,
+            body_cursor: self.body_cursor,
+            next: self.next,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2121,16 +2140,17 @@ fn apply(func: &mut Func, found: LoopMatch) -> SliceIteratorLoop {
             Adapter::Plain => IteratorIdentity::Slice,
             Adapter::Enumerate => IteratorIdentity::Enumerate,
         },
-        #[cfg(test)]
+        preheader: found.preheader,
         header: found.header,
-        #[cfg(test)]
         direct,
-        #[cfg(test)]
         body: found.body,
-        #[cfg(test)]
+        exit: found.exit,
+        source: found.source,
+        len: found.len,
+        bound_len,
         cursor,
-        #[cfg(test)]
         body_cursor,
+        next,
         #[cfg(test)]
         enumerate_index: index,
         #[cfg(test)]

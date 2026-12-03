@@ -424,17 +424,8 @@ fn run_slice_iter(
         return Ok(false);
     }
     stats.slice_iterator_loops_would_lower += lowered.len() as u32;
-    if witness::enabled() && cx.inject_fault {
-        if let Some(target) = witness::env_witness_fault() {
-            if target
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .any(|tok| matches!(tok, "slice-iterator" | "all" | "1"))
-            {
-                stats.witnesses_failed += 1;
-                return Err(Decline::Proof(ProofDecline::Witness));
-            }
-        }
-    }
+    let mut slice_witnesses: Vec<Witness> = lowered.iter().map(|l| l.to_witness()).collect();
+    checked(&mut slice_witnesses, func, cx, stats)?;
     if dce::run_with(func, cx.table, dce_options, witnesses) {
         stats.ast_dce_changed = true;
     }
@@ -459,7 +450,8 @@ fn checked(
             corrupt(witnesses, target);
         }
     }
-    let check_res = witness::check_all_with_context(witnesses, func, cx.table, cx.facts);
+    let check_res =
+        witness::check_all_with_interns(witnesses, func, cx.table, Some(cx.interns), cx.facts);
     if check_res.is_err() {
         stats.witnesses_failed += 1;
         return Err(Decline::Proof(ProofDecline::Witness));
@@ -469,22 +461,46 @@ fn checked(
 
 /// Falsifies all witnesses, or only the named witness class, for a transactional fallback test.
 fn corrupt(witnesses: &mut [Witness], target: &str) {
-    if matches!(target, "slice-iterator" | "prune-invoke") {
+    let tokens: Vec<&str> = target
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    let corrupt_all = tokens.iter().any(|tok| matches!(*tok, "all" | "1"));
+    let corrupt_slice_iter = corrupt_all || tokens.contains(&"slice-iterator");
+    if !corrupt_all && tokens.iter().all(|tok| matches!(*tok, "prune-invoke")) {
         return;
     }
     for witness in witnesses.iter_mut() {
         match witness {
-            Witness::ConstFold { result, .. } => *result = !*result,
-            Witness::BranchFold { taken, .. } => {
+            Witness::SliceCursorLoop { header, .. } => {
+                if corrupt_slice_iter {
+                    *header = crate::jir::repr::RBlockId(u32::MAX);
+                }
+            }
+            Witness::ConstFold { result, .. }
+                if !tokens.contains(&"slice-iterator") || corrupt_all =>
+            {
+                *result = !*result;
+            }
+            Witness::BranchFold { taken, .. }
+                if !tokens.contains(&"slice-iterator") || corrupt_all =>
+            {
                 *taken = crate::jir::repr::RBlockId(u32::MAX);
             }
-            Witness::BoundsRemoved { fact, .. } => {
+            Witness::BoundsRemoved { fact, .. }
+                if !tokens.contains(&"slice-iterator") || corrupt_all =>
+            {
                 *fact = super::witness::BoundsFact::Numeric {
                     index_hi: 1,
                     length_lo: 0,
                 }
             }
-            Witness::AlignedPrefix { result, .. } => *result = !*result,
+            Witness::AlignedPrefix { result, .. }
+                if !tokens.contains(&"slice-iterator") || corrupt_all =>
+            {
+                *result = !*result;
+            }
+            _ => {}
         }
     }
 }
@@ -500,7 +516,15 @@ fn verified_cx(func: &Func, cx: &PipelineCx<'_>, pass: &str) -> Result<(), Decli
     if !cx.verify_steps {
         return Ok(());
     }
-    verified(func, cx.table, pass)
+    crate::profile::time("opt.verify", || {
+        func.verify_carriers_with_interns(cx.interns, observed_carriers(func))
+            .map_err(|err| {
+                Decline::Lower(LowerDecline::Other {
+                    op: OpClass::Region,
+                    detail: format!("opt/{pass}: {err}"),
+                })
+            })
+    })
 }
 
 fn verified(func: &Func, table: &TypeTable, pass: &str) -> Result<(), Decline> {

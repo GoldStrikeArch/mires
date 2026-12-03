@@ -2292,11 +2292,19 @@ fn repr_rejects_move_of_loop_invariant_outer_value_across_backedge() {
 }
 
 #[test]
-fn repr_invoke_verifies_and_declines_interpretation() {
+fn repr_invoke_verifies_and_executes_normal_and_unwind_paths() {
     let mut interns = world();
     let name = interns.intern_str("may_throw");
+    let drop_name = interns.intern_str("drop_i32");
     let mut b = FuncBuilder::new(item(1), signature(vec![I32], I32));
     let arg = b.param(I32, ORIGIN);
+    let cell = b.cell(I32, false, ORIGIN);
+    b.effect(FuncBuilder::ENTRY, OpKind::CellAlloc(cell), ORIGIN);
+    b.effect(
+        FuncBuilder::ENTRY,
+        OpKind::CellStore { cell, v: arg },
+        ORIGIN,
+    );
     let normal = b.block();
     let unwind = b.block();
     let result = b.invoke_op(
@@ -2318,11 +2326,455 @@ fn repr_invoke_verifies_and_declines_interpretation() {
         (unwind, Vec::new()),
     );
     b.terminate(normal, RTerm::Return(Some(result)));
+    b.effect(
+        unwind,
+        OpKind::Drop {
+            root: Root::Cell(cell),
+            path: Vec::new(),
+            glue: DropGlue::Direct {
+                item: item(3),
+                link_name: drop_name,
+            },
+        },
+        ORIGIN,
+    );
     b.terminate(unwind, RTerm::Throw(None));
     let func = b.finish();
     func.verify(&interns.types).unwrap();
-    assert_eq!(
-        no_calls_func(&interns, &func, vec![i32_value(1)]).ret,
-        Err(Trap::Unsupported("exceptional call execution"))
+
+    // 1. Normal return skips unwind drops and delivers result in `normal`.
+    let ok_hook =
+        |_: &DirectItemRef, args: Vec<Value>| Ok(i32_value(args[0].as_int().unwrap() as i32 + 10));
+    let ok_hooks = Hooks::new(&ok_hook);
+    let ok_out = run_func(
+        &func,
+        &interns.types,
+        &interns,
+        vec![i32_value(5)],
+        &ok_hooks,
     );
+    assert_eq!(ok_out.ret, Ok(i32_value(15)));
+    assert!(
+        !ok_out
+            .trace
+            .iter()
+            .any(|ev| matches!(ev, Event::Drop { .. })),
+        "normal path must not run unwind cleanup drop"
+    );
+
+    // 2. Unwinding callee (via `with_callees` hitting `Assert`) transfers to `unwind`,
+    //    executes the cleanup `Drop`, and `Throw(None)` rethrows the original `Trap::Assert`.
+    let mut cb = FuncBuilder::new(item(2), signature(vec![I32], I32));
+    let c_arg = cb.param(I32, ORIGIN);
+    let c_zero = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        I32,
+        ORIGIN,
+    );
+    let is_pos = cb.op(
+        FuncBuilder::ENTRY,
+        OpKind::Binary {
+            op: BinaryOp::Gt,
+            l: c_arg,
+            r: c_zero,
+            ty: I32,
+        },
+        BOOL,
+        ORIGIN,
+    );
+    cb.effect(
+        FuncBuilder::ENTRY,
+        OpKind::Assert {
+            cond: is_pos,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: c_zero,
+                index: c_arg,
+            },
+            track_caller: CallerLocation::None,
+        },
+        ORIGIN,
+    );
+    cb.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(c_arg)));
+    let callee = cb.finish();
+
+    let callees = BTreeMap::from([(name, &callee)]);
+    let mut heap = Heap::new();
+    let unused_hook = |_: &DirectItemRef, _: Vec<Value>| Err(Trap::Hook("unused".to_owned()));
+    let hooks = Hooks::new(&unused_hook);
+    let mut interp = ReprInterpreter::new(&func, &interns.types, &interns, &hooks, &mut heap)
+        .with_callees(&callees);
+    let err = interp.run(vec![i32_value(-3)]).unwrap_err();
+    assert_eq!(err, Trap::Assert("bounds check"));
+    assert_eq!(
+        interp.trace,
+        vec![
+            Event::Call {
+                callee: DirectItemRef {
+                    item: item(2),
+                    link_name: name,
+                },
+                args: vec![i32_value(-3)],
+                result: Err(Trap::Assert("bounds check")),
+            },
+            Event::Drop {
+                ty: I32,
+                value: i32_value(-3),
+            },
+        ]
+    );
+}
+
+#[test]
+fn u128_overflow_comparisons_and_float_to_int_do_not_clamp_at_i128_max() {
+    let mut interns = world();
+    const U128: TypeId = TypeId(100);
+    const PAIR_U128_BOOL: TypeId = TypeId(101);
+    const F64: TypeId = TypeId(102);
+
+    let mut u128_desc = descriptor(
+        U128,
+        TypeKind::Integer {
+            signed: false,
+            bits: 128,
+        },
+        16,
+    );
+    u128_desc.js.int = Some(IntFacts {
+        signed: false,
+        bits: 128,
+        repr: IntRepr::BigInt,
+    });
+    interns.intern_type(u128_desc);
+    interns.intern_type(descriptor(
+        PAIR_U128_BOOL,
+        TypeKind::Tuple(vec![U128, BOOL]),
+        24,
+    ));
+    interns.intern_type(descriptor(F64, TypeKind::Float { bits: 64 }, 8));
+
+    let hi = Value::int(u128::MAX - 5, 128, false);
+    let ten = Value::int(10, 128, false);
+    let three = Value::int(3, 128, false);
+    let i128_max_plus_1 = Value::int((i128::MAX as u128) + 1, 128, false);
+
+    // `(i128::MAX as u128) + 1` MUST NOT overflow `u128`!
+    let add_ok = eval::binary(
+        BinaryOp::AddWithOverflow,
+        &Value::int(i128::MAX as u128, 128, false),
+        &Value::int(1, 128, false),
+        U128,
+        PAIR_U128_BOOL,
+        &interns.types,
+    )
+    .unwrap();
+    assert_eq!(
+        add_ok,
+        Value::Aggregate {
+            ty: PAIR_U128_BOOL,
+            variant: 0,
+            fields: vec![i128_max_plus_1.clone(), Value::Bool(false)],
+        }
+    );
+
+    // `(u128::MAX - 5) + 10` MUST overflow `u128` and wrap to `4`!
+    let add_ovf = eval::binary(
+        BinaryOp::AddWithOverflow,
+        &hi,
+        &ten,
+        U128,
+        PAIR_U128_BOOL,
+        &interns.types,
+    )
+    .unwrap();
+    assert_eq!(
+        add_ovf,
+        Value::Aggregate {
+            ty: PAIR_U128_BOOL,
+            variant: 0,
+            fields: vec![Value::int(4, 128, false), Value::Bool(true)],
+        }
+    );
+
+    // `(u128::MAX - 5) - 3` MUST NOT overflow `u128`!
+    let sub_ok = eval::binary(
+        BinaryOp::SubWithOverflow,
+        &hi,
+        &three,
+        U128,
+        PAIR_U128_BOOL,
+        &interns.types,
+    )
+    .unwrap();
+    assert_eq!(
+        sub_ok,
+        Value::Aggregate {
+            ty: PAIR_U128_BOOL,
+            variant: 0,
+            fields: vec![Value::int(u128::MAX - 8, 128, false), Value::Bool(false)],
+        }
+    );
+
+    // `((i128::MAX as u128) + 1) * 1` MUST NOT overflow `u128`!
+    let mul_ok = eval::binary(
+        BinaryOp::MulWithOverflow,
+        &i128_max_plus_1,
+        &Value::int(1, 128, false),
+        U128,
+        PAIR_U128_BOOL,
+        &interns.types,
+    )
+    .unwrap();
+    assert_eq!(
+        mul_ok,
+        Value::Aggregate {
+            ty: PAIR_U128_BOOL,
+            variant: 0,
+            fields: vec![i128_max_plus_1, Value::Bool(false)],
+        }
+    );
+
+    // Unsigned comparison: `u128::MAX - 5 > 10` MUST be `true` (not signed `-6 < 10`)!
+    assert_eq!(
+        eval::binary(BinaryOp::Gt, &hi, &ten, U128, BOOL, &interns.types).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        eval::binary(BinaryOp::Lt, &hi, &ten, U128, BOOL, &interns.types).unwrap(),
+        Value::Bool(false)
+    );
+
+    // `FloatToInt` for `f64::INFINITY as u128` clamps to `u128::MAX`, not `i128::MAX`!
+    let heap = Heap::new();
+    let clamped = eval::cast(
+        CastKind::FloatToInt,
+        &Value::float(f64::INFINITY, 64),
+        U128,
+        &interns.types,
+        &heap,
+    )
+    .unwrap();
+    assert_eq!(clamped, Value::int(u128::MAX, 128, false));
+}
+
+#[test]
+fn intrinsics_convert_and_compare_funcs_work_end_to_end() {
+    let mut interns = world();
+    let mut u32_desc = descriptor(
+        TypeId(110),
+        TypeKind::Integer {
+            signed: false,
+            bits: 32,
+        },
+        4,
+    );
+    u32_desc.js.int = Some(IntFacts {
+        signed: false,
+        bits: 32,
+        repr: IntRepr::Number,
+    });
+    const U32: TypeId = TypeId(110);
+    interns.intern_type(u32_desc);
+
+    let s_wadd = interns.intern_str("wrapping_add");
+    let s_sadd = interns.intern_str("saturating_add");
+    let s_ctlz = interns.intern_str("ctlz");
+    let s_cttz = interns.intern_str("cttz");
+    let s_ctpop = interns.intern_str("ctpop");
+    let s_bswap = interns.intern_str("bswap");
+    let s_bitrev = interns.intern_str("bitreverse");
+    let s_bb = interns.intern_str("black_box");
+    let s_likely = interns.intern_str("likely");
+    let s_assume = interns.intern_str("assume");
+    let s_copy = interns.intern_str("copy_nonoverlapping");
+
+    // Verify all pure bit/arithmetic intrinsics directly via `eval::intrinsic`.
+    let mut heap = Heap::new();
+    assert_eq!(
+        eval::intrinsic(
+            "wrapping_add",
+            &[],
+            &[
+                Value::int(u32::MAX as u128, 32, false),
+                Value::int(2, 32, false)
+            ],
+            Some(U32),
+            &interns.types,
+            &mut heap
+        )
+        .unwrap(),
+        Value::int(1, 32, false)
+    );
+    assert_eq!(
+        eval::intrinsic(
+            "saturating_add",
+            &[],
+            &[
+                Value::int(u32::MAX as u128, 32, false),
+                Value::int(5, 32, false)
+            ],
+            Some(U32),
+            &interns.types,
+            &mut heap
+        )
+        .unwrap(),
+        Value::int(u32::MAX as u128, 32, false)
+    );
+    assert_eq!(
+        eval::intrinsic(
+            "ctlz",
+            &[],
+            &[Value::int(0x0010_0000, 32, false)],
+            Some(U32),
+            &interns.types,
+            &mut heap
+        )
+        .unwrap(),
+        Value::int(11, 32, false)
+    );
+    assert_eq!(
+        eval::intrinsic(
+            "cttz",
+            &[],
+            &[Value::int(0x0010_0000, 32, false)],
+            Some(U32),
+            &interns.types,
+            &mut heap
+        )
+        .unwrap(),
+        Value::int(20, 32, false)
+    );
+    assert_eq!(
+        eval::intrinsic(
+            "ctpop",
+            &[],
+            &[Value::int(0b101101, 32, false)],
+            Some(U32),
+            &interns.types,
+            &mut heap
+        )
+        .unwrap(),
+        Value::int(4, 32, false)
+    );
+    assert_eq!(
+        eval::intrinsic(
+            "bswap",
+            &[],
+            &[Value::int(0x1234_5678, 32, false)],
+            Some(U32),
+            &interns.types,
+            &mut heap
+        )
+        .unwrap(),
+        Value::int(0x7856_3412, 32, false)
+    );
+    assert_eq!(
+        eval::intrinsic(
+            "bitreverse",
+            &[],
+            &[Value::int(0x8000_0001, 32, false)],
+            Some(U32),
+            &interns.types,
+            &mut heap
+        )
+        .unwrap(),
+        Value::int(0x8000_0001, 32, false)
+    );
+    let _ = (
+        s_wadd, s_sadd, s_ctlz, s_cttz, s_ctpop, s_bswap, s_bitrev, s_copy,
+    );
+
+    // Build two equivalent funcs: `before` uses `black_box` + `likely` + `assume` + `Convert`,
+    // `after` computes the simplified result directly, and validate with `compare_funcs`!
+    let mut b1 = FuncBuilder::new(item(10), signature(vec![U32], U32));
+    let x1 = b1.param(U32, ORIGIN);
+    let t_true = b1.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 1 }),
+        BOOL,
+        ORIGIN,
+    );
+    let lk = b1.op(
+        FuncBuilder::ENTRY,
+        OpKind::Intrinsic {
+            name: s_likely,
+            types: Vec::new(),
+            args: vec![t_true],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        BOOL,
+        ORIGIN,
+    );
+    b1.effect(
+        FuncBuilder::ENTRY,
+        OpKind::Intrinsic {
+            name: s_assume,
+            types: Vec::new(),
+            args: vec![lk],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        ORIGIN,
+    );
+    let bb = b1.op(
+        FuncBuilder::ENTRY,
+        OpKind::Intrinsic {
+            name: s_bb,
+            types: vec![U32],
+            args: vec![x1],
+            fallback: None,
+            track_caller: CallerLocation::None,
+        },
+        U32,
+        ORIGIN,
+    );
+    let conv = b1.op(
+        FuncBuilder::ENTRY,
+        OpKind::Convert {
+            v: bb,
+            from: rcgjs_object::jir::repr::Carrier::Baseline,
+            to: rcgjs_object::jir::repr::Carrier::SliceView,
+        },
+        U32,
+        ORIGIN,
+    );
+    b1.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(conv)));
+    let f_before = b1.finish();
+
+    let mut b2 = FuncBuilder::new(item(10), signature(vec![U32], U32));
+    let x2 = b2.param(U32, ORIGIN);
+    b2.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(x2)));
+    let f_after = b2.finish();
+
+    let hook = |_: &DirectItemRef, _: Vec<Value>| Err(Trap::Hook("unused".to_owned()));
+    let hooks = Hooks::new(&hook);
+    let cases: Vec<InputCase> = vec![
+        Box::new(|_| vec![Value::int(0, 32, false)]),
+        Box::new(|_| vec![Value::int(42, 32, false)]),
+        Box::new(|_| vec![Value::int(u32::MAX as u128, 32, false)]),
+    ];
+    compare_funcs(
+        &f_before,
+        &f_after,
+        &interns.types,
+        &interns,
+        &hooks,
+        &cases,
+    )
+    .expect("equivalent funcs must pass compare_funcs");
+
+    // Divergent function MUST fail `compare_funcs`!
+    let mut b3 = FuncBuilder::new(item(10), signature(vec![U32], U32));
+    let _x3 = b3.param(U32, ORIGIN);
+    let z = b3.op(
+        FuncBuilder::ENTRY,
+        OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+        U32,
+        ORIGIN,
+    );
+    b3.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(z)));
+    let f_bad = b3.finish();
+    assert!(compare_funcs(&f_before, &f_bad, &interns.types, &interns, &hooks, &cases).is_err());
 }
