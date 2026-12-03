@@ -482,12 +482,14 @@ impl ShimElisionFlags {
             && !has("ptr_eq")
             && !has("dyn_from_raw")
             && !has("erase_indirect")
+            && !has("erase_array")
             && !has("_bv_enable")
             && !has("_extract_field_back")
             && !has("unproject_field")
             && !has("unproject_field_or");
         let elide_boxes = !has("box")
             && !has("erase_indirect")
+            && !has("erase_array")
             && (!has("tail_ref") || elide_tail_ref_boxes)
             && !has("field_ptr")
             && !has("nv_box_track_slot")
@@ -591,15 +593,15 @@ fn prepare_member_stmt(
             "globalThis.__rt._flatten_view_of = null;".to_owned()
         }
         "tail_ref" if flags.elide_tail_ref_boxes => {
-            "globalThis.__rt.tail_ref = (p) => { const slot = p.$p; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m }; };"
+            "globalThis.__rt.tail_ref = (p) => { const slot = p.$p; if (slot === null || typeof slot !== \"object\") return { $p: slot, $m: p.$m }; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m }; };"
                 .to_owned()
         }
         "tail_slice" if flags.elide_rc => {
-            "globalThis.__rt.tail_slice = (record, key, len) => ({ $b: record[key], $o: 0, $l: len });"
+            "globalThis.__rt.tail_slice = (record, key, len) => ({ $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len });"
                 .to_owned()
         }
         "tail_slice_raw" if flags.elide_rc => {
-            "globalThis.__rt.tail_slice_raw = (p, key) => ({ $b: p.$p.$b[p.$p.$o][key], $o: 0, $l: p.$m });"
+            "globalThis.__rt.tail_slice_raw = (p, key) => { const s = p.$p, r = s !== null && typeof s === \"object\" ? s.$b[s.$o] : s; return { $b: r !== null && typeof r === \"object\" ? r[key] : r, $o: 0, $l: p.$m }; };"
                 .to_owned()
         }
         "_blocks" if flags.elide_blocks => "globalThis.__rt._blocks = null;".to_owned(),
@@ -1152,15 +1154,15 @@ fn render_shim(
                 "const $rt__flatten_view_of = null;".to_owned()
             }
             "tail_ref" if flags.elide_tail_ref_boxes => {
-                "let $rt_tail_ref = (p) => { const slot = p.$p; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m }; };"
+                "let $rt_tail_ref = (p) => { const slot = p.$p; if (slot === null || typeof slot !== \"object\") return { $p: slot, $m: p.$m }; let record = slot.$b[slot.$o]; if (record === undefined) { record = {}; slot.$b[slot.$o] = record; } return { $p: record, $m: p.$m }; };"
                     .to_owned()
             }
             "tail_slice" if flags.elide_rc => {
-                "let $rt_tail_slice = (record, key, len) => ({ $b: record[key], $o: 0, $l: len });"
+                "let $rt_tail_slice = (record, key, len) => ({ $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len });"
                     .to_owned()
             }
             "tail_slice_raw" if flags.elide_rc => {
-                "let $rt_tail_slice_raw = (p, key) => ({ $b: p.$p.$b[p.$p.$o][key], $o: 0, $l: p.$m });"
+                "let $rt_tail_slice_raw = (p, key) => { const s = p.$p, r = s !== null && typeof s === \"object\" ? s.$b[s.$o] : s; return { $b: r !== null && typeof r === \"object\" ? r[key] : r, $o: 0, $l: p.$m }; };"
                     .to_owned()
             }
             "_blocks" if flags.elide_blocks => "const $rt__blocks = null;".to_owned(),
@@ -2161,7 +2163,7 @@ mod tests {
         assert!(out.contains("let $rt__blk_get = () => undefined;"), "{out}");
         assert!(
             out.contains(
-                "let $rt_tail_slice = (record, key, len) => ({ $b: record[key], $o: 0, $l: len });"
+                "let $rt_tail_slice = (record, key, len) => ({ $b: record !== null && typeof record === \"object\" ? record[key] : record, $o: 0, $l: len });"
             ),
             "{out}"
         );

@@ -604,9 +604,18 @@ impl<'a, 'tcx> TypeCx<'a, 'tcx> {
         let sized = layout.is_some_and(|layout| layout.is_sized());
         LayoutFacts {
             size: layout.filter(|_| sized).map(|layout| layout.size.bytes()),
-            // For an unsized type `layout.size` is where the tail begins — the sized prefix —
-            // which is what `size_of_val` adds the measured tail to.
-            unsized_prefix: layout.filter(|_| !sized).map(|layout| layout.size.bytes()),
+            // For an unsized struct, record the actual unpadded byte offset of its unsized tail
+            // field (`layout.fields.offset(tail_idx)`), NOT `layout.size` (which rustc rounds up
+            // to `layout.align` and would double-count trailing prefix padding in `size_of_val`).
+            unsized_prefix: layout.filter(|_| !sized).map(|layout| {
+                let peeled = value::peel_transparent(tcx, ty);
+                if let Some((tail_idx, _)) = value::unsized_tail_indexed(tcx, peeled) {
+                    let peeled_layout = tcx.layout_of(typing_env().as_query_input(peeled)).ok();
+                    field_offset(peeled_layout.or(Some(layout)), tail_idx)
+                } else {
+                    layout.size.bytes()
+                }
+            }),
             align: layout.map(|layout| layout.align.abi.bytes()),
             sized: ty.is_sized(tcx, typing_env()),
             zst: value::is_zst(tcx, ty),

@@ -3249,38 +3249,57 @@ pub fn compute_fat_region_with_mode(
         }
     }
 
-    // Collect vtables, statics, and bare fn-ptrs referenced by `!R`.
+    // Collect all functions that stay in `!R` (`bstr`), plus their vtables, statics, and bare
+    // fn-ptrs. Crucially, any `f ∈ r_all \ r_up` called from `!R` becomes a `shared_clone` whose
+    // original body stays in `!R` (`fat_str = false`), so its callees, vtables, statics, and
+    // fn-ptrs are ALSO reachable in `!R` and must be closed transitively.
+    let mut bstr_funcs: BTreeSet<&str> = BTreeSet::new();
+    let mut bstr_q: VecDeque<&str> = VecDeque::new();
+    for af in &active_funcs {
+        if !r_all.contains(af.name.as_str()) && bstr_funcs.insert(af.name.as_str()) {
+            bstr_q.push_back(af.name.as_str());
+        }
+    }
     let mut bstr_vtables: BTreeSet<&str> = BTreeSet::new();
+    let mut bstr_vtable_methods: BTreeSet<&str> = BTreeSet::new();
     let mut bstr_statics: BTreeSet<&str> = BTreeSet::new();
     let mut bstr_fn_ptrs: BTreeSet<&str> = BTreeSet::new();
-    for af in &active_funcs {
-        if r_all.contains(af.name.as_str()) {
-            continue;
-        }
-        if let Some(vts) = func_vtables.get(af.name.as_str()) {
+    while let Some(cur) = bstr_q.pop_front() {
+        if let Some(vts) = func_vtables.get(cur) {
             let mut vt_q: VecDeque<&str> = vts.iter().copied().collect();
             while let Some(vt) = vt_q.pop_front() {
                 if bstr_vtables.insert(vt) {
-                    let (_, _, _, supers) = vtable_info(vt);
+                    let (_, _, methods, supers) = vtable_info(vt);
+                    for m in methods {
+                        bstr_vtable_methods.insert(m);
+                        if r_all.contains(m) && !r_up.contains(m) && bstr_funcs.insert(m) {
+                            bstr_q.push_back(m);
+                        }
+                    }
                     for sv in supers {
                         vt_q.push_back(sv);
                     }
                 }
             }
         }
-        if let Some(sts) = func_statics.get(af.name.as_str()) {
+        if let Some(sts) = func_statics.get(cur) {
             bstr_statics.extend(sts.iter().copied());
         }
-        if let Some(fps) = func_fn_ptrs.get(af.name.as_str()) {
-            bstr_fn_ptrs.extend(fps.iter().copied());
+        if let Some(fps) = func_fn_ptrs.get(cur) {
+            for &fp in fps {
+                bstr_fn_ptrs.insert(fp);
+                if r_all.contains(fp) && !r_up.contains(fp) && bstr_funcs.insert(fp) {
+                    bstr_q.push_back(fp);
+                }
+            }
         }
-    }
-
-    // Also collect every method referenced by a `!R` vtable.
-    let mut bstr_vtable_methods: BTreeSet<&str> = BTreeSet::new();
-    for &vt in &bstr_vtables {
-        let (_, _, methods, _) = vtable_info(vt);
-        bstr_vtable_methods.extend(methods);
+        if let Some(callees) = callees_of.get(cur) {
+            for &callee in callees {
+                if r_all.contains(callee) && !r_up.contains(callee) && bstr_funcs.insert(callee) {
+                    bstr_q.push_back(callee);
+                }
+            }
+        }
     }
 
     // Check statics whose type carries `&str`: must not be shared between `R` and `!R`, and must
@@ -3384,7 +3403,7 @@ pub fn compute_fat_region_with_mode(
     // Check already-committed `native_bodies` (e.g. `NativeMap` / `NativeBox`): they were emitted
     // against `fat_str = true`, so `!R` must never reference one whose signature carries `&str`.
     for af in &active_funcs {
-        if r_all.contains(af.name.as_str()) {
+        if !bstr_funcs.contains(af.name.as_str()) {
             continue;
         }
         let Some(rrefs) = func_repr_refs.get(af.name.as_str()) else {
@@ -3420,9 +3439,10 @@ pub fn compute_fat_region_with_mode(
 
     for &f in &r_all {
         let af = by_name[f];
-        let called_from_bstr = callers_of
-            .get(f)
-            .is_some_and(|cs| cs.iter().any(|c| !r_all.contains(c)))
+        let called_from_bstr = bstr_funcs.contains(f)
+            || callers_of
+                .get(f)
+                .is_some_and(|cs| cs.iter().any(|c| bstr_funcs.contains(c)))
             || bstr_vtable_methods.contains(f)
             || bstr_fn_ptrs.contains(f);
         if r_up.contains(f) {

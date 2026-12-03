@@ -675,6 +675,15 @@ impl<'a> JsCx<'a> {
                 let data = self.boxed_if_raw(ty, pointee, value);
                 Ok(ptr::fat_dyn(data, jsast::num(meta as f64)))
             }
+            _ if table.is_zst(pointee)
+                && !matches!(
+                    value::kind(table, table.peeled(pointee)),
+                    Some(TypeKind::Array { element, .. }) if !table.is_zst(*element)
+                ) =>
+            {
+                let align = value::align_of(table, pointee).unwrap_or(1).max(1);
+                Ok(jsast::num(align as f64))
+            }
             _ => {
                 let value = self.const_expr_at(inner, pointee, depth + 1)?;
                 if table.is_indirect(pointee) {
@@ -693,10 +702,10 @@ impl<'a> JsCx<'a> {
                         if is_immut && !elements.is_empty() && !table.is_indirect(*element) {
                             self.maybe_hoist_memory_slot(elements, *element, value)
                         } else {
-                            self.maybe_hoist_const_ref(inner, ty, value)
+                            self.maybe_hoist_const_ref(inner, ty, pointee, value)
                         }
                     } else {
-                        self.maybe_hoist_const_ref(inner, ty, value)
+                        self.maybe_hoist_const_ref(inner, ty, pointee, value)
                     };
                     Ok(self.boxed_if_raw(ty, pointee, value))
                 } else {
@@ -722,11 +731,17 @@ impl<'a> JsCx<'a> {
         }
     }
 
-    /// Hoists a pure immutable promoted constant object (e.g. `&RawWakerVTable::new(...)`) to a
-    /// shared module-level `const $cr$h<hash>` binding so repeated calls and cross-function uses
-    /// observe identical JS object identity (`ptr::eq`, `Waker::will_wake`) without per-call
-    /// allocation.
-    fn maybe_hoist_const_ref(&mut self, inner: &ConstTree, ty: TypeId, value: Expr) -> Expr {
+    /// Hoists a pure immutable promoted constant object or array/tuple (e.g.
+    /// `&RawWakerVTable::new(...)`, `const X: &'static Big = &(...)`) to a shared module-level
+    /// `const $cr$h<hash>` binding so repeated calls and cross-function uses observe identical JS
+    /// object identity (`ptr::eq`, `Waker::will_wake`) without per-call allocation.
+    fn maybe_hoist_const_ref(
+        &mut self,
+        inner: &ConstTree,
+        ty: TypeId,
+        pointee: TypeId,
+        value: Expr,
+    ) -> Expr {
         if self.items.is_empty() {
             return value;
         }
@@ -737,14 +752,25 @@ impl<'a> JsCx<'a> {
                     | TypeKind::RawPointer { mutable: false, .. }
             )
         );
+        let is_nonempty_container = matches!(
+            &value,
+            Expr::Object(entries) if !entries.is_empty()
+        ) || matches!(
+            &value,
+            Expr::Array(elems) if !elems.is_empty()
+        );
         if !is_immut_ptr
-            || !matches!(&value, Expr::Object(entries) if !entries.is_empty())
+            || !is_nonempty_container
             || !const_tree_pure_for_hoist(inner)
-            || !expr_hoistable_const_ref(&value)
+            || !expr_hoistable_const_ref(&value, true)
         {
             return value;
         }
-        let key = jsast::expr_to_string(&value);
+        let key = format!(
+            "{:032x}:{}",
+            self.table.peeled(pointee).0,
+            jsast::expr_to_string(&value)
+        );
         let name = hoisted_name("$cr", &key);
         self.state
             .hoisted_consts
@@ -889,13 +915,46 @@ impl<'a> JsCx<'a> {
     ) -> Expr {
         if self.items.is_empty()
             || !elements.iter().all(const_tree_pure_for_hoist)
-            || !expr_hoistable_const_ref(&value)
+            || !expr_hoistable_const_ref(&value, true)
         {
             return value;
         }
+        let peeled_elem = self.table.peeled(elem_ty);
+        // Under `fat_str`, share the backing `$fs$h...$b` buffer between `&'static str` literals
+        // and CTFE-folded `*const u8` / `&[u8]` / `&[u8; N]` byte constants with identical UTF-8
+        // bytes (e.g. `const STR: &str = "hello"; STR as *const str as *const u8`).
+        if self.fat_str
+            && !elements.is_empty()
+            && matches!(
+                value::kind(self.table, peeled_elem),
+                Some(TypeKind::Integer {
+                    signed: false,
+                    bits: 8,
+                })
+            )
+        {
+            let mut bytes = Vec::with_capacity(elements.len());
+            let mut all_bytes = true;
+            for el in elements {
+                if let ConstTree::Scalar { bits, .. } = el {
+                    if *bits <= u8::MAX as u128 {
+                        bytes.push(*bits as u8);
+                        continue;
+                    }
+                }
+                all_bytes = false;
+                break;
+            }
+            if all_bytes {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let fat = self.fat_str_literal(text);
+                    return jsast::member(fat, "$b");
+                }
+            }
+        }
         let elem_size = self
             .table
-            .get(self.table.peeled(elem_ty))
+            .get(peeled_elem)
             .and_then(|d| d.layout.size)
             .unwrap_or(0);
         let key = format!("{elem_size}:{}", jsast::expr_to_string(&value));
@@ -1463,9 +1522,10 @@ fn const_tree_pure_for_hoist(tree: &ConstTree) -> bool {
     }
 }
 
-/// Returns `true` when a lowered JS constant expression is pure, ES2018-load-safe (no `BigInt`),
-/// and free of runtime-helper calls so hoisting it to a top-level `const` is always safe.
-fn expr_hoistable_const_ref(expr: &Expr) -> bool {
+/// Returns `true` when a lowered JS constant expression is pure, target-safe (no `BigInt` on
+/// ES2018 targets), and free of runtime-helper calls so hoisting it to a top-level `const` is
+/// always safe.
+fn expr_hoistable_const_ref(expr: &Expr, allow_bigint: bool) -> bool {
     match expr {
         Expr::Num(_)
         | Expr::RawNum(_)
@@ -1474,13 +1534,22 @@ fn expr_hoistable_const_ref(expr: &Expr) -> bool {
         | Expr::Undefined
         | Expr::Null
         | Expr::Ident(_) => true,
-        Expr::Unary(_, inner) => expr_hoistable_const_ref(inner),
-        Expr::Object(entries) => entries.iter().all(|(_, v)| expr_hoistable_const_ref(v)),
-        Expr::Array(elems) => elems.iter().all(expr_hoistable_const_ref),
-        Expr::Arrow(_, jsast::ArrowBody::Expr(body)) => expr_hoistable_const_ref(body),
+        Expr::BigInt(_) => allow_bigint,
+        Expr::Unary(_, inner) => expr_hoistable_const_ref(inner, allow_bigint),
+        Expr::Object(entries) => entries
+            .iter()
+            .all(|(_, v)| expr_hoistable_const_ref(v, allow_bigint)),
+        Expr::Array(elems) => elems
+            .iter()
+            .all(|e| expr_hoistable_const_ref(e, allow_bigint)),
+        Expr::Arrow(_, jsast::ArrowBody::Expr(body)) => {
+            expr_hoistable_const_ref(body, allow_bigint)
+        }
         Expr::Call(callee, args) => {
             matches!(callee.as_ref(), Expr::Ident(name) if name != "BigInt")
-                && args.iter().all(expr_hoistable_const_ref)
+                && args
+                    .iter()
+                    .all(|a| expr_hoistable_const_ref(a, allow_bigint))
         }
         _ => false,
     }

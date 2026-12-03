@@ -3794,8 +3794,16 @@ fn strip_i32_u32_wrap(expr: &Expr) -> &Expr {
     }
 }
 
-fn match_bigint_as_32_inner(expr: &Expr) -> Option<&Expr> {
-    let inner = strip_i32_u32_wrap(expr);
+fn match_bigint_as_32_inner(expr: &Expr) -> Option<(&Expr, bool)> {
+    let (outer_unsigned, inner) = match expr {
+        Expr::Binary(JsBinOp::UShr, l, r) if const_i32(r) == Some(0) => {
+            (Some(true), strip_i32_u32_wrap(l))
+        }
+        Expr::Binary(JsBinOp::BitOr, l, r) if const_i32(r) == Some(0) => {
+            (Some(false), strip_i32_u32_wrap(l))
+        }
+        other => (None, other),
+    };
     let Expr::Call(num_callee, num_args) = inner else {
         return None;
     };
@@ -3815,25 +3823,34 @@ fn match_bigint_as_32_inner(expr: &Expr) -> Option<&Expr> {
     {
         return None;
     }
-    Some(&as_args[1])
+    let unsigned = outer_unsigned.unwrap_or(prop == "asUintN");
+    Some((&as_args[1], unsigned))
 }
 
-/// Matches `Number(BigInt.asIntN(32, X)) [| 0 | >>> 0]` (not shifted by 32n) -> `Some(X)`.
-fn match_bigint_unpack_lo(expr: &Expr) -> Option<&Expr> {
-    let arg = match_bigint_as_32_inner(expr)?;
+fn wrap_32_word(word: Expr, unsigned: bool) -> Expr {
+    if unsigned {
+        jsast::u32_wrap(word)
+    } else {
+        jsast::i32_wrap(word)
+    }
+}
+
+/// Matches `Number(BigInt.asIntN(32, X)) [| 0 | >>> 0]` (not shifted by 32n) -> `Some((X, unsigned))`.
+fn match_bigint_unpack_lo(expr: &Expr) -> Option<(&Expr, bool)> {
+    let (arg, unsigned) = match_bigint_as_32_inner(expr)?;
     if matches!(arg, Expr::Binary(JsBinOp::Shr, _, r) if is_bigint_const(r, 32)) {
         return None;
     }
-    Some(arg)
+    Some((arg, unsigned))
 }
 
-/// Matches `Number(BigInt.asIntN(32, X >> 32n)) [| 0 | >>> 0]` -> `Some(X)`.
-fn match_bigint_unpack_hi(expr: &Expr) -> Option<&Expr> {
-    let arg = match_bigint_as_32_inner(expr)?;
+/// Matches `Number(BigInt.asIntN(32, X >> 32n)) [| 0 | >>> 0]` -> `Some((X, unsigned))`.
+fn match_bigint_unpack_hi(expr: &Expr) -> Option<(&Expr, bool)> {
+    let (arg, unsigned) = match_bigint_as_32_inner(expr)?;
     let Expr::Binary(JsBinOp::Shr, l, r) = arg else {
         return None;
     };
-    is_bigint_const(r, 32).then_some(l.as_ref())
+    is_bigint_const(r, 32).then_some((l.as_ref(), unsigned))
 }
 
 /// Matches `(BigInt(hi_word) << 32n) | BigInt(lo >>> 0)` (in either operand order) and returns
@@ -4157,20 +4174,20 @@ fn rewrite_bigint_expr(expr: &mut Expr, env: &BigIntElideEnv, facts: &LoweringFa
             jsast::walk_expr_mut(self, e);
 
             // 1. Direct or tracked unpack of a packed local / cell / inline pack.
-            if let Some(src) = match_bigint_unpack_lo(e) {
+            if let Some((src, unsigned)) = match_bigint_unpack_lo(e) {
                 let repl = if let Some((_, lo, _)) = match_bigint_pack(src) {
-                    is_pure_atom(lo).then(|| jsast::i32_wrap(lo.clone()))
+                    is_pure_atom(lo).then(|| wrap_32_word(lo.clone(), unsigned))
                 } else if let Expr::Ident(id) = src {
                     self.env
                         .packed_var
                         .get(id)
-                        .map(|(lo, _)| jsast::i32_wrap(lo.clone()))
+                        .map(|(lo, _)| wrap_32_word(lo.clone(), unsigned))
                 } else if let Expr::Index(base, idx) = src {
                     if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
                         self.env
                             .packed_cell0
                             .get(c)
-                            .map(|(lo, _)| jsast::i32_wrap(lo.clone()))
+                            .map(|(lo, _)| wrap_32_word(lo.clone(), unsigned))
                     } else {
                         None
                     }
@@ -4182,20 +4199,20 @@ fn rewrite_bigint_expr(expr: &mut Expr, env: &BigIntElideEnv, facts: &LoweringFa
                     return;
                 }
             }
-            if let Some(src) = match_bigint_unpack_hi(e) {
+            if let Some((src, unsigned)) = match_bigint_unpack_hi(e) {
                 let repl = if let Some((_, _, hi)) = match_bigint_pack(src) {
-                    is_pure_atom(hi).then(|| jsast::i32_wrap(hi.clone()))
+                    is_pure_atom(hi).then(|| wrap_32_word(hi.clone(), unsigned))
                 } else if let Expr::Ident(id) = src {
                     self.env
                         .packed_var
                         .get(id)
-                        .map(|(_, hi)| jsast::i32_wrap(hi.clone()))
+                        .map(|(_, hi)| wrap_32_word(hi.clone(), unsigned))
                 } else if let Expr::Index(base, idx) = src {
                     if let (Expr::Ident(c), Some(0)) = (base.as_ref(), const_i32(idx)) {
                         self.env
                             .packed_cell0
                             .get(c)
-                            .map(|(_, hi)| jsast::i32_wrap(hi.clone()))
+                            .map(|(_, hi)| wrap_32_word(hi.clone(), unsigned))
                     } else {
                         None
                     }
@@ -4212,20 +4229,24 @@ fn rewrite_bigint_expr(expr: &mut Expr, env: &BigIntElideEnv, facts: &LoweringFa
             //    `(BigInt(hi [>>> 0]) << 32n) | BigInt(lo >>> 0)` where `lo` and `hi` unpack the
             //    same pure `BigInt` source `X`.
             if let Some((signed, lo_raw, hi_raw)) = match_bigint_pack(e) {
-                let lo_src = match_bigint_unpack_lo(lo_raw).cloned().or_else(|| {
-                    if let Expr::Ident(id) = strip_i32_u32_wrap(lo_raw) {
-                        self.env.unpacked_lo.get(id).cloned()
-                    } else {
-                        None
-                    }
-                });
-                let hi_src = match_bigint_unpack_hi(hi_raw).cloned().or_else(|| {
-                    if let Expr::Ident(id) = strip_i32_u32_wrap(hi_raw) {
-                        self.env.unpacked_hi.get(id).cloned()
-                    } else {
-                        None
-                    }
-                });
+                let lo_src = match_bigint_unpack_lo(lo_raw)
+                    .map(|(s, _)| s.clone())
+                    .or_else(|| {
+                        if let Expr::Ident(id) = strip_i32_u32_wrap(lo_raw) {
+                            self.env.unpacked_lo.get(id).cloned()
+                        } else {
+                            None
+                        }
+                    });
+                let hi_src = match_bigint_unpack_hi(hi_raw)
+                    .map(|(s, _)| s.clone())
+                    .or_else(|| {
+                        if let Expr::Ident(id) = strip_i32_u32_wrap(hi_raw) {
+                            self.env.unpacked_hi.get(id).cloned()
+                        } else {
+                            None
+                        }
+                    });
                 if let (Some(ls), Some(hs)) = (lo_src, hi_src) {
                     if ls == hs && is_pure_bigint_source(&ls) {
                         let is_canon = if signed {
@@ -4252,9 +4273,11 @@ fn rewrite_bigint_expr(expr: &mut Expr, env: &BigIntElideEnv, facts: &LoweringFa
 
 fn record_bigint_binding(env: &mut BigIntElideEnv, dst: &str, rhs: &Expr) {
     let lo_src = match_bigint_unpack_lo(rhs)
+        .map(|(e, _)| e)
         .filter(|e| is_pure_bigint_source(e))
         .cloned();
     let hi_src = match_bigint_unpack_hi(rhs)
+        .map(|(e, _)| e)
         .filter(|e| is_pure_bigint_source(e))
         .cloned();
     let packed = match_bigint_pack(rhs).and_then(|(signed, lo, hi)| {
@@ -4572,10 +4595,10 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
                 }
             }
             // Allowed read 2: `Number(BigInt.asIntN(32, n))` / `Number(BigInt.asIntN(32, n >> 32n))`.
-            if let Some(Expr::Ident(_)) = match_bigint_unpack_lo(expr) {
+            if let Some((Expr::Ident(_), _)) = match_bigint_unpack_lo(expr) {
                 return;
             }
-            if let Some(Expr::Ident(_)) = match_bigint_unpack_hi(expr) {
+            if let Some((Expr::Ident(_), _)) = match_bigint_unpack_hi(expr) {
                 return;
             }
             if let Expr::Assign(lhs, rhs) | Expr::CompoundAssign(_, lhs, rhs) = expr {
@@ -4665,15 +4688,15 @@ fn elide_nonzero_u64_niche_packs(body: &mut [Stmt]) {
             if matches!(expr, Expr::Arrow(..)) {
                 return;
             }
-            if let Some(Expr::Ident(n)) = match_bigint_unpack_lo(expr) {
+            if let Some((Expr::Ident(n), unsigned)) = match_bigint_unpack_lo(expr) {
                 if let Some((lo, _)) = self.0.get(n) {
-                    *expr = jsast::i32_wrap(lo.clone());
+                    *expr = wrap_32_word(lo.clone(), unsigned);
                     return;
                 }
             }
-            if let Some(Expr::Ident(n)) = match_bigint_unpack_hi(expr) {
+            if let Some((Expr::Ident(n), unsigned)) = match_bigint_unpack_hi(expr) {
                 if let Some((_, hi)) = self.0.get(n) {
-                    *expr = jsast::i32_wrap(hi.clone());
+                    *expr = wrap_32_word(hi.clone(), unsigned);
                     return;
                 }
             }
@@ -5627,6 +5650,45 @@ for (const a of sEdges) {{
         assert!(
             cell_nz_js.contains("(lo | hi) === 0 ? null : 1"),
             "NonZeroU64 niche should lower to (lo | hi) === 0 ? null : 1:\n{cell_nz_js}"
+        );
+
+        // 4. Unsigned `>>> 0` wrapper around `Number(BigInt.asIntN(32, nz))` (as emitted inside
+        //    `pack_bigint(false, ...)`) must stay unsigned `>>> 0`, never degrading to `| 0`.
+        let (nz_lo2, nz_hi2) = unpack_bigint_exprs(jsast::id("nz"));
+        let nz_iife2 = jsast::call(
+            Expr::Arrow(
+                vec!["d".into()],
+                ArrowBody::Expr(Box::new(jsast::cond(
+                    jsast::binary(JsBinOp::StrictEq, jsast::id("d"), jsast::bigint(0u32)),
+                    jsast::null(),
+                    jsast::id("d"),
+                ))),
+            ),
+            vec![pack_bigint(false, jsast::id("lo"), jsast::id("hi"))],
+        );
+        let mut unsigned_nz_body = vec![
+            jsast::lets(vec![("nz".into(), None), ("out".into(), None)]),
+            jsast::assign_stmt(jsast::id("nz"), nz_iife2),
+            Stmt::If(
+                jsast::binary(JsBinOp::StrictNe, jsast::id("nz"), jsast::null()),
+                vec![jsast::assign_stmt(
+                    jsast::id("out"),
+                    pack_bigint(false, nz_lo2, nz_hi2),
+                )],
+                None,
+            ),
+            Stmt::Return(Some(jsast::id("out"))),
+        ];
+        elide_dead_bigint_unpack_repack(&mut unsigned_nz_body, &LoweringFacts::default());
+        let unsigned_nz_js = jsast::stmt_to_string(&jsast::function(
+            "unsigned_nz",
+            vec!["lo".into(), "hi".into()],
+            unsigned_nz_body,
+        ));
+        assert!(
+            unsigned_nz_js.contains("BigInt(lo >>> 0)")
+                && unsigned_nz_js.contains("BigInt(hi >>> 0)"),
+            "NonZeroU64 repack must preserve unsigned >>> 0 inside BigInt(...):\n{unsigned_nz_js}"
         );
     }
 

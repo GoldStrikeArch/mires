@@ -502,7 +502,7 @@ impl Intrinsic<'_, '_> {
                 )))
             }
             _ => match table.unsized_tail(ty) {
-                Some(tail) => self.size_of_tail(ty, tail.ty, size),
+                Some(_) => self.size_of_tail(ty, size),
                 None => Ok(self.unsupported(
                     "the size of this type is not known to rustc_codegen_js".to_owned(),
                 )),
@@ -510,14 +510,42 @@ impl Intrinsic<'_, '_> {
         }
     }
 
-    /// `size_of_val` / `align_of_val` of a struct with an unsized tail (`[T]`, `str`, or `dyn`).
-    fn size_of_tail(&mut self, ty: TypeId, tail: TypeId, size: bool) -> Res<Outcome> {
+    /// `size_of_val` / `align_of_val` of a struct with an unsized tail (`[T]`, `str`, `dyn`, or
+    /// arbitrarily nested unsized-tail structs such as `Outer<Inner<dyn Trait>>`).
+    fn size_of_tail(&mut self, ty: TypeId, size: bool) -> Res<Outcome> {
         let table = self.cx.table;
-        let Some(align) = value::align_of(table, ty) else {
-            return Err(decline(
-                OpClass::Intrinsic,
-                "`align_of_val` of a struct with an unsized tail the table records no layout for",
-            ));
+        let mut layers: Vec<(u64, u64)> = Vec::new();
+        let mut cur = table.peeled(ty);
+        for _ in 0..16 {
+            let Some(tail) = table.unsized_tail(cur) else {
+                break;
+            };
+            let Some(align) = value::align_of(table, cur) else {
+                return Err(decline(
+                    OpClass::Intrinsic,
+                    "`align_of_val` of a struct with an unsized tail the table records no layout for",
+                ));
+            };
+            let prefix = if size {
+                table
+                    .get(cur)
+                    .and_then(|descriptor| descriptor.layout.unsized_prefix)
+                    .ok_or_else(|| {
+                        decline(
+                            OpClass::Intrinsic,
+                            "`size_of_val` of a struct with an unsized tail, whose sized prefix the \
+                             type table records no size for",
+                        )
+                    })?
+            } else {
+                0
+            };
+            layers.push((prefix, align));
+            cur = table.peeled(tail.ty);
+        }
+        let Some(&(_, outer_align)) = layers.first() else {
+            return Ok(self
+                .unsupported("the size of this type is not known to rustc_codegen_js".to_owned()));
         };
         let round_up = |value: Expr, align_expr: Expr| -> Expr {
             jsast::binary(
@@ -530,24 +558,11 @@ impl Intrinsic<'_, '_> {
                 align_expr,
             )
         };
-        let prefix = || -> Res<u64> {
-            table
-                .get(ty)
-                .and_then(|descriptor| descriptor.layout.unsized_prefix)
-                .ok_or_else(|| {
-                    decline(
-                        OpClass::Intrinsic,
-                        "`size_of_val` of a struct with an unsized tail, whose sized prefix the \
-                         type table records no size for",
-                    )
-                })
-        };
-        match value::kind(table, table.peeled(tail)) {
+        match value::kind(table, cur) {
             Some(TypeKind::Slice(element)) => {
                 if !size {
-                    return Ok(Outcome::Value(self.usize_literal(align)?));
+                    return Ok(Outcome::Value(self.usize_literal(outer_align)?));
                 }
-                let prefix = prefix()?;
                 let Some(stride) = value::size_of(table, *element) else {
                     return Err(decline(
                         OpClass::Intrinsic,
@@ -555,77 +570,98 @@ impl Intrinsic<'_, '_> {
                     ));
                 };
                 let elem_align = value::align_of(table, *element).unwrap_or(1);
-                let prefix_expr = self.usize_literal(prefix)?;
                 let meta = super::ptr::meta(self.arg(0)?);
-                let tail_bytes = match stride {
+                let mut cur_size = match stride {
+                    0 => jsast::num(0.0),
                     1 => meta,
                     stride => jsast::binary(BinOp::Mul, meta, jsast::num(stride as f64)),
                 };
-                let raw_total = jsast::binary(BinOp::Add, prefix_expr, tail_bytes);
-                let total = if align > elem_align {
-                    round_up(raw_total, self.usize_literal(align)?)
-                } else {
-                    raw_total
-                };
-                Ok(Outcome::Value(total))
+                let mut inner_guaranteed_align = elem_align;
+                for &(prefix, layer_align) in layers.iter().rev() {
+                    let raw_total = if prefix == 0 {
+                        cur_size
+                    } else if matches!(cur_size, Expr::Num(n) if n == 0.0) {
+                        self.usize_literal(prefix)?
+                    } else {
+                        jsast::binary(BinOp::Add, self.usize_literal(prefix)?, cur_size)
+                    };
+                    cur_size = if layer_align > inner_guaranteed_align
+                        || (layer_align > 1 && prefix % layer_align != 0)
+                    {
+                        round_up(raw_total, self.usize_literal(layer_align)?)
+                    } else {
+                        raw_total
+                    };
+                    inner_guaranteed_align = layer_align;
+                }
+                Ok(Outcome::Value(cur_size))
             }
             Some(TypeKind::Str) => {
                 if !size {
-                    return Ok(Outcome::Value(self.usize_literal(align)?));
+                    return Ok(Outcome::Value(self.usize_literal(outer_align)?));
                 }
-                let prefix = prefix()?;
-                let meta = super::ptr::meta(self.arg(0)?);
-                let raw_total = if prefix == 0 {
-                    meta
-                } else {
-                    jsast::binary(BinOp::Add, self.usize_literal(prefix)?, meta)
-                };
-                let total = if align > 1 {
-                    round_up(raw_total, self.usize_literal(align)?)
-                } else {
-                    raw_total
-                };
-                Ok(Outcome::Value(total))
+                let mut cur_size = super::ptr::meta(self.arg(0)?);
+                let mut inner_guaranteed_align = 1u64;
+                for &(prefix, layer_align) in layers.iter().rev() {
+                    let raw_total = if prefix == 0 {
+                        cur_size
+                    } else {
+                        jsast::binary(BinOp::Add, self.usize_literal(prefix)?, cur_size)
+                    };
+                    cur_size = if layer_align > inner_guaranteed_align
+                        || (layer_align > 1 && prefix % layer_align != 0)
+                    {
+                        round_up(raw_total, self.usize_literal(layer_align)?)
+                    } else {
+                        raw_total
+                    };
+                    inner_guaranteed_align = layer_align;
+                }
+                Ok(Outcome::Value(cur_size))
             }
             Some(TypeKind::Dynamic { .. }) => {
                 let arg0 = self.arg(0)?;
                 let meta = self.temp(super::ptr::meta(arg0));
                 let tail_align = jsast::index(meta.clone(), jsast::num(VTABLE_ALIGN_SLOT));
                 if !size {
-                    let out = if align <= 1 {
+                    let out = if outer_align <= 1 {
                         tail_align
                     } else {
                         jsast::method_call(
                             jsast::id("Math"),
                             "max",
-                            vec![self.usize_literal(align)?, tail_align],
+                            vec![self.usize_literal(outer_align)?, tail_align],
                         )
                     };
                     return Ok(Outcome::Value(out));
                 }
-                let prefix = prefix()?;
-                let tail_size = jsast::index(meta, jsast::num(VTABLE_SIZE_SLOT));
-                if prefix == 0 && align <= 1 {
-                    return Ok(Outcome::Value(tail_size));
+                let mut cur_size = jsast::index(meta, jsast::num(VTABLE_SIZE_SLOT));
+                let mut cur_align = self.temp(tail_align);
+                for &(prefix, layer_align) in layers.iter().rev() {
+                    let next_align = if layer_align <= 1 {
+                        cur_align.clone()
+                    } else {
+                        let align_lit = self.usize_literal(layer_align)?;
+                        self.temp(jsast::method_call(
+                            jsast::id("Math"),
+                            "max",
+                            vec![align_lit, cur_align.clone()],
+                        ))
+                    };
+                    if prefix == 0 && layer_align <= 1 {
+                        cur_align = next_align;
+                        continue;
+                    }
+                    let raw_total = if prefix == 0 {
+                        cur_size
+                    } else {
+                        let aligned_prefix = round_up(self.usize_literal(prefix)?, cur_align);
+                        jsast::binary(BinOp::Add, aligned_prefix, cur_size)
+                    };
+                    cur_size = round_up(raw_total, next_align.clone());
+                    cur_align = next_align;
                 }
-                let ta = self.temp(tail_align);
-                let total_align = if align <= 1 {
-                    ta.clone()
-                } else {
-                    let align_lit = self.usize_literal(align)?;
-                    self.temp(jsast::method_call(
-                        jsast::id("Math"),
-                        "max",
-                        vec![align_lit, ta.clone()],
-                    ))
-                };
-                let raw_total = if prefix == 0 {
-                    tail_size
-                } else {
-                    let aligned_prefix = round_up(self.usize_literal(prefix)?, ta);
-                    jsast::binary(BinOp::Add, aligned_prefix, tail_size)
-                };
-                Ok(Outcome::Value(round_up(raw_total, total_align)))
+                Ok(Outcome::Value(cur_size))
             }
             _ => Ok(self.unsupported(
                 "the size of a struct whose tail is not a slice, `str`, or `dyn` is not known to \
@@ -3196,6 +3232,97 @@ fn try_lower_local_scalar_byte_copy(
     let Some((copy, other_val, other_signed)) = matched else {
         return Ok(None);
     };
+
+    if let Some(bv) = cx.byte_view(other_val) {
+        if !matches!(
+            copy.kind,
+            crate::analysis::byte_views::LocalScalarByteCopyKind::LoadFromBytes
+        ) || copy.copy_count * 8 != u64::from(copy.bits)
+        {
+            return Ok(None);
+        }
+        let base_raw = cx.byte_view_base_expr(bv, other_val)?;
+        let off_raw = cx.byte_view_off_expr(other_val)?;
+        let cell_expr = cx.cell_expr(copy.cell)?;
+        let mut stmts = Vec::new();
+        let reuse = copy.copy_count > 1;
+        let base = if !reuse || matches!(base_raw, Expr::Ident(_)) {
+            base_raw
+        } else {
+            let (bb, b) = cx.temp(base_raw);
+            stmts.push(bb);
+            b
+        };
+        let off = if !reuse || matches!(off_raw, Expr::Ident(_) | Expr::Num(_)) {
+            off_raw
+        } else {
+            let (bo, o) = cx.temp(off_raw);
+            stmts.push(bo);
+            o
+        };
+        let read_k = |k: u64| {
+            let idx = if k == 0 {
+                off.clone()
+            } else if let Expr::Num(n) = off {
+                jsast::num(n + k as f64)
+            } else {
+                jsast::u32_wrap(jsast::binary(BinOp::Add, off.clone(), jsast::num(k as f64)))
+            };
+            jsast::method_call(base.clone(), "charCodeAt", vec![idx])
+        };
+        let combine_32 = |start: u64, bits: u32, signed: bool| match bits {
+            16 => {
+                let raw = jsast::binary(
+                    BinOp::BitOr,
+                    read_k(start),
+                    jsast::binary(BinOp::Shl, read_k(start + 1), jsast::num(8)),
+                );
+                if signed {
+                    jsast::binary(
+                        BinOp::Shr,
+                        jsast::binary(BinOp::Shl, raw, jsast::num(16)),
+                        jsast::num(16),
+                    )
+                } else {
+                    raw
+                }
+            }
+            32 => {
+                let lo16 = jsast::binary(
+                    BinOp::BitOr,
+                    read_k(start),
+                    jsast::binary(BinOp::Shl, read_k(start + 1), jsast::num(8)),
+                );
+                let lo24 = jsast::binary(
+                    BinOp::BitOr,
+                    lo16,
+                    jsast::binary(BinOp::Shl, read_k(start + 2), jsast::num(16)),
+                );
+                let raw = jsast::binary(
+                    BinOp::BitOr,
+                    lo24,
+                    jsast::binary(BinOp::Shl, read_k(start + 3), jsast::num(24)),
+                );
+                if signed {
+                    raw
+                } else {
+                    jsast::u32_wrap(raw)
+                }
+            }
+            _ => unreachable!("handled by caller"),
+        };
+        let loaded = match copy.bits {
+            16 | 32 => combine_32(0, copy.bits, copy.signed),
+            64 => {
+                let lo = combine_32(0, 32, true);
+                let hi = combine_32(4, 32, true);
+                super::i64_pair::pack_bigint(copy.signed, lo, hi)
+            }
+            _ => return Ok(None),
+        };
+        stmts.push(jsast::assign_stmt(cell_expr, loaded));
+        return Ok(Some(stmts));
+    }
 
     let other_expr = cx.expr_of(other_val)?;
     let cell_expr = cx.cell_expr(copy.cell)?;

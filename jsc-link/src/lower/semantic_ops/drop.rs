@@ -96,6 +96,17 @@ pub fn required_box_pointee_drop(cx: &LowerCx<'_>) -> Result<Option<TypeId>, Sem
     if pointee.layout.has_own_drop {
         return Err(SemanticDecline::ElementHasOwnDrop);
     }
+    if pointee.layout.needs_drop {
+        // Boxed arrays (`Box<[T; N]>`) store their elements flat in the allocation buffer rather
+        // than as a single wrapped array at `$b[$o]`, so structural pointee drops stay baseline.
+        let peeled = cx.table.peeled(pointee.id);
+        if matches!(
+            cx.table.get(peeled).map(|d| &d.kind),
+            Some(TypeKind::Array { .. })
+        ) {
+            return Err(SemanticDecline::WrongNativeType(SignatureSlot::Argument(0)));
+        }
+    }
     Ok(pointee.layout.needs_drop.then_some(pointee.id))
 }
 
@@ -117,7 +128,7 @@ pub(super) fn box_drop(
     if carrier != Some(Carrier::NativeBox) {
         return Err(SemanticDecline::WrongCarrier(SignatureSlot::Argument(0)));
     }
-    let Some(_) = required_box_pointee_drop(cx)? else {
+    let Some(pointee_ty) = required_box_pointee_drop(cx)? else {
         return Ok(vec![jsast::ret_void()]);
     };
     let glue = cx
@@ -127,21 +138,26 @@ pub(super) fn box_drop(
 
     let argument = slot_type(cx.sig, SignatureSlot::Argument(0))?;
     let boxed = match type_get(cx.table, argument)?.kind {
-        TypeKind::Reference { .. } => jsast::index(
+        TypeKind::Reference { .. } | TypeKind::RawPointer { .. } => jsast::index(
             jsast::member(jsast::id("$native0"), rcgjs_object::ptr::BUF),
             jsast::member(jsast::id("$native0"), rcgjs_object::ptr::OFF),
         ),
         _ => jsast::id("$native0"),
     };
+    // Indirect pointees receive their JS object (`$nativeBox.$b[$nativeBox.$o]`), whereas direct
+    // pointees (including erased single-field newtypes wrapping a `Box`/`Rc` and niche-unboxed
+    // `Option<T>`) receive the slot pointer `$nativeBox` itself as `&mut T`.
+    let pointee_arg = if cx.table.is_indirect(pointee_ty) {
+        jsast::index(
+            jsast::member(jsast::id("$nativeBox"), rcgjs_object::ptr::BUF),
+            jsast::member(jsast::id("$nativeBox"), rcgjs_object::ptr::OFF),
+        )
+    } else {
+        jsast::id("$nativeBox")
+    };
     Ok(vec![
         jsast::const_("$nativeBox", boxed),
-        jsast::expr_stmt(jsast::call(
-            jsast::id(glue.as_str()),
-            vec![jsast::index(
-                jsast::member(jsast::id("$nativeBox"), rcgjs_object::ptr::BUF),
-                jsast::member(jsast::id("$nativeBox"), rcgjs_object::ptr::OFF),
-            )],
-        )),
+        jsast::expr_stmt(jsast::call(jsast::id(glue.as_str()), vec![pointee_arg])),
         jsast::ret_void(),
     ])
 }

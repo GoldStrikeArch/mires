@@ -1633,7 +1633,103 @@ fn select_newtype_erasures(
     }
 
     // Enforce lockstep erasure across `PointerCoercion` / `DynUpcast` / `Transmute` pairs
-    // between two non-transparent structs (e.g. `CoerceUnsized` `Rc<T> -> Rc<dyn Trait>`).
+    // between two non-transparent structs (e.g. `CoerceUnsized` `Rc<T> -> Rc<dyn Trait>`),
+    // transitively walking pointer pointees, single-non-ZST-field smart-pointer wrappers
+    // (`Box`/`Rc`/`Unique`/`NonNull`), and unsized-tail struct fields (e.g.
+    // `&HasDrop<Baz<[i32; 4]>> -> &HasDrop<Baz<[i32]>>`, where `Baz<[i32; 4]>` must not be erased
+    // when `Baz<[i32]>` stays a non-transparent record).
+    let mut expanded_pairs: BTreeSet<(TypeId, TypeId)> = BTreeSet::new();
+    let mut pair_worklist: Vec<(TypeId, TypeId)> = Vec::with_capacity(cast_pairs.len());
+    for &(a, b) in cast_pairs {
+        if expanded_pairs.insert((a, b)) {
+            pair_worklist.push((a, b));
+        }
+    }
+    let single_non_zst_field_ty = |ty: TypeId| -> Option<TypeId> {
+        let desc = global_types.get(&ty)?;
+        let TypeKind::Adt {
+            form: NominalForm::Struct,
+            variants,
+            ..
+        } = &desc.kind
+        else {
+            return None;
+        };
+        let variant = variants.first()?;
+        let mut found = None;
+        for field in &variant.fields {
+            if global_types.get(&field.ty).is_some_and(|d| d.layout.zst) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(field.ty);
+        }
+        found
+    };
+    while let Some((a, b)) = pair_worklist.pop() {
+        let a_p = peel_global(a, global_types);
+        let b_p = peel_global(b, global_types);
+        if (a_p, b_p) != (a, b) && expanded_pairs.insert((a_p, b_p)) {
+            pair_worklist.push((a_p, b_p));
+        }
+        let (Some(da), Some(db)) = (global_types.get(&a_p), global_types.get(&b_p)) else {
+            continue;
+        };
+        match (&da.kind, &db.kind) {
+            (
+                TypeKind::Reference { pointee: pa, .. } | TypeKind::RawPointer { pointee: pa, .. },
+                TypeKind::Reference { pointee: pb, .. } | TypeKind::RawPointer { pointee: pb, .. },
+            ) => {
+                if expanded_pairs.insert((*pa, *pb)) {
+                    pair_worklist.push((*pa, *pb));
+                }
+            }
+            (
+                TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    variants: va,
+                    ..
+                },
+                TypeKind::Adt {
+                    form: NominalForm::Struct,
+                    variants: vb,
+                    ..
+                },
+            ) => {
+                if let (Some(fa), Some(fb)) = (va.first(), vb.first()) {
+                    if let Some(tail_tf) = db.js.unsized_tail {
+                        let tail_idx = tail_tf.field as usize;
+                        if let (Some(ta), Some(tb)) =
+                            (fa.fields.get(tail_idx), fb.fields.get(tail_idx))
+                        {
+                            if expanded_pairs.insert((ta.ty, tb.ty)) {
+                                pair_worklist.push((ta.ty, tb.ty));
+                            }
+                        }
+                    } else if let Some(tail_tf) = da.js.unsized_tail {
+                        let tail_idx = tail_tf.field as usize;
+                        if let (Some(ta), Some(tb)) =
+                            (fa.fields.get(tail_idx), fb.fields.get(tail_idx))
+                        {
+                            if expanded_pairs.insert((ta.ty, tb.ty)) {
+                                pair_worklist.push((ta.ty, tb.ty));
+                            }
+                        }
+                    }
+                }
+                if let (Some(ia), Some(ib)) =
+                    (single_non_zst_field_ty(a_p), single_non_zst_field_ty(b_p))
+                {
+                    if expanded_pairs.insert((ia, ib)) {
+                        pair_worklist.push((ia, ib));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let is_non_transparent_struct = |ty: TypeId| {
         global_types.get(&ty).is_some_and(|d| {
             d.js.transparent.is_none()
@@ -1649,7 +1745,7 @@ fn select_newtype_erasures(
     let mut changed = true;
     while changed {
         changed = false;
-        for &(a, b) in cast_pairs {
+        for &(a, b) in &expanded_pairs {
             let a_erased = cands.contains_key(&a);
             let b_erased = cands.contains_key(&b);
             if a_erased && !b_erased && is_non_transparent_struct(b) {
@@ -1761,16 +1857,21 @@ fn apply_transparent_facts(
 }
 
 fn copy_peeled_facts(desc: &mut TypeDescriptor, target: &TypeDescriptor) {
+    let crosses_union = desc.js.crosses_transparent_union || target.js.crosses_transparent_union;
     desc.js.peeled = target.js.peeled;
     desc.js.int = target.js.int;
-    desc.js.is_indirect = target.js.is_indirect;
+    desc.js.is_indirect = if crosses_union {
+        false
+    } else {
+        target.js.is_indirect
+    };
     desc.js.needs_clone = target.js.needs_clone;
     desc.js.enum_repr = target.js.enum_repr;
     desc.js.is_primitive_enum = target.js.is_primitive_enum;
     desc.js.pointer_form = target.js.pointer_form;
     desc.js.byte_element = target.js.byte_element;
     desc.js.unsized_tail = target.js.unsized_tail;
-    desc.js.crosses_transparent_union = target.js.crosses_transparent_union;
+    desc.js.crosses_transparent_union = crosses_union;
 }
 
 /// Candidate 2-variant enum eligible for bottom-up `NullNiche` / `SentinelNiche` selection.
@@ -2873,10 +2974,15 @@ fn apply_decisions_to_table(
                 return None;
             }
             let target = table.get(peeled)?;
+            let is_indirect = if desc.js.crosses_transparent_union {
+                false
+            } else {
+                target.js.is_indirect
+            };
             Some((
                 desc.id,
                 target.js.enum_repr,
-                target.js.is_indirect,
+                is_indirect,
                 target.js.needs_clone,
                 target.js.is_primitive_enum,
             ))

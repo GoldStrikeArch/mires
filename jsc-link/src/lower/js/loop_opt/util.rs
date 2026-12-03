@@ -176,8 +176,16 @@ impl Visit for AnyPropNameWriteCollector<'_> {
             return;
         }
         if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
-            if let Expr::Member(_, prop) = lhs.as_ref() {
-                self.0.insert(prop.clone());
+            match lhs.as_ref() {
+                Expr::Member(_, prop) => {
+                    self.0.insert(prop.clone());
+                }
+                Expr::Index(_, key) => {
+                    if let Expr::Str(prop) = key.as_ref() {
+                        self.0.insert(prop.clone());
+                    }
+                }
+                _ => {}
             }
         }
         jsast::walk_expr(self, expr);

@@ -1157,8 +1157,12 @@ impl<'a> JsCx<'a> {
             Some(TypeKind::Slice(el)) => *el,
             _ => pointee,
         };
-        let size = size_of(self.table, elem).unwrap_or(1).max(1);
-        jsast::rt_call("addr", vec![pointer, jsast::num(size as f64)])
+        let stride = size_of(self.table, elem)
+            .filter(|&s| s > 0)
+            .or_else(|| value::align_of(self.table, elem))
+            .unwrap_or(1)
+            .max(1);
+        jsast::rt_call("addr", vec![pointer, jsast::num(stride as f64)])
     }
 
     /// Whether a single-element `copy`/`copy_nonoverlapping` for `pointee` can lower directly to
@@ -1299,12 +1303,35 @@ impl<'a> JsCx<'a> {
                 && !heap.raw_alloc_reachable
                 && !heap.needs_box_tracking(self.table, pointee)
             {
-                let (setup, raw_ref) = self.reread(raw, &[PTR, META]);
-                let ptr_slot = jsast::member(raw_ref.clone(), PTR);
-                let record = jsast::index(ptr::slot_buf(ptr_slot.clone()), ptr::slot_off(ptr_slot));
-                let fat =
-                    jsast::object_of(vec![(PTR, record), (META, jsast::member(raw_ref, META))]);
-                return sequenced(setup, fat);
+                let rp_id = jsast::id("$rp");
+                let s_id = jsast::id("$s");
+                let is_obj = jsast::binary(
+                    BinOp::And,
+                    jsast::binary(BinOp::StrictNe, s_id.clone(), jsast::null()),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(jsast::UnOp::TypeOf, s_id.clone()),
+                        jsast::string("object"),
+                    ),
+                );
+                let record = jsast::cond(
+                    is_obj,
+                    jsast::index(ptr::slot_buf(s_id.clone()), ptr::slot_off(s_id.clone())),
+                    s_id,
+                );
+                return jsast::call(
+                    jsast::arrow_block(
+                        vec!["$rp".to_owned()],
+                        vec![
+                            jsast::const_("$s", jsast::member(rp_id.clone(), PTR)),
+                            jsast::ret(jsast::object_of(vec![
+                                (PTR, record),
+                                (META, jsast::member(rp_id, META)),
+                            ])),
+                        ],
+                    ),
+                    vec![raw],
+                );
             }
             return jsast::rt_call("tail_ref", vec![raw]);
         }
@@ -2186,6 +2213,96 @@ impl<'a> JsCx<'a> {
         })
     }
 
+    fn cast_slice_to_slice(
+        &mut self,
+        from_element: TypeId,
+        to_element: TypeId,
+        value: Expr,
+        depth: u32,
+    ) -> Res<Expr> {
+        let table = self.table;
+        let from_el = table.peeled(from_element);
+        let to_el = table.peeled(to_element);
+        if size_of(table, from_el) == size_of(table, to_el) {
+            if let Some(converted) = self.cast_equal_size_slice(from_el, to_el, &value) {
+                return Ok(converted);
+            }
+            return match (value::kind(table, from_el), value::kind(table, to_el)) {
+                (
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        bits: 8,
+                    }),
+                    Some(TypeKind::Integer {
+                        signed: true,
+                        bits: 8,
+                    }),
+                ) => Ok(jsast::rt_call("byte_sign", vec![value, Expr::Bool(true)])),
+                (
+                    Some(TypeKind::Integer {
+                        signed: true,
+                        bits: 8,
+                    }),
+                    Some(TypeKind::Integer {
+                        signed: false,
+                        bits: 8,
+                    }),
+                ) => Ok(jsast::rt_call("byte_sign", vec![value, Expr::Bool(false)])),
+                _ => Ok(value),
+            };
+        }
+        // Different-sized raw slice pointer cast (`*const [u8] as *const [u16]`,
+        // `*const [u16] as *const [u8]`, `*const [u32] as *const [u16]`, etc.):
+        // Rust preserves the slice length metadata `$l` unchanged while converting the
+        // thin data pointer.
+        let (setup, slice_expr) = self.reread(value, &[BUF, OFF, ptr::LEN]);
+        let thin = if table.is_zst(from_el) {
+            ptr::slot_buf(slice_expr.clone())
+        } else {
+            ptr::slot(
+                ptr::slot_buf(slice_expr.clone()),
+                ptr::slot_off(slice_expr.clone()),
+            )
+        };
+        let converted = match self.cast_scalar_reinterp_ptr(from_element, to_element, thin) {
+            Ok(reinterp) => reinterp,
+            Err(thin) => self.cast_pointer_at(from_element, to_element, thin, depth + 1)?,
+        };
+        let len_expr = ptr::slot_len(slice_expr);
+        let rebuilt = if table.is_zst(to_el) {
+            ptr::fat_slice(converted, jsast::num(0), len_expr)
+        } else {
+            let c_id = jsast::id("$c");
+            let l_id = jsast::id("$l");
+            let is_obj = jsast::binary(
+                BinOp::And,
+                jsast::binary(BinOp::StrictNe, c_id.clone(), jsast::null()),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, c_id.clone()),
+                    jsast::string("object"),
+                ),
+            );
+            let with_len = jsast::method_call(
+                jsast::id("Object"),
+                "assign",
+                vec![
+                    jsast::object(Vec::new()),
+                    c_id.clone(),
+                    jsast::object_of(vec![(ptr::LEN, l_id.clone())]),
+                ],
+            );
+            jsast::call(
+                jsast::arrow(
+                    vec!["$c".to_owned(), "$l".to_owned()],
+                    jsast::cond(is_obj, with_len, ptr::fat_slice(c_id, jsast::num(0), l_id)),
+                ),
+                vec![converted, len_expr],
+            )
+        };
+        Ok(sequenced(setup, rebuilt))
+    }
+
     fn cast_pointer_sized(&mut self, cast: PointerCast) -> Res<Expr> {
         let PointerCast {
             from_pointee,
@@ -2211,38 +2328,7 @@ impl<'a> JsCx<'a> {
         }
         match (value::kind(table, from), value::kind(table, to)) {
             (Some(TypeKind::Slice(from_element)), Some(TypeKind::Slice(to_element))) => {
-                let from_el = table.peeled(*from_element);
-                let to_el = table.peeled(*to_element);
-                return if size_of(table, from_el) == size_of(table, to_el) {
-                    if let Some(converted) = self.cast_equal_size_slice(from_el, to_el, &value) {
-                        return Ok(converted);
-                    }
-                    match (value::kind(table, from_el), value::kind(table, to_el)) {
-                        (
-                            Some(TypeKind::Integer {
-                                signed: false,
-                                bits: 8,
-                            }),
-                            Some(TypeKind::Integer {
-                                signed: true,
-                                bits: 8,
-                            }),
-                        ) => Ok(jsast::rt_call("byte_sign", vec![value, Expr::Bool(true)])),
-                        (
-                            Some(TypeKind::Integer {
-                                signed: true,
-                                bits: 8,
-                            }),
-                            Some(TypeKind::Integer {
-                                signed: false,
-                                bits: 8,
-                            }),
-                        ) => Ok(jsast::rt_call("byte_sign", vec![value, Expr::Bool(false)])),
-                        _ => Ok(value),
-                    }
-                } else {
-                    unsupported(self)
-                };
+                return self.cast_slice_to_slice(*from_element, *to_element, value, depth);
             }
             (Some(TypeKind::Slice(element)), _) => {
                 return self.cast_pointer_at(*element, to, value, depth + 1);
@@ -5524,12 +5610,30 @@ impl<'a> JsCx<'a> {
     /// The reshape of a heap block into a header plus an unsized tail (`ptr.rs::reshape_to_tail`).
     fn reshape_to_tail(&mut self, from: TypeId, to: TypeId, value: Expr) -> Res<Expr> {
         let table = self.table;
-        let Some(tail) = table.unsized_tail(to) else {
+        let leaf_unsized_tail = |ty: TypeId| -> Option<TypeId> {
+            let mut cur = table.peeled(ty);
+            let mut found = None;
+            for _ in 0..16 {
+                if let Some(t) = table.unsized_tail(cur) {
+                    found = Some(t.ty);
+                    cur = table.peeled(t.ty);
+                } else {
+                    break;
+                }
+            }
+            found
+        };
+        let Some(tail_ty) = leaf_unsized_tail(to) else {
             return Err(decline(OpClass::Cast, "reshape to a struct without a tail"));
         };
-        let tail_kind = value::kind(table, tail.ty);
+        let from_leaf = leaf_unsized_tail(from);
+        let tail_kind = value::kind(table, tail_ty);
         if matches!(tail_kind, Some(TypeKind::Dynamic { .. })) {
-            if matches!(value::kind(table, from), Some(TypeKind::Dynamic { .. })) {
+            if matches!(value::kind(table, from), Some(TypeKind::Dynamic { .. }))
+                || from_leaf.is_some_and(|ft| {
+                    matches!(value::kind(table, ft), Some(TypeKind::Dynamic { .. }))
+                })
+            {
                 return Ok(value);
             }
             return Ok(self.zombie(format!(
@@ -5545,7 +5649,7 @@ impl<'a> JsCx<'a> {
                 None => {
                     return Ok(self.zombie(format!(
                         "the elements of `{}` have no size here",
-                        self.type_display(tail.ty),
+                        self.type_display(tail_ty),
                     )));
                 }
             },
@@ -5554,27 +5658,18 @@ impl<'a> JsCx<'a> {
                 return Ok(self.zombie(format!(
                     "a struct with a `{}` tail is not supported by rustc_codegen_js; only a slice, \
                      `str`, or `dyn` tail is supported",
-                    self.type_display(tail.ty),
+                    self.type_display(tail_ty),
                 )));
             }
         };
-        // Casting between two unsized-tail structs with equal sized prefix whose tails are both
-        // 1-byte/UTF-8 tails (e.g. `RcInner<[u8]> -> RcInner<str>`, `ArcInner<[u8]> ->
-        // ArcInner<str>`, `Pair<bool, [u8]> -> Pair<bool, str>`) is a zero-cost identity: both
-        // carry `{ $p: [header, b0, b1, ...], $m: byte_len }`.
-        let is_byte_tail = |ty: TypeId| match value::kind(table, ty) {
-            Some(TypeKind::Str) => true,
-            Some(TypeKind::Slice(el)) => size_of(table, *el) == Some(1) && !table.is_indirect(*el),
-            _ => false,
-        };
-        if let Some(from_tail) = table.unsized_tail(from) {
-            let from_prefix = table.get(from).and_then(|d| d.layout.unsized_prefix);
-            let to_prefix = table.get(to).and_then(|d| d.layout.unsized_prefix);
-            if from_prefix.is_some()
-                && from_prefix == to_prefix
-                && is_byte_tail(from_tail.ty)
-                && is_byte_tail(tail.ty)
-            {
+        // Casting between two unsized-tail structs whose leaf tails both carry length metadata
+        // (`RcInner<[u8]> -> RcInner<str>`, `RefCell<[isize]> -> RcInner<RefCell<[isize]>>`,
+        // `Pair<bool, [u8]> -> Pair<bool, str>`) preserves `{ $p, $m: len }`.
+        if let Some(ft) = from_leaf {
+            if matches!(
+                value::kind(table, ft),
+                Some(TypeKind::Slice(_) | TypeKind::Str)
+            ) {
                 return Ok(value);
             }
         }
@@ -5595,6 +5690,7 @@ impl<'a> JsCx<'a> {
         // where `ptr` may be a string literal, stack slice, or already-written `Vec` buffer) keep
         // their metadata in `{ $p, $m }` without attempting an invalid reshape.
         let p_id = jsast::id("$p");
+        let raw_id = jsast::id("$raw");
         let b_id = jsast::id("$b");
         let blk_id = jsast::id("$blk");
         let a_id = jsast::id("$a");
@@ -5605,10 +5701,46 @@ impl<'a> JsCx<'a> {
             ptr::slot_len(jsast::rt_call("str_bytes", vec![p_id.clone()]))
         };
         let header_size = table.get(to).and_then(|d| d.layout.size).unwrap_or(0);
+        // A ZST slice `*mut [()]` carries the underlying allocation pointer in `$p.$b`
+        // (`{ $b: data, $o: 0, $l: len }`), so unwrap one nested `{ $b, $o }` slot layer before
+        // checking `_heap_block` and passing the pointer to `__rt.retype_rc`.
+        let unwrap_raw = jsast::cond(
+            jsast::binary(
+                BinOp::And,
+                jsast::binary(
+                    BinOp::And,
+                    p_id.clone(),
+                    jsast::binary(
+                        BinOp::StrictEq,
+                        jsast::unary(jsast::UnOp::TypeOf, p_id.clone()),
+                        jsast::string("object"),
+                    ),
+                ),
+                jsast::binary(
+                    BinOp::And,
+                    jsast::binary(
+                        BinOp::And,
+                        ptr::slot_buf(p_id.clone()),
+                        jsast::binary(
+                            BinOp::StrictEq,
+                            jsast::unary(jsast::UnOp::TypeOf, ptr::slot_buf(p_id.clone())),
+                            jsast::string("object"),
+                        ),
+                    ),
+                    jsast::binary(
+                        BinOp::StrictNe,
+                        ptr::slot_buf(ptr::slot_buf(p_id.clone())),
+                        jsast::undefined(),
+                    ),
+                ),
+            ),
+            ptr::slot_buf(p_id.clone()),
+            p_id.clone(),
+        );
         let unwrap_buf = jsast::cond(
             jsast::binary(
                 BinOp::And,
-                ptr::slot_buf(p_id.clone()),
+                ptr::slot_buf(raw_id.clone()),
                 jsast::binary(
                     BinOp::StrictNe,
                     jsast::member(rt_id.clone(), "_bv"),
@@ -5618,17 +5750,17 @@ impl<'a> JsCx<'a> {
             jsast::method_call(
                 jsast::member(rt_id, "_bv"),
                 "unwrap_buf",
-                vec![ptr::slot_buf(p_id.clone())],
+                vec![ptr::slot_buf(raw_id.clone())],
             ),
-            ptr::slot_buf(p_id.clone()),
+            ptr::slot_buf(raw_id.clone()),
         );
         let extract_buf = jsast::cond(
             jsast::binary(
                 BinOp::And,
-                p_id.clone(),
+                raw_id.clone(),
                 jsast::binary(
                     BinOp::StrictEq,
-                    jsast::unary(jsast::UnOp::TypeOf, p_id.clone()),
+                    jsast::unary(jsast::UnOp::TypeOf, raw_id.clone()),
                     jsast::string("object"),
                 ),
             ),
@@ -5653,7 +5785,11 @@ impl<'a> JsCx<'a> {
             BinOp::And,
             jsast::binary(
                 BinOp::And,
-                jsast::binary(BinOp::StrictEq, ptr::slot_off(p_id.clone()), jsast::num(0)),
+                jsast::binary(
+                    BinOp::StrictEq,
+                    ptr::slot_off(raw_id.clone()),
+                    jsast::num(0),
+                ),
                 jsast::binary(
                     BinOp::Ge,
                     jsast::member(blk_id.clone(), "bytes"),
@@ -5691,6 +5827,7 @@ impl<'a> JsCx<'a> {
                 ),
                 vec![jsast::ret(ptr::fat_dyn(p_id.clone(), str_len_expr))],
             ),
+            jsast::const_("$raw", unwrap_raw),
             jsast::const_("$b", extract_buf),
             jsast::const_("$blk", lookup_blk),
             jsast::if_(
@@ -5702,7 +5839,7 @@ impl<'a> JsCx<'a> {
                         vec![jsast::ret(jsast::rt_call(
                             "retype_rc",
                             vec![
-                                p_id.clone(),
+                                raw_id,
                                 self.header_factory(to),
                                 jsast::num(element_size as f64),
                                 ptr::slot_len(p_id.clone()),

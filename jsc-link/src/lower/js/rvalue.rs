@@ -2131,6 +2131,17 @@ impl<'a> JsCx<'a> {
             (Some(TypeKind::Array { element, length }), Some(TypeKind::Slice(_))) => {
                 let len = *length;
                 if len == 0 && !raw {
+                    if !table.is_zst(*element) {
+                        if let Expr::Num(n) = value {
+                            if n > 0.0 && n < 4096.0 {
+                                return Ok(jsast::rt_call(
+                                    "slice_from_parts",
+                                    vec![value, jsast::num(0)],
+                                ));
+                            }
+                        }
+                        return Ok(jsast::rt_call("unwindow_slice", vec![value, jsast::num(0)]));
+                    }
                     return Ok(ptr::fat_slice(
                         jsast::binary(jsast::BinOp::Or, value, jsast::array(Vec::new())),
                         jsast::num(0),

@@ -198,8 +198,18 @@ fn step_expr_licm_state(expr: &Expr, state: &mut LicmState) {
                 }
             } else {
                 state.record_unconditional_expr(lhs);
-                if let Expr::Member(_, prop) = lhs.as_ref() {
-                    state.invalidate_prop_name(prop);
+                match lhs.as_ref() {
+                    Expr::Member(_, prop) => {
+                        state.invalidate_prop_name(prop);
+                    }
+                    Expr::Index(_, key) => match key.as_ref() {
+                        Expr::Str(prop) => state.invalidate_prop_name(prop),
+                        Expr::Member(_, p) if p == rcgjs_object::ptr::OFF => {
+                            state.invalidate_calls();
+                        }
+                        _ => {}
+                    },
+                    _ => {}
                 }
                 let mut written = HashSet::new();
                 collect_written_idents_expr(lhs, &mut written);
@@ -1286,10 +1296,18 @@ impl Visit for PropWriteCollector<'_> {
             return;
         }
         if let Expr::Assign(lhs, _) | Expr::CompoundAssign(_, lhs, _) = expr {
-            if let Expr::Member(obj, prop) = lhs.as_ref() {
-                if let Expr::Ident(id) = obj.as_ref() {
-                    self.0.insert((id.clone(), prop.clone()));
+            match lhs.as_ref() {
+                Expr::Member(obj, prop) => {
+                    if let Expr::Ident(id) = obj.as_ref() {
+                        self.0.insert((id.clone(), prop.clone()));
+                    }
                 }
+                Expr::Index(obj, key) => {
+                    if let (Expr::Ident(id), Expr::Str(prop)) = (obj.as_ref(), key.as_ref()) {
+                        self.0.insert((id.clone(), prop.clone()));
+                    }
+                }
+                _ => {}
             }
         }
         jsast::walk_expr(self, expr);
@@ -2818,6 +2836,49 @@ mod v6_2d_tests {
         assert!(
             pos_hi < pos_helper,
             "hi = $__mires_i64_hi must stay before helper() call:\n{js}"
+        );
+    }
+
+    #[test]
+    fn bracket_index_prop_write_blocks_field_hoisting() {
+        // `mem::swap(&mut f.i1, &mut f.i2)` lowers to `f["i1"] = f["i2"]`, which mutates `f.i1`
+        // inside the loop; LICM must NOT hoist `f.i1` out of the loop.
+        let mut body = vec![
+            jsast::assign_stmt(
+                jsast::id("init"),
+                Expr::Member(Box::new(jsast::id("f")), "i1".to_owned()),
+            ),
+            Stmt::LoopForever(
+                None,
+                vec![
+                    jsast::assign_stmt(
+                        jsast::id("a"),
+                        Expr::Member(Box::new(jsast::id("f")), "i1".to_owned()),
+                    ),
+                    jsast::assign_stmt(
+                        jsast::id("b"),
+                        Expr::Member(Box::new(jsast::id("f")), "i1".to_owned()),
+                    ),
+                    jsast::assign_stmt(
+                        Expr::Index(Box::new(jsast::id("f")), Box::new(jsast::string("i1"))),
+                        Expr::Index(Box::new(jsast::id("f")), Box::new(jsast::string("i2"))),
+                    ),
+                    Stmt::If(
+                        jsast::binary(BinOp::StrictEq, jsast::id("a"), jsast::id("b")),
+                        vec![Stmt::Break(None)],
+                        None,
+                    ),
+                ],
+            ),
+        ];
+        let mut locals: HashSet<String> =
+            ["init", "a", "b"].into_iter().map(str::to_owned).collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+        let js = jsast::stmt_to_string(&jsast::function("swap_loop", vec!["f".into()], body));
+        assert!(
+            !js.contains("$hp_"),
+            "f.i1 written via f[\"i1\"] = ... must not be hoisted out of loop:\n{js}"
         );
     }
 }
