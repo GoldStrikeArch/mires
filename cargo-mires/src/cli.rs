@@ -376,12 +376,13 @@ pub struct LinkCliOptions {
 /// CLI options for `cargo mires bindgen` (TypeScript `.d.ts` → `js_bindings!` generator).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BindgenCliOptions {
-    pub input: PathBuf,
+    pub input: String,
     pub output: Option<PathBuf>,
     pub module: Option<String>,
     pub global: bool,
     pub include: Vec<String>,
     pub use_mires_web: bool,
+    pub no_follow: bool,
     pub no_header: bool,
 }
 
@@ -1556,7 +1557,7 @@ fn parse_toolchain_package(args: &[String]) -> Result<ParsedSubcommand<Toolchain
 }
 
 fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>> {
-    let mut input: Option<PathBuf> = None;
+    let mut input: Option<String> = None;
     let mut opts = BindgenCliOptions::default();
     let mut index = 0;
 
@@ -1601,6 +1602,10 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
                 reject_value(flag, inline_value)?;
                 opts.use_mires_web = true;
             }
+            "--no-follow" => {
+                reject_value(flag, inline_value)?;
+                opts.no_follow = true;
+            }
             "--no-header" => {
                 reject_value(flag, inline_value)?;
                 opts.no_header = true;
@@ -1613,10 +1618,10 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
             positional => {
                 if input.is_some() {
                     return Err(MiresError::Cli(format!(
-                        "unexpected extra input `{positional}` for `bindgen` (expected one `.d.ts` file)"
+                        "unexpected extra input `{positional}` for `bindgen` (expected one `.d.ts` path, package directory, or npm package specifier)"
                     )));
                 }
-                input = Some(PathBuf::from(positional));
+                input = Some(positional.to_owned());
             }
         }
         index += 1;
@@ -1629,7 +1634,10 @@ fn parse_bindgen(args: &[String]) -> Result<ParsedSubcommand<BindgenCliOptions>>
     }
 
     opts.input = input.ok_or_else(|| {
-        MiresError::Cli("`bindgen` requires an input `<FILE.d.ts>` path".to_owned())
+        MiresError::Cli(
+            "`bindgen` requires an `<INPUT>` (`.d.ts` file, package directory, or npm package specifier)"
+                .to_owned(),
+        )
     })?;
 
     Ok(ParsedSubcommand::Opts(opts))
@@ -1714,9 +1722,12 @@ Subcommands:
         }
         Some("bindgen") => {
             "\
-Generate idiomatic Mires `js_bindings!` and `#[js_interface]` Rust code from a TypeScript `.d.ts` file
+Generate idiomatic Mires `js_bindings!` and `#[js_interface]` Rust code from TypeScript `.d.ts` declarations
 
-Usage: cargo mires bindgen <INPUT.d.ts> [OPTIONS]
+Usage: cargo mires bindgen <INPUT> [OPTIONS]
+
+Arguments:
+  <INPUT>                     Path to a `.d.ts` file, package directory, or bare npm package (e.g. `marked`)
 
 Options:
   -o, --out <PATH>            Write generated Rust to <PATH> (default: stdout)
@@ -1724,6 +1735,7 @@ Options:
       --global                Emit host global bindings instead of an ES module import
       --include <NAMES>       Comma-separated exported names to include (+ transitive deps; repeatable)
       --use-mires-web         Map standard DOM/Web types (`HTMLElement`, `Document`, ...) to `mires_web::*`
+      --no-follow             Do not follow relative `import` / `export ... from` across `.d.ts` files
       --no-header             Omit top-level `#![allow(...)]` and `use mires::prelude::*;` header
   -h, --help                  Print help
 "
@@ -2578,19 +2590,18 @@ mod tests {
             "Chart,ChartOptions",
             "--include=Plugin",
             "--use-mires-web",
+            "--no-follow",
             "--no-header",
         ])
         .unwrap() else {
             panic!("expected Bindgen command");
         };
-        assert_eq!(
-            opts.input,
-            PathBuf::from("node_modules/chart.js/dist/index.d.ts")
-        );
+        assert_eq!(opts.input, "node_modules/chart.js/dist/index.d.ts");
         assert_eq!(opts.module.as_deref(), Some("chart.js"));
         assert_eq!(opts.output, Some(PathBuf::from("src/chart.rs")));
         assert_eq!(opts.include, vec!["Chart", "ChartOptions", "Plugin"]);
         assert!(opts.use_mires_web);
+        assert!(opts.no_follow);
         assert!(opts.no_header);
         assert!(!opts.global);
 
@@ -2609,7 +2620,22 @@ mod tests {
             "x"
         ])
         .is_err());
+        assert!(parse_args(["cargo-mires", "bindgen", "a.d.ts", "--no-follow=1"]).is_err());
         assert!(parse_args(["cargo-mires", "bindgen", "a.d.ts", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn parses_bindgen_bare_package_specifier() {
+        let Command::Bindgen(opts) =
+            parse_args(["cargo-mires", "bindgen", "@scope/pkg", "-o", "src/pkg.rs"]).unwrap()
+        else {
+            panic!("expected Bindgen command");
+        };
+        assert_eq!(opts.input, "@scope/pkg");
+        assert_eq!(opts.output, Some(PathBuf::from("src/pkg.rs")));
+        assert!(!opts.no_follow);
+        assert!(!opts.global);
+        assert!(opts.module.is_none());
     }
 
     #[test]

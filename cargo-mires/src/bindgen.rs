@@ -1,37 +1,41 @@
 //! `cargo mires bindgen` — generate idiomatic `mires` `js_bindings!` / `#[js_interface]`
-//! declarations from a TypeScript `.d.ts` file.
+//! declarations from a TypeScript `.d.ts` file, package directory, or bare npm package specifier.
 
 use std::fs;
 
-use mires_bindgen::{generate_from_file, infer_module_specifier, BindgenOptions};
+use mires_bindgen::{generate_from_file, resolve_entry_point, BindgenOptions};
 
 use crate::cli::BindgenCliOptions;
 use crate::error::{io_err, MiresError, Result};
 
-/// Execute `cargo mires bindgen <INPUT.d.ts> [OPTIONS]`.
+/// Execute `cargo mires bindgen <INPUT> [OPTIONS]`.
 pub fn run_bindgen(opts: &BindgenCliOptions) -> Result<()> {
+    let entry = resolve_entry_point(&opts.input)
+        .map_err(|err| MiresError::Cli(format!("bindgen failed: {err}")))?;
+
     let module = if opts.global {
         None
     } else if opts.module.is_some() {
         opts.module.clone()
     } else {
-        infer_module_specifier(&opts.input)
+        entry.inferred_module.clone()
     };
 
-    let source_name = opts
-        .input
+    let source_name = entry
+        .dts_path
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_owned);
 
     let output = generate_from_file(
-        &opts.input,
+        &entry.dts_path,
         &BindgenOptions {
             module: module.clone(),
             include: opts.include.clone(),
             use_mires_web: opts.use_mires_web,
             emit_header: !opts.no_header,
             source_name,
+            follow_imports: !opts.no_follow,
         },
     )
     .map_err(|err| MiresError::Cli(format!("bindgen failed: {err}")))?;

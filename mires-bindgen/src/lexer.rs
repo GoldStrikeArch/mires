@@ -123,9 +123,17 @@ impl TokenKind {
 }
 
 /// Tokenizes a TypeScript `.d.ts` source string into a `Vec<Token>` terminated by `TokenKind::Eof`.
+#[cfg(test)]
 pub fn lex(source: &str) -> Result<Vec<Token>, LexError> {
+    lex_with_directives(source).map(|(tokens, _)| tokens)
+}
+
+/// Tokenizes a TypeScript `.d.ts` source string and also extracts any triple-slash
+/// `/// <reference path="..." />` directives in source order.
+pub fn lex_with_directives(source: &str) -> Result<(Vec<Token>, Vec<String>), LexError> {
     let mut lexer = Lexer::new(source);
-    lexer.tokenize()
+    let tokens = lexer.tokenize()?;
+    Ok((tokens, lexer.references))
 }
 
 struct Lexer<'a> {
@@ -135,6 +143,7 @@ struct Lexer<'a> {
     line: usize,
     column: usize,
     pending_doc: Option<String>,
+    references: Vec<String>,
 }
 
 impl<'a> Lexer<'a> {
@@ -147,6 +156,7 @@ impl<'a> Lexer<'a> {
             line: 1,
             column: 1,
             pending_doc: None,
+            references: Vec::new(),
         }
     }
 
@@ -236,10 +246,25 @@ impl<'a> Lexer<'a> {
             if self.peek_byte(0) == Some(b'/') && self.peek_byte(1) == Some(b'/') {
                 self.bump();
                 self.bump();
-                while let Some(ch) = self.bump() {
+                let is_triple_slash = self.peek_byte(0) == Some(b'/');
+                if is_triple_slash {
+                    self.bump();
+                }
+                let line_start = self.pos;
+                while let Some(ch) = self.peek() {
                     if ch == '\n' {
                         break;
                     }
+                    self.bump();
+                }
+                if is_triple_slash {
+                    let body = &self.src[line_start..self.pos];
+                    if let Some(ref_path) = parse_triple_slash_reference_path(body) {
+                        self.references.push(ref_path);
+                    }
+                }
+                if self.peek() == Some('\n') {
+                    self.bump();
                 }
                 continue;
             }
@@ -590,6 +615,39 @@ fn is_ident_start(ch: char) -> bool {
 
 fn is_ident_continue(ch: char) -> bool {
     ch == '_' || ch == '$' || ch.is_alphanumeric()
+}
+
+/// Extracts `path` from a TypeScript triple-slash directive body such as
+/// `<reference path="./extra.d.ts" />` or `<reference path='./extra.d.ts'/>`.
+fn parse_triple_slash_reference_path(comment_body: &str) -> Option<String> {
+    let trimmed = comment_body.trim();
+    let rest = trimmed.strip_prefix('<')?.trim_start();
+    let rest = rest.strip_prefix("reference")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let inner = rest.trim();
+    let inner = inner.strip_suffix("/>")?.trim();
+
+    let mut cursor = inner;
+    while !cursor.is_empty() {
+        cursor = cursor.trim_start();
+        let eq_pos = cursor.find('=')?;
+        let attr_name = cursor[..eq_pos].trim();
+        cursor = cursor[eq_pos + 1..].trim_start();
+        let quote = cursor.chars().next()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        cursor = &cursor[quote.len_utf8()..];
+        let end_quote = cursor.find(quote)?;
+        let value = &cursor[..end_quote];
+        cursor = &cursor[end_quote + quote.len_utf8()..];
+        if attr_name == "path" && !value.trim().is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
 }
 
 /// Strips leading `*` markers and outer blank lines from a raw JSDoc comment body.

@@ -4,8 +4,8 @@ use std::fmt;
 
 use crate::ast::{
     DtsFile, DtsItem, TsClass, TsClassMember, TsConst, TsEnum, TsEnumMember, TsEnumValue,
-    TsFunction, TsInterface, TsInterfaceMember, TsLiteral, TsModule, TsNamespace, TsParam,
-    TsPrimitive, TsType, TsTypeAlias, TsTypeParam, TsTypeRef,
+    TsExportDirective, TsFunction, TsImport, TsInterface, TsInterfaceMember, TsLiteral, TsModule,
+    TsNamedBinding, TsNamespace, TsParam, TsPrimitive, TsType, TsTypeAlias, TsTypeParam, TsTypeRef,
 };
 use crate::lexer::{Span, Token, TokenKind};
 
@@ -22,18 +22,25 @@ impl fmt::Display for ParseError {
     }
 }
 
-/// Parses a lexed `.d.ts` token stream into a [`DtsFile`] AST.
-pub fn parse(tokens: Vec<Token>) -> Result<DtsFile, ParseError> {
+/// Parses a lexed `.d.ts` token stream together with any triple-slash reference paths.
+pub fn parse_with_directives(
+    tokens: Vec<Token>,
+    references: Vec<String>,
+) -> Result<DtsFile, ParseError> {
     let mut parser = Parser::new(tokens);
     let items = parser.parse_items(false)?;
     Ok(DtsFile {
         items,
+        imports: parser.imports,
+        exports: parser.exports,
+        references,
         warnings: parser.warnings,
     })
 }
 
 #[derive(Default)]
 struct DeclModifiers {
+    is_exported: bool,
     is_default: bool,
     is_abstract: bool,
 }
@@ -48,6 +55,8 @@ struct MemberModifiers {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    imports: Vec<TsImport>,
+    exports: Vec<TsExportDirective>,
     warnings: Vec<String>,
 }
 
@@ -56,6 +65,8 @@ impl Parser {
         Self {
             tokens,
             pos: 0,
+            imports: Vec::new(),
+            exports: Vec::new(),
             warnings: Vec::new(),
         }
     }
@@ -163,7 +174,7 @@ impl Parser {
                 continue;
             }
             let start_pos = self.pos;
-            if let Some(parsed) = self.parse_top_item()? {
+            if let Some(parsed) = self.parse_top_item(!stop_at_rbrace)? {
                 items.extend(parsed);
             }
             if self.pos == start_pos {
@@ -177,25 +188,35 @@ impl Parser {
         Ok(items)
     }
 
-    fn parse_top_item(&mut self) -> Result<Option<Vec<DtsItem>>, ParseError> {
+    fn parse_top_item(&mut self, at_file_top: bool) -> Result<Option<Vec<DtsItem>>, ParseError> {
         let doc = self.current().doc.clone();
 
-        // Handle `import ...` statements cleanly.
+        // Capture top-level `import ...` statements cleanly.
         if self.is_ident("import") {
-            self.skip_statement();
+            if let Some(imp) = self.parse_import_statement() {
+                if at_file_top {
+                    self.imports.push(imp);
+                }
+            }
             return Ok(None);
         }
 
-        // Handle non-declaration `export` forms (`export { ... }`, `export * ...`,
+        // Capture non-declaration `export` directives (`export { ... }`, `export * ...`,
         // `export = Foo`, `export as namespace Foo`, `export type { ... }`).
         if self.is_ident("export") && self.is_reexport_or_export_directive() {
-            self.skip_statement();
+            if let Some(exp) = self.parse_export_directive() {
+                if at_file_top {
+                    self.exports.push(exp);
+                }
+            }
             return Ok(None);
         }
 
         let mut mods = DeclModifiers::default();
         loop {
-            if self.eat_ident("export") || self.eat_ident("declare") || self.eat_ident("async") {
+            if self.eat_ident("export") {
+                mods.is_exported = true;
+            } else if self.eat_ident("declare") || self.eat_ident("async") {
                 continue;
             } else if self.eat_ident("default") {
                 mods.is_default = true;
@@ -208,6 +229,20 @@ impl Parser {
 
         if mods.is_default && !self.starts_declaration_keyword() {
             // `export default SomeIdentifier;`
+            if let TokenKind::Ident(name) = &self.current().kind {
+                if matches!(
+                    self.peek(1).kind,
+                    TokenKind::Semi | TokenKind::Eof | TokenKind::RBrace
+                ) {
+                    let name = name.clone();
+                    self.bump();
+                    let _ = self.eat(&TokenKind::Semi);
+                    if at_file_top {
+                        self.exports.push(TsExportDirective::DefaultIdent(name));
+                    }
+                    return Ok(None);
+                }
+            }
             self.skip_statement();
             return Ok(None);
         }
@@ -218,11 +253,11 @@ impl Parser {
         }
         if self.is_ident("const") && self.peek_is_ident(1, "enum") {
             self.bump(); // const
-            let ts_enum = self.parse_enum(doc)?;
+            let ts_enum = self.parse_enum(doc, &mods)?;
             return Ok(Some(vec![DtsItem::Enum(ts_enum)]));
         }
         if self.is_ident("const") || self.is_ident("let") || self.is_ident("var") {
-            let consts = self.parse_var_decl(doc)?;
+            let consts = self.parse_var_decl(doc, &mods)?;
             return Ok(Some(consts.into_iter().map(DtsItem::Const).collect()));
         }
         if self.is_ident("class") {
@@ -230,19 +265,19 @@ impl Parser {
             return Ok(Some(vec![DtsItem::Class(cls)]));
         }
         if self.is_ident("interface") {
-            let iface = self.parse_interface(doc)?;
+            let iface = self.parse_interface(doc, &mods)?;
             return Ok(Some(vec![DtsItem::Interface(iface)]));
         }
         if self.is_ident("type") {
-            let alias = self.parse_type_alias(doc)?;
+            let alias = self.parse_type_alias(doc, &mods)?;
             return Ok(Some(vec![DtsItem::TypeAlias(alias)]));
         }
         if self.is_ident("enum") {
-            let ts_enum = self.parse_enum(doc)?;
+            let ts_enum = self.parse_enum(doc, &mods)?;
             return Ok(Some(vec![DtsItem::Enum(ts_enum)]));
         }
         if self.is_ident("namespace") || self.is_ident("module") {
-            return self.parse_namespace_or_module(doc);
+            return self.parse_namespace_or_module(doc, &mods);
         }
         if self.is_ident("global") && self.peek(1).kind == TokenKind::LBrace {
             self.bump(); // global
@@ -260,6 +295,253 @@ impl Parser {
         );
         self.skip_statement();
         Ok(None)
+    }
+
+    fn parse_import_statement(&mut self) -> Option<TsImport> {
+        self.bump(); // `import`
+
+        // Side-effect import: `import "./side-effect";`
+        if let TokenKind::StringLit(spec) = &self.current().kind {
+            let specifier = spec.clone();
+            self.bump();
+            self.skip_import_attributes_and_semi();
+            return Some(TsImport::SideEffect { specifier });
+        }
+
+        // `import [type] ...` (careful: `import type from "./mod"` has `type` as default ident!)
+        let is_type = self.is_ident("type")
+            && !self.peek_is_ident(1, "from")
+            && !matches!(self.peek(1).kind, TokenKind::Comma | TokenKind::Eq);
+        if is_type {
+            self.bump();
+        }
+
+        // `import Foo = require("./spec");` or `import Foo = A.B;`
+        if matches!(self.current().kind, TokenKind::Ident(_)) && self.peek(1).kind == TokenKind::Eq
+        {
+            let alias = self.expect_ident().ok()?;
+            self.bump(); // `=`
+            if self.eat_ident("require") && self.eat(&TokenKind::LParen) {
+                let spec = match &self.current().kind {
+                    TokenKind::StringLit(s) => {
+                        let s = s.clone();
+                        self.bump();
+                        Some(s)
+                    }
+                    _ => None,
+                };
+                let _ = self.eat(&TokenKind::RParen);
+                let _ = self.eat(&TokenKind::Semi);
+                return spec.map(|specifier| TsImport::EqualsRequire { alias, specifier });
+            }
+            self.skip_statement();
+            return None;
+        }
+
+        let mut default_binding = None;
+        let mut namespace_binding = None;
+        let mut named = Vec::new();
+
+        if self.eat(&TokenKind::Star) {
+            if self.eat_ident("as") {
+                namespace_binding = self.expect_ident().ok();
+            }
+        } else if self.at(&TokenKind::LBrace) {
+            named = self.parse_named_bindings();
+        } else if matches!(self.current().kind, TokenKind::Ident(_)) {
+            default_binding = self.expect_ident().ok();
+            if self.eat(&TokenKind::Comma) {
+                if self.eat(&TokenKind::Star) {
+                    if self.eat_ident("as") {
+                        namespace_binding = self.expect_ident().ok();
+                    }
+                } else if self.at(&TokenKind::LBrace) {
+                    named = self.parse_named_bindings();
+                }
+            }
+        } else {
+            self.skip_statement();
+            return None;
+        }
+
+        if !self.eat_ident("from") {
+            self.skip_statement();
+            return None;
+        }
+        let specifier = match &self.current().kind {
+            TokenKind::StringLit(s) => {
+                let s = s.clone();
+                self.bump();
+                s
+            }
+            _ => {
+                self.skip_statement();
+                return None;
+            }
+        };
+        self.skip_import_attributes_and_semi();
+        Some(TsImport::Clause {
+            specifier,
+            is_type,
+            default_binding,
+            namespace_binding,
+            named,
+        })
+    }
+
+    fn parse_export_directive(&mut self) -> Option<TsExportDirective> {
+        self.bump(); // `export`
+
+        // `export = Foo;`
+        if self.eat(&TokenKind::Eq) {
+            let ident = self.expect_ident().ok();
+            // Skip any trailing `.Bar` path or semicolon.
+            while self.eat(&TokenKind::Dot) {
+                let _ = self.expect_ident();
+            }
+            let _ = self.eat(&TokenKind::Semi);
+            return ident.map(TsExportDirective::ExportEquals);
+        }
+
+        // `export as namespace Ns;`
+        if self.is_ident("as") && self.peek_is_ident(1, "namespace") {
+            self.bump(); // `as`
+            self.bump(); // `namespace`
+            let ns = self.expect_ident().ok();
+            let _ = self.eat(&TokenKind::Semi);
+            return ns.map(TsExportDirective::AsNamespace);
+        }
+
+        let is_type = self.is_ident("type")
+            && matches!(self.peek(1).kind, TokenKind::LBrace | TokenKind::Star);
+        if is_type {
+            self.bump();
+        }
+
+        // `export [type] * [as Ns] from "./spec";`
+        if self.eat(&TokenKind::Star) {
+            let alias = if self.eat_ident("as") {
+                self.expect_ident().ok()
+            } else {
+                None
+            };
+            if !self.eat_ident("from") {
+                self.skip_statement();
+                return None;
+            }
+            let specifier = match &self.current().kind {
+                TokenKind::StringLit(s) => {
+                    let s = s.clone();
+                    self.bump();
+                    s
+                }
+                _ => {
+                    self.skip_statement();
+                    return None;
+                }
+            };
+            self.skip_import_attributes_and_semi();
+            return Some(match alias {
+                Some(alias) => TsExportDirective::NamespaceFrom {
+                    alias,
+                    specifier,
+                    is_type,
+                },
+                None => TsExportDirective::StarFrom { specifier, is_type },
+            });
+        }
+
+        // `export [type] { A, B as C } [from "./spec"];`
+        if self.at(&TokenKind::LBrace) {
+            let bindings = self.parse_named_bindings();
+            if self.eat_ident("from") {
+                let specifier = match &self.current().kind {
+                    TokenKind::StringLit(s) => {
+                        let s = s.clone();
+                        self.bump();
+                        s
+                    }
+                    _ => {
+                        self.skip_statement();
+                        return None;
+                    }
+                };
+                self.skip_import_attributes_and_semi();
+                return Some(TsExportDirective::NamedFrom {
+                    specifier,
+                    is_type,
+                    bindings,
+                });
+            }
+            let _ = self.eat(&TokenKind::Semi);
+            return Some(TsExportDirective::LocalNamed { is_type, bindings });
+        }
+
+        self.skip_statement();
+        None
+    }
+
+    fn parse_named_bindings(&mut self) -> Vec<TsNamedBinding> {
+        let mut out = Vec::new();
+        if !self.eat(&TokenKind::LBrace) {
+            return out;
+        }
+        while !self.at_eof() && !self.at(&TokenKind::RBrace) {
+            if self.eat(&TokenKind::Comma) {
+                continue;
+            }
+            // Handle TS 4.5+ inline `type` modifier (`{ type Foo, type Bar as Baz }`), while still
+            // allowing an identifier literally named `type` (`{ type, type as T }`).
+            let item_is_type = self.is_ident("type")
+                && matches!(
+                    self.peek(1).kind,
+                    TokenKind::Ident(_) | TokenKind::StringLit(_)
+                )
+                && !self.peek_is_ident(1, "as");
+            if item_is_type {
+                self.bump();
+            }
+
+            let Some(source_name) = self.parse_binding_name() else {
+                self.bump();
+                continue;
+            };
+            let alias = if self.eat_ident("as") {
+                self.parse_binding_name()
+                    .unwrap_or_else(|| source_name.clone())
+            } else {
+                source_name.clone()
+            };
+            out.push(TsNamedBinding {
+                source_name,
+                alias,
+                is_type: item_is_type,
+            });
+            let _ = self.eat(&TokenKind::Comma);
+        }
+        let _ = self.eat(&TokenKind::RBrace);
+        out
+    }
+
+    fn parse_binding_name(&mut self) -> Option<String> {
+        match &self.current().kind {
+            TokenKind::Ident(s) | TokenKind::StringLit(s) => {
+                let s = s.clone();
+                self.bump();
+                Some(s)
+            }
+            _ => None,
+        }
+    }
+
+    fn skip_import_attributes_and_semi(&mut self) {
+        if (self.is_ident("with") || self.is_ident("assert"))
+            && self.peek(1).kind == TokenKind::LBrace
+        {
+            self.bump();
+            self.skip_balanced(&TokenKind::LBrace, &TokenKind::RBrace);
+        }
+        let _ = self.eat(&TokenKind::Semi);
     }
 
     fn is_reexport_or_export_directive(&self) -> bool {
@@ -323,13 +605,19 @@ impl Parser {
         Ok(TsFunction {
             doc,
             name,
+            exported: mods.is_exported,
+            js_name: mods.is_default.then(|| "default".to_owned()),
             type_params,
             params,
             return_type,
         })
     }
 
-    fn parse_var_decl(&mut self, doc: Option<String>) -> Result<Vec<TsConst>, ParseError> {
+    fn parse_var_decl(
+        &mut self,
+        doc: Option<String>,
+        mods: &DeclModifiers,
+    ) -> Result<Vec<TsConst>, ParseError> {
         let kw = self.expect_ident()?;
         let mutable = kw != "const";
         let mut results = Vec::new();
@@ -355,6 +643,8 @@ impl Parser {
             results.push(TsConst {
                 doc: first_doc.take(),
                 name,
+                exported: mods.is_exported,
+                js_name: mods.is_default.then(|| "default".to_owned()),
                 ty,
                 mutable,
             });
@@ -408,6 +698,9 @@ impl Parser {
         Ok(TsClass {
             doc,
             name,
+            exported: mods.is_exported,
+            js_name: mods.is_default.then(|| "default".to_owned()),
+            internal_only: false,
             type_params,
             extends,
             implements,
@@ -417,6 +710,13 @@ impl Parser {
     }
 
     fn parse_heritage_type_ref(&mut self) -> Result<TsTypeRef, ParseError> {
+        if self.is_ident("import") && self.peek(1).kind == TokenKind::LParen {
+            self.skip_import_type_prefix();
+            return Ok(TsTypeRef {
+                path: vec!["JsValue".to_owned()],
+                type_args: Vec::new(),
+            });
+        }
         let mut path = vec![self.expect_ident()?];
         while self.eat(&TokenKind::Dot) {
             path.push(self.expect_ident()?);
@@ -686,7 +986,11 @@ impl Parser {
         Ok((doc, key_name, key_type, value_type, readonly))
     }
 
-    fn parse_interface(&mut self, doc: Option<String>) -> Result<TsInterface, ParseError> {
+    fn parse_interface(
+        &mut self,
+        doc: Option<String>,
+        mods: &DeclModifiers,
+    ) -> Result<TsInterface, ParseError> {
         self.bump(); // `interface`
         let name = self.expect_ident()?;
         let type_params = self.parse_optional_type_params()?;
@@ -707,6 +1011,7 @@ impl Parser {
         Ok(TsInterface {
             doc,
             name,
+            exported: mods.is_exported,
             type_params,
             extends,
             members,
@@ -897,7 +1202,11 @@ impl Parser {
         }
     }
 
-    fn parse_type_alias(&mut self, doc: Option<String>) -> Result<TsTypeAlias, ParseError> {
+    fn parse_type_alias(
+        &mut self,
+        doc: Option<String>,
+        mods: &DeclModifiers,
+    ) -> Result<TsTypeAlias, ParseError> {
         self.bump(); // `type`
         let name = self.expect_ident()?;
         let type_params = self.parse_optional_type_params()?;
@@ -908,12 +1217,17 @@ impl Parser {
         Ok(TsTypeAlias {
             doc,
             name,
+            exported: mods.is_exported,
             type_params,
             ty,
         })
     }
 
-    fn parse_enum(&mut self, doc: Option<String>) -> Result<TsEnum, ParseError> {
+    fn parse_enum(
+        &mut self,
+        doc: Option<String>,
+        mods: &DeclModifiers,
+    ) -> Result<TsEnum, ParseError> {
         self.bump(); // `enum`
         let name = self.expect_ident()?;
         self.expect(&TokenKind::LBrace)?;
@@ -946,7 +1260,12 @@ impl Parser {
         self.expect(&TokenKind::RBrace)?;
         let _ = self.eat(&TokenKind::Semi);
 
-        Ok(TsEnum { doc, name, members })
+        Ok(TsEnum {
+            doc,
+            name,
+            exported: mods.is_exported,
+            members,
+        })
     }
 
     fn parse_enum_value(&mut self) -> TsEnumValue {
@@ -1002,6 +1321,7 @@ impl Parser {
     fn parse_namespace_or_module(
         &mut self,
         doc: Option<String>,
+        mods: &DeclModifiers,
     ) -> Result<Option<Vec<DtsItem>>, ParseError> {
         self.bump(); // `namespace` or `module`
 
@@ -1033,6 +1353,8 @@ impl Parser {
         Ok(Some(vec![DtsItem::Namespace(TsNamespace {
             doc,
             name,
+            exported: mods.is_exported,
+            js_name: None,
             items,
         })]))
     }
@@ -1151,7 +1473,11 @@ impl Parser {
     }
 
     fn parse_return_type(&mut self) -> Result<TsType, ParseError> {
-        // `asserts x` or `asserts x is Foo`
+        self.parse_return_type_impl(true)
+    }
+
+    fn parse_return_type_impl(&mut self, allow_conditional: bool) -> Result<TsType, ParseError> {
+        // `asserts x` or `asserts x is Foo` (including `asserts this` / `asserts this is Foo`)
         if self.is_ident("asserts")
             && matches!(self.peek(1).kind, TokenKind::Ident(_))
             && !matches!(
@@ -1162,40 +1488,54 @@ impl Parser {
             self.bump(); // `asserts`
             let _param = self.expect_ident()?;
             let ty = if self.eat_ident("is") {
-                Some(Box::new(self.parse_type()?))
+                Some(Box::new(self.parse_type_impl(allow_conditional)?))
             } else {
                 None
             };
-            return Ok(TsType::TypePredicate { ty });
+            return Ok(TsType::TypePredicate {
+                is_asserts: true,
+                ty,
+            });
         }
 
         // `param is Type` / `this is Type`
         if matches!(self.current().kind, TokenKind::Ident(_)) && self.peek_is_ident(1, "is") {
             let _param = self.expect_ident()?;
             self.bump(); // `is`
-            let ty = self.parse_type()?;
+            let ty = self.parse_type_impl(allow_conditional)?;
             return Ok(TsType::TypePredicate {
+                is_asserts: false,
                 ty: Some(Box::new(ty)),
             });
         }
 
-        self.parse_type()
+        self.parse_type_impl(allow_conditional)
     }
 
     fn parse_type(&mut self) -> Result<TsType, ParseError> {
+        self.parse_type_impl(true)
+    }
+
+    fn parse_non_conditional_type(&mut self) -> Result<TsType, ParseError> {
+        self.parse_type_impl(false)
+    }
+
+    fn parse_type_impl(&mut self, allow_conditional: bool) -> Result<TsType, ParseError> {
         if self.is_function_type_start() {
-            return self.parse_function_type();
+            return self.parse_function_type(allow_conditional);
         }
         if self.is_constructor_type_start() {
-            return self.parse_constructor_type();
+            return self.parse_constructor_type(allow_conditional);
         }
 
         let check_span = self.current().span;
         let base = self.parse_union_type()?;
 
         // Conditional type: `T extends U ? X : Y`
-        if self.eat_ident("extends") {
-            let _extends_ty = self.parse_union_type()?;
+        // Note: `U` may itself be a function/constructor type such as
+        // `Function_ extends (this: infer This, ...parameters: infer Arguments) => infer Return ? ... : ...`
+        if allow_conditional && self.eat_ident("extends") {
+            let _extends_ty = self.parse_non_conditional_type()?;
             if self.eat(&TokenKind::Question) {
                 let _true_ty = self.parse_type()?;
                 if self.eat(&TokenKind::Colon) {
@@ -1254,11 +1594,11 @@ impl Parser {
         self.is_ident("new") && matches!(self.peek(1).kind, TokenKind::LParen | TokenKind::Lt)
     }
 
-    fn parse_function_type(&mut self) -> Result<TsType, ParseError> {
+    fn parse_function_type(&mut self, allow_conditional: bool) -> Result<TsType, ParseError> {
         let type_params = self.parse_optional_type_params()?;
         let params = self.parse_params()?;
         self.expect(&TokenKind::Arrow)?;
-        let return_type = self.parse_return_type()?;
+        let return_type = self.parse_return_type_impl(allow_conditional)?;
         Ok(TsType::Function {
             type_params,
             params,
@@ -1266,13 +1606,13 @@ impl Parser {
         })
     }
 
-    fn parse_constructor_type(&mut self) -> Result<TsType, ParseError> {
+    fn parse_constructor_type(&mut self, allow_conditional: bool) -> Result<TsType, ParseError> {
         let _ = self.eat_ident("abstract");
         self.bump(); // `new`
         let type_params = self.parse_optional_type_params()?;
         let params = self.parse_params()?;
         self.expect(&TokenKind::Arrow)?;
-        let return_type = self.parse_type()?;
+        let return_type = self.parse_type_impl(allow_conditional)?;
         Ok(TsType::Constructor {
             type_params,
             params,
@@ -1310,7 +1650,16 @@ impl Parser {
         if self.is_ident("readonly")
             && !matches!(
                 self.peek(1).kind,
-                TokenKind::Semi | TokenKind::Comma | TokenKind::RParen | TokenKind::RBrace
+                TokenKind::Semi
+                    | TokenKind::Comma
+                    | TokenKind::RParen
+                    | TokenKind::RBrace
+                    | TokenKind::RBracket
+                    | TokenKind::Gt
+                    | TokenKind::Pipe
+                    | TokenKind::Amp
+                    | TokenKind::Question
+                    | TokenKind::Eq
             )
         {
             self.bump();
@@ -1328,32 +1677,12 @@ impl Parser {
             self.warn(span, "`keyof` type operator degraded to `JsValue`");
             return Ok(TsType::Unknown("keyof".to_owned()));
         }
-        if self.is_ident("typeof") {
-            let span = self.current().span;
-            self.bump();
-            let mut path = String::new();
-            if self.is_ident("import") && self.peek(1).kind == TokenKind::LParen {
-                self.skip_import_type_prefix();
-                path.push_str("import(...)");
-            } else if let Ok(head) = self.expect_ident() {
-                path.push_str(&head);
-                while self.eat(&TokenKind::Dot) {
-                    if let Ok(seg) = self.expect_ident() {
-                        path.push('.');
-                        path.push_str(&seg);
-                    }
-                }
-            }
-            let _ = self.parse_optional_type_args()?;
-            self.warn(span, format!("`typeof {path}` degraded to `JsValue`"));
-            return Ok(TsType::Unknown(format!("typeof {path}")));
-        }
         if self.is_ident("infer") {
             let span = self.current().span;
             self.bump();
             let name = self.expect_ident().unwrap_or_else(|_| "R".to_owned());
             if self.eat_ident("extends") {
-                let _ = self.parse_prefix_type()?;
+                let _ = self.parse_non_conditional_type()?;
             }
             self.warn(span, format!("`infer {name}` degraded to `JsValue`"));
             return Ok(TsType::Unknown(format!("infer {name}")));
@@ -1402,7 +1731,7 @@ impl Parser {
                         tok.span,
                         format!("template literal type `` `{raw}` `` degraded to `JsString`"),
                     );
-                    Ok(TsType::Unknown(format!("`{raw}`")))
+                    Ok(TsType::TemplateLiteral)
                 } else {
                     Ok(TsType::Literal(TsLiteral::String(raw)))
                 }
@@ -1422,6 +1751,27 @@ impl Parser {
                 };
                 let lit = if neg { format!("-{n}") } else { n };
                 Ok(TsType::Literal(TsLiteral::Number(lit)))
+            }
+            TokenKind::Ident(word)
+                if word == "typeof" && matches!(self.peek(1).kind, TokenKind::Ident(_)) =>
+            {
+                self.bump(); // `typeof`
+                let mut path = String::new();
+                if self.is_ident("import") && self.peek(1).kind == TokenKind::LParen {
+                    self.skip_import_type_prefix();
+                    path.push_str("import(...)");
+                } else if let Ok(head) = self.expect_ident() {
+                    path.push_str(&head);
+                    while self.eat(&TokenKind::Dot) {
+                        if let Ok(seg) = self.expect_ident() {
+                            path.push('.');
+                            path.push_str(&seg);
+                        }
+                    }
+                }
+                let _ = self.parse_optional_type_args()?;
+                self.warn(tok.span, format!("`typeof {path}` degraded to `JsValue`"));
+                Ok(TsType::Unknown(format!("typeof {path}")))
             }
             TokenKind::Ident(word)
                 if word == "import" && self.peek(1).kind == TokenKind::LParen =>

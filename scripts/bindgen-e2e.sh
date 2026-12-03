@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Live end-to-end verification of `cargo mires bindgen` (.d.ts -> js_bindings! + #[js_interface]):
-#   1. Generates Rust bindings from a realistic npm-package `.d.ts` (classes, generics, `extends`,
-#      interfaces with optional/callback/keyword fields, getters/setters, statics, nullable returns,
-#      variadic functions, constants, DOM types via `--use-mires-web`, and `--include` filtering).
-#   2. Compiles a `#![forbid(unsafe_code)]` + `#![deny(warnings)]` Rust crate consuming the
-#      UNEDITED generated Rust file via `cargo-mires build` (dev + release).
-#   3. Executes the compiled ESM live in Node.js against a real JS implementation of the package,
-#      verifying every class, getter/setter, method, static, interface, callback, variadic, and
-#      nullable return works end to end, plus strict TypeScript `.d.mts` verification.
+#   1. Single-file `mini-chart` fixture (classes, generics, `extends`, interfaces, getters/setters,
+#      statics, nullable returns, variadics, constants, `--use-mires-web`, `--include` filtering).
+#   2. Multi-file npm package fixture (`multi-kit`: nested conditional `package.json` `exports`,
+#      `export * from './types.js'`, `export { X as Y } from`, `export * as Ns from`, `import type`,
+#      named string-literal union enum with `ToJs`/`FromJs`, `Partial<T>`/`Pick<T, K>`/`Omit<T, K>`
+#      expansion, invoked by bare package specifier + `--no-follow` verification).
+#   3. Real `node_modules/` npm packages (`magic-string`, `fflate`, `minisearch`, `marked`)
+#      generated UNEDITED by bare package name, compiled with `cargo-mires build` (dev + release,
+#      `#![forbid(unsafe_code)]` + `#![deny(warnings)]`), and executed LIVE in Node.js ESM against
+#      the real installed packages.
+#   4. Parse & clean generation checks on `rollup`, `moment`, and `commander`.
+#   5. Strict TypeScript `.d.mts` verification via `tsc` on compiled outputs.
 
 set -euo pipefail
 
@@ -30,6 +34,10 @@ cleanup() {
 	rm -rf "$tmp"
 }
 trap cleanup EXIT
+
+# ==============================================================================
+# PART 1: Existing `mini-chart` single-file fixture (dev + release + Node + tsc)
+# ==============================================================================
 
 app="$tmp/bindgen-app"
 pkg="$tmp/out-dev/node_modules/mini-chart"
@@ -250,7 +258,7 @@ pub fn run_chart_demo(target: Element) -> ChartReport {
 }
 EOF
 
-echo "==> 3. Compiling generated bindings with cargo-mires (dev + release, #![forbid(unsafe_code)] #![deny(warnings)])"
+echo "==> 3. Compiling mini-chart generated bindings with cargo-mires (dev + release)"
 dev_json=$("$cargo_mires" build \
 	--manifest-path "$app/Cargo.toml" \
 	--message-format json \
@@ -264,7 +272,7 @@ rel_json=$("$cargo_mires" build \
 	--out-dir "$tmp/out-rel" \
 	--target-dir "$tmp/target")
 
-echo "==> 4. Executing compiled ESM live in Node.js against real mini-chart JS package"
+echo "==> 4. Executing mini-chart ESM live in Node.js"
 DEV_JSON="$dev_json" REL_JSON="$rel_json" node --input-type=module <<'EOF'
 import assert from "node:assert/strict";
 
@@ -297,20 +305,427 @@ for (const [label, rep] of [["dev", devReport], ["release", relReport]]) {
   );
 }
 
-console.log("BINDGEN_E2E_NODE_OK");
+console.log("BINDGEN_E2E_MINI_CHART_OK");
 EOF
 
+# ==============================================================================
+# PART 2: Multi-file npm package (`multi-kit`: conditional exports, re-exports,
+#         named string-union enum, Partial/Pick/Omit expansion, bare specifier)
+# ==============================================================================
+
+multi_app="$tmp/multi-app"
+multi_pkg="$tmp/node_modules/multi-kit"
+mkdir -p "$multi_app/src" "$multi_pkg/dist" \
+	"$tmp/multi-out-dev/node_modules/multi-kit/dist" \
+	"$tmp/multi-out-rel/node_modules/multi-kit/dist"
+
+cat >"$multi_pkg/package.json" <<'EOF'
+{
+  "name": "multi-kit",
+  "version": "2.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.mts",
+        "default": "./dist/index.mjs"
+      }
+    }
+  }
+}
+EOF
+
+cat >"$multi_pkg/dist/types.d.ts" <<'EOF'
+export type Severity = "info" | "warn" | "error";
+
+export interface CardConfig {
+  title: string;
+  severity: Severity;
+  retries?: number;
+  secret: string;
+}
+
+export type PartialCard = Partial<CardConfig>;
+export type CardSummary = Pick<CardConfig, "title" | "severity">;
+export type PublicCard = Omit<CardConfig, "secret">;
+EOF
+
+cat >"$multi_pkg/dist/internal.d.ts" <<'EOF'
+export interface InternalTheme {
+  palette: string;
+}
+
+export function internalOnlyHelper(): string;
+EOF
+
+cat >"$multi_pkg/dist/badge.d.ts" <<'EOF'
+import type { Severity } from "./types.js";
+export function buildBadge(label: string, severity: Severity): string;
+EOF
+
+cat >"$multi_pkg/dist/text.d.ts" <<'EOF'
+export function shout(input: string): string;
+EOF
+
+cat >"$multi_pkg/dist/index.d.mts" <<'EOF'
+import type { InternalTheme } from "./internal.js";
+export * from "./types.js";
+export { buildBadge as makeBadge } from "./badge.js";
+export * as TextOps from "./text.js";
+export function renderCard(
+  summary: CardSummary,
+  patch: PartialCard,
+  pubCard: PublicCard,
+  theme: InternalTheme
+): string;
+EOF
+
+cat >"$multi_pkg/dist/index.mjs" <<'EOF'
+export function makeBadge(label, severity) {
+  return `[${severity.toUpperCase()}] ${label}`;
+}
+
+export const TextOps = {
+  shout(input) {
+    return `${input.toUpperCase()}!`;
+  },
+};
+
+export function renderCard(summary, patch, pubCard, theme) {
+  const retries = patch.retries ?? pubCard.retries ?? 0;
+  return `${summary.title}|${summary.severity}|retries=${retries}|theme=${theme.palette}`;
+}
+EOF
+
+cp "$multi_pkg/package.json" "$tmp/multi-out-dev/node_modules/multi-kit/"
+cp "$multi_pkg/dist/index.mjs" "$tmp/multi-out-dev/node_modules/multi-kit/dist/"
+cp "$multi_pkg/package.json" "$tmp/multi-out-rel/node_modules/multi-kit/"
+cp "$multi_pkg/dist/index.mjs" "$tmp/multi-out-rel/node_modules/multi-kit/dist/"
+
+echo "==> 5. Generating multi-file bindings via bare package specifier (multi-kit)"
+(cd "$tmp" && "$cargo_mires" bindgen multi-kit -o "$multi_app/src/multi_kit.rs")
+
+# Verify internal-only function did NOT leak, while re-exports, enums, and utility structs exist.
+if grep -q "internal_only_helper" "$multi_app/src/multi_kit.rs"; then
+	echo "ERROR: internalOnlyHelper leaked from imported sub-file!" >&2
+	exit 1
+fi
+grep -q "pub enum Severity" "$multi_app/src/multi_kit.rs" || { echo "missing Severity enum"; exit 1; }
+grep -q "pub struct PartialCard" "$multi_app/src/multi_kit.rs" || { echo "missing PartialCard"; exit 1; }
+grep -q "pub struct CardSummary" "$multi_app/src/multi_kit.rs" || { echo "missing CardSummary"; exit 1; }
+grep -q "pub struct PublicCard" "$multi_app/src/multi_kit.rs" || { echo "missing PublicCard"; exit 1; }
+
+# Verify --no-follow keeps single-file mode isolated.
+no_follow_out=$(cd "$tmp" && "$cargo_mires" bindgen multi-kit --no-follow)
+if echo "$no_follow_out" | grep -q "pub enum Severity"; then
+	echo "ERROR: --no-follow should not have pulled Severity from ./types.d.ts" >&2
+	exit 1
+fi
+echo "BINDGEN_MULTI_FILE_GEN_OK"
+
+cat >"$multi_app/Cargo.toml" <<EOF
+[package]
+name = "multi-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mires = { path = "$root/mires" }
+EOF
+
+cat >"$multi_app/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+#![deny(warnings)]
+
+mod multi_kit;
+
+use mires::prelude::*;
+
+use crate::multi_kit::{
+    make_badge, render_card, text_ops, CardSummary, InternalTheme, PartialCard, PublicCard,
+    Severity,
+};
+
+#[js_export(rename_all = "camelCase")]
+pub struct MultiReport {
+    pub badge: String,
+    pub shouted: String,
+    pub card: String,
+    pub severity: Severity,
+    pub parsed_ok: bool,
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn run_multi_demo() -> MultiReport {
+    let sev = Severity::Warn;
+    let badge = make_badge("Deploy", sev.as_str()).to_rust_string();
+    let shouted = text_ops::shout("ship it").to_rust_string();
+
+    let summary = CardSummary::builder()
+        .title(JsString::new("Release"))
+        .severity(sev.into())
+        .build();
+    let patch = PartialCard::builder().retries(Some(3.0)).build();
+    let pub_card = PublicCard::builder()
+        .title(JsString::new("Release"))
+        .severity(Severity::Info.into())
+        .retries(Some(1.0))
+        .build();
+    let theme = InternalTheme::builder()
+        .palette(JsString::new("nord"))
+        .build();
+
+    let card = render_card(summary, patch, pub_card, theme).to_rust_string();
+    let parsed_ok = Severity::from_js_str("error") == Some(Severity::Error);
+
+    MultiReport {
+        badge,
+        shouted,
+        card,
+        severity: sev,
+        parsed_ok,
+    }
+}
+EOF
+
+echo "==> 6. Compiling multi-kit generated bindings with cargo-mires (dev + release)"
+multi_dev_json=$("$cargo_mires" build \
+	--manifest-path "$multi_app/Cargo.toml" \
+	--message-format json \
+	--out-dir "$tmp/multi-out-dev" \
+	--target-dir "$tmp/target")
+
+multi_rel_json=$("$cargo_mires" build \
+	--manifest-path "$multi_app/Cargo.toml" \
+	--release \
+	--message-format json \
+	--out-dir "$tmp/multi-out-rel" \
+	--target-dir "$tmp/target")
+
+echo "==> 7. Executing multi-kit ESM live in Node.js"
+MULTI_DEV="$multi_dev_json" MULTI_REL="$multi_rel_json" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+
+for (const [label, raw] of [["dev", process.env.MULTI_DEV], ["release", process.env.MULTI_REL]]) {
+  const rep = JSON.parse(raw);
+  assert.ok(rep.external_imports.includes("multi-kit"), `${label}: missing multi-kit import`);
+  const mod = await import(rep.program);
+  const res = mod.runMultiDemo();
+  assert.deepEqual(
+    res,
+    {
+      badge: "[WARN] Deploy",
+      shouted: "SHIP IT!",
+      card: "Release|warn|retries=3|theme=nord",
+      severity: "warn",
+      parsedOk: true,
+    },
+    `${label}: unexpected MultiReport`
+  );
+}
+
+console.log("BINDGEN_E2E_MULTI_KIT_OK");
+EOF
+
+# ==============================================================================
+# PART 3: Real `node_modules/` npm packages compiled UNEDITED and run LIVE
+#         (`magic-string`, `fflate`, `minisearch`, `marked`)
+# ==============================================================================
+
+if [ -d "$root/node_modules/magic-string" ] \
+	&& [ -d "$root/node_modules/fflate" ] \
+	&& [ -d "$root/node_modules/minisearch" ] \
+	&& [ -d "$root/node_modules/marked" ]; then
+	real_app="$tmp/real-npm-app"
+	mkdir -p "$real_app/src" "$tmp/real-out-dev" "$tmp/real-out-rel"
+	ln -s "$root/node_modules" "$tmp/real-out-dev/node_modules"
+	ln -s "$root/node_modules" "$tmp/real-out-rel/node_modules"
+
+	echo "==> 8. Generating UNEDITED bindings from real repo node_modules (magic-string, fflate, minisearch, marked)"
+	(cd "$root" && "$cargo_mires" bindgen magic-string -o "$real_app/src/magic_string.rs")
+	(cd "$root" && "$cargo_mires" bindgen fflate -o "$real_app/src/fflate.rs")
+	(cd "$root" && "$cargo_mires" bindgen minisearch -o "$real_app/src/minisearch.rs")
+	(cd "$root" && "$cargo_mires" bindgen marked -o "$real_app/src/marked.rs")
+
+	cat >"$real_app/Cargo.toml" <<EOF
+[package]
+name = "real-npm-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mires = { path = "$root/mires" }
+EOF
+
+	cat >"$real_app/src/lib.rs" <<'EOF'
+#![forbid(unsafe_code)]
+#![deny(warnings)]
+
+mod fflate;
+mod magic_string;
+mod marked;
+mod minisearch;
+
+use mires::prelude::*;
+
+#[js_export(rename_all = "camelCase")]
+pub struct RealNpmReport {
+    pub magic_result: String,
+    pub magic_changed: bool,
+    pub gzip_roundtrip: String,
+    pub compressed_len: usize,
+    pub search_hits: usize,
+    pub top_hit_id: f64,
+    pub marked_html: String,
+}
+
+#[js_export(rename_all = "camelCase")]
+pub fn run_real_npm_demo() -> RealNpmReport {
+    // 1. magic-string (real ESM default export class!)
+    let ms = magic_string::MagicString::new("problems = 99", None);
+    let _ = ms.overwrite(0.0, 8.0, "answer", None);
+    let _ = ms.overwrite(11.0, 13.0, "42", None);
+    let _ = ms.prepend("const ");
+    let _ = ms.append(";");
+    let magic_result = ms.to_string().to_rust_string();
+    let magic_changed = ms.has_changed();
+
+    // 2. fflate (real Uint8Array gzip/gunzip roundtrip!)
+    let raw = fflate::str_to_u8("hello from mires + fflate compression!", None);
+    let gz = fflate::gzip_sync(raw, None);
+    let compressed_len = gz.len();
+    let restored = fflate::gunzip_sync(gz);
+    let gzip_roundtrip = fflate::str_from_u8(restored, None).to_rust_string();
+
+    // 3. minisearch (real ESM default export generic class + #[js_interface] Options!)
+    let mut fields = JsArray::<JsString>::new();
+    fields.push(JsString::new("title"));
+    let opts = minisearch::Options::<JsObject>::builder()
+        .fields(fields)
+        .build();
+    let engine = minisearch::MiniSearch::<JsObject>::new(opts);
+
+    let doc1 = JsObject::new();
+    doc1.set_typed("id", &1.0_f64);
+    doc1.set_typed("title", &"Mires Rust to JavaScript compiler");
+    let doc2 = JsObject::new();
+    doc2.set_typed("id", &2.0_f64);
+    doc2.set_typed("title", &"TypeScript bindgen stress test");
+    engine.add(doc1);
+    engine.add(doc2);
+
+    let hits = engine.search(JsValue::erase("bindgen"), None);
+    let search_hits = hits.len();
+    let top_hit_id = hits.get(0).id().try_read::<f64>().unwrap_or(-1.0);
+
+    // 4. marked (real markdown -> HTML rendering!)
+    let html_val = marked::marked_4("# Hello **Mires**", None);
+    let marked_html = html_val
+        .try_read::<JsString>()
+        .map(|s| s.to_rust_string().trim().to_owned())
+        .unwrap_or_default();
+
+    RealNpmReport {
+        magic_result,
+        magic_changed,
+        gzip_roundtrip,
+        compressed_len,
+        search_hits,
+        top_hit_id,
+        marked_html,
+    }
+}
+EOF
+
+	echo "==> 9. Compiling real node_modules bindings with cargo-mires (dev + release, #![forbid(unsafe_code)] #![deny(warnings)])"
+	real_dev_json=$("$cargo_mires" build \
+		--manifest-path "$real_app/Cargo.toml" \
+		--message-format json \
+		--out-dir "$tmp/real-out-dev" \
+		--target-dir "$tmp/target")
+
+	real_rel_json=$("$cargo_mires" build \
+		--manifest-path "$real_app/Cargo.toml" \
+		--release \
+		--message-format json \
+		--out-dir "$tmp/real-out-rel" \
+		--target-dir "$tmp/target")
+
+	echo "==> 10. Executing compiled ESM live in Node.js against real magic-string, fflate, minisearch, marked"
+	REAL_DEV="$real_dev_json" REAL_REL="$real_rel_json" node --input-type=module <<'EOF'
+import assert from "node:assert/strict";
+
+for (const [label, raw] of [["dev", process.env.REAL_DEV], ["release", process.env.REAL_REL]]) {
+  const rep = JSON.parse(raw);
+  for (const pkg of ["magic-string", "fflate", "minisearch", "marked"]) {
+    assert.ok(
+      rep.external_imports.includes(pkg),
+      `${label}: expected external import ${pkg}, got ${JSON.stringify(rep.external_imports)}`
+    );
+  }
+  const mod = await import(rep.program);
+  const res = mod.runRealNpmDemo();
+  assert.equal(res.magicResult, "const answer = 42;", `${label}: magic-string result`);
+  assert.equal(res.magicChanged, true, `${label}: magic-string changed`);
+  assert.equal(
+    res.gzipRoundtrip,
+    "hello from mires + fflate compression!",
+    `${label}: fflate roundtrip`
+  );
+  assert.ok(res.compressedLen > 0, `${label}: fflate compressedLen`);
+  assert.equal(res.searchHits, 1, `${label}: minisearch hit count`);
+  assert.equal(res.topHitId, 2, `${label}: minisearch top hit id`);
+  assert.equal(
+    res.markedHtml,
+    "<h1>Hello <strong>Mires</strong></h1>",
+    `${label}: marked HTML output`
+  );
+}
+
+console.log("BINDGEN_E2E_REAL_NPM_OK");
+EOF
+fi
+
+# ==============================================================================
+# PART 4: Verify rollup, moment, and commander generate cleanly with 0 errors
+# ==============================================================================
+
+if [ -f "$root/node_modules/rollup/dist/rollup.d.ts" ] \
+	&& [ -f "$root/node_modules/moment/moment.d.ts" ] \
+	&& [ -f "$root/node_modules/commander/typings/index.d.ts" ]; then
+	echo "==> 11. Verifying zero-error generation on rollup, moment, and commander"
+	(cd "$root" && "$cargo_mires" bindgen "$root/node_modules/rollup/dist/rollup.d.ts" >/dev/null)
+	(cd "$root" && "$cargo_mires" bindgen "$root/node_modules/moment/moment.d.ts" >/dev/null)
+	(cd "$root" && "$cargo_mires" bindgen "$root/node_modules/commander/typings/index.d.ts" >/dev/null)
+	(cd "$root" && "$cargo_mires" bindgen rollup >/dev/null)
+	(cd "$root" && "$cargo_mires" bindgen moment >/dev/null)
+	(cd "$root" && "$cargo_mires" bindgen commander >/dev/null)
+	echo "BINDGEN_E2E_PARSE_COMPLEX_OK"
+fi
+
+# ==============================================================================
+# PART 5: Strict TypeScript `.d.mts` verification
+# ==============================================================================
+
 if [ -n "$tsc_bin" ]; then
-	echo "==> 5. Strict TypeScript verification on generated .d.mts ($tsc_bin)"
+	echo "==> 12. Strict TypeScript verification on generated .d.mts ($tsc_bin)"
 	cat >"$tmp/check.mts" <<'EOF'
 import { runChartDemo } from "./out-rel/bindgen_app.mjs";
 import type { ChartReport } from "./out-rel/bindgen_app.mjs";
+import { runMultiDemo } from "./multi-out-rel/multi_app.mjs";
+import type { MultiReport, Severity } from "./multi-out-rel/multi_app.mjs";
 
 declare const el: HTMLElement;
 const rep: ChartReport = runChartDemo(el);
 const sum: number = rep.callbackSum;
 const found: string | undefined = rep.foundLabel;
-console.log(rep.title, sum, found);
+
+const multi: MultiReport = runMultiDemo();
+const sev: Severity = multi.severity;
+const sevLiteralCheck: "info" | "warn" | "error" = sev;
+console.log(rep.title, sum, found, multi.card, sevLiteralCheck);
 EOF
 	"$tsc_bin" --noEmit --strict --lib es2022,dom --module nodenext --moduleResolution nodenext "$tmp/check.mts"
 	echo "BINDGEN_E2E_TSC_OK"

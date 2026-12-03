@@ -9,6 +9,7 @@ mod ast;
 mod emit;
 mod lexer;
 mod parser;
+mod resolve;
 
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
@@ -16,8 +17,10 @@ use std::path::{Component, Path, PathBuf};
 use crate::lexer::LexError;
 use crate::parser::ParseError;
 
+pub use crate::resolve::{resolve_entry_point, resolve_entry_point_from, ResolvedEntry};
+
 /// Configuration for `.d.ts` binding generation.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BindgenOptions {
     /// ES module specifier (e.g. `"chart.js"`). `None` emits global bindings (browser/host globals).
     pub module: Option<String>,
@@ -30,6 +33,22 @@ pub struct BindgenOptions {
     pub emit_header: bool,
     /// Optional source file label for generated doc banner comments.
     pub source_name: Option<String>,
+    /// Follow relative `import` / `export ... from` / `/// <reference path="..." />` declarations
+    /// across sibling `.d.ts` files (default: `true`).
+    pub follow_imports: bool,
+}
+
+impl Default for BindgenOptions {
+    fn default() -> Self {
+        Self {
+            module: None,
+            include: Vec::new(),
+            use_mires_web: false,
+            emit_header: false,
+            source_name: None,
+            follow_imports: true,
+        }
+    }
 }
 
 /// Generated Rust source, non-fatal warnings, and item counts.
@@ -51,12 +70,15 @@ pub struct BindgenStats {
     pub enums: usize,
 }
 
-/// Error returned when reading, lexing, or parsing a `.d.ts` file fails.
+/// Error returned when resolving, reading, lexing, or parsing a `.d.ts` file fails.
 #[derive(Debug)]
 pub enum BindgenError {
     Io {
         path: PathBuf,
         source: std::io::Error,
+    },
+    Resolve {
+        message: String,
     },
     Lex {
         message: String,
@@ -76,6 +98,7 @@ impl fmt::Display for BindgenError {
             Self::Io { path, source } => {
                 write!(f, "failed to read `{}`: {source}", path.display())
             }
+            Self::Resolve { message } => write!(f, "resolution error: {message}"),
             Self::Lex {
                 message,
                 line,
@@ -94,7 +117,7 @@ impl std::error::Error for BindgenError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
-            Self::Lex { .. } | Self::Parse { .. } => None,
+            Self::Resolve { .. } | Self::Lex { .. } | Self::Parse { .. } => None,
         }
     }
 }
@@ -124,27 +147,49 @@ pub fn generate_from_dts(
     dts_source: &str,
     options: &BindgenOptions,
 ) -> Result<BindgenOutput, BindgenError> {
-    let tokens = lexer::lex(dts_source)?;
-    let parsed = parser::parse(tokens)?;
+    let (tokens, references) = lexer::lex_with_directives(dts_source)?;
+    let mut parsed = parser::parse_with_directives(tokens, references)?;
+    resolve::apply_single_file_export_directives(&mut parsed);
     Ok(emit::emit_file(&parsed, options))
 }
 
-/// Reads a `.d.ts` file from disk and generates `mires` Rust bindings.
+/// Reads a `.d.ts` file from disk (following relative imports/re-exports when
+/// `options.follow_imports` is `true`) and generates `mires` Rust bindings.
 pub fn generate_from_file(
     path: &Path,
     options: &BindgenOptions,
 ) -> Result<BindgenOutput, BindgenError> {
-    let source = std::fs::read_to_string(path).map_err(|source| BindgenError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let parsed = resolve::load_and_merge_file(path, options.follow_imports)?;
     if options.source_name.is_some() {
-        generate_from_dts(&source, options)
+        Ok(emit::emit_file(&parsed, options))
     } else {
         let mut with_source = options.clone();
         with_source.source_name = Some(path.display().to_string());
-        generate_from_dts(&source, &with_source)
+        Ok(emit::emit_file(&parsed, &with_source))
     }
+}
+
+/// Resolves a `.d.ts` file, package directory, or bare npm package specifier relative to the
+/// current working directory and generates `mires` Rust bindings.
+pub fn generate_from_entry(
+    input: &str,
+    options: &BindgenOptions,
+) -> Result<(ResolvedEntry, BindgenOutput), BindgenError> {
+    let entry = resolve_entry_point(input)?;
+    let output = generate_from_file(&entry.dts_path, options)?;
+    Ok((entry, output))
+}
+
+/// Resolves a `.d.ts` file, package directory, or bare npm package specifier relative to `cwd`
+/// and generates `mires` Rust bindings.
+pub fn generate_from_entry_in(
+    input: &str,
+    cwd: &Path,
+    options: &BindgenOptions,
+) -> Result<(ResolvedEntry, BindgenOutput), BindgenError> {
+    let entry = resolve_entry_point_from(input, cwd)?;
+    let output = generate_from_file(&entry.dts_path, options)?;
+    Ok((entry, output))
 }
 
 /// Infers an ES module specifier from a `.d.ts` file path.
@@ -524,6 +569,7 @@ mod tests {
                 use_mires_web: true,
                 emit_header: true,
                 source_name: Some("chart.js/dist/types/index.d.ts".to_owned()),
+                follow_imports: true,
             },
         )
         .expect("chart.js bindgen succeeds");
@@ -549,7 +595,17 @@ mod tests {
             "{}",
             out.code
         );
-        assert!(out.code.contains("pub r#type: ChartType,"), "{}", out.code);
+        assert!(
+            out.code.contains(
+                "#[derive(Clone, Copy, Debug, PartialEq, Eq, ToJs, FromJs)]\npub enum ChartType"
+            ) && out.code.contains(r#"#[js(rename = "bar")]"#)
+                && out.code.contains("Bar,")
+                && out.code.contains(r#"#[js(rename = "doughnut")]"#)
+                && out.code.contains("Doughnut,"),
+            "{}",
+            out.code
+        );
+        assert!(out.code.contains("pub r#type: JsString,"), "{}", out.code);
         assert!(
             out.code
                 .contains(r#"#[js(rename = "data-theme", mutable)]"#)
@@ -653,8 +709,8 @@ mod tests {
                 constants: 1,
                 classes: 2,
                 interfaces: 2,
-                type_aliases: 1,
-                enums: 0,
+                type_aliases: 0,
+                enums: 1,
             }
         );
     }
@@ -754,7 +810,7 @@ mod tests {
             out.code.contains(r#"#[js(variadic, call = "use")]"#)
                 && out
                     .code
-                    .contains("pub fn r#use(extensions: &[MarkedOptions]);"),
+                    .contains("pub fn use_(extensions: &[MarkedOptions]);"),
             "{}",
             out.code
         );
@@ -1430,5 +1486,714 @@ mod tests {
             "{}",
             out.code
         );
+    }
+
+    fn make_temp_test_dir(tag: &str) -> PathBuf {
+        let unique = format!(
+            "mires-bindgen-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        dir
+    }
+
+    #[test]
+    fn multi_file_imports_reexports_aliases_namespaces_and_scope_isolation() {
+        let root = make_temp_test_dir("multifile");
+        let pkg_dir = root.join("node_modules").join("multi-kit");
+        let dist = pkg_dir.join("dist");
+        std::fs::create_dir_all(&dist).expect("create dist dir");
+
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{
+                "name": "multi-kit",
+                "version": "1.0.0",
+                "type": "module",
+                "exports": {
+                    ".": {
+                        "import": {
+                            "types": "./dist/index.d.mts",
+                            "default": "./dist/index.mjs"
+                        }
+                    },
+                    "./extra": {
+                        "types": "./dist/extra.d.ts",
+                        "default": "./dist/extra.js"
+                    }
+                }
+            }"#,
+        )
+        .expect("write package.json");
+
+        std::fs::write(
+            dist.join("index.d.mts"),
+            r#"
+                import type { InternalOpts, InternalHandle } from "./internal.js";
+                import { RenamedHelper as LocalHelper } from "./helpers.js";
+                export * from "./types.js";
+                export { buildThing as createThing } from "./builder.js";
+                export * as MathOps from "./math.js";
+                export function launch(opts: InternalOpts, helper: LocalHelper): InternalHandle;
+            "#,
+        )
+        .expect("write index.d.mts");
+
+        std::fs::write(
+            dist.join("internal.d.ts"),
+            r#"
+                export interface DeepConfig { retries: number; }
+                export interface InternalOpts { secret: string; nested: DeepConfig; }
+                export class InternalHandle {
+                    constructor();
+                    value(): number;
+                    static createInternal(): InternalHandle;
+                }
+                export function internalOnlyFn(): void;
+                export const INTERNAL_SECRET: number;
+            "#,
+        )
+        .expect("write internal.d.ts");
+
+        std::fs::write(
+            dist.join("types.d.ts"),
+            r#"
+                export type Mode = "fast" | "safe";
+                export interface Widget { id: string; mode: Mode; }
+            "#,
+        )
+        .expect("write types.d.ts");
+
+        std::fs::write(
+            dist.join("helpers.d.ts"),
+            r#"
+                export interface RenamedHelper { label: string; }
+                export function unusedHelperFn(): void;
+            "#,
+        )
+        .expect("write helpers.d.ts");
+
+        std::fs::write(
+            dist.join("builder.d.ts"),
+            r#"
+                export function buildThing(name: string): string;
+                export function hiddenBuilderHelper(): void;
+            "#,
+        )
+        .expect("write builder.d.ts");
+
+        std::fs::write(
+            dist.join("math.d.ts"),
+            r#"
+                export function add(a: number, b: number): number;
+            "#,
+        )
+        .expect("write math.d.ts");
+
+        std::fs::write(
+            dist.join("extra.d.ts"),
+            r#"
+                export function extraPing(): boolean;
+            "#,
+        )
+        .expect("write extra.d.ts");
+
+        // 1. Resolve bare package specifier from nested subdirectory.
+        let nested_cwd = root.join("apps").join("web");
+        std::fs::create_dir_all(&nested_cwd).expect("create nested cwd");
+        let entry =
+            resolve_entry_point_from("multi-kit", &nested_cwd).expect("resolve bare package");
+        assert_eq!(entry.inferred_module.as_deref(), Some("multi-kit"));
+        assert!(entry.dts_path.ends_with("dist/index.d.mts"));
+
+        // 2. Resolve subpath export.
+        let sub_entry = resolve_entry_point_from("multi-kit/extra", &nested_cwd)
+            .expect("resolve subpath export");
+        assert_eq!(
+            sub_entry.inferred_module.as_deref(),
+            Some("multi-kit/extra")
+        );
+        assert!(sub_entry.dts_path.ends_with("dist/extra.d.ts"));
+
+        // 3. Resolve package directory directly.
+        let dir_entry = resolve_entry_point_from(pkg_dir.to_str().unwrap(), &root)
+            .expect("resolve package dir");
+        assert_eq!(dir_entry.inferred_module.as_deref(), Some("multi-kit"));
+        assert!(dir_entry.dts_path.ends_with("dist/index.d.mts"));
+
+        // 4. Multi-file generation with follow_imports = true.
+        let out = generate_from_file(
+            &entry.dts_path,
+            &BindgenOptions {
+                module: entry.inferred_module.clone(),
+                emit_header: true,
+                follow_imports: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("multi-file bindgen succeeds");
+        assert_valid_generated_rust(&out.code);
+
+        for expected in [
+            r#"module = "multi-kit";"#,
+            "pub enum Mode",
+            "pub struct Widget",
+            "pub struct InternalOpts",
+            "pub struct DeepConfig",
+            "pub struct RenamedHelper",
+            "pub type LocalHelper = RenamedHelper;",
+            "pub type InternalHandle;",
+            "pub fn value(&self) -> f64;",
+            r#"#[js(call = "createThing")]"#,
+            "pub fn create_thing(name: &str) -> JsString;",
+            "pub mod math_ops {",
+            r#"#[js(call = "MathOps.add")]"#,
+            "pub fn add(a: f64, b: f64) -> f64;",
+            "pub fn launch(opts: InternalOpts, helper: LocalHelper) -> InternalHandle;",
+        ] {
+            assert!(
+                out.code.contains(expected),
+                "missing `{expected}` in:\n{}",
+                out.code
+            );
+        }
+
+        // Internal-only functions, constants, and non-exported class constructors/statics must NOT leak!
+        for forbidden in [
+            "internal_only_fn",
+            "internal_secret",
+            "unused_helper_fn",
+            "hidden_builder_helper",
+            "create_internal",
+            "#[js(constructor)]",
+        ] {
+            assert!(
+                !out.code.contains(forbidden),
+                "unexpected internal symbol `{forbidden}` leaked into entry module:\n{}",
+                out.code
+            );
+        }
+
+        // 5. Single-file mode (`follow_imports: false` / `--no-follow`) does NOT pull sibling files.
+        let no_follow = generate_from_file(
+            &entry.dts_path,
+            &BindgenOptions {
+                module: entry.inferred_module.clone(),
+                follow_imports: false,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("single-file mode succeeds");
+        assert_valid_generated_rust(&no_follow.code);
+        assert!(
+            no_follow.code.contains("pub fn launch("),
+            "{}",
+            no_follow.code
+        );
+        assert!(
+            !no_follow.code.contains("pub enum Mode"),
+            "{}",
+            no_follow.code
+        );
+        assert!(
+            !no_follow.code.contains("pub struct InternalOpts"),
+            "{}",
+            no_follow.code
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_file_cycles_triple_slash_and_definitely_typed_lookup() {
+        let root = make_temp_test_dir("cycles");
+        let dt_pkg = root.join("node_modules").join("@types").join("acme__graph");
+        std::fs::create_dir_all(&dt_pkg).expect("create @types dir");
+        std::fs::write(
+            dt_pkg.join("package.json"),
+            r#"{ "name": "@types/acme__graph", "types": "index.d.ts" }"#,
+        )
+        .expect("write package.json");
+        std::fs::write(
+            dt_pkg.join("ambient.d.ts"),
+            "export declare function ambientPing(): boolean;\n",
+        )
+        .expect("write ambient.d.ts");
+        std::fs::write(
+            dt_pkg.join("index.d.ts"),
+            r#"
+                /// <reference path="./ambient.d.ts" />
+                import type { NodeB } from "./b.js";
+                export * from "./b.js";
+                export interface NodeA { b?: NodeB; }
+            "#,
+        )
+        .expect("write index.d.ts");
+        std::fs::write(
+            dt_pkg.join("b.d.ts"),
+            r#"
+                import type { NodeA } from "./index.js";
+                export * from "./index.js";
+                export interface NodeB { a?: NodeA; }
+            "#,
+        )
+        .expect("write b.d.ts");
+
+        let cwd = root.join("work").join("nested");
+        std::fs::create_dir_all(&cwd).expect("create cwd");
+
+        let (entry, out) = generate_from_entry_in(
+            "@acme/graph",
+            &cwd,
+            &BindgenOptions {
+                module: Some("@acme/graph".to_owned()),
+                emit_header: true,
+                follow_imports: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("cyclic @types package resolves and generates cleanly");
+
+        assert_eq!(entry.inferred_module.as_deref(), Some("@acme/graph"));
+        assert_valid_generated_rust(&out.code);
+        assert!(out.code.contains("pub struct NodeA"), "{}", out.code);
+        assert!(out.code.contains("pub struct NodeB"), "{}", out.code);
+        assert!(
+            out.code.contains("pub fn ambient_ping() -> bool;"),
+            "{}",
+            out.code
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parser_hardening_rollup_infer_this_asserts_tuples_negatives_and_paired_ctor() {
+        let dts = r#"
+            type MakeAsync<Function_> = Function_ extends (
+                this: infer This,
+                ...parameters: infer Arguments
+            ) => infer Return
+                ? (this: This, ...parameters: Arguments) => Return | Promise<Return>
+                : never;
+
+            type ConstrainedInfer<T> = T extends Array<infer U extends string | number> ? U : never;
+            type IndexedTypeof = typeof RawData[Key];
+
+            export type EventPattern = `on${string}` | "click";
+            export type SignedStep = -1 | -0.5 | 0 | 1;
+            export type LabeledTuple = readonly [name: string, count?: number, ...rest: boolean[]];
+
+            export function assertPresent(v: unknown): asserts v;
+            export function assertString(v: unknown): asserts v is string;
+            export function isString(v: unknown): v is string;
+            export function bindClick(this: unknown, cb: (this: unknown, x: number) => void): void;
+
+            export interface Box {
+                readonly size: number;
+                label(): string;
+            }
+            export interface BoxConstructor {
+                new (size: number): Box;
+                readonly prototype: Box;
+                fromLabel(name: string): Box;
+            }
+            export declare const Box: BoxConstructor;
+
+            export interface Pair {
+                left: number;
+            }
+            export declare var Pair: {
+                new (left: number): Pair;
+                zero(): Pair;
+            };
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("hardened".to_owned()),
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("hardened syntax parses cleanly");
+
+        assert_valid_generated_rust(&out.code);
+        assert!(
+            out.code.contains("pub type EventPattern = JsString;"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("pub type SignedStep = f64;"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code
+                .contains("pub type LabeledTuple = JsArray<JsValue>;"),
+            "{}",
+            out.code
+        );
+        // `asserts x` and `asserts x is T` return void (`()`), while `x is T` returns `bool`.
+        assert!(
+            out.code.contains("pub fn assert_present(v: JsValue);")
+                && out.code.contains("pub fn assert_string(v: JsValue);")
+                && out.code.contains("pub fn is_string(v: JsValue) -> bool;"),
+            "{}",
+            out.code
+        );
+        // `this` parameter stripped from both function and callback signature.
+        assert!(
+            out.code
+                .contains("pub fn bind_click(cb: JsFn<(f64,), ()>);"),
+            "{}",
+            out.code
+        );
+        // Paired `interface Box` + `declare const Box: BoxConstructor` promoted to class with ctor + static.
+        assert!(
+            out.code.contains("pub type Box;")
+                && out.code.contains("pub fn new(size: f64) -> Self;")
+                && out.code.contains(r#"#[js(static_method = "fromLabel")]"#)
+                && out.code.contains("pub fn from_label(name: &str) -> Self;")
+                && !out.code.contains("pub struct Box {"),
+            "{}",
+            out.code
+        );
+        // Paired `interface Pair` + inline constructor object promoted cleanly.
+        assert!(
+            out.code.contains("pub type Pair;")
+                && out.code.contains("pub fn new(left: f64) -> Self;")
+                && out.code.contains(r#"#[js(static_method = "zero")]"#),
+            "{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn named_string_literal_union_enums_and_variant_sanitization() {
+        let dts = r#"
+            export type ChartType = 'line' | 'bar' | 'pie';
+            export type Order = 'pre' | 'post' | null;
+            export type WeirdMode = "2d" | "line-chart" | "" | "type" | "a-b" | "a_b" | "Self" | "*";
+            export type OpenString = 'auto' | string;
+            export type BrandedString = 'auto' | (string & {});
+
+            export interface PlotConfig {
+                kind: ChartType;
+                order?: Order;
+                align?: 'left' | 'right';
+                open: OpenString;
+                branded: BrandedString;
+            }
+
+            export function setChart(kind: ChartType): Order;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("enums-pkg".to_owned()),
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("string-literal union enums succeed");
+
+        assert_valid_generated_rust(&out.code);
+        for expected in [
+            "#[derive(Clone, Copy, Debug, PartialEq, Eq, ToJs, FromJs)]\npub enum ChartType {",
+            r#"#[js(rename = "line")]"#,
+            "Line,",
+            "pub const fn as_str(self) -> &'static str",
+            "pub fn from_js_str(value: &str) -> ::core::option::Option<Self>",
+            "pub enum Order {",
+            "Pre,",
+            "Post,",
+            "pub enum WeirdMode {",
+            "V2d,",
+            "LineChart,",
+            "Empty,",
+            "Type,",
+            "AB,",
+            "AB2,",
+            "Self_,",
+            "Star,",
+            // Mixed unions stay JsString aliases (not enums).
+            "pub type OpenString = JsString;",
+            "pub type BrandedString = JsString;",
+            // Nullable string-union enum return attaches `#[js(nullable, ...)]`.
+            r#"#[js(nullable, call = "setChart")]"#,
+            "pub fn set_chart(kind: &str) -> Option<JsString>;",
+            // Anonymous inline union stays `Option<JsString>` with no synthetic enum.
+            "pub align: Option<JsString>,",
+        ] {
+            assert!(
+                out.code.contains(expected),
+                "missing `{expected}` in:\n{}",
+                out.code
+            );
+        }
+        assert_eq!(out.stats.enums, 3);
+    }
+
+    #[test]
+    fn local_utility_type_expansion_partial_required_readonly_pick_omit() {
+        let dts = r#"
+            export interface BaseOpts {
+                id: string;
+            }
+
+            export interface WidgetOptions extends BaseOpts {
+                readonly name: string;
+                count?: number;
+                secret: string;
+                onDone?(ok: boolean): void;
+            }
+
+            export type PartialWidget = Partial<WidgetOptions>;
+            export type RequiredWidget = Required<WidgetOptions>;
+            export type ReadonlyWidget = Readonly<WidgetOptions>;
+            export type PickedWidget = Pick<WidgetOptions, "id" | "name">;
+            export type OmittedWidget = Omit<WidgetOptions, "secret" | "onDone">;
+            export type RefinedWidget = Omit<WidgetOptions, "count" | "secret" | "onDone"> & {
+                count: string;
+            };
+            export type UnknownPartial = Partial<SomeExternalType>;
+
+            export function updateInline(patch: Partial<WidgetOptions>): void;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("utils-pkg".to_owned()),
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("utility type expansion succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        assert!(
+            out.code.contains("pub struct PartialWidget {"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("pub struct RequiredWidget {"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("pub struct ReadonlyWidget {"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("pub struct PickedWidget {"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("pub struct OmittedWidget {"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("pub struct RefinedWidget {"),
+            "{}",
+            out.code
+        );
+        // Unknown target falls back cleanly to `JsObject`.
+        assert!(
+            out.code.contains("pub type UnknownPartial = JsObject;"),
+            "{}",
+            out.code
+        );
+        // Inline `Partial<WidgetOptions>` stays clean `JsObject`.
+        assert!(
+            out.code.contains("pub fn update_inline(patch: JsObject);"),
+            "{}",
+            out.code
+        );
+
+        // Verify PickedWidget only has `id` and `name`.
+        let picked_start = out.code.find("pub struct PickedWidget {").unwrap();
+        let picked_end = out.code[picked_start..].find("}\n").unwrap() + picked_start;
+        let picked_block = &out.code[picked_start..picked_end];
+        assert!(picked_block.contains("pub id: JsString,"), "{picked_block}");
+        assert!(
+            picked_block.contains("pub name: JsString,"),
+            "{picked_block}"
+        );
+        assert!(!picked_block.contains("secret"), "{picked_block}");
+        assert!(!picked_block.contains("count"), "{picked_block}");
+
+        // Verify OmittedWidget dropped `secret` and `on_done`.
+        let omitted_start = out.code.find("pub struct OmittedWidget {").unwrap();
+        let omitted_end = out.code[omitted_start..].find("}\n").unwrap() + omitted_start;
+        let omitted_block = &out.code[omitted_start..omitted_end];
+        assert!(
+            omitted_block.contains("pub id: JsString,"),
+            "{omitted_block}"
+        );
+        assert!(
+            omitted_block.contains("pub count: Option<f64>,"),
+            "{omitted_block}"
+        );
+        assert!(!omitted_block.contains("secret"), "{omitted_block}");
+        assert!(!omitted_block.contains("on_done"), "{omitted_block}");
+
+        // Verify PartialWidget made required fields optional.
+        let partial_start = out.code.find("pub struct PartialWidget {").unwrap();
+        let partial_end = out.code[partial_start..].find("}\n").unwrap() + partial_start;
+        let partial_block = &out.code[partial_start..partial_end];
+        assert!(
+            partial_block.contains("pub id: Option<JsString>,")
+                && partial_block.contains("pub name: Option<JsString>,"),
+            "{partial_block}"
+        );
+
+        // Verify RequiredWidget made `count` non-optional.
+        let req_start = out.code.find("pub struct RequiredWidget {").unwrap();
+        let req_end = out.code[req_start..].find("}\n").unwrap() + req_start;
+        let req_block = &out.code[req_start..req_end];
+        assert!(req_block.contains("pub count: f64,"), "{req_block}");
+
+        // Verify ReadonlyWidget has no `mutable` attribute.
+        let ro_start = out.code.find("pub struct ReadonlyWidget {").unwrap();
+        let ro_end = out.code[ro_start..].find("}\n").unwrap() + ro_start;
+        let ro_block = &out.code[ro_start..ro_end];
+        assert!(!ro_block.contains("mutable"), "{ro_block}");
+
+        // Verify RefinedWidget replaced `count` with `JsString`.
+        let ref_start = out.code.find("pub struct RefinedWidget {").unwrap();
+        let ref_end = out.code[ref_start..].find("}\n").unwrap() + ref_start;
+        let ref_block = &out.code[ref_start..ref_end];
+        assert!(ref_block.contains("pub count: JsString,"), "{ref_block}");
+    }
+
+    #[test]
+    fn compile_hygiene_unused_alias_generics_prelude_shadowing_and_cycles() {
+        let dts = r#"
+            export class Option {
+                name?: string;
+            }
+            export type Unused<T, U> = T extends string ? number : boolean;
+            export type PartialUsed<A, B> = B[];
+            export type LoopA = LoopB;
+            export type LoopB = LoopA;
+            export interface Req { url: string; }
+            export interface ReqBuilder { tag: string; }
+            export class GenericBox<Option, Default> {
+                get(key?: string): Option;
+            }
+            export function make(x: PartialUsed<string, number>, y: Unused<string, boolean>): Option | null;
+        "#;
+
+        let out = generate_from_dts(
+            dts,
+            &BindgenOptions {
+                module: Some("hygiene".to_owned()),
+                emit_header: true,
+                ..BindgenOptions::default()
+            },
+        )
+        .expect("hygiene test succeeds");
+
+        assert_valid_generated_rust(&out.code);
+        // `Option` shadowed -> `::core::option::Option<...>` emitted!
+        assert!(
+            out.code.contains("::core::option::Option<JsString>")
+                && out.code.contains("::core::option::Option<Option>"),
+            "{}",
+            out.code
+        );
+        // Unused generic params pruned from `pub type` aliases.
+        assert!(
+            out.code.contains("pub type Unused = JsValue;"),
+            "{}",
+            out.code
+        );
+        assert!(
+            out.code.contains("pub type PartialUsed<B> = JsArray<B>;")
+                && out.code.contains("x: PartialUsed<f64>, y: Unused"),
+            "{}",
+            out.code
+        );
+        // Cyclic alias broken cleanly.
+        assert!(
+            out.code.contains("pub type LoopA = JsValue;")
+                || out.code.contains("pub type LoopB = JsValue;"),
+            "{}",
+            out.code
+        );
+        // `ReqBuilder` disambiguated so it doesn't collide with `#[js_interface] Req`'s `ReqBuilder`.
+        assert!(
+            out.code.contains("pub struct ReqBuilder_ {"),
+            "{}",
+            out.code
+        );
+        // Prelude-colliding generic type params renamed safely.
+        assert!(
+            out.code.contains("pub type GenericBox<TOption, TDefault>;"),
+            "{}",
+            out.code
+        );
+    }
+
+    #[test]
+    fn real_node_modules_packages_parse_and_emit_valid_rust() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root");
+        if !workspace_root.join("node_modules").is_dir() {
+            return;
+        }
+
+        for spec in [
+            "marked",
+            "minisearch",
+            "minisearch/SearchableMap",
+            "magic-string",
+            "fflate",
+            "moment",
+            "rollup",
+            "commander",
+            "terser",
+            "acorn",
+            "jszip",
+            "estree-walker",
+            "picocolors",
+            "is-core-module",
+            "resolve",
+            "estree",
+        ] {
+            let (entry, out) = generate_from_entry_in(
+                spec,
+                workspace_root,
+                &BindgenOptions {
+                    module: Some(spec.to_owned()),
+                    emit_header: true,
+                    follow_imports: true,
+                    ..BindgenOptions::default()
+                },
+            )
+            .unwrap_or_else(|err| panic!("failed to generate bindings for `{spec}`: {err}"));
+
+            assert_eq!(entry.inferred_module.as_deref(), Some(spec));
+            assert_valid_generated_rust(&out.code);
+            assert!(
+                !out.code.trim().is_empty(),
+                "expected non-empty output for `{spec}`"
+            );
+        }
     }
 }
