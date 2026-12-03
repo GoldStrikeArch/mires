@@ -1,76 +1,104 @@
-# The wasm32-LLVM vs. JS differential fuzzer
+# The `mires` Differential Fuzzer (Template, Random AST/CFG & Native `std` Oracle)
 
-This fuzzer generates a single defined-behavior `#![no_std]` Rust program per seed, compiles it with LLVM for `wasm32-unknown-unknown` and with `rustc_codegen_mires` across one or more compiler profiles, and runs every build under Node. Every JS build must produce the exact same stdout and finish with the same exit class (normal exit or abort) as LLVM.
+This fuzzer generates defined-behavior Rust programs per seed, compiles them with a reference oracle (LLVM `wasm32-unknown-unknown` for `#![no_std]` programs or native host `rustc` for full `std` programs) and with `rustc_codegen_mires` across one or more compiler profiles, and runs every build. Every JavaScript build must produce the exact same stdout and finish with the same exit class (normal exit or abort) as the reference oracle.
 
 ```sh
-scripts/fuzz/run.sh 200                                  # seeds 0..199, all 9 families
-scripts/fuzz/run.sh 27 --all-profiles -j 4               # 3 seeds/family vs dev, release-size, release-balanced, release-speed
-scripts/fuzz/run.sh 216 --all-profiles --mir-inline -j 4 # nightly deep run (24/family) including JSC_RUST_MIR_INLINE=on
-scripts/fuzz/run.sh --ci-smoke -j 4                      # 27 seeds (3/family) across dev, release-balanced, release-speed
-scripts/fuzz/run.sh 20 --seed 1000 --family d -j 4       # heap/collections family starting at seed 1000
-scripts/fuzz/run.sh 16 --family g --all-profiles -j 4    # stdlib collections, slices, atomics & memory primitives
-scripts/fuzz/run.sh 16 --family h --all-profiles -j 4    # trait objects, Rc<str>/Arc<str>, POD byte views & async pollers
-scripts/fuzz/run.sh 27 --family i --all-profiles --mir-inline -j 4 # Phase 5 architectural surfaces across all 5 profiles
-scripts/fuzz/run.sh 10 --profile release-speed --keep    # single profile, keep artifacts for all seeds
-scripts/fuzz/run.sh 50 --opt on                          # legacy optimizer flag spelling
+# Template fuzzer (10 families a..j vs LLVM wasm32)
+scripts/fuzz/run.sh 200                                                # seeds 0..199, all 10 families
+scripts/fuzz/run.sh 30 --all-profiles -j 4                             # 3 seeds/family vs dev, release-size, release-speed
+scripts/fuzz/run.sh --ci-smoke -j 4                                    # 30 seeds (3/family) across dev, release-size, release-speed
+scripts/fuzz/run.sh 10 --family j --all-profiles --verify-passes -j 4  # pass-trigger stress + .lane.json verification
+scripts/fuzz/run.sh 20 --seed 1000 --family d -j 4                     # heap/collections + non-escaping SoaRecord
+
+# Grammar/type-directed random Rust AST & CFG fuzzer
+scripts/fuzz/run.sh 20 --ast --all-profiles --verify-passes -j 4       # random no_std ASTs vs LLVM wasm32
+scripts/fuzz/run.sh 15 --std-ast -j 4                                  # random std ASTs vs native rustc (dev, release-size, release-speed)
+scripts/fuzz/run.sh 15 --ast --flag-matrix --all-profiles -j 4         # orthogonal flag-fuzzing presets
+```
+
+## Generator modes & reference oracles
+
+| Mode | Generator | Oracle | Coverage |
+| --- | --- | --- | --- |
+| Default (`template`) | `gen.mjs` (10 families `a..j`, `seed % 10`) | LLVM `wasm32-unknown-unknown` (`shim.mjs`) | Structured coverage of all compiler & stdlib subsystems + dedicated pass-triggering Family `j`. |
+| `--ast` | `gen-ast.mjs --mode no_std` | LLVM `wasm32-unknown-unknown` (`shim.mjs`) | Structurally novel random type graphs (structs, enums 2–12 variants, tuples, arrays, `Option`/`Result`/`NonZero`, `DropGuard`), 3–8 helper functions (values, `&T`, `&mut T`, slices, `impl Fn`/`FnMut`/`FnOnce`, bounded direct & mutual recursion), recursive expression trees across all integer widths & floats, fuel-bounded structured/labeled CFGs (`'l: loop` + `break 'l val` / `continue 'l`, guarded `match`, early `return`), and non-escaping `Vec<SoaNode>`. |
+| `--std-ast` | `gen-ast.mjs --mode std` | Native `rustc` binary | Everything in `--ast` plus `std::panic::catch_unwind` over safe panics (`unwrap`, `assert_eq!`, intentional OOB BCE fallback, div-by-zero) verifying `Drop` counts, `HashMap`/`HashSet` with custom constant-hash `BuildHasher` collision chains (`entry`/`retain`/`drain`), `BTreeMap` with 200+ keys (multi-level splits/merges), `PathBuf` + `Cursor`/`BufWriter`, `f32`/`f64` transcendental math (`mul_add`, `powf`, `round_ties_even`, `copysign`, `hypot`, `tan`), and multi-yield `async` futures with cancellation drops and references across `.await`. |
+
+## Pass-trigger verification (`--verify-passes`)
+
+Passing `--verify-passes` compiles the highest-optimization profile (`release-speed`) with `-Cllvm-args=js-lane-report=<path>` (which emits `<out>.js.lane.json`), `RCGJS_SOA_DEBUG=1`, and `RCGJS_STR_PROV_DEBUG=1`, collects per-seed firing telemetry, prints a batch summary table, and **fails the run** if required passes did not actually trigger on at least one seed in the batch:
+
+- Core required passes (`--ast` and `--family j`): `soa_vec`, `enum_repr`, `abi_flat`, `loop_opt`, `post_opt` (plus zero optimizer witness failures).
+- Family `j` additionally asserts `fat_str`, `abi_registers` (`$rN` spill registers), `copyWithin`, `indexOf` (`memchr`), `ascii_lut`, `switch_stmt`, and `math_minmax`.
+
+This prevents silent pass disqualifications (such as boxing a `Vec<T>` element type and accidentally disabling `soa_vec`).
+
+## Orthogonal flag-fuzzing (`--flag-matrix`)
+
+`--flag-matrix` deterministically cycles seeds across orthogonal compiler & link-time flag presets:
+- `bytes-latest`: default opt-level, `JSC_PANIC=unwind`, `js-str=bytes`, `js-ecma-target=latest`
+- `utf16-es2018`: default opt-level, `JSC_PANIC=unwind`, `js-str=utf16`, `js-ecma-target=2018`
+- `fat-opt2`: `JSC_RUST_OPT_LEVEL=2`, `JSC_PANIC=unwind`, `JSC_STR_PROVENANCE=fat`, `js-str=bytes`
+- `abort-es2018` (`opt2-es2018` in `--std-ast`): `JSC_PANIC=abort`, `js-str=bytes`, `js-ecma-target=2018`
+- `fat-utf16`: `JSC_STR_PROVENANCE=fat`, `js-str=utf16`, `js-ecma-target=latest`
+
+All required keyed sysroots are pre-built sequentially before spawning parallel workers.
+
+## Structural delta-debugging shrinker (`shrink.mjs`)
+
+When a seed diverges on any profile, `run.sh` preserves `build/fuzz/<seed>/` and invokes `scripts/fuzz/shrink.mjs` to produce `build/fuzz/<seed>/shrunk.<profile>.rs` (and `shrunk.rs`):
+
+1. **Phase 1 (Coarse Structural `ddmin`)**: shrinks `rust_entry` / `main` body statements & balanced `{ ... }` blocks first, then bulk-drops unreferenced top-level items (`fn`, `struct`, `enum`, `impl`, `trait`, `mod`, `use`, `static`, `const`), then shrinks remaining helper bodies and nested blocks.
+2. **Phase 2 (Simplification & Polish)**: strips redundant `black_box(...)` wrappers, collapses `if cond { a } else { b }` → `a` or `b`, reduces loop trip counts (`0..200` → `0..1`), and runs line-level `ddmin` polish with content-hash caching.
+3. **Fast `--shrink-opt-diff` mode**: whenever `dev` agrees with the oracle and only a release profile (`release-speed` / `release-size`) diverges, `run.sh` automatically shrinks by comparing `dev` vs `<failing-profile>` directly (skipping LLVM/native compilation on every shrink step), then verifies the final shrunk repro once against the authoritative oracle (bisecting checkpoints if needed).
+
+`SHRINK_BUDGET=<n>` caps shrink evaluations (default `150`). Pass `--no-shrink` or `--max-shrinks-per-family <N>` to limit shrinking.
+
+Standalone shrinker CLI:
+```sh
+node scripts/fuzz/shrink.mjs input.rs shrunk.rs --cmd "./check.sh {file}" --budget 150
+node scripts/fuzz/shrink.mjs input.rs shrunk.rs --fast-cmd "./fast.sh {file}" --verify-cmd "./oracle.sh {file}"
 ```
 
 ## Profiles, MIR inline, and parallel execution
 
-- `--profile <dev|release-size|release-balanced|release-speed>` runs each seed against one mires profile (`js-profile=<name>`).
-- `--all-profiles` compares LLVM `wasm32` against **all four** standard profiles (`dev`, `release-size`, `release-balanced`, `release-speed`) on every seed, compiling and running LLVM once per seed.
-- `--mir-inline` adds `release-speed` with `JSC_RUST_MIR_INLINE=on` (`-Zinline-mir`) to the comparison matrix (works standalone or combined with `--profile` / `--all-profiles`).
-- `--ci-smoke` is a convenience preset that runs 27 seeds (3 per family across all 9 families) against `dev`, `release-balanced`, and `release-speed`.
-- `-j <N>` / `--jobs <N>` runs up to `N` seeds concurrently. `run.sh` acquires the repository integration lock once in the parent and **pre-builds every required keyed sysroot sequentially** before spawning workers, so `build_sysroot.sh` locks never collide and parallel `compile_core.sh` invocations compile concurrently.
+- `--profile <dev|release-size|release-speed>` runs each seed against one mires profile (`js-profile=<name>`).
+- `--all-profiles` compares the oracle against `dev`, `release-size`, and `release-speed` on every seed, compiling and running the oracle once per seed.
+- `--mir-inline` adds `release-speed` with `JSC_RUST_MIR_INLINE=on` (`-Zinline-mir`).
+- `--ci-smoke` runs 30 seeds (3 per family across all 10 families `a..j`) against `dev`, `release-size`, and `release-speed`.
+- `--fast-smoke` runs 10 seeds (1 per family) against `dev` and `release-speed` with `--no-shrink`.
+- `-j <N>` / `--jobs <N>` runs up to `N` seeds concurrently after sequentially pre-building every required keyed sysroot under the repository integration lock.
 - `RCGJS_WITNESS_CHECK=1` is enabled by default so optimizer witness checks run on every fuzzed build.
-
-## Why differential fuzzing helps
-
-Every other test suite in this repository checks compiler output against hand-maintained `.expected` files. The fuzzer checks against LLVM as a reference oracle for Rust semantics: `i128` wrapping/overflowing arithmetic, `f32`/`f64` rounding and `-0.0` bits, saturating float-to-int casts, `Drop` order across early `break`/`continue`, `alloc` collections, copy isolation, and `#[track_caller]` locations are all decided by LLVM. When any JavaScript profile disagrees, the mismatch points directly at a compiler or optimizer bug.
-
-For that comparison to stay meaningful, every generated program has a single defined behavior: integer arithmetic uses `wrapping_`, `checked_`, `saturating_`, and `overflowing_` methods, shifts use `wrapping_shl`/`wrapping_shr`, slice indices stay in bounds, division uses `checked_div`, floats avoid unspecified NaN payload bit comparisons and signed-zero `minNum`/`maxNum` ties, and values are never read after a move. The single intentional panic is at the end of family `c`, where both builds must print identical lines (including file + line) and abort.
 
 ## Files
 
 | File | Role |
 | --- | --- |
-| `gen.mjs` | `node gen.mjs <seed> [--family a\|b\|c\|d\|e\|f\|g\|h\|i] [--include-large-enums]` writes one deterministic program to stdout. |
-| `shim.mjs` | `node shim.mjs <program.wasm>` runs the LLVM `wasm32` build under `WebAssembly.instantiate`, providing the same `js_log_*` / `js_abort` imports that `runtime/shim.js` installs on `__rt`. |
-| `run.sh` | Runs the full loop: pre-build keyed sysroots, generate, compile & execute LLVM + all selected mires profiles, diff outputs, and shrink mismatches. |
+| `gen.mjs` | `node gen.mjs <seed> [--family a..j] [--include-large-enums]` writes one deterministic template `#![no_std]` program to stdout. |
+| `gen-ast.mjs` | `node gen-ast.mjs <seed> [--mode no_std\|std] [--max-depth N] [--funcs N]` generates a structurally novel random Rust AST/CFG program. |
+| `shrink.mjs` | Structural AST/brace-block delta-debugging shrinker with expression/CFG simplification and `--fast-cmd` + `--verify-cmd` opt-diff support. |
+| `shim.mjs` | `node shim.mjs <program.wasm>` runs the LLVM `wasm32` build under `WebAssembly.instantiate`, matching `runtime/shim.js` imports. |
+| `run.sh` | Orchestrates sysroot pre-building, generation (`template`, `--ast`, `--std-ast`), oracle + multi-profile JS execution, `--verify-passes`, `--flag-matrix`, and shrinking. |
 
-## Seed families
+## Template seed families (`gen.mjs`)
 
-When `--family` is omitted, the family is chosen deterministically by `seed % 9`, so any contiguous batch of `9 * K` seeds covers all nine families equally:
+When `--family` is omitted in template mode, the family is chosen deterministically by `seed % 10`:
 
 | Family | Coverage |
 | --- | --- |
-| `a` | **Expanded arithmetic**: all 12 integer widths (`i8`..`i128`, `u8`..`u128`, `isize`, `usize`) + `f32` and `f64` (`-0.0`, `INFINITY`, `NEG_INFINITY`, `NAN`, subnormals, `to_bits`/`from_bits`), wrapping/checked/saturating/overflowing ops, shifts, rotates, bit ops, cross-width & float casts, comparisons, and `total_cmp`. |
-| `b` | **Aggregates & control flow**: structs, nested structs, 6-variant enums (plus 10-variant enums with `--include-large-enums`), nested `Option`/`Result`, arrays, subslices, `for`/`while`/`loop` with `break`/`continue` and labeled loops/blocks (stressing `structurizer`, `loop_opt`, and `range` BCE), `Fn`/`FnMut`/`FnOnce` closures, and `dyn Trait` dispatch. |
-| `c` | **Destructors & control-flow drops**: printing `Drop` guards across nested scopes, loops with early `break`/`continue`, `match` arms, `mem::replace`/`mem::swap`, moves, early returns, and a required `#[track_caller]` panic abort. |
-| `d` | **Heap & collections (`extern crate alloc`)**: `Vec<i32>`, `Vec<u8>`, `Vec<f64>`, `Vec<Item>` (SoA / product lanes), `String`, `format!`, `Box<T>`, `Box<[T]>`, `Box<dyn Trait>`, `Rc<T>`, `BTreeMap<i32, i32>`, `sort_unstable`, `push`/`pop`/`extend`/`retain`/`remove`/`swap_remove`/`chunks`/`windows`. Uses a `#[cfg(fuzz_wasm_alloc)]` static bump allocator on LLVM `wasm32` while `mires` uses its real sysroot allocator. |
-| `e` | **Aliasing, mutable borrows, interior mutability & statics**: `Cell`, `RefCell`, disjoint `&mut` field reborrows, `#[inline(never)]` `&mut` helper mutations (`abi_flat` copy-back + PEA), explicit `Copy` mutation isolation checks, `static`/`const` tables with `Option<&T>` and `NonZero` niches, and `black_box` barriers. |
-| `f` | **JS-engine & representation stress**: structs with JS-reserved/prototype-adjacent field names (`constructor`, `toString`, `valueOf`, `hasOwnProperty`, `then`, `TAG`), `i64`/`u64` fields inside structs & loops (`i64_pair` & `bigint_props`), multi-arm `match` & byte-delimiter scans (`switch_lut` & `tag_encode`), and UTF-8 `&str`/`String` with ASCII + multi-byte + 4-byte astral Unicode characters (`chars`, `bytes`, `char_indices`, slicing, `contains`, `split`, `trim`, ASCII case conversion). |
-| `g` | **Stdlib collections, slices, atomics & memory primitives (`extern crate alloc`)**: `Option<T>::as_slice`/`as_mut_slice` (`i32`, `u8`, `String`, `Box<i32>` stressing `NullNiche`/`SentinelNiche`), `[Cell<u32>; N]::each_ref` & `[(u32, i32); N]::each_mut`, `slice::rotate_left`/`rotate_right` on `u8`/`u32`/multi-field structs, `VecDeque<T>` (`push`/`pop`/`make_contiguous`/`rotate_left`/`retain_mut`/`extend_from_within`/`truncate`), `BinaryHeap<T>` (`push`/`pop`/`peek_mut`/`into_sorted_vec`), `LinkedList<T>` (`push`/`split_off`/`append`), `String::retain` on multi-byte UTF-8, `AtomicBool`/`AtomicUsize` inside struct fields, and `ManuallyDrop` + `MaybeUninit` + `select_unpredictable` with `Drop` counters. |
-| `h` | **Trait objects, `Rc<str>`/`Arc<str>`, POD byte views, `dyn` upcasting & `async` pollers (`extern crate alloc`)**: supertrait `dyn` upcasting (`&dyn Sub -> &dyn Mid -> &dyn Base`, `Box<dyn>`, `Rc<dyn>`), `Rc<str>`/`Arc<str>`/`Rc<[u8]>`/`Box<str>`, nested zero-padding `#[repr(C)]` homogeneous-byte structs viewed via `slice::from_raw_parts(_mut)`, `Ipv6Addr`, `NonZero<char>`, `u32::from_ne_bytes`, manual `Future` single-step polling (`async` blocks, custom `Poll` combinators, and `Pin<Box<dyn Future>>` with `Waker::noop`), and safe `#[track_caller]` forwarding chains across generics and trait methods. |
-| `i` | **Phase 5 architectural surfaces (`extern crate alloc`)**: bit-tagged integer ↔ pointer provenance (`_live_addrs` / `resolve_addr`) across `Box::into_raw`, `Box<[T]>`, `Vec::into_raw_parts`, address offset roundtrips, multi-allocation non-overlap, and `>4 KiB` buffers; flat & nested POD `slice::as_chunks` / `as_chunks_mut` (`N` in `{2, 3, 4}`), guaranteed-aligned `align_to(_mut)` & recursive `GenericArray`-style POD wrappers (`PodElemDag`), and 1-byte `#[repr(u8)]` enum byte views; selective fat-slice `&str` pointer/offset provenance (`fat_str = true`) over duplicate-token ASCII/UTF-8 literals & `String`s, `char::encode_utf8` reborrows, `f64`/`f32::from_str`, `BTreeMap<&str, i32>` key provenance, and `BTreeMap<String, i32>` `&str` lookup; deep recursive `Box<T>` trees (depth 18–26) with `Drop` counting, `BTreeSet` set operations (`union`/`intersection`/`difference`/`symmetric_difference`), and uninhabited `Result<Impossible, E>` across generic boundaries. |
-
-## Nightly deep fuzzing
-
-`.github/workflows/nightly-fuzz.yml` runs both suites on a daily schedule (and on `workflow_dispatch` with a configurable `seeds` count, default `216`):
-
-1. `scripts/metamorphic-test.sh --full --skip-build -j 4` — all `examples/core-tests/` fixtures across all 5 mires profiles + LLVM `wasm32`.
-2. `scripts/fuzz/run.sh 216 --all-profiles --mir-inline -j 4` — 24 seeds per family across all 5 mires profiles vs LLVM `wasm32`.
-
-On failure, `build/metamorphic/` logs/diffs and `build/fuzz/` shrunk repros are uploaded as workflow artifacts.
-
-## Failures and shrinking
-
-When a seed diverges on any profile, `run.sh` preserves `build/fuzz/<seed>/` containing `prog.rs`, `prog.wasm`, `llvm.out`, and per-profile `<profile>/prog.js`, `<profile>/js.out`, `<profile>/js.compile.log`, and `<profile>/stdout.diff`. A line-drop shrinker then reduces the first failing profile's repro line-by-line and writes `build/fuzz/<seed>/shrunk.rs` (and `shrunk.<profile>.rs`). `SHRINK_BUDGET=<n>` caps shrink attempts (default 400).
-
-Seeds that fail to compile on either side are reported as `COMPILE ERROR` (`rejected`) and preserved because they indicate either a generator bug or an unsupported construct.
+| `a` | **Expanded arithmetic**: all 12 integer widths + `f32`/`f64`, wrapping/checked/saturating/overflowing ops, shifts, rotates, bit ops, casts, `total_cmp`. |
+| `b` | **Aggregates & control flow**: structs, nested structs, 6–10 variant enums, nested `Option`/`Result`, arrays, subslices, labeled loops/blocks, closures, `dyn Trait`. |
+| `c` | **Destructors & control-flow drops**: `Drop` guards across scopes, early `break`/`continue`/returns, `mem::replace`/`mem::swap`, final required `#[track_caller]` panic abort. |
+| `d` | **Heap & collections (`extern crate alloc`)**: `Vec<i32>`, `Vec<u8>`, `Vec<f64>`, non-escaping `Vec<SoaRecord>` (`i32`/`u32`/`f64`/`bool`, triggering `soa_vec`), `String`, `format!`, `Box<Item>`, `Box<[i32]>`, `Box<dyn Eval>`, `Rc<Item>`, `BTreeMap`. |
+| `e` | **Aliasing, mutable borrows, interior mutability & statics**: `Cell`, `RefCell`, disjoint `&mut` reborrows, `#[inline(never)]` `&mut` mutations (`abi_flat`), `Copy` isolation, `static`/`const` niche tables. |
+| `f` | **JS-engine & representation stress**: JS-reserved field names, `i64`/`u64` struct/loop fields, multi-arm `match`, UTF-8 `&str`/`String` with astral Unicode. |
+| `g` | **Stdlib collections, slices, atomics & memory primitives**: `Option::as_slice`, `array::each_ref/each_mut`, `slice::rotate_*`, `VecDeque`, `BinaryHeap`, `LinkedList`, `String::retain`, `AtomicBool`/`AtomicUsize`, `ManuallyDrop`, `MaybeUninit`, `select_unpredictable`. |
+| `h` | **Trait objects, `Rc<str>`/`Arc<str>`, POD byte views, `dyn` upcasting & `async` pollers**: supertrait upcasting, `Rc<str>`/`Arc<str>`/`Box<str>`, `#[repr(C)]` byte views, `Ipv6Addr`, `NonZero<char>`, manual `Future` polling with `Waker::noop`, `#[track_caller]` forwarding. |
+| `i` | **Phase 5 architectural surfaces**: pointer provenance (`_live_addrs`/`resolve_addr`), flat & nested POD `as_chunks(_mut)`, `align_to(_mut)` & recursive POD wrappers, `#[repr(u8)]` enum views, selective `fat_str`, deep recursive `Box<T>` trees, `BTreeSet` ops, uninhabited `Result<Impossible, E>`. |
+| `j` | **Pass-triggering optimizer stress (`extern crate alloc`)**: dedicated non-escaping `Vec<FlatSoa>` (2..8 scalar fields) for `soa_vec`, `NullNiche`/`SentinelNiche`/`IntTag` + negative `#[repr(i32)]` + in-place `Drop` enum overwrites for `enum_repr`, multi-hop `&mut` + mutually recursive `$rN` spill-register calls for `abi_flat`, constant-trip unrolling (2..10) + hot/cold BCE + `u32_demote` + `memchr->indexOf` + `NativeVec::copyWithin` for `loop_opt`, `f64` sign-bit + IEEE `min/max` + slice SROA + Copy-struct swap + dense ASCII LUT + chained `==` -> switch + `i64`/`u64` div/rem fusion + recursive local coalescing for `post_opt`, and region-scoped `fat_str` over duplicate subslices & `BTreeMap<&str, i32>`. |
 
 ## Prerequisites
 
 - `scripts/build.sh` — builds the backend library and `jsc-link`.
-- The `wasm32-unknown-unknown` target for the pinned nightly (`run.sh` installs it automatically if missing).
+- The `wasm32-unknown-unknown` target for the pinned nightly (`run.sh` installs it automatically when needed).
 - Keyed sysroots for the selected profiles (`run.sh` builds and caches any missing sysroot automatically).

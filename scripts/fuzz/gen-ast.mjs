@@ -1,0 +1,2012 @@
+#!/usr/bin/env node
+//
+// Grammar & type-directed random Rust AST and CFG generator for `mires` differential fuzzing.
+//
+// Usage:
+//   node scripts/fuzz/gen-ast.mjs <seed> [--mode no_std|std] [--max-depth <N>] [--funcs <N>]
+//
+// Generates structurally novel, defined-behavior safe Rust programs from a randomized type graph,
+// function call graph, recursive expression grammar, and structured/labeled CFG generator:
+//
+//   * Random Type Graph: structs (1-6 fields, nested, Copy and non-Copy with DropGuard), enums
+//     (2-12 variants with unit/tuple/struct payloads, negative #[repr(i32)] discriminants, nested
+//     Option/Result/NonZero), tuples, fixed arrays, and a non-escaping flat SoaNode for Vec<SoaNode>.
+//   * Random Call Graph: 3-8 helper functions with value, &T, &mut T, slice, and closure
+//     (impl Fn/FnMut/FnOnce) parameters, bounded direct & mutual recursion (fuel counters).
+//   * Random Nested Expressions: depth-bounded expression trees across all integer widths
+//     (wrapping/checked/saturating ops, shifts, rotates, bit ops, casts), bool (short-circuit
+//     &&/||), char, f32/f64, field/tuple/array projections, if/else, and match expressions.
+//   * Random Structured + Irreducible-Friendly CFGs: fuel-bounded for/while/loop, labeled
+//     `'l: loop` with `break 'l val` / `continue 'l`, nested match with guards, early return,
+//     and DropGuard drop-order logging across every exit path.
+//   * Two modes:
+//       --mode no_std (default): `#![no_std]` `#![no_main]` + `extern crate alloc` + wasm32 bump
+//         allocator, compatible with LLVM wasm32 vs `scripts/compile_core.sh`.
+//       --mode std: full `std` crate compatible with native `rustc` vs `compile_core.sh` /
+//         `cargo mires`, adding `catch_unwind` panics + Drop counts, constant-hash collision
+//         `HashMap`/`HashSet`, 200+-key `BTreeMap` splits/merges, `PathBuf` + `Cursor`/`BufWriter`,
+//         `f32`/`f64` transcendental math, and multi-yield `async` futures with cancellation drops
+//         and references across `.await`.
+
+const argv = process.argv.slice(2)
+const seed = Number(argv[0])
+if (!Number.isInteger(seed) || seed < 0) {
+  console.error('usage: gen-ast.mjs <seed> [--mode no_std|std] [--max-depth <N>] [--funcs <N>]')
+  process.exit(2)
+}
+
+let mode = 'no_std'
+let maxDepthOpt = null
+let funcsOpt = null
+
+for (let i = 1; i < argv.length; i += 1) {
+  if (argv[i] === '--mode') {
+    mode = argv[i + 1] ?? ''
+    i += 1
+  } else if (argv[i] === '--max-depth') {
+    maxDepthOpt = Number(argv[i + 1])
+    i += 1
+  } else if (argv[i] === '--funcs') {
+    funcsOpt = Number(argv[i + 1])
+    i += 1
+  } else {
+    console.error(`gen-ast.mjs: unknown option: ${argv[i]}`)
+    process.exit(2)
+  }
+}
+
+if (mode !== 'no_std' && mode !== 'std') {
+  console.error(`gen-ast.mjs: --mode must be no_std or std, got: ${mode}`)
+  process.exit(2)
+}
+
+const MAX_EXPR_DEPTH =
+  Number.isInteger(maxDepthOpt) && maxDepthOpt >= 1 && maxDepthOpt <= 6 ? maxDepthOpt : 3
+
+// Deterministic mulberry32 PRNG (mode-salted so no_std and std explore distinct AST shapes).
+function mulberry32(state) {
+  let a = (state + 0x6d2b79f5) >>> 0
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0
+    let t = a
+    t = Math.imul(t ^ (t >>> 15), t | 1)
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+  }
+}
+
+const modeSalt = mode === 'std' ? 0x9e3779b9 : 0x517cc1b7
+const rng = mulberry32((Math.imul(seed + 1, 2654435761) ^ modeSalt) >>> 0)
+const int = (min, max) => min + Math.floor(rng() * (max - min + 1))
+const pick = (arr) => arr[int(0, arr.length - 1)]
+const chance = (p) => rng() < p
+
+// ============================================================================
+// 1. Type Representation & Random Type Graph
+// ============================================================================
+
+const CORE_MOD = mode === 'std' ? 'std' : 'core'
+
+// In `--mode std`, native host rustc has 64-bit usize/isize while mires has 32-bit usize/isize.
+// Exclude isize/usize from arbitrary width-sensitive arithmetic in `std` mode so outputs match 100%.
+const INT_TYPES =
+  mode === 'std'
+    ? ['i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'i128', 'u128']
+    : ['i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'i128', 'u128', 'isize', 'usize']
+
+const SIGNED_INTS = new Set(['i8', 'i16', 'i32', 'i64', 'i128', 'isize'])
+const INT_BITS = {
+  i8: 8,
+  u8: 8,
+  i16: 16,
+  u16: 16,
+  i32: 32,
+  u32: 32,
+  i64: 64,
+  u64: 64,
+  i128: 128,
+  u128: 128,
+  isize: 32,
+  usize: 32,
+}
+
+const makePrim = (kind, name) => ({ kind, name, isCopy: true, hasDrop: false })
+
+const T_BOOL = makePrim('bool', 'bool')
+const T_CHAR = makePrim('char', 'char')
+const T_F32 = makePrim('float', 'f32')
+const T_F64 = makePrim('float', 'f64')
+const T_INTS = Object.fromEntries(INT_TYPES.map((w) => [w, makePrim('int', w)]))
+const T_I32 = T_INTS.i32
+const T_U32 = T_INTS.u32
+
+const T_DROP_GUARD = {
+  kind: 'drop_guard',
+  name: 'DropGuard',
+  isCopy: false,
+  hasDrop: true,
+}
+
+const NONZERO_TYPES = [
+  { kind: 'nonzero', name: `${CORE_MOD}::num::NonZeroU8`, inner: T_INTS.u8, isCopy: true, hasDrop: false },
+  { kind: 'nonzero', name: `${CORE_MOD}::num::NonZeroU32`, inner: T_INTS.u32, isCopy: true, hasDrop: false },
+  { kind: 'nonzero', name: `${CORE_MOD}::num::NonZeroI32`, inner: T_INTS.i32, isCopy: true, hasDrop: false },
+  { kind: 'nonzero', name: `${CORE_MOD}::num::NonZeroU64`, inner: T_INTS.u64, isCopy: true, hasDrop: false },
+]
+
+function makeOptionType(inner) {
+  return {
+    kind: 'option',
+    name: `Option<${inner.name}>`,
+    inner,
+    isCopy: inner.isCopy,
+    hasDrop: inner.hasDrop,
+  }
+}
+
+function makeResultType(ok, err) {
+  return {
+    kind: 'result',
+    name: `Result<${ok.name}, ${err.name}>`,
+    ok,
+    err,
+    isCopy: ok.isCopy && err.isCopy,
+    hasDrop: ok.hasDrop || err.hasDrop,
+  }
+}
+
+function makeTupleType(elems) {
+  return {
+    kind: 'tuple',
+    name: `(${elems.map((e) => e.name).join(', ')})`,
+    elems,
+    isCopy: elems.every((e) => e.isCopy),
+    hasDrop: elems.some((e) => e.hasDrop),
+  }
+}
+
+function makeArrayType(elem, len) {
+  return {
+    kind: 'array',
+    name: `[${elem.name}; ${len}]`,
+    elem,
+    len,
+    isCopy: elem.isCopy,
+    hasDrop: elem.hasDrop,
+  }
+}
+
+const primPool = [
+  ...Object.values(T_INTS),
+  T_BOOL,
+  T_CHAR,
+  T_F32,
+  T_F64,
+  ...NONZERO_TYPES,
+]
+
+const copyTypePool = [...primPool]
+const allTypePool = [...primPool, T_DROP_GUARD]
+const generatedStructs = []
+const generatedEnums = []
+const typeDefLines = []
+
+// Unique monotonic tag counter for DropGuard instances so every drop prints a distinct ID.
+let nextDropTag = 100
+const allocDropTag = () => {
+  const t = nextDropTag
+  nextDropTag += 1
+  return t
+}
+
+// Helper to digest any expression `expr` (passed as `&expr` when non-Copy or aggregate) into i32.
+function digestExpr(ty, valExpr, isRef = false) {
+  const v = isRef ? `(*${valExpr})` : `(${valExpr})`
+  const refV = isRef ? `(${valExpr})` : `(&(${valExpr}))`
+  switch (ty.kind) {
+    case 'int': {
+      const w = ty.name
+      if (w === 'i32') return v
+      if (w === 'u32') return `(${v} as i32)`
+      if (w === 'i8' || w === 'u8' || w === 'i16' || w === 'u16') return `(${v} as i32)`
+      if (w === 'isize' || w === 'usize') return `(${v} as i32)`
+      if (w === 'i64' || w === 'u64') return `((${v} as u64) as i32 ^ ((${v} as u64) >> 32) as i32)`
+      if (w === 'i128' || w === 'u128') {
+        return `(((${v} as u128) as i32) ^ (((${v} as u128) >> 32) as i32) ^ (((${v} as u128) >> 64) as i32) ^ (((${v} as u128) >> 96) as i32))`
+      }
+      return `(${v} as i32)`
+    }
+    case 'bool':
+      return `(if ${v} { 1i32 } else { 0i32 })`
+    case 'char':
+      return `((${v} as u32) as i32)`
+    case 'float':
+      if (ty.name === 'f32') return `(canon_f32_bits(${v}) as i32)`
+      return `{ let _b = canon_f64_bits(${v}); (_b as i32) ^ ((_b >> 32) as i32) }`
+    case 'nonzero':
+      return digestExpr(ty.inner, `${v}.get()`, false)
+    case 'drop_guard':
+      return `(${refV}.tag)`
+    case 'struct':
+      return `${ty.digestFn}(${refV})`
+    case 'enum':
+      return `${ty.digestFn}(${refV})`
+    case 'option':
+      return `(match ${refV} { Some(_x) => ${digestExpr(ty.inner, '_x', true)}.wrapping_mul(31).wrapping_add(1), None => -17i32 })`
+    case 'result':
+      return `(match ${refV} { Ok(_x) => ${digestExpr(ty.ok, '_x', true)}.wrapping_mul(17).wrapping_add(3), Err(_e) => ${digestExpr(ty.err, '_e', true)}.wrapping_mul(19).wrapping_sub(5) })`
+    case 'tuple': {
+      const parts = ty.elems.map((el, idx) => digestExpr(el, `(&${refV}.${idx})`, true))
+      return parts.reduce((acc, p) => `(${acc}).wrapping_mul(31).wrapping_add(${p})`)
+    }
+    case 'array':
+      return `{ let mut _ah = 0i32; let _ar = ${refV}; for _ae in _ar.iter() { _ah = _ah.wrapping_mul(31).wrapping_add(${digestExpr(ty.elem, '_ae', true)}); } _ah }`
+    default:
+      return '0i32'
+  }
+}
+
+// --- Generate dedicated non-escaping SoaNode for Vec<SoaNode> ---
+const soaScalarChoices = [
+  { name: 'f0', ty: T_INTS.i32 },
+  { name: 'f1', ty: T_INTS.u32 },
+  { name: 'f2', ty: T_F64 },
+  { name: 'f3', ty: T_BOOL },
+  { name: 'f4', ty: T_INTS.i16 },
+  { name: 'f5', ty: T_INTS.u16 },
+]
+const soaFieldCount = int(2, 6)
+const soaFields = soaScalarChoices.slice(0, soaFieldCount)
+typeDefLines.push(`#[derive(Clone, Copy)]
+struct SoaNode {
+${soaFields.map((f) => `    ${f.name}: ${f.ty.name},`).join('\n')}
+}
+
+#[inline(never)]
+fn soa_node_step(recs: &mut [SoaNode]) -> i32 {
+    let mut acc = 0i32;
+    let mut i = 0usize;
+    while i < recs.len() {
+        recs[i].f0 = recs[i].f0.wrapping_add((i as i32).wrapping_mul(3));
+        recs[i].f1 = recs[i].f1.wrapping_add(1);
+        acc = acc.wrapping_mul(17).wrapping_add(recs[i].f0).wrapping_add(recs[i].f1 as i32);
+        i += 1;
+    }
+    acc
+}`)
+
+// --- Generate 2..5 random structs (1..6 fields, Copy + non-Copy) ---
+const numStructs = int(2, 5)
+for (let si = 0; si < numStructs; si += 1) {
+  const name = `AstStruct${si}`
+  const wantCopy = si === 0 ? true : si === 1 ? false : chance(0.55)
+  const fieldCount = int(1, 6)
+  const fields = []
+  let hasDropGuardField = false
+  for (let fi = 0; fi < fieldCount; fi += 1) {
+    let fty
+    if (!wantCopy && fi === fieldCount - 1 && !hasDropGuardField) {
+      fty = T_DROP_GUARD
+      hasDropGuardField = true
+    } else if (wantCopy) {
+      const pool = copyTypePool.filter((t) => t.kind !== 'array' || t.len <= 4)
+      fty = chance(0.25) ? makeOptionType(pick(primPool)) : pick(pool)
+    } else {
+      fty = chance(0.25) ? T_DROP_GUARD : pick(allTypePool)
+      if (!fty.isCopy) hasDropGuardField = true
+    }
+    fields.push({ name: `f${fi}`, ty: fty })
+  }
+  const isCopy = wantCopy && fields.every((f) => f.ty.isCopy)
+  const customDrop = !isCopy && chance(0.5)
+  const hasDrop = customDrop || fields.some((f) => f.ty.hasDrop)
+  const digestFn = `digest_struct_${si}`
+  const st = { kind: 'struct', name, fields, isCopy, hasDrop, customDrop, digestFn }
+
+  const deriveAttr = isCopy ? '#[derive(Clone, Copy)]\n' : ''
+  typeDefLines.push(`${deriveAttr}struct ${name} {\n${fields.map((f) => `    ${f.name}: ${f.ty.name},`).join('\n')}\n}`)
+  if (customDrop) {
+    const dropSeedTag = allocDropTag()
+    const fieldMix = digestExpr(fields[0].ty, `(&self.${fields[0].name})`, true)
+    typeDefLines.push(`impl Drop for ${name} {\n    fn drop(&mut self) {\n        log_drop(${dropSeedTag}i32.wrapping_add(${fieldMix} & 15));\n    }\n}`)
+  }
+  const bodyAcc = fields
+    .map((f) => `    _acc = _acc.wrapping_mul(37).wrapping_add(${digestExpr(f.ty, `(&v.${f.name})`, true)});`)
+    .join('\n')
+  typeDefLines.push(`#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    let mut _acc = ${(si + 1) * 17}i32;\n${bodyAcc}\n    _acc\n}`)
+
+  generatedStructs.push(st)
+  allTypePool.push(st)
+  if (isCopy) copyTypePool.push(st)
+}
+
+// --- Generate 1 fieldless #[repr(i32)] enum with negative discriminants ---
+{
+  const name = 'AstSignedTag'
+  const discrs = [-1000, -17, -1, 0, 1, 7, 42]
+  const count = int(3, discrs.length)
+  const chosen = discrs.slice(0, count)
+  const variants = chosen.map((d, idx) => ({ name: `T${idx}`, kind: 'unit', discr: d, fields: [] }))
+  const digestFn = 'digest_signed_tag'
+  const en = { kind: 'enum', name, variants, isCopy: true, hasDrop: false, isReprI32: true, digestFn }
+  typeDefLines.push(
+    `#[repr(i32)]\n#[derive(Clone, Copy, PartialEq)]\nenum ${name} {\n${variants.map((v) => `    ${v.name} = ${v.discr},`).join('\n')}\n}`
+  )
+  typeDefLines.push(`#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    (*v as i32).wrapping_mul(3).wrapping_add(1)\n}`)
+  generatedEnums.push(en)
+  copyTypePool.push(en)
+  allTypePool.push(en)
+}
+
+// --- Generate 2..4 random payload enums (2..12 variants, unit/tuple/struct payloads, Copy & Drop) ---
+const numEnums = int(2, 4)
+for (let ei = 0; ei < numEnums; ei += 1) {
+  const name = `AstEnum${ei}`
+  const wantCopy = ei === 0 ? true : ei === 1 ? false : chance(0.5)
+  const variantCount = ei === 0 ? int(2, 6) : ei === 1 ? int(3, 8) : int(5, 12)
+  const variants = []
+  let usedNonCopy = false
+  for (let vi = 0; vi < variantCount; vi += 1) {
+    const vname = `V${vi}`
+    const shapeRoll = rng()
+    if (vi === 0 && chance(0.4)) {
+      variants.push({ name: vname, kind: 'unit', fields: [] })
+    } else if (shapeRoll < 0.25) {
+      variants.push({ name: vname, kind: 'unit', fields: [] })
+    } else if (shapeRoll < 0.65) {
+      const arity = int(1, 2)
+      const fields = []
+      for (let k = 0; k < arity; k += 1) {
+        let fty
+        if (!wantCopy && !usedNonCopy && vi === variantCount - 1 && k === 0) {
+          fty = T_DROP_GUARD
+          usedNonCopy = true
+        } else {
+          fty = wantCopy ? pick(copyTypePool) : pick(allTypePool)
+          if (!fty.isCopy) usedNonCopy = true
+        }
+        fields.push({ name: `_${k}`, ty: fty })
+      }
+      variants.push({ name: vname, kind: 'tuple', fields })
+    } else {
+      const arity = int(1, 3)
+      const fields = []
+      for (let k = 0; k < arity; k += 1) {
+        let fty
+        if (!wantCopy && !usedNonCopy && vi === variantCount - 1 && k === 0) {
+          fty = T_DROP_GUARD
+          usedNonCopy = true
+        } else {
+          fty = wantCopy ? pick(copyTypePool) : pick(allTypePool)
+          if (!fty.isCopy) usedNonCopy = true
+        }
+        fields.push({ name: `p${k}`, ty: fty })
+      }
+      variants.push({ name: vname, kind: 'struct', fields })
+    }
+  }
+  const isCopy = wantCopy && variants.every((v) => v.fields.every((f) => f.ty.isCopy))
+  const hasDrop = variants.some((v) => v.fields.some((f) => f.ty.hasDrop))
+  const digestFn = `digest_enum_${ei}`
+  const en = { kind: 'enum', name, variants, isCopy, hasDrop, isReprI32: false, digestFn }
+
+  const deriveAttr = isCopy ? '#[derive(Clone, Copy)]\n' : ''
+  const vLines = variants.map((v) => {
+    if (v.kind === 'unit') return `    ${v.name},`
+    if (v.kind === 'tuple') return `    ${v.name}(${v.fields.map((f) => f.ty.name).join(', ')}),`
+    return `    ${v.name} { ${v.fields.map((f) => `${f.name}: ${f.ty.name}`).join(', ')} },`
+  })
+  typeDefLines.push(`${deriveAttr}enum ${name} {\n${vLines.join('\n')}\n}`)
+
+  const arms = variants.map((v, idx) => {
+    const base = `${(idx + 1) * 13}i32`
+    if (v.kind === 'unit') return `        ${name}::${v.name} => ${base},`
+    if (v.kind === 'tuple') {
+      const binds = v.fields.map((_, k) => `t${k}`)
+      const expr = v.fields.reduce(
+        (acc, f, k) => `(${acc}).wrapping_mul(31).wrapping_add(${digestExpr(f.ty, binds[k], true)})`,
+        base
+      )
+      return `        ${name}::${v.name}(${binds.join(', ')}) => ${expr},`
+    }
+    const binds = v.fields.map((f) => f.name)
+    const expr = v.fields.reduce(
+      (acc, f) => `(${acc}).wrapping_mul(31).wrapping_add(${digestExpr(f.ty, f.name, true)})`,
+      base
+    )
+    return `        ${name}::${v.name} { ${binds.join(', ')} } => ${expr},`
+  })
+  typeDefLines.push(`#[inline(never)]\nfn ${digestFn}(v: &${name}) -> i32 {\n    match v {\n${arms.join('\n')}\n    }\n}`)
+
+  generatedEnums.push(en)
+  allTypePool.push(en)
+  if (isCopy) copyTypePool.push(en)
+}
+
+// --- Add nested Option, Option<Option<T>>, Result, Tuples, and Fixed Arrays ---
+const extraCompoundTypes = [
+  makeOptionType(T_I32),
+  makeOptionType(makeOptionType(T_I32)),
+  makeOptionType(pick(NONZERO_TYPES)),
+  makeOptionType(generatedStructs[0]),
+  makeResultType(T_I32, generatedEnums[0]),
+  makeResultType(generatedStructs[0], T_U32),
+  makeTupleType([pick(copyTypePool), pick(copyTypePool)]),
+  makeTupleType([T_I32, pick(copyTypePool), T_BOOL]),
+  makeArrayType(pick([T_I32, T_U32, T_INTS.i16, T_INTS.u8, T_BOOL]), int(2, 5)),
+  makeArrayType(generatedStructs[0], int(2, 4)),
+]
+for (const ct of extraCompoundTypes) {
+  allTypePool.push(ct)
+  if (ct.isCopy) copyTypePool.push(ct)
+}
+if (generatedStructs.length > 1) {
+  allTypePool.push(makeOptionType(generatedStructs[1]))
+  allTypePool.push(makeTupleType([generatedStructs[1], T_I32]))
+}
+
+// ============================================================================
+// 2. Scope & Ownership Environment
+// ============================================================================
+
+class Scope {
+  constructor(parent = null, loopDepth = 0) {
+    this.parent = parent
+    this.loopDepth = loopDepth
+    this.vars = []
+  }
+
+  add(name, ty, opts = {}) {
+    const entry = {
+      name,
+      ty,
+      isMut: Boolean(opts.isMut),
+      moved: false,
+      isRef: Boolean(opts.isRef),
+      refMut: Boolean(opts.refMut),
+      loopDepth: this.loopDepth,
+    }
+    this.vars.push(entry)
+    return entry
+  }
+
+  allEntries() {
+    const out = []
+    let cur = this
+    while (cur) {
+      for (let i = cur.vars.length - 1; i >= 0; i -= 1) out.push(cur.vars[i])
+      cur = cur.parent
+    }
+    return out
+  }
+
+  findReadable(pred) {
+    return this.allEntries().filter((v) => !v.moved && pred(v))
+  }
+
+  snapshotMoved() {
+    const m = new Map()
+    for (const v of this.allEntries()) m.set(v, v.moved)
+    return m
+  }
+
+  restoreMoved(snap) {
+    for (const [v, moved] of snap.entries()) v.moved = moved
+  }
+
+  mergeMoved(snaps) {
+    for (const snap of snaps) {
+      for (const [v, moved] of snap.entries()) {
+        if (moved) v.moved = true
+      }
+    }
+  }
+}
+
+// ============================================================================
+// 3. Literal & Recursive Expression Grammar
+// ============================================================================
+
+function intLiteral(w) {
+  const tables = {
+    i8: ['0', '1', '-1', '2', '-7', '63', '127', '-128', 'i8::MIN', 'i8::MAX', String(int(-120, 120))],
+    u8: ['0', '1', '2', '7', '127', '128', '255', 'u8::MAX', String(int(0, 255))],
+    i16: ['0', '1', '-1', '13', '-256', '32767', '-32768', 'i16::MIN', 'i16::MAX', String(int(-20000, 20000))],
+    u16: ['0', '1', '255', '32768', '65535', 'u16::MAX', String(int(0, 65535))],
+    i32: ['0', '1', '-1', '7', '-31', '65535', 'i32::MIN', 'i32::MAX', String(int(-5000, 5000))],
+    u32: ['0', '1', '255', '2147483648', '4294967295', 'u32::MAX', String(int(0, 50000))],
+    i64: ['0', '1', '-1', '9007199254740993', '-9007199254740993', 'i64::MIN', 'i64::MAX', String(int(-100000, 100000))],
+    u64: ['0', '1', '9007199254740993', '18446744073709551615', 'u64::MAX', String(int(0, 100000))],
+    i128: ['0', '1', '-1', '18446744073709551617', '-18446744073709551617', 'i128::MIN', 'i128::MAX', String(int(-50000, 50000))],
+    u128: ['0', '1', '18446744073709551617', 'u128::MAX', String(int(0, 50000))],
+    isize: ['0', '1', '-1', '255', '-256', 'isize::MIN', 'isize::MAX', String(int(-4000, 4000))],
+    usize: ['0', '1', '255', '65535', 'usize::MAX', String(int(0, 20000))],
+  }
+  const raw = pick(tables[w])
+  if (/^[a-z]/.test(raw)) return raw
+  const suf = `${raw}${w}`
+  return raw.startsWith('-') ? `(${suf})` : suf
+}
+
+function floatLiteral(w) {
+  const vals = [
+    `0.0${w}`,
+    `(-0.0${w})`,
+    `1.0${w}`,
+    `(-1.5${w})`,
+    `2.25${w}`,
+    `(-3.75${w})`,
+    `0.125${w}`,
+    `${int(-40, 40)}.5${w}`,
+    `${w}::INFINITY`,
+    `${w}::NEG_INFINITY`,
+  ]
+  return pick(vals)
+}
+
+function charLiteral() {
+  return pick(["'a'", "'Z'", "'0'", "'\\n'", "'é'", "'λ'", "'中'", "'🦀'", "'🚀'"])
+}
+
+// Helper functions registry populated during Call Graph generation.
+const helperFuncs = []
+
+function genExpr(ty, scope, depth, ctx) {
+  const canRecurse = depth > 0
+  const isExcluded = (v) => Boolean(ctx.excludedVars && ctx.excludedVars.has(v.name))
+
+  // 1. Try reusing an in-scope variable of matching type (or field projection!).
+  if (chance(0.45)) {
+    const exact = scope.findReadable((v) => !isExcluded(v) && v.ty.name === ty.name)
+    if (exact.length > 0) {
+      const chosen = pick(exact)
+      if (chosen.ty.isCopy) {
+        return chosen.isRef ? `(*${chosen.name})` : chosen.name
+      }
+      if (!chosen.isRef && chosen.loopDepth === scope.loopDepth && !ctx.inShortCircuit) {
+        chosen.moved = true
+        return chosen.name
+      }
+    }
+    // Try struct field or tuple element projection for Copy target types.
+    if (ty.isCopy) {
+      const structHolders = scope.findReadable(
+        (v) => !isExcluded(v) && v.ty.kind === 'struct' && v.ty.fields.some((f) => f.ty.name === ty.name)
+      )
+      if (structHolders.length > 0 && chance(0.5)) {
+        const h = pick(structHolders)
+        const f = pick(h.ty.fields.filter((fld) => fld.ty.name === ty.name))
+        return `(${h.name}.${f.name})`
+      }
+      const tupHolders = scope.findReadable(
+        (v) => !isExcluded(v) && v.ty.kind === 'tuple' && v.ty.elems.some((el) => el.name === ty.name)
+      )
+      if (tupHolders.length > 0 && chance(0.5)) {
+        const h = pick(tupHolders)
+        const idxs = h.ty.elems.map((el, i) => (el.name === ty.name ? i : -1)).filter((i) => i >= 0)
+        return `(${h.name}.${pick(idxs)})`
+      }
+      const arrHolders = scope.findReadable((v) => !isExcluded(v) && v.ty.kind === 'array' && v.ty.elem.name === ty.name)
+      if (arrHolders.length > 0 && chance(0.5)) {
+        const h = pick(arrHolders)
+        return `(${h.name}[${int(0, h.ty.len - 1)}])`
+      }
+    }
+  }
+
+  // 2. Occasionally emit an `if cond { a } else { b }` expression.
+  if (canRecurse && chance(0.14)) {
+    const cond = genExpr(T_BOOL, scope, depth - 1, ctx)
+    const snap = scope.snapshotMoved()
+    const thenE = genExpr(ty, scope, depth - 1, ctx)
+    const snapThen = scope.snapshotMoved()
+    scope.restoreMoved(snap)
+    const elseE = genExpr(ty, scope, depth - 1, ctx)
+    const snapElse = scope.snapshotMoved()
+    scope.restoreMoved(snap)
+    scope.mergeMoved([snapThen, snapElse])
+    return `(if ${cond} { ${thenE} } else { ${elseE} })`
+  }
+
+  // 3. Occasionally emit a `match` expression on an in-scope enum or Option.
+  if (canRecurse && chance(0.12)) {
+    const enumVars = scope.findReadable((v) => !isExcluded(v) && v.ty.kind === 'enum')
+    if (enumVars.length > 0) {
+      const ev = pick(enumVars)
+      const refPrefix = ev.isRef ? `(&*${ev.name})` : `(&${ev.name})`
+      const mCtx = { ...ctx, excludedVars: new Set([...(ctx.excludedVars ?? []), ev.name]) }
+      const snap = scope.snapshotMoved()
+      const armSnaps = []
+      const arms = []
+      const maxArms = Math.min(ev.ty.variants.length, 3)
+      for (let i = 0; i < maxArms; i += 1) {
+        scope.restoreMoved(snap)
+        const v = ev.ty.variants[i]
+        const pat =
+          v.kind === 'unit'
+            ? `${ev.ty.name}::${v.name}`
+            : v.kind === 'tuple'
+              ? `${ev.ty.name}::${v.name}(..)`
+              : `${ev.ty.name}::${v.name} { .. }`
+        const body = genExpr(ty, scope, depth - 1, mCtx)
+        armSnaps.push(scope.snapshotMoved())
+        arms.push(`${pat} => ${body}`)
+      }
+      if (maxArms < ev.ty.variants.length) {
+        scope.restoreMoved(snap)
+        const fallback = genExpr(ty, scope, depth - 1, mCtx)
+        armSnaps.push(scope.snapshotMoved())
+        arms.push(`_ => ${fallback}`)
+      }
+      scope.restoreMoved(snap)
+      scope.mergeMoved(armSnaps)
+      return `(match ${refPrefix} { ${arms.join(', ')} })`
+    }
+  }
+
+  // 4. Occasionally call an eligible earlier helper function returning `ty`.
+  if (canRecurse && !ctx.inShortCircuit && ctx.allowedHelpers && ctx.allowedHelpers.length > 0 && chance(0.16)) {
+    const matching = ctx.allowedHelpers.filter((hf) => hf.retTy.name === ty.name && !hf.hasClosureParam && !hf.hasSliceParam)
+    if (matching.length > 0) {
+      const hf = pick(matching)
+      const callStr = tryBuildHelperCall(hf, scope, depth - 1, ctx)
+      if (callStr) return callStr
+    }
+  }
+
+  // 5. Type-directed synthesis by `ty.kind`.
+  switch (ty.kind) {
+    case 'int':
+      return genIntExpr(ty, scope, depth, ctx)
+    case 'bool':
+      return genBoolExpr(scope, depth, ctx)
+    case 'char':
+      return genCharExpr(scope, depth, ctx)
+    case 'float':
+      return genFloatExpr(ty, scope, depth, ctx)
+    case 'nonzero': {
+      const raw = genExpr(ty.inner, scope, Math.max(0, depth - 1), ctx)
+      return `(${ty.name}::new((${raw}) | 1${ty.inner.name}).unwrap())`
+    }
+    case 'drop_guard':
+      return `DropGuard { tag: ${allocDropTag()}i32 }`
+    case 'struct': {
+      const fieldInits = ty.fields.map((f) => `${f.name}: ${genExpr(f.ty, scope, Math.max(0, depth - 1), ctx)}`)
+      return `${ty.name} { ${fieldInits.join(', ')} }`
+    }
+    case 'enum': {
+      const v = pick(ty.variants)
+      if (v.kind === 'unit') return `${ty.name}::${v.name}`
+      if (v.kind === 'tuple') {
+        const args = v.fields.map((f) => genExpr(f.ty, scope, Math.max(0, depth - 1), ctx))
+        return `${ty.name}::${v.name}(${args.join(', ')})`
+      }
+      const flds = v.fields.map((f) => `${f.name}: ${genExpr(f.ty, scope, Math.max(0, depth - 1), ctx)}`)
+      return `${ty.name}::${v.name} { ${flds.join(', ')} }`
+    }
+    case 'option':
+      if (chance(0.35)) return `Option::<${ty.inner.name}>::None`
+      return `Option::<${ty.inner.name}>::Some(${genExpr(ty.inner, scope, Math.max(0, depth - 1), ctx)})`
+    case 'result':
+      if (chance(0.55)) {
+        return `Result::<${ty.ok.name}, ${ty.err.name}>::Ok(${genExpr(ty.ok, scope, Math.max(0, depth - 1), ctx)})`
+      }
+      return `Result::<${ty.ok.name}, ${ty.err.name}>::Err(${genExpr(ty.err, scope, Math.max(0, depth - 1), ctx)})`
+    case 'tuple': {
+      const items = ty.elems.map((el) => genExpr(el, scope, Math.max(0, depth - 1), ctx))
+      return `(${items.join(', ')})`
+    }
+    case 'array': {
+      const items = Array.from({ length: ty.len }, () => genExpr(ty.elem, scope, Math.max(0, depth - 1), ctx))
+      return `[${items.join(', ')}]`
+    }
+    default:
+      return '0i32'
+  }
+}
+
+function genIntExpr(ty, scope, depth, ctx) {
+  const w = ty.name
+  if (depth <= 0 || chance(0.28)) return intLiteral(w)
+
+  const opRoll = int(0, 12)
+  switch (opRoll) {
+    case 0:
+    case 1:
+    case 2: {
+      const op = pick(['wrapping_add', 'wrapping_sub', 'wrapping_mul', 'saturating_add', 'saturating_sub', 'saturating_mul'])
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const b = genExpr(ty, scope, depth - 1, ctx)
+      return `(${a}).${op}(${b})`
+    }
+    case 3: {
+      const op = pick(['^', '&', '|'])
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const b = genExpr(ty, scope, depth - 1, ctx)
+      return `((${a}) ${op} (${b}))`
+    }
+    case 4: {
+      const op = pick(['wrapping_shl', 'wrapping_shr', 'rotate_left', 'rotate_right'])
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const sh = int(0, INT_BITS[w] + 7)
+      return `(${a}).${op}(${sh}u32)`
+    }
+    case 5: {
+      const op = pick(['checked_div', 'checked_rem', 'checked_add', 'checked_sub'])
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const b = genExpr(ty, scope, depth - 1, ctx)
+      const fb = intLiteral(w)
+      return `(${a}).${op}(${b}).unwrap_or(${fb})`
+    }
+    case 6: {
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const unary = SIGNED_INTS.has(w)
+        ? pick(['wrapping_neg', 'swap_bytes', 'reverse_bits'])
+        : pick(['swap_bytes', 'reverse_bits'])
+      return `(${a}).${unary}()`
+    }
+    case 7: {
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const cnt = pick(['count_ones', 'leading_zeros', 'trailing_zeros'])
+      return `((${a}).${cnt}() as ${w})`
+    }
+    case 8: {
+      // Cross-width integer cast
+      const srcW = pick(INT_TYPES)
+      const a = genExpr(T_INTS[srcW], scope, depth - 1, ctx)
+      return `((${a}) as ${w})`
+    }
+    case 9: {
+      // Float-to-int saturating cast (always defined in Rust)
+      const fTy = pick([T_F32, T_F64])
+      const fExpr = genExpr(fTy, scope, depth - 1, ctx)
+      return `((${fExpr}) as ${w})`
+    }
+    case 10: {
+      // Bool or char cast to integer
+      if (chance(0.5)) {
+        const b = genExpr(T_BOOL, scope, depth - 1, ctx)
+        return `((if ${b} { 1u32 } else { 0u32 }) as ${w})`
+      }
+      const c = genExpr(T_CHAR, scope, depth - 1, ctx)
+      return `(((${c}) as u32) as ${w})`
+    }
+    case 11: {
+      // Digest an arbitrary in-scope aggregate (exercises non-Copy borrowing without moving!)
+      const aggs = scope.findReadable(
+        (v) => !(ctx.excludedVars && ctx.excludedVars.has(v.name)) && (v.ty.kind === 'struct' || v.ty.kind === 'enum')
+      )
+      if (aggs.length > 0) {
+        const a = pick(aggs)
+        return `((${digestExpr(a.ty, a.name, a.isRef)}) as ${w})`
+      }
+      return `(!(${genExpr(ty, scope, depth - 1, ctx)}))`
+    }
+    default: {
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const b = genExpr(ty, scope, depth - 1, ctx)
+      return `(${a}).overflowing_add(${b}).0`
+    }
+  }
+}
+
+function genBoolExpr(scope, depth, ctx) {
+  if (depth <= 0 || chance(0.25)) return pick(['true', 'false'])
+  const roll = int(0, 6)
+  switch (roll) {
+    case 0:
+    case 1: {
+      const w = pick(INT_TYPES)
+      const cmp = pick(['==', '!=', '<', '<=', '>', '>='])
+      const a = genExpr(T_INTS[w], scope, depth - 1, ctx)
+      const b = genExpr(T_INTS[w], scope, depth - 1, ctx)
+      return `((${a}) ${cmp} (${b}))`
+    }
+    case 2: {
+      // Short-circuit && / || (disable moving non-Copy values in RHS!)
+      const op = pick(['&&', '||'])
+      const lhs = genExpr(T_BOOL, scope, depth - 1, ctx)
+      const rhs = genExpr(T_BOOL, scope, depth - 1, { ...ctx, inShortCircuit: true })
+      return `((${lhs}) ${op} (${rhs}))`
+    }
+    case 3:
+      return `(!(${genExpr(T_BOOL, scope, depth - 1, ctx)}))`
+    case 4: {
+      const fTy = pick([T_F32, T_F64])
+      const f = genExpr(fTy, scope, depth - 1, ctx)
+      const m = pick(['is_sign_negative', 'is_sign_positive', 'is_finite', 'is_nan'])
+      return `(${f}).${m}()`
+    }
+    case 5: {
+      const optVars = scope.findReadable(
+        (v) => !(ctx.excludedVars && ctx.excludedVars.has(v.name)) && v.ty.kind === 'option'
+      )
+      if (optVars.length > 0) {
+        const ov = pick(optVars)
+        const ref = ov.isRef ? ov.name : `(&${ov.name})`
+        return `(${ref}.${pick(['is_some', 'is_none'])}())`
+      }
+      const c1 = genExpr(T_CHAR, scope, depth - 1, ctx)
+      const c2 = genExpr(T_CHAR, scope, depth - 1, ctx)
+      return `((${c1}) <= (${c2}))`
+    }
+    default: {
+      const fTy = pick([T_F32, T_F64])
+      const cmp = pick(['==', '!=', '<', '<=', '>', '>='])
+      const a = genExpr(fTy, scope, depth - 1, ctx)
+      const b = genExpr(fTy, scope, depth - 1, ctx)
+      return `((${a}) ${cmp} (${b}))`
+    }
+  }
+}
+
+function genCharExpr(scope, depth, ctx) {
+  if (depth <= 0 || chance(0.65)) return charLiteral()
+  const n = genExpr(T_U32, scope, depth - 1, ctx)
+  return `(${CORE_MOD}::char::from_u32(65u32 + ((${n}) % 26u32)).unwrap_or('?'))`
+}
+
+function genFloatExpr(ty, scope, depth, ctx) {
+  const w = ty.name
+  if (depth <= 0 || chance(0.35)) return floatLiteral(w)
+  const roll = int(0, 5)
+  switch (roll) {
+    case 0: {
+      const op = pick(['+', '-', '*'])
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const b = genExpr(ty, scope, depth - 1, ctx)
+      return `((${a}) ${op} (${b}))`
+    }
+    case 1: {
+      // Division by non-zero finite constant to avoid NaN/Inf noise while testing float div
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const denom = pick([`2.0${w}`, `(-4.0${w})`, `0.5${w}`, `8.0${w}`])
+      return `((${a}) / ${denom})`
+    }
+    case 2: {
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const b = genExpr(ty, scope, depth - 1, ctx)
+      return `(${a}).copysign(${b})`
+    }
+    case 3: {
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      return `(${a}).abs()`
+    }
+    case 4: {
+      // Integer-to-float cast
+      const srcW = pick(['i8', 'u8', 'i16', 'u16', 'i32', 'u32'])
+      const iv = genExpr(T_INTS[srcW], scope, depth - 1, ctx)
+      return `((${iv}) as ${w})`
+    }
+    default: {
+      // Safe min/max (guard against -0.0/+0.0 tie ambiguity!)
+      const a = genExpr(ty, scope, depth - 1, ctx)
+      const b = genExpr(ty, scope, depth - 1, ctx)
+      const fn = pick(['min', 'max'])
+      return `{ let _fa = ${a}; let _fb = ${b}; if _fa == 0.0${w} && _fb == 0.0${w} { 0.0${w} } else { _fa.${fn}(_fb) } }`
+    }
+  }
+}
+
+// ============================================================================
+// 4. Random Structured + Irreducible-Friendly CFG Generator
+// ============================================================================
+
+let nextVarId = 0
+const freshVar = (prefix = 'v') => `${prefix}${nextVarId++}`
+let nextLabelId = 0
+const freshLabel = () => `'l${nextLabelId++}`
+
+function tryBuildHelperCall(hf, scope, depth, ctx) {
+  const mutBorrowed = new Set(ctx.excludedVars ? Array.from(ctx.excludedVars) : [])
+  const chosenMut = new Map()
+  // Pre-reserve all &mut / &mut [T] targets first so no other arg expression aliases them.
+  for (let idx = 0; idx < hf.params.length; idx += 1) {
+    const p = hf.params[idx]
+    if (p.mode === 'mut_ref') {
+      const cands = scope.findReadable(
+        (v) => v.ty.name === p.ty.name && !mutBorrowed.has(v.name) && (v.isMut || (v.isRef && v.refMut))
+      )
+      if (cands.length === 0) return null
+      const c = pick(cands)
+      mutBorrowed.add(c.name)
+      chosenMut.set(idx, c)
+    } else if (p.mode === 'mut_slice') {
+      const cands = scope.findReadable(
+        (v) => v.ty.kind === 'array' && v.ty.elem.name === p.elemTy.name && v.isMut && !mutBorrowed.has(v.name)
+      )
+      if (cands.length === 0) return null
+      const c = pick(cands)
+      mutBorrowed.add(c.name)
+      chosenMut.set(idx, c)
+    }
+  }
+  const argCtx = { ...ctx, excludedVars: mutBorrowed }
+  const args = []
+  for (let idx = 0; idx < hf.params.length; idx += 1) {
+    const p = hf.params[idx]
+    if (p.mode === 'fuel_const' || p.isFuel) {
+      args.push(`${int(1, 3)}u32`)
+    } else if (p.mode === 'val') {
+      args.push(genExpr(p.ty, scope, depth, argCtx))
+    } else if (p.mode === 'ref') {
+      const cands = scope.findReadable((v) => !mutBorrowed.has(v.name) && v.ty.name === p.ty.name)
+      if (cands.length > 0) {
+        const c = pick(cands)
+        args.push(c.isRef ? `(&*${c.name})` : `(&${c.name})`)
+      } else {
+        args.push(`(&(${genExpr(p.ty, scope, depth, argCtx)}))`)
+      }
+    } else if (p.mode === 'mut_ref') {
+      const c = chosenMut.get(idx)
+      args.push(c.isRef ? `(&mut *${c.name})` : `(&mut ${c.name})`)
+    } else if (p.mode === 'slice') {
+      const cands = scope.findReadable((v) => !mutBorrowed.has(v.name) && v.ty.kind === 'array' && v.ty.elem.name === p.elemTy.name)
+      if (cands.length > 0) {
+        const c = pick(cands)
+        args.push(`(&${c.name}[..])`)
+      } else {
+        args.push(`(&[${int(-30, 30)}i32, ${int(-30, 30)}i32, ${int(-30, 30)}i32])`)
+      }
+    } else if (p.mode === 'mut_slice') {
+      const c = chosenMut.get(idx)
+      args.push(`(&mut ${c.name}[..])`)
+    } else if (p.mode === 'fn' || p.mode === 'fn_mut' || p.mode === 'fn_once') {
+      const cap = int(-50, 50)
+      if (p.mode === 'fn') {
+        args.push(`|_cx: i32| _cx.wrapping_mul(3).wrapping_add(${cap}i32)`)
+      } else if (p.mode === 'fn_mut') {
+        args.push(`{ let mut _st = ${cap}i32; move |_cx: i32| { _st = _st.wrapping_add(_cx); _st } }`)
+      } else {
+        args.push(`{ let _dg = DropGuard { tag: ${allocDropTag()}i32 }; move |_cx: i32| _cx.wrapping_add(_dg.tag) }`)
+      }
+    }
+  }
+  return `${hf.name}(${args.join(', ')})`
+}
+
+function genStatements(out, scope, indent, depth, cfgCtx) {
+  const pad = ' '.repeat(indent)
+  const stmtCount = depth >= 2 ? int(2, 4) : int(1, 3)
+
+  // Always drop-guard some blocks so drop order across early break/continue/return/match is exercised!
+  if (chance(0.55)) {
+    const dg = freshVar('dg')
+    out.push(`${pad}let ${dg} = DropGuard { tag: ${allocDropTag()}i32 };`)
+    scope.add(dg, T_DROP_GUARD, { isMut: false })
+  }
+
+  for (let s = 0; s < stmtCount; s += 1) {
+    const roll = rng()
+
+    // A. Local variable declaration
+    if (roll < 0.28 || depth <= 0) {
+      const vn = freshVar('v')
+      const ty = chance(0.65) ? pick(copyTypePool) : pick(allTypePool)
+      const isMut = chance(0.65)
+      const init = genExpr(ty, scope, Math.min(MAX_EXPR_DEPTH, depth + 1), cfgCtx)
+      out.push(`${pad}let ${isMut ? 'mut ' : ''}${vn}: ${ty.name} = ${init};`)
+      scope.add(vn, ty, { isMut })
+      continue
+    }
+
+    // B. Mutation / mem::swap / mem::replace / field write / array write
+    if (roll < 0.48) {
+      const muts = scope.findReadable(
+        (v) => !(cfgCtx.excludedVars && cfgCtx.excludedVars.has(v.name)) && (v.isMut || (v.isRef && v.refMut))
+      )
+      if (muts.length > 0) {
+        const target = pick(muts)
+        const lhs = target.isRef ? `(*${target.name})` : target.name
+        const mutCtx = { ...cfgCtx, excludedVars: new Set([...(cfgCtx.excludedVars ?? []), target.name]) }
+        if (target.ty.kind === 'struct' && chance(0.55)) {
+          const fld = pick(target.ty.fields)
+          const rhs = genExpr(fld.ty, scope, Math.min(2, depth), mutCtx)
+          out.push(`${pad}${target.name}.${fld.name} = ${rhs};`)
+        } else if (target.ty.kind === 'array' && chance(0.65)) {
+          const idx = int(0, target.ty.len - 1)
+          const rhs = genExpr(target.ty.elem, scope, Math.min(2, depth), mutCtx)
+          out.push(`${pad}${lhs}[${idx}] = ${rhs};`)
+        } else {
+          // Check if we can mem::swap with another distinct mutable of the same type
+          const partner = muts.find((m) => m.name !== target.name && m.ty.name === target.ty.name)
+          if (partner && chance(0.35)) {
+            const pRef = partner.isRef ? partner.name : `&mut ${partner.name}`
+            const tRef = target.isRef ? target.name : `&mut ${target.name}`
+            out.push(`${pad}${CORE_MOD}::mem::swap(${tRef}, ${pRef});`)
+          } else if (chance(0.35) && !target.ty.isCopy) {
+            const tRef = target.isRef ? target.name : `&mut ${target.name}`
+            const newV = genExpr(target.ty, scope, Math.min(2, depth), mutCtx)
+            const oldN = freshVar('old')
+            out.push(`${pad}let ${oldN} = ${CORE_MOD}::mem::replace(${tRef}, ${newV});`)
+            out.push(`${pad}let _ = ${digestExpr(target.ty, oldN, false)};`)
+          } else {
+            const rhs = genExpr(target.ty, scope, Math.min(2, depth), mutCtx)
+            out.push(`${pad}${lhs} = ${rhs};`)
+          }
+        }
+        continue
+      }
+    }
+
+    // C. Helper function call (mutating &mut params or accumulating return digest)
+    if (roll < 0.60 && cfgCtx.allowedHelpers && cfgCtx.allowedHelpers.length > 0) {
+      const hf = pick(cfgCtx.allowedHelpers)
+      const callStr = tryBuildHelperCall(hf, scope, Math.min(2, depth), cfgCtx)
+      if (callStr) {
+        const rn = freshVar('res')
+        const rMut = chance(0.5)
+        out.push(`${pad}let ${rMut ? 'mut ' : ''}${rn}: ${hf.retTy.name} = ${callStr};`)
+        scope.add(rn, hf.retTy, { isMut: rMut })
+        continue
+      }
+    }
+
+    // D. Nested `if / else` with possible early return / break / continue
+    if (roll < 0.74) {
+      const cond = genExpr(T_BOOL, scope, Math.min(2, depth), cfgCtx)
+      const snap = scope.snapshotMoved()
+      out.push(`${pad}if ${cond} {`)
+      const thenScope = new Scope(scope, scope.loopDepth)
+      genStatements(out, thenScope, indent + 4, depth - 1, cfgCtx)
+      maybeEmitJump(out, thenScope, indent + 4, cfgCtx)
+      const snapThen = scope.snapshotMoved()
+      scope.restoreMoved(snap)
+      out.push(`${pad}} else {`)
+      const elseScope = new Scope(scope, scope.loopDepth)
+      genStatements(out, elseScope, indent + 4, depth - 1, cfgCtx)
+      maybeEmitJump(out, elseScope, indent + 4, cfgCtx)
+      const snapElse = scope.snapshotMoved()
+      scope.restoreMoved(snap)
+      scope.mergeMoved([snapThen, snapElse])
+      out.push(`${pad}}`)
+      continue
+    }
+
+    // E. Nested `match` with pattern guards
+    if (roll < 0.86) {
+      const enumVars = scope.findReadable(
+        (v) => !(cfgCtx.excludedVars && cfgCtx.excludedVars.has(v.name)) && v.ty.kind === 'enum'
+      )
+      if (enumVars.length > 0) {
+        const ev = pick(enumVars)
+        const refExpr = ev.isRef ? `(&*${ev.name})` : `(&${ev.name})`
+        const armCtx = {
+          ...cfgCtx,
+          excludedVars: new Set([...(cfgCtx.excludedVars ?? []), ev.name]),
+        }
+        const snap = scope.snapshotMoved()
+        const armSnaps = []
+        out.push(`${pad}match ${refExpr} {`)
+        const maxArms = Math.min(ev.ty.variants.length, 3)
+        for (let ai = 0; ai < maxArms; ai += 1) {
+          scope.restoreMoved(snap)
+          const v = ev.ty.variants[ai]
+          const armScope = new Scope(scope, scope.loopDepth)
+          let pat
+          if (v.kind === 'unit') {
+            pat = `${ev.ty.name}::${v.name}`
+          } else if (v.kind === 'tuple') {
+            const bNames = v.fields.map(() => freshVar('m'))
+            v.fields.forEach((f, k) => armScope.add(bNames[k], f.ty, { isRef: true }))
+            pat = `${ev.ty.name}::${v.name}(${bNames.join(', ')})`
+          } else {
+            const bPairs = v.fields.map((f) => {
+              const bn = freshVar('m')
+              armScope.add(bn, f.ty, { isRef: true })
+              return `${f.name}: ${bn}`
+            })
+            pat = `${ev.ty.name}::${v.name} { ${bPairs.join(', ')} }`
+          }
+          const useGuard = chance(0.55)
+          const guardClause = useGuard ? ` if ${genExpr(T_BOOL, armScope, 1, armCtx)}` : ''
+          out.push(`${pad}    ${pat}${guardClause} => {`)
+          genStatements(out, armScope, indent + 8, depth - 1, armCtx)
+          maybeEmitJump(out, armScope, indent + 8, armCtx)
+          out.push(`${pad}    }`)
+          armSnaps.push(scope.snapshotMoved())
+        }
+        scope.restoreMoved(snap)
+        const defScope = new Scope(scope, scope.loopDepth)
+        out.push(`${pad}    _ => {`)
+        genStatements(out, defScope, indent + 8, Math.max(0, depth - 1), armCtx)
+        out.push(`${pad}    }`)
+        armSnaps.push(scope.snapshotMoved())
+        scope.restoreMoved(snap)
+        scope.mergeMoved(armSnaps)
+        out.push(`${pad}}`)
+        continue
+      }
+    }
+
+    // F. Fuel-bounded loop (`for`, `while`, or labeled `'lbl: loop { ... break 'lbl val; }`)
+    const loopKind = int(0, 2)
+    if (loopKind === 0) {
+      const iv = freshVar('i')
+      const trip = int(2, 6)
+      const lbl = freshLabel()
+      out.push(`${pad}${lbl}: for ${iv} in 0i32..${trip}i32 {`)
+      const lScope = new Scope(scope, scope.loopDepth + 1)
+      lScope.add(iv, T_I32, { isMut: false })
+      const nextCtx = {
+        ...cfgCtx,
+        loops: [...cfgCtx.loops, { label: lbl, valueTy: null }],
+      }
+      genStatements(out, lScope, indent + 4, depth - 1, nextCtx)
+      out.push(`${pad}}`)
+    } else if (loopKind === 1) {
+      const fuel = freshVar('fuel')
+      const trips = int(2, 5)
+      const lbl = freshLabel()
+      out.push(`${pad}let mut ${fuel}: i32 = ${trips}i32;`)
+      out.push(`${pad}${lbl}: while ${fuel} > 0i32 {`)
+      out.push(`${pad}    ${fuel} -= 1i32;`)
+      const lScope = new Scope(scope, scope.loopDepth + 1)
+      lScope.add(fuel, T_I32, { isMut: false }) // keep fuel strictly decreasing!
+      const nextCtx = {
+        ...cfgCtx,
+        loops: [...cfgCtx.loops, { label: lbl, valueTy: null }],
+      }
+      genStatements(out, lScope, indent + 4, depth - 1, nextCtx)
+      out.push(`${pad}}`)
+    } else {
+      // Labeled loop producing a value via `break 'lbl val` + `continue 'lbl`
+      const fuel = freshVar('fuel')
+      const trips = int(2, 5)
+      const lbl = freshLabel()
+      const outVar = freshVar('lval')
+      const outMut = chance(0.5)
+      const valTy = pick([T_I32, T_U32, generatedStructs[0]])
+      out.push(`${pad}let mut ${fuel}: i32 = ${trips}i32;`)
+      out.push(`${pad}let ${outMut ? 'mut ' : ''}${outVar}: ${valTy.name} = ${lbl}: loop {`)
+      out.push(`${pad}    if ${fuel} <= 0i32 {`)
+      out.push(`${pad}        break ${lbl} ${genExpr(valTy, scope, 1, cfgCtx)};`)
+      out.push(`${pad}    }`)
+      out.push(`${pad}    ${fuel} -= 1i32;`)
+      const lScope = new Scope(scope, scope.loopDepth + 1)
+      const nextCtx = {
+        ...cfgCtx,
+        loops: [...cfgCtx.loops, { label: lbl, valueTy: valTy }],
+      }
+      genStatements(out, lScope, indent + 4, depth - 1, nextCtx)
+      out.push(`${pad}};`)
+      scope.add(outVar, valTy, { isMut: outMut })
+    }
+  }
+}
+
+function maybeEmitJump(out, scope, indent, cfgCtx) {
+  const pad = ' '.repeat(indent)
+  if (cfgCtx.loops.length > 0 && chance(0.32)) {
+    const targetLoop = pick(cfgCtx.loops)
+    const cond = genExpr(T_BOOL, scope, 1, cfgCtx)
+    if (chance(0.5)) {
+      out.push(`${pad}if ${cond} { continue ${targetLoop.label}; }`)
+    } else if (targetLoop.valueTy) {
+      const val = genExpr(targetLoop.valueTy, scope, 1, cfgCtx)
+      out.push(`${pad}if ${cond} { break ${targetLoop.label} ${val}; }`)
+    } else {
+      out.push(`${pad}if ${cond} { break ${targetLoop.label}; }`)
+    }
+  } else if (cfgCtx.returnTy && chance(0.22)) {
+    const cond = genExpr(T_BOOL, scope, 1, cfgCtx)
+    const retVal = genExpr(cfgCtx.returnTy, scope, 1, cfgCtx)
+    out.push(`${pad}if ${cond} { return ${retVal}; }`)
+  }
+}
+
+// ============================================================================
+// 5. Random Function Call Graph (3-8 helpers + bounded recursion + closures)
+// ============================================================================
+
+const numFuncs =
+  Number.isInteger(funcsOpt) && funcsOpt >= 3 && funcsOpt <= 10 ? funcsOpt : int(3, 8)
+const funcDefLines = []
+
+for (let fi = 0; fi < numFuncs; fi += 1) {
+  const fname = `ast_fn_${fi}`
+  const isRecursive = fi === 1 || (fi > 2 && chance(0.28))
+  const hasClosure = !isRecursive && (fi === 2 || (fi > 3 && chance(0.28)))
+  const hasSlice = !isRecursive && !hasClosure && (fi === 0 || chance(0.3))
+  const paramCount = int(1, 3)
+  const params = []
+
+  if (isRecursive) {
+    params.push({ name: 'fuel', ty: T_U32, mode: 'val', isFuel: true })
+  }
+  for (let pi = 0; pi < paramCount; pi += 1) {
+    const pn = `p${pi}`
+    if (hasClosure && pi === paramCount - 1) {
+      const cKind = pick(['fn', 'fn_mut', 'fn_once'])
+      params.push({ name: pn, mode: cKind, ty: T_I32 })
+    } else if (hasSlice && pi === 0) {
+      const isMutSlice = chance(0.5)
+      params.push({ name: pn, mode: isMutSlice ? 'mut_slice' : 'slice', elemTy: T_I32, ty: T_I32 })
+    } else {
+      const mRoll = rng()
+      if (mRoll < 0.35) {
+        params.push({ name: pn, mode: 'mut_ref', ty: pick(copyTypePool) })
+      } else if (mRoll < 0.6) {
+        params.push({ name: pn, mode: 'ref', ty: pick(allTypePool) })
+      } else {
+        params.push({ name: pn, mode: 'val', ty: chance(0.7) ? pick(copyTypePool) : pick(allTypePool) })
+      }
+    }
+  }
+
+  const retTy = chance(0.65) ? pick(copyTypePool) : pick(allTypePool)
+  const hf = {
+    name: fname,
+    params,
+    retTy,
+    isRecursive,
+    hasClosureParam: hasClosure,
+    hasSliceParam: hasSlice,
+  }
+
+  const sigParams = params.map((p) => {
+    if (p.mode === 'val') return `${p.isFuel ? '' : 'mut '}${p.name}: ${p.ty.name}`
+    if (p.mode === 'ref') return `${p.name}: &${p.ty.name}`
+    if (p.mode === 'mut_ref') return `${p.name}: &mut ${p.ty.name}`
+    if (p.mode === 'slice') return `${p.name}: &[${p.elemTy.name}]`
+    if (p.mode === 'mut_slice') return `${p.name}: &mut [${p.elemTy.name}]`
+    if (p.mode === 'fn') return `${p.name}: impl Fn(i32) -> i32`
+    if (p.mode === 'fn_mut') return `mut ${p.name}: impl FnMut(i32) -> i32`
+    return `${p.name}: impl FnOnce(i32) -> i32`
+  })
+
+  const bodyLines = []
+  const fnScope = new Scope(null, 0)
+  for (const p of params) {
+    if (p.mode === 'val' && !p.isFuel) {
+      fnScope.add(p.name, p.ty, { isMut: true })
+    } else if (p.mode === 'ref') {
+      fnScope.add(p.name, p.ty, { isRef: true, refMut: false })
+    } else if (p.mode === 'mut_ref') {
+      fnScope.add(p.name, p.ty, { isRef: true, refMut: true })
+    }
+  }
+
+  const cfgCtx = {
+    allowedHelpers: helperFuncs.slice(),
+    loops: [],
+    returnTy: retTy,
+    inShortCircuit: false,
+  }
+
+  // Exercise slice param explicitly if present.
+  for (const p of params) {
+    if (p.mode === 'slice') {
+      const acc = freshVar('sacc')
+      bodyLines.push(`    let mut ${acc}: i32 = 0i32;`)
+      bodyLines.push(`    for &_el in ${p.name}.iter() { ${acc} = ${acc}.wrapping_mul(7).wrapping_add(_el); }`)
+      fnScope.add(acc, T_I32, { isMut: true })
+    } else if (p.mode === 'mut_slice') {
+      const acc = freshVar('msacc')
+      bodyLines.push(`    let mut ${acc}: i32 = 0i32;`)
+      bodyLines.push(`    for _el in ${p.name}.iter_mut() { *_el = (*_el).wrapping_add(3); ${acc} = ${acc}.wrapping_add(*_el); }`)
+      fnScope.add(acc, T_I32, { isMut: true })
+    }
+  }
+
+  // Exercise closure param explicitly if present.
+  for (const p of params) {
+    if (p.mode === 'fn' || p.mode === 'fn_mut') {
+      const c1 = freshVar('cl')
+      const c2 = freshVar('cl')
+      bodyLines.push(`    let ${c1}: i32 = (${p.name})(${int(-25, 25)}i32);`)
+      bodyLines.push(`    let ${c2}: i32 = (${p.name})(${c1}.wrapping_add(5i32));`)
+      fnScope.add(c1, T_I32, { isMut: false })
+      fnScope.add(c2, T_I32, { isMut: false })
+    } else if (p.mode === 'fn_once') {
+      const c1 = freshVar('cl')
+      bodyLines.push(`    let ${c1}: i32 = (${p.name})(${int(-25, 25)}i32);`)
+      fnScope.add(c1, T_I32, { isMut: false })
+    }
+  }
+
+  // Bounded direct recursion!
+  if (isRecursive) {
+    const recExcluded = new Set(params.filter((p) => p.mode === 'mut_ref').map((p) => p.name))
+    const recCtx = { ...cfgCtx, excludedVars: recExcluded, inShortCircuit: true }
+    const recArgs = params.map((p) => {
+      if (p.isFuel) return 'fuel - 1'
+      if (p.mode === 'val') return genExpr(p.ty, fnScope, 1, recCtx)
+      if (p.mode === 'ref') return p.name
+      if (p.mode === 'mut_ref') return p.name
+      return '0i32'
+    })
+    const recRes = freshVar('rec')
+    bodyLines.push(`    if fuel > 0 {`)
+    bodyLines.push(`        let _dg_rec = DropGuard { tag: ${allocDropTag()}i32 };`)
+    bodyLines.push(`        let ${recRes} = ${fname}(${recArgs.join(', ')});`)
+    bodyLines.push(`        let _ = ${digestExpr(retTy, recRes, false)};`)
+    bodyLines.push(`    }`)
+  }
+
+  genStatements(bodyLines, fnScope, 4, int(1, 2), cfgCtx)
+
+  // Fold live local digests into observable stdout occasionally and return a value of `retTy`.
+  const retExpr = genExpr(retTy, fnScope, 2, cfgCtx)
+  bodyLines.push(`    ${retExpr}`)
+
+  const inlineAttr = chance(0.65) ? '#[inline(never)]\n' : ''
+  funcDefLines.push(`${inlineAttr}fn ${fname}(${sigParams.join(', ')}) -> ${retTy.name} {\n${bodyLines.join('\n')}\n}`)
+
+  // Only expose functions whose fuel param (if recursive) gets capped to small values on call.
+  if (!isRecursive) {
+    helperFuncs.push(hf)
+  } else {
+    // Wrap fuel with bounded call helper entry so callers never pass huge fuel!
+    helperFuncs.push({
+      ...hf,
+      params: hf.params.map((p) => (p.isFuel ? { ...p, mode: 'fuel_const' } : p)),
+    })
+  }
+}
+
+// Patch `tryBuildHelperCall` to supply small bounded fuel for recursive helpers:
+function buildCallWithFuel(hf, scope, depth, ctx) {
+  return tryBuildHelperCall(hf, scope, depth, ctx)
+}
+
+// Add a mutually recursive pair (`ast_mrec_a` <-> `ast_mrec_b`) stressing spill registers & CFG!
+const mrecStruct = generatedStructs[0]
+funcDefLines.push(`#[inline(never)]
+fn ast_mrec_a(a: &mut ${mrecStruct.name}, b: &mut ${mrecStruct.name}, fuel: u32) -> i32 {
+    let _dg = DropGuard { tag: ${allocDropTag()}i32 };
+    let h = ${mrecStruct.digestFn}(a).wrapping_add(${mrecStruct.digestFn}(b));
+    if fuel == 0 {
+        return h.wrapping_add(_dg.tag);
+    }
+    let sub = ast_mrec_b(b, a, fuel - 1);
+    h.wrapping_mul(3).wrapping_add(sub)
+}
+
+#[inline(never)]
+fn ast_mrec_b(x: &mut ${mrecStruct.name}, y: &mut ${mrecStruct.name}, fuel: u32) -> i32 {
+    let _dg = DropGuard { tag: ${allocDropTag()}i32 };
+    let h = ${mrecStruct.digestFn}(x).wrapping_sub(${mrecStruct.digestFn}(y));
+    if fuel == 0 {
+        return h.wrapping_sub(_dg.tag);
+    }
+    let sub = ast_mrec_a(y, x, fuel - 1);
+    h.wrapping_add(sub.wrapping_mul(5))
+}`)
+
+// ============================================================================
+// 6. Entry Body: Random AST Driver + Non-Escaping SoA + Mode-Specific Stress
+// ============================================================================
+
+const entryLines = []
+const entryScope = new Scope(null, 0)
+const entryCtx = {
+  allowedHelpers: helperFuncs,
+  loops: [],
+  returnTy: null,
+  inShortCircuit: false,
+}
+
+// Seed root variables of every generated struct/enum + arrays so helper calls have rich &mut targets.
+for (let si = 0; si < generatedStructs.length; si += 1) {
+  const st = generatedStructs[si]
+  const vn = `root_s${si}`
+  entryLines.push(`    let mut ${vn}: ${st.name} = ${genExpr(st, entryScope, 1, entryCtx)};`)
+  entryScope.add(vn, st, { isMut: true })
+}
+for (let ei = 0; ei < generatedEnums.length; ei += 1) {
+  const en = generatedEnums[ei]
+  const vn = `root_e${ei}`
+  entryLines.push(`    let mut ${vn}: ${en.name} = ${genExpr(en, entryScope, 1, entryCtx)};`)
+  entryScope.add(vn, en, { isMut: true })
+}
+entryLines.push(`    let mut root_arr: [i32; 4] = [${int(-50, 50)}i32, ${int(-50, 50)}i32, ${int(-50, 50)}i32, ${int(-50, 50)}i32];`)
+entryScope.add('root_arr', makeArrayType(T_I32, 4), { isMut: true })
+entryLines.push(`    let mut root_s0_b: ${mrecStruct.name} = ${genExpr(mrecStruct, entryScope, 1, entryCtx)};`)
+entryScope.add('root_s0_b', mrecStruct, { isMut: true })
+
+// Run random CFG blocks inside `rust_entry`.
+genStatements(entryLines, entryScope, 4, 2, entryCtx)
+
+// Explicitly invoke EVERY generated helper function at least once and print its digest!
+for (let hi = 0; hi < helperFuncs.length; hi += 1) {
+  const hf = helperFuncs[hi]
+  const call = buildCallWithFuel(hf, entryScope, 1, entryCtx)
+  if (call) {
+    const outN = freshVar('hout')
+    entryLines.push(`    let ${outN}: ${hf.retTy.name} = ${call};`)
+    entryLines.push(`    emit_i32(${digestExpr(hf.retTy, outN, false)});`)
+  }
+}
+entryLines.push(`    emit_i32(ast_mrec_a(&mut root_s0, &mut root_s0_b, ${int(2, 4)}u32));`)
+
+// Print final digests of all surviving root bindings so nothing is dead!
+for (const v of entryScope.allEntries()) {
+  if (!v.moved && !v.isRef) {
+    entryLines.push(`    emit_i32(${digestExpr(v.ty, v.name, false)});`)
+  }
+}
+
+// Exercise non-escaping Vec<SoaNode> in both modes.
+const soaInitVal = (f) => {
+  if (f.ty.name === 'i32') return `${int(-100, 100)}i32`
+  if (f.ty.name === 'u32') return `${int(1, 200)}u32`
+  if (f.ty.name === 'f64') return `${int(-20, 20)} as f64 * 0.5f64`
+  if (f.ty.name === 'bool') return chance(0.5) ? 'true' : 'false'
+  if (f.ty.name === 'i16') return `${int(-80, 80)}i16`
+  return `${int(1, 150)}u16`
+}
+const soaN = int(5, 8)
+entryLines.push(`    // Non-escaping Vec<SoaNode>`)
+entryLines.push(`    {`)
+entryLines.push(`        let mut soa_v: Vec<SoaNode> = Vec::with_capacity(${soaN + 2});`)
+for (let i = 0; i < soaN; i += 1) {
+  entryLines.push(`        soa_v.push(SoaNode { ${soaFields.map((f) => `${f.name}: ${soaInitVal(f)}`).join(', ')} });`)
+}
+entryLines.push(`        emit_i32(soa_node_step(&mut soa_v));`)
+entryLines.push(`    }`)
+
+// ============================================================================
+// 7. Mode-Specific Sections (`--mode std` vs `--mode no_std`)
+// ============================================================================
+
+let modeSpecificItems = ''
+let modeSpecificEntry = ''
+
+if (mode === 'no_std') {
+  const btreeN = int(8, 14)
+  const btLines = []
+  btLines.push(`    // no_std alloc BTreeMap + String check`)
+  btLines.push(`    {`)
+  btLines.push(`        let mut bm: alloc::collections::BTreeMap<i32, i32> = alloc::collections::BTreeMap::new();`)
+  for (let i = 0; i < btreeN; i += 1) {
+    btLines.push(`        bm.insert(${int(-25, 25)}i32, ${int(-200, 200)}i32);`)
+  }
+  btLines.push(`        let mut s = alloc::string::String::from("ast:");`)
+  btLines.push(`        let mut acc = 0i32;`)
+  btLines.push(`        for (&k, &v) in &bm {`)
+  btLines.push(`            acc = acc.wrapping_mul(31).wrapping_add(k).wrapping_add(v);`)
+  btLines.push(`            if k >= 0 { s.push('p'); } else { s.push('n'); }`)
+  btLines.push(`        }`)
+  btLines.push(`        emit_i32(acc);`)
+  btLines.push(`        emit_str(&s);`)
+  btLines.push(`    }`)
+  modeSpecificEntry = btLines.join('\n')
+} else {
+  // Full `std` mode stress modules:
+  // 1) catch_unwind over safe panics (unwrap, assert_eq!, OOB BCE fallback, div-by-zero) + Drop counts
+  // 2) HashMap/HashSet with custom constant-hash BuildHasher (collision chains + entry/retain/drain)
+  // 3) BTreeMap with 200+ keys (multi-level splits/merges)
+  // 4) PathBuf + Cursor/BufWriter
+  // 5) f32/f64 transcendental math (mul_add, powf, round_ties_even, copysign, hypot, tan)
+  // 6) Multi-yield async futures with cancellation drops and references across `.await`
+  const btreeKeyCount = int(210, 255)
+  const btreeStep = pick([37, 53, 71, 89, 101])
+  const hashCollisionMod = pick([1, 2]) // 1 = pure constant hash; 2 = 2-bucket collision storm
+  const yieldCountComplete = int(2, 4)
+  const yieldCountCancel = int(3, 5)
+  const cancelPollSteps = int(1, yieldCountCancel - 1)
+  const fSeedA = int(1, 9) * 0.25
+  const fSeedB = int(1, 7) * 0.5
+  const pathSegs = pick([
+    ['alpha', 'beta', 'file.rs'],
+    ['root', 'sub', 'dir', 'item.tar.gz'],
+    ['src', 'mod_a', 'data.json'],
+    ['x', 'y', 'z', 'plain'],
+  ])
+
+  modeSpecificItems = `
+#[derive(Clone, Default)]
+struct ConstHasher {
+    acc: u64,
+    modulus: u64,
+}
+
+impl std::hash::Hasher for ConstHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.acc = self.acc.wrapping_add(b as u64);
+        }
+    }
+    fn finish(&self) -> u64 {
+        if self.modulus <= 1 { 0x1234_5678u64 } else { self.acc % self.modulus }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ConstBuildHasher(u64);
+
+impl std::hash::BuildHasher for ConstBuildHasher {
+    type Hasher = ConstHasher;
+    fn build_hasher(&self) -> ConstHasher {
+        ConstHasher { acc: 0, modulus: self.0 }
+    }
+}
+
+#[inline(never)]
+fn std_bce_oob_loop(a: &[i32], b: &[i32], n: usize) -> i32 {
+    let mut sum = 0i32;
+    let mut i = 0usize;
+    while i < n {
+        sum = sum.wrapping_add(a[i].wrapping_mul(b[i + 1]));
+        i += 1;
+    }
+    sum
+}
+
+struct CountdownYield {
+    remaining: u32,
+}
+
+impl std::future::Future for CountdownYield {
+    type Output = u32;
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<u32> {
+        if self.remaining == 0 {
+            std::task::Poll::Ready(1)
+        } else {
+            self.remaining -= 1;
+            std::task::Poll::Pending
+        }
+    }
+}
+
+#[inline(never)]
+fn std_section_catch_unwind() {
+    use std::hint::black_box;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let d0 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let r_ok = catch_unwind(AssertUnwindSafe(|| {
+        let _g = DropGuard { tag: ${allocDropTag()}i32 };
+        42i32
+    }));
+    let d1 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    println!("cu_ok={} val={} drops={}", r_ok.is_ok(), r_ok.unwrap_or(-1), d1 - d0);
+
+    // 1. Option::None.unwrap() panic with nested DropGuards
+    let d2 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let r_unwrap = catch_unwind(AssertUnwindSafe(|| {
+        let _g1 = DropGuard { tag: ${allocDropTag()}i32 };
+        let _g2 = DropGuard { tag: ${allocDropTag()}i32 };
+        let none_v: Option<i32> = black_box(None);
+        none_v.unwrap()
+    }));
+    let d3 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    println!("cu_unwrap={} drops={}", r_unwrap.is_err(), d3 - d2);
+
+    // 2. assert_eq! panic with DropGuard
+    let d4 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let r_assert = catch_unwind(AssertUnwindSafe(|| {
+        let _g1 = DropGuard { tag: ${allocDropTag()}i32 };
+        let lhs = black_box(${int(1, 50)}i32);
+        let rhs = black_box(${int(51, 99)}i32);
+        assert_eq!(lhs, rhs);
+        0i32
+    }));
+    let d5 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    println!("cu_assert={} drops={}", r_assert.is_err(), d5 - d4);
+
+    // 3. Intentional OOB slice index inside hot/cold BCE loop (version_checked_loops fallback!)
+    let d6 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let a = black_box(vec![3i32, 5, 7, 11]);
+    let b = black_box(vec![2i32, 4, 6, 8, 10]);
+    println!("bce_hot={}", std_bce_oob_loop(&a, &b, 4));
+    let r_oob = catch_unwind(AssertUnwindSafe(|| {
+        let _g1 = DropGuard { tag: ${allocDropTag()}i32 };
+        std_bce_oob_loop(&a, &b, black_box(9))
+    }));
+    let d7 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    println!("cu_oob={} drops={}", r_oob.is_err(), d7 - d6);
+
+    // 4. Integer division by zero with DropGuard
+    let d8 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    let r_div0 = catch_unwind(AssertUnwindSafe(|| {
+        let _g1 = DropGuard { tag: ${allocDropTag()}i32 };
+        let num = black_box(${int(10, 99)}i32);
+        let den = black_box(0i32);
+        num / den
+    }));
+    let d9 = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    println!("cu_div0={} drops={}", r_div0.is_err(), d9 - d8);
+}
+
+#[inline(never)]
+fn std_section_hash_collisions() {
+    use std::collections::{HashMap, HashSet};
+    let mut map: HashMap<i32, i32, ConstBuildHasher> =
+        HashMap::with_hasher(ConstBuildHasher(${hashCollisionMod}u64));
+    for i in 0..32i32 {
+        let k = (i.wrapping_mul(13) ^ ${int(1, 15)}) % 24;
+        map.insert(k, i.wrapping_mul(7));
+    }
+    for i in 0..24i32 {
+        map.entry(i).and_modify(|v| *v = v.wrapping_add(3)).or_insert(-i);
+    }
+    map.retain(|&k, &mut v| (k + v) % 3 != 0);
+    let mut pairs: Vec<(i32, i32)> = map.drain().collect();
+    pairs.sort();
+    let mut acc = 0i32;
+    for (k, v) in &pairs {
+        acc = acc.wrapping_mul(31).wrapping_add(*k).wrapping_add(*v);
+    }
+    println!("hmap_len={} acc={}", pairs.len(), acc);
+
+    let mut s1: HashSet<i32, ConstBuildHasher> = HashSet::with_hasher(ConstBuildHasher(1));
+    let mut s2: HashSet<i32, ConstBuildHasher> = HashSet::with_hasher(ConstBuildHasher(1));
+    for i in 0..18i32 {
+        if i % 2 == 0 { s1.insert(i); }
+        if i % 3 == 0 { s2.insert(i); }
+    }
+    let mut u: Vec<i32> = s1.union(&s2).copied().collect();
+    u.sort();
+    let mut inter: Vec<i32> = s1.intersection(&s2).copied().collect();
+    inter.sort();
+    let mut diff: Vec<i32> = s1.difference(&s2).copied().collect();
+    diff.sort();
+    println!("hset u={} i={} d={}", u.len(), inter.len(), diff.len());
+}
+
+#[inline(never)]
+fn std_section_large_btreemap() {
+    use std::collections::BTreeMap;
+    let mut bt: BTreeMap<i32, i32> = BTreeMap::new();
+    for i in 0..${btreeKeyCount}i32 {
+        let k = (i.wrapping_mul(${btreeStep}) + ${int(1, 29)}) % 401;
+        bt.insert(k, i.wrapping_mul(5).wrapping_sub(k));
+    }
+    for i in (0..401i32).step_by(3) {
+        if let Some(v) = bt.get_mut(&i) {
+            *v = v.wrapping_add(19);
+        }
+    }
+    let mut removed = 0usize;
+    for i in 0..401i32 {
+        if i % 2 == 0 || i % 5 == 0 {
+            if bt.remove(&i).is_some() {
+                removed += 1;
+            }
+        }
+    }
+    let right = bt.split_off(&200);
+    let mut l_acc = 0i32;
+    for (&k, &v) in &bt {
+        l_acc = l_acc.wrapping_mul(17).wrapping_add(k).wrapping_add(v);
+    }
+    let mut r_acc = 0i32;
+    for (&k, &v) in &right {
+        r_acc = r_acc.wrapping_mul(19).wrapping_add(k).wrapping_add(v);
+    }
+    println!("btree rem={} l=({},{}) r=({},{})", removed, bt.len(), l_acc, right.len(), r_acc);
+}
+
+#[inline(never)]
+fn std_section_path_and_io() {
+    use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+    use std::path::PathBuf;
+
+    let mut p = PathBuf::from("/");
+    for seg in [${pathSegs.map((s) => `"${s}"`).join(', ')}] {
+        p.push(seg);
+    }
+    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("").to_owned();
+    let ncomp = p.components().count();
+    p.set_extension("wasm");
+    let after_ext = p.to_str().unwrap_or("").to_owned();
+    let popped = p.pop();
+    println!("path={} stem={} ext={} n={} after={} pop={}", fname, stem, ext, ncomp, after_ext, popped);
+
+    let mut bw = BufWriter::with_capacity(8, Vec::new());
+    bw.write_all(b"hello-mires-").unwrap();
+    bw.write_all(b"std-cursor-io!").unwrap();
+    bw.flush().unwrap();
+    let bytes = bw.into_inner().unwrap();
+
+    let mut cur = Cursor::new(bytes);
+    let mut head = [0u8; 5];
+    cur.read_exact(&mut head).unwrap();
+    cur.seek(SeekFrom::Current(1)).unwrap();
+    let mut rest = Vec::new();
+    cur.read_to_end(&mut rest).unwrap();
+    let pos = cur.position();
+    let mut chk = 0u32;
+    for &b in head.iter().chain(rest.iter()) {
+        chk = chk.wrapping_mul(31).wrapping_add(b as u32);
+    }
+    println!("io pos={} chk={}", pos, chk);
+}
+
+#[inline(never)]
+fn std_section_float_math() {
+    use std::hint::black_box;
+    // Exact IEEE-754 operations (bit-exact via canonical NaN)
+    for &x in black_box(&[-2.5f64, -1.5, -0.5, -0.0, 0.0, 0.5, 1.5, 2.5, 3.5]) {
+        println!("rte64={}", canon_f64_bits(x.round_ties_even()));
+    }
+    for &x in black_box(&[-2.5f32, -0.5, -0.0, 0.0, 0.5, 2.5]) {
+        println!("rte32={}", canon_f32_bits(x.round_ties_even()));
+    }
+    println!(
+        "cs64={} {}",
+        canon_f64_bits(1.5f64.copysign(-0.0)),
+        canon_f64_bits((-0.0f64).copysign(2.0))
+    );
+    println!(
+        "cs32={} {}",
+        canon_f32_bits(1.5f32.copysign(-0.0)),
+        canon_f32_bits((-0.0f32).copysign(2.0))
+    );
+    // Exact binary-fraction mul_add, powf, hypot, tan
+    let fma64 = black_box(${fSeedA}f64).mul_add(black_box(${fSeedB}f64), black_box(-0.75f64));
+    let fma32 = black_box(${fSeedA}f32).mul_add(black_box(${fSeedB}f32), black_box(0.25f32));
+    println!("fma={} {}", canon_f64_bits(fma64), canon_f32_bits(fma32));
+    println!(
+        "pow_exact={} {} {}",
+        canon_f64_bits(black_box(2.0f64).powf(black_box(3.0))),
+        canon_f64_bits(black_box(4.0f64).powf(black_box(0.5))),
+        canon_f32_bits(black_box(2.0f32).powf(black_box(4.0)))
+    );
+    println!(
+        "hypot_exact={} {}",
+        canon_f64_bits(black_box(3.0f64).hypot(black_box(4.0))),
+        canon_f32_bits(black_box(3.0f32).hypot(black_box(4.0)))
+    );
+    println!(
+        "tan_zero={} {}",
+        canon_f64_bits(black_box(0.0f64).tan()),
+        canon_f64_bits(black_box(-0.0f64).tan())
+    );
+    // Quantized transcendental checks (avoids 1-ULP platform libm variance while catching real bugs)
+    let q = |v: f64| -> i64 { (v * 10_000.0).round() as i64 };
+    println!(
+        "trans_q={} {} {} {}",
+        q(black_box(0.5f64).tan()),
+        q(black_box(1.25f64).hypot(black_box(2.75))),
+        q(black_box(2.5f64).powf(black_box(1.5))),
+        q(black_box(0.4f32).tan() as f64)
+    );
+}
+
+#[inline(never)]
+fn std_section_async_cancel() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let w = Waker::noop();
+    let mut cx = Context::from_waker(w);
+
+    // 1. Multi-yield async future holding &mut ref and DropGuard across .await to completion
+    let mut shared = ${int(10, 50)}i32;
+    let out_val = {
+        let mut fut = Box::pin(async {
+            let _outer = DropGuard { tag: ${allocDropTag()}i32 };
+            let slot: &mut i32 = &mut shared;
+            let mut acc = *slot;
+            for step in 0..${yieldCountComplete}u32 {
+                let _inner = DropGuard { tag: ${allocDropTag()}i32.wrapping_add(step as i32) };
+                let tick = CountdownYield { remaining: 1 }.await;
+                *slot = (*slot).wrapping_add(tick as i32).wrapping_add(step as i32);
+                acc = acc.wrapping_add(*slot);
+            }
+            acc
+        });
+        let mut polls = 0u32;
+        loop {
+            polls += 1;
+            match Pin::as_mut(&mut fut).poll(&mut cx) {
+                Poll::Ready(v) => break (v, polls),
+                Poll::Pending => {}
+            }
+        }
+    };
+    println!("async_done={} polls={} shared={}", out_val.0, out_val.1, shared);
+
+    // 2. Cancelled multi-yield async future: poll partway while holding DropGuards + ref across .await, then drop!
+    let mut cancel_obs = 100i32;
+    let d_before = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut fut = Box::pin(async {
+            let _g_top = DropGuard { tag: ${allocDropTag()}i32 };
+            let r: &mut i32 = &mut cancel_obs;
+            *r += 7;
+            let _g_mid = DropGuard { tag: ${allocDropTag()}i32 };
+            let _ = CountdownYield { remaining: ${yieldCountCancel} }.await;
+            *r += 999; // unreachable because cancelled!
+            let _g_never = DropGuard { tag: ${allocDropTag()}i32 };
+            *r
+        });
+        for _ in 0..${cancelPollSteps} {
+            let p = Pin::as_mut(&mut fut).poll(&mut cx);
+            assert!(matches!(p, Poll::Pending));
+        }
+        drop(fut);
+    }
+    let d_after = DROP_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    println!("async_cancel obs={} drops={}", cancel_obs, d_after - d_before);
+}
+`
+
+  modeSpecificEntry = `    std_section_catch_unwind();
+    std_section_hash_collisions();
+    std_section_large_btreemap();
+    std_section_path_and_io();
+    std_section_float_math();
+    std_section_async_cancel();`
+}
+
+// ============================================================================
+// 8. Assemble Complete Program
+// ============================================================================
+
+const noStdPreamble = `//! Generated by scripts/fuzz/gen-ast.mjs — seed ${seed}, mode no_std. Do not edit by hand.
+//!
+//! Regenerate with: node scripts/fuzz/gen-ast.mjs ${seed} --mode no_std
+
+#![no_std]
+#![no_main]
+#![allow(dead_code, unused_variables, unused_mut, unused_assignments, unused_labels, unreachable_code, unreachable_patterns, unused_parens, clippy::all)]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicI32, Ordering};
+
+unsafe extern "C" {
+    fn js_log_i32(x: i32);
+    fn js_log_str(s: &str);
+    fn js_abort(msg: &str) -> !;
+}
+
+static DROP_COUNT: AtomicI32 = AtomicI32::new(0);
+
+fn emit_i32(x: i32) {
+    unsafe { js_log_i32(x) }
+}
+
+fn emit_str(s: &str) {
+    unsafe { js_log_str(s) }
+}
+
+fn log_drop(tag: i32) {
+    DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+    emit_i32(tag);
+}
+
+fn canon_f32_bits(x: f32) -> u32 {
+    if x.is_nan() { 0x7fc0_0000u32 } else { x.to_bits() }
+}
+
+fn canon_f64_bits(x: f64) -> u64 {
+    if x.is_nan() { 0x7ff8_0000_0000_0000u64 } else { x.to_bits() }
+}
+
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    unsafe { js_abort("panic") }
+}
+
+struct DropGuard {
+    tag: i32,
+}
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        log_drop(self.tag);
+    }
+}
+`
+
+const noStdAllocTrailer = `
+#[cfg(fuzz_wasm_alloc)]
+mod __fuzz_wasm_alloc {
+    use core::alloc::{GlobalAlloc, Layout};
+    use core::cell::UnsafeCell;
+    use core::ptr;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    const HEAP_SIZE: usize = 4 * 1024 * 1024;
+
+    #[repr(align(16))]
+    struct Heap(UnsafeCell<[u8; HEAP_SIZE]>);
+    unsafe impl Sync for Heap {}
+
+    static HEAP: Heap = Heap(UnsafeCell::new([0; HEAP_SIZE]));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    struct Bump;
+
+    unsafe impl GlobalAlloc for Bump {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let align = layout.align().max(1);
+            let size = layout.size();
+            let mut cur = NEXT.load(Ordering::Relaxed);
+            loop {
+                let aligned = (cur + align - 1) & !(align - 1);
+                let end = match aligned.checked_add(size) {
+                    Some(e) if e <= HEAP_SIZE => e,
+                    _ => return ptr::null_mut(),
+                };
+                match NEXT.compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => return unsafe { (*HEAP.0.get()).as_mut_ptr().add(aligned) },
+                    Err(v) => cur = v,
+                }
+            }
+        }
+
+        unsafe fn dealloc(&self, _ptr: *mut u8, _layout: Layout) {}
+    }
+
+    #[global_allocator]
+    static ALLOC: Bump = Bump;
+}
+`
+
+const stdPreamble = `//! Generated by scripts/fuzz/gen-ast.mjs — seed ${seed}, mode std. Do not edit by hand.
+//!
+//! Regenerate with: node scripts/fuzz/gen-ast.mjs ${seed} --mode std
+
+#![allow(dead_code, unused_variables, unused_mut, unused_assignments, unused_labels, unreachable_code, unreachable_patterns, unused_parens, clippy::all)]
+
+use std::sync::atomic::{AtomicI32, Ordering};
+
+static DROP_COUNT: AtomicI32 = AtomicI32::new(0);
+
+fn emit_i32(x: i32) {
+    println!("v:{}", x);
+}
+
+fn emit_str(s: &str) {
+    println!("s:{}", s);
+}
+
+fn log_drop(tag: i32) {
+    DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+    println!("d:{}", tag);
+}
+
+fn canon_f32_bits(x: f32) -> u32 {
+    if x.is_nan() { 0x7fc0_0000u32 } else { x.to_bits() }
+}
+
+fn canon_f64_bits(x: f64) -> u64 {
+    if x.is_nan() { 0x7ff8_0000_0000_0000u64 } else { x.to_bits() }
+}
+
+struct DropGuard {
+    tag: i32,
+}
+
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        log_drop(self.tag);
+    }
+}
+`
+
+const stdTrailer = `
+#[cfg(not(mires))]
+fn main() {
+    rust_entry();
+}
+`
+
+const program = `${mode === 'std' ? stdPreamble : noStdPreamble}
+${typeDefLines.join('\n\n')}
+
+${funcDefLines.join('\n\n')}
+${modeSpecificItems}
+
+#[unsafe(no_mangle)]
+pub fn rust_entry() {
+${entryLines.join('\n')}
+${modeSpecificEntry}
+    emit_i32(DROP_COUNT.load(Ordering::Relaxed));
+}
+${mode === 'std' ? stdTrailer : noStdAllocTrailer}`
+
+process.stdout.write(program)
