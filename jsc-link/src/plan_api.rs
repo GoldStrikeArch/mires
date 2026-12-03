@@ -218,14 +218,24 @@ fn replace_or_push_test_root(roots: &mut Vec<String>, main_sym: &str) {
 
 /// Discovers the compiled test harness `main` symbol from CGU object files using structured object
 /// summary metadata (`read_object`) rather than raw text scanning.
+///
+/// When a crate defines both a user `fn main()` and `#[test]` functions, `rustc --test` emits two
+/// `<crate>$main$h<16hex>` items: the user's `fn main()` and the synthesized `--test` entrypoint
+/// that invokes `test::test_main_static` / `__mires_test_main_static`. We scan all objects and
+/// strongly prefer any candidate referencing the test harness over an ordinary user `fn main()`.
 pub fn discover_test_main_symbol(objects: &[PathBuf], crate_name: &str) -> Option<String> {
     let normalized = crate_name.trim().replace('-', "_");
     let expected_prefix = (!normalized.is_empty()).then(|| format!("{normalized}$main$h"));
     let expected_debug_path = (!normalized.is_empty()).then(|| format!("{normalized}::main"));
 
-    let mut any_crate_main_fallback: Option<String> = None;
-    let mut debug_path_fallback: Option<String> = None;
-    let mut plain_main_fallback: Option<String> = None;
+    let mut harness_any_crate_main: Option<String> = None;
+    let mut harness_debug_path: Option<String> = None;
+    let mut harness_plain_main: Option<String> = None;
+
+    let mut fallback_expected: Option<String> = None;
+    let mut fallback_any_crate_main: Option<String> = None;
+    let mut fallback_debug_path: Option<String> = None;
+    let mut fallback_plain_main: Option<String> = None;
 
     for path in objects {
         let Ok(bytes) = fs::read(path) else {
@@ -239,32 +249,68 @@ pub fn discover_test_main_symbol(objects: &[PathBuf], crate_name: &str) -> Optio
                 continue;
             }
             let name = item.name.as_str();
+            let is_harness = is_test_harness_main_item(item);
             if is_crate_main_symbol(name) {
-                if let Some(ref prefix) = expected_prefix {
-                    if name.starts_with(prefix) {
+                if expected_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| name.starts_with(prefix))
+                {
+                    if is_harness {
                         return Some(name.to_owned());
                     }
-                }
-                if any_crate_main_fallback.is_none() {
-                    any_crate_main_fallback = Some(name.to_owned());
+                    if fallback_expected.is_none() {
+                        fallback_expected = Some(name.to_owned());
+                    }
+                } else if is_harness {
+                    if harness_any_crate_main.is_none() {
+                        harness_any_crate_main = Some(name.to_owned());
+                    }
+                } else if fallback_any_crate_main.is_none() {
+                    fallback_any_crate_main = Some(name.to_owned());
                 }
             } else if expected_debug_path
                 .as_deref()
                 .is_some_and(|expected| item.debug_path == expected)
             {
-                if debug_path_fallback.is_none() {
-                    debug_path_fallback = Some(name.to_owned());
+                if is_harness {
+                    if harness_debug_path.is_none() {
+                        harness_debug_path = Some(name.to_owned());
+                    }
+                } else if fallback_debug_path.is_none() {
+                    fallback_debug_path = Some(name.to_owned());
                 }
-            } else if (name == "main" || item.debug_path == "main") && plain_main_fallback.is_none()
-            {
-                plain_main_fallback = Some(name.to_owned());
+            } else if name == "main" || item.debug_path == "main" {
+                if is_harness {
+                    if harness_plain_main.is_none() {
+                        harness_plain_main = Some(name.to_owned());
+                    }
+                } else if fallback_plain_main.is_none() {
+                    fallback_plain_main = Some(name.to_owned());
+                }
             }
         }
     }
 
-    any_crate_main_fallback
-        .or(debug_path_fallback)
-        .or(plain_main_fallback)
+    harness_any_crate_main
+        .or(harness_debug_path)
+        .or(harness_plain_main)
+        .or(fallback_expected)
+        .or(fallback_any_crate_main)
+        .or(fallback_debug_path)
+        .or(fallback_plain_main)
+}
+
+/// Returns `true` when `item` directly references the `mires-test` / `libtest` runner entry point
+/// (`__mires_test_main_static`, `test::test_main_static`, or `test::test_main_static_abort`).
+fn is_test_harness_main_item(item: &crate::item::LinkItem) -> bool {
+    item.refs.iter().any(|dep| {
+        let s = dep.as_str();
+        s == "__mires_test_main_static"
+            || s.starts_with("test$test_main_static$")
+            || s.starts_with("test$test_main_static_abort$")
+            || s.contains("$test_main_static$")
+            || s.contains("$test_main_static_abort$")
+    })
 }
 
 /// Returns `true` when `ident` has the readable top-level crate `main` shape

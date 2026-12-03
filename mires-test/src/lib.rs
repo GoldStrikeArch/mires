@@ -414,7 +414,11 @@ pub fn test_main(args: &[String], tests: Vec<TestDescAndFn>, _options: Option<Op
             None => String::new(),
         };
 
-        match execute_single_test(test.desc.should_panic, test.testfn) {
+        let outcome = execute_single_test(test.desc.should_panic, test.testfn);
+        // Flush any partial stdout/stderr line written by the test (e.g. `print!` without `\n`)
+        // so the `test <name> ... ok` / `FAILED` summary always starts on its own line.
+        flush_all();
+        match outcome {
             Outcome::Passed => {
                 passed += 1;
                 std::println!("test {name}{suffix} ... ok");

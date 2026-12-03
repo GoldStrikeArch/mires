@@ -136,21 +136,14 @@
   "release_skipped_modules": {},
   "compile_skipped_tests": {
     "array::array_map_drops_unmapped_zst_elements_on_panic": "Uses std::sync::ReentrantLock (not in mires-std)",
-    "array::array_try_from_fn_drops_inserted_elements_on_err": "WAVE1B_PENDING: calls std::panic::take_hook/set_hook via catch_unwind_silent",
-    "array::array_try_from_fn_drops_inserted_elements_on_panic": "WAVE1B_PENDING: calls std::panic::take_hook/set_hook via catch_unwind_silent",
     "atomic::ptr_add_data": "Compile-time refusal: AtomicPtr::fetch_ptr_add/sub and fetch_byte_add/sub (atomic xadd/xsub on *mut T) not supported by JS backend",
     "atomic::ptr_add_null": "Compile-time refusal: AtomicPtr::fetch_byte_add/fetch_ptr_add (atomic xadd/xsub on *mut T) not supported by JS backend",
     "atomic::ptr_bitops": "Compile-time refusal: AtomicPtr::fetch_and/or/xor (atomic bitwise ops on *mut T) not supported by JS backend",
     "atomic::ptr_bitops_tagging": "Compile-time refusal: AtomicPtr::fetch_and/or/xor pointer tagging not supported by JS backend"
   },
-  "release_compile_skipped_tests": {
-    "array::array_try_from": "WAVE1_PENDING: opt/sroa JIR-R deref type mismatch in release-size/release-speed profiles"
-  },
-  "compile_skipped_helpers": {
-    "array::catch_unwind_silent": "WAVE1B_PENDING: helper calling std::panic::take_hook/set_hook"
-  },
+  "release_compile_skipped_tests": {},
+  "compile_skipped_helpers": {},
   "skipped_tests": {
-    "array::array_map_drops_unmapped_elements_on_panic": "WAVE1_PENDING: array::map unwind cleanup drops wrong number of unmapped elements on panic",
     "macros::cfg_select_no_duplication_on_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
     "mem::align_of_32": "32-bit-only test (#[cfg(target_pointer_width = \"32\")]); omitted on 64-bit native host",
     "mem::align_of_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
@@ -158,8 +151,6 @@
     "mem::offset_of_addr": "Asserts linear raw byte address delta between struct fields (JS objects do not have linear field addresses)",
     "mem::size_of_32": "32-bit-only test (#[cfg(target_pointer_width = \"32\")]); omitted on 64-bit native host",
     "mem::size_of_64": "64-bit-only test (#[cfg(target_pointer_width = \"64\")]); Mires targets 32-bit mires32-unwind",
-    "mem::uninit_write_copy_of_slice_panic_gt": "0001-panic-without-formatting.patch strips formatted copy_from_slice length message",
-    "mem::uninit_write_copy_of_slice_panic_lt": "0001-panic-without-formatting.patch strips formatted copy_from_slice length message",
     "mem::uninit_write_iter_empty": "Casts empty i32 slice pointer through byte view in MaybeUninit::write_iter",
     "ptr::align_offset_various_strides": "Synthetic JS heap addresses use 16B granules rather than arbitrary linear memory alignments",
     "ptr::from_raw_parts": "Asserts round-trip raw address equality across reconstructed fat pointer metadata",
@@ -168,26 +159,29 @@
     "ptr::test_variadic_fnptr": "Target-cfg gated C-variadic function pointer test not present on mires32-unwind",
     "ptr::thin_box": "Manual ThinBox header+payload packing inside a single heap allocation",
     "slice::select_nth_unstable": "Gated by #[cfg(not(target_arch = \"wasm32\"))] (uses rand crate; omitted on mires32-unwind)",
-    "slice::slice_index::boundpair_neg_width::index_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
-    "slice::slice_index::boundpair_neg_width::index_mut_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
-    "slice::slice_index::range_neg_width::index_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
-    "slice::slice_index::range_neg_width::index_mut_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
-    "slice::slice_index::rangeinclusive_neg_width::index_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
-    "slice::slice_index::rangeinclusive_neg_width::index_mut_fail": "0001-panic-without-formatting.patch strips formatted slice index panic message",
     "slice::split_off_in_bounds_max_range_from": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
     "slice::split_off_in_bounds_max_range_to": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
     "slice::split_off_mut_in_bounds_max_range_from": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
     "slice::split_off_mut_in_bounds_max_range_to": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
     "slice::split_off_mut_oob_max_range_to_inclusive": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
-    "slice::split_off_oob_max_range_to_inclusive": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)",
-    "slice::swap_panics::index_a_equals_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
-    "slice::swap_panics::index_a_greater_than_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
-    "slice::swap_panics::index_b_equals_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
-    "slice::swap_panics::index_b_greater_than_len": "0001-panic-without-formatting.patch strips formatted slice::swap panic message",
-    "slice::test_copy_within_panics_src_inverted": "0001-panic-without-formatting.patch strips formatted copy_within panic message",
-    "slice::test_copy_within_panics_src_too_long": "0001-panic-without-formatting.patch strips formatted copy_within panic message",
-    "slice::test_flatten_mut_size_overflow": "0001-panic-without-formatting.patch strips formatted slice::as_flattened_mut overflow message",
-    "slice::test_flatten_size_overflow": "0001-panic-without-formatting.patch strips formatted slice::as_flattened overflow message"
+    "slice::split_off_oob_max_range_to_inclusive": "Upstream slice.rs:2320: comparing &[(); usize::MAX] takes forever on 64-bit native rustc at opt-level=0 (covered by 481_zst_slice_and_u32_max_len_loop)"
   },
-  "release_skipped_tests": {}
+  "release_skipped_tests": {
+    "mem::uninit_write_copy_of_slice_panic_gt": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "mem::uninit_write_copy_of_slice_panic_lt": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::slice_index::boundpair_neg_width::index_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::slice_index::boundpair_neg_width::index_mut_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::slice_index::range_neg_width::index_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::slice_index::range_neg_width::index_mut_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::slice_index::rangeinclusive_neg_width::index_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::slice_index::rangeinclusive_neg_width::index_mut_fail": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::swap_panics::index_a_equals_len": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::swap_panics::index_a_greater_than_len": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::swap_panics::index_b_equals_len": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::swap_panics::index_b_greater_than_len": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::test_copy_within_panics_src_inverted": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::test_copy_within_panics_src_too_long": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::test_flatten_mut_size_overflow": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)",
+    "slice::test_flatten_size_overflow": "Release profiles default to --panic-fmt minimal (omits formatted panic messages; passes in dev with --panic-fmt full)"
+  }
 }

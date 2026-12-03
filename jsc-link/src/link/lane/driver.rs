@@ -1940,6 +1940,7 @@ impl<'a> LaneDriver<'a> {
             && self.opts.is_optimized()
             && crate::lower::bstr::enabled_for(self.opts)
             && !crate::lower::js::pass_disabled("bstr_opt");
+        let es2018_target = self.opts.ecma_target == crate::opts::EcmaTarget::Es2018;
         for (const_name, mut expr) in const_refs {
             if rewrite_fat_str_consts {
                 if let jsast::Expr::Call(callee, args) = &mut expr {
@@ -1958,6 +1959,19 @@ impl<'a> LaneDriver<'a> {
                         }
                     }
                 }
+            }
+            if es2018_target && expr_contains_bigint(&expr) {
+                let fallback = match &expr {
+                    jsast::Expr::Array(_) => jsast::array(Vec::new()),
+                    jsast::Expr::Object(_) => jsast::object(Vec::new()),
+                    _ => jsast::undefined(),
+                };
+                let has_bigint = jsast::binary(
+                    jsast::BinOp::StrictEq,
+                    jsast::unary(jsast::UnOp::TypeOf, jsast::id("BigInt")),
+                    jsast::string("function"),
+                );
+                expr = jsast::cond(has_bigint, expr, fallback);
             }
             let decl = jsast::const_(const_name.as_str(), expr);
             let refs = refs_of(&decl, &const_name);
@@ -4732,5 +4746,27 @@ fn build_fat_str_fast_op_body(
             ))
         }
         _ => None,
+    }
+}
+
+/// Returns `true` if `expr` contains an `Expr::BigInt` literal anywhere inside its pure
+/// container/subexpression tree (used to guard ES2018 module-level hoisted const initializers).
+fn expr_contains_bigint(expr: &jsast::Expr) -> bool {
+    match expr {
+        jsast::Expr::BigInt(_) => true,
+        jsast::Expr::Unary(_, inner) | jsast::Expr::Member(inner, _) => expr_contains_bigint(inner),
+        jsast::Expr::Binary(_, a, b) | jsast::Expr::Index(a, b) => {
+            expr_contains_bigint(a) || expr_contains_bigint(b)
+        }
+        jsast::Expr::Cond(c, t, f) => {
+            expr_contains_bigint(c) || expr_contains_bigint(t) || expr_contains_bigint(f)
+        }
+        jsast::Expr::Array(elems) => elems.iter().any(expr_contains_bigint),
+        jsast::Expr::Object(entries) => entries.iter().any(|(_, v)| expr_contains_bigint(v)),
+        jsast::Expr::Call(callee, args) | jsast::Expr::New(callee, args) => {
+            expr_contains_bigint(callee) || args.iter().any(expr_contains_bigint)
+        }
+        jsast::Expr::Arrow(_, jsast::ArrowBody::Expr(body)) => expr_contains_bigint(body),
+        _ => false,
     }
 }

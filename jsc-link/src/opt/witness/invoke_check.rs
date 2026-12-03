@@ -986,6 +986,7 @@ struct InvokeCheckCx<'a> {
     has_unwinding_panic: Option<bool>,
     vtable_scope: Option<Result<WitnessVtableScope, String>>,
     indirect_scope: Option<Result<WitnessIndirectScope, String>>,
+    proven_no_throw: BTreeSet<JsName>,
 }
 
 struct WitnessVtableScope {
@@ -1021,6 +1022,7 @@ impl<'a> InvokeCheckCx<'a> {
             has_unwinding_panic: None,
             vtable_scope: None,
             indirect_scope: None,
+            proven_no_throw: BTreeSet::new(),
         }
     }
 
@@ -1203,7 +1205,9 @@ fn verify_protected_block_cannot_throw(
     for op in block.all_ops() {
         check_op_no_throw(pre_func, op, interns, cx, &mut visited_callees, &mut queue)?;
     }
-    drain_callee_queue(cx, &mut visited_callees, &mut queue)
+    drain_callee_queue(cx, &mut visited_callees, &mut queue)?;
+    cx.proven_no_throw.extend(visited_callees);
+    Ok(())
 }
 
 fn drain_callee_queue(
@@ -1212,7 +1216,9 @@ fn drain_callee_queue(
     queue: &mut VecDeque<JsName>,
 ) -> Result<(), String> {
     while let Some(callee_name) = queue.pop_front() {
-        if witness_is_aborting_panic_impl(cx.table, cx.pre_funcs, callee_name.as_str()) {
+        if cx.proven_no_throw.contains(&callee_name)
+            || witness_is_aborting_panic_impl(cx.table, cx.pre_funcs, callee_name.as_str())
+        {
             continue;
         }
         if let Some(Ok(callee_func)) = cx.pre_funcs.get(&callee_name) {
@@ -1251,16 +1257,15 @@ fn drain_callee_queue(
                                 queue,
                             )?;
                         }
-                        if op_no_throw_isolated(
+                        match op_no_throw_isolated(
                             callee_func,
                             op,
                             callee_interns,
                             cx,
                             visited_callees,
-                        )
-                        .is_err()
-                        {
-                            work.push(unwind.0);
+                        ) {
+                            Ok(sub_visited) => *visited_callees = sub_visited,
+                            Err(_) => work.push(unwind.0),
                         }
                     }
                     other => {
@@ -1318,11 +1323,12 @@ fn op_no_throw_isolated(
     interns: &Interns,
     cx: &mut InvokeCheckCx<'_>,
     outer_visited: &BTreeSet<JsName>,
-) -> Result<(), String> {
+) -> Result<BTreeSet<JsName>, String> {
     let mut sub_visited = outer_visited.clone();
     let mut sub_queue = VecDeque::new();
     check_op_no_throw(func, op, interns, cx, &mut sub_visited, &mut sub_queue)?;
-    drain_callee_queue(cx, &mut sub_visited, &mut sub_queue)
+    drain_callee_queue(cx, &mut sub_visited, &mut sub_queue)?;
+    Ok(sub_visited)
 }
 
 fn enqueue_callee(name: JsName, visited: &mut BTreeSet<JsName>, queue: &mut VecDeque<JsName>) {

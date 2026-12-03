@@ -5,61 +5,138 @@
   "miresBaseCommit": "048cc48ae3293ef148ca73c7fb683b1aaa770e15",
   "summary": {
     "totalBugs": 10,
-    "criticalRuntimeMiscompilations": 2,
-    "highRuntimeOrCodegenBugs": 3,
-    "mediumOrLowCompilerBugs": 5,
-    "stdlibSurfaceGaps": 3,
+    "openBugs": 1,
+    "resolvedBugs": 9,
+    "criticalRuntimeMiscompilations": 0,
+    "highRuntimeOrCodegenBugs": 0,
+    "mediumOrLowCompilerBugs": 1,
+    "stdlibSurfaceGaps": 2,
     "harnessOrAllocatorSkips": 3
   },
   "bugs": [
+    {
+      "id": "BUG-UPSTREAM-008",
+      "title": "Release NativeString optimization reports String::capacity() == len() instead of RawVec growth capacity",
+      "severity": "low",
+      "failureMode": "differential-mismatch",
+      "profilesAffected": [
+        "release-size",
+        "release-speed"
+      ],
+      "profilesPassing": [
+        "dev"
+      ],
+      "reproTests": [
+        "src/tools/miri/tests/pass/heap.rs"
+      ],
+      "errorMessage": "thread 'main' panicked: assertion `left == right` failed (assert_eq!(s.capacity(), 8))",
+      "rootCause": "In `release-speed` and `release-size`, Mires lowers local `String` to a JS string `a = \"\"` plus scalar capacity `b = 0`. `s.push_str(\"foobar\")` appends via `a += \"foobar\"` without updating `b` to RawVec's power-of-two capacity (8), so `s.capacity()` evaluates `(b > a.length ? b : a.length) === 6` instead of `8` (and `9` instead of `16`). Passes in `dev` and native `--release`."
+    }
+  ],
+  "stdlibSurfaceGaps": [
+    {
+      "api": "std::sync::mpsc",
+      "tests": [
+        "tests/ui/functions-closures/closure-bounds-can-capture-chan.rs",
+        "src/tools/miri/tests/pass/mpsc.rs",
+        "src/tools/miri/tests/pass/sendable-class.rs"
+      ],
+      "errorMessage": "error[E0432]: unresolved import `std::sync::mpsc`"
+    },
+    {
+      "api": "std::io::IsTerminal",
+      "tests": [
+        "src/tools/miri/tests/pass/shims/io.rs"
+      ],
+      "errorMessage": "error[E0432]: unresolved import `std::io::IsTerminal`"
+    }
+  ],
+  "harnessOrAllocatorSkips": [
+    {
+      "path": "src/tools/miri/tests/pass/address-reuse.rs",
+      "reason": "Asserts native OS malloc address reuse (`addrs.len() > 1 && addrs.len() < 100`); Mires JS heap assigns monotonic synthetic addresses."
+    },
+    {
+      "path": "src/tools/miri/tests/pass/tls/tls_macro_drop_single_thread.rs",
+      "reason": "Native multi-threaded libtest runs thread_local! Drop on worker thread exit outside stdout capture, corrupting native test-line parsing."
+    },
+    {
+      "path": "src/tools/miri/tests/pass/reentrant-println.rs",
+      "reason": "Reentrant println! inside Display::fmt bypasses native libtest stdout capture and interleaves with parallel native test output lines."
+    }
+  ],
+  "resolvedBugs": [
     {
       "id": "BUG-UPSTREAM-001",
       "title": "Release-mode Box<Newtype(Box<T>)> drop glue double-dereferences inner Box pointer",
       "severity": "critical",
       "failureMode": "runtime-crash",
-      "profilesAffected": ["release-size", "release-speed"],
-      "profilesPassing": ["dev"],
+      "profilesAffected": [
+        "release-size",
+        "release-speed"
+      ],
+      "profilesPassing": [
+        "dev"
+      ],
       "reproTests": [
         "tests/ui/traits/trait-upcasting/issue-11515-upcast-fn_mut-fn.rs",
         "tests/ui/closures/2229_closure_analysis/run_pass/box.rs"
       ],
       "errorMessage": "thread 'main' panicked: panicked (JS TypeError: Cannot read properties of undefined inside inner Box drop glue)",
       "rootCause": "In release-speed and release-size, drop_in_place for Box<Newtype> wrapping an inner Box<T> (e.g. `struct Test { func: Box<dyn FnMut()> }` or `struct EvenMoreBoxedData(Box<BoxedData>)`) emits `const b = a.$b[a.$o]; inner_drop(b.$b[b.$o]);`, passing the unwrapped Box value (`{$p, $m}` or `{$b, $o}`) instead of the place pointer `b` (`{$b, $o}`) to `drop_in_place::<Box<Inner>>`. The inner Box drop glue then executes `a.$b[a.$o]` on the already-unwrapped value and throws a JS TypeError caught as a panic. Both tests pass 100% in `dev` and native `cargo test --release`.",
-      "reproSnippet": "struct Test { func: Box<dyn FnMut() + 'static> }\nfn main() {\n    let closure: Box<dyn Fn() + 'static> = Box::new(|| ());\n    let mut test = Box::new(Test { func: closure });\n    (test.func)();\n}"
+      "reproSnippet": "struct Test { func: Box<dyn FnMut() + 'static> }\nfn main() {\n    let closure: Box<dyn Fn() + 'static> = Box::new(|| ());\n    let mut test = Box::new(Test { func: closure });\n    (test.func)();\n}",
+      "status": "fixed",
+      "fixSummary": "Fixed jsc-link/src/lower/semantic_ops/drop.rs::box_drop to pass $nativeBox directly when !table.is_indirect(pointee_ty) (e.g. erased newtypes / niche-unboxed Box<Option<T>>) instead of double-dereferencing $nativeBox.$b[$nativeBox.$o], handle RawPointer arguments, and decline NativeBox drop on droppy arrays."
     },
     {
       "id": "BUG-UPSTREAM-002",
       "title": "core::mem::size_of_val miscomputes size of custom DST structs with trailing padding before unsized tail",
       "severity": "critical",
       "failureMode": "differential-mismatch",
-      "profilesAffected": ["dev", "release-size", "release-speed"],
+      "profilesAffected": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "profilesPassing": [],
       "reproTests": [
         "src/tools/miri/tests/pass/issues/issue-35815.rs"
       ],
       "errorMessage": "thread 'main' panicked: assertion `left == right` failed (mem::size_of_val(foo) == 16 vs mem::size_of_val(foo_unsized) == 24)",
       "rootCause": "For `struct Foo<T: ?Sized> { a: i64, b: bool, c: T }`, sized `Foo<i32>` has size 16 (a@0..8, b@8..9, c@12..16). However, Mires's `size_of_val` lowering for `&Foo<dyn Send>` emits `Math.ceil((Math.ceil(16 / $t1) * $t1 + $t0[1]) / $t2) * $t2`, using the padded prefix size `16` instead of the unpadded tail field offset `9`, yielding 24 instead of 16.",
-      "reproSnippet": "struct Foo<T: ?Sized> { a: i64, b: bool, c: T }\nfn main() {\n    let foo: &Foo<i32> = &Foo { a: 1, b: false, c: 2i32 };\n    let foo_unsized: &Foo<dyn Send> = foo;\n    assert_eq!(std::mem::size_of_val(foo), std::mem::size_of_val(foo_unsized));\n}"
+      "reproSnippet": "struct Foo<T: ?Sized> { a: i64, b: bool, c: T }\nfn main() {\n    let foo: &Foo<i32> = &Foo { a: 1, b: false, c: 2i32 };\n    let foo_unsized: &Foo<dyn Send> = foo;\n    assert_eq!(std::mem::size_of_val(foo), std::mem::size_of_val(foo_unsized));\n}",
+      "status": "fixed",
+      "fixSummary": "Fixed backend/src/jir/types.rs::layout_facts to record the unpadded tail field offset in LayoutFacts::unsized_prefix and generalized jsc-link/src/lower/js/intrinsics.rs::size_of_tail to peel nested unsized-tail structs bottom-up."
     },
     {
       "id": "BUG-UPSTREAM-003",
       "title": "Single-field DST struct wrapping ZST slice element crashes in __rt.tail_slice(undefined, ...)",
       "severity": "high",
       "failureMode": "runtime-crash",
-      "profilesAffected": ["dev", "release-size", "release-speed"],
+      "profilesAffected": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "profilesPassing": [],
       "reproTests": [
         "src/tools/miri/tests/pass/dst-struct-sole.rs"
       ],
       "errorMessage": "thread 'main' panicked: panicked (JS TypeError reading field 'ptr' of undefined in __rt.tail_slice)",
-      "rootCause": "For `struct Fat<T: ?Sized> { ptr: T }` and ZST `struct Bar;`, sized `Fat<[Bar; 3]>` is a ZST lowered as JS `undefined`. Unsize coercion `&Fat<[Bar; 3]> -> &Fat<[Bar]>` produces `{ $p: undefined, $m: 3 }`, and projecting `&x.ptr` invokes `__rt.tail_slice(x.$p, \"ptr\", x.$m)` which dereferences `undefined[\"ptr\"]` and throws a JS TypeError."
+      "rootCause": "For `struct Fat<T: ?Sized> { ptr: T }` and ZST `struct Bar;`, sized `Fat<[Bar; 3]>` is a ZST lowered as JS `undefined`. Unsize coercion `&Fat<[Bar; 3]> -> &Fat<[Bar]>` produces `{ $p: undefined, $m: 3 }`, and projecting `&x.ptr` invokes `__rt.tail_slice(x.$p, \"ptr\", x.$m)` which dereferences `undefined[\"ptr\"]` and throws a JS TypeError.",
+      "status": "fixed",
+      "fixSummary": "Handled ZST slice elements directly in jsc-link/src/lower/js/place.rs::tail_place without dereferencing undefined[key], and guarded tail_ref/tail_raw/tail_slice/tail_slice_raw in runtime/shim.js and jsc-link/src/runtime_emit.rs against null/non-object records."
     },
     {
       "id": "BUG-UPSTREAM-004",
       "title": "Nested custom DST structs rejected by rustc_codegen_js and JIR place lowering",
       "severity": "high",
       "failureMode": "compile-refusal",
-      "profilesAffected": ["dev", "release-size", "release-speed"],
+      "profilesAffected": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "profilesPassing": [],
       "reproTests": [
         "tests/ui/coercion/coerce-expect-unsized.rs",
@@ -68,27 +145,39 @@
         "src/tools/miri/tests/pass/issues/issue-36278-prefix-nesting.rs"
       ],
       "errorMessage": "a struct with a <hash> tail is not supported by rustc_codegen_js; only a slice, `str`, or `dyn` tail is supported / the size of a struct whose tail is not a slice, `str`, or `dyn` is not known to rustc_codegen_js / JIR lowering declined: place: the unsized tail of a struct projected out of a place that is not behind a { ptr, meta } pointer",
-      "rootCause": "Idiomatic safe Rust nested custom DSTs such as `Rc<RefCell<[isize]>>`, `Rc<RefCell<dyn FnMut(...)>>`, `Box<P<P<[u8]>>>`, `&Foo<Foo<dyn Bar>>`, `&HasDrop<Baz<[i32]>>`, and `&Fat<Fat<[isize]>>` have a struct tail that itself has a slice/dyn tail. Both the backend layout/size helper and JIR place lowering only handle a single layer of struct-wrapping-slice/str/dyn."
+      "rootCause": "Idiomatic safe Rust nested custom DSTs such as `Rc<RefCell<[isize]>>`, `Rc<RefCell<dyn FnMut(...)>>`, `Box<P<P<[u8]>>>`, `&Foo<Foo<dyn Bar>>`, `&HasDrop<Baz<[i32]>>`, and `&Fat<Fat<[isize]>>` have a struct tail that itself has a slice/dyn tail. Both the backend layout/size helper and JIR place lowering only handle a single layer of struct-wrapping-slice/str/dyn.",
+      "status": "fixed",
+      "fixSummary": "Generalized unsized-tail peeling across place.rs::tail_place, ptr.rs::reshape_to_tail, intrinsics.rs::size_of_tail, and preserved prev_identity across transparent fields; extended enum_repr.rs::select_newtype_erasures to lockstep newtype erasure transitively across pointer/smart-pointer/unsized-tail coercions."
     },
     {
       "id": "BUG-UPSTREAM-005",
       "title": "Safe raw slice pointer cast `*const [u8] as *const [u16]` rejected by codegen",
       "severity": "medium",
       "failureMode": "compile-refusal",
-      "profilesAffected": ["dev", "release-size", "release-speed"],
+      "profilesAffected": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "profilesPassing": [],
       "reproTests": [
         "tests/ui/mir/mir_misc_casts.rs"
       ],
       "errorMessage": "rustc_codegen_js cannot cast a pointer to `[u8]` into a pointer to `[u16]`",
-      "rootCause": "Pointer-to-pointer cast between fat slice raw pointers with differing element types (`*const [u8] as *const [u16]`) is valid safe Rust when not dereferenced, but rustc_codegen_js rejects the cast at codegen time."
+      "rootCause": "Pointer-to-pointer cast between fat slice raw pointers with differing element types (`*const [u8] as *const [u16]`) is valid safe Rust when not dereferenced, but rustc_codegen_js rejects the cast at codegen time.",
+      "status": "fixed",
+      "fixSummary": "Supported different-size slice fat raw pointer casts in ptr.rs::cast_pointer_sized, passed JS function pointers through scale/scale_scalar/unscale/unscale_scalar in runtime/shim.js, shared $fs backing byte buffers for UTF-8 byte constants under fat_str, and closed shared_clones transitively in analysis/str_provenance.rs."
     },
     {
       "id": "BUG-UPSTREAM-006",
       "title": "jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint",
       "severity": "high",
       "failureMode": "differential-mismatch",
-      "profilesAffected": ["dev", "release-size", "release-speed"],
+      "profilesAffected": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "profilesPassing": [],
       "reproTests": [
         "tests/ui/const-generics/min_const_generics/macro.rs",
@@ -108,98 +197,66 @@
         "tests/ui/traits/typeclasses-eq-example.rs"
       ],
       "errorMessage": "differential check FAILED: <crate>::<test>: native=ok vs mires=MISSING",
-      "rootCause": "In `jsc-link/src/plan_api.rs:221-268`, `discover_test_main_symbol` returns the first function item matching `<crate>$main$h<16hex>`. When compiling a crate containing both a top-level `fn main()` and `#[test]` functions (including normal binary crates `src/main.rs` with `#[cfg(test)]` tests or standalone `[[test]]` files defining `fn main()`), rustc emits both the user's `fn main()` and the synthesized `--test` harness `main` with that prefix. `jsc-link` selects the user's `fn main()`, executing it instead of the test runner and skipping all `#[test]` functions."
+      "rootCause": "In `jsc-link/src/plan_api.rs:221-268`, `discover_test_main_symbol` returns the first function item matching `<crate>$main$h<16hex>`. When compiling a crate containing both a top-level `fn main()` and `#[test]` functions (including normal binary crates `src/main.rs` with `#[cfg(test)]` tests or standalone `[[test]]` files defining `fn main()`), rustc emits both the user's `fn main()` and the synthesized `--test` harness `main` with that prefix. `jsc-link` selects the user's `fn main()`, executing it instead of the test runner and skipping all `#[test]` functions.",
+      "status": "fixed",
+      "fixSummary": "Updated jsc-link/src/plan_api.rs::discover_test_main_symbol to prefer the rustc --test harness entrypoint referencing __mires_test_main_static / test_main_static over user fn main(), and memoized opt/witness/invoke_check.rs::drain_callee_queue to prevent O(2^n) exponential blowup on deeply nested drop graphs."
     },
     {
       "id": "BUG-UPSTREAM-007",
       "title": "mires-test uncaptured print! without trailing newline breaks cargo-mires --diff test-line parser",
       "severity": "medium",
       "failureMode": "differential-mismatch",
-      "profilesAffected": ["dev", "release-size", "release-speed"],
+      "profilesAffected": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "profilesPassing": [],
       "reproTests": [
         "tests/ui/consts/issue-46553.rs"
       ],
       "errorMessage": "differential check FAILED: consts_issue_46553::run: native=ok vs mires=MISSING",
-      "rootCause": "Unlike native libtest (which captures stdout during tests), `mires-test` writes test stdout directly without ensuring a newline before `test <name> ... ok`. When a test calls `print!(...)` without a trailing `\\n`, output becomes `413test consts_issue_46553::run ... ok`, which fails line-anchored outcome parsing in `cargo-mires`."
-    },
-    {
-      "id": "BUG-UPSTREAM-008",
-      "title": "Release NativeString optimization reports String::capacity() == len() instead of RawVec growth capacity",
-      "severity": "low",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": ["release-size", "release-speed"],
-      "profilesPassing": ["dev"],
-      "reproTests": [
-        "src/tools/miri/tests/pass/heap.rs"
-      ],
-      "errorMessage": "thread 'main' panicked: assertion `left == right` failed (assert_eq!(s.capacity(), 8))",
-      "rootCause": "In `release-speed` and `release-size`, Mires lowers local `String` to a JS string `a = \"\"` plus scalar capacity `b = 0`. `s.push_str(\"foobar\")` appends via `a += \"foobar\"` without updating `b` to RawVec's power-of-two capacity (8), so `s.capacity()` evaluates `(b > a.length ? b : a.length) === 6` instead of `8` (and `9` instead of `16`). Passes in `dev` and native `--release`."
+      "rootCause": "Unlike native libtest (which captures stdout during tests), `mires-test` writes test stdout directly without ensuring a newline before `test <name> ... ok`. When a test calls `print!(...)` without a trailing `\\n`, output becomes `413test consts_issue_46553::run ... ok`, which fails line-anchored outcome parsing in `cargo-mires`.",
+      "status": "fixed",
+      "fixSummary": "Flushed mires-std stdout/stderr buffers via flush_all() in mires-test/src/lib.rs immediately after each test so uncaptured print! without trailing newline never merges into the next test outcome line."
     },
     {
       "id": "BUG-UPSTREAM-009",
       "title": "Promoted constant &'static references materialize distinct __rt.box allocations instead of sharing static identity",
       "severity": "low",
       "failureMode": "differential-mismatch",
-      "profilesAffected": ["dev", "release-size", "release-speed"],
+      "profilesAffected": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "profilesPassing": [],
       "reproTests": [
         "tests/ui/consts/const-region-ptrs-noncopy.rs"
       ],
       "errorMessage": "thread 'main' panicked: assertion `left == right` failed (assert_eq!(x as *const Big, y.b as *const Big))",
-      "rootCause": "In `const x: &'static Big = &(...); const y: &'static Pair = &Pair { a: 15, b: x };`, Mires materializes two fresh inline `__rt.box([13n, ...])` calls for `x` and `y.b` instead of referencing a shared hoisted constant allocation, so `__rt.ptr_eq(x, y.b)` returns false."
+      "rootCause": "In `const x: &'static Big = &(...); const y: &'static Pair = &Pair { a: 15, b: x };`, Mires materializes two fresh inline `__rt.box([13n, ...])` calls for `x` and `y.b` instead of referencing a shared hoisted constant allocation, so `__rt.ptr_eq(x, y.b)` returns false.",
+      "status": "fixed",
+      "fixSummary": "Allowed hoisting non-empty pure immutable constant arrays/objects (including BigInt elements) in jsc-link/src/lower/js/constant.rs, guarded by ES2018-load-safe typeof BigInt === \"function\" checks in driver.rs."
     },
     {
       "id": "BUG-UPSTREAM-010",
       "title": "ZST #[repr(align(4))] constant reference passes alignment 1 to __rt.addr and allocates heap object",
       "severity": "medium",
       "failureMode": "differential-mismatch",
-      "profilesAffected": ["dev", "release-size", "release-speed"],
+      "profilesAffected": [
+        "dev",
+        "release-size",
+        "release-speed"
+      ],
       "profilesPassing": [],
       "reproTests": [
         "tests/ui/consts/zst_no_llvm_alloc.rs"
       ],
       "errorMessage": "thread 'main' panicked: assertion `left == right` failed (assert_eq!(&Foo as *const Foo as usize, 4))",
-      "rootCause": "For `#[repr(align(4))] struct Foo;`, Mires lowers `let x: &'static Foo = &Foo;` as `x$1 = {}; __rt.addr(x$1, 1) >>> 0`, passing alignment `1` instead of `4` and allocating an object rather than using an aligned dangling ZST address (note: part of this test also checks LLVM-specific non-guaranteed ZST dangling addresses `1`/`4`, but passing align `1` for `#[repr(align(4))]` is a real alignment bug)."
-    }
-  ],
-  "stdlibSurfaceGaps": [
-    {
-      "api": "std::sync::mpsc",
-      "tests": [
-        "tests/ui/functions-closures/closure-bounds-can-capture-chan.rs",
-        "src/tools/miri/tests/pass/mpsc.rs",
-        "src/tools/miri/tests/pass/sendable-class.rs"
-      ],
-      "errorMessage": "error[E0432]: unresolved import `std::sync::mpsc`"
-    },
-    {
-      "api": "std::io::IsTerminal",
-      "tests": [
-        "src/tools/miri/tests/pass/shims/io.rs"
-      ],
-      "errorMessage": "error[E0432]: unresolved import `std::io::IsTerminal`"
-    },
-    {
-      "api": "std::panic::{set_hook, take_hook}",
-      "tests": [
-        "src/tools/miri/tests/pass/panic/std-panic-locations.rs"
-      ],
-      "errorMessage": "error[E0425]: cannot find function `set_hook` / `take_hook` in module `std::panic`"
-    }
-  ],
-  "harnessOrAllocatorSkips": [
-    {
-      "path": "src/tools/miri/tests/pass/address-reuse.rs",
-      "reason": "Asserts native OS malloc address reuse (`addrs.len() > 1 && addrs.len() < 100`); Mires JS heap assigns monotonic synthetic addresses."
-    },
-    {
-      "path": "src/tools/miri/tests/pass/tls/tls_macro_drop_single_thread.rs",
-      "reason": "Native multi-threaded libtest runs thread_local! Drop on worker thread exit outside stdout capture, corrupting native test-line parsing."
-    },
-    {
-      "path": "src/tools/miri/tests/pass/reentrant-println.rs",
-      "reason": "Reentrant println! inside Display::fmt bypasses native libtest stdout capture and interleaves with parallel native test output lines."
+      "rootCause": "For `#[repr(align(4))] struct Foo;`, Mires lowers `let x: &'static Foo = &Foo;` as `x$1 = {}; __rt.addr(x$1, 1) >>> 0`, passing alignment `1` instead of `4` and allocating an object rather than using an aligned dangling ZST address (note: part of this test also checks LLVM-specific non-guaranteed ZST dangling addresses `1`/`4`, but passing align `1` for `#[repr(align(4))]` is a real alignment bug).",
+      "status": "fixed",
+      "fixSummary": "Passed actual ZST type alignment in ptr.rs::ptr_addr, encoded 0-byte GlobalAlloc::Memory pointers and empty slices with (allocation.align.max(pointee_align) + offset) wrapping arithmetic in backend/src/jir/encode/constant.rs, and routed &[T; 0] -> &[T] through unwindow_slice/slice_from_parts."
     }
   ]
 }

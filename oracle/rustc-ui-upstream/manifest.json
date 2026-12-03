@@ -3,43 +3,43 @@
   "rustcCommit": "dc3f85158a955a87a6e4363af1fbe9cf2d063cce",
   "rustcToolchain": "nightly-2026-07-27",
   "upstreamRepo": "https://github.com/rust-lang/rust.git",
-  "fastTierCount": 102,
-  "fullTierCount": 1041,
+  "fastTierCount": 114,
+  "fullTierCount": 1069,
   "categoryCounts": {
     "array-slice-vec": 46,
     "associated-consts": 20,
     "associated-types": 64,
     "async-await": 12,
-    "closures": 61,
-    "coercion": 21,
-    "const-generics": 37,
-    "consts": 131,
+    "closures": 62,
+    "coercion": 22,
+    "const-generics": 38,
+    "consts": 135,
     "destructuring-assignment": 7,
     "drop": 37,
     "dropck": 10,
     "enum": 17,
-    "enum-discriminant": 10,
+    "enum-discriminant": 11,
     "for-loop-while": 46,
     "functions-closures": 27,
     "generic-associated-types": 7,
-    "generics": 32,
+    "generics": 33,
     "impl-trait": 18,
-    "iterators": 6,
+    "iterators": 7,
     "let-else": 7,
     "lifetimes": 9,
     "loops": 3,
     "match": 29,
-    "mir": 31,
-    "miri-pass": 74,
+    "mir": 32,
+    "miri-pass": 80,
     "nll": 17,
     "or-patterns": 16,
     "panics": 2,
-    "pattern": 32,
-    "recursion": 5,
+    "pattern": 34,
+    "recursion": 6,
     "repr": 2,
     "structs": 24,
-    "structs-enums": 40,
-    "traits": 134,
+    "structs-enums": 42,
+    "traits": 140,
     "try-trait": 1,
     "tuple": 6
   },
@@ -171,6 +171,15 @@
       "tier": "full"
     },
     {
+      "id": "miri_pass_dst_field_align",
+      "path": "src/tools/miri/tests/pass/dst-field-align.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "d06afc01c4945b4e709b5fa2c40c01ba5eb4d56a2b80fa9536e7093bdbebf2dc",
+      "tier": "fast"
+    },
+    {
       "id": "miri_pass_dst_irrefutable_bind",
       "path": "src/tools/miri/tests/pass/dst-irrefutable-bind.rs",
       "category": "miri-pass",
@@ -178,6 +187,24 @@
       "edition": "2021",
       "sha256": "05edabe361c1f85441e433bebe8dcaea713af7da7ab798aeece75db79e43605c",
       "tier": "full"
+    },
+    {
+      "id": "miri_pass_dst_struct_sole",
+      "path": "src/tools/miri/tests/pass/dst-struct-sole.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "f8a287d191c4765f1ec86ab003b091e2252a4a2cf79896f4cc0268c04a6caf6d",
+      "tier": "fast"
+    },
+    {
+      "id": "miri_pass_dst_struct",
+      "path": "src/tools/miri/tests/pass/dst-struct.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "602b305e7bdd1d8de754d1aabf56ae63b3f11222781436df34d50d717f075645",
+      "tier": "fast"
     },
     {
       "id": "miri_pass_empty_main",
@@ -351,6 +378,24 @@
       "tier": "full"
     },
     {
+      "id": "miri_pass_issues_issue_35815",
+      "path": "src/tools/miri/tests/pass/issues/issue-35815.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "0fb6a568569cf9fe3d8fa71100994eda92df1e89db2df96797f7016db26614cd",
+      "tier": "fast"
+    },
+    {
+      "id": "miri_pass_issues_issue_36278_prefix_nesting",
+      "path": "src/tools/miri/tests/pass/issues/issue-36278-prefix-nesting.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "eb324309a1f1e7a900d2d530c24553017550ed19f6b8cb20a48376be0bfc1a2e",
+      "tier": "fast"
+    },
+    {
       "id": "miri_pass_issues_issue_3794",
       "path": "src/tools/miri/tests/pass/issues/issue-3794.rs",
       "category": "miri-pass",
@@ -520,6 +565,16 @@
       "source": "miri-pass",
       "edition": "2021",
       "sha256": "1a73c984f89ee97195a1c5dfe47ba45950efe43b138e816eb10fc6b1420648a9",
+      "tier": "full"
+    },
+    {
+      "id": "miri_pass_panic_std_panic_locations",
+      "path": "src/tools/miri/tests/pass/panic/std-panic-locations.rs",
+      "category": "miri-pass",
+      "source": "miri-pass",
+      "edition": "2021",
+      "sha256": "565dd46beb44dd5e93a65aea2da72223ad5968db82cc7c993b3fa009a643a3cc",
+      "solo": true,
       "tier": "full"
     },
     {
@@ -2062,6 +2117,15 @@
       "tier": "full"
     },
     {
+      "id": "closures_2229_closure_analysis_run_pass_box",
+      "path": "tests/ui/closures/2229_closure_analysis/run_pass/box.rs",
+      "category": "closures",
+      "source": "rustc-ui",
+      "edition": "2021",
+      "sha256": "5fad69da33c26f58136c233fa98818cc6ee339f72fc77cf818a661906840d60a",
+      "tier": "fast"
+    },
+    {
       "id": "closures_2229_closure_analysis_run_pass_by_value",
       "path": "tests/ui/closures/2229_closure_analysis/run_pass/by_value.rs",
       "category": "closures",
@@ -2575,6 +2639,15 @@
       "tier": "full"
     },
     {
+      "id": "coercion_coerce_expect_unsized",
+      "path": "tests/ui/coercion/coerce-expect-unsized.rs",
+      "category": "coercion",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "f682638ad3ad62364012e9da7ba536218696dde6681acebdff895494fb461c13",
+      "tier": "fast"
+    },
+    {
       "id": "coercion_coerce_many_with_ty_var",
       "path": "tests/ui/coercion/coerce-many-with-ty-var.rs",
       "category": "coercion",
@@ -2968,6 +3041,16 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "7659891e86402b106b3f87ddc2493687990e0f24c6de8711beb77bc5070852da",
+      "tier": "full"
+    },
+    {
+      "id": "const_generics_min_const_generics_macro",
+      "path": "tests/ui/const-generics/min_const_generics/macro.rs",
+      "category": "const-generics",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "f6afbb242d7a019807e5a4522f09dbb3d15a77f7a645846f7e5335ec49a8eba3",
+      "solo": true,
       "tier": "full"
     },
     {
@@ -3727,6 +3810,16 @@
       "tier": "full"
     },
     {
+      "id": "consts_const_pattern_variant",
+      "path": "tests/ui/consts/const-pattern-variant.rs",
+      "category": "consts",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "12f324ae4994233de89c3f559656874e7e63ad095ab28b0b1eb5b1c870b64790",
+      "solo": true,
+      "tier": "full"
+    },
+    {
       "id": "consts_const_rec_and_tup",
       "path": "tests/ui/consts/const-rec-and-tup.rs",
       "category": "consts",
@@ -3734,6 +3827,15 @@
       "edition": "2015",
       "sha256": "e0bc15c1fe820c52c026ceb27e66d1b56d44c6ec2b0e2ed18103ae1a877a974f",
       "tier": "full"
+    },
+    {
+      "id": "consts_const_region_ptrs_noncopy",
+      "path": "tests/ui/consts/const-region-ptrs-noncopy.rs",
+      "category": "consts",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "438e4a7edb52ea673d9ef24dcae0cf128945ba341181e5dff161468391870ff9",
+      "tier": "fast"
     },
     {
       "id": "consts_const_region_ptrs",
@@ -4033,6 +4135,15 @@
       "tier": "full"
     },
     {
+      "id": "consts_issue_46553",
+      "path": "tests/ui/consts/issue-46553.rs",
+      "category": "consts",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "7497306fea240742a3104c08c30296c83fe69e5301812dda205b9c69baaa3532",
+      "tier": "fast"
+    },
+    {
       "id": "consts_issue_54582",
       "path": "tests/ui/consts/issue-54582.rs",
       "category": "consts",
@@ -4238,6 +4349,15 @@
       "edition": "2015",
       "sha256": "e11672c1f54b4579b3a72f08217dcfdc6086860e749e5530977a0872c53a6bfe",
       "tier": "full"
+    },
+    {
+      "id": "consts_zst_no_llvm_alloc",
+      "path": "tests/ui/consts/zst_no_llvm_alloc.rs",
+      "category": "consts",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "a9be91046ce5bedd5a7668887bfa86fa6212be1da4f9034edaf1e09c56ce0664",
+      "tier": "fast"
     },
     {
       "id": "destructuring_assignment_drop_order",
@@ -4750,6 +4870,16 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "b70361ae828016f93c7b0b3b6ca44682c157fab1e8bb136c38ae9bb080635448",
+      "tier": "full"
+    },
+    {
+      "id": "enum_discriminant_get_discr",
+      "path": "tests/ui/enum-discriminant/get_discr.rs",
+      "category": "enum-discriminant",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "957ab71530942fa591f88ed2ccf074cb975944d79c525ea538310dcdcdc3743f",
+      "solo": true,
       "tier": "full"
     },
     {
@@ -5950,6 +6080,16 @@
       "tier": "full"
     },
     {
+      "id": "generics_issue_32498",
+      "path": "tests/ui/generics/issue-32498.rs",
+      "category": "generics",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "b94f4a28b036c8f536e3eca69c37568b1ac04fd19fc1f0e74745f544f390a660",
+      "solo": true,
+      "tier": "full"
+    },
+    {
       "id": "generics_issue_333",
       "path": "tests/ui/generics/issue-333.rs",
       "category": "generics",
@@ -6173,6 +6313,16 @@
       "edition": "2015",
       "sha256": "8c04ce9723289d3e94059d321e1bb61e2a85b00e12361a87a59495a16e843891",
       "tier": "fast"
+    },
+    {
+      "id": "iterators_iter_map_fold_type_length",
+      "path": "tests/ui/iterators/iter-map-fold-type-length.rs",
+      "category": "iterators",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "97973fc53fb0fea2818103b734ea46b0c957c58503ce09939d29b533cbb1f73c",
+      "solo": true,
+      "tier": "full"
     },
     {
       "id": "iterators_iter_range",
@@ -6823,6 +6973,15 @@
       "tier": "full"
     },
     {
+      "id": "mir_mir_misc_casts",
+      "path": "tests/ui/mir/mir_misc_casts.rs",
+      "category": "mir",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "6bfa713529baa1b5eb9de6e6821357de05bd2c9fcd11e8bad62da33860a9d3e2",
+      "tier": "fast"
+    },
+    {
       "id": "mir_mir_small_agg_arg",
       "path": "tests/ui/mir/mir_small_agg_arg.rs",
       "category": "mir",
@@ -7336,12 +7495,32 @@
       "tier": "full"
     },
     {
+      "id": "pattern_issue_22546",
+      "path": "tests/ui/pattern/issue-22546.rs",
+      "category": "pattern",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "a04eff306fab8947d6749a0c9efeaae41e42dc59818e0fc114eee5ab0cbbf117",
+      "solo": true,
+      "tier": "full"
+    },
+    {
       "id": "pattern_issue_27320",
       "path": "tests/ui/pattern/issue-27320.rs",
       "category": "pattern",
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "92ef853b5960a4e887507334bf6ee8cf72a716460fa828fbaf7223ada2a52698",
+      "tier": "full"
+    },
+    {
+      "id": "pattern_issue_6449",
+      "path": "tests/ui/pattern/issue-6449.rs",
+      "category": "pattern",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "25d89658394fadfc2cd67fb869b3118db21625c0afc9e589d781ca59eea4a38f",
+      "solo": true,
       "tier": "full"
     },
     {
@@ -7504,6 +7683,16 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "3c7786addf720d34acdb30f2faf97aefa06e830da3f6ff4ae09b47849efca9f4",
+      "tier": "full"
+    },
+    {
+      "id": "recursion_future_stream_buffer_unordered_40003",
+      "path": "tests/ui/recursion/future-stream-buffer-unordered-40003.rs",
+      "category": "recursion",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "4770d3e65509e464600939c5cd89655e3bb69f6af469b6bb7c194aed002425e8",
+      "solo": true,
       "tier": "full"
     },
     {
@@ -7900,6 +8089,26 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "bcadef72b17ad3f880b233381945683fd953f4ab08b12b2ff754d8ca33770ea3",
+      "tier": "full"
+    },
+    {
+      "id": "structs_enums_tag_exports",
+      "path": "tests/ui/structs-enums/tag-exports.rs",
+      "category": "structs-enums",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "4852a607f2012ea0aa49ca5b0246df256aa0e2dac49fe2fc9f3b43654586e12f",
+      "solo": true,
+      "tier": "full"
+    },
+    {
+      "id": "structs_enums_tag_variant_disr_val",
+      "path": "tests/ui/structs-enums/tag-variant-disr-val.rs",
+      "category": "structs-enums",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "02c18356b2f1a83bdd1097ebd8c2e790f8f38b35d0a61f030d2c7b6013db1716",
+      "solo": true,
       "tier": "full"
     },
     {
@@ -8533,6 +8742,16 @@
       "tier": "full"
     },
     {
+      "id": "traits_impl_2",
+      "path": "tests/ui/traits/impl-2.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "229bae09d07d61f9118f7ed1562fa18c9db28857e7dc75697de4d562279b0043",
+      "solo": true,
+      "tier": "full"
+    },
+    {
       "id": "traits_impl_implicit_trait",
       "path": "tests/ui/traits/impl-implicit-trait.rs",
       "category": "traits",
@@ -8965,6 +9184,16 @@
       "tier": "full"
     },
     {
+      "id": "traits_method_on_deeply_nested_struct_perf",
+      "path": "tests/ui/traits/method-on-deeply-nested-struct-perf.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "f1d56ba91110b7e3b2101cf7e1798c02613dce22c1acb1a781de898443d9d2ce",
+      "solo": true,
+      "tier": "full"
+    },
+    {
       "id": "traits_monad",
       "path": "tests/ui/traits/monad.rs",
       "category": "traits",
@@ -9163,6 +9392,16 @@
       "tier": "full"
     },
     {
+      "id": "traits_static_method_overwriting",
+      "path": "tests/ui/traits/static-method-overwriting.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "aead4993a20527cbce4dcc95856493a0531259729163cb156dd9c839ed734f9e",
+      "solo": true,
+      "tier": "full"
+    },
+    {
       "id": "traits_static_outlives_a_where_clause",
       "path": "tests/ui/traits/static-outlives-a-where-clause.rs",
       "category": "traits",
@@ -9280,6 +9519,15 @@
       "tier": "full"
     },
     {
+      "id": "traits_trait_upcasting_issue_11515_upcast_fn_mut_fn",
+      "path": "tests/ui/traits/trait-upcasting/issue-11515-upcast-fn_mut-fn.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "26635a91937ced5ef811fd3000fbf23dd7d0fa7be5b117cc48d7d1181d7facbb",
+      "tier": "fast"
+    },
+    {
       "id": "traits_trait_upcasting_struct",
       "path": "tests/ui/traits/trait-upcasting/struct.rs",
       "category": "traits",
@@ -9304,6 +9552,26 @@
       "source": "rustc-ui",
       "edition": "2015",
       "sha256": "2d0b3d46fa605fcea94e1f916aed5fe3b89304edf32080eef1ebb1df46b53c9d",
+      "tier": "full"
+    },
+    {
+      "id": "traits_typeclasses_eq_example_static",
+      "path": "tests/ui/traits/typeclasses-eq-example-static.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "b76cb15dbea079235c372c9f50837265b2c33a9cfaf69e97df3f29494add777c",
+      "solo": true,
+      "tier": "full"
+    },
+    {
+      "id": "traits_typeclasses_eq_example",
+      "path": "tests/ui/traits/typeclasses-eq-example.rs",
+      "category": "traits",
+      "source": "rustc-ui",
+      "edition": "2015",
+      "sha256": "b8dead1257e29fa1a7871d0bc5737b013f6db81b8b3ddcb20457915c33c0e0cb",
+      "solo": true,
       "tier": "full"
     },
     {
@@ -9420,39 +9688,6 @@
       "kind": "harness-or-allocator",
       "reason": "Asserts native OS malloc address reuse (`addrs.len() > 1 && addrs.len() < 100`); Mires JS heap assigns monotonic synthetic addresses."
     },
-    "src/tools/miri/tests/pass/dst-field-align.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-004",
-      "failureMode": "compile-refusal",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-004: Nested custom DST structs rejected by rustc_codegen_js and JIR place lowering"
-    },
-    "src/tools/miri/tests/pass/dst-struct-sole.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-003",
-      "failureMode": "runtime-crash",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-003: Single-field DST struct wrapping ZST slice element crashes in __rt.tail_slice(undefined, ...)"
-    },
-    "src/tools/miri/tests/pass/dst-struct.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-004",
-      "failureMode": "compile-refusal",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-004: Nested custom DST structs rejected by rustc_codegen_js and JIR place lowering"
-    },
     "src/tools/miri/tests/pass/heap.rs": {
       "kind": "mires-bug",
       "bugId": "BUG-UPSTREAM-008",
@@ -9463,37 +9698,10 @@
       ],
       "reason": "BUG-UPSTREAM-008: Release NativeString optimization reports String::capacity() == len() instead of RawVec growth capacity"
     },
-    "src/tools/miri/tests/pass/issues/issue-35815.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-002",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-002: core::mem::size_of_val miscomputes size of custom DST structs with trailing padding before unsized tail"
-    },
-    "src/tools/miri/tests/pass/issues/issue-36278-prefix-nesting.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-004",
-      "failureMode": "compile-refusal",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-004: Nested custom DST structs rejected by rustc_codegen_js and JIR place lowering"
-    },
     "src/tools/miri/tests/pass/mpsc.rs": {
       "kind": "stdlib-gap",
       "api": "std::sync::mpsc",
       "reason": "mires-std missing std::sync::mpsc (error[E0432]: unresolved import `std::sync::mpsc`)"
-    },
-    "src/tools/miri/tests/pass/panic/std-panic-locations.rs": {
-      "kind": "stdlib-gap",
-      "api": "std::panic::{set_hook, take_hook}",
-      "reason": "mires-std missing std::panic::{set_hook, take_hook} (error[E0425]: cannot find function `set_hook` / `take_hook` in module `std::panic`)"
     },
     "src/tools/miri/tests/pass/reentrant-println.rs": {
       "kind": "harness-or-allocator",
@@ -9513,382 +9721,13 @@
       "kind": "harness-or-allocator",
       "reason": "Native multi-threaded libtest runs thread_local! Drop on worker thread exit outside stdout capture, corrupting native test-line parsing."
     },
-    "tests/ui/closures/2229_closure_analysis/run_pass/box.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-001",
-      "failureMode": "runtime-crash",
-      "profilesAffected": [
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-001: Release-mode Box<Newtype(Box<T>)> drop glue double-dereferences inner Box pointer"
-    },
-    "tests/ui/coercion/coerce-expect-unsized.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-004",
-      "failureMode": "compile-refusal",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-004: Nested custom DST structs rejected by rustc_codegen_js and JIR place lowering"
-    },
-    "tests/ui/const-generics/min_const_generics/macro.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/consts/const-pattern-variant.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/consts/const-region-ptrs-noncopy.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-009",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-009: Promoted constant &'static references materialize distinct __rt.box allocations instead of sharing static identity"
-    },
-    "tests/ui/consts/issue-46553.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-007",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-007: mires-test uncaptured print! without trailing newline breaks cargo-mires --diff test-line parser"
-    },
-    "tests/ui/consts/zst_no_llvm_alloc.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-010",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-010: ZST #[repr(align(4))] constant reference passes alignment 1 to __rt.addr and allocates heap object"
-    },
-    "tests/ui/enum-discriminant/get_discr.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
     "tests/ui/functions-closures/closure-bounds-can-capture-chan.rs": {
       "kind": "stdlib-gap",
       "api": "std::sync::mpsc",
       "reason": "mires-std missing std::sync::mpsc (error[E0432]: unresolved import `std::sync::mpsc`)"
-    },
-    "tests/ui/generics/issue-32498.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/iterators/iter-map-fold-type-length.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/mir/mir_misc_casts.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-005",
-      "failureMode": "compile-refusal",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-005: Safe raw slice pointer cast `*const [u8] as *const [u16]` rejected by codegen"
-    },
-    "tests/ui/pattern/issue-22546.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/pattern/issue-6449.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/recursion/future-stream-buffer-unordered-40003.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/structs-enums/tag-exports.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/structs-enums/tag-variant-disr-val.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/traits/impl-2.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/traits/method-on-deeply-nested-struct-perf.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/traits/static-method-overwriting.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/traits/trait-upcasting/issue-11515-upcast-fn_mut-fn.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-001",
-      "failureMode": "runtime-crash",
-      "profilesAffected": [
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-001: Release-mode Box<Newtype(Box<T>)> drop glue double-dereferences inner Box pointer"
-    },
-    "tests/ui/traits/typeclasses-eq-example-static.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
-    },
-    "tests/ui/traits/typeclasses-eq-example.rs": {
-      "kind": "mires-bug",
-      "bugId": "BUG-UPSTREAM-006",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reason": "BUG-UPSTREAM-006: jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint"
     }
   },
   "discoveredBugs": [
-    {
-      "id": "BUG-UPSTREAM-001",
-      "title": "Release-mode Box<Newtype(Box<T>)> drop glue double-dereferences inner Box pointer",
-      "severity": "critical",
-      "failureMode": "runtime-crash",
-      "profilesAffected": [
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "tests/ui/traits/trait-upcasting/issue-11515-upcast-fn_mut-fn.rs",
-        "tests/ui/closures/2229_closure_analysis/run_pass/box.rs"
-      ],
-      "errorMessage": "thread 'main' panicked: panicked (JS TypeError: Cannot read properties of undefined inside inner Box drop glue)",
-      "rootCause": "In release-speed and release-size, drop_in_place for Box<Newtype> wrapping an inner Box<T> (e.g. `struct Test { func: Box<dyn FnMut()> }` or `struct EvenMoreBoxedData(Box<BoxedData>)`) emits `const b = a.$b[a.$o]; inner_drop(b.$b[b.$o]);`, passing the unwrapped Box value (`{$p, $m}` or `{$b, $o}`) instead of the place pointer `b` (`{$b, $o}`) to `drop_in_place::<Box<Inner>>`. The inner Box drop glue then executes `a.$b[a.$o]` on the already-unwrapped value and throws a JS TypeError caught as a panic. Both tests pass 100% in `dev` and native `cargo test --release`."
-    },
-    {
-      "id": "BUG-UPSTREAM-002",
-      "title": "core::mem::size_of_val miscomputes size of custom DST structs with trailing padding before unsized tail",
-      "severity": "critical",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "src/tools/miri/tests/pass/issues/issue-35815.rs"
-      ],
-      "errorMessage": "thread 'main' panicked: assertion `left == right` failed (mem::size_of_val(foo) == 16 vs mem::size_of_val(foo_unsized) == 24)",
-      "rootCause": "For `struct Foo<T: ?Sized> { a: i64, b: bool, c: T }`, sized `Foo<i32>` has size 16 (a@0..8, b@8..9, c@12..16). However, Mires's `size_of_val` lowering for `&Foo<dyn Send>` emits `Math.ceil((Math.ceil(16 / $t1) * $t1 + $t0[1]) / $t2) * $t2`, using the padded prefix size `16` instead of the unpadded tail field offset `9`, yielding 24 instead of 16."
-    },
-    {
-      "id": "BUG-UPSTREAM-003",
-      "title": "Single-field DST struct wrapping ZST slice element crashes in __rt.tail_slice(undefined, ...)",
-      "severity": "high",
-      "failureMode": "runtime-crash",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "src/tools/miri/tests/pass/dst-struct-sole.rs"
-      ],
-      "errorMessage": "thread 'main' panicked: panicked (JS TypeError reading field 'ptr' of undefined in __rt.tail_slice)",
-      "rootCause": "For `struct Fat<T: ?Sized> { ptr: T }` and ZST `struct Bar;`, sized `Fat<[Bar; 3]>` is a ZST lowered as JS `undefined`. Unsize coercion `&Fat<[Bar; 3]> -> &Fat<[Bar]>` produces `{ $p: undefined, $m: 3 }`, and projecting `&x.ptr` invokes `__rt.tail_slice(x.$p, \"ptr\", x.$m)` which dereferences `undefined[\"ptr\"]` and throws a JS TypeError."
-    },
-    {
-      "id": "BUG-UPSTREAM-004",
-      "title": "Nested custom DST structs rejected by rustc_codegen_js and JIR place lowering",
-      "severity": "high",
-      "failureMode": "compile-refusal",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "tests/ui/coercion/coerce-expect-unsized.rs",
-        "src/tools/miri/tests/pass/dst-field-align.rs",
-        "src/tools/miri/tests/pass/dst-struct.rs",
-        "src/tools/miri/tests/pass/issues/issue-36278-prefix-nesting.rs"
-      ],
-      "errorMessage": "a struct with a <hash> tail is not supported by rustc_codegen_js; only a slice, `str`, or `dyn` tail is supported / the size of a struct whose tail is not a slice, `str`, or `dyn` is not known to rustc_codegen_js / JIR lowering declined: place: the unsized tail of a struct projected out of a place that is not behind a { ptr, meta } pointer",
-      "rootCause": "Idiomatic safe Rust nested custom DSTs such as `Rc<RefCell<[isize]>>`, `Rc<RefCell<dyn FnMut(...)>>`, `Box<P<P<[u8]>>>`, `&Foo<Foo<dyn Bar>>`, `&HasDrop<Baz<[i32]>>`, and `&Fat<Fat<[isize]>>` have a struct tail that itself has a slice/dyn tail. Both the backend layout/size helper and JIR place lowering only handle a single layer of struct-wrapping-slice/str/dyn."
-    },
-    {
-      "id": "BUG-UPSTREAM-005",
-      "title": "Safe raw slice pointer cast `*const [u8] as *const [u16]` rejected by codegen",
-      "severity": "medium",
-      "failureMode": "compile-refusal",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "tests/ui/mir/mir_misc_casts.rs"
-      ],
-      "errorMessage": "rustc_codegen_js cannot cast a pointer to `[u8]` into a pointer to `[u16]`",
-      "rootCause": "Pointer-to-pointer cast between fat slice raw pointers with differing element types (`*const [u8] as *const [u16]`) is valid safe Rust when not dereferenced, but rustc_codegen_js rejects the cast at codegen time."
-    },
-    {
-      "id": "BUG-UPSTREAM-006",
-      "title": "jsc-link discover_test_main_symbol exports user fn main() instead of rustc --test harness entrypoint",
-      "severity": "high",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "tests/ui/const-generics/min_const_generics/macro.rs",
-        "tests/ui/consts/const-pattern-variant.rs",
-        "tests/ui/enum-discriminant/get_discr.rs",
-        "tests/ui/generics/issue-32498.rs",
-        "tests/ui/iterators/iter-map-fold-type-length.rs",
-        "tests/ui/pattern/issue-22546.rs",
-        "tests/ui/pattern/issue-6449.rs",
-        "tests/ui/recursion/future-stream-buffer-unordered-40003.rs",
-        "tests/ui/structs-enums/tag-exports.rs",
-        "tests/ui/structs-enums/tag-variant-disr-val.rs",
-        "tests/ui/traits/impl-2.rs",
-        "tests/ui/traits/method-on-deeply-nested-struct-perf.rs",
-        "tests/ui/traits/static-method-overwriting.rs",
-        "tests/ui/traits/typeclasses-eq-example-static.rs",
-        "tests/ui/traits/typeclasses-eq-example.rs"
-      ],
-      "errorMessage": "differential check FAILED: <crate>::<test>: native=ok vs mires=MISSING",
-      "rootCause": "In `jsc-link/src/plan_api.rs:221-268`, `discover_test_main_symbol` returns the first function item matching `<crate>$main$h<16hex>`. When compiling a crate containing both a top-level `fn main()` and `#[test]` functions (including normal binary crates `src/main.rs` with `#[cfg(test)]` tests or standalone `[[test]]` files defining `fn main()`), rustc emits both the user's `fn main()` and the synthesized `--test` harness `main` with that prefix. `jsc-link` selects the user's `fn main()`, executing it instead of the test runner and skipping all `#[test]` functions."
-    },
-    {
-      "id": "BUG-UPSTREAM-007",
-      "title": "mires-test uncaptured print! without trailing newline breaks cargo-mires --diff test-line parser",
-      "severity": "medium",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "tests/ui/consts/issue-46553.rs"
-      ],
-      "errorMessage": "differential check FAILED: consts_issue_46553::run: native=ok vs mires=MISSING",
-      "rootCause": "Unlike native libtest (which captures stdout during tests), `mires-test` writes test stdout directly without ensuring a newline before `test <name> ... ok`. When a test calls `print!(...)` without a trailing `\\n`, output becomes `413test consts_issue_46553::run ... ok`, which fails line-anchored outcome parsing in `cargo-mires`."
-    },
     {
       "id": "BUG-UPSTREAM-008",
       "title": "Release NativeString optimization reports String::capacity() == len() instead of RawVec growth capacity",
@@ -9903,38 +9742,6 @@
       ],
       "errorMessage": "thread 'main' panicked: assertion `left == right` failed (assert_eq!(s.capacity(), 8))",
       "rootCause": "In `release-speed` and `release-size`, Mires lowers local `String` to a JS string `a = \"\"` plus scalar capacity `b = 0`. `s.push_str(\"foobar\")` appends via `a += \"foobar\"` without updating `b` to RawVec's power-of-two capacity (8), so `s.capacity()` evaluates `(b > a.length ? b : a.length) === 6` instead of `8` (and `9` instead of `16`). Passes in `dev` and native `--release`."
-    },
-    {
-      "id": "BUG-UPSTREAM-009",
-      "title": "Promoted constant &'static references materialize distinct __rt.box allocations instead of sharing static identity",
-      "severity": "low",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "tests/ui/consts/const-region-ptrs-noncopy.rs"
-      ],
-      "errorMessage": "thread 'main' panicked: assertion `left == right` failed (assert_eq!(x as *const Big, y.b as *const Big))",
-      "rootCause": "In `const x: &'static Big = &(...); const y: &'static Pair = &Pair { a: 15, b: x };`, Mires materializes two fresh inline `__rt.box([13n, ...])` calls for `x` and `y.b` instead of referencing a shared hoisted constant allocation, so `__rt.ptr_eq(x, y.b)` returns false."
-    },
-    {
-      "id": "BUG-UPSTREAM-010",
-      "title": "ZST #[repr(align(4))] constant reference passes alignment 1 to __rt.addr and allocates heap object",
-      "severity": "medium",
-      "failureMode": "differential-mismatch",
-      "profilesAffected": [
-        "dev",
-        "release-size",
-        "release-speed"
-      ],
-      "reproTests": [
-        "tests/ui/consts/zst_no_llvm_alloc.rs"
-      ],
-      "errorMessage": "thread 'main' panicked: assertion `left == right` failed (assert_eq!(&Foo as *const Foo as usize, 4))",
-      "rootCause": "For `#[repr(align(4))] struct Foo;`, Mires lowers `let x: &'static Foo = &Foo;` as `x$1 = {}; __rt.addr(x$1, 1) >>> 0`, passing alignment `1` instead of `4` and allocating an object rather than using an aligned dangling ZST address (note: part of this test also checks LLVM-specific non-guaranteed ZST dangling addresses `1`/`4`, but passing align `1` for `#[repr(align(4))]` is a real alignment bug)."
     }
   ]
 }

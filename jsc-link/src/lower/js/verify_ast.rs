@@ -1093,6 +1093,21 @@ fn i64_helper_produced_scratch(name: &str) -> Option<&'static [usize]> {
 }
 
 fn is_diverging_rt_call(callee: &Expr) -> bool {
+    // ES2018 BigInt availability guard helper (`$BI_no` / `$BI$<k>_no`): always throws `BigInt()`.
+    if let Expr::Ident(name) = callee {
+        if let Some(rest) = name.strip_prefix("$BI") {
+            if rest == "_no"
+                || rest
+                    .strip_prefix('$')
+                    .and_then(|s| s.strip_suffix("_no"))
+                    .is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    })
+            {
+                return true;
+            }
+        }
+    }
     let Expr::Member(obj, member) = callee else {
         return false;
     };
@@ -1258,7 +1273,52 @@ fn is_pure_non_clobbering_call(
                     | "setBigUint64"
             )
         }
+        Expr::Arrow(_, ArrowBody::Expr(body)) if !is_new => {
+            expr_is_pure_non_clobbering(body, scopes)
+        }
         _ => false,
+    }
+}
+
+/// Returns `true` when an expression (e.g. the body of an inline pure IIFE arrow) contains no
+/// calls that could clobber flat-ABI spill registers or `i64_pair` scratch globals.
+fn expr_is_pure_non_clobbering(expr: &Expr, scopes: &[BTreeMap<String, BindingKind>]) -> bool {
+    match expr {
+        Expr::Num(_)
+        | Expr::RawNum(_)
+        | Expr::BigInt(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Undefined
+        | Expr::Null
+        | Expr::Ident(_) => true,
+        Expr::Unary(_, inner) | Expr::Spread(inner) | Expr::Member(inner, _) => {
+            expr_is_pure_non_clobbering(inner, scopes)
+        }
+        Expr::Binary(_, a, b) | Expr::Index(a, b) => {
+            expr_is_pure_non_clobbering(a, scopes) && expr_is_pure_non_clobbering(b, scopes)
+        }
+        Expr::Cond(c, t, f) => {
+            expr_is_pure_non_clobbering(c, scopes)
+                && expr_is_pure_non_clobbering(t, scopes)
+                && expr_is_pure_non_clobbering(f, scopes)
+        }
+        Expr::Array(items) | Expr::Seq(items) => {
+            items.iter().all(|e| expr_is_pure_non_clobbering(e, scopes))
+        }
+        Expr::Object(fields) => fields
+            .iter()
+            .all(|(_, v)| expr_is_pure_non_clobbering(v, scopes)),
+        Expr::Call(callee, args) => {
+            (is_diverging_rt_call(callee) || is_pure_non_clobbering_call(callee, false, scopes))
+                && args.iter().all(|a| expr_is_pure_non_clobbering(a, scopes))
+        }
+        Expr::New(callee, args) => {
+            is_pure_non_clobbering_call(callee, true, scopes)
+                && args.iter().all(|a| expr_is_pure_non_clobbering(a, scopes))
+        }
+        Expr::Arrow(_, _) => true,
+        Expr::Assign(_, _) | Expr::CompoundAssign(_, _, _) | Expr::Raw(_) => false,
     }
 }
 

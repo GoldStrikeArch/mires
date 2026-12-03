@@ -3202,7 +3202,7 @@ globalThis.__rt.erase_indirect = (p, size) => {
       if (globalThis.__rt._boxes !== null) {
         const cur = globalThis.__rt._boxes.get(v);
         if (cur === undefined || cur.$b[cur.$o] !== v) {
-          const slot = size !== undefined && size > 1 && p.$o !== 0
+          const slot = size !== undefined && size > 1
             ? globalThis.__rt.erase(p, size)
             : p;
           globalThis.__rt._boxes.set(v, slot);
@@ -3234,7 +3234,33 @@ globalThis.__rt.erase_array = (p, n, es, totalSize) => {
     p.$s === undefined &&
     (p.$w !== undefined || p.$b[p.$o] !== undefined)
   ) {
-    return globalThis.__rt.array_ref(p, n, es > 0 ? es : undefined);
+    const v = globalThis.__rt.array_ref(p, n, es > 0 ? es : undefined);
+    if (
+      p.$w === undefined &&
+      v !== null &&
+      typeof v === "object" &&
+      p.$b[p.$o] === v &&
+      globalThis.__rt._boxes !== null
+    ) {
+      const cur = globalThis.__rt._boxes.get(v);
+      const slotEs = _has_boxed && globalThis.__rt._boxed.has(p.$b) &&
+          (Array.isArray(v) || ArrayBuffer.isView(v))
+        ? (es > 0 ? es : totalSize)
+        : totalSize;
+      const needEs = slotEs !== undefined && slotEs > 1;
+      if (cur === undefined || cur.$b[cur.$o] !== v) {
+        globalThis.__rt._boxes.set(v, needEs ? globalThis.__rt.erase(p, slotEs) : p);
+      } else if (
+        needEs &&
+        cur.$b === p.$b &&
+        cur.$o === p.$o &&
+        cur.$es === undefined &&
+        cur.$s === undefined
+      ) {
+        globalThis.__rt._boxes.set(v, globalThis.__rt.erase(cur, slotEs));
+      }
+    }
+    return v;
   }
   return totalSize !== undefined && totalSize > 1 ? globalThis.__rt.erase(p, totalSize) : p;
 };
@@ -3248,7 +3274,7 @@ globalThis.__rt.erase_array = (p, n, es, totalSize) => {
 // the number `0`, `is_null` is `self.cast::<u8>().addr() == 0`, and a record
 // built out of `(0).buf` names nothing at all.
 globalThis.__rt.scale = (p, size, cl, fm) => {
-  if (typeof p === "number") return p;
+  if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (globalThis.__rt._flatten_view_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$pr === undefined) {
@@ -4523,7 +4549,7 @@ globalThis.__rt.write_byte_at = (buf, off, value) => {
 
 globalThis.__rt.scale_scalar = (p, size, kind, signed) => {
   globalThis.__rt._bv_enable;
-  if (typeof p === "number") return p;
+  if (typeof p === "number" || typeof p === "function") return p;
   if (p === null || p === undefined) return 0;
   if (typeof p.$b === "number") return (p.$b + (p.$s !== undefined ? p.$o : p.$o * size)) >>> 0;
   if (globalThis.__rt._element_view_of !== null && p.$b !== null && typeof p.$b === "object" && typeof p.$o === "number" && p.$pr === undefined) {
@@ -6482,6 +6508,7 @@ globalThis.__rt.uninit_cast = (p, fromSize, toSize, fallback) => {
 // factory for one (`alloc_support::zero_factory`), or `null` when it cannot
 // spell one.
 globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
+  if (typeof p === "function") return p;
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, size);
   }
@@ -6563,6 +6590,7 @@ globalThis.__rt.unscale = (p, size, mk, cl, tfp) => {
 // minimal shim. Fresh heap blocks retain allocation retyping; initialized byte storage gets
 // an aliasing view, including when its capacity is not a multiple of the word size.
 globalThis.__rt.unscale_scalar = (p, size, mk, kind, tfp) => {
+  if (typeof p === "function") return p;
   if (typeof p === "number" && globalThis.__rt._live_addrs !== null && p >= 4096) {
     p = globalThis.__rt.resolve_addr(p, size);
   }
@@ -6859,6 +6887,9 @@ globalThis.__rt._flatten_view = (outer, n) => {
 // multi-element buffer of `[E; N]` arrays (`&[[T; N]]`, `Vec<[T; N]>`), step
 // into a memoized flattened view so indices past `N` reach subsequent rows.
 globalThis.__rt.unwindow = (p, width) => {
+  if (typeof p === "number") {
+    return p > 0 && p < 4096 ? globalThis.__rt._dangling(p) : p;
+  }
   if (p === null || typeof p !== "object") {
     throw __rt.abort_error(new Error("rustc_codegen_js: this pointer does not name an array"));
   }
@@ -9683,6 +9714,9 @@ globalThis.__rt.retype = (p, size, mk) => {
 // while provably unwritten", and "provably unwritten" here means every element
 // really is `undefined`.
 globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
+  if (p !== null && typeof p === "object" && p.$b !== null && typeof p.$b === "object" && "$b" in p.$b) {
+    p = p.$b;
+  }
   let buf = p === null || typeof p !== "object" ? null : p.$b;
   if (globalThis.__rt._bv !== null && buf !== null && buf !== undefined) {
     buf = globalThis.__rt._bv.unwrap_buf(buf);
@@ -9728,7 +9762,7 @@ globalThis.__rt.retype_rc = (p, header_mk, tail_es, len) => {
       ));
     }
   }
-  active.length = 1 + len;
+  active.length = tail_es === 0 ? 1 : 1 + len;
   const hdr = header_mk();
   active[0] = hdr;
   block.es = tail_es;
@@ -9756,6 +9790,9 @@ globalThis.__rt.union_field = (u, key, isArr) => {
 
 globalThis.__rt.tail_ref = (p) => {
   const slot = p.$p;
+  if (slot === null || typeof slot !== "object") {
+    return { $p: slot, $m: p.$m };
+  }
   let record = slot.$b[slot.$o];
   if (record === undefined) {
     record = {};
@@ -9767,12 +9804,16 @@ globalThis.__rt.tail_ref = (p) => {
   return { $p: record, $m: p.$m };
 };
 globalThis.__rt.tail_raw = (p) => ({
-  $p: globalThis.__rt.box(p.$p), $m: p.$m,
+  $p: p.$p !== null && typeof p.$p === "object" ? globalThis.__rt.box(p.$p) : p.$p,
+  $m: p.$m,
 });
 
 // A sized-to-unsized coercion leaves the tail in a record field. An allocated
 // unsized struct keeps it after the header. Both return the original storage.
 globalThis.__rt.tail_slice = (record, key, len) => {
+  if (record === null || typeof record !== "object") {
+    return { $b: record, $o: 0, $l: len };
+  }
   const slot = globalThis.__rt._boxes.get(record);
   let sbuf = slot === undefined ? undefined : slot.$b;
   if (globalThis.__rt._bv !== null && sbuf !== undefined) {
@@ -9786,6 +9827,9 @@ globalThis.__rt.tail_slice = (record, key, len) => {
 };
 globalThis.__rt.tail_slice_raw = (p, key) => {
   const slot = p.$p;
+  if (slot === null || typeof slot !== "object") {
+    return { $b: slot, $o: 0, $l: p.$m };
+  }
   let sbuf = slot.$b;
   if (globalThis.__rt._bv !== null && sbuf !== undefined) {
     sbuf = globalThis.__rt._bv.unwrap_buf(sbuf);
@@ -9794,7 +9838,8 @@ globalThis.__rt.tail_slice_raw = (p, key) => {
   if (block !== undefined && block.hdr !== undefined) {
     return { $b: slot.$b, $o: slot.$o + block.hdr, $l: p.$m };
   }
-  return { $b: slot.$b[slot.$o][key], $o: 0, $l: p.$m };
+  const rec = slot.$b[slot.$o];
+  return { $b: rec !== null && typeof rec === "object" ? rec[key] : rec, $o: 0, $l: p.$m };
 };
 
 // _register(buf, bytes, zeroed, es, sk, ind1, cl): a new block, and the pointer to its start.

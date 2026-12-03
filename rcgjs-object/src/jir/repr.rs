@@ -1613,6 +1613,31 @@ impl<'a> Verifier<'a> {
                     )));
                 }
             }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                if r_ty != ty {
+                    let lp = self.table.peeled(ty);
+                    let rp = self.table.peeled(r_ty);
+                    let compatible_subtyped = matches!(
+                        (
+                            self.table.get(lp).map(|d| &d.kind),
+                            self.table.get(rp).map(|d| &d.kind),
+                        ),
+                        (Some(TypeKind::FnPtr { .. }), Some(TypeKind::FnPtr { .. }))
+                            | (
+                                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. }),
+                                Some(TypeKind::Reference { .. } | TypeKind::RawPointer { .. }),
+                            )
+                    );
+                    if !compatible_subtyped {
+                        self.expect_type(r, ty, "binary right operand")?;
+                    }
+                }
+            }
             _ => {
                 self.expect_type(r, ty, "binary right operand")?;
             }
@@ -1833,13 +1858,6 @@ impl<'a> Verifier<'a> {
         len: ValueId,
         result: Option<ValueId>,
     ) -> Result<(), VerifyError> {
-        let len_ty = self.value_def(len)?.ty;
-        if !self.is_int_or_opaque(len_ty) {
-            return Err(Self::err(format!(
-                "SliceView length v{} has non-integer type {:032x}",
-                len.0, len_ty.0
-            )));
-        }
         let ptr_ty = self.value_def(ptr)?.ty;
         if self.table.pointee(ptr_ty).is_none()
             && !self.is_view_op(ptr)
@@ -1850,23 +1868,37 @@ impl<'a> Verifier<'a> {
                 ptr.0, ptr_ty.0
             )));
         }
+        // `ssa::mod::build` uses `OpKind::SliceView` for wide pointer construction across
+        // slices, `str`, `dyn Trait` (`DynMetadata`), and custom unsized-tail structs
+        // (e.g. `RcInner<[T]>`, `RcInner<dyn Trait>`, `ptr::from_raw_parts`).
+        let mut is_dyn_meta = false;
         if let Some(result) = result {
             let res_ty = self.value_def(result)?.ty;
             if !self.is_opaque_ty(res_ty) {
                 let res_ok = self.table.pointee(res_ty).is_some_and(|pt| {
-                    let pt_peeled = self.table.peeled(pt);
-                    matches!(
-                        self.table.get(pt_peeled).map(|d| &d.kind),
+                    let mut cur = self.table.peeled(pt);
+                    for _ in 0..16 {
+                        if let Some(tail) = self.table.unsized_tail(cur) {
+                            cur = self.table.peeled(tail.ty);
+                            continue;
+                        }
+                        break;
+                    }
+                    match self.table.get(cur).map(|d| &d.kind) {
+                        Some(TypeKind::Slice(_) | TypeKind::Str) => true,
                         Some(
-                            TypeKind::Slice(_)
-                                | TypeKind::Str
-                                | TypeKind::Opaque
-                                | TypeKind::Adt {
-                                    form: NominalForm::Opaque,
-                                    ..
-                                }
-                        )
-                    )
+                            TypeKind::Dynamic { .. }
+                            | TypeKind::Opaque
+                            | TypeKind::Adt {
+                                form: NominalForm::Opaque,
+                                ..
+                            },
+                        ) => {
+                            is_dyn_meta = true;
+                            true
+                        }
+                        _ => false,
+                    }
                 });
                 if !res_ok {
                     return Err(Self::err(format!(
@@ -1874,7 +1906,30 @@ impl<'a> Verifier<'a> {
                         result.0, res_ty.0
                     )));
                 }
+            } else {
+                is_dyn_meta = true;
             }
+        }
+        let len_ty = self.value_def(len)?.ty;
+        let len_ok = self.is_int_or_opaque(len_ty)
+            || (is_dyn_meta
+                && matches!(
+                    self.table.get(self.table.peeled(len_ty)).map(|d| &d.kind),
+                    Some(
+                        TypeKind::RawPointer { .. }
+                            | TypeKind::Reference { .. }
+                            | TypeKind::Adt {
+                                form: NominalForm::Struct | NominalForm::Opaque,
+                                ..
+                            }
+                            | TypeKind::Opaque
+                    )
+                ));
+        if !len_ok {
+            return Err(Self::err(format!(
+                "SliceView length v{} has non-integer type {:032x}",
+                len.0, len_ty.0
+            )));
         }
         Ok(())
     }

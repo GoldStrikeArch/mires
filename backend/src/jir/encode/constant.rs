@@ -238,6 +238,19 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
                 self.const_tail_struct(allocation, offset, pointee, length, depth)?,
             )));
         }
+        if meta.is_none() && allocation.len() == 0 {
+            let pointee_align = self
+                .tcx()
+                .layout_of(typing_env().as_query_input(pointee))
+                .map_or(1, |l| l.align.abi.bytes().max(1));
+            let base = allocation.align.bytes().max(pointee_align).max(1);
+            let mask = if self.tcx().data_layout.pointer_size().bits() == 32 {
+                u32::MAX as u64
+            } else {
+                u64::MAX
+            };
+            return Ok(ConstTree::Address(base.wrapping_add(offset.bytes()) & mask));
+        }
         if meta.is_none() {
             if let Some(slot_tree) =
                 self.try_const_memory_slot(allocation, offset, pointee, peeled, depth)?
@@ -402,9 +415,21 @@ impl<'a, 'tcx> EncodeCore<'a, 'tcx> {
             .map_err(|_| EncodeDecline::SliceElementNoLayout {
                 element: type_name(element),
             })?;
-        if layout.is_zst() && length > MAX_MATERIALIZED_ZST_SLICE_LEN {
+        if (length == 0 && allocation.len() == 0)
+            || (layout.is_zst() && length > MAX_MATERIALIZED_ZST_SLICE_LEN)
+        {
+            let base = allocation
+                .align
+                .bytes()
+                .max(layout.align.abi.bytes())
+                .max(1);
+            let mask = if tcx.data_layout.pointer_size().bits() == 32 {
+                u32::MAX as u64
+            } else {
+                u64::MAX
+            };
             return Ok(ConstTree::SliceAddress {
-                address: layout.align.abi.bytes().max(1),
+                address: base.wrapping_add(offset.bytes()) & mask,
                 length,
             });
         }

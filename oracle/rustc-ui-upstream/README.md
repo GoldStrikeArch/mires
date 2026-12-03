@@ -1,9 +1,9 @@
 # Upstream `rustc/tests/ui` & `miri/tests/pass` Differential Oracle
 
-This directory defines a pinned, zero-bloat differential oracle ingesting **1,041 real, 100% unmodified upstream safe-Rust tests** directly from [`rust-lang/rust`](https://github.com/rust-lang/rust) commit `dc3f85158a955a87a6e4363af1fbe9cf2d063cce` (the exact commit of our pinned `nightly-2026-07-27` toolchain):
+This directory defines a pinned, zero-bloat differential oracle ingesting **1,069 real, 100% unmodified upstream safe-Rust tests** directly from [`rust-lang/rust`](https://github.com/rust-lang/rust) commit `dc3f85158a955a87a6e4363af1fbe9cf2d063cce` (the exact commit of our pinned `nightly-2026-07-27` toolchain):
 
-- **967 `tests/ui/` (`//@ run-pass`) tests** across 35 semantic categories (`drop`, `pattern`, `match`, `closures`, `coercion`, `consts`, `async-await`, `generics`, `traits`, `lifetimes`, `nll`, `repr`, `mir`, `destructuring-assignment`, `let-else`, `for-loop-while`, `loops`, `enum`, `enum-discriminant`, `structs`, `structs-enums`, `tuple`, `array-slice-vec`, `iterators`, `recursion`, `impl-trait`, `associated-types`, `associated-consts`, `const-generics`, `generic-associated-types`, `dropck`, `or-patterns`, `panics`, `functions-closures`, `try-trait`).
-- **74 `src/tools/miri/tests/pass/` tests** (pure safe-Rust pass tests).
+- **989 `tests/ui/` (`//@ run-pass`) tests** across 35 semantic categories (`drop`, `pattern`, `match`, `closures`, `coercion`, `consts`, `async-await`, `generics`, `traits`, `lifetimes`, `nll`, `repr`, `mir`, `destructuring-assignment`, `let-else`, `for-loop-while`, `loops`, `enum`, `enum-discriminant`, `structs`, `structs-enums`, `tuple`, `array-slice-vec`, `iterators`, `recursion`, `impl-trait`, `associated-types`, `associated-consts`, `const-generics`, `generic-associated-types`, `dropck`, `or-patterns`, `panics`, `functions-closures`, `try-trait`).
+- **80 `src/tools/miri/tests/pass/` tests** (pure safe-Rust pass tests).
 
 ## Design
 
@@ -15,11 +15,11 @@ This directory defines a pinned, zero-bloat differential oracle ingesting **1,04
 ## Usage
 
 ```bash
-# Fast tier (102 representative tests across all 36 categories; default profile: dev)
+# Fast tier (114 representative tests across all 36 categories; default profile: dev)
 node oracle/run-rustc-ui-upstream.mjs --tier fast
 node oracle/run-rustc-ui-upstream.mjs --tier fast --profiles dev,release-size,release-speed
 
-# Full tier (all 1,041 upstream tests; default profiles: dev,release-size,release-speed)
+# Full tier (all 1,069 upstream tests; default profiles: dev,release-size,release-speed)
 node oracle/run-rustc-ui-upstream.mjs --tier full
 node oracle/run-rustc-ui-upstream.mjs --tier full --profiles dev,release-speed
 

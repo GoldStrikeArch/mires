@@ -456,7 +456,6 @@ fn trace_ptr_origin(
 }
 
 fn find_imm_u8_ref_ty(table: &TypeTable, u8_ty: TypeId) -> Option<TypeId> {
-    let peeled_u8 = table.peeled(u8_ty);
     table
         .descriptors()
         .iter()
@@ -467,7 +466,7 @@ fn find_imm_u8_ref_ty(table: &TypeTable, u8_ty: TypeId) -> Option<TypeId> {
                     TypeKind::Reference {
                         pointee,
                         mutable: false
-                    } if table.peeled(pointee) == peeled_u8
+                    } if pointee == u8_ty
                 )
         })
         .map(|d| d.id)
