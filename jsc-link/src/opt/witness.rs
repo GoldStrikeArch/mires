@@ -5,32 +5,28 @@
 //! baseline text and the link goes on. Whole-program `prune_invoke` rewrites are additionally
 //! validated by [`check_invoke_pruning`].
 
+mod bounds_check;
+mod intervals;
+mod invoke_check;
+
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU128;
 use std::sync::OnceLock;
 
-use crate::analysis::arena::{ArenaFieldKind, ProgramBoundsFacts};
-use crate::analysis::heap::is_global_vec_ty;
-use crate::analysis::refs::{self, RefScan};
-use crate::item::AllocatorProvider;
-use crate::item::{ItemKind, JsName, LinkItem};
-use crate::jir::decline::Decline;
-use crate::jir::interns::{Interns, StrId};
-use crate::jir::repr::{CellId, Func, Op, OpKind, RBlockId, RTerm, Root, ValueId};
+use crate::analysis::arena::ProgramBoundsFacts;
+use crate::jir::interns::Interns;
+use crate::jir::repr::{CellId, Func, OpKind, RBlockId, RTerm, Root, ValueId};
 use crate::jir::semantic::{
-    BinaryOp, BodyKind, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, ItemId, TypeId,
-    UnaryOp, VtableEntry,
+    BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DefinitionId, ItemId, TypeId, UnaryOp,
 };
 use crate::jir::types::TypeKind;
 use crate::jir::TypeTable;
 
 use super::cfg::{mask, mask_bits, sign_extend, Cfg, DefUse};
-use super::prune_invoke::{
-    check_noop_unwind_chain, classify_op_throw, is_empty_return_func, is_panic_impl_item,
-    op_fn_ptr_boundary_args, program_has_unwinding_panic, type_contains_fn_ptr, OpThrow,
-};
+use intervals::WitnessIntervals;
+
+pub(crate) use invoke_check::check_invoke_pruning;
 
 /// Raw scalar constant bits paired with their byte width for [`Witness::ConstFold`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -92,9 +88,25 @@ pub enum WitnessError {
         actual: u128,
         length_lo: u128,
     },
+    NumericBoundUnproven {
+        claimed_index_hi: u128,
+        claimed_length_lo: u128,
+        derived_index_hi: Option<u128>,
+        derived_length_lo: Option<u128>,
+    },
     DominatingOffsetNotImplied {
         offset_index: u128,
         offset_fact: u128,
+    },
+    DominatingGuardMismatch {
+        fact_block: RBlockId,
+        cond: ValueId,
+        detail: &'static str,
+    },
+    DownwardLoopUnproven {
+        header: RBlockId,
+        param: ValueId,
+        detail: &'static str,
     },
     BlockDoesNotDominate {
         role: &'static str,
@@ -144,6 +156,9 @@ pub enum WitnessError {
         callee: ItemId,
         detail: &'static str,
     },
+    ArenaProvenanceMismatch {
+        detail: &'static str,
+    },
     NotBlockParam(ValueId),
     LocalVecRootInvalid {
         root: LocalVecRoot,
@@ -156,6 +171,11 @@ pub enum WitnessError {
         load_val: ValueId,
         sub_offset: Option<NonZeroU128>,
     },
+    LocalVecWriteUnproven {
+        root: LocalVecRoot,
+        detail: &'static str,
+    },
+    SliceCursorInvalid(&'static str),
     AlignedPrefixMismatch {
         expected: Option<bool>,
     },
@@ -201,12 +221,39 @@ impl fmt::Display for WitnessError {
                 f,
                 "constant length {actual} is below claimed lower bound {length_lo}"
             ),
+            Self::NumericBoundUnproven {
+                claimed_index_hi,
+                claimed_length_lo,
+                derived_index_hi,
+                derived_length_lo,
+            } => write!(
+                f,
+                "independent interval analysis could not prove index <= {claimed_index_hi} < {claimed_length_lo} <= length (derived index_hi={derived_index_hi:?}, length_lo={derived_length_lo:?})"
+            ),
             Self::DominatingOffsetNotImplied {
                 offset_index,
                 offset_fact,
             } => write!(
                 f,
                 "offset {offset_index} is not inside the fact's {offset_fact}"
+            ),
+            Self::DominatingGuardMismatch {
+                fact_block,
+                cond,
+                detail,
+            } => write!(
+                f,
+                "dominating guard bb{} v{}: {detail}",
+                fact_block.0, cond.0
+            ),
+            Self::DownwardLoopUnproven {
+                header,
+                param,
+                detail,
+            } => write!(
+                f,
+                "downward loop header bb{} param v{}: {detail}",
+                header.0, param.0
             ),
             Self::BlockDoesNotDominate {
                 role,
@@ -283,6 +330,9 @@ impl fmt::Display for WitnessError {
             Self::ArenaCalleeMismatch { callee, detail } => {
                 write!(f, "callee {callee:?} {detail}")
             }
+            Self::ArenaProvenanceMismatch { detail } => {
+                write!(f, "MonotoneArena provenance failed: {detail}")
+            }
             Self::NotBlockParam(param) => write!(f, "v{} is not a block parameter", param.0),
             Self::LocalVecRootInvalid { root, detail } => match root {
                 LocalVecRoot::Cell(cell) => write!(f, "local vec cell {} {detail}", cell.0),
@@ -308,6 +358,13 @@ impl fmt::Display for WitnessError {
                 "index v{} is not load_val v{} - {offset}",
                 index.0, load_val.0
             ),
+            Self::LocalVecWriteUnproven { root, detail } => match root {
+                LocalVecRoot::Cell(cell) => write!(f, "local vec cell {} {detail}", cell.0),
+                LocalVecRoot::Value(val) => write!(f, "local vec value v{} {detail}", val.0),
+            },
+            Self::SliceCursorInvalid(detail) => {
+                write!(f, "SliceCursorLoop witness failed: {detail}")
+            }
             Self::AlignedPrefixMismatch {
                 expected: Some(expected),
             } => write!(f, "the aligned-prefix relation evaluates to {expected}"),
@@ -375,6 +432,20 @@ pub enum Witness {
         op: BinaryOp,
         result: bool,
     },
+    /// A raw-pointer slice iterator loop was lowered into a bounded integer cursor loop.
+    SliceCursorLoop {
+        preheader: RBlockId,
+        header: RBlockId,
+        direct: RBlockId,
+        body: RBlockId,
+        exit: RBlockId,
+        source: ValueId,
+        len: ValueId,
+        bound_len: ValueId,
+        cursor: ValueId,
+        body_cursor: ValueId,
+        next: ValueId,
+    },
 }
 
 /// The evidence a [`Witness::BoundsRemoved`] carries.
@@ -389,6 +460,18 @@ pub enum BoundsFact {
         cond: ValueId,
         offset_index: u128,
         offset_fact: u128,
+        strict: bool,
+    },
+    /// A downward-monotone loop induction parameter proves `param - sub_offset < length`:
+    /// every backedge decrements `param` without underflow, and either a pre-loop guard proves
+    /// the entry value `<`/`<=` `length` or every entry passes `length` and a guard proves
+    /// `param >= sub_offset` (`sub_offset >= 1`).
+    DownwardLoop {
+        header: RBlockId,
+        param: ValueId,
+        guard_block: RBlockId,
+        guard_cond: ValueId,
+        sub_offset: u128,
         strict: bool,
     },
     /// Symbolic bitmask bound: `index` is `x & mask`, where `mask == len - 1` (with `len >= 1`)
@@ -447,7 +530,7 @@ impl Witness {
         table: &TypeTable,
         arena_facts: Option<&ProgramBoundsFacts>,
     ) -> Result<(), WitnessError> {
-        let cx = WitnessCheckCx::new(func);
+        let cx = WitnessCheckCx::new(func, table, None, arena_facts);
         self.check_with_cx(&cx, table, arena_facts)
     }
 
@@ -477,7 +560,7 @@ impl Witness {
                 index,
                 length,
                 fact,
-            } => check_bounds_removed(
+            } => bounds_check::check_bounds(
                 cx,
                 table,
                 arena_facts,
@@ -494,6 +577,35 @@ impl Witness {
                 op,
                 result,
             } => check_aligned_prefix(cx, table, *left, *right, *op, *result),
+            Self::SliceCursorLoop {
+                preheader,
+                header,
+                direct,
+                body,
+                exit,
+                source,
+                len,
+                bound_len,
+                cursor,
+                body_cursor,
+                next,
+            } => bounds_check::check_slice_cursor_loop(
+                cx,
+                table,
+                bounds_check::SliceCursorClaim {
+                    preheader: *preheader,
+                    header: *header,
+                    direct: *direct,
+                    body: *body,
+                    exit: *exit,
+                    source: *source,
+                    len: *len,
+                    bound_len: *bound_len,
+                    cursor: *cursor,
+                    body_cursor: *body_cursor,
+                    next: *next,
+                },
+            ),
         }
     }
 }
@@ -504,17 +616,29 @@ pub fn check_all(
     func: &Func,
     table: &TypeTable,
 ) -> Result<(), WitnessError> {
-    check_all_with_context(witnesses, func, table, None)
+    check_all_with_interns(witnesses, func, table, None, None)
 }
 
 /// Checks every witness with optional whole-program [`ProgramBoundsFacts`].
+#[cfg(test)]
 pub fn check_all_with_context(
     witnesses: &[Witness],
     func: &Func,
     table: &TypeTable,
     arena_facts: Option<&ProgramBoundsFacts>,
 ) -> Result<(), WitnessError> {
-    let cx = WitnessCheckCx::new(func);
+    check_all_with_interns(witnesses, func, table, None, arena_facts)
+}
+
+/// Checks every witness with optional `Interns` and whole-program [`ProgramBoundsFacts`].
+pub fn check_all_with_interns(
+    witnesses: &[Witness],
+    func: &Func,
+    table: &TypeTable,
+    interns: Option<&Interns>,
+    arena_facts: Option<&ProgramBoundsFacts>,
+) -> Result<(), WitnessError> {
+    let cx = WitnessCheckCx::new(func, table, interns, arena_facts);
     for witness in witnesses {
         witness
             .check_with_cx(&cx, table, arena_facts)
@@ -529,16 +653,29 @@ pub fn check_all_with_context(
 /// Lazily computed per-function indices shared across a batch of witness checks.
 struct WitnessCheckCx<'a> {
     func: &'a Func,
+    table: &'a TypeTable,
+    interns: Option<&'a Interns>,
+    arena_facts: Option<&'a ProgramBoundsFacts>,
     cfg: OnceCell<Cfg>,
     def_use: OnceCell<DefUse>,
+    intervals: OnceCell<WitnessIntervals>,
 }
 
 impl<'a> WitnessCheckCx<'a> {
-    fn new(func: &'a Func) -> Self {
+    fn new(
+        func: &'a Func,
+        table: &'a TypeTable,
+        interns: Option<&'a Interns>,
+        arena_facts: Option<&'a ProgramBoundsFacts>,
+    ) -> Self {
         Self {
             func,
+            table,
+            interns,
+            arena_facts,
             cfg: OnceCell::new(),
             def_use: OnceCell::new(),
+            intervals: OnceCell::new(),
         }
     }
 
@@ -548,6 +685,19 @@ impl<'a> WitnessCheckCx<'a> {
 
     fn def_use(&self) -> &DefUse {
         self.def_use.get_or_init(|| DefUse::of(self.func))
+    }
+
+    fn intervals(&self) -> &WitnessIntervals {
+        self.intervals.get_or_init(|| {
+            WitnessIntervals::build(
+                self.func,
+                self.table,
+                self.interns,
+                self.arena_facts,
+                self.cfg(),
+                self.def_use(),
+            )
+        })
     }
 
     fn def_kind(&self, v: ValueId) -> Option<&'a OpKind> {
@@ -769,560 +919,6 @@ fn peel_transparent(cx: &WitnessCheckCx<'_>, table: &TypeTable, mut v: ValueId) 
         }
     }
     v
-}
-
-/// `BoundsRemoved`: re-runs dominance and the implying fact on the final `Func`.
-fn check_bounds_removed(
-    cx: &WitnessCheckCx<'_>,
-    table: &TypeTable,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    site: BoundsSite,
-    fact: &BoundsFact,
-) -> Result<(), WitnessError> {
-    let func = cx.func;
-    if func.blocks.get(site.block).is_none() {
-        return Err(WitnessError::MissingBlock(site.block));
-    }
-    if (site.index.0 as usize) >= func.values.len() || (site.length.0 as usize) >= func.values.len()
-    {
-        return Err(WitnessError::OperandsOutOfRange);
-    }
-
-    match fact {
-        BoundsFact::Numeric {
-            index_hi,
-            length_lo,
-        } => check_bounds_numeric(cx, table, site, *index_hi, *length_lo),
-        BoundsFact::Dominating {
-            block: fact_block,
-            cond,
-            offset_index,
-            offset_fact,
-            strict,
-        } => check_bounds_dominating(
-            cx,
-            site.block,
-            *fact_block,
-            *cond,
-            *offset_index,
-            *offset_fact,
-            *strict,
-        ),
-        BoundsFact::Bitmask {
-            and_val,
-            mask_val,
-            len_val,
-            nonzero_site,
-        } => check_bounds_bitmask(
-            cx,
-            table,
-            arena_facts,
-            site,
-            (*and_val, *mask_val, *len_val, *nonzero_site),
-        ),
-        BoundsFact::MonotoneArena {
-            elem_def,
-            sentinel,
-            source,
-        } => {
-            check_bounds_monotone_arena(cx, table, arena_facts, site, *elem_def, *sentinel, *source)
-        }
-        BoundsFact::LocalBoundedVec {
-            vec_root,
-            load_val,
-            sub_offset,
-        } => check_bounds_local_bounded_vec(cx, table, site, *vec_root, *load_val, *sub_offset),
-    }
-}
-
-/// Decodes `v` as an unsigned integer constant when it transparently peels to a direct
-/// `OpKind::Const(ConstTree::Scalar { .. })` of an unsigned integer type.
-fn const_unsigned_int(cx: &WitnessCheckCx<'_>, table: &TypeTable, v: ValueId) -> Option<u128> {
-    let peeled = peel_transparent(cx, table, v);
-    let (false, width) = table.int_info(table.peeled(cx.func.values.get(peeled)?.ty))? else {
-        return None;
-    };
-    let OpKind::Const(ConstTree::Scalar { bits, bytes }) = cx.def_kind(peeled)? else {
-        return None;
-    };
-    Some(mask_bits(mask(*bits, *bytes), width))
-}
-
-fn check_bounds_numeric(
-    cx: &WitnessCheckCx<'_>,
-    table: &TypeTable,
-    site: BoundsSite,
-    index_hi: u128,
-    length_lo: u128,
-) -> Result<(), WitnessError> {
-    if index_hi >= length_lo {
-        return Err(WitnessError::NumericBoundInvalid {
-            index_hi,
-            length_lo,
-        });
-    }
-    if let Some(const_idx) = const_unsigned_int(cx, table, site.index) {
-        if const_idx > index_hi {
-            return Err(WitnessError::NumericIndexConstExceedsBound {
-                actual: const_idx,
-                index_hi,
-            });
-        }
-    }
-    if let Some(const_len) = const_unsigned_int(cx, table, site.length) {
-        if const_len < length_lo {
-            return Err(WitnessError::NumericLengthConstBelowBound {
-                actual: const_len,
-                length_lo,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn check_bounds_dominating(
-    cx: &WitnessCheckCx<'_>,
-    block: RBlockId,
-    fact_block: RBlockId,
-    cond: ValueId,
-    offset_index: u128,
-    offset_fact: u128,
-    strict: bool,
-) -> Result<(), WitnessError> {
-    let implied = if strict {
-        offset_index <= offset_fact
-    } else {
-        offset_index < offset_fact
-    };
-    if !implied {
-        return Err(WitnessError::DominatingOffsetNotImplied {
-            offset_index,
-            offset_fact,
-        });
-    }
-    cx.check_dominating_guard("dominating fact", fact_block, cond, block)
-}
-
-fn check_bounds_bitmask(
-    cx: &WitnessCheckCx<'_>,
-    table: &TypeTable,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    site: BoundsSite,
-    (and_val, mask_val, len_val, nonzero_site): (
-        ValueId,
-        ValueId,
-        ValueId,
-        Option<(RBlockId, ValueId)>,
-    ),
-) -> Result<(), WitnessError> {
-    let func = cx.func;
-    if (and_val.0 as usize) >= func.values.len()
-        || (mask_val.0 as usize) >= func.values.len()
-        || (len_val.0 as usize) >= func.values.len()
-    {
-        return Err(WitnessError::BitmaskOperandOutOfRange);
-    }
-    let p_idx = peel_transparent(cx, table, site.index);
-    let p_and = peel_transparent(cx, table, and_val);
-    if p_idx != p_and {
-        return Err(WitnessError::BitmaskIndexMismatch {
-            index: site.index,
-            and_val,
-        });
-    }
-    let Some(OpKind::Binary {
-        op: BinaryOp::BitAnd,
-        l,
-        r,
-        ty,
-    }) = cx.def_kind(p_and)
-    else {
-        return Err(WitnessError::NotBitAnd(p_and));
-    };
-    if !matches!(table.int_info(*ty), Some((false, _))) {
-        return Err(WitnessError::BitmaskNotUnsigned);
-    }
-    let p_mask = peel_transparent(cx, table, mask_val);
-    if peel_transparent(cx, table, *l) != p_mask && peel_transparent(cx, table, *r) != p_mask {
-        return Err(WitnessError::BitmaskMaskNotOperand {
-            mask: mask_val,
-            and_val,
-        });
-    }
-    if let Some((nz_blk, nz_cond)) = nonzero_site {
-        cx.check_dominating_guard("bitmask nonzero", nz_blk, nz_cond, site.block)?;
-    }
-    let p_len = peel_transparent(cx, table, len_val);
-    let p_assert_len = peel_transparent(cx, table, site.length);
-    let len_matches_assert = p_len == p_assert_len
-        || same_one_shl_term(cx, table, p_len, p_assert_len)
-        || assert_len_matches_target(cx, table, arena_facts, p_assert_len, p_len);
-    if !len_matches_assert {
-        return Err(WitnessError::BitmaskLengthMismatch {
-            len_val,
-            assert_len: site.length,
-        });
-    }
-    let len_proven_nonzero = nonzero_site.is_some()
-        || is_one_shl(cx, table, p_len)
-        || matches!(
-            cx.def_kind(p_len),
-            Some(OpKind::Const(ConstTree::Scalar { bits, bytes })) if mask(*bits, *bytes) >= 1
-        )
-        || is_positive_doubling_param(cx, table, p_len);
-    let sub_one_match = len_proven_nonzero
-        && match cx.def_kind(p_mask) {
-            Some(OpKind::Binary {
-                op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                l: sub_l,
-                r: sub_r,
-                ..
-            }) => {
-                let is_one = matches!(
-                    cx.def_kind(peel_transparent(cx, table, *sub_r)),
-                    Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
-                );
-                if !is_one {
-                    false
-                } else {
-                    let p_sub_l = peel_transparent(cx, table, *sub_l);
-                    p_sub_l == p_len
-                        || same_one_shl_term(cx, table, p_sub_l, p_len)
-                        || p_sub_l == p_assert_len
-                }
-            }
-            _ => false,
-        };
-    let const_match = match (cx.def_kind(p_mask), cx.def_kind(p_len)) {
-        (
-            Some(OpKind::Const(ConstTree::Scalar {
-                bits: mb,
-                bytes: mby,
-            })),
-            Some(OpKind::Const(ConstTree::Scalar {
-                bits: lb,
-                bytes: lby,
-            })),
-        ) => mask(*mb, *mby) < mask(*lb, *lby),
-        (
-            Some(OpKind::Const(ConstTree::Scalar { bits: 0, .. })),
-            Some(OpKind::Binary {
-                op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
-                l: shl_l,
-                ..
-            }),
-        ) => matches!(
-            cx.def_kind(peel_transparent(cx, table, *shl_l)),
-            Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
-        ),
-        _ => false,
-    };
-    if sub_one_match || const_match {
-        Ok(())
-    } else {
-        Err(WitnessError::BitmaskNotProvenBelow { mask_val, len_val })
-    }
-}
-
-fn check_bounds_monotone_arena(
-    cx: &WitnessCheckCx<'_>,
-    table: &TypeTable,
-    arena_facts: Option<&ProgramBoundsFacts>,
-    site: BoundsSite,
-    elem_def: DefinitionId,
-    sentinel: Option<SentinelGuard>,
-    source: ArenaIndexSource,
-) -> Result<(), WitnessError> {
-    let func = cx.func;
-    let Some(facts) = arena_facts else {
-        return Err(WitnessError::ArenaFactsMissing);
-    };
-    if !matches!(
-        table.int_info(table.peeled(func.values[site.index].ty)),
-        Some((false, _))
-    ) {
-        return Err(WitnessError::ArenaIndexNotUnsigned);
-    }
-    if let Some(guard) = sentinel {
-        cx.check_dominating_guard("sentinel guard", guard.block, guard.cond, site.block)?;
-    }
-    let sentinel_val = sentinel.map(|g| g.value);
-    match source {
-        ArenaIndexSource::Field(f) => {
-            let inv = facts
-                .arenas
-                .get(&elem_def)
-                .ok_or(WitnessError::ArenaNotProven(elem_def))?;
-            match inv.fields.get(&f) {
-                Some(ArenaFieldKind::AlwaysValid) => Ok(()),
-                Some(ArenaFieldKind::ValidOrSentinel { sentinel: s }) => {
-                    if sentinel_val == Some(*s) {
-                        Ok(())
-                    } else {
-                        Err(WitnessError::ArenaSentinelMismatch {
-                            field: f,
-                            expected: *s,
-                            actual: sentinel_val,
-                        })
-                    }
-                }
-                _ => Err(WitnessError::ArenaFieldNotProven {
-                    field: f,
-                    kind: "scalar arena",
-                }),
-            }
-        }
-        ArenaIndexSource::VecField(f) => {
-            let inv = facts
-                .arenas
-                .get(&elem_def)
-                .ok_or(WitnessError::ArenaNotProven(elem_def))?;
-            if matches!(inv.fields.get(&f), Some(ArenaFieldKind::VecOfValidIndices)) {
-                Ok(())
-            } else {
-                Err(WitnessError::ArenaFieldNotProven {
-                    field: f,
-                    kind: "VecOfValidIndices",
-                })
-            }
-        }
-        ArenaIndexSource::Param { idx_param } => {
-            let Some(list) = facts.param_arena_indices.get(&func.item) else {
-                return Err(WitnessError::ArenaParamNotCertified {
-                    idx_param: None,
-                    elem_def,
-                });
-            };
-            let ok = list.iter().any(|p| {
-                p.idx_param == idx_param
-                    && p.elem_def == elem_def
-                    && (p.sentinel.is_none() || p.sentinel == sentinel_val)
-            });
-            if ok {
-                Ok(())
-            } else {
-                Err(WitnessError::ArenaParamNotCertified {
-                    idx_param: Some(idx_param),
-                    elem_def,
-                })
-            }
-        }
-        ArenaIndexSource::CallReturn { callee } => {
-            let Some(ret) = facts.return_arena_index.get(&callee) else {
-                return Err(WitnessError::ArenaCalleeMismatch {
-                    callee,
-                    detail: "has no certified ReturnArenaIndex",
-                });
-            };
-            if ret.elem_def == elem_def && (ret.sentinel.is_none() || ret.sentinel == sentinel_val)
-            {
-                Ok(())
-            } else {
-                Err(WitnessError::ArenaCalleeMismatch {
-                    callee,
-                    detail: "return arena summary does not match witness",
-                })
-            }
-        }
-        ArenaIndexSource::ReturnVecElem { callee } => {
-            if facts.return_vec_elem_bound.contains_key(&callee) {
-                Ok(())
-            } else {
-                Err(WitnessError::ArenaCalleeMismatch {
-                    callee,
-                    detail: "has no certified ReturnVecElemBound",
-                })
-            }
-        }
-        ArenaIndexSource::BlockParam { param } => {
-            if !facts.arenas.contains_key(&elem_def) {
-                return Err(WitnessError::ArenaNotProven(elem_def));
-            }
-            if cx
-                .def_use()
-                .param_site(param)
-                .is_some_and(|(blk, _)| blk.0 != 0)
-            {
-                Ok(())
-            } else {
-                Err(WitnessError::NotBlockParam(param))
-            }
-        }
-    }
-}
-
-fn check_bounds_local_bounded_vec(
-    cx: &WitnessCheckCx<'_>,
-    table: &TypeTable,
-    site: BoundsSite,
-    vec_root: LocalVecRoot,
-    load_val: ValueId,
-    sub_offset: SubOffset,
-) -> Result<(), WitnessError> {
-    let func = cx.func;
-    match vec_root {
-        LocalVecRoot::Cell(cell) => {
-            let Some(cdef) = func.cells.get(cell) else {
-                return Err(WitnessError::LocalVecRootInvalid {
-                    root: vec_root,
-                    detail: "is gone",
-                });
-            };
-            if !is_global_vec_ty(table, cdef.ty) {
-                return Err(WitnessError::LocalVecRootInvalid {
-                    root: vec_root,
-                    detail: "is not a Vec<T, Global>",
-                });
-            }
-            if func.blocks.iter().any(|b| {
-                b.all_ops().any(|op| {
-                    matches!(&op.kind, OpKind::RawView { root: Root::Cell(c), .. } if *c == cell)
-                })
-            }) {
-                return Err(WitnessError::LocalVecRootInvalid {
-                    root: vec_root,
-                    detail: "has an unsafe RawView",
-                });
-            }
-        }
-        LocalVecRoot::Value(val) => {
-            let Some(vdef) = func.values.get(val) else {
-                return Err(WitnessError::LocalVecRootInvalid {
-                    root: vec_root,
-                    detail: "is gone",
-                });
-            };
-            if !is_global_vec_ty(table, vdef.ty) {
-                return Err(WitnessError::LocalVecRootInvalid {
-                    root: vec_root,
-                    detail: "is not a Vec<T, Global>",
-                });
-            }
-            if func.blocks.iter().any(|b| {
-                b.all_ops().any(|op| {
-                    matches!(&op.kind, OpKind::RawView { root: Root::Value(v), .. } if *v == val)
-                })
-            }) {
-                return Err(WitnessError::LocalVecRootInvalid {
-                    root: vec_root,
-                    detail: "has an unsafe RawView",
-                });
-            }
-        }
-    }
-    if (load_val.0 as usize) >= func.values.len() {
-        return Err(WitnessError::LoadValOutOfRange(load_val));
-    }
-    let p_load = peel_transparent(cx, table, load_val);
-    if !matches!(cx.def_kind(p_load), Some(OpKind::Deref(_))) {
-        return Err(WitnessError::LoadValNotDeref(load_val));
-    }
-    let p_idx = peel_transparent(cx, table, site.index);
-    match sub_offset {
-        SubOffset::Zero => {
-            if p_idx != p_load {
-                return Err(WitnessError::LocalVecIndexMismatch {
-                    index: site.index,
-                    load_val,
-                    sub_offset: None,
-                });
-            }
-        }
-        SubOffset::Guarded {
-            offset,
-            block: guard_block,
-            cond: guard_cond,
-        } => {
-            let sub_ok = matches!(
-                cx.def_kind(p_idx),
-                Some(OpKind::Binary {
-                    op: BinaryOp::Sub | BinaryOp::SubUnchecked,
-                    l,
-                    r,
-                    ..
-                }) if peel_transparent(cx, table, *l) == p_load
-                    && matches!(
-                        cx.def_kind(peel_transparent(cx, table, *r)),
-                        Some(OpKind::Const(ConstTree::Scalar { bits, bytes }))
-                            if mask(*bits, *bytes) == offset.get()
-                    )
-            );
-            if !sub_ok {
-                return Err(WitnessError::LocalVecIndexMismatch {
-                    index: site.index,
-                    load_val,
-                    sub_offset: Some(offset),
-                });
-            }
-            cx.check_dominating_guard(
-                "LocalBoundedVec guard",
-                guard_block,
-                guard_cond,
-                site.block,
-            )?;
-        }
-    }
-    Ok(())
-}
-
-fn is_one_shl(cx: &WitnessCheckCx<'_>, table: &TypeTable, v: ValueId) -> bool {
-    matches!(
-        cx.def_kind(peel_transparent(cx, table, v)),
-        Some(OpKind::Binary {
-            op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
-            l,
-            ty,
-            ..
-        }) if matches!(table.int_info(*ty), Some((false, _)))
-            && matches!(
-                cx.def_kind(peel_transparent(cx, table, *l)),
-                Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
-            )
-    )
-}
-
-fn is_positive_doubling_param(cx: &WitnessCheckCx<'_>, table: &TypeTable, v: ValueId) -> bool {
-    let Some((header_id, pos)) = cx.def_use().param_site(v).filter(|(b, _)| b.0 != 0) else {
-        return false;
-    };
-    let mut has_pos_init = false;
-    let mut all_ok = true;
-    for &pred_id in &cx.cfg().preds[header_id.0 as usize] {
-        let b = &cx.func.blocks[pred_id];
-        for (target, args) in b.term.edges() {
-            if target != header_id {
-                continue;
-            }
-            let Some(&arg) = args.get(pos) else {
-                return false;
-            };
-            if arg == v {
-                continue;
-            }
-            match cx.def_kind(arg) {
-                Some(OpKind::Const(ConstTree::Scalar { bits, bytes }))
-                    if mask(*bits, *bytes) >= 1 =>
-                {
-                    has_pos_init = true;
-                }
-                Some(OpKind::Binary {
-                    op: BinaryOp::Shl | BinaryOp::ShlUnchecked,
-                    l,
-                    r,
-                    ty,
-                }) if matches!(table.int_info(*ty), Some((false, _)))
-                    && *l == v
-                    && matches!(
-                        cx.def_kind(*r),
-                        Some(OpKind::Const(ConstTree::Scalar { bits: 1, .. }))
-                    ) => {}
-                _ => {
-                    all_ok = false;
-                }
-            }
-        }
-    }
-    has_pos_init && all_ok
 }
 
 fn assert_len_matches_target(
@@ -1690,508 +1286,15 @@ fn current_witness_fault() -> Option<String> {
     env_witness_fault().map(str::to_owned)
 }
 
-/// Independent validator for `prune_invoke`: re-derives every pruned `Invoke` claim against
-/// pre-prune `pre_funcs`, `table`, and `live`.
-pub(crate) fn check_invoke_pruning(
-    pre_func: &Func,
-    interns: &Interns,
-    sites: &[InvokePrunedSite],
-    table: &BTreeMap<JsName, LinkItem>,
-    pre_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
-    live: &BTreeSet<JsName>,
-    extra_roots: &[String],
-) -> Result<(), WitnessError> {
-    if let Some(fault) = current_witness_fault() {
-        if fault
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .any(|tok| matches!(tok, "prune-invoke" | "all" | "1"))
-        {
-            return Err(WitnessError::InvokePruneFaultInjected);
-        }
-    }
-    if sites.is_empty() {
-        return Err(WitnessError::InvokePruneNoSites);
-    }
-
-    let mut cx = InvokeCheckCx::new(table, pre_funcs, live, extra_roots);
-    for site in sites {
-        let block = pre_func
-            .blocks
-            .get(site.block)
-            .ok_or(WitnessError::InvokePruneMissingBlock(site.block))?;
-        let RTerm::Invoke { unwind, .. } = &block.term else {
-            return Err(WitnessError::InvokePruneNotInvoke(site.block));
-        };
-        match site.reason {
-            InvokePruneReason::NoopUnwindChain => {
-                check_noop_unwind_chain(pre_func, interns, unwind.0, |link_name| {
-                    verify_empty_return_callee(interns, link_name, pre_funcs)
-                })
-                .map_err(WitnessError::InvokePruneNoopChain)?;
-            }
-            InvokePruneReason::ProtectedOpCannotThrow => {
-                verify_protected_block_cannot_throw(pre_func, block, interns, &mut cx)
-                    .map_err(WitnessError::InvokePruneMayThrow)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn verify_empty_return_callee(
-    interns: &Interns,
-    link_name: StrId,
-    pre_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
-) -> Result<(), String> {
-    let name = interns
-        .str(link_name)
-        .ok_or_else(|| format!("unresolvable str#{} in unwind noop call", link_name.0))?;
-    let callee = pre_funcs
-        .get(name)
-        .and_then(|res| res.as_ref().ok())
-        .ok_or_else(|| format!("unwind callee `{name}` has no compiled JIR body"))?;
-    if is_empty_return_func(callee) {
-        Ok(())
-    } else {
-        Err(format!("unwind callee `{name}` is not an empty return"))
-    }
-}
-
-struct InvokeCheckCx<'a> {
-    table: &'a BTreeMap<JsName, LinkItem>,
-    pre_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
-    live: &'a BTreeSet<JsName>,
-    extra_roots: &'a [String],
-    has_custom_allocator: bool,
-    has_unwinding_panic: Option<bool>,
-    vtable_scope: Option<Result<WitnessVtableScope, String>>,
-    indirect_scope: Option<Result<WitnessIndirectScope, String>>,
-}
-
-struct WitnessVtableScope {
-    drops: Vec<JsName>,
-    methods: BTreeMap<u32, Vec<JsName>>,
-}
-
-struct WitnessIndirectScope {
-    scan: RefScan,
-    by_item: BTreeMap<ItemId, Vec<JsName>>,
-    static_fn_refs: Vec<JsName>,
-}
-
-impl<'a> InvokeCheckCx<'a> {
-    fn new(
-        table: &'a BTreeMap<JsName, LinkItem>,
-        pre_funcs: &'a BTreeMap<JsName, Result<Func, Decline>>,
-        live: &'a BTreeSet<JsName>,
-        extra_roots: &'a [String],
-    ) -> Self {
-        let has_custom_allocator = table.values().any(|item| {
-            matches!(
-                item.allocator_provider,
-                AllocatorProvider::Custom | AllocatorProvider::Conflict
-            )
-        });
-        Self {
-            table,
-            pre_funcs,
-            live,
-            extra_roots,
-            has_custom_allocator,
-            has_unwinding_panic: None,
-            vtable_scope: None,
-            indirect_scope: None,
-        }
-    }
-
-    fn has_unwinding_panic(&mut self) -> bool {
-        *self
-            .has_unwinding_panic
-            .get_or_insert_with(|| program_has_unwinding_panic(self.table, self.pre_funcs))
-    }
-
-    fn vtables(&mut self) -> Result<&WitnessVtableScope, String> {
-        if self.vtable_scope.is_none() {
-            self.vtable_scope = Some(build_witness_vtable_scope(self.table, self.live));
-        }
-        match self.vtable_scope.as_ref().expect("initialized above") {
-            Ok(scope) => Ok(scope),
-            Err(err) => Err(err.clone()),
-        }
-    }
-
-    fn indirect(&mut self) -> Result<&WitnessIndirectScope, String> {
-        if self.indirect_scope.is_none() {
-            self.indirect_scope = Some(build_witness_indirect_scope(
-                self.table,
-                self.pre_funcs,
-                self.live,
-                self.extra_roots,
-            ));
-        }
-        match self.indirect_scope.as_ref().expect("initialized above") {
-            Ok(scope) => Ok(scope),
-            Err(err) => Err(err.clone()),
-        }
-    }
-}
-
-fn build_witness_vtable_scope(
-    table: &BTreeMap<JsName, LinkItem>,
-    live: &BTreeSet<JsName>,
-) -> Result<WitnessVtableScope, String> {
-    let mut drops = Vec::new();
-    let mut methods: BTreeMap<u32, Vec<JsName>> = BTreeMap::new();
-    for name in live {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        if item.kind != ItemKind::Vtable {
-            continue;
-        }
-        let (Some(body), Some(interns)) = (item.jir.body.as_ref(), item.jir.interns()) else {
-            return Err(format!("live vtable `{name}` lacks JIR body or interns"));
-        };
-        let BodyKind::Vtable { entries, .. } = &body.kind else {
-            return Err(format!("live vtable `{name}` has non-vtable body kind"));
-        };
-        for (slot, entry) in entries.iter().enumerate() {
-            match entry {
-                VtableEntry::Drop(Some(d)) => {
-                    let s = interns.str(d.link_name).ok_or_else(|| {
-                        format!("live vtable `{name}` drop entry has invalid str")
-                    })?;
-                    drops.push(JsName::new(s.to_owned()));
-                }
-                VtableEntry::Method(m) => {
-                    let s = interns.str(m.link_name).ok_or_else(|| {
-                        format!("live vtable `{name}` slot {slot} has invalid str")
-                    })?;
-                    methods
-                        .entry(slot as u32)
-                        .or_default()
-                        .push(JsName::new(s.to_owned()));
-                }
-                _ => {}
-            }
-        }
-    }
-    Ok(WitnessVtableScope { drops, methods })
-}
-
-fn build_witness_indirect_scope(
-    table: &BTreeMap<JsName, LinkItem>,
-    pre_funcs: &BTreeMap<JsName, Result<Func, Decline>>,
-    live: &BTreeSet<JsName>,
-    extra_roots: &[String],
-) -> Result<WitnessIndirectScope, String> {
-    let mut static_fn_refs = Vec::new();
-    for name in live {
-        let Some(item) = table.get(name) else {
-            continue;
-        };
-        match item.kind {
-            ItemKind::Fn => {
-                if !pre_funcs.get(name).is_some_and(Result::is_ok) {
-                    return Err(format!(
-                        "unbounded indirect call: live function `{name}` has no JIR body"
-                    ));
-                }
-            }
-            ItemKind::Vtable | ItemKind::Alloc | ItemKind::Import => {}
-            _ => {
-                for r in &item.refs {
-                    if pre_funcs.get(r).is_some_and(Result::is_ok)
-                        || table
-                            .get(r)
-                            .is_some_and(|it| matches!(it.kind, ItemKind::Fn | ItemKind::Import))
-                    {
-                        static_fn_refs.push(r.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    let mut scan = RefScan::default();
-    let mut by_item: BTreeMap<ItemId, Vec<JsName>> = BTreeMap::new();
-    for (name, res) in pre_funcs {
-        let Ok(func) = res else { continue };
-        by_item.entry(func.item).or_default().push(name.clone());
-        let interns = table.get(name).and_then(|it| it.jir.interns());
-        let types = interns.map(|i| &i.types);
-        if let (Some(item), Some(types)) = (table.get(name), types) {
-            let is_root = item.linkage.root || extra_roots.iter().any(|r| r == name.as_str());
-            if is_root
-                && func
-                    .sig
-                    .arguments
-                    .iter()
-                    .any(|&arg_ty| type_contains_fn_ptr(arg_ty, types, &mut BTreeSet::new()))
-            {
-                return Err(format!(
-                    "unbounded indirect call: root `{name}` accepts a function pointer"
-                ));
-            }
-        }
-        for block in &func.blocks {
-            for op in block.all_ops() {
-                refs::scan_op(func, op, types, &mut scan);
-                if let Some(args) = op_fn_ptr_boundary_args(op, interns, |s| {
-                    pre_funcs.get(s).is_some_and(Result::is_ok)
-                }) {
-                    let Some(types) = types else {
-                        return Err(format!(
-                            "unbounded indirect call: missing types for `{name}`"
-                        ));
-                    };
-                    if let Some(res_val) = op.result {
-                        if let Some(vdef) = func.values.get(res_val) {
-                            if type_contains_fn_ptr(vdef.ty, types, &mut BTreeSet::new()) {
-                                return Err(format!(
-                                    "unbounded indirect call: external/host op in `{name}` returns a fn ptr"
-                                ));
-                            }
-                        }
-                    }
-                    if args.iter().any(|arg| {
-                        func.values.get(*arg).is_some_and(|vdef| {
-                            type_contains_fn_ptr(vdef.ty, types, &mut BTreeSet::new())
-                        })
-                    }) {
-                        return Err(format!(
-                            "unbounded indirect call: external/host op in `{name}` receives a fn ptr"
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    Ok(WitnessIndirectScope {
-        scan,
-        by_item,
-        static_fn_refs,
-    })
-}
-
-fn verify_protected_block_cannot_throw(
-    pre_func: &Func,
-    block: &crate::jir::repr::RBlock,
-    interns: &Interns,
-    cx: &mut InvokeCheckCx<'_>,
-) -> Result<(), String> {
-    let mut queue = VecDeque::new();
-    let mut visited_callees = BTreeSet::new();
-    for op in block.all_ops() {
-        check_op_no_throw(pre_func, op, interns, cx, &mut visited_callees, &mut queue)?;
-    }
-    drain_callee_queue(cx, &mut visited_callees, &mut queue)
-}
-
-fn drain_callee_queue(
-    cx: &mut InvokeCheckCx<'_>,
-    visited_callees: &mut BTreeSet<JsName>,
-    queue: &mut VecDeque<JsName>,
-) -> Result<(), String> {
-    while let Some(callee_name) = queue.pop_front() {
-        if is_panic_impl_item(cx.table, cx.pre_funcs, &callee_name) {
-            continue;
-        }
-        if let Some(Ok(callee_func)) = cx.pre_funcs.get(&callee_name) {
-            let callee_interns = cx
-                .table
-                .get(&callee_name)
-                .and_then(|item| item.jir.interns())
-                .ok_or_else(|| format!("callee `{callee_name}` missing JIR interns"))?;
-            if callee_func.blocks.is_empty() {
-                continue;
-            }
-            let mut visited_blocks = vec![false; callee_func.blocks.len()];
-            let mut work = vec![RBlockId(0)];
-            while let Some(bi) = work.pop() {
-                if visited_blocks.get(bi.0 as usize).copied().unwrap_or(true) {
-                    continue;
-                }
-                visited_blocks[bi.0 as usize] = true;
-                let cb = &callee_func.blocks[bi];
-                if matches!(cb.term, RTerm::Throw(_)) {
-                    return Err(format!(
-                        "callee `{callee_name}` reaches RTerm::Throw at bb{}",
-                        bi.0
-                    ));
-                }
-                match &cb.term {
-                    RTerm::Invoke { op, normal, unwind } => {
-                        work.push(normal.0);
-                        for plain_op in &cb.plain_ops {
-                            check_op_no_throw(
-                                callee_func,
-                                plain_op,
-                                callee_interns,
-                                cx,
-                                visited_callees,
-                                queue,
-                            )?;
-                        }
-                        if op_no_throw_isolated(
-                            callee_func,
-                            op,
-                            callee_interns,
-                            cx,
-                            visited_callees,
-                        )
-                        .is_err()
-                        {
-                            work.push(unwind.0);
-                        }
-                    }
-                    other => {
-                        for op in &cb.plain_ops {
-                            check_op_no_throw(
-                                callee_func,
-                                op,
-                                callee_interns,
-                                cx,
-                                visited_callees,
-                                queue,
-                            )?;
-                        }
-                        for succ in other.successors() {
-                            work.push(succ);
-                        }
-                    }
-                }
-            }
-        } else {
-            let item = cx
-                .table
-                .get(&callee_name)
-                .ok_or_else(|| format!("unresolved callee `{callee_name}` may throw"))?;
-            match item.kind {
-                ItemKind::Alloc => {
-                    if cx.has_custom_allocator {
-                        return Err(format!(
-                            "allocator shim `{callee_name}` with custom allocator may throw"
-                        ));
-                    }
-                }
-                ItemKind::Import => {
-                    return Err(format!("foreign import `{callee_name}` may throw"));
-                }
-                ItemKind::Fn => {
-                    return Err(format!(
-                        "JIR-declined or opaque function `{callee_name}` may throw"
-                    ));
-                }
-                other => {
-                    return Err(format!(
-                        "callee `{callee_name}` of kind {other:?} may throw"
-                    ));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn op_no_throw_isolated(
-    func: &Func,
-    op: &Op,
-    interns: &Interns,
-    cx: &mut InvokeCheckCx<'_>,
-    outer_visited: &BTreeSet<JsName>,
-) -> Result<(), String> {
-    let mut sub_visited = outer_visited.clone();
-    let mut sub_queue = VecDeque::new();
-    check_op_no_throw(func, op, interns, cx, &mut sub_visited, &mut sub_queue)?;
-    drain_callee_queue(cx, &mut sub_visited, &mut sub_queue)
-}
-
-fn enqueue_callee(name: JsName, visited: &mut BTreeSet<JsName>, queue: &mut VecDeque<JsName>) {
-    if visited.insert(name.clone()) {
-        queue.push_back(name);
-    }
-}
-
-fn enqueue_callee_str(name: &str, visited: &mut BTreeSet<JsName>, queue: &mut VecDeque<JsName>) {
-    if !visited.contains(name) {
-        let owned = JsName::new(name.to_owned());
-        visited.insert(owned.clone());
-        queue.push_back(owned);
-    }
-}
-
-fn check_op_no_throw(
-    func: &Func,
-    op: &Op,
-    interns: &Interns,
-    cx: &mut InvokeCheckCx<'_>,
-    visited: &mut BTreeSet<JsName>,
-    queue: &mut VecDeque<JsName>,
-) -> Result<(), String> {
-    match classify_op_throw(func, op, interns, || cx.has_unwinding_panic()) {
-        OpThrow::CannotThrow => Ok(()),
-        OpThrow::DirectThrow(reason) => Err(reason.to_string()),
-        OpThrow::DirectCallee(name) => {
-            enqueue_callee_str(name, visited, queue);
-            Ok(())
-        }
-        OpThrow::ForeignCallee(sym) => {
-            if !cx.table.contains_key(sym) {
-                return Err(format!("unresolved foreign symbol `{sym}` may throw"));
-            }
-            enqueue_callee_str(sym, visited, queue);
-            Ok(())
-        }
-        OpThrow::DynamicDrop => {
-            for name in cx.vtables()?.drops.clone() {
-                enqueue_callee(name, visited, queue);
-            }
-            Ok(())
-        }
-        OpThrow::VirtualCall { slot } => {
-            let targets = cx
-                .vtables()?
-                .methods
-                .get(&slot)
-                .ok_or_else(|| format!("unbounded virtual call at slot {slot}"))?
-                .clone();
-            for name in targets {
-                enqueue_callee(name, visited, queue);
-            }
-            Ok(())
-        }
-        OpThrow::IndirectCall { signature } => {
-            let indirect = cx.indirect()?;
-            let targets = indirect
-                .scan
-                .fn_pointer_targets
-                .get(&signature)
-                .ok_or_else(|| {
-                    format!("unbounded indirect call for signature ty#{}", signature.0)
-                })?;
-            let mut names = indirect.static_fn_refs.clone();
-            for item_id in indirect.scan.named.iter().chain(targets.iter()) {
-                let item_names = indirect
-                    .by_item
-                    .get(item_id)
-                    .ok_or_else(|| format!("indirect target {item_id:?} has no JIR item"))?;
-                names.extend(item_names.iter().cloned());
-            }
-            for name in names {
-                enqueue_callee(name, visited, queue);
-            }
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 #[allow(
     clippy::too_many_lines,
     reason = "unit tests build multi-block witness fixtures inline"
 )]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::invoke_check::witness_is_non_throwing_sysroot_member;
     use super::*;
     use crate::jir::origin::CallerLocation;
     use crate::jir::repr::{FuncBuilder, RAssertMessage};
@@ -2200,7 +1303,6 @@ mod tests {
         IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor, TypeKind, TypeMeta,
     };
     use crate::jir::OriginId;
-    use crate::opt::prune_invoke::is_non_throwing_sysroot_shim_member;
 
     const I32: TypeId = TypeId(1);
 
@@ -2616,8 +1718,23 @@ mod tests {
             "nv_resize_zero_ta",
         ] {
             assert!(
-                is_non_throwing_sysroot_shim_member(sym),
-                "sysroot allowlist missing `{sym}`"
+                witness_is_non_throwing_sysroot_member(sym),
+                "independent witness sysroot allowlist missing `{sym}`"
+            );
+        }
+        for throwing in [
+            "bstr_utf8_bytes",
+            "bstr_str_in",
+            "bstr_ref",
+            "bstr_ref_in",
+            "bstr_sub",
+            "bstr_sub_from",
+            "bstr_sub_to",
+            "js_panic_error",
+        ] {
+            assert!(
+                !witness_is_non_throwing_sysroot_member(throwing),
+                "independent witness sysroot allowlist must reject throwing helper `{throwing}`"
             );
         }
     }
@@ -2920,10 +2037,10 @@ mod tests {
         b.terminate(merged, RTerm::Return(Some(j)));
 
         let func = b.finish();
-        let witness_at = |site_block, guard_block, cond| {
+        let witness_at = |site_block, idx, guard_block, cond| {
             [Witness::BoundsRemoved {
                 block: site_block,
-                index: i,
+                index: idx,
                 length: len,
                 fact: BoundsFact::Dominating {
                     block: guard_block,
@@ -2935,14 +2052,32 @@ mod tests {
             }]
         };
 
-        // Valid `Site::Edge`: `guarded` is entered by a single arm of `entry`'s switch on `cond_a`.
-        assert!(check_all(&witness_at(target, guarded, cond_a), &func, &tbl).is_ok());
+        // Valid `Site::Edge`: `guarded` is entered by a single arm of `entry`'s switch on `cond_a` (`i < len`).
+        assert!(check_all(&witness_at(target, i, guarded, cond_a), &func, &tbl).is_ok());
 
-        // Valid `Site::Assert`: `other` contains an `Assert` on `cond_b` and dominates `merged`.
-        assert!(check_all(&witness_at(merged, other, cond_b), &func, &tbl).is_ok());
+        // Valid `Site::Assert`: `other` contains an `Assert` on `cond_b` (`j < len`) and dominates `merged`.
+        assert!(check_all(&witness_at(merged, j, other, cond_b), &func, &tbl).is_ok());
+
+        // Rejected: `cond_b` proves `j < len`, NOT `i < len`!
+        let err = check_all(&witness_at(merged, i, other, cond_b), &func, &tbl)
+            .expect_err("dominating guard on j < len must not justify bounds check on i < len");
+        assert!(matches!(
+            err,
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::DominatingGuardMismatch { .. })
+        ));
+
+        // Rejected: `other` is the FALSE arm of `entry`'s switch on `cond_a` (`i < len` is FALSE there!).
+        let err = check_all(&witness_at(other, i, other, cond_a), &func, &tbl)
+            .expect_err("false arm of switch on i < len must be rejected");
+        assert!(matches!(
+            err,
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::DominatingGuardMismatch { .. })
+        ));
 
         // Rejected: `cond_b` exists in `other`, NOT established at `guarded`.
-        let err = check_all(&witness_at(target, guarded, cond_b), &func, &tbl)
+        let err = check_all(&witness_at(target, i, guarded, cond_b), &func, &tbl)
             .expect_err("unrelated cond tested in another block must be rejected");
         assert!(matches!(
             err,
@@ -2958,7 +2093,7 @@ mod tests {
 
         // Rejected: `entry` terminates with a `Switch` on `cond_a`, but citing `entry` itself
         // dominates both branches (including the false branch `other`), so it must not pass.
-        let err = check_all(&witness_at(other, entry, cond_a), &func, &tbl)
+        let err = check_all(&witness_at(other, i, entry, cond_a), &func, &tbl)
             .expect_err("switch block itself must not satisfy dominating guard check");
         assert!(matches!(
             err,
@@ -2974,7 +2109,7 @@ mod tests {
 
         // Rejected: `merged` is reached by BOTH arms of `other`'s switch on `cond_b`, so `cond_b`
         // is not decided on entry to `merged`.
-        let err = check_all(&witness_at(merged, merged, cond_b), &func, &tbl)
+        let err = check_all(&witness_at(merged, j, merged, cond_b), &func, &tbl)
             .expect_err("multi-arm switch target must be rejected as an edge guard");
         assert!(matches!(
             err,
@@ -3071,6 +2206,17 @@ mod tests {
             OriginId(0),
         );
         let c10_copy = b.op(entry, OpKind::Copy(c10), U32, OriginId(0));
+        let masked_3 = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::BitAnd,
+                l: p_idx,
+                r: c3,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
         b.terminate(entry, RTerm::Return(Some(p_idx)));
         let func = b.finish();
 
@@ -3089,10 +2235,23 @@ mod tests {
         // Valid exact and conservative bounds against concrete Const operands.
         assert!(check_all(&mk(c3, c8, 3, 8), &func, &tbl).is_ok());
         assert!(check_all(&mk(c3, c8, 5, 6), &func, &tbl).is_ok());
-        // Valid non-constant range-inferred bounds are never false-rejected.
-        assert!(check_all(&mk(p_idx, p_len, 3, 8), &func, &tbl).is_ok());
-        assert!(check_all(&mk(c3, p_len, 3, 8), &func, &tbl).is_ok());
-        assert!(check_all(&mk(p_idx, c8, 3, 8), &func, &tbl).is_ok());
+        // Valid non-constant bitmask bound: `(p_idx & 3) <= 3 < 8`.
+        assert!(check_all(&mk(masked_3, c8, 3, 8), &func, &tbl).is_ok());
+
+        // Forged non-constant `Numeric` witnesses on unconstrained parameters MUST fail closed!
+        for forged in [
+            mk(p_idx, p_len, 3, 8),
+            mk(c3, p_len, 3, 8),
+            mk(p_idx, c8, 3, 8),
+        ] {
+            let err = check_all(&forged, &func, &tbl)
+                .expect_err("forged numeric bound on unconstrained param must be rejected");
+            assert!(matches!(
+                err,
+                WitnessError::Witness { cause, .. }
+                    if matches!(*cause, WitnessError::NumericBoundUnproven { .. })
+            ));
+        }
 
         // Forged `Numeric` witness claiming `index_hi = 3` when concrete `index = 10` (direct + Copy).
         for idx in [c10, c10_copy] {
@@ -3142,5 +2301,1016 @@ mod tests {
                     }
                 )
         ));
+    }
+
+    fn mk_js_facts(peeled: TypeId, int: Option<IntFacts>) -> JsFacts {
+        JsFacts {
+            int,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        }
+    }
+
+    fn mk_u32_desc(id: TypeId) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(
+                id,
+                Some(IntFacts {
+                    signed: false,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+            ),
+        }
+    }
+
+    fn mk_bool_desc(id: TypeId) -> TypeDescriptor {
+        TypeDescriptor {
+            id,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts {
+                size: Some(1),
+                align: Some(1),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(id, None),
+        }
+    }
+
+    #[test]
+    fn dominating_witness_rejects_wrong_op_polarity_and_intervening_effect() {
+        const U32: TypeId = TypeId(201);
+        const BOOL: TypeId = TypeId(202);
+        let mut tbl = TypeTable::new();
+        tbl.insert(mk_u32_desc(U32));
+        tbl.insert(mk_bool_desc(BOOL));
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 201,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![U32, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let idx = b.param(U32, OriginId(0));
+        let len = b.param(U32, OriginId(0));
+        let ge_true = b.block();
+        let lt_true = b.block();
+        let after_effect = b.block();
+        let exit = b.block();
+
+        // Guard 1: `idx >= len` (wrong comparison op to justify `idx < len`!).
+        let ge_cond = b.op(
+            entry,
+            OpKind::Binary {
+                op: BinaryOp::Ge,
+                l: idx,
+                r: len,
+                ty: U32,
+            },
+            BOOL,
+            OriginId(0),
+        );
+        b.terminate(
+            entry,
+            RTerm::Switch {
+                scrut: ge_cond,
+                scrut_ty: BOOL,
+                cases: vec![(0, lt_true, Vec::new())],
+                default: (ge_true, Vec::new()),
+            },
+        );
+        b.terminate(ge_true, RTerm::Return(Some(idx)));
+
+        // `lt_true` is the `0` arm of `idx >= len` -> genuinely establishes `idx < len`!
+        // Put an observable ordinary call in `lt_true` before jumping to `after_effect`.
+        b.op(
+            lt_true,
+            OpKind::Call {
+                callee: Callee::Direct {
+                    item: ItemId {
+                        definition: DefinitionId {
+                            crate_id: 9,
+                            local_hash: 9,
+                        },
+                        instantiation: 0,
+                    },
+                    link_name: crate::jir::interns::StrId(0),
+                },
+                semantic: CallSemantic::Ordinary,
+                host: None,
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+            },
+            U32,
+            OriginId(0),
+        );
+        b.terminate(lt_true, RTerm::Goto(after_effect, Vec::new()));
+        b.terminate(after_effect, RTerm::Goto(exit, Vec::new()));
+        b.terminate(exit, RTerm::Return(Some(len)));
+        let func = b.finish();
+
+        // Wrong arm (`ge_true` has `idx >= len`, NOT `idx < len`) MUST be rejected.
+        let wrong_op = [Witness::BoundsRemoved {
+            block: ge_true,
+            index: idx,
+            length: len,
+            fact: BoundsFact::Dominating {
+                block: ge_true,
+                cond: ge_cond,
+                offset_index: 0,
+                offset_fact: 0,
+                strict: true,
+            },
+        }];
+        assert!(matches!(
+            check_all(&wrong_op, &func, &tbl).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::DominatingGuardMismatch { .. })
+        ));
+
+        // Intervening ordinary call between `lt_true` and `after_effect` MUST be rejected.
+        let effect_between = [Witness::BoundsRemoved {
+            block: after_effect,
+            index: idx,
+            length: len,
+            fact: BoundsFact::Dominating {
+                block: lt_true,
+                cond: ge_cond,
+                offset_index: 0,
+                offset_fact: 0,
+                strict: true,
+            },
+        }];
+        assert!(matches!(
+            check_all(&effect_between, &func, &tbl).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::DominatingGuardMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn monotone_arena_provenance_accepts_real_field_and_block_param_and_rejects_forged() {
+        use crate::analysis::arena::{ArenaFieldKind, ArenaInvariant, ProgramBoundsFacts};
+        use crate::jir::repr::Proj;
+        use crate::jir::types::{FieldDescriptor, FieldKey, NominalForm, VariantDescriptor};
+
+        const U32: TypeId = TypeId(210);
+        const NODE: TypeId = TypeId(211);
+        const SLICE_NODE: TypeId = TypeId(212);
+        const REF_SLICE_NODE: TypeId = TypeId(213);
+        const REF_U32: TypeId = TypeId(214);
+        let node_def = DefinitionId {
+            crate_id: 5,
+            local_hash: 42,
+        };
+        let mut tbl = TypeTable::new();
+        tbl.insert(mk_u32_desc(U32));
+        tbl.insert(TypeDescriptor {
+            id: NODE,
+            name: None,
+            kind: TypeKind::Adt {
+                def: node_def,
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: vec![VariantDescriptor {
+                    name: crate::jir::interns::StrId(0),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                    fields: vec![
+                        FieldDescriptor {
+                            key: FieldKey::Index(0),
+                            ty: U32,
+                            offset: 0,
+                        },
+                        FieldDescriptor {
+                            key: FieldKey::Index(1),
+                            ty: U32,
+                            offset: 4,
+                        },
+                    ],
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(NODE, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: SLICE_NODE,
+            name: None,
+            kind: TypeKind::Slice(NODE),
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: mk_js_facts(SLICE_NODE, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_SLICE_NODE,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_NODE,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(REF_SLICE_NODE, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(REF_U32, None),
+        });
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 211,
+            },
+            instantiation: 0,
+        };
+        let mut b = FuncBuilder::new(
+            item,
+            Signature {
+                abi: AbiSignature::default(),
+                arguments: vec![REF_SLICE_NODE, U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let nodes = b.param(REF_SLICE_NODE, OriginId(0));
+        let bogus_idx = b.param(U32, OriginId(0));
+        let hdr = b.block();
+        let cur = b.block_param(hdr, U32, OriginId(0));
+        let bogus_cur = b.block_param(hdr, U32, OriginId(0));
+
+        let len = b.op(
+            entry,
+            OpKind::Unary {
+                op: UnaryOp::PtrMetadata,
+                v: nodes,
+                ty: U32,
+            },
+            U32,
+            OriginId(0),
+        );
+        let c0 = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            OriginId(0),
+        );
+        // Load field 0 from `nodes[0]` (proven AlwaysValid arena index!).
+        let f0_ptr = b.op(
+            entry,
+            OpKind::BorrowView {
+                root: Root::Value(nodes),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(c0),
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: false,
+            },
+            REF_U32,
+            OriginId(0),
+        );
+        let f0_val = b.op(entry, OpKind::Deref(f0_ptr), U32, OriginId(0));
+        let exit = b.block();
+        b.terminate(entry, RTerm::Goto(hdr, vec![f0_val, bogus_idx]));
+        // Real 2-edge loop backedge: `next = nodes[cur].0`, passing `(next, bogus_idx)` back to `hdr`.
+        let next_ptr = b.op(
+            hdr,
+            OpKind::BorrowView {
+                root: Root::Value(nodes),
+                path: vec![
+                    Proj::Deref,
+                    Proj::Index(cur),
+                    Proj::Field { field: 0, ty: U32 },
+                ],
+                mutable: false,
+            },
+            REF_U32,
+            OriginId(0),
+        );
+        let next_val = b.op(hdr, OpKind::Deref(next_ptr), U32, OriginId(0));
+        b.terminate(
+            hdr,
+            RTerm::Switch {
+                scrut: cur,
+                scrut_ty: U32,
+                cases: vec![(0, exit, Vec::new())],
+                default: (hdr, vec![next_val, bogus_idx]),
+            },
+        );
+        b.terminate(exit, RTerm::Return(Some(cur)));
+        let func = b.finish();
+
+        let mut facts = ProgramBoundsFacts::default();
+        let mut fields = BTreeMap::new();
+        fields.insert(0, ArenaFieldKind::AlwaysValid);
+        facts.arenas.insert(
+            node_def,
+            ArenaInvariant {
+                elem_def: node_def,
+                fields,
+                holder_fields: BTreeSet::new(),
+            },
+        );
+
+        // 1. Valid `Field(0)` provenance succeeds!
+        let ok_field = [Witness::BoundsRemoved {
+            block: entry,
+            index: f0_val,
+            length: len,
+            fact: BoundsFact::MonotoneArena {
+                elem_def: node_def,
+                sentinel: None,
+                source: ArenaIndexSource::Field(0),
+            },
+        }];
+        assert!(check_all_with_context(&ok_field, &func, &tbl, Some(&facts)).is_ok());
+
+        // 2. Forged `Field(0)` where `site.index` is unconstrained `bogus_idx` MUST fail!
+        let forged_field = [Witness::BoundsRemoved {
+            block: entry,
+            index: bogus_idx,
+            length: len,
+            fact: BoundsFact::MonotoneArena {
+                elem_def: node_def,
+                sentinel: None,
+                source: ArenaIndexSource::Field(0),
+            },
+        }];
+        assert!(matches!(
+            check_all_with_context(&forged_field, &func, &tbl, Some(&facts)).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::ArenaProvenanceMismatch { .. })
+        ));
+
+        // 3. Valid `BlockParam` grounded by `f0_val` succeeds!
+        let ok_bp = [Witness::BoundsRemoved {
+            block: hdr,
+            index: cur,
+            length: len,
+            fact: BoundsFact::MonotoneArena {
+                elem_def: node_def,
+                sentinel: None,
+                source: ArenaIndexSource::BlockParam { param: cur },
+            },
+        }];
+        assert!(check_all_with_context(&ok_bp, &func, &tbl, Some(&facts)).is_ok());
+
+        // 4. Forged `BlockParam`: `site.index = bogus_idx != cur` MUST fail!
+        let forged_bp_mismatch = [Witness::BoundsRemoved {
+            block: hdr,
+            index: bogus_idx,
+            length: len,
+            fact: BoundsFact::MonotoneArena {
+                elem_def: node_def,
+                sentinel: None,
+                source: ArenaIndexSource::BlockParam { param: cur },
+            },
+        }];
+        assert!(matches!(
+            check_all_with_context(&forged_bp_mismatch, &func, &tbl, Some(&facts)).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::ArenaProvenanceMismatch { .. })
+        ));
+
+        // 5. Forged `BlockParam`: `bogus_cur` receives unconstrained `bogus_idx` MUST fail!
+        let forged_bp_ungrounded = [Witness::BoundsRemoved {
+            block: hdr,
+            index: bogus_cur,
+            length: len,
+            fact: BoundsFact::MonotoneArena {
+                elem_def: node_def,
+                sentinel: None,
+                source: ArenaIndexSource::BlockParam { param: bogus_cur },
+            },
+        }];
+        assert!(matches!(
+            check_all_with_context(&forged_bp_ungrounded, &func, &tbl, Some(&facts)).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::ArenaProvenanceMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn local_bounded_vec_rejects_unbounded_write_and_wrong_load_source() {
+        use crate::jir::repr::Proj;
+        use crate::jir::semantic::StandardOperation;
+        use crate::jir::types::{
+            AllocatorIdentity, FieldDescriptor, FieldKey, NominalForm, RepresentationCandidate,
+            VariantDescriptor,
+        };
+
+        const U32: TypeId = TypeId(220);
+        const VEC_U32: TypeId = TypeId(221);
+        const REF_MUT_VEC: TypeId = TypeId(222);
+        const SLICE_U32: TypeId = TypeId(223);
+        const REF_SLICE_U32: TypeId = TypeId(224);
+        const REF_U32: TypeId = TypeId(225);
+        const UNIT: TypeId = TypeId(226);
+
+        let mut tbl = TypeTable::new();
+        tbl.insert(mk_u32_desc(U32));
+        tbl.insert(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                zst: true,
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(UNIT, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: VEC_U32,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 2,
+                    local_hash: 221,
+                },
+                form: NominalForm::Struct,
+                args: vec![U32],
+                variants: vec![VariantDescriptor {
+                    name: crate::jir::interns::StrId(0),
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                    fields: vec![FieldDescriptor {
+                        key: FieldKey::Index(0),
+                        ty: U32,
+                        offset: 0,
+                    }],
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(12),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta {
+                candidate: RepresentationCandidate::Vec,
+                allocator: AllocatorIdentity::Global,
+                ..TypeMeta::default()
+            },
+            js: mk_js_facts(VEC_U32, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_MUT_VEC,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: VEC_U32,
+                mutable: true,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(REF_MUT_VEC, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: mk_js_facts(SLICE_U32, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_SLICE_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(REF_SLICE_U32, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(REF_U32, None),
+        });
+
+        let build_case = |push_unbounded: bool| {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 220,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(
+                item,
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: vec![REF_SLICE_U32, U32],
+                    result: U32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let other_slice = b.param(REF_SLICE_U32, OriginId(0));
+            let unconstrained = b.param(U32, OriginId(0));
+            let c8 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 8, bytes: 4 }),
+                U32,
+                OriginId(0),
+            );
+            let c3 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 3, bytes: 4 }),
+                U32,
+                OriginId(0),
+            );
+            let c0 = b.op(
+                entry,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                U32,
+                OriginId(0),
+            );
+            let vec_val = b.op(
+                entry,
+                OpKind::Call {
+                    callee: Callee::Nop,
+                    semantic: CallSemantic::Standard(StandardOperation::VecNew),
+                    host: None,
+                    function: None,
+                    args: Vec::new(),
+                    track_caller: CallerLocation::None,
+                },
+                VEC_U32,
+                OriginId(0),
+            );
+            let vec_ref = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(vec_val),
+                    path: Vec::new(),
+                    mutable: true,
+                },
+                REF_MUT_VEC,
+                OriginId(0),
+            );
+            // Push bounded `3 < 8`.
+            b.op(
+                entry,
+                OpKind::Call {
+                    callee: Callee::Nop,
+                    semantic: CallSemantic::Standard(StandardOperation::VecPush),
+                    host: None,
+                    function: None,
+                    args: vec![vec_ref, c3],
+                    track_caller: CallerLocation::None,
+                },
+                UNIT,
+                OriginId(0),
+            );
+            if push_unbounded {
+                // Push unconstrained param (violates `< 8`!).
+                b.op(
+                    entry,
+                    OpKind::Call {
+                        callee: Callee::Nop,
+                        semantic: CallSemantic::Standard(StandardOperation::VecPush),
+                        host: None,
+                        function: None,
+                        args: vec![vec_ref, unconstrained],
+                        track_caller: CallerLocation::None,
+                    },
+                    UNIT,
+                    OriginId(0),
+                );
+            }
+            let elem_ref = b.op(
+                entry,
+                OpKind::Call {
+                    callee: Callee::Nop,
+                    semantic: CallSemantic::Standard(StandardOperation::VecIndex),
+                    host: None,
+                    function: None,
+                    args: vec![vec_ref, c0],
+                    track_caller: CallerLocation::None,
+                },
+                REF_U32,
+                OriginId(0),
+            );
+            let load_from_vec = b.op(entry, OpKind::Deref(elem_ref), U32, OriginId(0));
+            let other_ref = b.op(
+                entry,
+                OpKind::BorrowView {
+                    root: Root::Value(other_slice),
+                    path: vec![Proj::Deref, Proj::Index(c0)],
+                    mutable: false,
+                },
+                REF_U32,
+                OriginId(0),
+            );
+            let load_from_other = b.op(entry, OpKind::Deref(other_ref), U32, OriginId(0));
+            b.terminate(entry, RTerm::Return(Some(load_from_vec)));
+            (b.finish(), vec_val, load_from_vec, load_from_other, c8)
+        };
+
+        // 1. Valid local bounded vec (only bounded writes) passes!
+        let (good_func, vec_val, load_from_vec, load_from_other, c8) = build_case(false);
+        let ok_w = [Witness::BoundsRemoved {
+            block: FuncBuilder::ENTRY,
+            index: load_from_vec,
+            length: c8,
+            fact: BoundsFact::LocalBoundedVec {
+                vec_root: LocalVecRoot::Value(vec_val),
+                load_val: load_from_vec,
+                sub_offset: SubOffset::Zero,
+            },
+        }];
+        assert!(check_all(&ok_w, &good_func, &tbl).is_ok());
+
+        // 2. Forged `load_val` reading from `other_slice` (NOT `vec_val`) MUST fail!
+        let wrong_load = [Witness::BoundsRemoved {
+            block: FuncBuilder::ENTRY,
+            index: load_from_other,
+            length: c8,
+            fact: BoundsFact::LocalBoundedVec {
+                vec_root: LocalVecRoot::Value(vec_val),
+                load_val: load_from_other,
+                sub_offset: SubOffset::Zero,
+            },
+        }];
+        assert!(matches!(
+            check_all(&wrong_load, &good_func, &tbl).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::LocalVecWriteUnproven { .. })
+        ));
+
+        // 3. Unbounded write to `vec_val` MUST fail!
+        let (bad_func, bad_vec, bad_load, _, bad_c8) = build_case(true);
+        let unbounded_w = [Witness::BoundsRemoved {
+            block: FuncBuilder::ENTRY,
+            index: bad_load,
+            length: bad_c8,
+            fact: BoundsFact::LocalBoundedVec {
+                vec_root: LocalVecRoot::Value(bad_vec),
+                load_val: bad_load,
+                sub_offset: SubOffset::Zero,
+            },
+        }];
+        assert!(matches!(
+            check_all(&unbounded_w, &bad_func, &tbl).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::LocalVecWriteUnproven { .. })
+        ));
+    }
+
+    #[test]
+    fn slice_cursor_loop_witness_accepts_valid_and_rejects_bad_init_or_step() {
+        use crate::jir::repr::Proj;
+
+        const U32: TypeId = TypeId(230);
+        const BOOL: TypeId = TypeId(231);
+        const SLICE_U32: TypeId = TypeId(232);
+        const REF_SLICE_U32: TypeId = TypeId(233);
+        const REF_U32: TypeId = TypeId(234);
+
+        let mut tbl = TypeTable::new();
+        tbl.insert(mk_u32_desc(U32));
+        tbl.insert(mk_bool_desc(BOOL));
+        tbl.insert(TypeDescriptor {
+            id: SLICE_U32,
+            name: None,
+            kind: TypeKind::Slice(U32),
+            layout: LayoutFacts::default(),
+            meta: TypeMeta::default(),
+            js: mk_js_facts(SLICE_U32, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_SLICE_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: SLICE_U32,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(8),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(REF_SLICE_U32, None),
+        });
+        tbl.insert(TypeDescriptor {
+            id: REF_U32,
+            name: None,
+            kind: TypeKind::Reference {
+                pointee: U32,
+                mutable: false,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js_facts(REF_U32, None),
+        });
+
+        let build = |init_val: u128, step_val: u128| {
+            let item = ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 230,
+                },
+                instantiation: 0,
+            };
+            let mut b = FuncBuilder::new(
+                item,
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: vec![REF_SLICE_U32],
+                    result: U32,
+                },
+            );
+            let preheader = FuncBuilder::ENTRY;
+            let header = b.block();
+            let direct = b.block();
+            let body = b.block();
+            let exit = b.block();
+            let src = b.param(REF_SLICE_U32, OriginId(0));
+            let len = b.op(
+                preheader,
+                OpKind::Unary {
+                    op: UnaryOp::PtrMetadata,
+                    v: src,
+                    ty: U32,
+                },
+                U32,
+                OriginId(0),
+            );
+            let init = b.op(
+                preheader,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: init_val,
+                    bytes: 4,
+                }),
+                U32,
+                OriginId(0),
+            );
+            b.terminate(preheader, RTerm::Goto(header, vec![init]));
+
+            let cursor = b.block_param(header, U32, OriginId(0));
+            let cond = b.op(
+                header,
+                OpKind::Binary {
+                    op: BinaryOp::Lt,
+                    l: cursor,
+                    r: len,
+                    ty: U32,
+                },
+                BOOL,
+                OriginId(0),
+            );
+            b.terminate(
+                header,
+                RTerm::Switch {
+                    scrut: cond,
+                    scrut_ty: BOOL,
+                    cases: vec![(0, exit, Vec::new())],
+                    default: (direct, vec![cursor]),
+                },
+            );
+
+            let body_cursor = b.block_param(direct, U32, OriginId(0));
+            let _item_ref = b.op(
+                direct,
+                OpKind::BorrowView {
+                    root: Root::Value(src),
+                    path: vec![Proj::Deref, Proj::Index(body_cursor)],
+                    mutable: false,
+                },
+                REF_U32,
+                OriginId(0),
+            );
+            let step = b.op(
+                direct,
+                OpKind::Const(ConstTree::Scalar {
+                    bits: step_val,
+                    bytes: 4,
+                }),
+                U32,
+                OriginId(0),
+            );
+            let next = b.op(
+                direct,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: body_cursor,
+                    r: step,
+                    ty: U32,
+                },
+                U32,
+                OriginId(0),
+            );
+            b.terminate(direct, RTerm::Goto(body, Vec::new()));
+            b.terminate(body, RTerm::Goto(header, vec![next]));
+            b.terminate(exit, RTerm::Return(Some(len)));
+            let func = b.finish();
+            let w = Witness::SliceCursorLoop {
+                preheader,
+                header,
+                direct,
+                body,
+                exit,
+                source: src,
+                len,
+                bound_len: len,
+                cursor,
+                body_cursor,
+                next,
+            };
+            (func, w)
+        };
+
+        let (ok_func, ok_w) = build(0, 1);
+        assert!(check_all(&[ok_w], &ok_func, &tbl).is_ok());
+
+        let (bad_init_func, bad_init_w) = build(1, 1);
+        assert!(matches!(
+            check_all(&[bad_init_w], &bad_init_func, &tbl).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::SliceCursorInvalid(_))
+        ));
+
+        let (bad_step_func, bad_step_w) = build(0, 2);
+        assert!(matches!(
+            check_all(&[bad_step_w], &bad_step_func, &tbl).unwrap_err(),
+            WitnessError::Witness { cause, .. }
+                if matches!(*cause, WitnessError::SliceCursorInvalid(_))
+        ));
+    }
+
+    #[test]
+    fn invoke_pruning_rejects_throwing_sysroot_helper_and_zombie() {
+        let mut interns = Interns::new();
+        interns.intern_type(table().get(I32).unwrap().clone());
+        let bad_sym = interns.intern_str("bstr_utf8_bytes");
+        let zombie_msg = interns.intern_str("unsupported");
+
+        for bad_op in [
+            OpKind::Call {
+                callee: Callee::Runtime {
+                    member: bad_sym,
+                    sysroot: true,
+                },
+                semantic: CallSemantic::Ordinary,
+                host: None,
+                function: None,
+                args: Vec::new(),
+                track_caller: CallerLocation::None,
+            },
+            OpKind::Zombie(zombie_msg),
+        ] {
+            let mut b = FuncBuilder::new(
+                ItemId {
+                    definition: DefinitionId {
+                        crate_id: 1,
+                        local_hash: 250,
+                    },
+                    instantiation: 0,
+                },
+                Signature {
+                    abi: AbiSignature::default(),
+                    arguments: Vec::new(),
+                    result: I32,
+                },
+            );
+            let entry = FuncBuilder::ENTRY;
+            let normal = b.block();
+            let unwind = b.block();
+            let zero = b.op(
+                normal,
+                OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+                I32,
+                OriginId(0),
+            );
+            b.terminate(
+                entry,
+                RTerm::Invoke {
+                    op: Box::new(crate::jir::repr::Op {
+                        result: None,
+                        kind: bad_op,
+                        origin: OriginId(0),
+                    }),
+                    normal: (normal, Vec::new()),
+                    unwind: (unwind, Vec::new()),
+                },
+            );
+            b.terminate(normal, RTerm::Return(Some(zero)));
+            b.terminate(unwind, RTerm::Throw(None));
+            let func = b.finish();
+
+            let err = check_invoke_pruning(
+                &func,
+                &interns,
+                &[InvokePrunedSite {
+                    block: entry,
+                    reason: InvokePruneReason::ProtectedOpCannotThrow,
+                }],
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &BTreeSet::new(),
+                &[],
+            )
+            .expect_err("throwing sysroot helper / zombie op must fail invoke witness check");
+            assert!(matches!(err, WitnessError::InvokePruneMayThrow(_)));
+        }
     }
 }

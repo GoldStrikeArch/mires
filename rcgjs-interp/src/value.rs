@@ -166,7 +166,13 @@ impl fmt::Display for Value {
                 value,
                 bits,
                 signed,
-            } => write!(f, "{value}{}{bits}", if *signed { "i" } else { "u" }),
+            } => {
+                if !*signed && *bits >= 128 {
+                    write!(f, "{}u{bits}", *value as u128)
+                } else {
+                    write!(f, "{value}{}{bits}", if *signed { "i" } else { "u" })
+                }
+            }
             Self::Float { value, bits } => write!(f, "{value}f{bits}"),
             Self::Char(c) => write!(f, "{c:?}"),
             Self::Str(s) => write!(f, "{s:?}"),
@@ -212,12 +218,19 @@ pub fn normalize_int(value: i128, bits: u32, signed: bool) -> i128 {
     }
 }
 
-/// The inclusive range of an integer type.
-pub fn int_range(bits: u32, signed: bool) -> (i128, i128) {
+/// Exact inclusive bounds for signed (`i8..i128`) and unsigned (`u8..u128`) integers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IntRange {
+    Signed(i128, i128),
+    Unsigned(u128, u128),
+}
+
+/// The exact inclusive range of an integer type (handles `u128::MAX` without clamping to `i128::MAX`).
+pub fn int_range(bits: u32, signed: bool) -> IntRange {
     match (signed, bits) {
-        (true, 128) => (i128::MIN, i128::MAX),
-        (false, 128) => (0, i128::MAX),
-        (true, bits) => (-(1_i128 << (bits - 1)), (1_i128 << (bits - 1)) - 1),
-        (false, bits) => (0, (1_i128 << bits) - 1),
+        (true, 128) => IntRange::Signed(i128::MIN, i128::MAX),
+        (false, 128) => IntRange::Unsigned(0, u128::MAX),
+        (true, bits) => IntRange::Signed(-(1_i128 << (bits - 1)), (1_i128 << (bits - 1)) - 1),
+        (false, bits) => IntRange::Unsigned(0, (1_u128 << bits) - 1),
     }
 }

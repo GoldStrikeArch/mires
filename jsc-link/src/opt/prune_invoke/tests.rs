@@ -4348,3 +4348,189 @@ fn prunes_non_throwing_nv_shims_and_deref_standard_noop_unwind_with_witness() {
         "witness must reject claiming nv_grow_one_arr cannot throw"
     );
 }
+
+#[test]
+fn translation_validation_prune_invoke_preserves_normal_and_unwind_semantics() {
+    let mut interns = Interns::new();
+    let unit = unit_types(&mut interns);
+    let safe_str = interns.intern_str("safe_callee");
+    let throw_str = interns.intern_str("may_throw_callee");
+    let noop_drop_str = interns.intern_str("empty_drop");
+
+    let unit_sig = Signature {
+        arguments: Vec::new(),
+        result: unit,
+        abi: AbiSignature::default(),
+    };
+
+    // 1. Safe callee: simply returns ().
+    let mut sb = FuncBuilder::new(item_id(10), unit_sig.clone());
+    sb.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+    let safe_func = sb.finish();
+
+    // 2. Empty drop glue: simply returns ().
+    let mut db = FuncBuilder::new(item_id(11), unit_sig.clone());
+    db.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+    let empty_drop_func = db.finish();
+
+    // 3. Throwing callee: directly throws (`RTerm::Throw(None)`).
+    let mut tb = FuncBuilder::new(item_id(12), unit_sig.clone());
+    tb.terminate(FuncBuilder::ENTRY, RTerm::Throw(None));
+    let throwing_func = tb.finish();
+
+    // Caller A: invokes `safe_callee` with an unwind landing pad -> pruned by ProtectedOpCannotThrow.
+    let mut ca = FuncBuilder::new(item_id(13), unit_sig.clone());
+    let a0 = FuncBuilder::ENTRY;
+    let a_norm = ca.block();
+    let a_unw = ca.block();
+    ca.invoke_effect(
+        a0,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: item_id(10),
+                link_name: safe_str,
+            },
+            function: None,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        O,
+        (a_norm, Vec::new()),
+        (a_unw, Vec::new()),
+    );
+    ca.terminate(a_norm, RTerm::Return(None));
+    ca.terminate(a_unw, RTerm::Throw(None));
+    let caller_a_before = ca.finish();
+
+    // Caller B: invokes `may_throw_callee` with a no-op unwind chain (Drop(None) -> Throw(None))
+    // -> pruned by NoopUnwindChain, preserving the unwind trap identically!
+    let mut cb = FuncBuilder::new(item_id(14), unit_sig);
+    let b0 = FuncBuilder::ENTRY;
+    let b_norm = cb.block();
+    let b_unw = cb.block();
+    cb.invoke_effect(
+        b0,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: item_id(12),
+                link_name: throw_str,
+            },
+            function: None,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        O,
+        (b_norm, Vec::new()),
+        (b_unw, Vec::new()),
+    );
+    cb.terminate(b_norm, RTerm::Return(None));
+    cb.effect(
+        b_unw,
+        OpKind::Call {
+            callee: Callee::Direct {
+                item: item_id(11),
+                link_name: noop_drop_str,
+            },
+            function: None,
+            args: Vec::new(),
+            track_caller: CallerLocation::None,
+            semantic: CallSemantic::Ordinary,
+            host: None,
+        },
+        O,
+    );
+    cb.terminate(b_unw, RTerm::Throw(None));
+    let caller_b_before = cb.finish();
+
+    let mut table = BTreeMap::new();
+    for name in [
+        "safe_callee",
+        "empty_drop",
+        "may_throw_callee",
+        "caller_a",
+        "caller_b",
+    ] {
+        table.insert(
+            JsName::new(name.to_owned()),
+            test_item(name, interns.clone()),
+        );
+    }
+    let live: BTreeSet<JsName> = table.keys().cloned().collect();
+    let mut funcs = BTreeMap::from([
+        (JsName::new("safe_callee".to_owned()), Ok(safe_func.clone())),
+        (
+            JsName::new("empty_drop".to_owned()),
+            Ok(empty_drop_func.clone()),
+        ),
+        (
+            JsName::new("may_throw_callee".to_owned()),
+            Ok(throwing_func.clone()),
+        ),
+        (
+            JsName::new("caller_a".to_owned()),
+            Ok(caller_a_before.clone()),
+        ),
+        (
+            JsName::new("caller_b".to_owned()),
+            Ok(caller_b_before.clone()),
+        ),
+    ]);
+
+    let stats = run_checked(&table, &mut funcs, &live, &[]);
+    assert_eq!(stats.modified, 2);
+    assert_eq!(stats.witnesses_failed, 0);
+
+    let caller_a_after = funcs[&JsName::new("caller_a".to_owned())]
+        .as_ref()
+        .unwrap()
+        .clone();
+    let caller_b_after = funcs[&JsName::new("caller_b".to_owned())]
+        .as_ref()
+        .unwrap()
+        .clone();
+    assert!(!caller_a_after.has_invoke());
+    assert!(!caller_b_after.has_invoke());
+
+    let callees = BTreeMap::from([
+        (safe_str, &safe_func),
+        (noop_drop_str, &empty_drop_func),
+        (throw_str, &throwing_func),
+    ]);
+    let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+        Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+    };
+    let hooks = rcgjs_interp::Hooks::new(&hook);
+    let cases: Vec<rcgjs_interp::InputCase> = vec![Box::new(|_| Vec::new())];
+
+    rcgjs_interp::compare_funcs_with_callees(
+        &caller_a_before,
+        &caller_a_after,
+        &interns.types,
+        &interns,
+        &hooks,
+        Some(&callees),
+        Some(&callees),
+        false,
+        &cases,
+    )
+    .expect("pruning non-throwing invoke must preserve semantics");
+
+    // For caller_b, `empty_drop` was an empty call inside the pruned noop unwind chain; ignoring
+    // resolved calls lets us verify the exact Trap::Unwind outcome & trace match!
+    rcgjs_interp::compare_funcs_with_callees(
+        &caller_b_before,
+        &caller_b_after,
+        &interns.types,
+        &interns,
+        &hooks,
+        Some(&callees),
+        Some(&callees),
+        true,
+        &cases,
+    )
+    .expect("pruning noop unwind chain must preserve unwind outcome");
+}

@@ -9,7 +9,7 @@ use crate::analysis::byte_views::ByteViewPlan;
 use crate::analysis::heap::HeapPlan;
 use crate::diag::Sink;
 use crate::item::{item_map, ItemKind, ItemMap, JsItem, JsName, LinkItem, Linkage};
-use crate::jir::decline::{Decline, LowerDecline, OpClass};
+use crate::jir::decline::{Decline, LowerDecline, OpClass, ProofDecline};
 use crate::jir::repr::{Func, OpKind};
 use crate::jir::semantic::{
     BodyKind, BodySemantic, CallSemantic, Callee, DefinitionId, DropGlue, ItemId,
@@ -340,14 +340,20 @@ impl<'a> LaneDriver<'a> {
         // `needs_clone`, `fresh_container`, and `PointerForm::Thin -> Slot` all observe one
         // consistent `TypeTable`. Skipped completely under `Off`.
         let mut enum_excluded: BTreeSet<rcgjs_object::jir::semantic::TypeId> = BTreeSet::new();
-        let unspecialized_table = self.opts.is_optimized().then(|| self.table.clone());
-        let mut enum_plan = crate::plan::enum_repr::specialize_table(
-            self.table,
-            self.reachable,
-            &self.original_names,
-            &enum_excluded,
-            self.opts,
-        );
+        let allow_enum_repr = !crate::lower::js::pass_disabled("enum_repr");
+        let unspecialized_table =
+            (self.opts.is_optimized() && allow_enum_repr).then(|| self.table.clone());
+        let mut enum_plan = if allow_enum_repr {
+            crate::plan::enum_repr::specialize_table(
+                self.table,
+                self.reachable,
+                &self.original_names,
+                &enum_excluded,
+                self.opts,
+            )
+        } else {
+            EnumReprPlan::default()
+        };
         self.install_enum_sentinels(&enum_plan);
 
         // Phase A, once: the plan is made over the same Funcs the first pass rewrites, and a retry
@@ -630,6 +636,7 @@ impl<'a> LaneDriver<'a> {
         let region_plan = if self.indexes.fat_str
             && self.opts.is_optimized()
             && crate::lower::bstr::enabled_for(self.opts)
+            && !crate::lower::js::pass_disabled("bstr_opt")
         {
             crate::analysis::str_provenance::compute_fat_region(
                 &work_table,
@@ -733,6 +740,7 @@ impl<'a> LaneDriver<'a> {
         if !self.indexes.fat_str
             || !self.opts.is_optimized()
             || !crate::lower::bstr::enabled_for(self.opts)
+            || crate::lower::js::pass_disabled("bstr_opt")
         {
             return (InstalledFatRegion::default(), FatStrOptCtx::default());
         }
@@ -1500,15 +1508,19 @@ impl<'a> LaneDriver<'a> {
             })
             .collect();
         abi_excluded.extend(stage_b1.fat_region.abi_excluded_ids.iter().copied());
-        let mut plan = crate::profile::time("lane.B2.abi_flat", || {
-            crate::plan::abi_flat::plan_excluding_with_fat_str(
-                &stage_b1.work_table,
-                &stage_b1.funcs,
-                self.opts,
-                &abi_excluded,
-                self.indexes.fat_str,
-            )
-        });
+        let mut plan = if crate::lower::js::pass_disabled("abi_flat") {
+            AbiPlan::default()
+        } else {
+            crate::profile::time("lane.B2.abi_flat", || {
+                crate::plan::abi_flat::plan_excluding_with_fat_str(
+                    &stage_b1.work_table,
+                    &stage_b1.funcs,
+                    self.opts,
+                    &abi_excluded,
+                    self.indexes.fat_str,
+                )
+            })
+        };
         if !plan.is_empty() {
             let _scope = crate::profile::scope("lane.B2.physical");
             let ctx = self.indexes.ctx();
@@ -1578,6 +1590,7 @@ impl<'a> LaneDriver<'a> {
         let mut bstr_const_items = Vec::new();
         if (!self.indexes.fat_str || fat_region_enabled)
             && crate::lower::bstr::enabled_for(self.opts)
+            && !crate::lower::js::pass_disabled("bstr_opt")
         {
             for (name, item) in self.table.iter_mut() {
                 if item.kind == rcgjs_object::object::ItemKind::Const
@@ -1640,7 +1653,7 @@ impl<'a> LaneDriver<'a> {
         let mut funcs = std::mem::take(&mut stage_b1.funcs);
         let mut plan_retries = 0u32;
         let mut enum_retries = 0u32;
-        let mut soa_allowed = true;
+        let mut soa_allowed = !crate::lower::js::pass_disabled("soa_vec");
         let mut active_soa_helpers: Vec<JsName> = Vec::new();
 
         loop {
@@ -1820,6 +1833,7 @@ impl<'a> LaneDriver<'a> {
         let region_plan = if self.indexes.fat_str
             && self.opts.is_optimized()
             && crate::lower::bstr::enabled_for(self.opts)
+            && !crate::lower::js::pass_disabled("bstr_opt")
         {
             crate::analysis::str_provenance::compute_fat_region(
                 &stage_b1.work_table,
@@ -1924,7 +1938,8 @@ impl<'a> LaneDriver<'a> {
         }
         let rewrite_fat_str_consts = self.indexes.fat_str
             && self.opts.is_optimized()
-            && crate::lower::bstr::enabled_for(self.opts);
+            && crate::lower::bstr::enabled_for(self.opts)
+            && !crate::lower::js::pass_disabled("bstr_opt");
         for (const_name, mut expr) in const_refs {
             if rewrite_fat_str_consts {
                 if let jsast::Expr::Call(callee, args) = &mut expr {
@@ -1987,17 +2002,20 @@ impl<'a> LaneDriver<'a> {
             }
         }
         if self.opts.is_optimized() {
-            added_items |= crate::link::hoist_consts::run(
-                self.table,
-                lowered,
-                &mut self.defined,
-                &mut self.live,
-                self.opts,
-                self.indexes.fat_str,
-            );
+            if !crate::lower::js::pass_disabled("hoist_consts") {
+                added_items |= crate::link::hoist_consts::run(
+                    self.table,
+                    lowered,
+                    &mut self.defined,
+                    &mut self.live,
+                    self.opts,
+                    self.indexes.fat_str,
+                );
+            }
             if self.indexes.fat_str
                 && fat_region.enabled
                 && crate::lower::bstr::enabled_for(self.opts)
+                && !crate::lower::js::pass_disabled("bstr_opt")
             {
                 for (name, item) in self.table.iter_mut() {
                     if item.kind == ItemKind::Const
@@ -3401,8 +3419,9 @@ fn prepare_commits(
     lowered: Vec<Lowered>,
 ) -> Vec<PreparedCommit> {
     let needs_telemetry = opts.needs_lane_telemetry();
+    let run_bstr_opt = !crate::lower::js::pass_disabled("bstr_opt");
     let mut fat_str_opt = fat_str_opt_base.clone();
-    if fat_str && opts.is_optimized() && crate::lower::bstr::enabled_for(opts) {
+    if run_bstr_opt && fat_str && opts.is_optimized() && crate::lower::bstr::enabled_for(opts) {
         for (_, res, _, _) in &lowered {
             if let Ok(item) = res {
                 if let jsast::Stmt::Const(name, jsast::Expr::Call(callee, args)) = &item.decl {
@@ -3424,7 +3443,9 @@ fn prepare_commits(
             }
         }
     }
-    let ascii_statics = if (!fat_str || fat_region.enabled) && crate::lower::bstr::enabled_for(opts)
+    let ascii_statics = if run_bstr_opt
+        && (!fat_str || fat_region.enabled)
+        && crate::lower::bstr::enabled_for(opts)
     {
         let mut names = crate::link::hoist_consts::collect_ascii_const_names(table);
         for (_, res, _, _) in &lowered {
@@ -3461,6 +3482,7 @@ fn prepare_commits(
         ascii_statics: &ascii_statics,
         fat_str_opt: &fat_str_opt,
         plain_box_only,
+        spills: plan.spill_names(),
     };
     let total = lowered.len();
     let mut work: Vec<(usize, Lowered)> = lowered.into_iter().enumerate().collect();
@@ -3529,6 +3551,7 @@ struct ApplyCtx<'a> {
     ascii_statics: &'a BTreeSet<String>,
     fat_str_opt: &'a FatStrOptCtx,
     plain_box_only: bool,
+    spills: &'a [JsName],
 }
 
 /// Validates, post-rewrites, coalesces locals, shortens locals, and prints one lowering without
@@ -3547,6 +3570,7 @@ fn prepare_apply(
         ascii_statics,
         fat_str_opt,
         plain_box_only,
+        spills,
     } = *ctx;
     // Validate that the lowerer's declared `refs` match its emitted declaration BEFORE `bstr::rewrite`
     // rewrites `__rt.*` calls and updates `lowered.refs` accordingly.
@@ -3561,24 +3585,62 @@ fn prepare_apply(
             refs_disagreement("lowered refs disagree with declaration"),
         ));
     }
+    let run_bstr_opt = !crate::lower::js::pass_disabled("bstr_opt");
+    let run_fn_opt = !crate::lower::js::pass_disabled("fn_opt");
+    let run_post_opt = !crate::lower::js::pass_disabled("post_opt");
     // `js-str=bytes`: the lowering spoke the hybrid's helpers; the installed item speaks the
     // byte-string ones (`lower/bstr.rs`).
     // A helper that became a property read (`str_len`) or nothing (`native_str_wf`) takes its
     // `__rt` mention with it, so the refs are the rewritten declaration's.
     if !fat_str && crate::lower::bstr::enabled_for(opts) {
-        crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, ascii_statics);
-        crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
+        if run_bstr_opt {
+            crate::lower::bstr::rewrite_with_ascii_statics(&mut lowered.decl, opts, ascii_statics);
+            if run_fn_opt {
+                crate::lower::js::function::fold_bstr_in_bytes_decl(&mut lowered.decl);
+            }
+        } else {
+            let mut unopt = opts.clone();
+            unopt.optimizer = crate::opts::OptimizerMode::Off;
+            let empty_statics = BTreeSet::new();
+            crate::lower::bstr::rewrite_with_ascii_statics(
+                &mut lowered.decl,
+                &unopt,
+                &empty_statics,
+            );
+        }
         lowered.refs = refs_of(&lowered.decl, &item.name);
-    } else if fat_str && opts.is_optimized() && crate::lower::bstr::enabled_for(opts) {
+    } else if run_bstr_opt
+        && fat_str
+        && opts.is_optimized()
+        && crate::lower::bstr::enabled_for(opts)
+    {
         crate::lower::bstr::rewrite_fat_str_decl(&mut lowered.decl, fat_str_opt);
         lowered.refs = refs_of(&lowered.decl, &item.name);
     }
-    if opts.is_optimized() && plain_box_only {
+    if run_bstr_opt && opts.is_optimized() && plain_box_only {
         crate::lower::bstr::rewrite_plain_boxes(&mut lowered.decl);
         lowered.refs = refs_of(&lowered.decl, &item.name);
     }
-    if opts.is_optimized() {
+    if run_post_opt && opts.is_optimized() {
         crate::lower::js::post_opt::coalesce_disjoint_locals_decl(&mut lowered.decl, is_recursive);
+    }
+    if crate::opt::witness::enabled() {
+        let mut known_globals: BTreeSet<&str> = defined.iter().map(JsName::as_str).collect();
+        for spill in spills {
+            known_globals.insert(spill.as_str());
+        }
+        let cfg = crate::lower::js::verify_ast::VerifyConfig {
+            spills,
+            known_globals,
+        };
+        if let Err(errors) = crate::lower::js::verify_ast::verify_decl(&lowered.decl, &cfg) {
+            let message = format!(
+                "internal error: JS-AST invariant verification failed for `{}` after post-link passes: {}",
+                item.name,
+                crate::lower::js::verify_ast::format_errors(&errors),
+            );
+            return Err((message, Decline::Proof(ProofDecline::Witness)));
+        }
     }
     // Before `shorten_locals`, which renames locals and so changes the identifier set: the
     // baseline's `refs` was taken at the same point in the backend.
@@ -3663,6 +3725,7 @@ pub(super) fn apply(
         ascii_statics: &empty_ascii,
         fat_str_opt: &empty_fat_opt,
         plain_box_only: false,
+        spills: &[],
     };
     match prepare_apply(item, lowered, &ctx, fat_str, false) {
         Ok(prepared) => Ok(prepared.install(item)),

@@ -1244,7 +1244,6 @@ impl CallerWorker<'_, '_> {
                     )
                 }) {
                     Ok(batch) => {
-                        self.stats.witnesses_recorded += 1;
                         state.bytes = batch.after_bytes;
                         state.applied_here += batch.sites_applied;
                         self.stats.cross_object_applied += batch.cross_object;
@@ -1738,7 +1737,6 @@ impl CallerWorker<'_, '_> {
             if !all_tiny_leaf {
                 self.cost.growth += charge;
             }
-            self.stats.witnesses_recorded += count;
             self.stats.cross_object_applied += cross_count;
             state.used_pool_interns |= batch_used_pool;
             state.current = trial_spliced;
@@ -1954,7 +1952,6 @@ impl CallerWorker<'_, '_> {
             if batch_charge_growth {
                 self.cost.growth += batch_charge;
             }
-            self.stats.witnesses_recorded += count;
             self.stats.cross_object_applied += cross;
             state.used_pool_interns |= batch_used_pool;
             state.current = trial_spliced;
@@ -2151,7 +2148,6 @@ impl CallerWorker<'_, '_> {
                 return;
             }
         };
-        self.stats.witnesses_recorded += 1;
         self.cost.commit(accepted_cost);
         if self.config.graph.recursive(&site.callee) {
             self.mutual_inlined.push(site.callee.clone());

@@ -368,13 +368,13 @@ fn build_scalarized_slice_loop(
         O,
     );
     let elem = builder.op(body, OpKind::Deref(item_ref), elem_ty, O);
-    let elem_u = if elem_ty == U8 {
+    let elem_u = if elem_ty != USIZE {
         builder.op(
             body,
             OpKind::Cast {
                 kind: CastKind::IntToInt,
                 v: elem,
-                from: U8,
+                from: elem_ty,
                 to: USIZE,
             },
             USIZE,
@@ -2550,4 +2550,84 @@ fn scalarized_ref_slice_str_cast_and_raw_parts_sources_lower_and_reject_unsafe()
         let (_func, _tbl, loops) = run_scalarized_source_case(kind);
         assert!(loops.is_empty(), "{label} must NOT lower");
     }
+}
+
+#[test]
+fn translation_validation_slice_iter_lowering_preserves_semantics() {
+    let (before, tbl) = build_scalarized_slice_loop(U8, REF_SLICE, RAW_U8, REF_U8, false);
+    before.verify(&tbl).expect("pre verify");
+    let mut after = before.clone();
+    let loops = run(&mut after, &tbl);
+    assert_eq!(loops.len(), 1);
+    let witnesses = vec![loops[0].to_witness()];
+    crate::opt::witness::check_all(&witnesses, &after, &tbl)
+        .expect("SliceCursorLoop witness must verify before DCE");
+    crate::opt::dce::run(&mut after, &tbl);
+    after.verify(&tbl).expect("post verify");
+
+    let mut interns = crate::jir::interns::Interns::new();
+    for desc in tbl.descriptors() {
+        interns.intern_type(desc.clone());
+    }
+    const ARR_U8: TypeId = TypeId(99);
+    interns.intern_type(TypeDescriptor {
+        id: ARR_U8,
+        name: None,
+        kind: TypeKind::Array {
+            element: U8,
+            length: 4,
+        },
+        layout: LayoutFacts {
+            size: Some(4),
+            align: Some(1),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            int: None,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled: ARR_U8,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        },
+    });
+
+    let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+        Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+    };
+    let hooks = rcgjs_interp::Hooks::new(&hook);
+    let mk_slice_case = |bytes: &'static [u8]| -> rcgjs_interp::InputCase {
+        Box::new(move |heap| {
+            let fields = bytes
+                .iter()
+                .map(|&b| rcgjs_interp::Value::int(u128::from(b), 8, false))
+                .collect();
+            let id = heap.alloc(rcgjs_interp::Value::Aggregate {
+                ty: ARR_U8,
+                variant: 0,
+                fields,
+            });
+            vec![rcgjs_interp::Value::Slice {
+                buf: rcgjs_interp::Location::root(id),
+                off: 0,
+                len: bytes.len() as u64,
+            }]
+        })
+    };
+    let cases = vec![
+        mk_slice_case(&[]),
+        mk_slice_case(&[42]),
+        mk_slice_case(&[1, 2, 3, 4]),
+        mk_slice_case(&[10, 20, 255, 7]),
+    ];
+    rcgjs_interp::compare_funcs(&before, &after, &interns.types, &interns, &hooks, &cases)
+        .expect("slice_iter cursor lowering must preserve observable JIR-R semantics");
 }

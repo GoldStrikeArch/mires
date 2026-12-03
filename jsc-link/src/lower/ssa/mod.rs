@@ -113,9 +113,10 @@ pub fn build_with(
     let mut cells: BTreeSet<LocalId> = analysis.cells.clone();
     let mut moves = true;
     // Demotion rounds: the first pass finds any local read where no definition reaches or any
-    // direct-typed local whose synthetic view requires a boxed cell, and a verifier rejection of a
-    // move switches moves off for one more.
-    for _ in 0..4 {
+    // direct-typed local whose synthetic view requires a boxed cell; a verifier `UseAfterMove`
+    // demotes only the offending local(s) to cells while keeping move checking enabled for the
+    // rest of the function, falling back to `moves = false` only if demotion fails to converge.
+    for _ in 0..8 {
         let mut builder = Builder::new(
             body,
             origins,
@@ -130,8 +131,7 @@ pub fn build_with(
             cells.extend(builder.undefined.iter().copied());
             continue;
         }
-        let local_of_value = builder.local_of_value.clone();
-        let mut func = builder.finish()?;
+        let (mut func, local_of_value) = builder.finish()?;
         let unboxed_value_locals = ensure_addressable_cells(&mut func, table, &local_of_value);
         if !unboxed_value_locals.is_empty() {
             for local in unboxed_value_locals {
@@ -140,10 +140,19 @@ pub fn build_with(
             }
             continue;
         }
-        match func.verify(table) {
+        match func.verify_with_interns(interns) {
             Ok(()) => return Ok(func),
             Err(err) if moves && err.kind == VerifyErrorKind::UseAfterMove => {
-                moves = false;
+                let offending = find_use_after_move_locals(&func, &local_of_value);
+                let mut demoted_any = false;
+                for local in offending {
+                    if cells.insert(local) {
+                        demoted_any = true;
+                    }
+                }
+                if !demoted_any {
+                    moves = false;
+                }
                 continue;
             }
             Err(err) => {
@@ -156,8 +165,120 @@ pub fn build_with(
     }
     Err(decline(
         OpClass::Region,
-        "SSA construction did not converge in four passes",
+        "SSA construction did not converge in eight passes",
     ))
+}
+
+/// Identifies MIR locals whose SSA values trigger `UseAfterMove` in `func`, so only those
+/// offending locals are demoted to addressable cells while keeping move checking enabled for
+/// the rest of the function.
+fn find_use_after_move_locals(
+    func: &Func,
+    local_of_value: &BTreeMap<ValueId, LocalId>,
+) -> BTreeSet<LocalId> {
+    let n_blocks = func.blocks.len();
+    let n_vals = func.values.len();
+    if n_blocks == 0 || n_vals == 0 {
+        return BTreeSet::new();
+    }
+    let cfg = crate::opt::cfg::Cfg::of(func);
+    let words = n_vals.div_ceil(64);
+    let mut moved_in: Vec<Vec<u64>> = vec![vec![0u64; words]; n_blocks];
+    let mut moved = vec![0u64; words];
+    let set_bit = |bits: &mut [u64], v: ValueId| {
+        let i = v.0 as usize;
+        if i < n_vals {
+            bits[i / 64] |= 1u64 << (i % 64);
+        }
+    };
+    let clear_bit = |bits: &mut [u64], v: ValueId| {
+        let i = v.0 as usize;
+        if i < n_vals {
+            bits[i / 64] &= !(1u64 << (i % 64));
+        }
+    };
+    let has_bit = |bits: &[u64], v: ValueId| -> bool {
+        let i = v.0 as usize;
+        i < n_vals && (bits[i / 64] & (1u64 << (i % 64))) != 0
+    };
+
+    loop {
+        let mut changed = false;
+        for &bid in &cfg.doms.rpo {
+            let bi = bid.0 as usize;
+            let block = &func.blocks[bid];
+            moved.copy_from_slice(&moved_in[bi]);
+            for &param in &block.params {
+                clear_bit(&mut moved, param);
+            }
+            for op in block.all_ops() {
+                if let Some(def) = op.result {
+                    clear_bit(&mut moved, def);
+                }
+                if let Some(v) = op.kind.moved() {
+                    set_bit(&mut moved, v);
+                }
+            }
+            for &succ in &cfg.doms.succs[bi] {
+                let dst = &mut moved_in[succ.0 as usize];
+                for (d, &s) in dst.iter_mut().zip(&moved) {
+                    let next = *d | s;
+                    if next != *d {
+                        *d = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut bad_values: BTreeSet<ValueId> = BTreeSet::new();
+    for &bid in &cfg.doms.rpo {
+        let bi = bid.0 as usize;
+        let block = &func.blocks[bid];
+        moved.copy_from_slice(&moved_in[bi]);
+        for &param in &block.params {
+            clear_bit(&mut moved, param);
+        }
+        for op in block.all_ops() {
+            op.kind.for_each_use(|v| {
+                if has_bit(&moved, v) {
+                    bad_values.insert(v);
+                }
+            });
+            if let Some(def) = op.result {
+                clear_bit(&mut moved, def);
+            }
+            if let Some(v) = op.kind.moved() {
+                set_bit(&mut moved, v);
+            }
+        }
+        block.term.for_each_use(|v| {
+            if has_bit(&moved, v) {
+                bad_values.insert(v);
+            }
+        });
+    }
+
+    let def_use = crate::opt::cfg::DefUse::of(func);
+    let mut locals = BTreeSet::new();
+    for v in bad_values {
+        let mut cur = v;
+        for _ in 0..8 {
+            if let Some(&local) = local_of_value.get(&cur) {
+                locals.insert(local);
+                break;
+            }
+            match def_use.def_kind(func, cur) {
+                Some(OpKind::Copy(src) | OpKind::Move(src)) => cur = *src,
+                _ => break,
+            }
+        }
+    }
+    locals
 }
 
 /// Enforces the addressable-place invariant on `func`: any `BorrowView`, `RawView`, or non-empty
@@ -2289,7 +2410,7 @@ impl<'a> Builder<'a> {
 
     /// Resolves parameter replacements, drops removed parameters, and installs the terminators
     /// with their edge arguments.
-    fn finish(mut self) -> Result<Func, Decline> {
+    fn finish(mut self) -> Result<(Func, BTreeMap<ValueId, LocalId>), Decline> {
         let n = self.successors.len();
         // Edge arguments: for each (pred, succ), the operands of succ's surviving params.
         let mut edge_args: BTreeMap<(u32, u32), Vec<ValueId>> = BTreeMap::new();
@@ -2351,7 +2472,7 @@ impl<'a> Builder<'a> {
         let mut func = self.fb.finish();
         // A value that defines a MIR local carries the local's origin, whose `local_name` is
         // what the value is named after.
-        for (value, local) in local_of_value {
+        for (&value, &local) in &local_of_value {
             if let Some(def) = func.values.get_mut(value) {
                 if let Some(origin) = local_origins.get(local.0 as usize) {
                     def.origin = *origin;
@@ -2407,9 +2528,24 @@ impl<'a> Builder<'a> {
             func.blocks[RBlockId(block)].term = term;
         }
         // A removed parameter is referenced by nothing now and defined by nothing either, which
-        // the verifier rejects: compact it out of the value table.
-        compact_values(&mut func, &removed);
-        Ok(func)
+        // the verifier rejects: compact it out of the value table and remap `local_of_value` to
+        // match the post-compaction ValueIds.
+        let remap = compact_values_with_map(&mut func, &removed);
+        let remapped_locals = if remap.is_empty() {
+            local_of_value
+        } else {
+            local_of_value
+                .into_iter()
+                .filter_map(|(v, local)| {
+                    remap
+                        .get(v.0 as usize)
+                        .copied()
+                        .flatten()
+                        .map(|nv| (nv, local))
+                })
+                .collect()
+        };
+        Ok((func, remapped_locals))
     }
 }
 
@@ -2419,8 +2555,12 @@ impl<'a> Builder<'a> {
 /// `pub(crate)` because `opt/dce.rs` deletes definitions too, and a value with no definition site
 /// is what `Func::verify` rejects with "value vN is never defined".
 pub(crate) fn compact_values(func: &mut Func, dead: &BTreeSet<ValueId>) {
+    let _ = compact_values_with_map(func, dead);
+}
+
+fn compact_values_with_map(func: &mut Func, dead: &BTreeSet<ValueId>) -> Vec<Option<ValueId>> {
     if dead.is_empty() {
-        return;
+        return Vec::new();
     }
     let mut map: Vec<Option<ValueId>> = Vec::with_capacity(func.values.len());
     let mut values = IndexVec::with_capacity(func.values.len());
@@ -2444,6 +2584,7 @@ pub(crate) fn compact_values(func: &mut Func, dead: &BTreeSet<ValueId>) {
         }
         block.term.visit_values_mut(|v| *v = renumber(*v));
     }
+    map
 }
 
 /// The single field write `[Downcast?, Field]` of a projection, if that is its whole shape.
@@ -2574,3 +2715,282 @@ fn cfg(successors: &[Vec<BlockId>]) -> (Vec<u32>, Vec<bool>, Vec<Vec<u32>>) {
 mod tests;
 #[cfg(test)]
 pub(crate) use tests::check;
+
+#[cfg(test)]
+mod ssa_demotion_tests {
+    use super::*;
+    use crate::jir::semantic::{
+        AbiSignature, BasicBlock, BodySemantic, DefinitionId, ItemId, Local, Signature, Statement,
+    };
+    use crate::jir::types::{
+        FieldDescriptor, FieldKey, IntFacts, IntRepr, JsFacts, LayoutFacts, TypeDescriptor,
+        TypeMeta, VariantDescriptor,
+    };
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "builds a two-local JIR-S body to verify selective UseAfterMove cell demotion"
+    )]
+    fn use_after_move_demotes_only_offending_local_and_keeps_move_checking_enabled() {
+        const BOOL: TypeId = TypeId(1);
+        const I32: TypeId = TypeId(2);
+        const PAIR: TypeId = TypeId(3);
+
+        let mut interns = Interns::new();
+        let mk_js = |peeled, int, is_indirect, needs_clone, fields| JsFacts {
+            int,
+            is_indirect,
+            needs_clone,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: BOOL,
+            name: None,
+            kind: TypeKind::Bool,
+            layout: LayoutFacts {
+                size: Some(1),
+                align: Some(1),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js(BOOL, None, false, false, Vec::new()),
+        });
+        interns.intern_type(TypeDescriptor {
+            id: I32,
+            name: None,
+            kind: TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js(
+                I32,
+                Some(IntFacts {
+                    signed: true,
+                    bits: 32,
+                    repr: IntRepr::Number,
+                }),
+                false,
+                false,
+                Vec::new(),
+            ),
+        });
+        let pair_field = FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: I32,
+            offset: 0,
+        };
+        interns.intern_type(TypeDescriptor {
+            id: PAIR,
+            name: None,
+            kind: TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                form: NominalForm::Struct,
+                args: Vec::new(),
+                variants: vec![VariantDescriptor {
+                    name: StrId(0),
+                    fields: vec![pair_field.clone()],
+                    logical_discr: 0,
+                    physical_tag: None,
+                    result_ok: false,
+                    saved_local_keys: Vec::new(),
+                }],
+                niche: None,
+            },
+            layout: LayoutFacts {
+                size: Some(4),
+                align: Some(4),
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js(PAIR, None, true, true, vec![pair_field]),
+        });
+
+        let locals = IndexVec::from(vec![
+            Local {
+                id: LocalId(0),
+                ty: PAIR,
+                role: LocalRole::Return,
+            },
+            Local {
+                id: LocalId(1),
+                ty: BOOL,
+                role: LocalRole::Argument,
+            },
+            Local {
+                id: LocalId(2),
+                ty: PAIR,
+                role: LocalRole::Temporary,
+            },
+            Local {
+                id: LocalId(3),
+                ty: PAIR,
+                role: LocalRole::Temporary,
+            },
+            Local {
+                id: LocalId(4),
+                ty: PAIR,
+                role: LocalRole::Temporary,
+            },
+        ]);
+        let c1 = Operand {
+            ty: I32,
+            kind: OperandKind::Constant(Constant::Scalar { bits: 1, bytes: 4 }),
+        };
+        let c2 = Operand {
+            ty: I32,
+            kind: OperandKind::Constant(Constant::Scalar { bits: 2, bytes: 4 }),
+        };
+        let mk_pair = |c: Operand| Rvalue::Aggregate {
+            kind: AggregateKind::Adt {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 3,
+                },
+                variant: 0,
+                active_field: None,
+            },
+            result: PAIR,
+            operands: vec![c],
+        };
+        let place = |id: u32, ty: TypeId| Place {
+            local: LocalId(id),
+            projection: Vec::new(),
+            ty,
+        };
+
+        let blocks = IndexVec::from(vec![
+            // bb0: _2 = Pair(1); _4 = Pair(2); switch(_1) [0 -> bb2, otherwise -> bb1]
+            BasicBlock {
+                id: BlockId(0),
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: place(2, PAIR),
+                            value: mk_pair(c1),
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: place(4, PAIR),
+                            value: mk_pair(c2),
+                        },
+                    },
+                ],
+                terminator: Terminator::Switch {
+                    discriminant: Operand {
+                        ty: BOOL,
+                        kind: OperandKind::Copy(place(1, BOOL)),
+                    },
+                    targets: vec![(0, BlockId(2))],
+                    otherwise: BlockId(1),
+                },
+            },
+            // bb1: _3 = move _2; goto bb3
+            BasicBlock {
+                id: BlockId(1),
+                cleanup: false,
+                statements: vec![Statement {
+                    kind: StatementKind::Assign {
+                        destination: place(3, PAIR),
+                        value: Rvalue::Use(Operand {
+                            ty: PAIR,
+                            kind: OperandKind::Move(place(2, PAIR)),
+                        }),
+                    },
+                }],
+                terminator: Terminator::Goto(BlockId(3)),
+            },
+            // bb2: goto bb3
+            BasicBlock {
+                id: BlockId(2),
+                cleanup: false,
+                statements: Vec::new(),
+                terminator: Terminator::Goto(BlockId(3)),
+            },
+            // bb3: _3 = copy _2 (UseAfterMove of _2!); _0 = move _4 (valid Move of _4!); return
+            BasicBlock {
+                id: BlockId(3),
+                cleanup: false,
+                statements: vec![
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: place(3, PAIR),
+                            value: Rvalue::Use(Operand {
+                                ty: PAIR,
+                                kind: OperandKind::Copy(place(2, PAIR)),
+                            }),
+                        },
+                    },
+                    Statement {
+                        kind: StatementKind::Assign {
+                            destination: place(0, PAIR),
+                            value: Rvalue::Use(Operand {
+                                ty: PAIR,
+                                kind: OperandKind::Move(place(4, PAIR)),
+                            }),
+                        },
+                    },
+                ],
+                terminator: Terminator::Return,
+            },
+        ]);
+        let body = Body {
+            item: ItemId {
+                definition: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 100,
+                },
+                instantiation: 0,
+            },
+            kind: BodyKind::Function { locals, blocks },
+            semantic: BodySemantic::Ordinary,
+            signature: Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![BOOL],
+                result: PAIR,
+            },
+        };
+
+        let func = build_with(&body, None, &interns.types, &interns, false)
+            .expect("targeted UseAfterMove demotion should succeed");
+        func.verify_with_interns(&interns)
+            .expect("resulting Func must pass full verification");
+        assert!(
+            !func.cells.is_empty(),
+            "offending UseAfterMove local should be demoted to a cell"
+        );
+        let has_move = func
+            .blocks
+            .iter()
+            .any(|b| b.all_ops().any(|op| matches!(op.kind, OpKind::Move(_))));
+        assert!(
+            has_move,
+            "non-offending locals must retain OpKind::Move when UseAfterMove demotes only offending local"
+        );
+    }
+}

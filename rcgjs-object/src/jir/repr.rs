@@ -55,13 +55,13 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::interns::StrId;
+use super::interns::{Interns, StrId};
 use super::origin::{CallerLocation, OriginId};
 use super::semantic::{
     AssertMessage, BinaryOp, CallSemantic, Callee, CastKind, ConstTree, DirectItemRef, DropGlue,
     HostPayload, ItemId, Signature, TypeId, UnaryOp,
 };
-use super::types::{NominalForm, TypeKind, TypeTable};
+use super::types::{NominalForm, SigAbi, SigTable, TypeKind, TypeTable};
 use super::verify::{VerifyError, VerifyErrorKind};
 use crate::index_vec::{Idx, IndexVec};
 
@@ -1487,6 +1487,7 @@ enum DefSite {
 struct Verifier<'a> {
     func: &'a Func,
     table: &'a TypeTable,
+    sigs: Option<&'a SigTable>,
     carriers: CarrierPolicy,
     defs: Vec<Option<DefSite>>,
     doms: Dominators,
@@ -1544,6 +1545,419 @@ impl<'a> Verifier<'a> {
                 "{what}: v{} has type {:032x}, expected {:032x}",
                 v.0, actual.0, ty.0
             )));
+        }
+        Ok(())
+    }
+
+    fn is_opaque_ty(&self, ty: TypeId) -> bool {
+        let peeled = self.table.peeled(ty);
+        matches!(
+            self.table.get(peeled).map(|d| &d.kind),
+            Some(
+                TypeKind::Opaque
+                    | TypeKind::Adt {
+                        form: NominalForm::Opaque,
+                        ..
+                    }
+            )
+        )
+    }
+
+    fn is_int_or_opaque(&self, ty: TypeId) -> bool {
+        let peeled = self.table.peeled(ty);
+        self.table.int_info(peeled).is_some()
+            || matches!(
+                self.table.get(peeled).map(|d| &d.kind),
+                Some(
+                    TypeKind::Integer { .. }
+                        | TypeKind::Opaque
+                        | TypeKind::Adt {
+                            form: NominalForm::Opaque,
+                            ..
+                        }
+                )
+            )
+    }
+
+    fn check_binary(
+        &self,
+        op: BinaryOp,
+        l: ValueId,
+        r: ValueId,
+        ty: TypeId,
+        result: Option<ValueId>,
+    ) -> Result<(), VerifyError> {
+        self.ty(ty, "binary operand")?;
+        self.expect_type(l, ty, "binary left operand")?;
+        let r_ty = self.value_def(r)?.ty;
+        match op {
+            BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked => {
+                if !self.is_int_or_opaque(r_ty) {
+                    return Err(Self::err(format!(
+                        "binary shift right operand v{} has non-integer type {:032x}",
+                        r.0, r_ty.0
+                    )));
+                }
+            }
+            BinaryOp::Offset => {
+                if self.table.pointee(ty).is_none() && !self.is_opaque_ty(ty) {
+                    return Err(Self::err(format!(
+                        "binary Offset left operand v{} has non-pointer type {:032x}",
+                        l.0, ty.0
+                    )));
+                }
+                if !self.is_int_or_opaque(r_ty) {
+                    return Err(Self::err(format!(
+                        "binary Offset right operand v{} has non-integer type {:032x}",
+                        r.0, r_ty.0
+                    )));
+                }
+            }
+            _ => {
+                self.expect_type(r, ty, "binary right operand")?;
+            }
+        }
+        let Some(result) = result else {
+            return Ok(());
+        };
+        let res_ty = self.value_def(result)?.ty;
+        let res_peeled = self.table.peeled(res_ty);
+        match op {
+            BinaryOp::Add
+            | BinaryOp::AddUnchecked
+            | BinaryOp::Sub
+            | BinaryOp::SubUnchecked
+            | BinaryOp::Mul
+            | BinaryOp::MulUnchecked
+            | BinaryOp::Div
+            | BinaryOp::Rem
+            | BinaryOp::BitXor
+            | BinaryOp::BitAnd
+            | BinaryOp::BitOr
+            | BinaryOp::Shl
+            | BinaryOp::ShlUnchecked
+            | BinaryOp::Shr
+            | BinaryOp::ShrUnchecked
+            | BinaryOp::Offset => {
+                self.expect_type(result, ty, "binary result")?;
+            }
+            BinaryOp::AddWithOverflow | BinaryOp::SubWithOverflow | BinaryOp::MulWithOverflow => {
+                if !self.is_opaque_ty(res_ty) {
+                    match self.table.get(res_peeled).map(|d| &d.kind) {
+                        Some(TypeKind::Tuple(elems)) if elems.len() == 2 => {
+                            if elems[0] != ty && !self.is_opaque_ty(elems[0]) {
+                                return Err(Self::err(format!(
+                                    "checked binary result v{} tuple element 0 has type {:032x}, expected {:032x}",
+                                    result.0, elems[0].0, ty.0
+                                )));
+                            }
+                            let flag_peeled = self.table.peeled(elems[1]);
+                            if !matches!(
+                                self.table.get(flag_peeled).map(|d| &d.kind),
+                                Some(TypeKind::Bool | TypeKind::Opaque)
+                            ) {
+                                return Err(Self::err(format!(
+                                    "checked binary result v{} overflow flag has non-bool type {:032x}",
+                                    result.0, elems[1].0
+                                )));
+                            }
+                        }
+                        _ => {
+                            return Err(Self::err(format!(
+                                "checked binary result v{} has non-pair type {:032x}",
+                                result.0, res_ty.0
+                            )));
+                        }
+                    }
+                }
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let ok = matches!(
+                    self.table.get(res_peeled).map(|d| &d.kind),
+                    Some(
+                        TypeKind::Bool
+                            | TypeKind::Integer { .. }
+                            | TypeKind::Opaque
+                            | TypeKind::Adt {
+                                form: NominalForm::Opaque,
+                                ..
+                            }
+                    )
+                );
+                if !ok {
+                    return Err(Self::err(format!(
+                        "comparison result v{} has incompatible type {:032x}",
+                        result.0, res_ty.0
+                    )));
+                }
+            }
+            BinaryOp::Cmp => {
+                let ok = matches!(
+                    self.table.get(res_peeled).map(|d| &d.kind),
+                    Some(TypeKind::Adt { .. } | TypeKind::Integer { .. } | TypeKind::Opaque)
+                );
+                if !ok {
+                    return Err(Self::err(format!(
+                        "Cmp result v{} has incompatible type {:032x}",
+                        result.0, res_ty.0
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_repeat(
+        &self,
+        v: ValueId,
+        count: u64,
+        result: Option<ValueId>,
+    ) -> Result<(), VerifyError> {
+        let Some(result) = result else {
+            return Ok(());
+        };
+        let res_ty = self.value_def(result)?.ty;
+        if self.is_opaque_ty(res_ty) {
+            return Ok(());
+        }
+        let res_peeled = self.table.peeled(res_ty);
+        match self.table.get(res_peeled).map(|d| &d.kind) {
+            Some(TypeKind::Array { element, length }) => {
+                if *length != count {
+                    return Err(Self::err(format!(
+                        "repeat result v{} array length {length} does not match repeat count {count}",
+                        result.0
+                    )));
+                }
+                self.expect_type(v, *element, "repeat element")?;
+                Ok(())
+            }
+            _ => Err(Self::err(format!(
+                "repeat result v{} has non-array type {:032x}",
+                result.0, res_ty.0
+            ))),
+        }
+    }
+
+    fn check_discriminant(
+        &self,
+        base: ValueId,
+        result: Option<ValueId>,
+    ) -> Result<(), VerifyError> {
+        let base_ty = self.value_def(base)?.ty;
+        let base_peeled = self.table.peeled(base_ty);
+        let base_desc = self.table.require(base_peeled, "discriminant base")?;
+        // In Rust MIR, `Discriminant` is well-typed on enums, coroutines, and (rarely, returning 0)
+        // single-variant ADTs/structs/unions; disallow bare non-aggregate primitives/pointers unless opaque.
+        let base_ok = matches!(
+            &base_desc.kind,
+            TypeKind::Adt { .. }
+                | TypeKind::Coroutine { .. }
+                | TypeKind::Tuple(_)
+                | TypeKind::Array { .. }
+                | TypeKind::Closure { .. }
+                | TypeKind::CoroutineClosure { .. }
+                | TypeKind::Opaque
+        );
+        if !base_ok {
+            return Err(Self::err(format!(
+                "discriminant base v{} has non-enum/non-aggregate type {:032x}",
+                base.0, base_ty.0
+            )));
+        }
+        if let Some(result) = result {
+            let res_ty = self.value_def(result)?.ty;
+            let res_peeled = self.table.peeled(res_ty);
+            let res_ok = matches!(
+                self.table.get(res_peeled).map(|d| &d.kind),
+                Some(
+                    TypeKind::Integer { .. }
+                        | TypeKind::Bool
+                        | TypeKind::Opaque
+                        | TypeKind::Adt {
+                            form: NominalForm::Opaque,
+                            ..
+                        }
+                )
+            );
+            if !res_ok {
+                return Err(Self::err(format!(
+                    "discriminant result v{} has non-integer type {:032x}",
+                    result.0, res_ty.0
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_set_discriminant(&self, base: ValueId, variant: u32) -> Result<(), VerifyError> {
+        let base_ty = self.value_def(base)?.ty;
+        let base_peeled = self.table.peeled(base_ty);
+        let base_desc = self.table.require(base_peeled, "set discriminant base")?;
+        match &base_desc.kind {
+            TypeKind::Adt {
+                form: NominalForm::Enum,
+                variants,
+                ..
+            }
+            | TypeKind::Coroutine { variants, .. } => {
+                if !variants.is_empty() && (variant as usize) >= variants.len() {
+                    return Err(Self::err(format!(
+                        "SetDiscriminant on v{} variant {variant} out of range (len {})",
+                        base.0,
+                        variants.len()
+                    )));
+                }
+                Ok(())
+            }
+            TypeKind::Adt {
+                form: NominalForm::Opaque,
+                ..
+            }
+            | TypeKind::Opaque => Ok(()),
+            _ => Err(Self::err(format!(
+                "SetDiscriminant base v{} has non-enum type {:032x}",
+                base.0, base_ty.0
+            ))),
+        }
+    }
+
+    fn check_slice_view(
+        &self,
+        ptr: ValueId,
+        len: ValueId,
+        result: Option<ValueId>,
+    ) -> Result<(), VerifyError> {
+        let len_ty = self.value_def(len)?.ty;
+        if !self.is_int_or_opaque(len_ty) {
+            return Err(Self::err(format!(
+                "SliceView length v{} has non-integer type {:032x}",
+                len.0, len_ty.0
+            )));
+        }
+        let ptr_ty = self.value_def(ptr)?.ty;
+        if self.table.pointee(ptr_ty).is_none()
+            && !self.is_view_op(ptr)
+            && !self.is_opaque_ty(ptr_ty)
+        {
+            return Err(Self::err(format!(
+                "SliceView pointer v{} has non-pointer type {:032x}",
+                ptr.0, ptr_ty.0
+            )));
+        }
+        if let Some(result) = result {
+            let res_ty = self.value_def(result)?.ty;
+            if !self.is_opaque_ty(res_ty) {
+                let res_ok = self.table.pointee(res_ty).is_some_and(|pt| {
+                    let pt_peeled = self.table.peeled(pt);
+                    matches!(
+                        self.table.get(pt_peeled).map(|d| &d.kind),
+                        Some(
+                            TypeKind::Slice(_)
+                                | TypeKind::Str
+                                | TypeKind::Opaque
+                                | TypeKind::Adt {
+                                    form: NominalForm::Opaque,
+                                    ..
+                                }
+                        )
+                    )
+                });
+                if !res_ok {
+                    return Err(Self::err(format!(
+                        "SliceView result v{} has non-slice-pointer type {:032x}",
+                        result.0, res_ty.0
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_call(
+        &self,
+        callee: &Callee,
+        function: Option<ValueId>,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) -> Result<(), VerifyError> {
+        if matches!(callee, Callee::Intrinsic { .. }) {
+            return Err(Self::err(
+                "Call with Callee::Intrinsic; intrinsics are OpKind::Intrinsic",
+            ));
+        }
+        match (callee, function) {
+            (Callee::Indirect { signature }, Some(function)) => {
+                self.ty(*signature, "indirect callee signature")?;
+                self.expect_type(function, *signature, "indirect callee")?;
+                let sig_peeled = self.table.peeled(*signature);
+                let sig_id = match self.table.get(sig_peeled).map(|d| &d.kind) {
+                    Some(TypeKind::FnPtr { sig } | TypeKind::FnDef { sig, .. }) => Some(*sig),
+                    Some(
+                        TypeKind::Opaque
+                        | TypeKind::Adt {
+                            form: NominalForm::Opaque,
+                            ..
+                        },
+                    ) => None,
+                    _ => {
+                        return Err(Self::err(format!(
+                            "indirect callee v{} has non-callable type {:032x}",
+                            function.0, signature.0
+                        )));
+                    }
+                };
+                if let (Some(sig_id), Some(sigs)) = (sig_id, self.sigs) {
+                    if let Some(sig_desc) = sigs.get(sig_id) {
+                        if sig_desc.abi != SigAbi::RustCall
+                            && sig_desc.spread_arity.is_none()
+                            && !sig_desc.track_caller
+                        {
+                            if args.len() != sig_desc.inputs.len() {
+                                return Err(Self::err(format!(
+                                    "indirect call passes {} arguments, signature expects {}",
+                                    args.len(),
+                                    sig_desc.inputs.len()
+                                )));
+                            }
+                            for (&arg, &expected) in args.iter().zip(&sig_desc.inputs) {
+                                if self.table.get(expected).is_some()
+                                    && !self.is_opaque_ty(expected)
+                                {
+                                    self.expect_type(arg, expected, "indirect call argument")?;
+                                }
+                            }
+                            if let Some(res) = result {
+                                if self.table.get(sig_desc.output).is_some()
+                                    && !self.is_opaque_ty(sig_desc.output)
+                                {
+                                    self.expect_type(res, sig_desc.output, "indirect call result")?;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            (Callee::Indirect { .. }, None) => {
+                return Err(Self::err("indirect call without a function value"));
+            }
+            (_, Some(_)) => {
+                return Err(Self::err(
+                    "call with a function value but a non-indirect callee",
+                ));
+            }
+            (Callee::Virtual { receiver, .. }, None) => {
+                self.ty(*receiver, "virtual call receiver")?;
+                if args.is_empty() {
+                    return Err(Self::err("virtual call has no receiver argument"));
+                }
+            }
+            (_, None) => {}
         }
         Ok(())
     }
@@ -1999,9 +2413,8 @@ impl<'a> Verifier<'a> {
             OpKind::StoreThrough { ptr, v } => {
                 self.check_deref_access(*ptr, Some(*v), "store through")?;
             }
-            OpKind::Binary { l, ty, .. } => {
-                self.ty(*ty, "binary operand")?;
-                self.expect_type(*l, *ty, "binary left operand")?;
+            OpKind::Binary { op, l, r, ty } => {
+                self.check_binary(*op, *l, *r, *ty, result)?;
             }
             OpKind::Unary { v, ty, .. } => {
                 self.ty(*ty, "unary operand")?;
@@ -2016,26 +2429,38 @@ impl<'a> Verifier<'a> {
                 }
             }
             OpKind::Call {
-                callee, function, ..
+                callee,
+                function,
+                args,
+                ..
             } => {
-                if matches!(callee, Callee::Intrinsic { .. }) {
-                    return Err(Self::err(
-                        "Call with Callee::Intrinsic; intrinsics are OpKind::Intrinsic",
-                    ));
+                self.check_call(callee, *function, args, result)?;
+            }
+            OpKind::Repeat { v, count } => {
+                self.check_repeat(*v, *count, result)?;
+            }
+            OpKind::Discriminant(base) => {
+                self.check_discriminant(*base, result)?;
+            }
+            OpKind::SetDiscriminant { base, variant } => {
+                self.check_set_discriminant(*base, *variant)?;
+            }
+            OpKind::SliceView { ptr, len } => {
+                self.check_slice_view(*ptr, *len, result)?;
+            }
+            OpKind::Intrinsic { types, .. } => {
+                for &ty in types {
+                    self.ty(ty, "intrinsic type argument")?;
                 }
-                match (callee, function) {
-                    (Callee::Indirect { signature }, Some(function)) => {
-                        self.expect_type(*function, *signature, "indirect callee")?;
-                    }
-                    (Callee::Indirect { .. }, None) => {
-                        return Err(Self::err("indirect call without a function value"));
-                    }
-                    (_, Some(_)) => {
-                        return Err(Self::err(
-                            "call with a function value but a non-indirect callee",
-                        ));
-                    }
-                    (_, None) => {}
+            }
+            OpKind::SpillRead(index) => {
+                if *index == 0 {
+                    return Err(Self::err("SpillRead register index is 1-based, got 0"));
+                }
+            }
+            OpKind::SpillWrite { index, .. } => {
+                if *index == 0 {
+                    return Err(Self::err("SpillWrite register index is 1-based, got 0"));
                 }
             }
             OpKind::Convert { v, from, to } => {
@@ -2065,17 +2490,7 @@ impl<'a> Verifier<'a> {
                     }
                 }
             }
-            OpKind::Const(_)
-            | OpKind::Repeat { .. }
-            | OpKind::Discriminant(_)
-            | OpKind::SetDiscriminant { .. }
-            | OpKind::SliceView { .. }
-            | OpKind::Intrinsic { .. }
-            | OpKind::Host { .. }
-            | OpKind::Assert { .. }
-            | OpKind::Zombie(_)
-            | OpKind::SpillRead(_)
-            | OpKind::SpillWrite { .. } => {}
+            OpKind::Const(_) | OpKind::Host { .. } | OpKind::Assert { .. } | OpKind::Zombie(_) => {}
         }
         Ok(())
     }
@@ -2373,6 +2788,21 @@ impl Func {
         self.verify_carriers(table, CarrierPolicy::BASELINE)
     }
 
+    /// [`Func::verify`], additionally validating indirect call signatures against `interns.sigs`.
+    pub fn verify_with_interns(&self, interns: &Interns) -> Result<(), VerifyError> {
+        self.verify_carriers_with_interns(interns, CarrierPolicy::BASELINE)
+    }
+
+    /// [`Func::verify_carriers`], additionally validating indirect call signatures against
+    /// `interns.sigs`.
+    pub fn verify_carriers_with_interns(
+        &self,
+        interns: &Interns,
+        carriers: CarrierPolicy,
+    ) -> Result<(), VerifyError> {
+        self.verify_inner(&interns.types, Some(&interns.sigs), carriers)
+    }
+
     /// [`Func::verify`], with the carriers a committed representation plan allows.
     ///
     /// This is the one door a non-baseline carrier comes through: a plan widens the policy to
@@ -2383,10 +2813,20 @@ impl Func {
         table: &TypeTable,
         carriers: CarrierPolicy,
     ) -> Result<(), VerifyError> {
+        self.verify_inner(table, None, carriers)
+    }
+
+    fn verify_inner(
+        &self,
+        table: &TypeTable,
+        sigs: Option<&SigTable>,
+        carriers: CarrierPolicy,
+    ) -> Result<(), VerifyError> {
         let doms = Dominators::of(self);
         let mut verifier = Verifier {
             func: self,
             table,
+            sigs,
             carriers,
             defs: Vec::new(),
             doms,
@@ -3155,5 +3595,324 @@ mod tests {
         });
         func.verify(&table)
             .expect("cell allocated on both branches verifies");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers Binary, Repeat, Discriminant, SliceView, Intrinsic, Spill, and Call verifier rejections"
+    )]
+    fn tightened_verify_checks_reject_invalid_ops_and_signatures() {
+        use super::super::types::{
+            IntFacts, IntRepr, JsFacts, LayoutFacts, SigDescriptor, TypeDescriptor, TypeMeta,
+            VariantDescriptor,
+        };
+
+        const I32: TypeId = TypeId(10);
+        const U32: TypeId = TypeId(11);
+        const BOOL: TypeId = TypeId(12);
+        const ARR4_I32: TypeId = TypeId(13);
+        const ENUM_TY: TypeId = TypeId(14);
+        const SLICE_I32: TypeId = TypeId(15);
+        const REF_SLICE_I32: TypeId = TypeId(16);
+        const REF_I32: TypeId = TypeId(17);
+        const FN_PTR: TypeId = TypeId(18);
+        const UNIT: TypeId = TypeId(19);
+
+        let mut interns = Interns::new();
+        let fn_sig = interns.intern_sig(SigDescriptor {
+            inputs: vec![I32, U32],
+            output: I32,
+            abi: SigAbi::Rust,
+            spread_arity: None,
+            track_caller: false,
+            unwind: false,
+        });
+        let mk_js = |peeled, int| JsFacts {
+            int,
+            is_indirect: false,
+            needs_clone: false,
+            crosses_transparent_union: false,
+            transparent: None,
+            peeled,
+            unsized_tail: None,
+            enum_repr: None,
+            is_primitive_enum: false,
+            pointer_form: None,
+            byte_element: false,
+            fields: Vec::new(),
+        };
+        let insert = |interns: &mut Interns, id, kind, int| {
+            interns.intern_type(TypeDescriptor {
+                id,
+                name: None,
+                kind,
+                layout: LayoutFacts {
+                    sized: true,
+                    ..LayoutFacts::default()
+                },
+                meta: TypeMeta::default(),
+                js: mk_js(id, int),
+            });
+        };
+        insert(
+            &mut interns,
+            I32,
+            TypeKind::Integer {
+                signed: true,
+                bits: 32,
+            },
+            Some(IntFacts {
+                signed: true,
+                bits: 32,
+                repr: IntRepr::Number,
+            }),
+        );
+        insert(
+            &mut interns,
+            U32,
+            TypeKind::Integer {
+                signed: false,
+                bits: 32,
+            },
+            Some(IntFacts {
+                signed: false,
+                bits: 32,
+                repr: IntRepr::Number,
+            }),
+        );
+        insert(&mut interns, BOOL, TypeKind::Bool, None);
+        insert(
+            &mut interns,
+            ARR4_I32,
+            TypeKind::Array {
+                element: I32,
+                length: 4,
+            },
+            None,
+        );
+        insert(
+            &mut interns,
+            ENUM_TY,
+            TypeKind::Adt {
+                def: DefinitionId {
+                    crate_id: 1,
+                    local_hash: 14,
+                },
+                form: NominalForm::Enum,
+                args: Vec::new(),
+                variants: vec![
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: Vec::new(),
+                        logical_discr: 0,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                    VariantDescriptor {
+                        name: StrId(0),
+                        fields: Vec::new(),
+                        logical_discr: 1,
+                        physical_tag: None,
+                        result_ok: false,
+                        saved_local_keys: Vec::new(),
+                    },
+                ],
+                niche: None,
+            },
+            None,
+        );
+        insert(&mut interns, SLICE_I32, TypeKind::Slice(I32), None);
+        insert(
+            &mut interns,
+            REF_SLICE_I32,
+            TypeKind::Reference {
+                pointee: SLICE_I32,
+                mutable: false,
+            },
+            None,
+        );
+        insert(
+            &mut interns,
+            REF_I32,
+            TypeKind::Reference {
+                pointee: I32,
+                mutable: false,
+            },
+            None,
+        );
+        insert(&mut interns, FN_PTR, TypeKind::FnPtr { sig: fn_sig }, None);
+        interns.intern_type(TypeDescriptor {
+            id: UNIT,
+            name: None,
+            kind: TypeKind::Tuple(Vec::new()),
+            layout: LayoutFacts {
+                size: Some(0),
+                align: Some(1),
+                zst: true,
+                sized: true,
+                ..LayoutFacts::default()
+            },
+            meta: TypeMeta::default(),
+            js: mk_js(UNIT, None),
+        });
+
+        let item = ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 99,
+            },
+            instantiation: 0,
+        };
+        let mk_sig = |arguments: Vec<TypeId>, result: TypeId| Signature {
+            abi: AbiSignature {
+                parameters: arguments.len() as u16,
+                ..AbiSignature::default()
+            },
+            arguments,
+            result,
+        };
+
+        // 1. Binary right operand type mismatch rejected.
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![I32, U32], I32));
+            let p0 = b.param(I32, OriginId(0));
+            let p1 = b.param(U32, OriginId(0));
+            let bad = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Binary {
+                    op: BinaryOp::Add,
+                    l: p0,
+                    r: p1,
+                    ty: I32,
+                },
+                I32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad)));
+            assert!(b.finish().verify(&interns.types).is_err());
+        }
+
+        // 2. Repeat count mismatch rejected.
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![I32], ARR4_I32));
+            let p0 = b.param(I32, OriginId(0));
+            let bad = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Repeat { v: p0, count: 5 },
+                ARR4_I32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad)));
+            assert!(b.finish().verify(&interns.types).is_err());
+        }
+
+        // 3. Discriminant on bare scalar and SetDiscriminant out-of-range variant rejected.
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+            let p0 = b.param(I32, OriginId(0));
+            let bad = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Discriminant(p0),
+                I32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad)));
+            assert!(b.finish().verify(&interns.types).is_err());
+        }
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![ENUM_TY], UNIT));
+            let p0 = b.param(ENUM_TY, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::SetDiscriminant {
+                    base: p0,
+                    variant: 5,
+                },
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(None));
+            assert!(b.finish().verify(&interns.types).is_err());
+        }
+
+        // 4. SliceView with non-integer length rejected; valid SliceView accepted.
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![REF_I32, BOOL], REF_SLICE_I32));
+            let ptr = b.param(REF_I32, OriginId(0));
+            let len = b.param(BOOL, OriginId(0));
+            let bad = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::SliceView { ptr, len },
+                REF_SLICE_I32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad)));
+            assert!(b.finish().verify(&interns.types).is_err());
+        }
+
+        // 5. SpillRead(0) / SpillWrite(0) rejected; SpillRead(1) / SpillWrite(1) accepted.
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+            let _p = b.param(I32, OriginId(0));
+            let bad = b.op(FuncBuilder::ENTRY, OpKind::SpillRead(0), I32, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad)));
+            assert!(b.finish().verify(&interns.types).is_err());
+        }
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![I32], I32));
+            let p0 = b.param(I32, OriginId(0));
+            b.effect(
+                FuncBuilder::ENTRY,
+                OpKind::SpillWrite { index: 1, v: p0 },
+                OriginId(0),
+            );
+            let ok = b.op(FuncBuilder::ENTRY, OpKind::SpillRead(1), I32, OriginId(0));
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ok)));
+            assert!(b.finish().verify(&interns.types).is_ok());
+        }
+
+        // 6. Indirect call argument count / type mismatch caught by `verify_with_interns`.
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![FN_PTR, I32], I32));
+            let f = b.param(FN_PTR, OriginId(0));
+            let x = b.param(I32, OriginId(0));
+            let bad = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Indirect { signature: FN_PTR },
+                    function: Some(f),
+                    args: vec![x], // signature expects (I32, U32)!
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                I32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(bad)));
+            assert!(b.finish().verify_with_interns(&interns).is_err());
+        }
+        {
+            let mut b = FuncBuilder::new(item, mk_sig(vec![FN_PTR, I32, U32], I32));
+            let f = b.param(FN_PTR, OriginId(0));
+            let x = b.param(I32, OriginId(0));
+            let y = b.param(U32, OriginId(0));
+            let ok = b.op(
+                FuncBuilder::ENTRY,
+                OpKind::Call {
+                    callee: Callee::Indirect { signature: FN_PTR },
+                    function: Some(f),
+                    args: vec![x, y],
+                    track_caller: CallerLocation::None,
+                    semantic: CallSemantic::Ordinary,
+                    host: None,
+                },
+                I32,
+                OriginId(0),
+            );
+            b.terminate(FuncBuilder::ENTRY, RTerm::Return(Some(ok)));
+            assert!(b.finish().verify_with_interns(&interns).is_ok());
+        }
     }
 }

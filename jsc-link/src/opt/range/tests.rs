@@ -2029,3 +2029,388 @@ mod corpus {
         }
     }
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "constructs full arena-backed ProgramBoundsFacts IR fixture and executes TV cases"
+)]
+fn translation_validation_range_with_program_bounds_facts_preserves_semantics() {
+    use crate::analysis::arena::{ArenaFieldKind, ArenaInvariant, ProgramBoundsFacts};
+    use crate::jir::interns::{Interns, StrId};
+    use crate::jir::repr::{Proj, Root};
+    use crate::jir::types::{FieldDescriptor, FieldKey, NominalForm, VariantDescriptor};
+
+    const BOOL_TY: TypeId = TypeId(44);
+    const NODE_TY: TypeId = TypeId(40);
+    const SLICE_NODE: TypeId = TypeId(41);
+    const REF_SLICE_NODE: TypeId = TypeId(42);
+    const REF_U32: TypeId = TypeId(43);
+    const ARR_NODE: TypeId = TypeId(45);
+    const NODE_DEF: DefinitionId = DefinitionId {
+        crate_id: 42,
+        local_hash: 1,
+    };
+
+    let mut interns = Interns::new();
+    for desc in table().descriptors() {
+        interns.intern_type(desc.clone());
+    }
+    let mk_js = |peeled, pf| JsFacts {
+        int: None,
+        is_indirect: false,
+        needs_clone: false,
+        crosses_transparent_union: false,
+        transparent: None,
+        peeled,
+        unsized_tail: None,
+        enum_repr: None,
+        is_primitive_enum: false,
+        pointer_form: pf,
+        byte_element: false,
+        fields: Vec::new(),
+    };
+    interns.intern_type(TypeDescriptor {
+        id: BOOL_TY,
+        name: None,
+        kind: TypeKind::Bool,
+        layout: LayoutFacts {
+            size: Some(1),
+            align: Some(1),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: mk_js(BOOL_TY, None),
+    });
+    let node_fields = vec![
+        FieldDescriptor {
+            key: FieldKey::Index(0),
+            ty: U32,
+            offset: 0,
+        },
+        FieldDescriptor {
+            key: FieldKey::Index(1),
+            ty: U32,
+            offset: 4,
+        },
+    ];
+    interns.intern_type(TypeDescriptor {
+        id: NODE_TY,
+        name: None,
+        kind: TypeKind::Adt {
+            def: NODE_DEF,
+            form: NominalForm::Struct,
+            args: Vec::new(),
+            variants: vec![VariantDescriptor {
+                name: StrId(0),
+                fields: node_fields.clone(),
+                logical_discr: 0,
+                physical_tag: None,
+                result_ok: false,
+                saved_local_keys: Vec::new(),
+            }],
+            niche: None,
+        },
+        layout: LayoutFacts {
+            size: Some(8),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: JsFacts {
+            fields: node_fields,
+            ..mk_js(NODE_TY, None)
+        },
+    });
+    interns.intern_type(TypeDescriptor {
+        id: SLICE_NODE,
+        name: None,
+        kind: TypeKind::Slice(NODE_TY),
+        layout: LayoutFacts::default(),
+        meta: TypeMeta::default(),
+        js: mk_js(SLICE_NODE, None),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: REF_SLICE_NODE,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: SLICE_NODE,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: mk_js(REF_SLICE_NODE, Some(PointerForm::FatSlice)),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: REF_U32,
+        name: None,
+        kind: TypeKind::Reference {
+            pointee: U32,
+            mutable: false,
+        },
+        layout: LayoutFacts {
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: mk_js(REF_U32, Some(PointerForm::Slot)),
+    });
+    interns.intern_type(TypeDescriptor {
+        id: ARR_NODE,
+        name: None,
+        kind: TypeKind::Array {
+            element: NODE_TY,
+            length: 2,
+        },
+        layout: LayoutFacts {
+            size: Some(16),
+            align: Some(4),
+            sized: true,
+            ..LayoutFacts::default()
+        },
+        meta: TypeMeta::default(),
+        js: mk_js(ARR_NODE, None),
+    });
+
+    let mut facts = ProgramBoundsFacts::default();
+    let mut fields = BTreeMap::new();
+    fields.insert(0, ArenaFieldKind::AlwaysValid);
+    fields.insert(
+        1,
+        ArenaFieldKind::ValidOrSentinel {
+            sentinel: u32::MAX as u128,
+        },
+    );
+    facts.arenas.insert(
+        NODE_DEF,
+        ArenaInvariant {
+            elem_def: NODE_DEF,
+            fields,
+            holder_fields: BTreeSet::new(),
+        },
+    );
+
+    let mut b = FuncBuilder::new(
+        ItemId {
+            definition: DefinitionId {
+                crate_id: 1,
+                local_hash: 777,
+            },
+            instantiation: 0,
+        },
+        Signature {
+            abi: AbiSignature {
+                parameters: 2,
+                ..AbiSignature::default()
+            },
+            arguments: vec![REF_SLICE_NODE, U32],
+            result: U32,
+        },
+    );
+    let entry = FuncBuilder::ENTRY;
+    let nodes = b.param(REF_SLICE_NODE, NO_ORIGIN);
+    let idx = b.param(U32, NO_ORIGIN);
+    let len = b.op(
+        entry,
+        OpKind::Unary {
+            op: UnaryOp::PtrMetadata,
+            v: nodes,
+            ty: REF_SLICE_NODE,
+        },
+        U32,
+        NO_ORIGIN,
+    );
+    let prev_ref = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(nodes),
+            path: vec![
+                Proj::Deref,
+                Proj::Index(idx),
+                Proj::Field { field: 0, ty: U32 },
+            ],
+            mutable: false,
+        },
+        REF_U32,
+        NO_ORIGIN,
+    );
+    let prev = b.op(entry, OpKind::Deref(prev_ref), U32, NO_ORIGIN);
+    let next_ref = b.op(
+        entry,
+        OpKind::BorrowView {
+            root: Root::Value(nodes),
+            path: vec![
+                Proj::Deref,
+                Proj::Index(idx),
+                Proj::Field { field: 1, ty: U32 },
+            ],
+            mutable: false,
+        },
+        REF_U32,
+        NO_ORIGIN,
+    );
+    let next = b.op(entry, OpKind::Deref(next_ref), U32, NO_ORIGIN);
+
+    // 1. AlwaysValid field `prev < len` assert -> eliminated via `ProgramBoundsFacts`!
+    let prev_lt = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: prev,
+            r: len,
+            ty: U32,
+        },
+        BOOL_TY,
+        NO_ORIGIN,
+    );
+    b.effect(
+        entry,
+        OpKind::Assert {
+            cond: prev_lt,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len,
+                index: prev,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+
+    // 2. Guarded ValidOrSentinel `next != u32::MAX` -> `next < len` assert eliminated!
+    let sent = constant(&mut b, entry, u32::MAX as u128);
+    let ne = b.op(
+        entry,
+        OpKind::Binary {
+            op: BinaryOp::Ne,
+            l: next,
+            r: sent,
+            ty: U32,
+        },
+        BOOL_TY,
+        NO_ORIGIN,
+    );
+    let guarded = b.block();
+    let exit = b.block();
+    b.terminate(
+        entry,
+        RTerm::Switch {
+            scrut: ne,
+            scrut_ty: BOOL_TY,
+            cases: vec![(0, exit, Vec::new())],
+            default: (guarded, Vec::new()),
+        },
+    );
+    let next_lt = b.op(
+        guarded,
+        OpKind::Binary {
+            op: BinaryOp::Lt,
+            l: next,
+            r: len,
+            ty: U32,
+        },
+        BOOL_TY,
+        NO_ORIGIN,
+    );
+    b.effect(
+        guarded,
+        OpKind::Assert {
+            cond: next_lt,
+            expected: true,
+            msg: RAssertMessage::BoundsCheck {
+                length: len,
+                index: next,
+            },
+            track_caller: CallerLocation::None,
+        },
+        NO_ORIGIN,
+    );
+    let target_ref = b.op(
+        guarded,
+        OpKind::BorrowView {
+            root: Root::Value(nodes),
+            path: vec![
+                Proj::Deref,
+                Proj::Index(next),
+                Proj::Field { field: 0, ty: U32 },
+            ],
+            mutable: false,
+        },
+        REF_U32,
+        NO_ORIGIN,
+    );
+    let target_prev = b.op(guarded, OpKind::Deref(target_ref), U32, NO_ORIGIN);
+    b.terminate(guarded, RTerm::Return(Some(target_prev)));
+    b.terminate(exit, RTerm::Return(Some(prev)));
+
+    let before = b.finish();
+    before.verify(&interns.types).expect("pre verify");
+    let mut after = before.clone();
+    let mut witnesses = Vec::new();
+    let res = run_with_facts(&mut after, &interns.types, &facts, &mut witnesses);
+    assert_eq!(res.asserts_removed, 2, "both arena bounds checks removed");
+    super::super::witness::check_all_with_interns(
+        &witnesses,
+        &after,
+        &interns.types,
+        Some(&interns),
+        Some(&facts),
+    )
+    .expect("ProgramBoundsFacts witnesses must verify");
+
+    let mk_node = |a: u32, b: u32| rcgjs_interp::Value::Aggregate {
+        ty: NODE_TY,
+        variant: 0,
+        fields: vec![
+            rcgjs_interp::Value::int(u128::from(a), 32, false),
+            rcgjs_interp::Value::int(u128::from(b), 32, false),
+        ],
+    };
+    let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+        Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+    };
+    let hooks = rcgjs_interp::Hooks::new(&hook);
+    let cases: Vec<rcgjs_interp::InputCase> = vec![
+        // Node 0: prev=1 (valid), next=1 (valid non-sentinel) -> takes guarded branch!
+        Box::new(move |heap| {
+            let arr = rcgjs_interp::Value::Aggregate {
+                ty: ARR_NODE,
+                variant: 0,
+                fields: vec![mk_node(1, 1), mk_node(0, u32::MAX)],
+            };
+            let id = heap.alloc(arr);
+            vec![
+                rcgjs_interp::Value::Slice {
+                    buf: rcgjs_interp::Location::root(id),
+                    off: 0,
+                    len: 2,
+                },
+                rcgjs_interp::Value::int(0, 32, false),
+            ]
+        }),
+        // Node 1: prev=0 (valid), next=u32::MAX (sentinel) -> takes exit branch!
+        Box::new(move |heap| {
+            let arr = rcgjs_interp::Value::Aggregate {
+                ty: ARR_NODE,
+                variant: 0,
+                fields: vec![mk_node(1, 1), mk_node(0, u32::MAX)],
+            };
+            let id = heap.alloc(arr);
+            vec![
+                rcgjs_interp::Value::Slice {
+                    buf: rcgjs_interp::Location::root(id),
+                    off: 0,
+                    len: 2,
+                },
+                rcgjs_interp::Value::int(1, 32, false),
+            ]
+        }),
+    ];
+    rcgjs_interp::compare_funcs(&before, &after, &interns.types, &interns, &hooks, &cases)
+        .expect("range elimination with ProgramBoundsFacts must preserve observable semantics");
+}

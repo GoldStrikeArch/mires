@@ -1,0 +1,1587 @@
+//! Independent JS-AST invariant verifier run when `crate::opt::witness::enabled()`.
+//!
+//! Runs after JS-AST lowering and post-passes (`sroa`, `fn_opt`, `loop_opt`, `post_opt`,
+//! `i64_pair`, `bstr`, `coalesce`) to fail closed on malformed or unsound emitted JavaScript:
+//!
+//! 1. **Lexical scope integrity**:
+//!    - No duplicate `let` / `const` / parameter / `catch` bindings in the same lexical block.
+//!    - No reassignment (`=` or compound `op=`) to `const` bindings (respecting inner shadowing).
+//!    - No `break` / `continue` targeting non-existent labels or invalid targets (e.g. unlabeled
+//!      `continue` outside a loop, unlabeled `break` outside a loop/switch, or `continue` naming
+//!      a non-loop label).
+//!    - No undeclared compiler-temporary references (`$tN`, `$sN`, `$vN`, `$pN`, `$aN`, `$cN`,
+//!      `$swN`, `$mcN`, `$hz_N`, `$he_N`, `$loc`, etc.) that are neither lexically declared nor
+//!      known module globals.
+//! 2. **Cross-call module-global safety** (commit `9eae874b` bug class):
+//!    - Tracks mutable compiler scratch globals (`$__mires_i64_hi`, `$__mires_i64_ovf`,
+//!      `$__mires_i64_rl`, `$__mires_i64_rh`, and flat-ABI spill registers `$r1..$rN`) with a
+//!      forward intraprocedural dataflow analysis over branches, switches, labeled blocks,
+//!      loops (fixed point), `try/catch`, short-circuit operators, and comma sequences.
+//!    - Rejects reading an `i64_pair` scratch global after an intervening arbitrary call
+//!      clobbered it or without a producer on every reaching path (catching both cross-call copy
+//!      propagation and missing fast-path scratch writes).
+//!    - Rejects reading a flat-ABI spill register `$rK` before any producer call/write, after
+//!      clearing (`$rK = undefined`), or across a clobbering/loop-carried/divergent call, as
+//!      well as writing `$rK = val` and calling a clobbering function prior to `return`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use rcgjs_object::item::JsName;
+use rcgjs_object::jsast::{ArrowBody, BinOp, Expr, Stmt, SwitchCase};
+
+use super::i64_pair::{
+    HELPER_BITS_TO_F64, HELPER_DIV, HELPER_DIVREM, HELPER_F2I, HELPER_F64_TO_BITS, HELPER_HI,
+    HELPER_I64_F32, HELPER_MUL, HELPER_MUL_OVF, HELPER_OVF, HELPER_RH, HELPER_RL, HELPER_SDIV,
+    HELPER_SDIVREM, HELPER_SREM, HELPER_U64_F32, HELPER_UDIV, HELPER_UDIVREM, HELPER_UREM,
+};
+
+/// One invariant violation detected in lowered JavaScript AST.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AstVerifyError {
+    DuplicateBinding { name: String, context: String },
+    ConstReassignment { name: String },
+    InvalidBreak { label: Option<String> },
+    InvalidContinue { label: Option<String> },
+    UnknownLabel { kind: &'static str, label: String },
+    UndeclaredLocalTemp { name: String },
+    CrossCallScratchGlobal { name: String, detail: String },
+}
+
+impl fmt::Display for AstVerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateBinding { name, context } => {
+                write!(f, "duplicate lexical binding `{name}` in {context}")
+            }
+            Self::ConstReassignment { name } => {
+                write!(f, "reassignment to const binding `{name}`")
+            }
+            Self::InvalidBreak { label: None } => {
+                f.write_str("unlabeled `break` outside a loop or switch")
+            }
+            Self::InvalidBreak { label: Some(label) } => {
+                write!(f, "`break {label}` targets an invalid construct")
+            }
+            Self::InvalidContinue { label: None } => {
+                f.write_str("unlabeled `continue` outside a loop")
+            }
+            Self::InvalidContinue { label: Some(label) } => {
+                write!(f, "`continue {label}` targets non-loop label `{label}`")
+            }
+            Self::UnknownLabel { kind, label } => {
+                write!(f, "`{kind} {label}` targets non-existent label `{label}`")
+            }
+            Self::UndeclaredLocalTemp { name } => {
+                write!(f, "undeclared compiler temporary `{name}`")
+            }
+            Self::CrossCallScratchGlobal { name, detail } => {
+                write!(f, "unsafe scratch global `{name}`: {detail}")
+            }
+        }
+    }
+}
+
+/// Optional contextual sets supplied by the lowering / link driver.
+#[derive(Clone, Debug, Default)]
+pub struct VerifyConfig<'a> {
+    /// Flat-ABI spill register names allocated for this program (e.g. `$r1`, `$r2`).
+    pub spills: &'a [JsName],
+    /// Known module-level global bindings (e.g. hoisted consts or `defined` items).
+    pub known_globals: BTreeSet<&'a str>,
+}
+
+/// Verifies a lowered top-level declaration (`Stmt::FunctionDecl`, `Stmt::Const`, etc.).
+pub fn verify_decl(decl: &Stmt, cfg: &VerifyConfig<'_>) -> Result<(), Vec<AstVerifyError>> {
+    let mut verifier = AstVerifier::new(cfg);
+    let mut state = ScratchState::default();
+    verifier.check_stmt(decl, &mut state);
+    if verifier.errors.is_empty() {
+        Ok(())
+    } else {
+        Err(verifier.errors)
+    }
+}
+
+/// Formats a non-empty list of AST verification errors into a concise diagnostic summary.
+pub fn format_errors(errors: &[AstVerifyError]) -> String {
+    let shown: Vec<String> = errors.iter().take(6).map(ToString::to_string).collect();
+    if errors.len() > 6 {
+        format!("{} (+{} more)", shown.join("; "), errors.len() - 6)
+    } else {
+        shown.join("; ")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BindingKind {
+    Param,
+    Let,
+    Const,
+    Catch,
+    Func,
+}
+
+#[derive(Clone, Debug)]
+struct ControlFrame {
+    label: Option<String>,
+    is_loop: bool,
+    is_switch: bool,
+    break_states: Vec<ScratchState>,
+    continue_states: Vec<ScratchState>,
+}
+
+const I64_HI_IDX: usize = 0;
+const I64_OVF_IDX: usize = 1;
+const I64_RL_IDX: usize = 2;
+const I64_RH_IDX: usize = 3;
+
+const I64_SCRATCH_NAMES: [&str; 4] = [HELPER_HI, HELPER_OVF, HELPER_RL, HELPER_RH];
+
+fn i64_scratch_index(name: &str) -> Option<usize> {
+    match name {
+        HELPER_HI => Some(I64_HI_IDX),
+        HELPER_OVF => Some(I64_OVF_IDX),
+        HELPER_RL => Some(I64_RL_IDX),
+        HELPER_RH => Some(I64_RH_IDX),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum I64State {
+    Unavailable,
+    Valid,
+    Clobbered,
+}
+
+impl I64State {
+    fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Valid, Self::Valid) => Self::Valid,
+            (Self::Clobbered, _) | (_, Self::Clobbered) => Self::Clobbered,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SpillState {
+    Unavailable,
+    FromCall(u32),
+    WrittenBySelf,
+    ClobberedAfterSelfWrite,
+    Clobbered,
+}
+
+impl SpillState {
+    fn join(self, other: Self) -> Self {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            (Self::ClobberedAfterSelfWrite, _) | (_, Self::ClobberedAfterSelfWrite) => {
+                Self::ClobberedAfterSelfWrite
+            }
+            (Self::Clobbered, _) | (_, Self::Clobbered) => Self::Clobbered,
+            (Self::FromCall(a), Self::FromCall(b)) if a != b => Self::Clobbered,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ScratchState {
+    terminated: bool,
+    i64: [I64State; 4],
+    spills: BTreeMap<String, SpillState>,
+}
+
+impl Default for ScratchState {
+    fn default() -> Self {
+        Self {
+            terminated: false,
+            i64: [I64State::Unavailable; 4],
+            spills: BTreeMap::new(),
+        }
+    }
+}
+
+impl ScratchState {
+    fn unreachable() -> Self {
+        Self {
+            terminated: true,
+            ..Self::default()
+        }
+    }
+
+    fn join(&self, other: &Self) -> Self {
+        match (self.terminated, other.terminated) {
+            (true, true) => Self::unreachable(),
+            (true, false) => other.clone(),
+            (false, true) => self.clone(),
+            (false, false) => {
+                let mut i64 = [I64State::Unavailable; 4];
+                for (idx, slot) in i64.iter_mut().enumerate() {
+                    *slot = self.i64[idx].join(other.i64[idx]);
+                }
+                let mut spills = BTreeMap::new();
+                for name in self.spills.keys().chain(other.spills.keys()) {
+                    if spills.contains_key(name) {
+                        continue;
+                    }
+                    let a = self
+                        .spills
+                        .get(name)
+                        .copied()
+                        .unwrap_or(SpillState::Unavailable);
+                    let b = other
+                        .spills
+                        .get(name)
+                        .copied()
+                        .unwrap_or(SpillState::Unavailable);
+                    let joined = a.join(b);
+                    if joined != SpillState::Unavailable {
+                        spills.insert(name.clone(), joined);
+                    }
+                }
+                Self {
+                    terminated: false,
+                    i64,
+                    spills,
+                }
+            }
+        }
+    }
+
+    fn clobber_for_catch(&self) -> Self {
+        let mut out = Self::default();
+        for (dst, src) in out.i64.iter_mut().zip(self.i64.iter()) {
+            *dst = match src {
+                I64State::Unavailable => I64State::Unavailable,
+                I64State::Valid | I64State::Clobbered => I64State::Clobbered,
+            };
+        }
+        for (name, st) in &self.spills {
+            let next = match st {
+                SpillState::Unavailable => SpillState::Unavailable,
+                SpillState::WrittenBySelf | SpillState::ClobberedAfterSelfWrite => {
+                    SpillState::ClobberedAfterSelfWrite
+                }
+                SpillState::FromCall(_) | SpillState::Clobbered => SpillState::Clobbered,
+            };
+            if next != SpillState::Unavailable {
+                out.spills.insert(name.clone(), next);
+            }
+        }
+        out
+    }
+
+    fn clobber_i64_all(&mut self) {
+        for slot in &mut self.i64 {
+            *slot = match *slot {
+                I64State::Unavailable => I64State::Unavailable,
+                I64State::Valid | I64State::Clobbered => I64State::Clobbered,
+            };
+        }
+    }
+
+    fn apply_i64_helper(&mut self, produced: &[usize]) {
+        for (idx, slot) in self.i64.iter_mut().enumerate() {
+            if produced.contains(&idx) {
+                *slot = I64State::Valid;
+            } else if *slot == I64State::Valid {
+                *slot = I64State::Clobbered;
+            }
+        }
+    }
+
+    fn clobber_spills_for_call(
+        &mut self,
+        all_spill_names: &BTreeSet<String>,
+        producer: Option<u32>,
+    ) {
+        // First degrade any existing tracked spill registers.
+        let tracked: Vec<String> = self
+            .spills
+            .keys()
+            .chain(all_spill_names.iter())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for name in tracked {
+            let cur = self
+                .spills
+                .get(&name)
+                .copied()
+                .unwrap_or(SpillState::Unavailable);
+            let next = match cur {
+                SpillState::WrittenBySelf | SpillState::ClobberedAfterSelfWrite => {
+                    SpillState::ClobberedAfterSelfWrite
+                }
+                _ => match producer {
+                    Some(id) => SpillState::FromCall(id),
+                    None => match cur {
+                        SpillState::Unavailable => SpillState::Unavailable,
+                        _ => SpillState::Clobbered,
+                    },
+                },
+            };
+            if next == SpillState::Unavailable {
+                self.spills.remove(&name);
+            } else {
+                self.spills.insert(name, next);
+            }
+        }
+    }
+}
+
+struct AstVerifier<'a> {
+    known_globals: BTreeSet<&'a str>,
+    spill_names: BTreeSet<String>,
+    scopes: Vec<BTreeMap<String, BindingKind>>,
+    controls: Vec<ControlFrame>,
+    errors: Vec<AstVerifyError>,
+    emit_errors: bool,
+    next_call_id: u32,
+}
+
+impl<'a> AstVerifier<'a> {
+    fn new(cfg: &VerifyConfig<'a>) -> Self {
+        let mut spill_names = BTreeSet::new();
+        for spill in cfg.spills {
+            spill_names.insert(spill.as_str().to_owned());
+        }
+        Self {
+            known_globals: cfg.known_globals.clone(),
+            spill_names,
+            scopes: Vec::new(),
+            controls: Vec::new(),
+            errors: Vec::new(),
+            emit_errors: true,
+            next_call_id: 1,
+        }
+    }
+
+    fn record_error(&mut self, err: AstVerifyError) {
+        if self.emit_errors && !self.errors.contains(&err) {
+            self.errors.push(err);
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn declare(&mut self, name: &str, kind: BindingKind, context: &str) {
+        let Some(scope) = self.scopes.last_mut() else {
+            return;
+        };
+        if scope.contains_key(name) {
+            self.record_error(AstVerifyError::DuplicateBinding {
+                name: name.to_owned(),
+                context: context.to_owned(),
+            });
+        } else {
+            scope.insert(name.to_owned(), kind);
+        }
+    }
+
+    fn lookup_binding(&self, name: &str) -> Option<BindingKind> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+    }
+
+    fn is_lexically_bound(&self, name: &str) -> bool {
+        self.lookup_binding(name).is_some()
+    }
+
+    fn is_spill_register(&self, name: &str) -> bool {
+        if self.is_lexically_bound(name) {
+            return false;
+        }
+        self.spill_names.contains(name) || is_default_spill_name(name)
+    }
+
+    fn is_i64_scratch(&self, name: &str) -> Option<usize> {
+        if self.is_lexically_bound(name) {
+            return None;
+        }
+        i64_scratch_index(name)
+    }
+
+    fn predeclare_block_functions(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            if let Stmt::FunctionDecl { name, .. } = stmt {
+                self.declare(name, BindingKind::Func, "block");
+            }
+        }
+    }
+
+    fn check_block_stmts(&mut self, stmts: &[Stmt], state: &mut ScratchState) {
+        self.predeclare_block_functions(stmts);
+        for stmt in stmts {
+            self.check_stmt(stmt, state);
+        }
+    }
+
+    fn check_scoped_block(&mut self, stmts: &[Stmt], state: &mut ScratchState) {
+        self.push_scope();
+        self.check_block_stmts(stmts, state);
+        self.pop_scope();
+    }
+
+    fn check_function_body(&mut self, fn_name: Option<&str>, params: &[String], body: &[Stmt]) {
+        let saved_controls = std::mem::take(&mut self.controls);
+        // Optional enclosing name scope so self-recursion resolves without colliding with params.
+        if let Some(name) = fn_name {
+            self.push_scope();
+            if let Some(scope) = self.scopes.last_mut() {
+                scope.insert(name.to_owned(), BindingKind::Func);
+            }
+        }
+        self.push_scope();
+        for param in params {
+            self.declare(param, BindingKind::Param, "parameter list");
+        }
+        let mut fn_state = ScratchState::default();
+        self.check_block_stmts(body, &mut fn_state);
+        self.pop_scope();
+        if fn_name.is_some() {
+            self.pop_scope();
+        }
+        self.controls = saved_controls;
+    }
+
+    fn check_stmt(&mut self, stmt: &Stmt, state: &mut ScratchState) {
+        match stmt {
+            Stmt::ExprStmt(expr) => {
+                self.check_expr(expr, state);
+            }
+            Stmt::Let(name, init) => {
+                if let Some(expr) = init {
+                    self.check_expr(expr, state);
+                }
+                self.declare(name, BindingKind::Let, "block");
+            }
+            Stmt::Lets(decls) => {
+                for (name, init) in decls {
+                    if let Some(expr) = init {
+                        self.check_expr(expr, state);
+                    }
+                    self.declare(name, BindingKind::Let, "block");
+                }
+            }
+            Stmt::Const(name, init) => {
+                self.check_expr(init, state);
+                self.declare(name, BindingKind::Const, "block");
+            }
+            Stmt::Return(expr) => {
+                if let Some(expr) = expr {
+                    self.check_expr(expr, state);
+                }
+                if !state.terminated {
+                    for (name, st) in &state.spills {
+                        if *st == SpillState::ClobberedAfterSelfWrite {
+                            self.record_error(AstVerifyError::CrossCallScratchGlobal {
+                                name: name.clone(),
+                                detail: "written before an intervening call that clobbered it prior to `return`".to_owned(),
+                            });
+                        }
+                    }
+                }
+                *state = ScratchState::unreachable();
+            }
+            Stmt::Throw(expr) => {
+                self.check_expr(expr, state);
+                *state = ScratchState::unreachable();
+            }
+            Stmt::If(test, then_body, else_body) => {
+                self.check_expr(test, state);
+                let mut then_state = state.clone();
+                self.check_scoped_block(then_body, &mut then_state);
+                let mut else_state = state.clone();
+                if let Some(eb) = else_body {
+                    self.check_scoped_block(eb, &mut else_state);
+                }
+                *state = then_state.join(&else_state);
+            }
+            Stmt::Switch(disc, cases) => {
+                self.check_switch(disc, cases, state);
+            }
+            Stmt::Labeled(label, inner) => {
+                self.check_labeled(label, inner, state);
+            }
+            Stmt::LoopForever(label, body) => {
+                self.check_loop(label.as_deref(), None, body, state);
+            }
+            Stmt::While(cond, body) => {
+                self.check_loop(None, Some(cond), body, state);
+            }
+            Stmt::Break(label) => {
+                self.check_break(label.as_deref(), state);
+                *state = ScratchState::unreachable();
+            }
+            Stmt::Continue(label) => {
+                self.check_continue(label.as_deref(), state);
+                *state = ScratchState::unreachable();
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                handler,
+            } => {
+                let pre_catch = state.clobber_for_catch();
+                let mut try_state = state.clone();
+                self.check_scoped_block(body, &mut try_state);
+                let mut catch_state = pre_catch.join(&try_state.clobber_for_catch());
+                self.push_scope();
+                self.declare(binding, BindingKind::Catch, "catch clause");
+                self.check_block_stmts(handler, &mut catch_state);
+                self.pop_scope();
+                *state = try_state.join(&catch_state);
+            }
+            Stmt::FunctionDecl { name, params, body } => {
+                // Note: inside a block, `predeclare_block_functions` already declared `name`.
+                // At top-level (`scopes.is_empty()`), this is the root function declaration.
+                self.check_function_body(Some(name), params, body);
+            }
+            Stmt::Block(stmts) => {
+                self.check_scoped_block(stmts, state);
+            }
+            Stmt::Import { .. } | Stmt::Comment(_) | Stmt::Raw(_) | Stmt::Loc(_) => {}
+        }
+    }
+
+    fn check_switch(&mut self, disc: &Expr, cases: &[SwitchCase], state: &mut ScratchState) {
+        self.check_expr(disc, state);
+        let entry = state.clone();
+        self.controls.push(ControlFrame {
+            label: None,
+            is_loop: false,
+            is_switch: true,
+            break_states: Vec::new(),
+            continue_states: Vec::new(),
+        });
+        // All `case` clauses of a `switch` share one lexical scope in JS.
+        self.push_scope();
+        for case in cases {
+            self.predeclare_block_functions(&case.body);
+        }
+        let mut has_default = false;
+        let mut fallthrough = ScratchState::unreachable();
+        for case in cases {
+            if case.tests.is_empty() {
+                has_default = true;
+            }
+            let mut case_entry = entry.clone();
+            for test in &case.tests {
+                self.check_expr(test, &mut case_entry);
+            }
+            let mut cur = case_entry.join(&fallthrough);
+            for stmt in &case.body {
+                self.check_stmt(stmt, &mut cur);
+            }
+            fallthrough = cur;
+        }
+        self.pop_scope();
+        let frame = self.controls.pop().expect("balanced control stack");
+        let mut out = fallthrough;
+        if !has_default {
+            out = out.join(&entry);
+        }
+        for bs in &frame.break_states {
+            out = out.join(bs);
+        }
+        *state = out;
+    }
+
+    fn check_labeled(&mut self, label: &str, inner: &Stmt, state: &mut ScratchState) {
+        match inner {
+            Stmt::LoopForever(inner_label, body) => {
+                if let Some(il) = inner_label {
+                    self.controls.push(ControlFrame {
+                        label: Some(label.to_owned()),
+                        is_loop: true,
+                        is_switch: false,
+                        break_states: Vec::new(),
+                        continue_states: Vec::new(),
+                    });
+                    self.check_loop(Some(il.as_str()), None, body, state);
+                    let outer = self.controls.pop().expect("balanced control stack");
+                    for bs in &outer.break_states {
+                        *state = state.join(bs);
+                    }
+                } else {
+                    self.check_loop(Some(label), None, body, state);
+                }
+            }
+            Stmt::While(cond, body) => {
+                self.check_loop(Some(label), Some(cond), body, state);
+            }
+            _ => {
+                let wraps_loop = is_labeled_loop(inner);
+                self.controls.push(ControlFrame {
+                    label: Some(label.to_owned()),
+                    is_loop: wraps_loop,
+                    is_switch: false,
+                    break_states: Vec::new(),
+                    continue_states: Vec::new(),
+                });
+                self.check_stmt(inner, state);
+                let frame = self.controls.pop().expect("balanced control stack");
+                for bs in &frame.break_states {
+                    *state = state.join(bs);
+                }
+            }
+        }
+    }
+
+    fn check_loop(
+        &mut self,
+        label: Option<&str>,
+        cond: Option<&Expr>,
+        body: &[Stmt],
+        state: &mut ScratchState,
+    ) {
+        let pre_loop = state.clone();
+        let saved_emit = self.emit_errors;
+        let saved_call_id = self.next_call_id;
+
+        // Dry-run fixpoint to compute converged loop-header entry state across backedges.
+        self.emit_errors = false;
+        let mut header_state = pre_loop.clone();
+        for _ in 0..4 {
+            // Reset call IDs on each iteration so identical call sites get stable ProducerIds.
+            self.next_call_id = saved_call_id;
+            let mut iter_state = header_state.clone();
+            if let Some(cond_expr) = cond {
+                self.check_expr(cond_expr, &mut iter_state);
+            }
+            self.controls.push(ControlFrame {
+                label: label.map(ToOwned::to_owned),
+                is_loop: true,
+                is_switch: false,
+                break_states: Vec::new(),
+                continue_states: Vec::new(),
+            });
+            self.check_scoped_block(body, &mut iter_state);
+            let frame = self.controls.pop().expect("balanced control stack");
+            let mut next_header = pre_loop.join(&iter_state);
+            for cs in &frame.continue_states {
+                next_header = next_header.join(cs);
+            }
+            if next_header == header_state {
+                break;
+            }
+            header_state = next_header;
+        }
+
+        // Final verifying pass with converged header state.
+        self.emit_errors = saved_emit;
+        self.next_call_id = saved_call_id;
+        let mut body_state = header_state;
+        let cond_exit = if let Some(cond_expr) = cond {
+            self.check_expr(cond_expr, &mut body_state);
+            Some(body_state.clone())
+        } else {
+            None
+        };
+        self.controls.push(ControlFrame {
+            label: label.map(ToOwned::to_owned),
+            is_loop: true,
+            is_switch: false,
+            break_states: Vec::new(),
+            continue_states: Vec::new(),
+        });
+        self.check_scoped_block(body, &mut body_state);
+        let frame = self.controls.pop().expect("balanced control stack");
+
+        let mut exit_state = cond_exit.unwrap_or_else(ScratchState::unreachable);
+        for bs in &frame.break_states {
+            exit_state = exit_state.join(bs);
+        }
+        *state = exit_state;
+    }
+
+    fn check_break(&mut self, label: Option<&str>, state: &ScratchState) {
+        match label {
+            None => {
+                if let Some(frame) = self
+                    .controls
+                    .iter_mut()
+                    .rev()
+                    .find(|f| f.is_loop || f.is_switch)
+                {
+                    frame.break_states.push(state.clone());
+                } else {
+                    self.record_error(AstVerifyError::InvalidBreak { label: None });
+                }
+            }
+            Some(target) => {
+                if let Some(frame) = self
+                    .controls
+                    .iter_mut()
+                    .rev()
+                    .find(|f| f.label.as_deref() == Some(target))
+                {
+                    frame.break_states.push(state.clone());
+                } else {
+                    self.record_error(AstVerifyError::UnknownLabel {
+                        kind: "break",
+                        label: target.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn check_continue(&mut self, label: Option<&str>, state: &ScratchState) {
+        match label {
+            None => {
+                if let Some(frame) = self.controls.iter_mut().rev().find(|f| f.is_loop) {
+                    frame.continue_states.push(state.clone());
+                } else {
+                    self.record_error(AstVerifyError::InvalidContinue { label: None });
+                }
+            }
+            Some(target) => {
+                if let Some(frame) = self
+                    .controls
+                    .iter_mut()
+                    .rev()
+                    .find(|f| f.label.as_deref() == Some(target))
+                {
+                    if frame.is_loop {
+                        frame.continue_states.push(state.clone());
+                    } else {
+                        self.record_error(AstVerifyError::InvalidContinue {
+                            label: Some(target.to_owned()),
+                        });
+                    }
+                } else {
+                    self.record_error(AstVerifyError::UnknownLabel {
+                        kind: "continue",
+                        label: target.to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn check_ident_read(&mut self, name: &str, state: &ScratchState) {
+        if !self.is_lexically_bound(name)
+            && !self.known_globals.contains(name)
+            && is_compiler_local_temp(name)
+        {
+            self.record_error(AstVerifyError::UndeclaredLocalTemp {
+                name: name.to_owned(),
+            });
+            return;
+        }
+        if state.terminated {
+            return;
+        }
+        if let Some(idx) = self.is_i64_scratch(name) {
+            match state.i64[idx] {
+                I64State::Valid => {}
+                I64State::Clobbered => {
+                    self.record_error(AstVerifyError::CrossCallScratchGlobal {
+                        name: I64_SCRATCH_NAMES[idx].to_owned(),
+                        detail: "read after an intervening call clobbered it".to_owned(),
+                    });
+                }
+                I64State::Unavailable => {
+                    self.record_error(AstVerifyError::CrossCallScratchGlobal {
+                        name: I64_SCRATCH_NAMES[idx].to_owned(),
+                        detail: "read without a preceding producer on all reaching paths"
+                            .to_owned(),
+                    });
+                }
+            }
+        } else if self.is_spill_register(name) {
+            let st = state
+                .spills
+                .get(name)
+                .copied()
+                .unwrap_or(SpillState::Unavailable);
+            match st {
+                SpillState::FromCall(_) | SpillState::WrittenBySelf => {}
+                SpillState::Clobbered | SpillState::ClobberedAfterSelfWrite => {
+                    self.record_error(AstVerifyError::CrossCallScratchGlobal {
+                        name: name.to_owned(),
+                        detail: "spill register read after an intervening clobbering call"
+                            .to_owned(),
+                    });
+                }
+                SpillState::Unavailable => {
+                    self.record_error(AstVerifyError::CrossCallScratchGlobal {
+                        name: name.to_owned(),
+                        detail:
+                            "spill register read without a preceding producer on all reaching paths"
+                                .to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn check_ident_write(&mut self, name: &str, rhs_is_undefined: bool, state: &mut ScratchState) {
+        if let Some(kind) = self.lookup_binding(name) {
+            if kind == BindingKind::Const {
+                self.record_error(AstVerifyError::ConstReassignment {
+                    name: name.to_owned(),
+                });
+            }
+            return;
+        }
+        if !self.known_globals.contains(name) && is_compiler_local_temp(name) {
+            self.record_error(AstVerifyError::UndeclaredLocalTemp {
+                name: name.to_owned(),
+            });
+            return;
+        }
+        if state.terminated {
+            return;
+        }
+        if let Some(idx) = self.is_i64_scratch(name) {
+            state.i64[idx] = I64State::Valid;
+        } else if self.is_spill_register(name) {
+            self.spill_names.insert(name.to_owned());
+            if rhs_is_undefined {
+                state.spills.remove(name);
+            } else {
+                state
+                    .spills
+                    .insert(name.to_owned(), SpillState::WrittenBySelf);
+            }
+        }
+    }
+
+    fn check_assign_target_subexprs(&mut self, target: &Expr, state: &mut ScratchState) {
+        match target {
+            Expr::Ident(_) => {}
+            Expr::Member(obj, _) => self.check_expr(obj, state),
+            Expr::Index(obj, idx) => {
+                self.check_expr(obj, state);
+                self.check_expr(idx, state);
+            }
+            other => self.check_expr(other, state),
+        }
+    }
+
+    fn check_expr(&mut self, expr: &Expr, state: &mut ScratchState) {
+        match expr {
+            Expr::Num(_)
+            | Expr::RawNum(_)
+            | Expr::BigInt(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Undefined
+            | Expr::Null
+            | Expr::Raw(_) => {}
+            Expr::Ident(name) => {
+                self.check_ident_read(name, state);
+            }
+            Expr::Member(obj, _) => {
+                self.check_expr(obj, state);
+            }
+            Expr::Index(obj, idx) => {
+                self.check_expr(obj, state);
+                self.check_expr(idx, state);
+            }
+            Expr::Unary(_, inner) | Expr::Spread(inner) => {
+                self.check_expr(inner, state);
+            }
+            Expr::Binary(op, lhs, rhs) => {
+                self.check_expr(lhs, state);
+                if matches!(op, BinOp::And | BinOp::Or) {
+                    let mut rhs_state = state.clone();
+                    self.check_expr(rhs, &mut rhs_state);
+                    *state = state.join(&rhs_state);
+                } else {
+                    self.check_expr(rhs, state);
+                }
+            }
+            Expr::Cond(test, cons, alt) => {
+                self.check_expr(test, state);
+                let mut cons_state = state.clone();
+                self.check_expr(cons, &mut cons_state);
+                let mut alt_state = state.clone();
+                self.check_expr(alt, &mut alt_state);
+                *state = cons_state.join(&alt_state);
+            }
+            Expr::Assign(lhs, rhs) => {
+                if let Expr::Ident(name) = lhs.as_ref() {
+                    self.check_expr(rhs, state);
+                    self.check_ident_write(name, matches!(rhs.as_ref(), Expr::Undefined), state);
+                } else {
+                    self.check_assign_target_subexprs(lhs, state);
+                    self.check_expr(rhs, state);
+                }
+            }
+            Expr::CompoundAssign(_, lhs, rhs) => {
+                if let Expr::Ident(name) = lhs.as_ref() {
+                    self.check_ident_read(name, state);
+                    self.check_expr(rhs, state);
+                    self.check_ident_write(name, false, state);
+                } else {
+                    self.check_assign_target_subexprs(lhs, state);
+                    self.check_expr(rhs, state);
+                }
+            }
+            Expr::Object(fields) => {
+                for (_, val) in fields {
+                    self.check_expr(val, state);
+                }
+            }
+            Expr::Array(items) | Expr::Seq(items) => {
+                for item in items {
+                    self.check_expr(item, state);
+                }
+            }
+            Expr::Arrow(params, body) => match body {
+                ArrowBody::Expr(expr) => {
+                    let ret = Stmt::Return(Some((**expr).clone()));
+                    self.check_function_body(None, params, &[ret]);
+                }
+                ArrowBody::Block(stmts) => {
+                    self.check_function_body(None, params, stmts);
+                }
+            },
+            Expr::Call(callee, args) => {
+                self.check_expr(callee, state);
+                for arg in args {
+                    self.check_expr(arg, state);
+                }
+                self.apply_call_effect(callee, false, state);
+            }
+            Expr::New(callee, args) => {
+                self.check_expr(callee, state);
+                for arg in args {
+                    self.check_expr(arg, state);
+                }
+                self.apply_call_effect(callee, true, state);
+            }
+        }
+    }
+
+    fn apply_call_effect(&mut self, callee: &Expr, is_new: bool, state: &mut ScratchState) {
+        if state.terminated {
+            return;
+        }
+        if is_diverging_rt_call(callee) {
+            *state = ScratchState::unreachable();
+            return;
+        }
+        if is_pure_non_clobbering_call(callee, is_new, &self.scopes) {
+            return;
+        }
+        if !is_new {
+            if let Expr::Ident(name) = callee {
+                if let Some(produced) = i64_helper_produced_scratch(name) {
+                    state.apply_i64_helper(produced);
+                    return;
+                }
+            }
+        }
+        // Any other call may invoke compiled Rust code or helpers, clobbering all `i64_pair`
+        // scratch globals and any self-written spill registers.
+        state.clobber_i64_all();
+        let spill_producer = if is_new || is_known_non_abi_call(callee) {
+            None
+        } else {
+            let id = self.next_call_id;
+            self.next_call_id = self.next_call_id.wrapping_add(1).max(1);
+            Some(id)
+        };
+        state.clobber_spills_for_call(&self.spill_names, spill_producer);
+    }
+}
+
+fn is_labeled_loop(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::LoopForever(..) | Stmt::While(..) => true,
+        Stmt::Labeled(_, inner) => is_labeled_loop(inner),
+        _ => false,
+    }
+}
+
+fn is_default_spill_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("$r") else {
+        return false;
+    };
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Returns `true` when `name` matches one of the compiler's local temporary naming patterns
+/// (e.g. `$t0`, `$s1`, `$v2`, `$p0`, `$a0`, `$c0`, `$sw0`, `$mc0`, `$hz_0`, `$he_0`, `$loc`).
+fn is_compiler_local_temp(name: &str) -> bool {
+    if name == "$loc" {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix('$') else {
+        return false;
+    };
+    // Exclude known module-level globals and Rust-mangled item names (`$__mires_*`, `$BI_*`,
+    // `$hc*`, `$ur*`, `$es_h*`, `$ol_*`, `$mires_*`, `$se`, `$r1`, `$LT$...`, `...$h<16hex>`).
+    if rest.starts_with("__mires_")
+        || rest.starts_with("BI_")
+        || rest.starts_with("BI$")
+        || rest.starts_with("hc")
+        || rest.starts_with("ur")
+        || rest.starts_with("es_h")
+        || rest.starts_with("ol_")
+        || rest.starts_with("mires_")
+        || rest == "se"
+        || rest.starts_with("se$")
+        || rest.starts_with("ms$")
+        || rest.starts_with("LT$")
+        || rest.starts_with("GT$")
+        || rest.starts_with("SP$")
+        || rest.starts_with("C$")
+        || rest.starts_with("RF$")
+        || rest.starts_with("LP$")
+        || rest.starts_with("RP$")
+        || rest.contains("..")
+    {
+        return false;
+    }
+    if rest.starts_with("eb_") {
+        return true;
+    }
+    // Strip optional flat-ABI / i64-pair lane suffix or collision suffix (`$lo`, `$hi`, `$buf`,
+    // `$off`, `$len`, `$1`).
+    let stem = match rest.split_once('$') {
+        Some((head, tail))
+            if matches!(tail, "lo" | "hi" | "buf" | "off" | "len")
+                || (!tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            head
+        }
+        Some(_) => return false,
+        None => rest,
+    };
+    for prefix in [
+        "hz_", "he_", "sw", "mc", "ms", "ta", "te", "to", "fp", "fa", "fl", "fr", "nl", "nr", "t",
+        "s", "v", "p", "a", "c", "k", "b", "e", "i", "l",
+    ] {
+        if let Some(digits) = stem.strip_prefix(prefix) {
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn i64_helper_produced_scratch(name: &str) -> Option<&'static [usize]> {
+    Some(match name {
+        HELPER_MUL | HELPER_DIV | HELPER_SDIV | HELPER_UDIV | HELPER_SREM | HELPER_UREM
+        | HELPER_F2I | HELPER_F64_TO_BITS => &[I64_HI_IDX],
+        HELPER_MUL_OVF => &[I64_HI_IDX, I64_OVF_IDX],
+        HELPER_DIVREM | HELPER_SDIVREM | HELPER_UDIVREM => &[I64_HI_IDX, I64_RL_IDX, I64_RH_IDX],
+        _ => return None,
+    })
+}
+
+fn is_diverging_rt_call(callee: &Expr) -> bool {
+    let Expr::Member(obj, member) = callee else {
+        return false;
+    };
+    let Expr::Ident(root) = obj.as_ref() else {
+        return false;
+    };
+    root == "__rt"
+        && matches!(
+            member.as_str(),
+            "js_abort"
+                | "abort"
+                | "panic"
+                | "throw_panic"
+                | "panic_bounds"
+                | "panic_overflow"
+                | "panic_div_zero"
+                | "panic_rem_zero"
+                | "panic_const"
+                | "unreachable"
+        )
+}
+
+fn is_known_non_abi_call(callee: &Expr) -> bool {
+    match callee {
+        Expr::Member(obj, _) => {
+            matches!(obj.as_ref(), Expr::Ident(id) if id == "__rt" || id == "console")
+        }
+        Expr::Ident(id) => id.starts_with("$__mires_"),
+        _ => false,
+    }
+}
+
+fn is_pure_non_clobbering_call(
+    callee: &Expr,
+    is_new: bool,
+    scopes: &[BTreeMap<String, BindingKind>],
+) -> bool {
+    let shadowed = |name: &str| scopes.iter().any(|s| s.contains_key(name));
+    match callee {
+        Expr::Ident(name) => {
+            if shadowed(name) {
+                return false;
+            }
+            if is_new {
+                matches!(
+                    name.as_str(),
+                    "Array"
+                        | "ArrayBuffer"
+                        | "DataView"
+                        | "Int8Array"
+                        | "Uint8Array"
+                        | "Uint8ClampedArray"
+                        | "Int16Array"
+                        | "Uint16Array"
+                        | "Int32Array"
+                        | "Uint32Array"
+                        | "Float32Array"
+                        | "Float64Array"
+                        | "BigInt64Array"
+                        | "BigUint64Array"
+                        | "Map"
+                        | "Set"
+                        | "Error"
+                        | "TypeError"
+                        | "RangeError"
+                )
+            } else {
+                matches!(
+                    name.as_str(),
+                    "BigInt"
+                        | "Number"
+                        | "String"
+                        | "Boolean"
+                        | "Array"
+                        | "Object"
+                        | "isNaN"
+                        | "isFinite"
+                        | HELPER_BITS_TO_F64
+                        | HELPER_U64_F32
+                        | HELPER_I64_F32
+                )
+            }
+        }
+        Expr::Member(obj, member) if !is_new => {
+            if let Expr::Ident(root) = obj.as_ref() {
+                if !shadowed(root) {
+                    match root.as_str() {
+                        "Math" => return true,
+                        "Number" => {
+                            return matches!(
+                                member.as_str(),
+                                "isNaN" | "isFinite" | "isInteger" | "isSafeInteger"
+                            );
+                        }
+                        "BigInt" => {
+                            return matches!(member.as_str(), "asIntN" | "asUintN");
+                        }
+                        "String" => {
+                            return matches!(member.as_str(), "fromCharCode" | "fromCodePoint");
+                        }
+                        "Array" => return matches!(member.as_str(), "isArray" | "of"),
+                        "Object" => {
+                            return matches!(
+                                member.as_str(),
+                                "is" | "keys" | "values" | "entries" | "create" | "assign"
+                            );
+                        }
+                        "Reflect" => {
+                            return matches!(member.as_str(), "get" | "set" | "has");
+                        }
+                        "__rt" => return is_pure_leaf_rt_helper(member),
+                        _ => {}
+                    }
+                }
+            }
+            // Non-callback built-in methods on JS strings, arrays, typed arrays, DataView, Map/Set.
+            matches!(
+                member.as_str(),
+                "charCodeAt"
+                    | "codePointAt"
+                    | "slice"
+                    | "subarray"
+                    | "set"
+                    | "fill"
+                    | "indexOf"
+                    | "lastIndexOf"
+                    | "includes"
+                    | "startsWith"
+                    | "endsWith"
+                    | "concat"
+                    | "repeat"
+                    | "push"
+                    | "pop"
+                    | "shift"
+                    | "unshift"
+                    | "copyWithin"
+                    | "reverse"
+                    | "at"
+                    | "get"
+                    | "has"
+                    | "delete"
+                    | "clear"
+                    | "add"
+                    | "getInt8"
+                    | "getUint8"
+                    | "getInt16"
+                    | "getUint16"
+                    | "getInt32"
+                    | "getUint32"
+                    | "getFloat32"
+                    | "getFloat64"
+                    | "getBigInt64"
+                    | "getBigUint64"
+                    | "setInt8"
+                    | "setUint8"
+                    | "setInt16"
+                    | "setUint16"
+                    | "setInt32"
+                    | "setUint32"
+                    | "setFloat32"
+                    | "setFloat64"
+                    | "setBigInt64"
+                    | "setBigUint64"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Leaf `__rt.*` runtime helpers guaranteed never to invoke user Rust/JS callbacks or mutate
+/// `$__mires_i64_*` / `$r1..$rN` scratch registers.
+fn is_pure_leaf_rt_helper(member: &str) -> bool {
+    matches!(
+        member,
+        "box"
+            | "deref"
+            | "write"
+            | "addr"
+            | "ptr_align_mask"
+            | "tail_ref"
+            | "sfp"
+            | "slice_from_parts"
+            | "str_bytes"
+            | "str_bytes_mut"
+            | "bstr_bytes"
+            | "bstr_bytes_mut"
+            | "bytes_str"
+            | "bstr_of"
+            | "bstr_in"
+            | "bstr_out"
+            | "fstr_out"
+            | "str_len"
+            | "bstr_boundary"
+            | "bstr_index"
+            | "native_str_wf"
+            | "f2i"
+            | "f32_to_bits"
+            | "bits_to_f32"
+            | "f64_to_bits"
+            | "bits_to_f64"
+            | "ctlz"
+            | "cttz"
+            | "ctpop"
+            | "bswap"
+            | "bitreverse"
+            | "alloc"
+            | "alloc_zeroed"
+            | "realloc"
+            | "dealloc"
+            | "copy"
+            | "copy_nonoverlapping"
+            | "write_bytes"
+            | "compare_bytes"
+            | "memcmp"
+            | "slice_copy"
+            | "clone"
+            | "deep_clone"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rcgjs_object::jsast;
+
+    fn verify(stmt: &Stmt) -> Result<(), Vec<AstVerifyError>> {
+        verify_decl(stmt, &VerifyConfig::default())
+    }
+
+    #[test]
+    fn accepts_valid_lowered_function_with_shadowing_labels_and_scratch_capture() {
+        let decl = jsast::function(
+            "valid_fn",
+            vec!["a".to_owned(), "b".to_owned()],
+            vec![
+                jsast::let_uninit("$t0"),
+                jsast::let_uninit("$t1"),
+                jsast::const_("k", jsast::num(1.0)),
+                Stmt::Block(vec![
+                    // Shadowing outer `const k` with an inner `let k` is legal JS.
+                    jsast::let_("k", jsast::num(2.0)),
+                    jsast::assign_stmt(jsast::id("k"), jsast::num(3.0)),
+                ]),
+                jsast::assign_stmt(
+                    jsast::id("$t0"),
+                    jsast::call(
+                        jsast::id(HELPER_UDIV),
+                        vec![
+                            jsast::id("a"),
+                            jsast::num(0.0),
+                            jsast::id("b"),
+                            jsast::num(0.0),
+                        ],
+                    ),
+                ),
+                jsast::assign_stmt(jsast::id("$t1"), jsast::id(HELPER_HI)),
+                jsast::loop_forever(
+                    "L0",
+                    vec![
+                        jsast::if_(
+                            jsast::binary(BinOp::StrictEq, jsast::id("$t0"), jsast::num(0.0)),
+                            vec![jsast::break_("L0")],
+                        ),
+                        jsast::assign_stmt(
+                            jsast::id("$t0"),
+                            jsast::binary(BinOp::Sub, jsast::id("$t0"), jsast::num(1.0)),
+                        ),
+                        jsast::continue_("L0"),
+                    ],
+                ),
+                jsast::ret(jsast::seq(vec![
+                    jsast::assign(jsast::id("$r1"), jsast::id("$t1")),
+                    jsast::id("$t0"),
+                ])),
+            ],
+        );
+        verify(&decl).expect("valid lowered function must verify");
+    }
+
+    #[test]
+    fn rejects_duplicate_let_const_and_param_redeclaration() {
+        let dup_let = jsast::function(
+            "f",
+            vec!["p".to_owned()],
+            vec![
+                jsast::let_("x", jsast::num(1.0)),
+                jsast::const_("x", jsast::num(2.0)),
+                jsast::let_("p", jsast::num(3.0)),
+            ],
+        );
+        let errs = verify(&dup_let).expect_err("duplicate bindings must fail");
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, AstVerifyError::DuplicateBinding { name, .. } if name == "x")));
+        assert!(errs
+            .iter()
+            .any(|e| matches!(e, AstVerifyError::DuplicateBinding { name, .. } if name == "p")));
+    }
+
+    #[test]
+    fn rejects_const_reassignment() {
+        let decl = jsast::function(
+            "f",
+            vec![],
+            vec![
+                jsast::const_("c", jsast::num(1.0)),
+                jsast::assign_stmt(jsast::id("c"), jsast::num(2.0)),
+            ],
+        );
+        let errs = verify(&decl).expect_err("const reassignment must fail");
+        assert_eq!(
+            errs,
+            vec![AstVerifyError::ConstReassignment {
+                name: "c".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn rejects_missing_and_invalid_break_continue_labels() {
+        let decl = jsast::function(
+            "f",
+            vec![],
+            vec![
+                jsast::labeled(
+                    "BLK",
+                    Stmt::Block(vec![jsast::continue_("BLK"), jsast::break_("MISSING")]),
+                ),
+                Stmt::Break(None),
+                Stmt::Continue(None),
+            ],
+        );
+        let errs = verify(&decl).expect_err("invalid control-flow targets must fail");
+        assert!(errs.contains(&AstVerifyError::InvalidContinue {
+            label: Some("BLK".to_owned()),
+        }));
+        assert!(errs.contains(&AstVerifyError::UnknownLabel {
+            kind: "break",
+            label: "MISSING".to_owned(),
+        }));
+        assert!(errs.contains(&AstVerifyError::InvalidBreak { label: None }));
+        assert!(errs.contains(&AstVerifyError::InvalidContinue { label: None }));
+    }
+
+    #[test]
+    fn rejects_undeclared_compiler_temp_references() {
+        let decl = jsast::function(
+            "f",
+            vec!["a".to_owned()],
+            vec![jsast::ret(jsast::binary(
+                BinOp::Add,
+                jsast::id("a"),
+                jsast::id("$t99"),
+            ))],
+        );
+        let errs = verify(&decl).expect_err("undeclared $t99 must fail");
+        assert_eq!(
+            errs,
+            vec![AstVerifyError::UndeclaredLocalTemp {
+                name: "$t99".to_owned()
+            }]
+        );
+    }
+
+    #[test]
+    fn rejects_i64_scratch_global_read_across_intervening_call_9eae874b_class() {
+        // Exact commit 9eae874b bug #1: copy-propagating `$__mires_i64_hi` past an arbitrary call.
+        let decl = jsast::function(
+            "f",
+            vec!["a".to_owned(), "b".to_owned()],
+            vec![
+                jsast::let_(
+                    "lo",
+                    jsast::call(
+                        jsast::id(HELPER_UDIV),
+                        vec![
+                            jsast::id("a"),
+                            jsast::num(0.0),
+                            jsast::id("b"),
+                            jsast::num(0.0),
+                        ],
+                    ),
+                ),
+                jsast::expr_stmt(jsast::call(jsast::id("arbitrary_user_fn"), vec![])),
+                jsast::ret(jsast::binary(
+                    BinOp::BitXor,
+                    jsast::id("lo"),
+                    jsast::id(HELPER_HI),
+                )),
+            ],
+        );
+        let errs = verify(&decl).expect_err("cross-call HELPER_HI read must fail");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == HELPER_HI
+        )));
+    }
+
+    #[test]
+    fn rejects_missing_fast_branch_scratch_write_9eae874b_class() {
+        // Exact commit 9eae874b bug #2: fast branch omits `$__mires_i64_hi = ...` while slow
+        // branch calls `$__mires_i64_udiv`, and downstream code reads `$__mires_i64_hi`.
+        let decl = jsast::function(
+            "f",
+            vec!["a".to_owned(), "b".to_owned()],
+            vec![
+                jsast::let_uninit("lo"),
+                jsast::if_else(
+                    jsast::binary(BinOp::StrictEq, jsast::id("b"), jsast::num(1.0)),
+                    vec![jsast::assign_stmt(jsast::id("lo"), jsast::id("a"))],
+                    vec![jsast::assign_stmt(
+                        jsast::id("lo"),
+                        jsast::call(
+                            jsast::id(HELPER_UDIV),
+                            vec![
+                                jsast::id("a"),
+                                jsast::num(0.0),
+                                jsast::id("b"),
+                                jsast::num(0.0),
+                            ],
+                        ),
+                    )],
+                ),
+                jsast::ret(jsast::id(HELPER_HI)),
+            ],
+        );
+        let errs = verify(&decl).expect_err("unwritten fast-branch HELPER_HI must fail");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == HELPER_HI
+        )));
+    }
+
+    #[test]
+    fn rejects_spill_register_clobbered_between_self_write_and_return_or_across_loop() {
+        // Callee-side clobber: `$r1 = a; arbitrary_fn(); return b;`
+        let callee_clobber = jsast::function(
+            "callee_bad",
+            vec!["a".to_owned(), "b".to_owned()],
+            vec![
+                jsast::assign_stmt(jsast::id("$r1"), jsast::id("a")),
+                jsast::expr_stmt(jsast::call(jsast::id("arbitrary_fn"), vec![])),
+                jsast::ret(jsast::id("b")),
+            ],
+        );
+        let errs = verify(&callee_clobber).expect_err("clobbered return spill must fail");
+        assert!(errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
+        )));
+
+        // Loop-carried clobber: `$r1` produced before loop, clobbered inside loop, read again.
+        let loop_clobber = jsast::function(
+            "loop_bad",
+            vec!["n".to_owned()],
+            vec![
+                jsast::let_("x", jsast::call(jsast::id("producer"), vec![])),
+                jsast::while_(
+                    jsast::binary(BinOp::Gt, jsast::id("n"), jsast::num(0.0)),
+                    vec![
+                        jsast::expr_stmt(jsast::call(jsast::id("sink"), vec![jsast::id("$r1")])),
+                        jsast::assign_stmt(
+                            jsast::id("n"),
+                            jsast::binary(BinOp::Sub, jsast::id("n"), jsast::num(1.0)),
+                        ),
+                    ],
+                ),
+                jsast::ret(jsast::id("x")),
+            ],
+        );
+        let loop_errs = verify(&loop_clobber).expect_err("loop-clobbered $r1 must fail");
+        assert!(loop_errs.iter().any(|e| matches!(
+            e,
+            AstVerifyError::CrossCallScratchGlobal { name, .. } if name == "$r1"
+        )));
+    }
+
+    #[test]
+    fn parse_disabled_passes_accepts_all_ten_groups_and_normalizes_separators() {
+        let joined = super::super::DISABLEABLE_PASSES.join(", ");
+        let parsed = super::super::parse_disabled_passes(&joined);
+        assert_eq!(parsed.len(), 10);
+        for &pass in super::super::DISABLEABLE_PASSES {
+            assert!(parsed.contains(pass), "missing pass {pass}");
+        }
+        let mixed = super::super::parse_disabled_passes("LOOP-OPT, post_opt  I64-PAIR");
+        assert!(mixed.contains("loop_opt"));
+        assert!(mixed.contains("post_opt"));
+        assert!(mixed.contains("i64_pair"));
+        assert!(!mixed.contains("sroa"));
+    }
+}

@@ -135,9 +135,14 @@ impl<'a> DropPruner<'a> {
             let is_noop_vec = self.nvec
                 && crate::analysis::heap::is_noop_global_vec_drop_glue(item, self.nstr, self.nvec);
             if is_noop_str || is_noop_vec {
-                func.blocks = empty_blocks(func);
-                modified.insert(name.clone());
-                direct_noop.insert(name.clone());
+                let pre = func.clone();
+                clear_to_empty_return(func);
+                if verify_mutated_func(func, item.and_then(|i| i.jir.interns())) {
+                    modified.insert(name.clone());
+                    direct_noop.insert(name.clone());
+                } else {
+                    *func = pre;
+                }
                 continue;
             }
             let Some(interns) = item.and_then(|i| i.jir.interns()) else {
@@ -176,13 +181,18 @@ impl<'a> DropPruner<'a> {
                 }
             }
             if !to_clear.is_empty() {
-                modified.insert(name.clone());
-            }
-            for (bi, oi) in to_clear {
-                if let Some(op) = func.blocks[bi].op_mut(oi) {
-                    if let OpKind::Drop { glue, .. } = &mut op.kind {
-                        *glue = DropGlue::None;
+                let pre = func.clone();
+                for (bi, oi) in to_clear {
+                    if let Some(op) = func.blocks[bi].op_mut(oi) {
+                        if let OpKind::Drop { glue, .. } = &mut op.kind {
+                            *glue = DropGlue::None;
+                        }
                     }
+                }
+                if verify_mutated_func(func, Some(interns)) {
+                    modified.insert(name.clone());
+                } else {
+                    *func = pre;
                 }
             }
             if func.blocks.len() == 1
@@ -242,11 +252,19 @@ impl<'a> DropPruner<'a> {
         let mut noop_funcs = direct_noop;
         for name in &cand_dg {
             if !live.contains(name) {
+                let interns = self.table.get(name).and_then(|i| i.jir.interns());
                 if let Some(Ok(func)) = funcs.get_mut(name) {
-                    func.blocks = empty_blocks(func);
-                    modified.insert(name.clone());
+                    let pre = func.clone();
+                    clear_to_empty_return(func);
+                    if verify_mutated_func(func, interns) {
+                        modified.insert(name.clone());
+                        noop_funcs.insert(name.clone());
+                    } else {
+                        *func = pre;
+                    }
+                } else {
+                    noop_funcs.insert(name.clone());
                 }
-                noop_funcs.insert(name.clone());
             }
         }
         noop_funcs
@@ -501,25 +519,37 @@ impl<'a> DropPruner<'a> {
             let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
                 continue;
             };
-            let mut changed = false;
-            for block in &mut func.blocks {
-                for op in block.all_ops_mut() {
-                    if let OpKind::Drop { glue, .. } = &mut op.kind {
-                        let clear = match glue {
-                            DropGlue::Direct { link_name, .. } => interns
-                                .str(*link_name)
-                                .is_some_and(|s| noop_funcs.contains(s)),
-                            _ => false,
-                        };
-                        if clear {
-                            *glue = DropGlue::None;
-                            changed = true;
+            let mut to_clear: Vec<(RBlockId, usize)> = Vec::new();
+            for (bi, block) in func.blocks.iter_enumerated() {
+                for (oi, op) in block.all_ops().enumerate() {
+                    if let OpKind::Drop {
+                        glue: DropGlue::Direct { link_name, .. },
+                        ..
+                    } = &op.kind
+                    {
+                        if interns
+                            .str(*link_name)
+                            .is_some_and(|s| noop_funcs.contains(s))
+                        {
+                            to_clear.push((bi, oi));
                         }
                     }
                 }
             }
-            if changed {
-                modified.insert(name.clone());
+            if !to_clear.is_empty() {
+                let pre = func.clone();
+                for (bi, oi) in to_clear {
+                    if let Some(op) = func.blocks[bi].op_mut(oi) {
+                        if let OpKind::Drop { glue, .. } = &mut op.kind {
+                            *glue = DropGlue::None;
+                        }
+                    }
+                }
+                if verify_mutated_func(func, Some(interns)) {
+                    modified.insert(name.clone());
+                } else {
+                    *func = pre;
+                }
             }
         }
     }
@@ -541,6 +571,7 @@ impl<'a> DropPruner<'a> {
             let Some(interns) = self.table.get(name).and_then(|i| i.jir.interns()) else {
                 continue;
             };
+            let pre = func.clone();
             if self.prune_dead_drop_loops_in_func(func, interns, noop_funcs) {
                 let mut witnesses = Vec::new();
                 crate::opt::dce::run_with(
@@ -549,7 +580,22 @@ impl<'a> DropPruner<'a> {
                     &crate::opt::dce::Options::default(),
                     &mut witnesses,
                 );
-                modified.insert(name.clone());
+                let verified = verify_mutated_func(func, Some(interns));
+                let witnesses_ok = !crate::opt::witness::enabled()
+                    || witnesses.is_empty()
+                    || crate::opt::witness::check_all_with_interns(
+                        &witnesses,
+                        func,
+                        &interns.types,
+                        Some(interns),
+                        None,
+                    )
+                    .is_ok();
+                if verified && witnesses_ok {
+                    modified.insert(name.clone());
+                } else {
+                    *func = pre;
+                }
             }
         }
     }
@@ -1255,6 +1301,20 @@ fn compact_dead_blocks_and_values(func: &mut Func) {
     crate::lower::ssa::compact_values(func, &dead);
 }
 
+fn clear_to_empty_return(func: &mut Func) {
+    func.blocks = empty_blocks(func);
+    func.cells.clear();
+    compact_dead_blocks_and_values(func);
+}
+
+fn verify_mutated_func(func: &Func, interns: Option<&Interns>) -> bool {
+    let Some(interns) = interns else {
+        return true;
+    };
+    func.verify_carriers_with_interns(interns, crate::opt::pipeline::observed_carriers(func))
+        .is_ok()
+}
+
 fn empty_blocks(func: &Func) -> IndexVec<RBlockId, RBlock> {
     IndexVec::from(vec![RBlock {
         id: RBlockId(0),
@@ -1947,5 +2007,107 @@ mod tests {
                 "loop whose value escapes via exit arg must stay"
             );
         }
+    }
+
+    #[test]
+    fn translation_validation_dead_drop_loop_pruning_preserves_semantics() {
+        let interns = test_interns();
+        let table = BTreeMap::new();
+        let heap = HeapPlan::default();
+        let pruner = test_pruner(&table, &heap);
+        let noops = BTreeSet::new();
+
+        // Build a pure dead `while r != limit { Drop(None); r += 1; }` loop that Pass 4 prunes.
+        let mut b = FuncBuilder::new(
+            ItemId {
+                definition: DefinitionId {
+                    crate_id: 0,
+                    local_hash: 77,
+                },
+                instantiation: 0,
+            },
+            Signature {
+                abi: AbiSignature {
+                    parameters: 1,
+                    ..AbiSignature::default()
+                },
+                arguments: vec![U32],
+                result: U32,
+            },
+        );
+        let entry = FuncBuilder::ENTRY;
+        let header = b.block();
+        let body = b.block();
+        let exit = b.block();
+        let limit = b.param(U32, NO_ORIGIN);
+        let zero = b.op(
+            entry,
+            OpKind::Const(ConstTree::Scalar { bits: 0, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(entry, RTerm::Goto(header, vec![zero]));
+
+        let r = b.block_param(header, U32, NO_ORIGIN);
+        let eq = b.op(
+            header,
+            OpKind::Binary {
+                op: BinaryOp::Eq,
+                l: r,
+                r: limit,
+                ty: U32,
+            },
+            BOOL,
+            NO_ORIGIN,
+        );
+        b.terminate(
+            header,
+            RTerm::Switch {
+                scrut: eq,
+                scrut_ty: BOOL,
+                cases: vec![(1, exit, Vec::new())],
+                default: (body, Vec::new()),
+            },
+        );
+        let one = b.op(
+            body,
+            OpKind::Const(ConstTree::Scalar { bits: 1, bytes: 4 }),
+            U32,
+            NO_ORIGIN,
+        );
+        let next = b.op(
+            body,
+            OpKind::Binary {
+                op: BinaryOp::Add,
+                l: r,
+                r: one,
+                ty: U32,
+            },
+            U32,
+            NO_ORIGIN,
+        );
+        b.terminate(body, RTerm::Goto(header, vec![next]));
+        b.terminate(exit, RTerm::Return(Some(limit)));
+
+        let before = b.finish();
+        before.verify(&interns.types).expect("pre verify");
+        let mut after = before.clone();
+        assert!(
+            pruner.prune_dead_drop_loops_in_func(&mut after, &interns, &noops),
+            "dead pure drop loop should be pruned"
+        );
+        after.verify(&interns.types).expect("post verify");
+
+        let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+            Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+        };
+        let hooks = rcgjs_interp::Hooks::new(&hook);
+        let cases: Vec<rcgjs_interp::InputCase> = vec![
+            Box::new(|_| vec![rcgjs_interp::Value::int(0, 32, false)]),
+            Box::new(|_| vec![rcgjs_interp::Value::int(1, 32, false)]),
+            Box::new(|_| vec![rcgjs_interp::Value::int(7, 32, false)]),
+        ];
+        rcgjs_interp::compare_funcs(&before, &after, &interns.types, &interns, &hooks, &cases)
+            .expect("dead drop loop pruning must preserve observable JIR-R semantics");
     }
 }

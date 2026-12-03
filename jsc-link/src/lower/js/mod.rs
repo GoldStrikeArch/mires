@@ -40,6 +40,7 @@ pub mod rvalue;
 pub mod soa;
 pub mod unsize;
 pub mod value;
+pub mod verify_ast;
 
 pub(crate) use byte_view as byte_view_analysis;
 pub use byte_view::{ByteView, ByteViewMode};
@@ -48,6 +49,48 @@ pub use byte_view::{ByteView, ByteViewMode};
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::OnceLock;
+
+/// The ten link-time JS-AST / representation optimization groups toggleable via
+/// `JSC_DISABLE_PASSES` (comma-separated).
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "documents canonical JSC_DISABLE_PASSES pass names"
+    )
+)]
+pub const DISABLEABLE_PASSES: &[&str] = &[
+    "loop_opt",
+    "post_opt",
+    "sroa",
+    "fn_opt",
+    "enum_repr",
+    "soa_vec",
+    "i64_pair",
+    "bstr_opt",
+    "hoist_consts",
+    "abi_flat",
+];
+
+/// Parses a comma/whitespace-separated `JSC_DISABLE_PASSES` string into canonical pass names.
+pub fn parse_disabled_passes(raw: &str) -> BTreeSet<String> {
+    raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .map(|tok| tok.trim().to_ascii_lowercase().replace('-', "_"))
+        .filter(|tok| !tok.is_empty())
+        .collect()
+}
+
+/// Returns `true` when `pass` is disabled via the `JSC_DISABLE_PASSES` environment variable.
+pub(crate) fn pass_disabled(pass: &str) -> bool {
+    static DISABLED: OnceLock<BTreeSet<String>> = OnceLock::new();
+    let set = DISABLED.get_or_init(|| {
+        std::env::var("JSC_DISABLE_PASSES")
+            .map(|raw| parse_disabled_passes(&raw))
+            .unwrap_or_default()
+    });
+    set.contains(pass)
+}
 
 use rcgjs_object::index_vec::IndexVec;
 use rcgjs_object::item::{FlatZombie, JsName, ZombieKind};
@@ -1298,7 +1341,10 @@ impl<'a> JsCx<'a> {
             &carried_pairs,
             &effective_heap.smi_u32_fields,
         );
-        let byte_string_views = if !plans.fat_str && crate::lower::bstr::enabled_for(opts) {
+        let byte_string_views = if !plans.fat_str
+            && crate::lower::bstr::enabled_for(opts)
+            && !pass_disabled("bstr_opt")
+        {
             compute_byte_string_views(func, plan, table, interns, plans.target_abi, plans.abi)
         } else {
             BTreeMap::new()

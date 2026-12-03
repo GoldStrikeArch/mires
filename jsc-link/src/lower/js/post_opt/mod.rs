@@ -50,6 +50,7 @@ pub(super) fn run_speed_post_opts_with_mode(
         return;
     };
     let (mut local_names, uninit_locals) = collect_fn_locals(params, body);
+    let run_loop_opt = !super::pass_disabled("loop_opt");
 
     // 1. Fold constant expressions, constant array indexing (`[1][0]`), single-assign literal
     //    propagation (`ah = 14`, `E = "children"`, `k = "Some"`), and constant switches.
@@ -59,9 +60,11 @@ pub(super) fn run_speed_post_opts_with_mode(
 
     // 3. Elide redundant `.slice()` clones on single-use fresh array literals (`compress256`).
     //    Runs on pricing probes too so ABI screening sees accurate allocation deltas.
-    crate::profile::time("post_opt.slice_clones", || {
-        loop_opt::elide_dead_fresh_slice_clones(body, &local_names);
-    });
+    if run_loop_opt {
+        crate::profile::time("post_opt.slice_clones", || {
+            loop_opt::elide_dead_fresh_slice_clones(body, &local_names);
+        });
+    }
 
     // During inline / ABI cost-pricing probes (`allow_duplicating == false`), skip the remaining
     // V8/JSC speed-only micro-passes (unrolling, loop versioning, LUTs, LICM, Smi loop rewrites,
@@ -89,9 +92,11 @@ pub(super) fn run_speed_post_opts_with_mode(
     }
 
     // 2. Collapse nested `if (a) { if (b) { ... } }` and fold guarded `f2i` i32 clamps (`earcut`).
-    crate::profile::time("post_opt.guarded_f2i", || {
-        loop_opt::fold_guarded_f2i(body);
-    });
+    if run_loop_opt {
+        crate::profile::time("post_opt.guarded_f2i", || {
+            loop_opt::fold_guarded_f2i(body);
+        });
+    }
 
     // 2b. Scalarize single-block non-escaping `{ $b, $o, $l }` slice literals (`d3-hierarchy`
     //     `enclose` / `prepare`), elide redundant field-by-field clones on Copy-struct swaps
@@ -112,18 +117,22 @@ pub(super) fn run_speed_post_opts_with_mode(
 
     // 4. Unroll small pure constant-trip loops (`2..=10` iters, `sha3::permute`), then re-fold
     //    exposed constant arithmetic (`Math.imul`, `% 10`, `+ 1`) and dead bounds guards.
-    if crate::profile::time("post_opt.unroll", || {
-        loop_opt::unroll_small_const_loops(body)
-    }) {
+    if run_loop_opt
+        && crate::profile::time("post_opt.unroll", || {
+            loop_opt::unroll_small_const_loops(body)
+        })
+    {
         dce_copy::prop_straight_line_lits(body, &local_names);
         dce_copy::fold_constants_and_switches(body, &uninit_locals, &local_names);
     }
 
     // 5. Eliminate redundant dominated panic guards (`if (!aD)`, `if (!H)`, `if (bi)`) and
     //    constant-table / bitmask-proven bounds checks.
-    crate::profile::time("post_opt.dom_guards", || {
-        loop_opt::eliminate_dominated_guards(body);
-    });
+    if run_loop_opt {
+        crate::profile::time("post_opt.dom_guards", || {
+            loop_opt::eliminate_dominated_guards(body);
+        });
+    }
 
     // 6. Hoist loop-invariant `.buf`/`.off`/`.len` and SoA `.f<N>` property loads across cold
     //    diverging panic calls (LICM), CSE repeated dominating `s.charCodeAt(idx)` and
@@ -144,20 +153,24 @@ pub(super) fn run_speed_post_opts_with_mode(
             &mut extra_decls,
         );
     });
-    crate::profile::time("post_opt.hoist_props", || {
-        loop_opt::hoist_loop_invariant_props(
-            body,
-            &mut local_names,
-            &mut extra_decls,
-            immutable_slices,
-        );
-    });
+    if run_loop_opt {
+        crate::profile::time("post_opt.hoist_props", || {
+            loop_opt::hoist_loop_invariant_props(
+                body,
+                &mut local_names,
+                &mut extra_decls,
+                immutable_slices,
+            );
+        });
+    }
     crate::profile::time("post_opt.sink_index_load", || {
         dce_copy::sink_pure_index_load_past_guard(body, &local_names);
     });
-    crate::profile::time("post_opt.version_loops", || {
-        loop_opt::version_checked_loops(body);
-    });
+    if run_loop_opt {
+        crate::profile::time("post_opt.version_loops", || {
+            loop_opt::version_checked_loops(body);
+        });
+    }
     crate::profile::time("post_opt.cleanup_loop_copies", || {
         dce_copy::cleanup_dead_local_assigns_and_loop_copies(body, &local_names);
     });
@@ -196,10 +209,12 @@ pub(super) fn run_speed_post_opts_with_mode(
 
     // 6e. Smi-ize counted loop steps (`i = i + 1 >>> 0` -> `i = i + 1 | 0`) and demote
     //     bit-exact 32-bit loop-carried registers (`x + z >>> 0` -> `x + z | 0`, `compress256`).
-    crate::profile::time("post_opt.smi_loops", || {
-        loop_opt::smi_ize_counted_loop_steps(body);
-        loop_opt::demote_bitexact_u32_wraps(body, params);
-    });
+    if run_loop_opt {
+        crate::profile::time("post_opt.smi_loops", || {
+            loop_opt::smi_ize_counted_loop_steps(body);
+            loop_opt::demote_bitexact_u32_wraps(body, params);
+        });
+    }
 
     // 6f. Fold Rust `ToInt32` labeled-block diamonds (`earcut` `zorder` in `earcut_linked` and
     //     `is_ear_hashed_sl`) to `dst = src | 0` (or `dst = src >>> 0`) when all intermediate
@@ -219,9 +234,11 @@ pub(super) fn run_speed_post_opts_with_mode(
 
     // 8. Fuse adjacent `$__mires_i64_div(..., rem) + $__mires_i64_div(..., div)` pairs on
     //    identical unchanged operands into a single `$__mires_i64_divrem` call.
-    crate::profile::time("post_opt.i64_div_rem", || {
-        shape::fuse_i64_div_rem(body, &mut local_names, &mut extra_decls);
-    });
+    if !super::pass_disabled("i64_pair") {
+        crate::profile::time("post_opt.i64_div_rem", || {
+            shape::fuse_i64_div_rem(body, &mut local_names, &mut extra_decls);
+        });
+    }
 
     // 9. Rewrite single-assignment `__rt.addr(p, size)` locals whose reads only observe low
     //    alignment bits (`align_offset(2|4|8|16)`, `is_aligned`, `& mask`) to zero-mint

@@ -329,8 +329,23 @@ impl<'a> SemanticInterpreter<'a> {
                 }
                 Ok(())
             }
-            StatementKind::CopyNonOverlapping { .. } => {
-                Err(Trap::Unsupported("copy_nonoverlapping"))
+            StatementKind::CopyNonOverlapping {
+                source,
+                destination,
+                count,
+            } => {
+                let src_v = self.operand(source)?;
+                let dst_v = self.operand(destination)?;
+                let count_v = self.operand(count)?;
+                eval::intrinsic(
+                    "copy_nonoverlapping",
+                    &[],
+                    &[src_v, dst_v, count_v],
+                    None,
+                    self.table,
+                    self.heap,
+                )?;
+                Ok(())
             }
         }
     }
@@ -391,17 +406,15 @@ impl<'a> SemanticInterpreter<'a> {
         }
     }
 
-    /// Runs the body to its return.
+    /// Runs the body to its return, executing cleanup blocks on unwind.
     pub fn run(&mut self) -> Result<Value, Trap> {
         let mut block = BlockId(0);
+        let mut pending_unwind: Option<Trap> = None;
         loop {
             let basic_block = self
                 .body_blocks
                 .get(block)
                 .ok_or(Trap::Malformed("terminator names a missing block"))?;
-            if basic_block.cleanup {
-                return Err(Trap::Unwind);
-            }
             for statement in &basic_block.statements {
                 self.budget.step()?;
                 self.statement(&statement.kind)?;
@@ -439,33 +452,58 @@ impl<'a> SemanticInterpreter<'a> {
                     return Ok(ret);
                 }
                 Terminator::Unreachable => return Err(Trap::Unreachable),
-                Terminator::Call(call) => match self.call(call)? {
-                    Some(target) => target,
-                    None => return Err(Trap::Unreachable),
+                Terminator::Call(call) => match self.call(call) {
+                    Ok(Some(target)) => target,
+                    Ok(None) => return Err(Trap::Unreachable),
+                    Err(trap) if matches!(trap, Trap::Unwind | Trap::Assert(_)) => {
+                        if let rcgjs_object::jir::semantic::Unwind::Cleanup(cleanup) = call.unwind {
+                            pending_unwind = Some(trap);
+                            cleanup
+                        } else {
+                            return Err(trap);
+                        }
+                    }
+                    Err(trap) => return Err(trap),
                 },
                 Terminator::Drop {
                     place,
                     target,
+                    unwind,
                     glue,
                     ..
                 } => {
                     let value = self.read_place(place).unwrap_or(Value::Undef);
+                    let mut drop_err = None;
                     if !matches!(glue, rcgjs_object::jir::semantic::DropGlue::None) {
                         self.trace.push(Event::Drop {
                             ty: place.ty,
                             value: value.clone(),
                         });
                         if let Some(drop) = self.hooks.drop {
-                            drop(place.ty, &value)?;
+                            if let Err(trap) = drop(place.ty, &value) {
+                                drop_err = Some(trap);
+                            }
                         }
                     }
-                    *target
+                    match drop_err {
+                        None => *target,
+                        Some(trap) if matches!(trap, Trap::Unwind | Trap::Assert(_)) => {
+                            if let rcgjs_object::jir::semantic::Unwind::Cleanup(cleanup) = *unwind {
+                                pending_unwind = Some(trap);
+                                cleanup
+                            } else {
+                                return Err(trap);
+                            }
+                        }
+                        Some(trap) => return Err(trap),
+                    }
                 }
                 Terminator::Assert {
                     condition,
                     expected,
                     message,
                     target,
+                    unwind,
                     ..
                 } => {
                     let condition = self
@@ -473,13 +511,21 @@ impl<'a> SemanticInterpreter<'a> {
                         .as_bool()
                         .ok_or(Trap::Ub("assert on a non-bool"))?;
                     if condition != *expected {
-                        return Err(Trap::Assert(Self::assert_kind(message)));
+                        let trap = Trap::Assert(Self::assert_kind(message));
+                        if let rcgjs_object::jir::semantic::Unwind::Cleanup(cleanup) = *unwind {
+                            pending_unwind = Some(trap);
+                            cleanup
+                        } else {
+                            return Err(trap);
+                        }
+                    } else {
+                        *target
                     }
-                    *target
                 }
-                Terminator::UnwindResume | Terminator::UnwindTerminate(_) => {
-                    return Err(Trap::Unwind)
+                Terminator::UnwindResume => {
+                    return Err(pending_unwind.take().unwrap_or(Trap::Unwind));
                 }
+                Terminator::UnwindTerminate(_) => return Err(Trap::Unwind),
             };
         }
     }

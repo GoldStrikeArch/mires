@@ -289,9 +289,8 @@ fn a_small_callee_is_spliced_and_the_call_disappears() {
         })
     });
     assert!(has_add);
-    // The witness held and the byte accounting is the measure's: the splice deleted the
-    // call, so the caller shrank.
-    assert_eq!(stats.witnesses_recorded, 1);
+    // Inlining currently validates via `Func::verify` rather than emitting semantic witnesses.
+    assert_eq!(stats.witnesses_recorded, 0);
     assert_eq!(stats.witnesses_failed, 0);
     assert!(stats.bytes_after <= stats.bytes_before);
 }
@@ -4788,4 +4787,42 @@ fn speed_cold_batch_triggers_at_32_blocks_and_8_cold_sites() {
         1,
         "all 10 cold tiny-exempt sites should commit in one batched measurement"
     );
+}
+
+#[test]
+fn translation_validation_inlining_preserves_semantics() {
+    let mut prog = Prog::new();
+    let g_name = prog.strid("g");
+    let g = add_one(&mut prog);
+    let f_before = calls_g(&mut prog);
+    prog.add("g", g.clone());
+    prog.add("f", f_before.clone());
+    let stats = prog.run(100_000, false);
+    assert_eq!(stats.applied, 1);
+    assert_eq!(prog.calls_in("f"), 0);
+
+    let f_after = prog.func("f").clone();
+    let before_callees = BTreeMap::from([(g_name, &g)]);
+    let hook = |_: &rcgjs_object::jir::semantic::DirectItemRef, _: Vec<rcgjs_interp::Value>| {
+        Err(rcgjs_interp::Trap::Hook("unexpected".to_owned()))
+    };
+    let hooks = rcgjs_interp::Hooks::new(&hook);
+    let cases: Vec<rcgjs_interp::InputCase> = vec![
+        Box::new(|_| vec![rcgjs_interp::Value::int(0, 32, true)]),
+        Box::new(|_| vec![rcgjs_interp::Value::int(41, 32, true)]),
+        Box::new(|_| vec![rcgjs_interp::Value::int((-10_i32) as u32 as u128, 32, true)]),
+        Box::new(|_| vec![rcgjs_interp::Value::int(i32::MAX as u32 as u128, 32, true)]),
+    ];
+    rcgjs_interp::compare_funcs_with_callees(
+        &f_before,
+        &f_after,
+        &prog.interns.types,
+        &prog.interns,
+        &hooks,
+        Some(&before_callees),
+        None,
+        true,
+        &cases,
+    )
+    .expect("inlining must preserve observable JIR-R semantics");
 }

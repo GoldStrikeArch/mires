@@ -51,6 +51,9 @@ struct Caller<'a> {
     result: Option<ValueId>,
     callee: DirectItemRef,
     args: Vec<Value>,
+    normal_edge: Option<(RBlockId, Vec<ValueId>)>,
+    unwind_edge: Option<(RBlockId, Vec<ValueId>)>,
+    pending_unwind: Option<Trap>,
 }
 
 /// The JIR-R evaluator over a caller-owned heap.
@@ -66,6 +69,7 @@ pub struct ReprInterpreter<'a> {
     cells: IndexVec<CellId, Option<HeapId>>,
     budget: Budget,
     callees: Option<&'a BTreeMap<StrId, &'a Func>>,
+    pending_unwind: Option<Trap>,
     pub trace: Vec<Event>,
 }
 
@@ -90,6 +94,7 @@ impl<'a> ReprInterpreter<'a> {
             },
             trace: Vec::new(),
             callees: None,
+            pending_unwind: None,
         }
     }
 
@@ -411,7 +416,21 @@ impl<'a> ReprInterpreter<'a> {
                         self.heap.slot(location, Some(&created), self.table)?;
                     }
                 }
-                Heap::address_of(&navigated.place)
+                let addr = Heap::address_of(&navigated.place);
+                // When a thin pointer (`*const T` / `&T`) is taken directly from a slice place
+                // (e.g. `slice.as_ptr()` lowered as `RawView(source, [Deref]) : *const T`),
+                // decay `Value::Slice { buf, off, .. }` to its element pointer `buf[off]`.
+                match addr {
+                    Value::Slice { buf, off, .. }
+                        if op
+                            .result
+                            .and_then(|v| self.func.ty(v))
+                            .is_some_and(|ty| is_thin_ptr_ty(ty, self.table)) =>
+                    {
+                        Value::Ptr(buf.child(super::value::Step::Index(off)))
+                    }
+                    other => other,
+                }
             }
             OpKind::SliceView { ptr, len } => {
                 let len = self
@@ -471,7 +490,12 @@ impl<'a> ReprInterpreter<'a> {
 
     fn eval_call_or_intrinsic(&mut self, op: &Op) -> Result<(), Trap> {
         match &op.kind {
-            OpKind::Call { callee, args, .. } => {
+            OpKind::Call {
+                callee,
+                function,
+                args,
+                ..
+            } => {
                 let args = args
                     .iter()
                     .map(|arg| self.read(*arg))
@@ -490,6 +514,31 @@ impl<'a> ReprInterpreter<'a> {
                         });
                         result?
                     }
+                    Callee::Indirect { .. } => {
+                        let fn_val = function
+                            .ok_or(Trap::Malformed("indirect call without function operand"))
+                            .and_then(|f| self.read(f))?;
+                        let Value::Fn(link_name) = fn_val else {
+                            return Err(Trap::Unsupported("indirect call on non-function value"));
+                        };
+                        let callee = DirectItemRef {
+                            item: rcgjs_object::jir::semantic::ItemId {
+                                definition: rcgjs_object::jir::semantic::DefinitionId {
+                                    crate_id: 0,
+                                    local_hash: 0,
+                                },
+                                instantiation: 0,
+                            },
+                            link_name,
+                        };
+                        let result = (self.hooks.call)(&callee, args.clone());
+                        self.trace.push(Event::Call {
+                            callee,
+                            args,
+                            result: result.clone(),
+                        });
+                        result?
+                    }
                     Callee::Nop => {
                         self.trace.push(Event::Builtin {
                             name: "nop".to_owned(),
@@ -499,7 +548,6 @@ impl<'a> ReprInterpreter<'a> {
                     }
                     Callee::Runtime { .. } => return Err(Trap::Unsupported("runtime member call")),
                     Callee::Foreign { .. } => return Err(Trap::Unsupported("foreign call")),
-                    Callee::Indirect { .. } => return Err(Trap::Unsupported("indirect call")),
                     Callee::Intrinsic { .. } => {
                         return Err(Trap::Malformed("Call with an intrinsic callee"))
                     }
@@ -510,7 +558,25 @@ impl<'a> ReprInterpreter<'a> {
                     None => Ok(()),
                 }
             }
-            OpKind::Intrinsic { .. } => Err(Trap::Unsupported("intrinsic")),
+            OpKind::Intrinsic {
+                name, types, args, ..
+            } => {
+                let sym = self
+                    .interns
+                    .str(*name)
+                    .ok_or(Trap::Malformed("intrinsic names a missing string"))?;
+                let arg_vals = args
+                    .iter()
+                    .map(|arg| self.read(*arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let result_ty = op.result.map(|r| self.ty(r)).transpose()?;
+                let value =
+                    eval::intrinsic(sym, types, &arg_vals, result_ty, self.table, self.heap)?;
+                match op.result {
+                    Some(result) => self.define(result, value),
+                    None => Ok(()),
+                }
+            }
             OpKind::Host { .. } => Err(Trap::Unsupported("host operation")),
             OpKind::Drop { root, path, glue } => {
                 if !matches!(glue, DropGlue::None) {
@@ -544,7 +610,14 @@ impl<'a> ReprInterpreter<'a> {
                 }
                 Ok(())
             }
-            OpKind::Convert { .. } => Err(Trap::Unsupported("carrier conversion")),
+            OpKind::Convert { v, .. } => {
+                // Carrier conversions change only JS runtime representation, not Rust semantic value.
+                let value = self.read(*v)?;
+                match op.result {
+                    Some(result) => self.define(result, value),
+                    None => Ok(()),
+                }
+            }
             OpKind::Zombie(_) => Err(Trap::Unsupported("zombie")),
             // A spill register is a module-scope `let` the flat call ABI writes; the interpreter
             // runs one function on its own heap and has nowhere to put one.
@@ -555,22 +628,71 @@ impl<'a> ReprInterpreter<'a> {
         }
     }
 
-    /// Runs the function to its return.
-    pub fn run(&mut self, args: Vec<Value>) -> Result<Value, Trap> {
-        if self.func.has_invoke() {
-            return Err(Trap::Unsupported("exceptional call execution"));
+    fn resolve_direct_call<'b>(&self, op: &'b Op) -> Result<Option<ResolvedCall<'a>>, Trap> {
+        let Some(callees) = self.callees else {
+            return Ok(None);
+        };
+        let OpKind::Call {
+            callee,
+            function,
+            args,
+            ..
+        } = &op.kind
+        else {
+            return Ok(None);
+        };
+        let (item, link_name) = match callee {
+            Callee::Direct { item, link_name } => (*item, *link_name),
+            Callee::Indirect { .. } => {
+                let fn_val = function
+                    .ok_or(Trap::Malformed("indirect call without function operand"))
+                    .and_then(|f| self.read(f))?;
+                let Value::Fn(link_name) = fn_val else {
+                    return Ok(None);
+                };
+                let item = callees.get(&link_name).map(|f| f.item).unwrap_or(
+                    rcgjs_object::jir::semantic::ItemId {
+                        definition: rcgjs_object::jir::semantic::DefinitionId {
+                            crate_id: 0,
+                            local_hash: 0,
+                        },
+                        instantiation: 0,
+                    },
+                );
+                (item, link_name)
+            }
+            _ => return Ok(None),
+        };
+        let func = *callees
+            .get(&link_name)
+            .ok_or_else(|| Trap::Hook("callee body unavailable".to_owned()))?;
+        let arg_vals = args
+            .iter()
+            .map(|arg| self.read(*arg))
+            .collect::<Result<Vec<_>, _>>()?;
+        if arg_vals.len() != func.params.len() {
+            return Err(Trap::Malformed(
+                "argument count differs from the parameter count",
+            ));
         }
+        Ok(Some((DirectItemRef { item, link_name }, func, arg_vals)))
+    }
+
+    /// Runs the function to its return, executing `RTerm::Invoke` unwinding and cleanup paths.
+    pub fn run(&mut self, args: Vec<Value>) -> Result<Value, Trap> {
         if args.len() != self.func.params.len() {
             return Err(Trap::Malformed(
                 "argument count differs from the parameter count",
             ));
         }
+        self.pending_unwind = None;
         let mut callers: Vec<Caller<'a>> = Vec::new();
         let outcome = (|| {
             let mut block = RBlockId(0);
             let mut next_op = 0;
             let mut incoming = Some(args);
-            loop {
+            let mut pending_invoke_result: Option<(ValueId, Value)> = None;
+            'exec: loop {
                 let current = self
                     .func
                     .blocks
@@ -586,32 +708,15 @@ impl<'a> ReprInterpreter<'a> {
                         self.define(*param, value)?;
                     }
                 }
-                if let Some(op) = current.plain_ops.get(next_op) {
+                if let Some((res_id, res_val)) = pending_invoke_result.take() {
+                    self.define(res_id, res_val)?;
+                }
+
+                let unwind_trap: Trap = if let Some(op) = current.plain_ops.get(next_op) {
                     self.budget.step()?;
-                    if let (
-                        Some(callees),
-                        OpKind::Call {
-                            callee: Callee::Direct { item, link_name },
-                            args,
-                            ..
-                        },
-                    ) = (self.callees, &op.kind)
+                    if let Some((callee_ref, callee_func, arg_vals)) =
+                        self.resolve_direct_call(op)?
                     {
-                        let func = *callees
-                            .get(link_name)
-                            .ok_or_else(|| Trap::Hook("callee body unavailable".to_owned()))?;
-                        if func.has_invoke() {
-                            return Err(Trap::Unsupported("exceptional call execution"));
-                        }
-                        let args = args
-                            .iter()
-                            .map(|arg| self.read(*arg))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        if args.len() != func.params.len() {
-                            return Err(Trap::Malformed(
-                                "argument count differs from the parameter count",
-                            ));
-                        }
                         if callers.len() == 128 {
                             return Err(Trap::Unsupported("direct-call depth limit"));
                         }
@@ -619,85 +724,198 @@ impl<'a> ReprInterpreter<'a> {
                             func: self.func,
                             values: std::mem::replace(
                                 &mut self.values,
-                                IndexVec::from_elem(None, func.values.len()),
+                                IndexVec::from_elem(None, callee_func.values.len()),
                             ),
                             cells: std::mem::replace(
                                 &mut self.cells,
-                                IndexVec::from_elem(None, func.cells.len()),
+                                IndexVec::from_elem(None, callee_func.cells.len()),
                             ),
                             block,
                             next_op: next_op + 1,
                             result: op.result,
-                            callee: DirectItemRef {
-                                item: *item,
-                                link_name: *link_name,
-                            },
-                            args: args.clone(),
+                            callee: callee_ref,
+                            args: arg_vals.clone(),
+                            normal_edge: None,
+                            unwind_edge: None,
+                            pending_unwind: self.pending_unwind.take(),
                         });
-                        self.func = func;
+                        self.func = callee_func;
                         block = RBlockId(0);
                         next_op = 0;
-                        incoming = Some(args);
-                    } else {
-                        self.op(op)?;
-                        next_op += 1;
-                    }
-                    continue;
-                }
-                self.budget.step()?;
-                let (next, args) = match &current.term {
-                    RTerm::Goto(target, args) => (*target, args),
-                    RTerm::Switch {
-                        scrut,
-                        cases,
-                        default,
-                        ..
-                    } => {
-                        let bits = self
-                            .read(*scrut)?
-                            .as_switch_bits()
-                            .ok_or(Trap::Ub("switch on a non-integer"))?;
-                        cases
-                            .iter()
-                            .find(|(value, _, _)| *value == bits)
-                            .map_or((default.0, &default.1), |(_, target, args)| (*target, args))
-                    }
-                    RTerm::Return(v) => {
-                        let returned = match v {
-                            Some(v) => self.read(*v)?,
-                            None => eval::zero_sized(self.func.sig.result, self.table)?,
-                        };
-                        let Some(caller) = callers.pop() else {
-                            return Ok(returned);
-                        };
-                        self.func = caller.func;
-                        self.values = caller.values;
-                        self.cells = caller.cells;
-                        block = caller.block;
-                        next_op = caller.next_op;
-                        if let Some(result) = caller.result {
-                            self.define(result, returned.clone())?;
-                        }
-                        self.trace.push(Event::Call {
-                            callee: caller.callee,
-                            args: caller.args,
-                            result: Ok(returned),
-                        });
+                        incoming = Some(arg_vals);
                         continue;
                     }
-                    RTerm::Invoke { .. } => {
-                        return Err(Trap::Unsupported("exceptional call execution"))
+                    match self.op(op) {
+                        Ok(()) => {
+                            next_op += 1;
+                            continue;
+                        }
+                        Err(trap) if is_catchable_unwind(&trap) => trap,
+                        Err(trap) => return Err(trap),
                     }
-                    RTerm::Unreachable => return Err(Trap::Unreachable),
-                    RTerm::Throw(_) => return Err(Trap::Unwind),
+                } else {
+                    self.budget.step()?;
+                    match &current.term {
+                        RTerm::Goto(target, args) => {
+                            incoming = Some(
+                                args.iter()
+                                    .map(|arg| self.read(*arg))
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            );
+                            block = *target;
+                            next_op = 0;
+                            continue;
+                        }
+                        RTerm::Switch {
+                            scrut,
+                            cases,
+                            default,
+                            ..
+                        } => {
+                            let bits = self
+                                .read(*scrut)?
+                                .as_switch_bits()
+                                .ok_or(Trap::Ub("switch on a non-integer"))?;
+                            let (next, args) = cases
+                                .iter()
+                                .find(|(value, _, _)| *value == bits)
+                                .map_or((default.0, &default.1), |(_, target, args)| {
+                                    (*target, args)
+                                });
+                            incoming = Some(
+                                args.iter()
+                                    .map(|arg| self.read(*arg))
+                                    .collect::<Result<Vec<_>, _>>()?,
+                            );
+                            block = next;
+                            next_op = 0;
+                            continue;
+                        }
+                        RTerm::Return(v) => {
+                            let returned = match v {
+                                Some(v) => self.read(*v)?,
+                                None => eval::zero_sized(self.func.sig.result, self.table)?,
+                            };
+                            let Some(caller) = callers.pop() else {
+                                return Ok(returned);
+                            };
+                            self.func = caller.func;
+                            self.values = caller.values;
+                            self.cells = caller.cells;
+                            self.pending_unwind = caller.pending_unwind;
+                            self.trace.push(Event::Call {
+                                callee: caller.callee,
+                                args: caller.args,
+                                result: Ok(returned.clone()),
+                            });
+                            if let Some((normal_blk, normal_args)) = caller.normal_edge {
+                                let eval_args = normal_args
+                                    .iter()
+                                    .map(|arg| self.read(*arg))
+                                    .collect::<Result<Vec<_>, _>>()?;
+                                pending_invoke_result = caller.result.map(|r| (r, returned));
+                                block = normal_blk;
+                                next_op = 0;
+                                incoming = Some(eval_args);
+                            } else {
+                                if let Some(result) = caller.result {
+                                    self.define(result, returned)?;
+                                }
+                                block = caller.block;
+                                next_op = caller.next_op;
+                            }
+                            continue;
+                        }
+                        RTerm::Invoke { op, normal, unwind } => {
+                            if let Some((callee_ref, callee_func, arg_vals)) =
+                                self.resolve_direct_call(op)?
+                            {
+                                if callers.len() == 128 {
+                                    return Err(Trap::Unsupported("direct-call depth limit"));
+                                }
+                                callers.push(Caller {
+                                    func: self.func,
+                                    values: std::mem::replace(
+                                        &mut self.values,
+                                        IndexVec::from_elem(None, callee_func.values.len()),
+                                    ),
+                                    cells: std::mem::replace(
+                                        &mut self.cells,
+                                        IndexVec::from_elem(None, callee_func.cells.len()),
+                                    ),
+                                    block,
+                                    next_op: 0,
+                                    result: op.result,
+                                    callee: callee_ref,
+                                    args: arg_vals.clone(),
+                                    normal_edge: Some((normal.0, normal.1.clone())),
+                                    unwind_edge: Some((unwind.0, unwind.1.clone())),
+                                    pending_unwind: self.pending_unwind.take(),
+                                });
+                                self.func = callee_func;
+                                block = RBlockId(0);
+                                next_op = 0;
+                                incoming = Some(arg_vals);
+                                continue;
+                            }
+                            match self.op(op) {
+                                Ok(()) => {
+                                    let eval_args = normal
+                                        .1
+                                        .iter()
+                                        .map(|arg| self.read(*arg))
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    block = normal.0;
+                                    next_op = 0;
+                                    incoming = Some(eval_args);
+                                    continue;
+                                }
+                                Err(trap) if is_catchable_unwind(&trap) => {
+                                    self.pending_unwind = Some(trap);
+                                    let eval_args = unwind
+                                        .1
+                                        .iter()
+                                        .map(|arg| self.read(*arg))
+                                        .collect::<Result<Vec<_>, _>>()?;
+                                    block = unwind.0;
+                                    next_op = 0;
+                                    incoming = Some(eval_args);
+                                    continue;
+                                }
+                                Err(trap) => return Err(trap),
+                            }
+                        }
+                        RTerm::Unreachable => return Err(Trap::Unreachable),
+                        RTerm::Throw(val_opt) => match val_opt {
+                            None => self.pending_unwind.take().unwrap_or(Trap::Unwind),
+                            Some(_) => Trap::Unwind,
+                        },
+                    }
                 };
-                incoming = Some(
-                    args.iter()
-                        .map(|arg| self.read(*arg))
-                        .collect::<Result<Vec<_>, _>>()?,
-                );
-                block = next;
-                next_op = 0;
+
+                while let Some(caller) = callers.pop() {
+                    self.trace.push(Event::Call {
+                        callee: caller.callee,
+                        args: caller.args,
+                        result: Err(unwind_trap.clone()),
+                    });
+                    self.func = caller.func;
+                    self.values = caller.values;
+                    self.cells = caller.cells;
+                    if let Some((u_blk, u_args)) = caller.unwind_edge {
+                        self.pending_unwind = Some(unwind_trap);
+                        let eval_args = u_args.iter().map(|arg| self.read(*arg)).collect::<Result<
+                            Vec<_>,
+                            _,
+                        >>(
+                        )?;
+                        block = u_blk;
+                        next_op = 0;
+                        incoming = Some(eval_args);
+                        continue 'exec;
+                    }
+                }
+                return Err(unwind_trap);
             }
         })();
         if let Err(trap) = &outcome {
@@ -716,6 +934,27 @@ impl<'a> ReprInterpreter<'a> {
         }
         outcome
     }
+}
+
+type ResolvedCall<'a> = (DirectItemRef, &'a Func, Vec<Value>);
+
+fn is_thin_ptr_ty(ty: TypeId, table: &TypeTable) -> bool {
+    use rcgjs_object::jir::types::TypeKind;
+    let Some(desc) = table.get(table.peeled(ty)) else {
+        return false;
+    };
+    let pointee = match desc.kind {
+        TypeKind::RawPointer { pointee, .. } | TypeKind::Reference { pointee, .. } => pointee,
+        _ => return false,
+    };
+    !matches!(
+        table.get(table.peeled(pointee)).map(|d| &d.kind),
+        Some(TypeKind::Slice(_) | TypeKind::Str | TypeKind::Dynamic { .. })
+    )
+}
+
+fn is_catchable_unwind(trap: &Trap) -> bool {
+    matches!(trap, Trap::Unwind | Trap::Assert(_))
 }
 
 fn assert_kind(message: &RAssertMessage) -> &'static str {

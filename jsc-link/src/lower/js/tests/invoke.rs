@@ -494,23 +494,80 @@ for (thrown of [undefined, Symbol('drop')]) for (failAt of [0, 1, 2, 3]) {
 
 #[test]
 fn exception_optimization_preserves_report_mode_and_interpretation_declines() {
-    use rcgjs_interp::{run_func, Hooks, Trap, Value};
+    use rcgjs_interp::{run_func, Event, Hooks, Trap, Value};
     use rcgjs_object::opts::OptimizerMode;
     let mut interns = world();
     let func = fixture(&mut interns);
-    let hooks = Hooks::new(&|_, _| panic!("unsupported function executed a hook"));
-    let outcome = run_func(
+
+    // Normal execution path: both `$invoke0` calls succeed and the second's result is returned.
+    let normal_hook = |callee: &rcgjs_object::jir::semantic::DirectItemRef, args: Vec<Value>| {
+        let name = interns.str(callee.link_name).unwrap_or("");
+        match name {
+            "before" => Ok(Value::int(
+                (args[0].as_int().unwrap() + 1) as u32 as u128,
+                32,
+                true,
+            )),
+            "$invoke0" => Ok(Value::int(
+                (args[0].as_int().unwrap() * 10 + args[1].as_int().unwrap()) as u32 as u128,
+                32,
+                true,
+            )),
+            other => Err(Trap::Hook(format!("unexpected normal callee {other}"))),
+        }
+    };
+    let normal_hooks = Hooks::new(&normal_hook);
+    let normal_outcome = run_func(
         &func,
         &interns.types,
         &interns,
         vec![Value::int(40, 32, true)],
-        &hooks,
+        &normal_hooks,
     );
+    assert_eq!(normal_outcome.ret, Ok(Value::int(61, 32, true)));
+
+    // Unwind execution path: second `$invoke0` unwinds, running `cleanup` (`$exception(2, 51)`)
+    // and `outer` (`$caught()`) before `Throw(None)` rethrows `Trap::Unwind`.
+    let unwind_hook = |callee: &rcgjs_object::jir::semantic::DirectItemRef, args: Vec<Value>| {
+        let name = interns.str(callee.link_name).unwrap_or("");
+        match name {
+            "before" => Ok(Value::int(
+                (args[0].as_int().unwrap() + 1) as u32 as u128,
+                32,
+                true,
+            )),
+            "$invoke0" if args[0].as_int() == Some(1) => Ok(Value::int(51, 32, true)),
+            "$invoke0" => Err(Trap::Unwind),
+            "$exception" => {
+                assert_eq!(args[0].as_int(), Some(2));
+                assert_eq!(args[1].as_int(), Some(51));
+                Ok(Value::Unit)
+            }
+            "$caught" => Ok(Value::Unit),
+            other => Err(Trap::Hook(format!("unexpected unwind callee {other}"))),
+        }
+    };
+    let unwind_hooks = Hooks::new(&unwind_hook);
+    let unwind_outcome = run_func(
+        &func,
+        &interns.types,
+        &interns,
+        vec![Value::int(40, 32, true)],
+        &unwind_hooks,
+    );
+    assert_eq!(unwind_outcome.ret, Err(Trap::Unwind));
+    let called: Vec<&str> = unwind_outcome
+        .trace
+        .iter()
+        .filter_map(|ev| match ev {
+            Event::Call { callee, .. } => interns.str(callee.link_name),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        outcome.ret,
-        Err(Trap::Unsupported("exceptional call execution"))
+        called,
+        vec!["before", "$invoke0", "$invoke0", "$exception", "$caught"]
     );
-    assert!(outcome.trace.is_empty());
     for optimizer in [OptimizerMode::Off, OptimizerMode::On] {
         let opts = Opts {
             optimizer,
