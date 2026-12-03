@@ -1,63 +1,7 @@
 {
   "schema": 1,
-  "description": "Explicitly tracked skips for oracle/adversarial-safe. Only Wave 1C pending items (WAVE1C_PENDING) and newly discovered compiler bugs (NEW_BUG_*) are listed, scoped tightly to the exact affected profiles.",
+  "description": "Explicitly tracked skips for oracle/adversarial-safe. All 8 WAVE1C_PENDING entries were unskipped and verified passing after Wave 1C landed; only newly discovered compiler bugs (NEW_BUG_*) remain.",
   "skips": [
-    {
-      "target": "panic_unwind_and_drop",
-      "test": "unwind_drop_assert_false",
-      "profiles": ["dev", "release-size", "release-speed"],
-      "status": "WAVE1C_PENDING",
-      "reason": "patches/unwind/0002-stdlib-cold-nounwind.patch marks core::panicking::panic #[rustc_nounwind], omitting direct-frame Drop landing pads"
-    },
-    {
-      "target": "panic_unwind_and_drop",
-      "test": "unwind_drop_assert_eq",
-      "profiles": ["dev", "release-size", "release-speed"],
-      "status": "WAVE1C_PENDING",
-      "reason": "patches/unwind/0002-stdlib-cold-nounwind.patch marks core::panicking::assert_failed #[rustc_nounwind], omitting direct-frame Drop landing pads"
-    },
-    {
-      "target": "panic_unwind_and_drop",
-      "test": "unwind_drop_option_unwrap",
-      "profiles": ["release-size", "release-speed"],
-      "status": "WAVE1C_PENDING",
-      "reason": "patches/unwind/0002-stdlib-cold-nounwind.patch: release MIR inlining exposes #[rustc_nounwind] unwrap_failed in caller frame, omitting Drop landing pads"
-    },
-    {
-      "target": "panic_unwind_and_drop",
-      "test": "unwind_drop_option_expect",
-      "profiles": ["release-size", "release-speed"],
-      "status": "WAVE1C_PENDING",
-      "reason": "patches/unwind/0002-stdlib-cold-nounwind.patch: release MIR inlining exposes #[rustc_nounwind] expect_failed in caller frame, omitting Drop landing pads"
-    },
-    {
-      "target": "panic_unwind_and_drop",
-      "test": "unwind_drop_result_unwrap",
-      "profiles": ["release-size", "release-speed"],
-      "status": "WAVE1C_PENDING",
-      "reason": "patches/unwind/0002-stdlib-cold-nounwind.patch: release MIR inlining exposes #[rustc_nounwind] unwrap_failed in caller frame, omitting Drop landing pads"
-    },
-    {
-      "target": "panic_unwind_and_drop",
-      "test": "unwind_drop_result_expect",
-      "profiles": ["release-size", "release-speed"],
-      "status": "WAVE1C_PENDING",
-      "reason": "patches/unwind/0002-stdlib-cold-nounwind.patch: release MIR inlining exposes #[rustc_nounwind] unwrap_failed in caller frame, omitting Drop landing pads"
-    },
-    {
-      "target": "panic_unwind_and_drop",
-      "test": "unwind_drop_str_non_char_boundary",
-      "profiles": ["release-size", "release-speed"],
-      "status": "WAVE1C_PENDING",
-      "reason": "patches/unwind/0002-stdlib-cold-nounwind.patch: release MIR inlining exposes #[rustc_nounwind] slice_index_fail in caller frame, omitting Drop landing pads"
-    },
-    {
-      "target": "async_ownership_and_scale",
-      "test": "sibling_scope_same_name_collect_usize_to_box",
-      "profiles": ["release-size", "release-speed"],
-      "status": "WAVE1C_PENDING",
-      "reason": "patches/0014-same-type-in-place-collect.patch compares type_name() instead of TypeId, reusing u32 buffer for Box<u32> on sibling-scope same-name struct S"
-    },
     {
       "target": "js_hostility_and_proto",
       "test": "js_hostile_enum_slice_swap_in_place",

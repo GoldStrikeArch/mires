@@ -2030,6 +2030,108 @@ fn expr_reads_any_in(expr: &Expr, set: &HashSet<String>) -> bool {
     hit
 }
 
+/// Returns `true` when `expr` reads any non-local identifier (module-scope globals such as
+/// `$__mires_i64_hi`, flat-ABI spill registers `$r1..$rN`, or mutable `static` bindings) that
+/// an intervening function call could overwrite.
+fn expr_reads_non_local_ident(expr: &Expr, local_names: &HashSet<String>) -> bool {
+    let mut hit = false;
+    struct Check<'a> {
+        local_names: &'a HashSet<String>,
+        hit: &'a mut bool,
+    }
+    impl Visit for Check<'_> {
+        fn visit_expr(&mut self, e: &Expr) {
+            if *self.hit || matches!(e, Expr::Arrow(..)) {
+                return;
+            }
+            if let Expr::Ident(id) = e {
+                if !self.local_names.contains(id)
+                    && !matches!(
+                        id.as_str(),
+                        "undefined"
+                            | "NaN"
+                            | "Infinity"
+                            | "Math"
+                            | "Number"
+                            | "BigInt"
+                            | "Object"
+                            | "Array"
+                            | "String"
+                            | "Boolean"
+                            | "Symbol"
+                            | "Uint8Array"
+                            | "Int8Array"
+                            | "Uint16Array"
+                            | "Int16Array"
+                            | "Uint32Array"
+                            | "Int32Array"
+                            | "Float32Array"
+                            | "Float64Array"
+                            | "BigInt64Array"
+                            | "BigUint64Array"
+                            | "DataView"
+                            | "ArrayBuffer"
+                            | "__rt"
+                    )
+                {
+                    *self.hit = true;
+                    return;
+                }
+            }
+            jsast::walk_expr(self, e);
+        }
+    }
+    Check {
+        local_names,
+        hit: &mut hit,
+    }
+    .visit_expr(expr);
+    hit
+}
+
+fn stmts_have_any_call(stmts: &[Stmt]) -> bool {
+    let mut hit = false;
+    struct Scan<'a>(&'a mut bool);
+    impl Visit for Scan<'_> {
+        fn visit_stmt(&mut self, s: &Stmt) {
+            if !*self.0 && !matches!(s, Stmt::FunctionDecl { .. }) {
+                jsast::walk_stmt(self, s);
+            }
+        }
+        fn visit_expr(&mut self, e: &Expr) {
+            if *self.0 || matches!(e, Expr::Arrow(..)) {
+                return;
+            }
+            if matches!(e, Expr::Call(..) | Expr::New(..)) {
+                *self.0 = true;
+                return;
+            }
+            jsast::walk_expr(self, e);
+        }
+    }
+    Scan(&mut hit).visit_stmts(stmts);
+    hit
+}
+
+fn expr_has_any_call(expr: &Expr) -> bool {
+    let mut hit = false;
+    struct Scan<'a>(&'a mut bool);
+    impl Visit for Scan<'_> {
+        fn visit_expr(&mut self, e: &Expr) {
+            if *self.0 || matches!(e, Expr::Arrow(..)) {
+                return;
+            }
+            if matches!(e, Expr::Call(..) | Expr::New(..)) {
+                *self.0 = true;
+                return;
+            }
+            jsast::walk_expr(self, e);
+        }
+    }
+    Scan(&mut hit).visit_expr(expr);
+    hit
+}
+
 /// Checks whether a speculative `__rt.slice_from_parts`/`__rt.sfp`/`__rt.byte_slice_ref` call is
 /// dominated in side-effects by another call of the same kind in `between` on the same buffer.
 fn is_sinkable_speculative_slice_call(rhs: &Expr, between: &[Stmt]) -> bool {
@@ -2288,6 +2390,11 @@ fn sink_in_loop_block(
                     );
                     collect_written_idents_expr(&cond_clone, &mut written_between);
                     if expr_reads_any_in(rhs, &written_between) {
+                        return None;
+                    }
+                    if expr_reads_non_local_ident(rhs, local_names)
+                        && (stmts_have_any_call(&between) || expr_has_any_call(&cond_clone))
+                    {
                         return None;
                     }
                     if expr_reads_any_member_or_index(rhs) {
@@ -2668,6 +2775,49 @@ mod v6_2d_tests {
         assert!(
             pos_a_alloc > pos_hot_if,
             "speculative prefix slice A must sink into cold else arm:\n{js}"
+        );
+    }
+
+    #[test]
+    fn sink_does_not_move_non_local_i64_hi_read_across_call() {
+        let mut body = vec![Stmt::LoopForever(
+            None,
+            vec![
+                jsast::assign_stmt(
+                    jsast::id("lo"),
+                    jsast::call(
+                        jsast::id("$__mires_i64_mul"),
+                        vec![jsast::id("a"), jsast::id("b")],
+                    ),
+                ),
+                jsast::assign_stmt(jsast::id("hi"), jsast::id("$__mires_i64_hi")),
+                jsast::assign_stmt(jsast::id("ok"), jsast::call(jsast::id("helper"), vec![])),
+                Stmt::If(
+                    jsast::id("ok"),
+                    vec![
+                        jsast::assign_stmt(
+                            jsast::id("out"),
+                            jsast::binary(BinOp::Add, jsast::id("lo"), jsast::id("hi")),
+                        ),
+                        Stmt::Break(None),
+                    ],
+                    Some(vec![Stmt::Break(None)]),
+                ),
+            ],
+        )];
+        let mut locals: HashSet<String> = ["a", "b", "lo", "hi", "ok", "out"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut extra_decls = Vec::new();
+        hoist_loop_invariant_props(&mut body, &mut locals, &mut extra_decls, &HashSet::new());
+
+        let js = jsast::stmt_to_string(&jsast::function("f", vec!["a".into(), "b".into()], body));
+        let pos_hi = js.find("hi = $__mires_i64_hi").expect("hi read preserved");
+        let pos_helper = js.find("helper()").expect("helper call preserved");
+        assert!(
+            pos_hi < pos_helper,
+            "hi = $__mires_i64_hi must stay before helper() call:\n{js}"
         );
     }
 }
